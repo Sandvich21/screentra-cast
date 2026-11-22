@@ -10871,7 +10871,10 @@ After=network-online.target screentra-client-heartbeat.service
 Type=simple
 User=$BOARD_USER
 Group=$BOARD_USER
-NoNewPrivileges=yes
+# The actor executes a narrowly allowlisted set of root-owned display/kiosk
+# operations through sudo. no_new_privs prevents sudo from elevating and leaves
+# the renderer suspended after a scheduled display-power transition.
+NoNewPrivileges=no
 PrivateTmp=yes
 ProtectSystem=full
 ProtectKernelTunables=yes

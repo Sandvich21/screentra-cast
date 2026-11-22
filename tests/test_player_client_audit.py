@@ -192,6 +192,14 @@ class PlayerClientAuditTests(unittest.TestCase):
         source = (ROOT / 'player-client/static/screentra-cast-kiosk@.service').read_text()
         self.assertIn('SuccessExitStatus=143 SIGTERM', source)
 
+    def test_system_actor_can_restart_kiosk_after_power_transition(self):
+        source = (ROOT / 'player-client/install/player-client.sh').read_text()
+        start = source.index('SYSTEM_ACTOR_UNIT=')
+        end = source.index('\nEOF_SYSTEM_ACTOR\n', start)
+        block = source[start:end]
+        self.assertIn('NoNewPrivileges=no', block)
+        self.assertIn('sudo', (ROOT / 'player-client/scripts/screentra-player-actor.py').read_text())
+
     def test_layout_change_marker_is_written_before_kiosk_restart(self):
         source = (ROOT / 'player-client/scripts/screentra-player-heartbeat.py').read_text()
         marker = source.index("if cfg and current_layout_id and current_layout_id != previous_layout_id:")
