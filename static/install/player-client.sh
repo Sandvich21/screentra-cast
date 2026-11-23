@@ -10906,7 +10906,8 @@ EOF_SYSTEM_ACTOR
 run_privileged systemctl disable --now screentra-client-admin.service >/dev/null 2>&1 || true
 run_privileged rm -f /etc/systemd/system/screentra-client-admin.service
 run_privileged systemctl daemon-reload
-run_privileged systemctl enable --now screentra-client-actor.service
+run_privileged systemctl enable screentra-client-actor.service
+run_privileged systemctl restart screentra-client-actor.service
 
 # Final ownership pass: generated helpers and service metadata must be
 # readable by the appliance runtime user.
