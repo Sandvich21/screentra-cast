@@ -1,4 +1,5 @@
 mod api;
+mod addon_pkg;
 mod addons;
 mod addon_capabilities;
 mod auth;
