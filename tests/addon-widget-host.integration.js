@@ -337,6 +337,27 @@ const types = (frame) => frame.posted.map((p) => p.m.type);
     assert.deepStrictEqual(types(t.lastFrame()), []);
   }
 
+  // ---- diagnostics: `init` and the first heartbeat are surfaced; a silent widget is reloaded, then degraded ------
+  {
+    const t = mount();
+    t.send(msg('ready'));
+    assert.deepStrictEqual(t.events.map((e) => e[0]), ['ready', 'init'], 'init is host -> widget; the host reports that it sent it');
+    assert.strictEqual(types(t.frame)[0], 'init', 'and the widget really received it');
+    t.send(msg('heartbeat')); t.send(msg('heartbeat')); t.send(msg('heartbeat'));
+    assert.deepStrictEqual(t.events.map((e) => e[0]), ['ready', 'init', 'heartbeat'], 'only the first heartbeat of a load is reported (no flooding)');
+  }
+  {
+    // Never heartbeats: reloaded three times (reason 'no heartbeat'), then replaced by the fallback.
+    const t = mount();
+    for (let i = 0; i < 4; i++) { t.send(msg('ready')); t.clock.advance(L.heartbeatMs + 2000); t.send = (d) => t.dom.win.deliver({ source: t.lastFrame().contentWindow, origin: 'null', data: d }); }
+    const names = t.events.map((e) => e[0]);
+    assert.strictEqual(names.filter((n) => n === 'reload').length, 3);
+    assert(!names.includes('heartbeat'), 'no heartbeat was ever received');
+    const last = t.events.filter((e) => e[0] === 'degraded' || e[0] === 'reload');
+    assert(last.every((e) => e[1].reason === 'no heartbeat'), JSON.stringify(last));
+    assert(names.includes('degraded') && t.m.destroyed());
+  }
+
   // ---- kill switch: status poll --------------------------------------------------------------------
   for (const [status, json, destroyed] of [[404, null, true], [410, null, true], [503, null, true], [200, { digest: 'c'.repeat(64) }, true], [200, { digest: DIGEST }, false]]) {
     const urls = [];

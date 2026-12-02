@@ -301,7 +301,7 @@
 
     var iframe = null, bridge = null, listener = null;
     var loads = 0, reloads = 0, destroyed = false, degraded = false;
-    var readyTimer = null, beatTimer = null, pollTimer = null, lastBeat = 0;
+    var readyTimer = null, beatTimer = null, pollTimer = null, lastBeat = 0, beatSeen = false;
 
     function placeholder(text) {
       var el = doc.createElement('div');
@@ -350,6 +350,7 @@
 
     function start() {
       teardownFrame();
+      beatSeen = false;
       var nextBridge = createBridge({
         channels: descriptor.channels,
         now: now,
@@ -368,7 +369,13 @@
         },
         onLog: function (level, msg) { emit('log', { level: level, msg: msg }); },
         onResize: function (h) { if (iframe && options.autoHeight) iframe.setAttribute('style', frameStyle(h)); emit('resize', { height: h }); },
-        onHeartbeat: function () { lastBeat = now(); },
+        // Heartbeats only feed the watchdog; surfacing every one would flood the event log, so the host reports just the
+        // first heartbeat of each load (proof the widget's SDK loop is running).  A widget that never beats is reloaded
+        // by the watchdog ('reload' / 'degraded' events carry reason 'no heartbeat').
+        onHeartbeat: function () {
+          lastBeat = now();
+          if (!beatSeen) { beatSeen = true; emit('heartbeat', { first: true }); }
+        },
         onReady: function () {
           if (readyTimer) { timers.clearTimeout(readyTimer); readyTimer = null; }
           lastBeat = now();
@@ -380,6 +387,7 @@
             size: options.size || { w: 0, h: 0 }, theme: options.theme || 'dark', locale: options.locale || 'en'
           });
           emit('ready', {});
+          emit('init', { component: componentId });   // `init` is host -> widget (never a widget message): report that it was sent
         },
         onKill: function (reason) { destroy(reason, 'Widget unavailable'); }
       });
