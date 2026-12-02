@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 pub mod builder;
+pub mod channels;
 pub mod cli;
 pub mod container;
 pub mod crypto;

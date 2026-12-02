@@ -303,6 +303,8 @@ impl PackageManifest {
                 return Err(invalid("capability parameters are too large"));
             }
         }
+        // Declared widget data channels (Phase 2a): the same rules the host enforces.
+        super::channels::parse_channels(&self.capabilities)?;
         Ok(())
     }
 }

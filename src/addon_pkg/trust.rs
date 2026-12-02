@@ -243,6 +243,49 @@ impl TrustStore {
         self.revocations.revoked_key_ids.contains(id)
     }
 
+    /// Re-check an *installed* package against the current trust store without
+    /// reading its files: the manifest signature must still verify under a key that
+    /// is trusted and not revoked, and neither the version, the package digest nor
+    /// the hard version floor may be revoked.  (The key validity window is not
+    /// re-applied, as for rollback: an expired key does not retroactively unseat
+    /// an installed package; revocation does.)  Used before a widget is served.
+    pub fn check_installed(
+        &self,
+        id: &str,
+        version: &str,
+        package_sha256: &str,
+        manifest_bytes: &[u8],
+        sig_bytes: &[u8],
+    ) -> PkgResult<String> {
+        let envelope: SignatureEnvelope =
+            serde_json::from_slice(sig_bytes).map_err(|_| reject("bad_signature", "signature file is malformed"))?;
+        if envelope.alg != ALG {
+            return Err(reject("bad_signature", "unsupported signature algorithm"));
+        }
+        let key = self
+            .key(&envelope.key_id)
+            .ok_or_else(|| reject("unknown_key", "package is signed by a key that is not trusted"))?;
+        if self.is_key_revoked(&key.id) {
+            return Err(reject("revoked_key", "signing key has been revoked"));
+        }
+        let signature = crypto::b64_decode(&envelope.sig).map_err(|_| reject("bad_signature", "signature is malformed"))?;
+        if !crypto::verify(&key.public_key_bytes()?, manifest_bytes, &signature) {
+            return Err(reject("bad_signature", "signature verification failed"));
+        }
+        if self.revocations.revoked_versions.contains(&(id.to_string(), version.to_string())) {
+            return Err(reject("revoked_version", "this add-on version has been revoked"));
+        }
+        if self.revocations.revoked_package_sha256.contains(package_sha256) {
+            return Err(reject("revoked_package", "this package has been revoked"));
+        }
+        if let Some(hard_floor) = self.revocations.min_versions.get(id) {
+            if Version::parse(version)? < Version::parse(hard_floor)? {
+                return Err(reject("below_revocation_floor", "version is below the minimum allowed by the revocation list"));
+            }
+        }
+        Ok(key.id.clone())
+    }
+
     /// Install a revocation list after verifying its signature.  The signer must
     /// be a trusted, unrevoked key with `can_sign_revocations` and a valid window.
     pub fn apply_revocations(&mut self, doc_bytes: &[u8], sig_bytes: &[u8], now: DateTime<Utc>) -> PkgResult<()> {
