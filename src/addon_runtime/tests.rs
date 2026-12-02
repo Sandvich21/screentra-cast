@@ -255,9 +255,15 @@ fn csp_and_permissions_policy_close_every_escape_hatch() {
     assert_eq!(directives["img-src"], "'self' data:");
     assert!(!WIDGET_CSP.contains("unsafe-eval") && !WIDGET_CSP.contains("*") && !WIDGET_CSP.contains("http"));
     let policy = permissions_policy();
-    for feature in ["camera", "microphone", "geolocation", "display-capture", "usb", "serial", "hid", "bluetooth", "payment", "clipboard-read", "fullscreen"] {
+    for feature in ["camera", "microphone", "geolocation", "display-capture", "usb", "serial", "hid", "payment", "clipboard-read", "fullscreen"] {
         assert!(policy.contains(&format!("{feature}=()")), "{feature} must be denied");
     }
+    // Names Chromium does not recognise were removed (they only produced "Unrecognized feature" console noise).
+    for unknown in ["ambient-light-sensor", "battery", "bluetooth", "document-domain", "web-share"] {
+        assert!(!policy.contains(unknown), "{unknown} is not a recognised Permissions-Policy feature");
+    }
+    assert_eq!(policy.split(", ").count(), 25, "every remaining feature is denied exactly once");
+    assert!(policy.split(", ").all(|d| d.ends_with("=()")));
     assert!(!policy.contains("=(self)") && !policy.contains("*"));
 }
 

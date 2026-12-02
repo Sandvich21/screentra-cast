@@ -273,12 +273,16 @@ style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; m
 connect-src 'none'; frame-src 'none'; child-src 'none'; worker-src 'none'; object-src 'none'; \
 manifest-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
+/// Every feature name Chromium's Permissions-Policy parser recognises and that gives a frame some power.  Names the
+/// browser does not know (ambient-light-sensor, battery, bluetooth, document-domain, web-share) were removed: Chrome
+/// logs "Unrecognized feature" for each and ignores them, so they protected nothing.  (A sandboxed opaque-origin
+/// frame cannot set `document.domain` anyway; Web Bluetooth/Share need a permission prompt that `allow=""` and the
+/// absence of `allow-same-origin`/user activation already block.)
 const DENIED_FEATURES: &[&str] = &[
-    "accelerometer", "ambient-light-sensor", "autoplay", "battery", "bluetooth", "camera", "clipboard-read",
-    "clipboard-write", "display-capture", "document-domain", "encrypted-media", "fullscreen", "gamepad",
-    "geolocation", "gyroscope", "hid", "idle-detection", "local-fonts", "magnetometer", "microphone", "midi",
-    "payment", "picture-in-picture", "publickey-credentials-get", "screen-wake-lock", "serial", "sync-xhr",
-    "usb", "web-share", "xr-spatial-tracking",
+    "accelerometer", "autoplay", "camera", "clipboard-read", "clipboard-write", "display-capture", "encrypted-media",
+    "fullscreen", "gamepad", "geolocation", "gyroscope", "hid", "idle-detection", "local-fonts", "magnetometer",
+    "microphone", "midi", "payment", "picture-in-picture", "publickey-credentials-get", "screen-wake-lock", "serial",
+    "sync-xhr", "usb", "xr-spatial-tracking",
 ];
 
 /// `Permissions-Policy`: every powerful feature denied.  Camera, microphone and
