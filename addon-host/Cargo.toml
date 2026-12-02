@@ -1,0 +1,42 @@
+# Sandboxed WASM provider host for Screentra Cast add-ons (Phase 2b).
+#
+# This is deliberately NOT part of the main server's package or lockfile: the
+# WASM runtime is only ever linked into this helper binary, which the server
+# spawns as a separate, resource-limited process.  The `[workspace]` table below
+# makes this directory its own workspace root so the server's offline build never
+# needs this crate's dependencies.  Build it with
+#   cargo build --release --manifest-path addon-host/Cargo.toml
+[package]
+name = "screentra-addon-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Runs signed add-on WASM providers (wasmi) behind a length-prefixed JSON protocol on stdio"
+
+[workspace]
+
+[[bin]]
+name = "screentra-addon-host"
+path = "src/main.rs"
+
+[dependencies]
+# Pure-Rust interpreter: no JIT, no executable memory, no WASI.  SIMD/memory64 stay off.
+# `portable-dispatch` is REQUIRED: the default tail-call dispatch grows the NATIVE stack per executed
+# instruction when the compiler does not eliminate the tail calls (see the stack regression test).
+wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate", "portable-dispatch"] }
+serde_json = "1"
+libc = "0.2"
+
+[dev-dependencies]
+wat = "1"
+
+[profile.dev]
+# The engine is an interpreter; debug builds make the fuel/timeout tests crawl.
+opt-level = 2
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
