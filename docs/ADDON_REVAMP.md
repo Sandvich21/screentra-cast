@@ -281,7 +281,8 @@ regression test.
 
 **Slim core.** The runtime is **not linked into the server**. It is a separate package, `addon-host/`, with its own
 lockfile and an empty `[workspace]` table, producing the binary `screentra-addon-host`. The main crate's
-`Cargo.lock`, dependency list, build time and the 27.8 MB release binary are unchanged. The wire protocol file
+`Cargo.lock` and dependency list are unchanged; its release binary went from 27,805,336 bytes (Phase 1) to 28,218,512 bytes
+(+0.41 MB, +1.5%), and that delta is *all* server-side 2a+2b code (gateway, fetcher, supervisor, bus), none of it WASM runtime. The wire protocol file
 (`addon-host/src/protocol.rs`) is shared by `#[path]` include so server and helper cannot drift. The wasm crates are
 not in the box's offline cargo cache, but crates.io is reachable: the helper builds with network access (separate
 `CARGO_HOME`); `cargo vendor` is the offline option if the owner wants a fully hermetic build.
