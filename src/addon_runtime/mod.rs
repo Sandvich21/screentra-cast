@@ -19,6 +19,7 @@ pub mod http;
 pub mod limits;
 pub mod net;
 pub mod provider;
+pub mod scheduler;
 pub mod secrets;
 
 #[cfg(test)]

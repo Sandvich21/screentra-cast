@@ -98,6 +98,11 @@ impl AddonLoader {
         AddonLoader { store, trust }
     }
 
+    /// Ids of every installed v2 add-on (cheap directory listing; callers still `load_active` each one).
+    pub fn installed_ids(&self) -> Vec<String> {
+        self.store.list().map(|states| states.into_iter().map(|s| s.id).collect()).unwrap_or_default()
+    }
+
     /// Run every activation check.  `404` unknown, `410` known but not active
     /// (disabled, revoked, no grant), `403` grant does not cover this package,
     /// `500` integrity failure, `503` trust store unavailable.
@@ -212,7 +217,7 @@ impl ActiveAddon {
                 }),
                 ChannelDecl::Provider(p) => serde_json::json!({
                     "name": p.name, "type": "provider", "params": p.params.keys().collect::<Vec<_>>(),
-                    "cache_s": p.cache_s, "min_interval_s": p.min_interval_s,
+                    "cache_s": p.cache_s, "min_interval_s": p.min_interval_s, "schedule_s": p.schedule_s,
                     "granted": self.grant.capabilities.iter().any(|g| g == c.required_capability()),
                 }),
                 ChannelDecl::Internal(i) => serde_json::json!({

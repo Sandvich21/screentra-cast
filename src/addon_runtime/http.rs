@@ -39,6 +39,36 @@ impl Runtime {
         self.gateway.loader()
     }
 
+    /// Start the periodic sweep + scheduler task when providers are on (needs a tokio runtime; otherwise a no-op).
+    pub fn start_background(self: Arc<Self>) {
+        if self.gateway.provider_host().is_none() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
+        let weak = Arc::downgrade(&self);
+        drop(self);
+        handle.spawn(async move {
+            let scheduler = super::scheduler::Scheduler::default();
+            loop {
+                tokio::time::sleep(super::scheduler::TICK).await;
+                let Some(rt) = weak.upgrade() else { return };
+                if rt.killed() {
+                    rt.stop_all().await;
+                    continue;
+                }
+                rt.enforce(Utc::now()).await;
+                scheduler.tick(&rt.gateway, Utc::now(), Instant::now()).await;
+            }
+        });
+    }
+
+    /// Kill switch reached: stop everything that runs.
+    pub async fn stop_all(&self) {
+        if let Some(host) = self.gateway.provider_host() {
+            host.stop_all().await;
+        }
+    }
+
     /// Stop everything this runtime runs for one add-on (provider helpers; service components too once supervised).
     /// Called by the admin disable / remove / approval-revoke handlers so a change takes effect at once rather than
     /// at the next sweep.  Cheap and a no-op when nothing runs.
@@ -102,7 +132,9 @@ pub fn global() -> Option<&'static Arc<Runtime>> {
                 }
             }
             log::info!("add-on widget runtime enabled ({ENV_WIDGETS})");
-            Some(Arc::new(Runtime::new(gateway, kill_file_path())))
+            let runtime = Arc::new(Runtime::new(gateway, kill_file_path()));
+            runtime.clone().start_background();
+            Some(runtime)
         })
         .as_ref()
 }

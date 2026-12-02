@@ -306,6 +306,17 @@ impl ProviderHost {
         reaped
     }
 
+    /// Kill every helper (global kill switch).
+    pub async fn stop_all(&self) {
+        let slots: Vec<Arc<Slot>> = self.slots.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();
+        for slot in slots {
+            let mut st = slot.state.lock().await;
+            if let Some(mut h) = st.helper.take() {
+                kill(&mut h, &self.live).await;
+            }
+        }
+    }
+
     /// Kill the helpers of one add-on (admin disable / revoke should call this; idle exit covers the rest).
     pub async fn stop_addon(&self, addon_id: &str) {
         let slots: Vec<Arc<Slot>> =

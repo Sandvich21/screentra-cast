@@ -132,6 +132,9 @@ pub struct ProviderChannel {
     pub params: BTreeMap<String, ParamSpec>,
     pub cache_s: u64,
     pub min_interval_s: u64,
+    /// Run the provider on this period without anyone asking (30 s–24 h), so a publisher keeps its published
+    /// channels fresh.  Only for channels that need no parameters.
+    pub schedule_s: Option<u64>,
 }
 
 /// A channel the add-on may publish to; `allow` names the add-ons that may read it.
@@ -230,6 +233,8 @@ struct RawChannel {
     channel: Option<String>,
     #[serde(default)]
     component: Option<String>,
+    #[serde(default)]
+    schedule_s: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -483,8 +488,8 @@ fn parse_secret(raw: RawSecret, template_tail: &str) -> Result<SecretUse, String
 }
 
 fn parse_http_channel(raw: RawChannel) -> Result<HttpChannel, String> {
-    if raw.provider.is_some() || raw.channel.is_some() || raw.component.is_some() {
-        return Err("network_egress channels cannot name a provider".into());
+    if raw.provider.is_some() || raw.channel.is_some() || raw.component.is_some() || raw.schedule_s.is_some() {
+        return Err("network_egress channels cannot name a provider or a schedule".into());
     }
     let url = raw.url.ok_or_else(|| "channel needs a url".to_string())?;
     if raw.method.as_deref().is_some_and(|m| m != "GET") {
@@ -571,6 +576,7 @@ fn parse_internal_channel(raw: RawChannel) -> Result<InternalChannel, String> {
         || raw.content_types.is_some()
         || raw.redirects.is_some()
         || raw.component.is_some()
+        || raw.schedule_s.is_some()
     {
         return Err("host_api_read channels only name a provider and a channel".into());
     }
@@ -612,7 +618,17 @@ fn parse_provider_channel(raw: RawChannel) -> Result<ProviderChannel, String> {
     if min_interval_s > 3600 {
         return Err("min_interval_s must be at most 3600".into());
     }
-    Ok(ProviderChannel { name: raw.name, component, params, cache_s, min_interval_s })
+    let schedule_s = match raw.schedule_s {
+        None => None,
+        Some(s) if !(30..=86_400).contains(&s) => return Err("schedule_s must be 30-86400".into()),
+        Some(s) => {
+            if check_param_values(&params, &BTreeMap::new()).is_err() {
+                return Err("a scheduled channel cannot have required parameters without defaults".into());
+            }
+            Some(s)
+        }
+    };
+    Ok(ProviderChannel { name: raw.name, component, params, cache_s, min_interval_s, schedule_s })
 }
 
 /// Parse the channels an add-on may publish to (`events_publish`).  Pure; called from manifest validation.

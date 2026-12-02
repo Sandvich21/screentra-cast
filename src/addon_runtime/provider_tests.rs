@@ -184,6 +184,10 @@ fn provider_and_publish_declarations_parse_and_hostile_ones_are_rejected() {
             "params": { "city": { "type": "string", "max_len": 20 } }, "cache_s": 10 }] },
         { "kind": "events_publish", "channels": [{ "name": "latest", "allow": ["acme.reader"], "max_bytes": 1024 }] }
     ]));
+    let scheduled = caps(json!([{ "kind": "widget_provide", "channels": [
+        { "name": "a", "component": "q", "schedule_s": 60 },
+        { "name": "b", "component": "q", "schedule_s": 300, "params": { "unit": { "type": "enum", "values": ["c", "f"], "default": "c", "required": false } } }] }]));
+    assert!(matches!(&parse_channels(&scheduled).unwrap()[0], ChannelDecl::Provider(p) if p.schedule_s == Some(60)));
     let channels = parse_channels(&ok).unwrap();
     assert!(matches!(&channels[0], ChannelDecl::Provider(p) if p.component == "quote" && p.cache_s == 10));
     assert_eq!(channels[0].required_capability(), "widget_provide");
@@ -199,6 +203,11 @@ fn provider_and_publish_declarations_parse_and_hostile_ones_are_rejected() {
         json!([{ "kind": "widget_provide", "channels": [{ "name": "a", "component": "q", "cache_s": 0 }] }]),
         json!([{ "kind": "network_egress", "channels": [{ "name": "a", "component": "q", "url": "https://x.example.com/" }] }]),
         json!([{ "kind": "host_api_read", "channels": [{ "name": "a", "provider": "acme.x", "channel": "y", "component": "q" }] }]),
+        json!([{ "kind": "widget_provide", "channels": [{ "name": "a", "component": "q", "schedule_s": 5 }] }]),
+        json!([{ "kind": "widget_provide", "channels": [{ "name": "a", "component": "q", "schedule_s": 999999 }] }]),
+        json!([{ "kind": "widget_provide", "channels": [{ "name": "a", "component": "q", "schedule_s": 60,
+            "params": { "city": { "type": "string" } } }] }]),
+        json!([{ "kind": "network_egress", "channels": [{ "name": "a", "url": "https://x.example.com/", "schedule_s": 60 }] }]),
         json!([{ "kind": "events_publish", "channels": [{ "name": "a", "allow": [] }] }]),
         json!([{ "kind": "events_publish", "channels": [{ "name": "a", "allow": ["*"] }] }]),
         json!([{ "kind": "events_publish", "channels": [{ "name": "a", "allow": ["acme.x"], "max_bytes": 99999999 }] }]),
@@ -692,4 +701,47 @@ async fn e2e_providers_need_the_explicit_approval_and_losing_it_stops_them_at_on
     assert_eq!(host.live_helpers(), 0);
     // The sweep also stops helpers of a disabled add-on and of an old digest.
     rt.stop_addon(PROVIDER_ID).await;
+}
+
+fn scheduled_provider_manifest(period: u64) -> PackageManifest {
+    let mut m = serde_json::to_value(provider_manifest(PROVIDER_ID, "1.0.0", &[READER_ID], 0)).unwrap();
+    for cap in m["capabilities"].as_array_mut().unwrap() {
+        if cap["kind"] == "widget_provide" {
+            cap["channels"][0]["schedule_s"] = json!(period);
+        }
+    }
+    serde_json::from_value(m).unwrap()
+}
+
+#[tokio::test]
+async fn e2e_scheduler_runs_approved_scheduled_providers_on_their_period_only() {
+    let bin = need_helper!();
+    let w = pw(Some(real_config(bin)), gcfg());
+    w.install(scheduled_provider_manifest(30), BTreeMap::from([("wasm/provider.wasm".to_string(), fixture_wasm())]));
+    w.install_reader();
+    let sched = super::super::scheduler::Scheduler::default();
+    let t0 = Instant::now();
+    // Not approved yet: the scheduler must not run package code.
+    assert_eq!(sched.tick(&w.gateway, now(), t0).await, Default::default());
+    assert_eq!(w.host.as_ref().unwrap().live_helpers(), 0);
+    w.approve(PROVIDER_ID);
+    w.quote_ok();
+    let r = sched.tick(&w.gateway, now(), t0).await;
+    assert_eq!(r.called, vec![format!("{PROVIDER_ID}/summary")]);
+    assert!(r.failed.is_empty(), "{r:?}");
+    // The publication reached the bus without any widget asking: the reader sees it.
+    assert_eq!(w.ask(READER_ID, "quotes", t0).await.unwrap().payload, json!({ "seen": 1 }));
+    // Same period: nothing; after the period: again.
+    assert!(sched.tick(&w.gateway, now(), t0 + Duration::from_secs(29)).await.called.is_empty());
+    w.quote_ok();
+    assert_eq!(sched.tick(&w.gateway, now(), t0 + Duration::from_secs(31)).await.called.len(), 1);
+    // Losing the approval stops it again; a failing upstream is reported, not retried early.
+    w.store.set_approval(PROVIDER_ID, "providers", false, "test-admin", now()).map_err(|f| f.error).unwrap();
+    assert!(sched.tick(&w.gateway, now(), t0 + Duration::from_secs(100)).await.called.is_empty());
+    // Without a provider host nothing is scheduled at all.
+    let none = pw(None, gcfg());
+    none.install(scheduled_provider_manifest(30), BTreeMap::from([("wasm/provider.wasm".to_string(), fixture_wasm())]));
+    none.approve(PROVIDER_ID);
+    assert!(sched.tick(&none.gateway, now(), t0).await.called.is_empty());
+    w.host.as_ref().unwrap().stop_addon(PROVIDER_ID).await;
 }
