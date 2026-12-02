@@ -1252,6 +1252,18 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             post(revoke_addon_execution_target),
         )
         .route("/api/addons/widget-types", get(list_addon_widget_types))
+        // v2 add-on packages (Phase 1). `_v2` cannot be an add-on id, so these
+        // routes never shadow the v1 `/api/addons/{id}/...` routes.
+        .route("/api/addons/_v2", get(addon_v2::list_v2))
+        .route("/api/addons/_v2/trust", get(addon_v2::trust_v2))
+        .route(
+            "/api/addons/_v2/package",
+            post(addon_v2::upload_v2).layer(DefaultBodyLimit::max(addon_v2::UPLOAD_BODY_LIMIT)),
+        )
+        .route("/api/addons/_v2/{id}/enable", post(addon_v2::enable_v2))
+        .route("/api/addons/_v2/{id}/disable", post(addon_v2::disable_v2))
+        .route("/api/addons/_v2/{id}/rollback", post(addon_v2::rollback_v2))
+        .route("/api/addons/_v2/{id}", delete(addon_v2::remove_v2))
         .route(
             "/api/addons/package",
             post(upload_addon_package)
@@ -2293,6 +2305,23 @@ async fn audit_trusted_service_stage_event(
         })
 }
 
+/// Best-effort audit for add-on state changes that already happened: a failed
+/// audit write is logged but never turns a completed action into an error.
+async fn audit_addon_event(
+    state: &RuntimeState,
+    principal: &crate::middleware::AuthenticatedPrincipal,
+    event_type: &str,
+    target: &str,
+    outcome: &str,
+    detail: &str,
+) {
+    if let Err(error) =
+        audit_trusted_service_stage_event(state, principal, event_type, target, outcome, Some(detail)).await
+    {
+        log::error!("addon audit persistence failed for {event_type}: {error}");
+    }
+}
+
 async fn get_addon_data_channel(
     Path((addon_id, channel)): Path<(String, String)>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
@@ -2652,15 +2681,19 @@ async fn trusted_service_unavailable(
 }
 
 async fn upload_addon_package(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     multipart: Multipart,
 ) -> Result<(StatusCode, AxumJson<AddonRecord>), (StatusCode, String)> {
-    upload_addon_package_with_mode(multipart, false).await
+    upload_addon_package_with_mode(&state, &principal, multipart, false).await
 }
 
 async fn update_addon_package(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     multipart: Multipart,
 ) -> Result<(StatusCode, AxumJson<AddonRecord>), (StatusCode, String)> {
-    upload_addon_package_with_mode(multipart, true).await
+    upload_addon_package_with_mode(&state, &principal, multipart, true).await
 }
 
 async fn rollback_addon_handler(
@@ -2744,6 +2777,8 @@ async fn rollback_signed_client_package_handler(
 }
 
 async fn upload_addon_package_with_mode(
+    state: &RuntimeState,
+    principal: &crate::middleware::AuthenticatedPrincipal,
     mut multipart: Multipart,
     update: bool,
 ) -> Result<(StatusCode, AxumJson<AddonRecord>), (StatusCode, String)> {
@@ -2797,27 +2832,54 @@ async fn upload_addon_package_with_mode(
         crate::addons::install_signed_client_package(&package_path)
     };
     let _ = fs::remove_file(&package_path);
-    result
-        .map(|record| {
+    let event_type = if update { "addon.update" } else { "addon.install" };
+    match result {
+        Ok(record) => {
+            let detail = format!("kind=signed_client_package version={}", record.manifest.version);
+            audit_addon_event(state, principal, event_type, &record.manifest.id, "success", &detail).await;
             let status = if update {
                 StatusCode::OK
             } else {
                 StatusCode::CREATED
             };
-            (status, AxumJson(record))
-        })
-        .map_err(addon_error_response)
+            Ok((status, AxumJson(record)))
+        }
+        Err(error) => {
+            audit_addon_event(
+                state,
+                principal,
+                event_type,
+                "unknown",
+                "failure",
+                "kind=signed_client_package rejected",
+            )
+            .await;
+            Err(addon_error_response(error))
+        }
+    }
 }
 
 async fn install_addon(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     Json(manifest): Json<AddonManifest>,
 ) -> Result<(StatusCode, AxumJson<AddonRecord>), (StatusCode, String)> {
-    crate::addons::install(manifest)
-        .map(|record| (StatusCode::CREATED, AxumJson(record)))
-        .map_err(addon_error_response)
+    let (id, version) = (manifest.id.clone(), manifest.version.clone());
+    match crate::addons::install(manifest) {
+        Ok(record) => {
+            audit_addon_event(&state, &principal, "addon.install", &id, "success", &format!("kind=declarative version={version}")).await;
+            Ok((StatusCode::CREATED, AxumJson(record)))
+        }
+        Err(error) => {
+            audit_addon_event(&state, &principal, "addon.install", &id, "failure", "kind=declarative rejected").await;
+            Err(addon_error_response(error))
+        }
+    }
 }
 
 async fn update_addon(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     Path(id): Path<String>,
     Json(manifest): Json<AddonManifest>,
 ) -> Result<AxumJson<AddonRecord>, (StatusCode, String)> {
@@ -2827,29 +2889,58 @@ async fn update_addon(
             "Addon path ID must match manifest ID".to_string(),
         ));
     }
-    crate::addons::update(manifest)
-        .map(AxumJson)
-        .map_err(addon_error_response)
+    let version = manifest.version.clone();
+    match crate::addons::update(manifest) {
+        Ok(record) => {
+            audit_addon_event(&state, &principal, "addon.update", &id, "success", &format!("kind=declarative version={version}")).await;
+            Ok(AxumJson(record))
+        }
+        Err(error) => {
+            audit_addon_event(&state, &principal, "addon.update", &id, "failure", "kind=declarative rejected").await;
+            Err(addon_error_response(error))
+        }
+    }
+}
+
+async fn set_addon_enabled_audited(
+    state: &RuntimeState,
+    principal: &crate::middleware::AuthenticatedPrincipal,
+    id: &str,
+    enabled: bool,
+) -> Result<AxumJson<AddonRecord>, (StatusCode, String)> {
+    let event_type = if enabled { "addon.enable" } else { "addon.disable" };
+    match crate::addons::set_enabled(id, enabled) {
+        Ok(record) => {
+            audit_addon_event(state, principal, event_type, id, "success", &format!("version={}", record.manifest.version)).await;
+            Ok(AxumJson(record))
+        }
+        Err(error) => {
+            audit_addon_event(state, principal, event_type, id, "failure", "rejected").await;
+            Err(addon_error_response(error))
+        }
+    }
 }
 
 async fn enable_addon(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<AddonRecord>, (StatusCode, String)> {
-    crate::addons::set_enabled(&id, true)
-        .map(AxumJson)
-        .map_err(addon_error_response)
+    set_addon_enabled_audited(&state, &principal, &id, true).await
 }
 
 async fn disable_addon(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<AddonRecord>, (StatusCode, String)> {
-    crate::addons::set_enabled(&id, false)
-        .map(AxumJson)
-        .map_err(addon_error_response)
+    set_addon_enabled_audited(&state, &principal, &id, false).await
 }
 
 async fn delete_addon(
     State(storage): State<AddonStorageRepository>,
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let deleted_storage = storage.delete_namespace(&id).await.map_err(|error| {
@@ -2860,8 +2951,12 @@ async fn delete_addon(
         log::error!("legacy trusted service data cleanup failed before addon removal: {error}");
         internal_server_error()
     })?;
-    crate::addons::remove(&id).map_err(addon_error_response)?;
+    if let Err(error) = crate::addons::remove(&id) {
+        audit_addon_event(&state, &principal, "addon.remove", &id, "failure", "rejected").await;
+        return Err(addon_error_response(error));
+    }
     log::info!("removed addon id={} storage_rows={deleted_storage}", id);
+    audit_addon_event(&state, &principal, "addon.remove", &id, "success", &format!("storage_rows={deleted_storage}")).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -10543,6 +10638,8 @@ fn reverse_name(ip: &str) -> Option<String> {
     }
 }
 
+mod addon_v2;
+
 #[cfg(test)]
 mod characterization;
 
@@ -12326,6 +12423,7 @@ mod signed_client_package_http_tests {
             .list_audit_events(10)
             .await
             .expect("read rollback audit row");
+        let events: Vec<_> = events.into_iter().filter(|e| e.event_type.ends_with("rollback")).collect();
         assert_eq!(events.len(), 1);
         let event = &events[0];
         assert_eq!(event.actor.as_deref(), Some("test-user"));
@@ -12439,6 +12537,7 @@ mod signed_client_package_http_tests {
             .list_audit_events(10)
             .await
             .expect("read signed rollback failure audit row");
+        let events: Vec<_> = events.into_iter().filter(|e| e.event_type.ends_with("rollback")).collect();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, "signed_client_package_rollback");
         assert_eq!(events[0].outcome, "failure");
@@ -12453,6 +12552,7 @@ mod signed_client_package_http_tests {
             .list_audit_events(10)
             .await
             .expect("read missing signed rollback failure audit row");
+        let events: Vec<_> = events.into_iter().filter(|e| e.event_type.ends_with("rollback")).collect();
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].event_type, "signed_client_package_rollback");
         assert_eq!(events[1].outcome, "failure");
@@ -12563,6 +12663,7 @@ mod signed_client_package_http_tests {
             .list_audit_events(10)
             .await
             .expect("read addon rollback audit row");
+        let events: Vec<_> = events.into_iter().filter(|e| e.event_type.ends_with("rollback")).collect();
         if let Some(value) = old_data_dir {
             unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
         } else {
@@ -12632,6 +12733,7 @@ mod signed_client_package_http_tests {
             .list_audit_events(10)
             .await
             .expect("read addon rollback failure audit row");
+        let events: Vec<_> = events.into_iter().filter(|e| e.event_type.ends_with("rollback")).collect();
         let current = crate::addons::list()
             .expect("list addon after rejected rollback")
             .into_iter()
@@ -12662,10 +12764,7 @@ mod signed_client_package_http_tests {
         let (fixture, private_key) = setup_fixture();
         let old_payload = b"window.ScreentraAddon = { version: '0.1.0' };\\n";
         let new_payload = b"window.ScreentraAddon = { version: '0.2.0' };\\n";
-        let app = Router::new().route(
-            "/api/addons/package",
-            post(upload_addon_package).put(update_addon_package),
-        );
+        let app = rollback_app("admin");
 
         let install = package(&fixture.root, &private_key, "example.weather", "0.1.0", old_payload, old_payload);
         let (status, body) = send(&app, "POST", &install).await;
@@ -12997,7 +13096,15 @@ mod audit_validation_tests {
         let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open storage database"));
         db.set_addon_storage(&addon_id, "settings", "{\"enabled\":true}", "2026-10-15T00:00:00Z")
             .expect("seed addon storage");
-        let removed = delete_addon(State(AddonStorageRepository::Sqlite(db.clone())), Path(addon_id.clone()))
+        let removed = delete_addon(
+            State(AddonStorageRepository::Sqlite(db.clone())),
+            State(RuntimeState::sqlite(db.clone())),
+            Extension(crate::middleware::AuthenticatedPrincipal {
+                username: "test-user".to_string(),
+                role: "admin".to_string(),
+            }),
+            Path(addon_id.clone()),
+        )
             .await
             .expect("addon removal should succeed");
         assert_eq!(removed, StatusCode::NO_CONTENT);
