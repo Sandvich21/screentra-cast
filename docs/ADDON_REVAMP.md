@@ -248,3 +248,94 @@ grant state — no hosts, no secret slots; authenticated).
 * Server-signed grant bundles and per-client scoping; per-client credentials for the gateway; the player.js hook
   for the cached player path; dashboard editor integration/preview page; secrets admin write API; step-up
   approval for high-risk packages; a `mountAll` placeholder scanner.
+
+## Phase 2b (branch `addon-revamp/phase2b`): WASM provider host
+
+Default **OFF**, behind a second flag: `SCREENTRA_CAST_ADDON_PROVIDERS=1` (it also needs
+`SCREENTRA_CAST_ADDON_WIDGETS=1`, because providers are reached through the widget data gateway). With the flag
+off nothing is spawned, no helper binary is looked for, and a `widget_provide` channel answers 501
+`providers_disabled`. The helper binary path is `SCREENTRA_CAST_ADDON_HOST_BIN` (default: `screentra-addon-host`
+next to the server executable).
+
+### Design check (done before any provider code)
+**Runtime choice: [wasmi](https://github.com/wasmi-labs/wasmi) 2.0.x (pure-Rust interpreter), not wasmtime.**
+
+| | wasmi 2.0.5 | wasmtime 51 (cranelift) |
+|---|---|---|
+| Execution | interpreter, no generated machine code | JIT: needs W^X executable memory, a much larger attack surface in the runtime itself |
+| Fuel metering | built in (`consume_fuel`, deterministic) | built in, plus epoch interruption |
+| Memory/table/instance limits | `StoreLimits` (`ResourceLimiter`) | same |
+| Wall-clock interruption | not needed in the engine: the helper is a process, the supervisor kills it | epoch interruption |
+| Ambient authority | none (WASI is simply not linked; the only imports are ours) | none unless WASI linked |
+| Dependency closure of the helper | **15 normal crates** | ≈190 crates (≈56 even without the compiler) |
+| Release binary (LTO, `opt-level=z`, strip, abort) | **1.2 MB** | several MB (estimate from crate count; not built) |
+| Cold release build on the 2-core VM | **27 s** (measured) | minutes (estimate) |
+| Speed | 10–50× slower than a JIT — irrelevant for "fetch JSON, reshape, publish" providers capped at 20 M instructions | faster |
+
+Speed is not a goal for providers (they glue data; heavy media work is the 2c process tier), and the strongest
+property we can buy cheaply is "no JIT in a process that handles hostile code". Security record of both is good;
+wasmi's smaller trusted code base and no-JIT design won. One finding to keep: wasmi's default *tail-call dispatch*
+uses native stack per executed instruction and blew a 6 MiB thread stack on a plain infinite loop under fuel
+metering — the helper builds wasmi with the `portable-dispatch` feature (default features off) and has a
+regression test.
+
+**Slim core.** The runtime is **not linked into the server**. It is a separate package, `addon-host/`, with its own
+lockfile and an empty `[workspace]` table, producing the binary `screentra-addon-host`. The main crate's
+`Cargo.lock`, dependency list, build time and the 27.8 MB release binary are unchanged. The wire protocol file
+(`addon-host/src/protocol.rs`) is shared by `#[path]` include so server and helper cannot drift. The wasm crates are
+not in the box's offline cargo cache, but crates.io is reachable: the helper builds with network access (separate
+`CARGO_HOME`); `cargo vendor` is the offline option if the owner wants a fully hermetic build.
+
+**Process model (the owner's earlier decision: "WASM providers in a sandboxed helper").** One helper process per
+(add-on, package digest, component), spawned on demand with a cleared environment, working directory `/` and only
+stdin/stdout (length-prefixed frames, JSON ≤1 MiB, module bytes ≤8 MiB). The helper confines *itself* before it
+reads anything: closes every inherited descriptor, `PR_SET_NO_NEW_PRIVS`, non-dumpable, `unshare(CLONE_NEWUSER |
+CLONE_NEWNET)` then drops every capability (an empty network namespace: no interface, not even loopback to the
+host), and rlimits `AS` (768 MiB), `CPU` (300 s), `NOFILE` (16), `NPROC` 0, `FSIZE`/`CORE`/`MEMLOCK` 0. The
+server then **re-reads `/proc/<pid>/limits`** and refuses a helper whose kernel-reported limits differ from what
+it asked for. Unprivileged user namespaces work for the service user on the VM; where they do not, the helper
+runs without a private netns (logged; `require_netns` makes it fatal). **seccomp is not applied**: no crate for
+it is in the dependency tree and the brief forbids adding one for this; documented as residual risk 2 below.
+
+### Provider ABI v1 (`screentra_host_v1`)
+The module exports `memory`, `abi_version() -> 1`, `alloc(len) -> ptr`, optional `reset()`, and
+`provide(ptr, len) -> i64` (packed `ptr << 32 | len`; request and response are JSON in linear memory). Imports are
+limited to module `screentra_host_v1`: `host_log(level, ptr, len)`, `host_now() -> i64` (whole seconds only — no
+high-resolution clock), `host_fetch(ptr, len) -> i64`, `host_publish(ptr, len) -> i64`. Anything else imported
+(WASI, `env`, unknown names) fails the load; start functions are disabled; no filesystem, environment, randomness
+or sockets exist. Limits per call: fuel 20 M (reset every call), memory 16 MiB (`StoreLimits`), stack 256 KiB /
+recursion 512, ≤4 fetches, ≤4 publishes, ≤16 log lines, response ≤256 KiB (helper clamps: memory ≤64 MiB, fuel
+≤500 M, response ≤1 MiB, whatever the server asks).
+
+* `host_fetch({channel, params})` is answered **by the server, through the existing 2a gateway path** for a
+  `network_egress` channel *of the same package*: declaration + grant checked, parameters validated, SSRF-safe
+  pinned fetch, byte/time/interval/content-type limits, secrets injected host-side and scrubbed from the body. A
+  provider can therefore reach exactly the hosts its signed manifest declared and the admin granted — nothing else.
+* `host_publish({channel, value})` writes to the in-memory bus (below), only for `events_publish` channels the
+  package declared and was granted.
+
+### Manifest additions (parsed at pack/install time, like 2a channels)
+* component `{"type":"provider","id":"quote","entry":"wasm/provider.wasm"}` (entry must be a listed `.wasm`);
+* capability `widget_provide`: `channels:[{name, component, params, cache_s, min_interval_s}]` — a data channel
+  answered by the named provider component of the *same* package (new `provider` channel kind in the gateway);
+* capability `events_publish`: `channels:[{name, max_bytes, min_interval_s, allow:[add-on ids]}]` — what the add-on
+  may publish and which add-ons may read it. There is no wildcard.
+
+### Cross-add-on channels (the 2a `calendar` stub made real, minimally)
+A reader declares `host_api_read` `channels:[{name, provider:<publisher id>, channel}]`. A read succeeds only if
+**both** sides check out *at read time*: reader active + declared + granted `host_api_read`; publisher active (live
+trust re-check as for any load) + granted `events_publish` + declares the channel + lists the reader in `allow`.
+Every refusal on the publisher side is the same `503 publisher_unavailable` so a reader cannot probe what a
+publisher offers others. The store is in-memory last-value only: ≤128 entries, each ≤ the channel's `max_bytes`
+(≤256 KiB), publish interval enforced, and a value is bound to the publisher's manifest digest (an updated package
+never serves its predecessor's data). Nothing is persisted.
+
+### Supervision
+Calls to one provider are serialised. A call's *compute* time (waiting for host answers is not charged) is capped at
+5 s and the whole call at 30 s; on expiry the helper is **killed**. After any failure the helper is discarded; ≥3
+failures (crash, timeout, limit, bad output, bad module, sandbox refusal) in 5 minutes open a circuit breaker for 2
+minutes (`503 provider_disabled`) so a hostile provider cannot make the server respawn it in a loop. Helpers are
+recycled after 1000 calls or 10 minutes, exit on their own after 60 s idle (and on stdin EOF, so a server crash
+leaves no orphans), and at most 4 run at once. Errors reaching the widget are stable codes only
+(`provider_timeout`, `provider_limit`, `provider_bad_output`, `provider_invalid`, `provider_failed`,
+`provider_disabled`, `provider_sandbox_unavailable`, `provider_unavailable`) — no guest text, paths or addresses.
