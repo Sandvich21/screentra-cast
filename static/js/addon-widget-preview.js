@@ -4,6 +4,9 @@
   var Host = window.ScreentraAddonWidgetHost;
   var $ = function (id) { return document.getElementById(id); };
   var mounted = null;
+  var TOKEN_KEY = 'signage.adminToken';   // same key the main app uses, so a login on / also works here
+  var token = null;
+  try { token = localStorage.getItem(TOKEN_KEY); } catch (e) { /* storage blocked */ }
 
   function log(line) {
     var box = $('log');
@@ -12,7 +15,9 @@
   }
 
   function fetchJson(url) {
-    return fetch(url, { credentials: 'same-origin' }).then(function (res) {
+    var headers = {};
+    if (token) headers.Authorization = token.indexOf('Bearer ') === 0 ? token : 'Bearer ' + token;
+    return fetch(url, { credentials: 'same-origin', headers: headers }).then(function (res) {
       return res.text().then(function (text) {
         var json = null;
         try { json = text ? JSON.parse(text) : null; } catch (e) { /* not json */ }
@@ -26,8 +31,13 @@
       method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ username: $('user').value, password: $('pass').value })
     }).then(function (res) {
-      $('loginState').textContent = res.ok ? 'signed in' : 'login failed (' + res.status + ')';
       $('pass').value = '';
+      if (!res.ok) { $('loginState').textContent = 'login failed (' + res.status + ')'; return; }
+      return res.json().then(function (body) {
+        token = body && typeof body.token === 'string' ? body.token : null;   // never logged or displayed
+        try { if (token) localStorage.setItem(TOKEN_KEY, token); } catch (e) { /* storage blocked */ }
+        $('loginState').textContent = token ? 'signed in' : 'login response had no token';
+      });
     });
   });
 
