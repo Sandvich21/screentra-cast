@@ -229,3 +229,80 @@ fn stored_files_are_private_and_match_the_package() {
     }
 }
 
+
+fn provider_template(id: &str, version: &str) -> crate::addon_pkg::manifest::PackageManifest {
+    serde_json::from_value(serde_json::json!({
+        "schema_version": 2, "id": id, "name": "P", "version": version,
+        "components": [{ "type": "provider", "id": "quote", "entry": "wasm/p.wasm" }],
+        "capabilities": [{ "kind": "widget_provide", "channels": [{ "name": "s", "component": "quote" }] }]
+    }))
+    .unwrap()
+}
+
+fn provider_files() -> BTreeMap<String, Vec<u8>> {
+    BTreeMap::from([("wasm/p.wasm".to_string(), b"\0asm\x01\0\0\0".to_vec())])
+}
+
+#[test]
+fn approvals_are_off_by_default_audited_bound_to_the_grant_and_dropped_on_update() {
+    let (key, trust) = first_party();
+    let store = new_store();
+    install(&store, &trust, &archive_with(provider_template("acme.p", "1.0.0"), &provider_files(), &key)).unwrap();
+    let (state, _) = store.set_enabled("acme.p", true, now()).unwrap();
+    let grant = state.current_record().unwrap().grant.clone().unwrap();
+    assert!(grant.approvals.is_empty() && !grant.has_approval("providers"), "enabling does not approve providers");
+
+    // Refusals: unknown approval, nothing to approve, unknown add-on — all audited as failures.
+    for (id, kind, code) in [("acme.p", "everything", "bad_request"), ("acme.p", "services", "not_applicable"), ("acme.none", "providers", "not_found")] {
+        let failure = store.set_approval(id, kind, true, "admin1", now()).unwrap_err();
+        assert_eq!(failure.error.code, code, "{id} {kind}");
+        assert_eq!(failure.events[0].outcome, "failure");
+        assert_eq!(failure.events[0].event_type, "addon.approval.grant");
+    }
+    let (state, events) = store.set_approval("acme.p", "providers", true, "admin1", now()).unwrap();
+    assert!(state.current_record().unwrap().grant.as_ref().unwrap().has_approval("providers"));
+    assert_eq!(events[0].event_type, "addon.approval.grant");
+    assert!(events[0].detail.contains("approval=providers") && events[0].detail.contains("by=admin1") && events[0].detail.contains("changed=true"));
+    // Idempotent, and persisted.
+    let (_, again) = store.set_approval("acme.p", "providers", true, "admin1", now()).unwrap();
+    assert!(again[0].detail.contains("changed=false"));
+    assert!(store.state("acme.p").unwrap().unwrap().current_record().unwrap().grant.as_ref().unwrap().has_approval("providers"));
+
+    // Taking it back is audited too.
+    let (state, events) = store.set_approval("acme.p", "providers", false, "admin2", now()).unwrap();
+    assert!(!state.current_record().unwrap().grant.as_ref().unwrap().has_approval("providers"));
+    assert_eq!(events[0].event_type, "addon.approval.revoke");
+    assert!(events[0].detail.contains("by=admin2") && events[0].detail.contains("changed=true"));
+
+    // An update (even a first-party one with nothing new) gets a fresh grant WITHOUT the approval.
+    store.set_approval("acme.p", "providers", true, "admin1", now()).unwrap();
+    install(&store, &trust, &archive_with(provider_template("acme.p", "1.1.0"), &provider_files(), &key)).unwrap();
+    let state = store.state("acme.p").unwrap().unwrap();
+    let grant = state.current_record().unwrap().grant.clone();
+    assert!(grant.as_ref().map_or(true, |g| !g.has_approval("providers")), "approvals never carry over to new code");
+
+    // A revoked version cannot be approved.
+    let mut revoked = store.state("acme.p").unwrap().unwrap();
+    let current = revoked.current.clone();
+    revoked.versions.get_mut(&current).unwrap().revoked = true;
+    std::fs::write(store.root().join("acme.p").join("state.json"), serde_json::to_vec(&revoked).unwrap()).unwrap();
+    assert_eq!(store.set_approval("acme.p", "providers", true, "admin1", now()).unwrap_err().error.code, "revoked");
+}
+
+#[test]
+fn approving_services_is_the_execution_approval_for_a_high_risk_package() {
+    let (key, trust) = first_party();
+    let store = new_store();
+    let manifest: crate::addon_pkg::manifest::PackageManifest = serde_json::from_value(serde_json::json!({
+        "schema_version": 2, "id": "acme.svc", "name": "S", "version": "1.0.0",
+        "components": [{ "type": "service", "id": "ingest", "exec": ["bin/ingest"] }]
+    }))
+    .unwrap();
+    let files = BTreeMap::from([("bin/ingest".to_string(), b"#!/bin/sh\n".to_vec())]);
+    install(&store, &trust, &archive_with(manifest, &files, &key)).unwrap();
+    assert_eq!(store.set_enabled("acme.svc", true, now()).unwrap_err().error.code, "approval_required");
+    let (state, _) = store.set_approval("acme.svc", "services", true, "admin1", now()).unwrap();
+    assert_eq!(state.current_record().unwrap().grant.as_ref().unwrap().granted_by, "admin1");
+    let (state, _) = store.set_enabled("acme.svc", true, now()).unwrap();
+    assert!(state.is_active());
+}

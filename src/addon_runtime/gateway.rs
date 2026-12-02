@@ -15,6 +15,7 @@ use super::net::{FetchError, FetchPlan, Fetcher};
 use super::provider::{ProviderHost, ProviderKey};
 use super::secrets::SecretStore;
 use super::RuntimeError;
+use crate::addon_pkg::store::APPROVAL_PROVIDERS;
 use crate::addon_pkg::channels::{ChannelDecl, HttpChannel, ProviderChannel, SecretPlacement, PUBLISH_CAPABILITY};
 use base64::Engine;
 use chrono::{DateTime, Utc};
@@ -291,6 +292,11 @@ impl Gateway {
             .provider_host
             .as_ref()
             .ok_or_else(|| RuntimeError::new(501, "providers_disabled", "WASM providers are not enabled on this server"))?;
+        // Running package-supplied code needs an explicit administrator approval on top of the capability grant
+        // (off by default, bound to this grant, audited when given or taken back).
+        if !addon.grant.has_approval(APPROVAL_PROVIDERS) {
+            return Err(RuntimeError::new(403, "providers_not_approved", "an administrator has not approved this add-on's providers"));
+        }
         let values = channel.check_params(supplied).map_err(|m| RuntimeError::new(400, "bad_params", m))?;
         if !self.requests.allow(&addon.id, mono, self.config.per_addon_rpm, Duration::from_secs(60)) {
             return Err(RuntimeError::new(429, "rate_limited", "too many data requests from this add-on"));

@@ -229,6 +229,7 @@ impl ActiveAddon {
             "host_api": HOST_API_VERSION,
             "components": components,
             "channels": channels,
+            "providers_approved": self.grant.has_approval(crate::addon_pkg::store::APPROVAL_PROVIDERS),
             "limits": host_limits_json(),
         })
     }

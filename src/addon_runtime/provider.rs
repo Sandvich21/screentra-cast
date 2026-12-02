@@ -253,6 +253,23 @@ impl ProviderHost {
         self.live.load(Ordering::SeqCst)
     }
 
+    /// Keys of the providers that currently hold a live helper (used by the enforcement sweep).
+    pub fn live_keys(&self) -> Vec<ProviderKey> {
+        let slots: Vec<(ProviderKey, Arc<Slot>)> = self.slots.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, s)| (k.clone(), s.clone())).collect();
+        slots.into_iter().filter(|(_, s)| s.state.try_lock().map(|st| st.helper.is_some()).unwrap_or(true)).map(|(k, _)| k).collect()
+    }
+
+    /// Kill the helper of one provider key (and forget its breaker state).
+    pub async fn stop_key(&self, key: &ProviderKey) {
+        let slot = self.slots.lock().unwrap_or_else(|e| e.into_inner()).get(key).cloned();
+        if let Some(slot) = slot {
+            let mut st = slot.state.lock().await;
+            if let Some(mut h) = st.helper.take() {
+                kill(&mut h, &self.live).await;
+            }
+        }
+    }
+
     /// Pids of the helper processes currently held by idle slots (diagnostics and tests).
     pub fn helper_pids(&self) -> Vec<u32> {
         let slots: Vec<Arc<Slot>> = self.slots.lock().unwrap_or_else(|e| e.into_inner()).values().cloned().collect();

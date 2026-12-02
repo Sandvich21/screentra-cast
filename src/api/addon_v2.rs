@@ -66,6 +66,9 @@ async fn prepare(
     match result {
         Ok((trust, events)) => {
             record(state, principal, &events).await;
+            if !events.is_empty() {
+                crate::addon_runtime::http::enforce_now().await; // a revocation just landed
+            }
             Ok(trust)
         }
         Err(error) => {
@@ -180,6 +183,7 @@ pub(super) async fn upload_v2(
     })
     .await
     .map_err(|_| internal_server_error())?;
+    crate::addon_runtime::http::enforce_now().await; // an update changes the digest: old helpers must not linger
     match result {
         Ok(outcome) => {
             record(&state, &principal, &outcome.events).await;
@@ -226,10 +230,58 @@ async fn toggle(
         prepare(&state, &principal).await?;
     }
     let now = Utc::now();
+    let stop_id = id.clone();
     let result = tokio::task::spawn_blocking(move || crate::addon_pkg_host::store().set_enabled(&id, enable, now))
         .await
         .map_err(|_| internal_server_error())?;
+    if !enable {
+        // Take effect at once: kill provider helpers / service processes instead of waiting for the sweep.
+        crate::addon_runtime::http::stop_addon(&stop_id).await;
+    }
     finish(&state, &principal, result).await
+}
+
+#[derive(Debug, Deserialize)]
+pub(super) struct ApprovalPath {
+    id: String,
+    kind: String,
+}
+
+async fn change_approval(
+    state: RuntimeState,
+    principal: crate::middleware::AuthenticatedPrincipal,
+    path: ApprovalPath,
+    grant: bool,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    require_addon_storage_admin(&principal)?;
+    let now = Utc::now();
+    let actor = principal.username.clone();
+    let (id, kind) = (path.id.clone(), path.kind.clone());
+    let result = tokio::task::spawn_blocking(move || crate::addon_pkg_host::store().set_approval(&id, &kind, grant, &actor, now))
+        .await
+        .map_err(|_| internal_server_error())?;
+    if !grant {
+        crate::addon_runtime::http::stop_addon(&path.id).await;
+    }
+    finish(&state, &principal, result).await
+}
+
+/// `POST /api/addons/_v2/{id}/approvals/{kind}` — give an explicit approval (`providers` / `services`).
+pub(super) async fn grant_approval_v2(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+    Path(path): Path<ApprovalPath>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    change_approval(state, principal, path, true).await
+}
+
+/// `DELETE /api/addons/_v2/{id}/approvals/{kind}` — take it back; running helpers/services are stopped at once.
+pub(super) async fn revoke_approval_v2(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+    Path(path): Path<ApprovalPath>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    change_approval(state, principal, path, false).await
 }
 
 pub(super) async fn enable_v2(
@@ -269,6 +321,7 @@ pub(super) async fn rollback_v2(
     })
     .await
     .map_err(|_| internal_server_error())?;
+    crate::addon_runtime::http::enforce_now().await;
     finish(&state, &principal, result).await
 }
 
@@ -278,9 +331,11 @@ pub(super) async fn remove_v2(
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_addon_storage_admin(&principal)?;
+    let stop_id = id.clone();
     let result = tokio::task::spawn_blocking(move || crate::addon_pkg_host::store().remove(&id))
         .await
         .map_err(|_| internal_server_error())?;
+    crate::addon_runtime::http::stop_addon(&stop_id).await;
     match result {
         Ok(events) => {
             record(&state, &principal, &events).await;
@@ -311,6 +366,7 @@ mod tests {
             .route("/api/addons/_v2/{id}/enable", post(enable_v2))
             .route("/api/addons/_v2/{id}/disable", post(disable_v2))
             .route("/api/addons/_v2/{id}/rollback", post(rollback_v2))
+            .route("/api/addons/_v2/{id}/approvals/{kind}", post(grant_approval_v2).delete(revoke_approval_v2))
             .route("/api/addons/_v2/{id}", delete(remove_v2))
             .layer(Extension(crate::middleware::AuthenticatedPrincipal {
                 username: "test-user".to_string(),
@@ -454,6 +510,53 @@ mod tests {
         }
         assert!(events.iter().all(|e| e.actor.as_deref() == Some("test-user")));
         let _ = (files(), template("a.b", "1.0.0"));
+    }
+
+    #[tokio::test]
+    async fn provider_approval_is_admin_only_off_by_default_audited_and_revocable_over_http() {
+        let _lock = crate::PROCESS_ENV_TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        let signer = key();
+        let _env = isolate(&[trust_key(&signer, Tier::ThirdParty, &["acme"])]);
+        let state = RuntimeState::sqlite(Arc::new(Database::open(":memory:").unwrap()));
+        let admin = app("admin", state.clone());
+        let operator = app("operator", state.clone());
+        let manifest: crate::addon_pkg::manifest::PackageManifest = serde_json::from_value(serde_json::json!({
+            "schema_version": 2, "id": "acme.prov", "name": "P", "version": "1.0.0",
+            "components": [{ "type": "provider", "id": "quote", "entry": "wasm/p.wasm" }],
+            "capabilities": [{ "kind": "widget_provide", "channels": [{ "name": "s", "component": "quote" }] }]
+        }))
+        .unwrap();
+        let files = std::collections::BTreeMap::from([("wasm/p.wasm".to_string(), b"\0asm\x01\0\0\0".to_vec())]);
+        let bytes = crate::addon_pkg::builder::build_signed_package(manifest, &files, &signer, crate::addon_pkg::testkit::signed_at()).unwrap();
+        assert_eq!(call(&admin, "POST", "/api/addons/_v2/package", Some(&bytes)).await.0, StatusCode::CREATED);
+        assert_eq!(call(&admin, "POST", "/api/addons/_v2/acme.prov/enable", None).await.0, StatusCode::OK);
+
+        // Not approved by default (enabling is not approving), and the view says so.
+        let (_, body) = call(&admin, "GET", "/api/addons/_v2", None).await;
+        assert!(!body.contains("approvals"), "{body}");
+        // Non-admins cannot give or take it.
+        for method in ["POST", "DELETE"] {
+            assert_eq!(call(&operator, method, "/api/addons/_v2/acme.prov/approvals/providers", None).await.0, StatusCode::FORBIDDEN);
+        }
+        // Unknown approval / nothing to approve / unknown add-on.
+        assert_eq!(call(&admin, "POST", "/api/addons/_v2/acme.prov/approvals/root", None).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&admin, "POST", "/api/addons/_v2/acme.prov/approvals/services", None).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&admin, "POST", "/api/addons/_v2/acme.none/approvals/providers", None).await.0, StatusCode::NOT_FOUND);
+        // Give, see it, take it back.
+        let (status, body) = call(&admin, "POST", "/api/addons/_v2/acme.prov/approvals/providers", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("\"approvals\":[\"providers\"]"), "{body}");
+        let (status, body) = call(&admin, "DELETE", "/api/addons/_v2/acme.prov/approvals/providers", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(!body.contains("approvals"), "{body}");
+
+        let events = state.client_repository().list_audit_events(100).await.unwrap();
+        let seen: Vec<(String, String)> = events.iter().map(|e| (e.event_type.clone(), e.outcome.clone())).collect();
+        for expected in [("addon.approval.grant", "success"), ("addon.approval.grant", "failure"), ("addon.approval.revoke", "success")] {
+            assert!(seen.contains(&(expected.0.to_string(), expected.1.to_string())), "missing {expected:?} in {seen:?}");
+        }
+        let grant = events.iter().find(|e| e.event_type == "addon.approval.grant" && e.outcome == "success").unwrap();
+        assert!(grant.actor.as_deref() == Some("test-user"));
     }
 
     #[tokio::test]

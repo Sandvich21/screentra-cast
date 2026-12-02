@@ -1263,6 +1263,10 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/api/addons/_v2/{id}/enable", post(addon_v2::enable_v2))
         .route("/api/addons/_v2/{id}/disable", post(addon_v2::disable_v2))
         .route("/api/addons/_v2/{id}/rollback", post(addon_v2::rollback_v2))
+        .route(
+            "/api/addons/_v2/{id}/approvals/{kind}",
+            post(addon_v2::grant_approval_v2).delete(addon_v2::revoke_approval_v2),
+        )
         .route("/api/addons/_v2/{id}", delete(addon_v2::remove_v2))
         // Sandboxed widget runtime (Phase 2a): descriptor for the host shell.  Answers 404
         // unless SCREENTRA_CAST_ADDON_WIDGETS is set.

@@ -39,6 +39,35 @@ impl Runtime {
         self.gateway.loader()
     }
 
+    /// Stop everything this runtime runs for one add-on (provider helpers; service components too once supervised).
+    /// Called by the admin disable / remove / approval-revoke handlers so a change takes effect at once rather than
+    /// at the next sweep.  Cheap and a no-op when nothing runs.
+    pub async fn stop_addon(&self, addon_id: &str) {
+        if let Some(host) = self.gateway.provider_host() {
+            host.stop_addon(addon_id).await;
+        }
+    }
+
+    /// Enforcement sweep: stop anything whose add-on is no longer active, was updated (different package digest) or
+    /// lost its approval.  Used after every admin mutation that can change that (revocation reconcile, rollback,
+    /// upload) and periodically.  Returns how many provider helpers were stopped.
+    pub async fn enforce(&self, now: chrono::DateTime<Utc>) -> usize {
+        let mut stopped = 0;
+        if let Some(host) = self.gateway.provider_host() {
+            for key in host.live_keys() {
+                let keep = match self.loader().load_active(&key.addon_id, now) {
+                    Ok(a) => a.record.manifest_sha256 == key.digest && a.grant.has_approval(crate::addon_pkg::store::APPROVAL_PROVIDERS),
+                    Err(_) => false,
+                };
+                if !keep {
+                    host.stop_key(&key).await;
+                    stopped += 1;
+                }
+            }
+        }
+        stopped
+    }
+
     /// Global kill switch: the flag file exists.
     pub fn killed(&self) -> bool {
         self.kill_file.exists()
@@ -219,4 +248,18 @@ pub async fn descriptor_handler(axum::extract::Path(id): axum::extract::Path<Str
 pub async fn data_response(id: &str, channel: &str, raw_query: Option<&str>) -> Option<Response> {
     let rt = global()?;
     Some(serve_data(rt, id, channel, raw_query).await)
+}
+
+/// Hook for the admin handlers: stop what runs for `id` (no-op while the runtime is off).
+pub async fn stop_addon(id: &str) {
+    if let Some(rt) = global() {
+        rt.stop_addon(id).await;
+    }
+}
+
+/// Hook for the admin handlers: run the enforcement sweep (no-op while the runtime is off).
+pub async fn enforce_now() {
+    if let Some(rt) = global() {
+        rt.enforce(Utc::now()).await;
+    }
 }

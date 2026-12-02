@@ -128,8 +128,18 @@ impl PW {
         state.current_record().unwrap().manifest_sha256.clone()
     }
 
+    /// Install + enable + give the explicit `providers` approval.
     fn install_provider(&self, wasm: Vec<u8>) {
+        self.install_unapproved_provider(wasm);
+        self.approve(PROVIDER_ID);
+    }
+
+    fn install_unapproved_provider(&self, wasm: Vec<u8>) {
         self.install(provider_manifest(PROVIDER_ID, "1.0.0", &[READER_ID], 0), BTreeMap::from([("wasm/provider.wasm".to_string(), wasm)]));
+    }
+
+    fn approve(&self, id: &str) {
+        self.store.set_approval(id, "providers", true, "test-admin", now()).map_err(|f| f.error).unwrap();
     }
 
     fn install_reader(&self) {
@@ -362,6 +372,7 @@ async fn e2e_checked_in_fixture_package_runs_end_to_end() {
     store.install(&raw(&package), &trust, &opts).map_err(|f| f.error).unwrap();
     let (state, _) = store.set_enabled(PROVIDER_ID, true, now()).map_err(|f| f.error).unwrap();
     assert!(state.is_active());
+    store.set_approval(PROVIDER_ID, "providers", true, "test-admin", now()).map_err(|f| f.error).unwrap();
     // The packaged module is the checked-in compiled fixture.
     let installed = store.version_dir(PROVIDER_ID, "1.0.0").unwrap();
     assert_eq!(std::fs::read(installed.join("wasm/provider.wasm")).unwrap(), fixture_wasm());
@@ -434,6 +445,7 @@ async fn e2e_cross_add_on_channel_is_permission_checked_in_both_directions() {
     let opts = InstallOptions { server_version: SERVER, now: now(), allowed_tiers: &Tier::ALL, allow_downgrade: false, source: "upload", seed: false };
     w.store.install(&raw(&bytes), &w.trust, &opts).map_err(|f| f.error).unwrap();
     w.store.set_enabled(PROVIDER_ID, true, now()).map_err(|f| f.error).unwrap();
+    w.approve(PROVIDER_ID); // an update starts without approvals
     assert_eq!(err(w.ask(READER_ID, "quotes", Instant::now()).await), (404, "no_value"));
     w.host.as_ref().unwrap().stop_addon(PROVIDER_ID).await;
 }
@@ -651,4 +663,33 @@ async fn e2e_concurrent_requests_for_one_provider_are_serialised_and_all_answere
     assert_eq!(ok, 6);
     assert_eq!(w.host.as_ref().unwrap().live_helpers(), 1, "one helper per provider");
     w.host.as_ref().unwrap().stop_addon(PROVIDER_ID).await;
+}
+
+#[tokio::test]
+async fn e2e_providers_need_the_explicit_approval_and_losing_it_stops_them_at_once() {
+    let bin = need_helper!();
+    let w = pw(Some(real_config(bin)), gcfg());
+    w.install_unapproved_provider(fixture_wasm());
+    w.quote_ok();
+    let host = w.host.clone().unwrap();
+    // Enabled and capability-granted, but not approved: refused before any helper exists or anything is fetched.
+    assert_eq!(err(w.summary().await), (403, "providers_not_approved"));
+    assert_eq!(host.live_helpers(), 0);
+    assert_eq!(w.transport.calls(), 0);
+    let addon = w.gateway.loader().load_active(PROVIDER_ID, now()).unwrap();
+    assert_eq!(addon.descriptor()["providers_approved"], false);
+    // Approve -> works.
+    w.approve(PROVIDER_ID);
+    assert_eq!(w.gateway.loader().load_active(PROVIDER_ID, now()).unwrap().descriptor()["providers_approved"], true);
+    w.summary().await.unwrap();
+    assert_eq!(host.live_helpers(), 1);
+    // Take it back: refused immediately (the next call), and the enforcement sweep kills the idle helper.
+    w.store.set_approval(PROVIDER_ID, "providers", false, "test-admin", now()).map_err(|f| f.error).unwrap();
+    assert_eq!(err(w.ask(PROVIDER_ID, "summary", Instant::now() + Duration::from_secs(30)).await), (403, "providers_not_approved"));
+    assert_eq!(host.live_helpers(), 1, "the idle helper is still there until the sweep or stop_addon");
+    let rt = super::super::http::Runtime::new(w.gateway, std::path::PathBuf::from("/nonexistent/kill"));
+    assert_eq!(rt.enforce(now()).await, 1);
+    assert_eq!(host.live_helpers(), 0);
+    // The sweep also stops helpers of a disabled add-on and of an old digest.
+    rt.stop_addon(PROVIDER_ID).await;
 }

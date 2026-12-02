@@ -38,6 +38,22 @@ pub struct Grant {
     pub capabilities: Vec<String>,
     pub granted_by: String,
     pub granted_at: String,
+    /// Extra explicit administrator approvals on top of the capability grant (Phase 2b/2c): `providers`
+    /// (run this package's WASM providers) and `services` (run its service components).  Off by default,
+    /// bound to this grant (an update gets a fresh grant, so approvals never carry over to new code).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<String>,
+}
+
+/// The approvals an administrator can give or take back.
+pub const APPROVAL_PROVIDERS: &str = "providers";
+pub const APPROVAL_SERVICES: &str = "services";
+pub const APPROVALS: &[&str] = &[APPROVAL_PROVIDERS, APPROVAL_SERVICES];
+
+impl Grant {
+    pub fn has_approval(&self, kind: &str) -> bool {
+        self.approvals.iter().any(|a| a == kind)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -386,6 +402,7 @@ impl PackageStore {
                 capabilities: capabilities.clone(),
                 granted_by: "seed".into(),
                 granted_at: now.clone(),
+                approvals: Vec::new(),
             })
         } else if let Some(old) = own_old_grant {
             Some(old)
@@ -401,6 +418,7 @@ impl PackageStore {
                     capabilities: capabilities.clone(),
                     granted_by: "auto_update".into(),
                     granted_at: now.clone(),
+                    approvals: Vec::new(), // approvals never carry over to new code
                 })
             } else {
                 None
@@ -557,6 +575,7 @@ impl PackageStore {
                     capabilities: manifest.capability_kinds(),
                     granted_by: "administrator".into(),
                     granted_at: now.to_rfc3339(),
+                    approvals: Vec::new(),
                 };
                 if let Some(r) = state.versions.get_mut(&state.current.clone()) {
                     r.grant = Some(grant);
@@ -567,6 +586,72 @@ impl PackageStore {
         self.save_state(&state).map_err(|e| fail(e, kind))?;
         let detail = format!("version={}", state.current);
         Ok((state.clone(), vec![AuditEvent::success(kind, id, detail)]))
+    }
+
+    /// Give (`grant = true`) or take back one explicit approval (`providers` / `services`) for the *current*
+    /// version.  Approving requires that the package really ships such a component, never works on a revoked
+    /// version, and creates the capability grant if the administrator has not enabled the add-on yet (this is
+    /// the "execution approval" high-risk packages need).  Every call is audited, successes and refusals.
+    pub fn set_approval(
+        &self,
+        id: &str,
+        kind: &str,
+        grant: bool,
+        actor: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(AddonState, Vec<AuditEvent>), InstallFailure> {
+        let event = if grant { "addon.approval.grant" } else { "addon.approval.revoke" };
+        let fail = |error: PkgError| {
+            let detail = format!("approval={kind} code={}", error.code);
+            InstallFailure { events: vec![AuditEvent::failure(event, id, detail)], error }
+        };
+        if !APPROVALS.contains(&kind) {
+            return Err(fail(PkgError::new("bad_request", "unknown approval")));
+        }
+        let mut state = self.require_state(id).map_err(fail)?;
+        let current = state.current.clone();
+        let record = state
+            .current_record()
+            .cloned()
+            .ok_or_else(|| fail(PkgError::new("corrupt_state", "current version record is missing")))?;
+        if grant {
+            if record.revoked {
+                return Err(fail(PkgError::new("revoked", "this version has been revoked")));
+            }
+            let manifest = self.stored_manifest(id, &current).map_err(fail)?;
+            let component = if kind == APPROVAL_PROVIDERS { "provider" } else { "service" };
+            if !manifest.components.iter().any(|c| c.kind == component) {
+                return Err(fail(PkgError::new("not_applicable", format!("this package has no {component} component"))));
+            }
+            if record.grant.is_none() {
+                let new_grant = Grant {
+                    source: "admin".into(),
+                    package_sha256: record.package_sha256.clone(),
+                    capabilities: manifest.capability_kinds(),
+                    granted_by: actor.to_string(),
+                    granted_at: now.to_rfc3339(),
+                    approvals: Vec::new(),
+                };
+                if let Some(r) = state.versions.get_mut(&current) {
+                    r.grant = Some(new_grant);
+                }
+            }
+        }
+        let Some(g) = state.versions.get_mut(&current).and_then(|r| r.grant.as_mut()) else {
+            // Revoking an approval nobody gave is not an error, but there is nothing to change.
+            return Ok((state.clone(), vec![AuditEvent::success(event, id, format!("approval={kind} version={current} changed=false"))]));
+        };
+        let had = g.has_approval(kind);
+        if grant && !had {
+            g.approvals.push(kind.to_string());
+            g.approvals.sort();
+        } else if !grant {
+            g.approvals.retain(|a| a != kind);
+        }
+        let changed = had != grant;
+        self.save_state(&state).map_err(fail)?;
+        let detail = format!("approval={kind} version={current} by={actor} changed={changed}");
+        Ok((state.clone(), vec![AuditEvent::success(event, id, detail)]))
     }
 
     /// Remove an add-on and its retained versions.  The version floor and seed
