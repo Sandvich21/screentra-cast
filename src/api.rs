@@ -10035,6 +10035,57 @@ fn camera_stream_options(props: &serde_json::Value) -> (u32, u32, bool) {
     (output_fps, output_width, interpolate)
 }
 
+/// Builds the ffmpeg argument list for the RTSP camera MJPEG proxy.
+///
+/// Extracted verbatim from `camera_stream_mjpeg` so the argv can be pinned by a
+/// golden test (see `api::characterization`).
+fn camera_ffmpeg_args(
+    stream_url: &str,
+    output_fps: u32,
+    output_width: u32,
+    interpolate: bool,
+) -> Vec<String> {
+    let video_filter = if interpolate {
+        let source_fps = ((output_fps + 1) / 2).max(1);
+        format!(
+            "fps={source_fps},scale={output_width}:-2:force_original_aspect_ratio=decrease,minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,format=yuv420p"
+        )
+    } else {
+        format!("fps={output_fps},scale={output_width}:-2:force_original_aspect_ratio=decrease")
+    };
+    let mut args: Vec<String> = [
+        "-nostdin",
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-fflags",
+        "nobuffer",
+        "-flags",
+        "low_delay",
+        "-analyzeduration",
+        "1000000",
+        "-probesize",
+        "1000000",
+        "-rtsp_transport",
+        "tcp",
+        "-timeout",
+        "10000000",
+        "-i",
+    ]
+    .iter()
+    .map(|value| value.to_string())
+    .collect();
+    args.push(stream_url.to_string());
+    args.extend(["-an", "-vf"].iter().map(|value| value.to_string()));
+    args.push(video_filter);
+    args.extend(
+        ["-q:v", "8", "-fps_mode", "vfr", "-f", "mpjpeg", "pipe:1"]
+            .iter()
+            .map(|value| value.to_string()),
+    );
+    args
+}
+
 async fn camera_stream_mjpeg(
     State(repository): State<ClientRepository>,
     Extension(auth): Extension<crate::auth::AuthState>,
@@ -10114,49 +10165,11 @@ async fn camera_stream_mjpeg(
         .ok_or((StatusCode::BAD_REQUEST, "Camera stream URL is not configured".to_string()))?;
 
     let (output_fps, output_width, interpolate) = camera_stream_options(&widget.props);
-    let video_filter = if interpolate {
-        let source_fps = ((output_fps + 1) / 2).max(1);
-        format!(
-            "fps={source_fps},scale={output_width}:-2:force_original_aspect_ratio=decrease,minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,format=yuv420p"
-        )
-    } else {
-        format!("fps={output_fps},scale={output_width}:-2:force_original_aspect_ratio=decrease")
-    };
     let ffmpeg_binary = std::env::var("SCREENTRA_FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
     let mut command = tokio::process::Command::new(ffmpeg_binary);
     command
         .kill_on_drop(true)
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-analyzeduration",
-            "1000000",
-            "-probesize",
-            "1000000",
-            "-rtsp_transport",
-            "tcp",
-            "-timeout",
-            "10000000",
-            "-i",
-        ])
-        .arg(stream_url)
-        .args(["-an", "-vf"])
-        .arg(video_filter)
-        .args([
-            "-q:v",
-            "8",
-            "-fps_mode",
-            "vfr",
-            "-f",
-            "mpjpeg",
-            "pipe:1",
-        ])
+        .args(camera_ffmpeg_args(stream_url, output_fps, output_width, interpolate))
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
     let mut child = command
