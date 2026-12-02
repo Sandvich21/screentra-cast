@@ -268,7 +268,7 @@ impl Shared {
         if s.log.len() >= 50 {
             s.log.pop_front();
         }
-        s.log.push_back(line.chars().take(300).collect());
+        s.log.push_back(line.chars().take(1024).collect());
     }
 
     fn touch_output(&self) {
@@ -817,7 +817,24 @@ async fn run_once(cfg: &ServiceConfig, cgroups: &'static CgroupManager, shared: 
                 None => break Outcome::Exited { clean: false, detail: "control channel closed".into() },
             },
             st = child.wait() => {
-                break Outcome::Exited { clean: false, detail: format!("launcher exited: {}", st.map(|s| s.to_string()).unwrap_or_default()) };
+                // The launcher sends `exit` just before it exits; prefer that (it carries the component's real
+                // status) over the bare launcher status when both are ready.
+                let mut real = None;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                while let Ok(Some(m)) = tokio::time::timeout_at(deadline, rx.recv()).await {
+                    if m["t"] == "exit" {
+                        real = Some(m);
+                        break;
+                    }
+                }
+                break match real {
+                    Some(m) => {
+                        let code = m["code"].as_i64().unwrap_or(-1);
+                        let sig = m["signal"].as_i64().unwrap_or(0);
+                        Outcome::Exited { clean: code == 0, detail: format!("code={code} signal={sig}") }
+                    }
+                    None => Outcome::Exited { clean: false, detail: format!("launcher exited: {}", st.map(|s| s.to_string()).unwrap_or_default()) },
+                };
             }
             _ = stopped(stop) => {
                 let _ = ctl::send(mine.as_raw_fd(), &json!({ "t": "stop" }), None);

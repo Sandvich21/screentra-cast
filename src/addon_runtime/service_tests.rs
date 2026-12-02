@@ -354,9 +354,11 @@ async fn e2e_a_service_needs_the_approval_runs_confined_and_dies_when_it_is_revo
     assert_eq!(w.reconcile().await, Reconciled::default());
     assert!(pids_with_marker(marker).is_empty());
     w.approve("acme.svc-a");
+    let t_start = Instant::now();
     let r = w.reconcile().await;
     assert_eq!(r.started, vec!["acme.svc-a/svc".to_string()], "{r:?}");
     let e = w.wait("acme.svc-a", 30, "the service to run", |e| e["phase"] == "running" && log_event(e, "beat").is_some()).await;
+    eprintln!("MEASURED service start: reconcile -> running (staged, cgroup, 6 namespaces, pivot_root, seccomp, first output) in {:?}", t_start.elapsed());
     // What the component sees of itself: pid 2 of its own PID namespace, our uid, /tmp as home.
     let up = log_event(&e, "up").unwrap();
     assert_eq!(up["pid"], 2, "{up}");
