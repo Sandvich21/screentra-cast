@@ -126,6 +126,9 @@ fn the_helper_confines_itself_before_saying_hello() {
     want("Max locked memory", "0");
     let status = proc_file(pid, "status");
     assert!(status.lines().any(|l| l.starts_with("NoNewPrivs:") && l.ends_with('1')), "{status}");
+    // The seccomp deny list is installed (mode 2 = filter) and the helper says so.
+    assert!(status.lines().any(|l| l.starts_with("Seccomp:") && l.ends_with('2')), "{status}");
+    assert_eq!(sandbox["seccomp"], true);
     // (A non-dumpable process hides /proc/<pid>/fd from everyone but root, so descriptor hygiene is
     // asserted through the helper's own report: everything above stderr that was inherited is closed.)
     assert!(sandbox["closed_fds"].as_u64().is_some());

@@ -8,6 +8,7 @@
 mod engine;
 mod protocol;
 mod sandbox;
+mod seccomp;
 
 use engine::{Bridge, Limits, Provider};
 use protocol::{read_frame, write_json, Frame, PROTOCOL_VERSION};

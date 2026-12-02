@@ -19,6 +19,10 @@ description = "Runs signed add-on WASM providers (wasmi) behind a length-prefixe
 name = "screentra-addon-host"
 path = "src/main.rs"
 
+[[bin]]
+name = "screentra-addon-launch"
+path = "src/launch/main.rs"
+
 [dependencies]
 # Pure-Rust interpreter: no JIT, no executable memory, no WASI.  SIMD/memory64 stay off.
 # `portable-dispatch` is REQUIRED: the default tail-call dispatch grows the NATIVE stack per executed

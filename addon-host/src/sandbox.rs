@@ -30,6 +30,8 @@ pub struct SandboxStatus {
     pub limits_applied: bool,
     pub netns: bool,
     pub caps_dropped: bool,
+    /// The seccomp deny list (`seccomp.rs`) is installed.
+    pub seccomp: bool,
     pub closed_fds: u32,
     pub errors: Vec<String>,
 }
@@ -38,7 +40,7 @@ impl SandboxStatus {
     pub fn to_json(&self) -> Value {
         json!({
             "no_new_privs": self.no_new_privs, "dumpable_off": self.dumpable_off,
-            "limits_applied": self.limits_applied, "netns": self.netns, "caps_dropped": self.caps_dropped,
+            "limits_applied": self.limits_applied, "netns": self.netns, "caps_dropped": self.caps_dropped, "seccomp": self.seccomp,
             "closed_fds": self.closed_fds, "errors": self.errors,
         })
     }
@@ -141,5 +143,11 @@ pub fn apply(config: &SandboxConfig) -> SandboxStatus {
         }
     }
     status.limits_applied = ok;
+    if status.no_new_privs {
+        match crate::seccomp::apply() {
+            Ok(()) => status.seccomp = true,
+            Err(e) => status.errors.push(format!("seccomp unavailable: {e}")),
+        }
+    }
     status
 }
