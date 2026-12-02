@@ -140,3 +140,19 @@ fn checked_in_fixture_package_seeds_with_its_checked_in_trust_store() {
 fn new_store_in_temp() -> TestStore {
     TestStore::new("seed-store")
 }
+
+#[test]
+fn seeding_refuses_a_package_signed_by_the_migrated_legacy_key() {
+    let dir = temp_dir("seed-legacy");
+    let legacy = key();
+    let legacy_path = dir.join("addon-signing.pub");
+    std::fs::write(&legacy_path, super::crypto::public_key_to_spki_pem(&legacy.public_key())).unwrap();
+    let trust = TrustStore::load(&dir, Some(&legacy_path), now()).unwrap();
+    let seed_dir = temp_dir("seed-legacy-pkgs");
+    std::fs::write(seed_dir.join("a.scpkg"), archive("acme.air", "1.0.0", &legacy)).unwrap();
+    let store = new_store_in_temp();
+    let report = seed(&store, &trust, &config(true, &seed_dir), SERVER, now());
+    assert!(report.installed.is_empty(), "{report:?}");
+    assert_eq!(report.skipped[0].1, "tier_not_allowed");
+    assert!(store.list().unwrap().is_empty());
+}

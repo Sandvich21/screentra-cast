@@ -280,10 +280,10 @@ fn trust_directory_loads_keys_legacy_key_and_signed_revocations() {
     let trust = TrustStore::load(&dir, Some(&legacy_path), now()).unwrap();
     assert_eq!(trust.keys().count(), 3);
     let migrated = trust.key(&legacy.key_id()).unwrap();
-    assert!(migrated.legacy && migrated.tier == Tier::FirstParty && migrated.allowed_id_prefixes == ["*"]);
+    assert!(migrated.legacy && migrated.tier == Tier::Local && migrated.allowed_id_prefixes == ["*"]);
     assert!(trust.is_key_revoked(&a.key_id()));
     assert_eq!(trust.revocations.serial, 7);
-    // The migrated legacy key is first-party for every id, but never for the revocation list.
+    // The migrated legacy key is local-tier for every non-reserved id, and never signs the revocation list.
     assert!(!migrated.can_sign_revocations);
     // The same key present in trust.json is not added twice.
     let file2 = TrustFile { format: TRUST_FORMAT.into(), keys: vec![trust_key(&legacy, Tier::Local, &["dev"])] };
@@ -294,6 +294,34 @@ fn trust_directory_loads_keys_legacy_key_and_signed_revocations() {
     assert_eq!(again.key(&legacy.key_id()).unwrap().tier, Tier::Local);
     // Missing directory and files: empty store.
     assert_eq!(TrustStore::load(&dir.join("nope"), None, now()).unwrap().keys().count(), 0);
+}
+
+#[test]
+fn migrated_legacy_key_is_local_tier_and_cannot_claim_first_party_powers() {
+    let dir = temp_dir("trust-legacy");
+    let legacy = key();
+    let legacy_path = dir.join("addon-signing.pub");
+    std::fs::write(&legacy_path, crypto::public_key_to_spki_pem(&legacy.public_key())).unwrap();
+    let mut trust = TrustStore::load(&dir, Some(&legacy_path), now()).unwrap();
+    let migrated = trust.key(&legacy.key_id()).unwrap();
+    assert_eq!((migrated.tier, migrated.legacy, migrated.can_sign_revocations), (Tier::Local, true, false));
+    assert_eq!(migrated.allowed_id_prefixes, ["*"]);
+    // Still accepted for ordinary ids (existing signed add-ons keep working) ...
+    let ok = verify_bytes(&archive("acme.air", "1.0.0", &legacy), &trust, &Tier::ALL).unwrap();
+    assert_eq!(ok.tier, Tier::Local);
+    // ... but never in a first-party-only context (seeding, first-party-only installs) ...
+    assert_eq!(
+        code(verify_bytes(&archive("acme.air", "1.0.0", &legacy), &trust, &[Tier::FirstParty])),
+        "tier_not_allowed"
+    );
+    // ... never for the reserved screentra.* namespace, even though its prefix list is '*' ...
+    assert_eq!(code(verify_bytes(&archive("screentra.weather", "1.0.0", &legacy), &trust, &Tier::ALL)), "prefix_not_allowed");
+    assert_eq!(code(verify_bytes(&archive("screentra", "1.0.0", &legacy), &trust, &Tier::ALL)), "prefix_not_allowed");
+    // ... and it cannot sign a revocation list.
+    let (doc, sig) = sign_revocations(&revocation(1), &legacy, signed_at()).unwrap();
+    let err = trust.apply_revocations(&doc, &sig, now()).unwrap_err();
+    assert_eq!(err.code, "invalid_revocations");
+    assert_eq!(trust.revocations.serial, 0);
 }
 
 #[test]

@@ -317,8 +317,12 @@ impl TrustStore {
                 let text = String::from_utf8(bytes)
                     .map_err(|_| trust_err("invalid_trust", "legacy signing key is not text"))?;
                 let public = crypto::public_key_from_spki_pem(&text)?;
+                // The v1 global key is only as trustworthy as "someone with the server's
+                // data directory": it is migrated as `local` tier, never first-party, so it
+                // cannot seed, cannot sign the reserved `screentra.*` namespace, cannot sign
+                // revocations and does not earn first-party auto-update grants.
                 if !keys.iter().any(|k| k.public_key_bytes().ok().as_deref() == Some(public.as_slice())) {
-                    let mut key = TrustedKey::from_public_key(LEGACY_LABEL, Tier::FirstParty, &public, &["*"]);
+                    let mut key = TrustedKey::from_public_key(LEGACY_LABEL, Tier::Local, &public, &["*"]);
                     key.legacy = true;
                     keys.push(key);
                 }
