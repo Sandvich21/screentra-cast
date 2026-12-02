@@ -306,32 +306,23 @@ client/<entrypoint>.js
 The server verifies the detached Ed25519 signature against
 `/etc/screentra-cast/addon-signing.pub` (or the
 `SCREENTRA_CAST_ADDON_SIGNING_PUBKEY` override), validates the declared entrypoint
-SHA-256, and stores the package without executing it. The future client runtime
-boundary and activation gates are documented in
-`docs/addon-runtime-contract.md`; that document is design-only and does not
-authorize execution. The separate trusted server-container contract is
-`docs/trusted-server-addon-contract.md`; the future service boundary is specified
-in `docs/trusted-server-addon-gateway.md` and its disabled staging and validation
-rules are documented in `docs/trusted-server-addon-operations.md`, illustrated by
-`examples/addons/trusted-service/manifest.json`. The normal addon validator rejects
-that service kind. An administrator can separately stage a signed manifest through
-`POST /api/addons/trusted-service/stage`, supplying separately signed
-`manifest`, `signature`, and `image_signature` multipart fields. The manifest is
-checked with `/etc/screentra-cast/trusted-service-signing.pub`; `image_signature`
-covers the exact manifest `image_digest` and is checked with the separate
-`/etc/screentra-cast/trusted-service-image-signing.pub` key. Staging only stores
-inert metadata; staged records are admin-only at
-`GET /api/addons/trusted-service/staged` and can be removed with the matching
-`DELETE` route. The Phase 1 runtime boundary records explicit approval separately
-from staging: administrators can approve with
-`POST /api/addons/trusted-service/staged/{id}/approve`, inspect inert runtime
-records with `GET /api/addons/trusted-service/runtime`, and disable an approval
-with `POST /api/addons/trusted-service/runtime/{id}/disable`. Approval never
-starts a service; execution, credentials, database access, gateway access, and
-resource policy remain disabled. Successful stage, approval, disable, and
-removal operations are recorded in the audit log. The server does not expose a
-gateway, pull images, or start containers. A staged or approved manifest is not
-proof that a player has installed or activated the extension.
+SHA-256, and stores the package without executing it. Earlier design-only documents for client runtime boundaries and trusted
+server-container add-ons are archived in `docs/archive/`; they do not describe
+shipped behavior. The `/api/addons/trusted-service/*` routes remain only as
+admin-only compatibility shims (list routes return empty results; stage, approve
+and disable return `410 Gone` with a "not available" message). The server does not
+expose a gateway, pull images, or start containers. See `docs/ADDON_REVAMP.md`
+for the add-on revamp plan and what was removed.
+
+### First-party add-ons and release pins
+
+Weather, traffic and RTSP/camera are moving to isolated first-party add-ons on a
+slim core (see `docs/ADDON_REVAMP.md`). First-party add-ons ship **bundled with the
+core release and are pinned to it**: a release contains exactly one version of each,
+verified by the same signed update bundle, so the server updater never mixes core
+and add-on versions. Third-party add-ons continue to use the signed-package path
+above. As of Phase 0 nothing has moved yet; weather, traffic and camera still run
+in-core exactly as before.
 
 ## Player client installation and LAN adoption
 
