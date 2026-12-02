@@ -96,8 +96,13 @@ covers every byte of every file (no unlisted file and no missing file is accepte
   (`first_party` / `local` / `third_party`), `allowed_id_prefixes` (`p` allows `p` and `p.*`; `*` only for
   first-party/local), validity window, optional capability ceiling, `can_sign_revocations`.
 * The `screentra.*` id namespace is reserved for first-party keys regardless of a key's prefixes.
-* The v1 global key (`addon-signing.pub`) is **migrated in memory** as a first-party key scoped to `*`
-  (`legacy: true`); nothing on disk is rewritten, and it can never sign revocation lists.
+* The v1 global key (`addon-signing.pub`) is **migrated in memory** as a **`local`-tier** key scoped to `*`
+  (`legacy: true`; owner decision, it was first-party in the first Phase 1 cut); nothing on disk is rewritten.
+  Consequences: it still verifies packages for ordinary ids (so existing signed add-ons keep working), but it
+  can never sign the reserved `screentra.*` namespace, never sign revocation lists, is refused by offline
+  seeding (`tier_not_allowed`), and does not earn first-party auto-update grants (an update needs approval).
+  The v1 install path does not consult the v2 trust store at all, so v1 behavior is unchanged. A key listed in
+  `trust.json` wins over the migrated entry, so an administrator can promote it explicitly.
 * **Revocations**: signed by a key with `can_sign_revocations`; can revoke key ids, `(id, version)` pairs and
   package digests, and set hard per-add-on minimum versions that "allow downgrade" cannot bypass. A list
   cannot revoke its own signer. A present-but-invalid, unsigned or half-present list makes the store fail to
@@ -146,11 +151,12 @@ First-party signed packages bundled with a release (`<install dir>/addon-seed/*.
 verifier/trust/revocation checks; an add-on already installed at the same or a newer version is skipped; an
 add-on an administrator removed is not re-seeded (ledger in `.trust-state.json`); an older bundle never
 downgrades; an administrator's disable survives upgrades; one bad bundle never blocks the others or start-up.
-Tested with a checked-in fixture package and trust store (`tests/fixtures/addon-seed/`).
+Tested with a checked-in fixture package and trust store (`tests/fixtures/addon-seed/`). The package tests
+clean up their temp directories (`TempDir`/`TestStore` drop guards in `addon_pkg/testkit.rs`).
 
 ### Deferred (and why)
-* Enforcing `min_server_version`/`min_client_version` for **v1** manifests (fields exist, never enforced):
-  could reject packages that install today; needs an owner decision.
+* Enforcing `min_server_version`/`min_client_version` for **v1** manifests: owner decision is **do not
+  enforce**; v1 behavior stays exactly as it was (no warning or audit note was added either).
 * "Old version keeps running until approval" on updates (no runtime consumes v2 packages yet; an update that
   needs re-approval simply has no grant and is not active).
 * Server-signed grant bundles, per-client scoping, and execution approvals for high-risk v2 packages (Phase 2).
