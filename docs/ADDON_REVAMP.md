@@ -164,3 +164,87 @@ clean up their temp directories (`TempDir`/`TestStore` drop guards in `addon_pkg
 * A dashboard UI for v2 packages (API only for now).
 * Wiring revocation reconciliation into a timer; it runs at start-up (when seeding is on) and before every v2
   mutation.
+
+## Phase 2a (branch `addon-revamp/phase2`): sandboxed widget tier
+
+Everything here is **default OFF**: it only exists when `SCREENTRA_CAST_ADDON_WIDGETS=1` is set. With the flag
+off the new routes answer 404 without touching disk (the runtime is built lazily, once, only if the flag is
+set), built-in widgets and v1 add-ons behave exactly as before (the existing `/api/addons/{id}/data/{channel}`
+scaffold still answers its old 404/400). Not wired into the dashboard editor or `player.js` yet (see Deferred).
+
+### What a widget is
+A widget component of a verified v2 package (`components: [{type: "widget", entry: "web/index.html"}]`). Its
+signed HTML/JS/CSS run in `<iframe sandbox="allow-scripts">` — an opaque ("null") origin: no cookies, no
+storage, no DOM access to the host page, no top navigation, no popups, no forms, no modals, no downloads, and
+no `allow=` features (camera, microphone, geolocation… are never delegated to widget JS). The widget has **no
+network**. Its only I/O is a versioned (`host_api` "1") `postMessage` bridge to the host shell
+(`static/js/addon-widget-host.js`; reference client `static/js/addon-widget-sdk.js`).
+
+### Threat model
+Assume the widget code is hostile (a compromised or malicious but *validly signed* add-on, or a bug) and that
+a signature only proves who published it. Goals: it cannot reach the host page, other add-ons, the player's or
+dashboard's credentials, the LAN, or the internet except through destinations its signed manifest declared
+and the admin granted; it cannot exhaust CPU/memory/bandwidth of the host or the upstream; an admin or a
+revocation can stop it quickly. Non-goals in 2a: protection from a widget burning CPU inside its own frame
+(only a heartbeat watchdog + reload/disable), side channels, and pixel-level UI deception.
+
+### What is enforced where
+| Property | Enforced by |
+|---|---|
+| Only signed, installed, enabled, granted, non-revoked code is served | `addon_runtime::assets` — **every** request re-checks: store state (enabled, grant covers the installed `package_sha256`), live trust re-verification (signature, key tier/prefix, key/version/package revocations, hard floor — `TrustStore::check_installed`), manifest digest = URL digest. Failure → 410/404, no bytes |
+| Content integrity | Each file is read and its SHA-256 compared with the signed manifest on every read; symlinks/non-regular files refused; only paths listed in the signed manifest can be named (traversal, `%2e%2e`, NUL, backslashes → 404) |
+| Isolation of packages | URL is `/addon-assets/{id}/{manifest_sha256}/{path}`; path resolution is inside that package/version directory only |
+| Caching | HTML `no-cache` (revalidated, so a disable takes effect on next load); other files `public, max-age=31536000, immutable` (URL contains the manifest digest); ETag = file digest; 304 only after the active checks |
+| No network, no escape | `Content-Security-Policy: sandbox allow-scripts; default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src/frame-src/child-src/worker-src/object-src/manifest-src/media-src/base-uri/form-action 'none'; frame-ancestors 'self'` + `Permissions-Policy` with every feature `()` + `nosniff`, `no-referrer`, `X-Frame-Options: SAMEORIGIN`, CORS `*` (module scripts from an opaque origin). The app-wide `csp_layer` no longer overwrites a CSP a handler already set (no existing handler sets one) |
+| Host API hygiene | Host shell: ignores messages from any window other than the frame's, kills on a non-`null` origin; strict envelope (`v,type,id,payload` only; plain objects only; ≤16 KiB; fixed type list; id charset; no prototype tricks); token bucket 20 msg/s (burst 40), logs 5/s; strikes (20 in 10 s) unload; ≤4 requests in flight, ≤4 subscriptions, interval 5 s–1 h; params validated against the descriptor; delivered payload ≤256 KiB; second `load` of the frame = navigation attempt → unload; 10 s ready timeout, 5 s heartbeat watchdog, ≤3 reloads then fallback; status poll every 30 s unloads on 404/410/503/digest change |
+| Data only via declared channels | Manifest `network_egress` params `channels:[{name,url,params,secret,cache_s,min_interval_s,max_bytes,content_types,redirects}]` and `host_api_read` `channels:[{name,provider,channel}]`; validated by `addon_pkg::channels` **at pack/install time** (additive change to Phase 1 `PackageManifest::validate`): https only, literal fixed host, ports 443/8443, no IP-literal/local hosts, no userinfo/fragment, placeholders only in path/query, typed bounded params, secret *slots* with fixed placement (`header:`/`query:`/`bearer`/`basic`) |
+| Gateway (`/api/addons/{id}/data/{channel}`, authenticated) | Order: active → channel declared → capability in the grant → params → per-add-on 120 req/min → fresh cache → per-channel min interval → fetch → payload ≤256 KiB → cache. Failures are served stale (≤1 h, marked `stale`) when possible. Cache is bounded (256 entries / 8 MiB) |
+| SSRF-safe fetcher (`addon_runtime::net`) | https only; host and port must equal the declaration; the host resolves DNS itself and **any** non-public address (existing `disallowed_proxy_ip` plus NAT64, 6to4/Teredo-embedded, documentation, site-local, benchmarking, multicast, v4-mapped…) rejects the whole lookup; the connection is pinned to the validated IP (`reqwest.resolve`, `no_proxy`, `https_only`) so DNS rebinding cannot win between check and connect; redirects off or same-host ≤3 hops, each re-validated and re-resolved; size/time/content-type/status caps |
+| Secrets | `<data>/addon-secrets/<addon-id>/<slot>` (0600, no symlinks, ≤4 KiB, no control chars), injected by the host only on the first hop; never in the descriptor, init message or logs; any echo of the secret in an upstream body is redacted before it reaches the widget. No write API yet (admin places the file) |
+| Kill switches | per-widget unload on disable/revoke/update (status poll + 410 from gateway), per-add-on admin disable (Phase 1 API), and global `addons.disabled` file (`/etc/screentra-cast/addons.disabled`, env `SCREENTRA_CAST_ADDONS_DISABLED_FILE`) which makes every runtime route 503 |
+| Cross-add-on data | `host_api_read` channel `calendar` is a **stub**: declaration + permission check are real, the provider registry is empty so it answers 501 `provider_unavailable` |
+
+New routes (flag on): `GET /addon-assets/{id}/{digest}/{*path}` (unauthenticated by necessity — an opaque-origin
+iframe cannot carry credentials; the URL is content-addressed and gated by the checks above, and it serves
+only signed public widget files), `GET /api/addons/{id}/widget` (descriptor: components, channel names and
+grant state — no hosts, no secret slots; authenticated).
+
+### Tests
+* Rust (`src/addon_runtime/tests.rs`, `src/addon_pkg/channels.rs`): header/CSP/Permissions-Policy table,
+  traversal incl. through a router, disabled/removed/updated/revoked (key, version, package, floor, signed
+  revocation list)/tampered/symlinked/forged/ungranted packages, kill file, descriptor leak check, IP policy table,
+  fetcher (URL tricks, private addresses, rebinding, redirects incl. to private IPs, secrets on first hop only,
+  size/type limits), gateway (declaration, grant, params, SSRF end to end, rate/interval, stale, secrets, calendar
+  stub), flag-off behavior, the checked-in signed fixture package (`tests/fixtures/addon-widget/`).
+* JS (`tests/addon-widget-host.integration.js`, plain node + fake DOM and clock): sandbox attributes, frame URL
+  validation, foreign window/origin, handshake, request validation, flooding, oversized/malformed/hostile
+  messages (`__proto__`, cycles, wrong types), caps, watchdog, navigation, kill switch, SDK sanity.
+* **Not testable on the box (no browser):** that Chromium really honours `sandbox`/CSP/Permissions-Policy as intended
+  — notably `script-src 'self'` and module loading inside an opaque-origin sandboxed frame, and that
+  `window.top`/`parent` access, `fetch`/XHR/WebSocket/dynamic `import`, form submission and top navigation are
+  blocked. The tests assert the headers and attributes that produce those behaviors. **Verify in a real
+  player/Chromium before enabling the flag anywhere.**
+
+### Decisions / residual risks (please review)
+1. **Hardware grants never relax the Permissions-Policy** (design 3.1: hardware is never given to widget JS), so
+   a granted `camera_capture` has no effect on a widget frame. Camera features need the provider path (2b/2c).
+2. **Navigation exfiltration**: CSP `navigate-to` no longer exists, so a widget could navigate its own frame
+   (e.g. to `https://evil/?data=…`) to leak data it legitimately holds (props/channel data). The shell unloads
+   the frame on a second `load`, but cannot stop the first request. Mitigations: sandbox blocks top navigation;
+   the widget only holds data it was granted. Do not grant sensitive channels to untrusted publishers.
+3. Gateway auth is the existing dashboard/admin session. **Players do not yet have per-client credentials for
+   it**, so widgets only run in the dashboard preview path until per-client scoping lands.
+4. Channel validation was added to `PackageManifest::validate` (Phase 1 behavior change, additive: a manifest
+   with a malformed `channels` list is now rejected at pack/install time; manifests without it are unaffected).
+5. Unauthenticated asset route: anyone who can reach the server and knows an add-on id + manifest digest can
+   read its (signed, public) files; they are not secret by design.
+6. The status poll is 30 s, so a disable reaches an already-running widget within ≤30 s (HTML is revalidated on
+   every reload; the gateway answers 410 immediately).
+
+### Deferred
+* **2b**: WASM provider host (capability-scoped host functions, fuel/memory limits, provider registry — the
+  calendar stub gets a real provider here).
+* **2c**: process supervisor for ffmpeg/RTSP-class components (cgroup/rlimit/timeouts, restart policy).
+* Server-signed grant bundles and per-client scoping; per-client credentials for the gateway; the player.js hook
+  for the cached player path; dashboard editor integration/preview page; secrets admin write API; step-up
+  approval for high-risk packages; a `mountAll` placeholder scanner.
