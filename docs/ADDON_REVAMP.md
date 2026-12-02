@@ -202,7 +202,7 @@ revocation can stop it quickly. Non-goals in 2a: protection from a widget burnin
 | SSRF-safe fetcher (`addon_runtime::net`) | https only; host and port must equal the declaration; the host resolves DNS itself and **any** non-public address (existing `disallowed_proxy_ip` plus NAT64, 6to4/Teredo-embedded, documentation, site-local, benchmarking, multicast, v4-mapped…) rejects the whole lookup; the connection is pinned to the validated IP (`reqwest.resolve`, `no_proxy`, `https_only`) so DNS rebinding cannot win between check and connect; redirects off or same-host ≤3 hops, each re-validated and re-resolved; size/time/content-type/status caps |
 | Secrets | `<data>/addon-secrets/<addon-id>/<slot>` (0600, no symlinks, ≤4 KiB, no control chars), injected by the host only on the first hop; never in the descriptor, init message or logs; any echo of the secret in an upstream body is redacted before it reaches the widget. No write API yet (admin places the file) |
 | Kill switches | per-widget unload on disable/revoke/update (status poll + 410 from gateway), per-add-on admin disable (Phase 1 API), and global `addons.disabled` file (`/etc/screentra-cast/addons.disabled`, env `SCREENTRA_CAST_ADDONS_DISABLED_FILE`) which makes every runtime route 503 |
-| Cross-add-on data | `host_api_read` channel `calendar` is a **stub**: declaration + permission check are real, the provider registry is empty so it answers 501 `provider_unavailable` |
+| Cross-add-on data | `host_api_read` channel `calendar` is a **stub**: declaration + permission check are real, the provider registry is empty so it answers 501 `provider_unavailable` (**made real in 2b**, see below) |
 
 New routes (flag on): `GET /addon-assets/{id}/{digest}/{*path}` (unauthenticated by necessity — an opaque-origin
 iframe cannot carry credentials; the URL is content-addressed and gated by the checks above, and it serves
@@ -339,3 +339,70 @@ recycled after 1000 calls or 10 minutes, exit on their own after 60 s idle (and 
 leaves no orphans), and at most 4 run at once. Errors reaching the widget are stable codes only
 (`provider_timeout`, `provider_limit`, `provider_bad_output`, `provider_invalid`, `provider_failed`,
 `provider_disabled`, `provider_sandbox_unavailable`, `provider_unavailable`) — no guest text, paths or addresses.
+
+### What is enforced where (2b)
+| Property | Enforced by |
+|---|---|
+| Runtime not in the server | separate package `addon-host/`; server `Cargo.lock`/deps untouched; helper = 15 crates, 1.2 MB |
+| Only verified code runs | `AddonLoader::load_active` on **every** provider call (enabled, grant covers the digest, live trust re-check, revocations); the module is read through `read_asset` (digest-verified against the signed manifest) and sent to the helper per spawn |
+| No ambient authority | module imports limited to `screentra_host_v1`; WASI/`env`/unknown imports fail the load; start function disabled; no FS/env/sockets/randomness/high-res clock |
+| Compute limits | fuel 20 M/call, memory 16 MiB, stack 256 KiB, recursion 512, response ≤256 KiB, ≤4 fetches, ≤4 publishes, ≤16 logs (helper clamps whatever the server asks); wall-clock 5 s compute / 30 s total then SIGKILL |
+| OS confinement of the helper | self-applied before the first read: closed fds, `no_new_privs`, non-dumpable, empty user+net namespace with all capabilities dropped, rlimits AS/CPU/NOFILE, NPROC 0, FSIZE/CORE/MEMLOCK 0; **verified by the server from `/proc/<pid>/limits`** (mismatch → refuse); env cleared, cwd `/`, stdio pipes only |
+| Network only via declared channels | `host_fetch` → same-package `network_egress` channel → the 2a gateway/SSRF fetcher; the helper has no usable network of its own |
+| Cross-add-on reads | both sides re-checked per read; no wildcard `allow`; indistinguishable refusals; value bound to the publisher's digest; ≤128 channels, per-channel size/interval |
+| Abuse containment | calls serialised per provider; failed helper discarded; circuit breaker (3 failures/5 min → 2 min cooldown); ≤4 helpers; recycle after 1000 calls/10 min; idle exit 60 s; stdin EOF exit (no orphans after a server crash); gateway cache + min-interval + 120 req/min per add-on in front of it (a provider's own fetches are not counted again, but each call is capped at 4 and each channel keeps its interval) |
+| Kill switches | per-add-on disable/revoke → next call 410 before any helper is touched (idle helper exits within 60 s; `ProviderHost::stop_addon` kills at once — not yet wired to the admin API); global `addons.disabled` file still 503s every route; `SCREENTRA_CAST_ADDON_PROVIDERS` unset = nothing runs |
+
+### Tests (2b)
+* Helper (`addon-host`, `cargo test`, 26): engine unit tests on hand-written hostile modules (infinite loop/fuel,
+  native-stack regression, memory bomb, `memory.grow` past the limit, huge/malformed output, bad pointers, traps,
+  WASI/unknown imports, start function, fetch/publish/log flooding, wrong ABI) and process-level tests (limits read from
+  `/proc/<pid>/limits`, `NoNewPrivs`, empty `CapEff`, own netns, CPU-rlimit kill, address-space bomb, idle/EOF exit,
+  protocol abuse: oversized/unknown/garbage frames, wrong host_result) + a check that checked-in `.wasm` equals its `.wat`.
+* Server (`src/addon_runtime/provider_tests.rs` + `channels.rs`, 20): declaration parsing and rejection table,
+  manifest cross-validation, bus limits and digest binding, `/proc` limit parser, flag-off/501, missing helper,
+  crashing/silent/garbage helpers + circuit breaker, a helper with the wrong kernel limits refused, **end to end with the real
+  helper** (`e2e_*`, need `SCREENTRA_CAST_ADDON_HOST_BIN`; skipped loudly otherwise): the checked-in signed fixture package,
+  cross-add-on permissions in both directions (reader grant, publisher grant, `allow`, disabled publisher, stranger, updated
+  publisher), infinite loop killed by fuel and by wall clock + breaker, trap/memory bomb/huge/malformed/bad pointer/WASI
+  import, fetch to undeclared channel/private IP/link-local metadata address/oversized body/flood, revoked key (live)/disabled/
+  removed, OS limits visible in `/proc`, killed helper replaced, rate limiting, concurrency.
+* JS: `tests/addon-widget-host.integration.js` extended for the init/heartbeat diagnostics (below).
+
+### Step-3 follow-ups
+* **`init` / `heartbeat` missing from the host event log — by design, not a bug.** `init` is a host→widget message
+  (the host never receives it) and `heartbeat` only refreshes the watchdog timestamp; the host only ever emitted
+  `ready`, `log`, `resize`, `reload`, `degraded`, `unloaded`. The hello-widget's SDK does send both (`init` is received
+  — it logs "initialised" — and `heartbeat` every 2 s). To make the handshake visible the host now also emits `init`
+  (after `ready`, when it sends it) and a single `heartbeat {first:true}` per load; later heartbeats stay silent to avoid
+  flooding. A widget that never heartbeats is handled as documented: the 5 s watchdog reloads it (event `reload` with
+  reason `no heartbeat`) up to 3 times, then emits `degraded` and replaces it with the fallback; now covered by a test.
+* **Permissions-Policy**: removed `ambient-light-sensor`, `battery`, `bluetooth`, `document-domain`, `web-share`
+  (not recognised by Chrome → console noise, no protection). All 25 remaining recognised features stay `()`; the test
+  asserts the unknown names are gone and every entry is denied.
+
+### Decisions / residual risks (please review)
+1. **WASM providers are not classed "high risk"** (`is_high_risk` unchanged): a provider can only compute and use
+   declared network channels. If you want an explicit approval step for any package that ships code, it is one line.
+2. **No seccomp.** No seccomp crate is in the dependency tree and none was added. The helper is confined by user+net
+   namespaces, dropped capabilities, `no_new_privs` and rlimits instead; a wasmi escape would run as the service user
+   *inside an empty netns with no capabilities and no ability to fork*, but with the file permissions of that user.
+   Adding a seccomp allow-list (libc `prctl`/BPF by hand, or `seccompiler`) is the next hardening step.
+3. **User namespaces are required for the network isolation**; they work for this service user on the VM. Elsewhere the
+   helper runs without a private netns and says so in the log (`require_netns` turns that into a refusal).
+4. Providers are **on demand only** (a widget request triggers a call). No scheduler, so a publisher only updates
+   while something asks for its `summary`-type channel. A periodic trigger belongs with the server-side scheduler (2c).
+5. The cross-add-on `allow` list names add-on ids chosen by the *publisher*; a reader needs no consent. Anything
+   published is visible to every listed add-on and, through them, to their widgets. Do not publish personal data to
+   third-party ids.
+6. Defaults (fuel 20 M, 16 MiB, 5 s/30 s, breaker 3/5 min/2 min, 4 helpers) are guesses to tune on real providers.
+7. Helper build needs crates.io access once (not in the offline cache); `cargo vendor` would make it hermetic.
+8. `stop_addon` is not yet called by the admin disable/revoke handlers (they rely on the 410 + 60 s idle exit).
+
+### Deferred to 2c and later
+* **2c plan — process supervisor** for ffmpeg/RTSP-class `service` components: reuse the helper's confinement code
+  (`sandbox.rs`) as a launcher, per-component cgroup v2 slice (cpu/memory/pids, needs a delegated cgroup or a systemd
+  unit — the first thing that needs root/sudo, so it needs your sign-off), restart policy with the same breaker, stdout
+  framing/health checks, a per-component network allow-list (netns + explicit forwarder) for RTSP, hardware access via
+  the existing `addon_capabilities` grants, and a scheduler for periodic provider calls.
+* seccomp allow-list for the helper; `stop_addon` wiring; per-client scoping; everything still listed under 2a.
