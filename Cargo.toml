@@ -53,3 +53,14 @@ uuid = { version = "1", features = ["v4"] }
 axum-server = { version = "0.8", features = ["tls-rustls"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rcgen = "0.13"
+
+[[bin]]
+name = "screentra-cast"
+path = "src/main.rs"
+
+# Add-on packaging tool (keygen / pack / sign / validate / verify).  Shares the
+# server's verifier through `#[path]`; not part of the server's test run.
+[[bin]]
+name = "screentra-addon"
+path = "src/bin/screentra-addon.rs"
+test = false
