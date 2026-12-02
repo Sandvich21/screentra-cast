@@ -401,9 +401,112 @@ leaves no orphans), and at most 4 run at once. Errors reaching the widget are st
 8. `stop_addon` is not yet called by the admin disable/revoke handlers (they rely on the 410 + 60 s idle exit).
 
 ### Deferred to 2c and later
-* **2c plan — process supervisor** for ffmpeg/RTSP-class `service` components: reuse the helper's confinement code
+* **2c (done on branch `addon-revamp/phase2c`, see the Phase 2c section below)** — original plan: process supervisor for ffmpeg/RTSP-class `service` components: reuse the helper's confinement code
   (`sandbox.rs`) as a launcher, per-component cgroup v2 slice (cpu/memory/pids, needs a delegated cgroup or a systemd
   unit — the first thing that needs root/sudo, so it needs your sign-off), restart policy with the same breaker, stdout
   framing/health checks, a per-component network allow-list (netns + explicit forwarder) for RTSP, hardware access via
   the existing `addon_capabilities` grants, and a scheduler for periodic provider calls.
 * seccomp allow-list for the helper; `stop_addon` wiring; per-client scoping; everything still listed under 2a.
+
+---
+
+## Phase 2c (branch `addon-revamp/phase2c`): process supervisor for service-tier components
+
+A *service* is a long-running native program shipped inside a signed package (ffmpeg/RTSP-class). It is **off by
+default** (`SCREENTRA_CAST_ADDON_SERVICES=1` plus `SCREENTRA_CAST_ADDON_LAUNCH_BIN`), needs the existing
+trust/grant checks **and** an explicit per-add-on "services" approval, and runs only inside the sandbox below. If any
+required layer is unavailable the service is *not started* (fail closed) and the status says why.
+
+### Also in this phase
+* **Explicit "providers" approval** (asked for after 2b): `Grant.approvals.providers`, off by default, set only by an
+  admin via `POST /api/addons/_v2/<id>/approvals`, written to the audit log (who/when/what, bound to the grant). The
+  gateway refuses provider calls and `enable` without it (`approval_required`); a grant change/update resets it.
+* **`services` approval**: same mechanism; doubles as the execution approval for any package that ships code
+  (`is_high_risk`; `network_connect` is now high-risk too).
+* **Scheduler** (`addon_runtime/scheduler.rs`): a provider `widget_provide` channel may declare `schedule_s`
+  (30–86400, only for channels without required params). One background loop calls due providers (≤ 8 per tick, only
+  enabled + approved + active add-ons) and runs the enforcement sweep; global kill switch / disable / revoke stop it.
+* **`stop_addon` is now wired** into admin disable / remove / revoke / update and the sweep (providers **and** services).
+
+### Components and manifest
+Two new capabilities (both validated at pack/install time, `addon_pkg/service.rs`):
+* `service_runtime`: `{component, restart: on_failure|always|never, memory_mb 16–4096, pids 4–1024, cpu_percent 5–800,
+  tmp_mb 1–1024, nofile 16–4096, health_silence_s 0|5–3600}` (defaults 256 MB / 64 pids / 100 % / 64 MB tmp / 256 fds).
+* `network_connect`: `{targets: [{name, component, host (IP or lowercase DNS name), port}]}`, ≤ 8 targets.
+
+### Launcher (`screentra-addon-launch`, 450 KB, same crate as the WASM helper)
+Chain: **A** (launcher) → **B** (pid-namespace parent) → **init (PID 1)** → **component (PID 2)**.
+* A joins its cgroup, `unshare(NEWUSER)` (maps to its own uid, `setgroups deny`), then `NEWNET|NEWIPC|NEWUTS`, brings
+  `lo` up; B does `NEWPID`; init does `NEWNS`, builds a tmpfs root (read-only binds of `/usr`, `/lib*`, `/bin`, `/sbin`,
+  `/etc/alternatives`, `/etc/ld.so.cache`; the staged, digest-verified package at `/app` read-only; a size-limited
+  `noexec` `/tmp`; a minimal `/dev` of null/zero/urandom/random; `/proc` of the pid namespace), `pivot_root(".", ".")` +
+  detach (nothing of the old root remains), drops all capabilities and the bounding set, `no_new_privs`, rlimits,
+  seccomp, then forks the component. The component sees only `/app /usr /lib* /bin /sbin /etc(min) /dev /proc /tmp`
+  (no `/home`, no data dir, no `/etc/shadow`), PIDs 1 and 2, and an empty network namespace with only `lo`.
+* Control channel: fd 3 (`SOCK_SEQPACKET`, JSON + `SCM_RIGHTS`) between server and launcher; everything else is closed.
+* **No orphans**: `PDEATHSIG` chain, control-socket EOF, `cgroup.kill`, plus the supervisor kills the whole cgroup.
+
+### Enforced vs. not (with evidence)
+| Property | Status | Evidence (measured on the VM) |
+|---|---|---|
+| Private filesystem view, read-only code, `/tmp` limited + noexec | **enforced** | `launch.rs` private_world test: only app/usr/lib/bin/sbin/etc/dev/proc/tmp visible, writes `EROFS` except `/tmp`; disk-fill stops at `tmp_mb` |
+| Capabilities / `no_new_privs` / own pid+net+ipc+uts+mount+user ns | **enforced** | `CapEff/CapBnd = 0`, `NoNewPrivs 1`, PIDs `[1,2]`, `setuid(0)` fails; verified by the server from the launcher's report |
+| Namespace/privilege escapes | **blocked (deny list)** | ptrace, mount family, unshare, setns, pivot_root, chroot, bpf, io_uring, userfaultfd, keyctl, perf_event_open, reboot, kexec, init_module, open_by_handle_at, user/net `clone` flags → `EPERM`; `clone3` → `ENOSYS` |
+| Memory limit | **cgroup `memory.max` (+`swap.max 0`, `oom.group`)** when a delegated cgroup exists; **else `RLIMIT_DATA`** (heap/anonymous only) — status says which | cgroup: 64 MiB bomb OOM-killed, peak 64 MiB; fallback: bomb stops at 56 MiB (limit 64) / 88 MiB (limit 96) |
+| Process limit | **cgroup `pids.max` or `RLIMIT_NPROC`** | fork bomb capped at 14 extra processes (`pids=16`) in 52 ms; 15 with nproc 20 in the launcher test |
+| CPU limit | **cgroup `cpu.max` only if the cpu controller is delegated; else `RLIMIT_CPU` hard-kill + `nice` only — reported "NOT enforced (nice only)"** | `cpu.max=10 %` → used 10.1 % of one CPU over 4 s (3.58 s throttled); `RLIMIT_CPU=1` → killed at 1.004 s |
+| Network | **no network except an allow-listed relay** (below) | `ENETUNREACH` to the internet/LAN, `ECONNREFUSED` to the server's own loopback ports |
+| Orphans after server death | **enforced** | supervisor dropped without stop: all processes gone in 3 ms; `kill -9` of the real test server: gone in 0.06 s |
+| Restart policy / breaker | **enforced** | backoff 1 s→60 s (test 100/200/400 ms); breaker opened after 3 failures in 0.93 s, no starts while paused, retried after the cooldown (real: 3 failures/5 min → 2 min pause) |
+| Health | **output-silence watchdog** (`health_silence_s`) + exit status | silent service restarted after 6.08 s (limit 5 s) |
+| Stop on disable/revoke/update | **enforced** | revoke: service processes gone in 0.0 s on the test instance; update (new digest) stops the old service |
+| seccomp | **deny list only** (not an allow list) | see gaps |
+| Start latency | measured | reconcile → running (stage, cgroup, 6 namespaces, pivot_root, seccomp, first output): ~360 ms; ffmpeg 2 s `testsrc` encode inside the sandbox: exit 0 |
+
+### Network allow-list for RTSP (what is and is not enforced)
+The component has **no network of its own**. For each declared `network_connect` target the launcher listens on a
+loopback port inside the component's netns (`127.0.0.1:20000+index`, passed as `SCREENTRA_NET_<NAME>`); every connection
+is relayed through a descriptor the *server* opens, after the server re-checks:
+the target is in the manifest for that component; the resolved address is not loopback/link-local/multicast/
+unspecified/broadcast/reserved (the server's own services and cloud-metadata addresses are unreachable; the LAN is
+allowed by design because cameras live there); ≤ 60 connects/min. **TCP only**: RTSP must use TCP-interleaved
+transport (`rtsp_transport tcp`); UDP is not available. DNS names are resolved by the server at connect time. A target
+pointing at the server itself is refused (`connects_refused` in the status).
+
+### cgroup v2 without root
+No root script was needed. As user `tech`, `systemd-run --user --scope -p Delegate=yes` yields a delegated cgroup
+subtree; `CgroupManager` (`addon_runtime/cgroup.rs`) moves only its own process lineage into a leaf, enables
+controllers, and creates one cgroup per service with memory/swap/oom-group/pids/cpu limits. It refuses (and reports the
+fallback) if unrelated processes share the cgroup or memory+pids are not delegated.
+* Test instance: `/home/tech/addon-phase2-test/start_scoped.sh` (starts it inside the scope `screentra-addon-phase2-test.scope`,
+  2 GiB / 600 tasks) and `stop_scoped.sh` (undo). Neither touches the production unit.
+* **Production would need `Delegate=yes` (optionally `DelegateSubgroup=`) in the `screentra-cast-server` unit**; that is
+  a deliberate decision for the owner and was *not* applied. Without it services still run, with the rlimit fallback
+  and the weaker CPU story above (status shows `cgroup=false`).
+
+### Tests (2c)
+* Helper (`addon-host`): 37 (14 unit + 1 fixtures + 11 launcher hostile + 11 process). Launcher tests: private world, escape
+  syscalls, fork bomb, memory bomb, CPU spin, disk fill, orphans (component SIGKILL / launcher SIGKILL / server EOF),
+  graceful vs forced stop (stubborn component killed after 501 ms with a 500 ms grace), network relay allow-list, real
+  `ffmpeg` on a local `lavfi testsrc` (never a camera), bad env fails closed.
+* Server: 13 supervisor tests (`service_tests.rs`: start/approval gate, restart/backoff/breaker, watchdog, fork/memory/CPU bombs
+  via cgroup and via fallback, orphans, update/revoke/disable, address policy, cgroup limits and `cgroup.kill`), manifest and
+  `schedule_s` validation tests, scheduler e2e, approval tests; admin `_services` route (`GET /api/addons/_v2/_services`).
+* Whole-server run: 655 passed (baseline 636) under the delegated scope with the launcher; no `sudo`/`systemctl`/`killall`/
+  `pkill` call recorded by the PATH shims (0 lines).
+
+### Residual risks / gaps (please review)
+1. **seccomp is a deny list, not an allow list.** An allow list for ffmpeg-class programs needs a long syscall list that
+   varies by build/codec; I did not guess one. Everything not listed stays available, so a kernel bug in an allowed
+   syscall or the user-namespace/mount surface remains reachable from a component. Next step: record real ffmpeg traces
+   and build an allow list.
+2. Services run as the **same uid** as the server (mapped into a user namespace with no capabilities). A kernel
+   user-namespace exploit would run as that user. Ubuntu's `apparmor_restrict_unprivileged_userns` (or
+   `kernel.unprivileged_userns_clone=0`) makes the launcher fail closed ("isolation unavailable").
+3. CPU limiting needs the cpu controller delegated; otherwise only `nice` + `RLIMIT_CPU`. Fallback memory limit covers heap
+   only (file-backed/shared/stack memory is not counted); `/tmp` is tmpfs and counts against memory.
+4. RTSP only over TCP; no UDP; DNS resolved server-side; the LAN is reachable through declared targets.
+5. Staging copies the package into the run dir (≤ 256 MiB per service, ≤ 4 services) while a component runs.
+6. Defaults (256 MB / 64 pids / backoff 1 s→60 s / silence watchdog) are guesses to tune with a real camera pipeline.
+7. The supervisor reconciles every ~10 s, so a newly approved service starts within about that interval.
+8. Hardware access (GPU/V4L2) is not exposed to components; it needs explicit `addon_capabilities` plumbing.
