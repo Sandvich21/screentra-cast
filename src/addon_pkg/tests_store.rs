@@ -17,8 +17,8 @@ fn install(store: &PackageStore, trust: &TrustStore, bytes: &[u8]) -> Result<sup
     store.install(&raw(bytes), trust, &opts(&Tier::ALL))
 }
 
-fn new_store() -> PackageStore {
-    PackageStore::new(temp_dir("store").join("addons-v2"))
+fn new_store() -> TestStore {
+    TestStore::new("store")
 }
 
 #[test]

@@ -416,7 +416,7 @@ mod tests {
         path.to_str().unwrap()
     }
 
-    fn source_dir(id: &str, version: &str) -> PathBuf {
+    fn source_dir(id: &str, version: &str) -> crate::addon_pkg::testkit::TempDir {
         let dir = temp_dir("cli-src");
         std::fs::create_dir_all(dir.join("web")).unwrap();
         std::fs::write(dir.join("web/index.html"), "<html>cli</html>").unwrap();

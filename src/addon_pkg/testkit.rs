@@ -57,8 +57,59 @@ pub fn raw(bytes: &[u8]) -> RawPackage {
     read_package_bytes(bytes, &Limits::default()).unwrap()
 }
 
-pub fn temp_dir(label: &str) -> std::path::PathBuf {
+/// A uniquely named directory under the system temp dir that is removed when
+/// the guard is dropped (including when the test panics).  Holds only
+/// `screentra-pkg-*` directories created by this process.
+pub struct TempDir(std::path::PathBuf);
+
+impl std::ops::Deref for TempDir {
+    type Target = std::path::Path;
+    fn deref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl AsRef<std::path::Path> for TempDir {
+    fn as_ref(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // Best effort; a test may have tightened permissions inside.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+pub fn temp_dir(label: &str) -> TempDir {
     let dir = std::env::temp_dir().join(format!("screentra-pkg-{label}-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    dir
+    TempDir(dir)
+}
+
+/// A package store whose backing directory is removed when it is dropped.
+pub struct TestStore {
+    store: super::store::PackageStore,
+    _dir: TempDir,
+}
+
+impl TestStore {
+    pub fn new(label: &str) -> TestStore {
+        let dir = temp_dir(label);
+        let store = super::store::PackageStore::new(dir.join("addons-v2"));
+        TestStore { store, _dir: dir }
+    }
+}
+
+impl std::ops::Deref for TestStore {
+    type Target = super::store::PackageStore;
+    fn deref(&self) -> &super::store::PackageStore {
+        &self.store
+    }
 }

@@ -3,7 +3,6 @@
 use super::crypto::SigningKey;
 use super::manifest::*;
 use super::seed::{seed, SeedConfig};
-use super::store::PackageStore;
 use super::testkit::*;
 use super::tests_trust::{first_party, revocation, root_key_and_trust};
 use super::trust::*;
@@ -11,7 +10,7 @@ use std::collections::BTreeMap;
 
 // ---- seeding --------------------------------------------------------------
 
-fn seed_setup() -> (SigningKey, TrustStore, PackageStore, std::path::PathBuf) {
+fn seed_setup() -> (SigningKey, TrustStore, TestStore, TempDir) {
     let (key, trust) = first_party();
     (key, trust, new_store_in_temp(), temp_dir("seed"))
 }
@@ -138,6 +137,6 @@ fn checked_in_fixture_package_seeds_with_its_checked_in_trust_store() {
     assert_eq!(report.skipped[0].1, "unknown_key");
 }
 
-fn new_store_in_temp() -> PackageStore {
-    PackageStore::new(temp_dir("fixture-store").join("addons-v2"))
+fn new_store_in_temp() -> TestStore {
+    TestStore::new("seed-store")
 }
