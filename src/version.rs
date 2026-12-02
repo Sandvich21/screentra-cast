@@ -308,6 +308,17 @@ pub fn configured_service() -> (String, &'static str) {
 }
 
 pub fn restart_configured_service() -> Result<(), String> {
+    // Unit tests must never restart a real service (see backup_api::systemctl_action).
+    #[cfg(test)]
+    {
+        return Err("restart skipped in unit tests".to_string());
+    }
+    #[cfg(not(test))]
+    restart_configured_service_real()
+}
+
+#[cfg(not(test))]
+fn restart_configured_service_real() -> Result<(), String> {
     let (service, kind) = configured_service();
     let mut command = if kind == "user" {
         let mut command = Command::new("systemctl");
