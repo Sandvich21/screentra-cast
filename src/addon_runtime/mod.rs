@@ -13,10 +13,12 @@
 #![allow(dead_code)]
 
 pub mod assets;
+pub mod bus;
 pub mod gateway;
 pub mod http;
 pub mod limits;
 pub mod net;
+pub mod provider;
 pub mod secrets;
 
 #[cfg(test)]

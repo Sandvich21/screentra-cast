@@ -304,7 +304,23 @@ impl PackageManifest {
             }
         }
         // Declared widget data channels (Phase 2a): the same rules the host enforces.
-        super::channels::parse_channels(&self.capabilities)?;
+        let channels = super::channels::parse_channels(&self.capabilities)?;
+        super::channels::parse_publications(&self.capabilities)?;
+        // WASM providers (Phase 2b): a provider component is exactly one listed `.wasm` file, and a
+        // provider-backed channel can only name such a component of this same package.
+        for component in self.components.iter().filter(|c| c.kind == "provider") {
+            let entry = component.entry.as_deref().ok_or_else(|| invalid("a provider component needs a .wasm entry"))?;
+            if !entry.ends_with(".wasm") {
+                return Err(invalid("a provider component's entry must be a .wasm file"));
+            }
+        }
+        for decl in &channels {
+            if let super::channels::ChannelDecl::Provider(p) = decl {
+                if !self.components.iter().any(|c| c.kind == "provider" && c.id == p.component) {
+                    return Err(invalid(format!("channel '{}' names a provider component that does not exist", p.name)));
+                }
+            }
+        }
         Ok(())
     }
 }

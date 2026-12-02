@@ -9,11 +9,13 @@
 //! from the last good payload (`stale: true`) when there is one.
 
 use super::assets::{ActiveAddon, AddonLoader};
+use super::bus::ChannelBus;
 use super::limits::{MinInterval, RateLimiter, TtlCache};
 use super::net::{FetchError, FetchPlan, Fetcher};
+use super::provider::{ProviderHost, ProviderKey};
 use super::secrets::SecretStore;
 use super::RuntimeError;
-use crate::addon_pkg::channels::{ChannelDecl, HttpChannel, SecretPlacement};
+use crate::addon_pkg::channels::{ChannelDecl, HttpChannel, ProviderChannel, SecretPlacement, PUBLISH_CAPABILITY};
 use base64::Engine;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
@@ -61,24 +63,12 @@ struct Cached {
     at: String,
 }
 
-/// Cross-add-on channel providers (calendar).  Phase 2a ships no provider.
-pub trait ProviderRegistry: Send + Sync {
-    fn serve(&self, provider: &str, channel: &str) -> Option<Value>;
-}
-
-pub struct NoProviders;
-
-impl ProviderRegistry for NoProviders {
-    fn serve(&self, _provider: &str, _channel: &str) -> Option<Value> {
-        None
-    }
-}
-
 pub struct Gateway {
     loader: Arc<AddonLoader>,
     fetcher: Fetcher,
     secrets: Arc<dyn SecretStore>,
-    providers: Arc<dyn ProviderRegistry>,
+    provider_host: Option<Arc<ProviderHost>>,
+    bus: Arc<ChannelBus>,
     config: GatewayConfig,
     requests: RateLimiter,
     intervals: MinInterval,
@@ -151,11 +141,34 @@ impl Gateway {
         loader: Arc<AddonLoader>,
         fetcher: Fetcher,
         secrets: Arc<dyn SecretStore>,
-        providers: Arc<dyn ProviderRegistry>,
         config: GatewayConfig,
     ) -> Gateway {
         let cache = TtlCache::new(config.cache_max_entries, config.cache_max_bytes);
-        Gateway { loader, fetcher, secrets, providers, config, requests: RateLimiter::default(), intervals: MinInterval::default(), cache }
+        Gateway {
+            loader,
+            fetcher,
+            secrets,
+            provider_host: None,
+            bus: Arc::new(ChannelBus::default()),
+            config,
+            requests: RateLimiter::default(),
+            intervals: MinInterval::default(),
+            cache,
+        }
+    }
+
+    /// Attach the sandboxed WASM provider host (Phase 2b, behind `SCREENTRA_CAST_ADDON_PROVIDERS`).
+    pub fn with_provider_host(mut self, host: Arc<ProviderHost>) -> Gateway {
+        self.provider_host = Some(host);
+        self
+    }
+
+    pub fn provider_host(&self) -> Option<&Arc<ProviderHost>> {
+        self.provider_host.as_ref()
+    }
+
+    pub fn bus(&self) -> &ChannelBus {
+        &self.bus
     }
 
     pub fn loader(&self) -> &AddonLoader {
@@ -184,13 +197,157 @@ impl Gateway {
                 if !supplied.is_empty() {
                     return Err(RuntimeError::new(400, "bad_params", "this channel takes no parameters"));
                 }
-                match self.providers.serve(&internal.provider, &internal.channel) {
-                    Some(payload) => Ok(ChannelResponse { payload, stale: false, at: now.to_rfc3339() }),
-                    None => Err(RuntimeError::new(501, "provider_unavailable", "no provider serves this channel yet")),
+                if !self.requests.allow(&addon.id, mono, self.config.per_addon_rpm, Duration::from_secs(60)) {
+                    return Err(RuntimeError::new(429, "rate_limited", "too many data requests from this add-on"));
                 }
+                self.read_published(&addon.id, &internal.provider, &internal.channel, now)
             }
+            ChannelDecl::Provider(provider) => self.provider_channel(&addon, provider, supplied, now, mono).await,
             ChannelDecl::Http(http) => self.http_channel(&addon, http, supplied, now, mono).await,
         }
+    }
+
+    /// Reader side of a cross-add-on channel.  Every check is made against the *current* state of the
+    /// publisher (live trust, enabled, granted `events_publish`, declared channel, reader in `allow`);
+    /// the reader's own declaration and grant were checked by the caller.
+    fn read_published(&self, reader: &str, publisher_id: &str, channel: &str, now: DateTime<Utc>) -> Result<ChannelResponse, RuntimeError> {
+        let unavailable = || RuntimeError::new(503, "publisher_unavailable", "the add-on that publishes this channel is not available");
+        let publisher = self.loader.load_active(publisher_id, now).map_err(|_| unavailable())?;
+        if !publisher.grant.capabilities.iter().any(|g| g == PUBLISH_CAPABILITY) {
+            return Err(unavailable());
+        }
+        let decl = publisher.publications.iter().find(|p| p.name == channel).ok_or_else(unavailable)?;
+        if !decl.allow.iter().any(|a| a == reader) {
+            // Same answer as "not published" so a reader cannot probe what a publisher offers others.
+            return Err(unavailable());
+        }
+        match self.bus.read(&publisher.id, &publisher.record.manifest_sha256, channel) {
+            Some((payload, at)) => Ok(ChannelResponse { payload, stale: false, at }),
+            None => Err(RuntimeError::new(404, "no_value", "nothing has been published to this channel yet")),
+        }
+    }
+
+    /// Answer a provider's `fetch` / `publish` request.  Providers have no sockets: a fetch goes through the
+    /// package's own declared `network_egress` channel (all the usual checks, secrets stay host-side), and a
+    /// publish goes through the add-on's declared `events_publish` channels.  Never returns an `Err`; the
+    /// answer is a small JSON object the provider can parse.
+    async fn provider_host_op(&self, addon: &ActiveAddon, op: &str, request: &Value, now: DateTime<Utc>, mono: Instant) -> Value {
+        let fail = |code: &str| serde_json::json!({ "ok": false, "error": code });
+        let Some(name) = request.get("channel").and_then(Value::as_str) else { return fail("bad_request") };
+        match op {
+            "fetch" => {
+                let mut supplied = BTreeMap::new();
+                if let Some(params) = request.get("params") {
+                    let Some(map) = params.as_object() else { return fail("bad_request") };
+                    for (k, v) in map {
+                        let Some(s) = v.as_str() else { return fail("bad_request") };
+                        supplied.insert(k.clone(), s.to_string());
+                    }
+                }
+                let Some(ChannelDecl::Http(http)) = addon.channels.iter().find(|c| c.name() == name) else {
+                    return fail("unknown_channel");
+                };
+                if !addon.grant.capabilities.iter().any(|g| g == "network_egress") {
+                    return fail("not_granted");
+                }
+                match self.http_channel_counted(addon, http, &supplied, now, mono, false).await {
+                    Ok(r) => serde_json::json!({ "ok": true, "status": 200, "payload": r.payload, "stale": r.stale, "at": r.at }),
+                    Err(e) => fail(e.code),
+                }
+            }
+            "publish" => {
+                let Some(value) = request.get("value") else { return fail("bad_request") };
+                if !addon.grant.capabilities.iter().any(|g| g == PUBLISH_CAPABILITY) {
+                    return fail("not_granted");
+                }
+                let Some(decl) = addon.publications.iter().find(|p| p.name == name) else { return fail("unknown_channel") };
+                match self.bus.publish(
+                    &addon.id,
+                    &addon.record.manifest_sha256,
+                    name,
+                    value.clone(),
+                    decl.max_bytes,
+                    Duration::from_secs(decl.min_interval_s),
+                    now.to_rfc3339(),
+                    mono,
+                ) {
+                    Ok(()) => serde_json::json!({ "ok": true }),
+                    Err(e) => fail(e.code),
+                }
+            }
+            _ => fail("bad_request"),
+        }
+    }
+
+    async fn provider_channel(
+        &self,
+        addon: &ActiveAddon,
+        channel: &ProviderChannel,
+        supplied: &BTreeMap<String, String>,
+        now: DateTime<Utc>,
+        mono: Instant,
+    ) -> Result<ChannelResponse, RuntimeError> {
+        let host = self
+            .provider_host
+            .as_ref()
+            .ok_or_else(|| RuntimeError::new(501, "providers_disabled", "WASM providers are not enabled on this server"))?;
+        let values = channel.check_params(supplied).map_err(|m| RuntimeError::new(400, "bad_params", m))?;
+        if !self.requests.allow(&addon.id, mono, self.config.per_addon_rpm, Duration::from_secs(60)) {
+            return Err(RuntimeError::new(429, "rate_limited", "too many data requests from this add-on"));
+        }
+        let cache_key = format!(
+            "P|{}|{}|{}|{}",
+            addon.id,
+            addon.record.manifest_sha256,
+            channel.name,
+            values.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&")
+        );
+        let cached = self.cache.get(&cache_key, mono);
+        if let Some((hit, age)) = &cached {
+            if *age < Duration::from_secs(channel.cache_s) {
+                return Ok(ChannelResponse { payload: hit.payload.clone(), stale: false, at: hit.at.clone() });
+            }
+        }
+        let stale_response = |reason: RuntimeError| -> Result<ChannelResponse, RuntimeError> {
+            match &cached {
+                Some((hit, age)) if *age <= self.config.stale_max_age => {
+                    Ok(ChannelResponse { payload: hit.payload.clone(), stale: true, at: hit.at.clone() })
+                }
+                _ => Err(reason),
+            }
+        };
+        let interval_key = format!("P|{}|{}", addon.id, channel.name);
+        if !self.intervals.allow(&interval_key, mono, Duration::from_secs(channel.min_interval_s)) {
+            return stale_response(RuntimeError::new(429, "rate_limited", "this channel was called too recently"));
+        }
+        // The module is a file listed (and digest-verified) by the signed manifest.
+        let component = addon
+            .manifest
+            .components
+            .iter()
+            .find(|c| c.kind == "provider" && c.id == channel.component)
+            .ok_or_else(|| RuntimeError::new(500, "integrity", "the provider component is missing"))?;
+        let entry = component.entry.as_deref().ok_or_else(|| RuntimeError::new(500, "integrity", "the provider has no module"))?;
+        let module = addon.read_asset(addon.url_digest(), entry)?;
+        let key = ProviderKey { addon_id: addon.id.clone(), digest: addon.record.manifest_sha256.clone(), component: component.id.clone() };
+        let request = serde_json::json!({ "channel": channel.name, "params": values });
+        let out = host
+            .call(&key, &module.bytes, request, |op, req| async move { self.provider_host_op(addon, &op, &req, now, mono).await })
+            .await;
+        let out = match out {
+            Ok(o) => o,
+            Err(failure) => {
+                log::warn!("addon {} channel {}: provider failed: {}", addon.id, channel.name, failure.code);
+                return stale_response(failure.to_runtime());
+            }
+        };
+        let size = serde_json::to_vec(&out.response).map(|v| v.len()).unwrap_or(usize::MAX);
+        if size > MAX_PAYLOAD_BYTES {
+            return stale_response(RuntimeError::new(502, "too_large", "payload exceeds the widget payload cap"));
+        }
+        let at = now.to_rfc3339();
+        self.cache.put(&cache_key, Cached { payload: out.response.clone(), at: at.clone() }, size, mono, self.config.stale_max_age);
+        Ok(ChannelResponse { payload: out.response, stale: false, at })
     }
 
     async fn http_channel(
@@ -201,8 +358,23 @@ impl Gateway {
         now: DateTime<Utc>,
         mono: Instant,
     ) -> Result<ChannelResponse, RuntimeError> {
+        self.http_channel_counted(addon, channel, supplied, now, mono, true).await
+    }
+
+    /// `count_request` is false for a provider's own `fetch`: the request that started the provider call
+    /// was already counted, and a call can fetch at most `max_fetches` times (plus the channel's own
+    /// minimum interval and cache apply as usual).
+    async fn http_channel_counted(
+        &self,
+        addon: &ActiveAddon,
+        channel: &HttpChannel,
+        supplied: &BTreeMap<String, String>,
+        now: DateTime<Utc>,
+        mono: Instant,
+        count_request: bool,
+    ) -> Result<ChannelResponse, RuntimeError> {
         let values = channel.check_params(supplied).map_err(|m| RuntimeError::new(400, "bad_params", m))?;
-        if !self.requests.allow(&addon.id, mono, self.config.per_addon_rpm, Duration::from_secs(60)) {
+        if count_request && !self.requests.allow(&addon.id, mono, self.config.per_addon_rpm, Duration::from_secs(60)) {
             return Err(RuntimeError::new(429, "rate_limited", "too many data requests from this add-on"));
         }
         let cache_key = format!(

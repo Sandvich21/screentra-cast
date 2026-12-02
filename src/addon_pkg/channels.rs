@@ -9,8 +9,14 @@
 //!   host and port are literal (placeholders may only appear in the path and
 //!   query), so the destination host is fixed by the signed manifest.
 //! * `host_api_read` — `"channels": [{ "name", "provider", "channel" }]`: a
-//!   cross-add-on channel served by another add-on (calendar).  Stub in Phase 2a:
-//!   the declaration and the permission check exist, no provider does.
+//!   cross-add-on channel published by another add-on (calendar).  The publisher
+//!   must declare it under `events_publish` and name the reader in `allow`.
+//! * `widget_provide` (Phase 2b) — `"channels": [{ "name", "component", "params", ... }]`: the
+//!   channel is answered by one of the package's own WASM `provider` components, run in the
+//!   sandboxed add-on host helper.  The provider can only reach the network through the
+//!   package's own `network_egress` channels.
+//! * `events_publish` (Phase 2b) — `"channels": [{ "name", "max_bytes", "min_interval_s", "allow" }]`:
+//!   channels the add-on may publish to (from a provider); `allow` lists the add-on ids that may read them.
 //!
 //! This module is pure (std + serde_json) so manifest validation and the
 //! `screentra-addon validate` command apply exactly the rules the host enforces.
@@ -40,6 +46,11 @@ pub const DEFAULT_CONTENT_TYPES: &[&str] = &[
 /// Capability kinds that may declare channels, and what each kind's channels are.
 pub const HTTP_CHANNEL_CAPABILITY: &str = "network_egress";
 pub const INTERNAL_CHANNEL_CAPABILITY: &str = "host_api_read";
+pub const PROVIDER_CHANNEL_CAPABILITY: &str = "widget_provide";
+pub const PUBLISH_CAPABILITY: &str = "events_publish";
+pub const DEFAULT_PUBLISH_BYTES: usize = 64 * 1024;
+pub const MAX_PUBLISH_BYTES: usize = 256 * 1024;
+pub const MAX_PUBLISH_ALLOW: usize = 16;
 
 const FORBIDDEN_HEADERS: &[&str] = &[
     "host", "content-length", "content-type", "transfer-encoding", "connection", "cookie", "set-cookie",
@@ -112,10 +123,31 @@ pub struct InternalChannel {
     pub channel: String,
 }
 
+/// A channel answered by one of the package's own WASM provider components.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProviderChannel {
+    pub name: String,
+    /// Id of a `provider` component in the same manifest.
+    pub component: String,
+    pub params: BTreeMap<String, ParamSpec>,
+    pub cache_s: u64,
+    pub min_interval_s: u64,
+}
+
+/// A channel the add-on may publish to; `allow` names the add-ons that may read it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PublishDecl {
+    pub name: String,
+    pub max_bytes: usize,
+    pub min_interval_s: u64,
+    pub allow: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum ChannelDecl {
     Http(HttpChannel),
     Internal(InternalChannel),
+    Provider(ProviderChannel),
 }
 
 impl ChannelDecl {
@@ -123,6 +155,7 @@ impl ChannelDecl {
         match self {
             ChannelDecl::Http(c) => &c.name,
             ChannelDecl::Internal(c) => &c.name,
+            ChannelDecl::Provider(c) => &c.name,
         }
     }
 
@@ -131,6 +164,7 @@ impl ChannelDecl {
         match self {
             ChannelDecl::Http(_) => HTTP_CHANNEL_CAPABILITY,
             ChannelDecl::Internal(_) => INTERNAL_CHANNEL_CAPABILITY,
+            ChannelDecl::Provider(_) => PROVIDER_CHANNEL_CAPABILITY,
         }
     }
 }
@@ -194,6 +228,20 @@ struct RawChannel {
     provider: Option<String>,
     #[serde(default)]
     channel: Option<String>,
+    #[serde(default)]
+    component: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawPublish {
+    name: String,
+    #[serde(default)]
+    max_bytes: Option<usize>,
+    #[serde(default)]
+    min_interval_s: Option<u64>,
+    #[serde(default)]
+    allow: Vec<String>,
 }
 
 // ---- validation helpers -----------------------------------------------------
@@ -435,7 +483,7 @@ fn parse_secret(raw: RawSecret, template_tail: &str) -> Result<SecretUse, String
 }
 
 fn parse_http_channel(raw: RawChannel) -> Result<HttpChannel, String> {
-    if raw.provider.is_some() || raw.channel.is_some() {
+    if raw.provider.is_some() || raw.channel.is_some() || raw.component.is_some() {
         return Err("network_egress channels cannot name a provider".into());
     }
     let url = raw.url.ok_or_else(|| "channel needs a url".to_string())?;
@@ -522,6 +570,7 @@ fn parse_internal_channel(raw: RawChannel) -> Result<InternalChannel, String> {
         || raw.max_bytes.is_some()
         || raw.content_types.is_some()
         || raw.redirects.is_some()
+        || raw.component.is_some()
     {
         return Err("host_api_read channels only name a provider and a channel".into());
     }
@@ -534,6 +583,78 @@ fn parse_internal_channel(raw: RawChannel) -> Result<InternalChannel, String> {
     Ok(InternalChannel { name: raw.name, provider, channel })
 }
 
+fn parse_provider_channel(raw: RawChannel) -> Result<ProviderChannel, String> {
+    if raw.url.is_some()
+        || raw.secret.is_some()
+        || raw.method.is_some()
+        || raw.max_bytes.is_some()
+        || raw.content_types.is_some()
+        || raw.redirects.is_some()
+        || raw.provider.is_some()
+        || raw.channel.is_some()
+    {
+        return Err("widget_provide channels only name a component, parameters and cache settings".into());
+    }
+    let component = raw.component.ok_or_else(|| "channel needs a component".to_string())?;
+    validate_id(&component).map_err(|_| "component is not a valid component id".to_string())?;
+    if raw.params.len() > MAX_PARAMS {
+        return Err("too many channel parameters".into());
+    }
+    let mut params = BTreeMap::new();
+    for (name, spec) in raw.params {
+        params.insert(name.clone(), parse_param(&name, spec)?);
+    }
+    let cache_s = raw.cache_s.unwrap_or(DEFAULT_CACHE_S);
+    if !(1..=MAX_CACHE_S).contains(&cache_s) {
+        return Err("cache_s must be 1-3600".into());
+    }
+    let min_interval_s = raw.min_interval_s.unwrap_or(DEFAULT_MIN_INTERVAL_S);
+    if min_interval_s > 3600 {
+        return Err("min_interval_s must be at most 3600".into());
+    }
+    Ok(ProviderChannel { name: raw.name, component, params, cache_s, min_interval_s })
+}
+
+/// Parse the channels an add-on may publish to (`events_publish`).  Pure; called from manifest validation.
+pub fn parse_publications(capabilities: &[Capability]) -> PkgResult<Vec<PublishDecl>> {
+    let mut out: Vec<PublishDecl> = Vec::new();
+    for capability in capabilities.iter().filter(|c| c.kind == PUBLISH_CAPABILITY) {
+        let Some(value) = capability.params.get("channels") else { continue };
+        let raws: Vec<RawPublish> =
+            serde_json::from_value(value.clone()).map_err(|e| bad(format!("published channels are not valid: {e}")))?;
+        for raw in raws {
+            let fail = |m: &str| bad(format!("published channel '{}': {m}", raw.name));
+            if !is_channel_name(&raw.name) {
+                return Err(bad("channel names are 1-32 chars of [a-z0-9_-], starting with a letter"));
+            }
+            if out.iter().any(|p| p.name == raw.name) {
+                return Err(fail("declared twice"));
+            }
+            let max_bytes = raw.max_bytes.unwrap_or(DEFAULT_PUBLISH_BYTES);
+            if !(16..=MAX_PUBLISH_BYTES).contains(&max_bytes) {
+                return Err(fail("max_bytes must be 16-262144"));
+            }
+            let min_interval_s = raw.min_interval_s.unwrap_or(DEFAULT_MIN_INTERVAL_S);
+            if min_interval_s > 3600 {
+                return Err(fail("min_interval_s must be at most 3600"));
+            }
+            if raw.allow.is_empty() || raw.allow.len() > MAX_PUBLISH_ALLOW {
+                return Err(fail("allow must list 1-16 add-on ids (there is no wildcard)"));
+            }
+            let mut allow = BTreeSet::new();
+            for id in &raw.allow {
+                validate_id(id).map_err(|_| fail("allow entries must be valid add-on ids"))?;
+                allow.insert(id.clone());
+            }
+            out.push(PublishDecl { name: raw.name.clone(), max_bytes, min_interval_s, allow: allow.into_iter().collect() });
+            if out.len() > MAX_CHANNELS {
+                return Err(bad("too many published channels"));
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Parse and validate every channel the manifest declares.  Called from
 /// `PackageManifest::validate`, so a package with a bad declaration cannot even
 /// be packed, signed or installed.
@@ -542,9 +663,13 @@ pub fn parse_channels(capabilities: &[Capability]) -> PkgResult<Vec<ChannelDecl>
     let mut names = BTreeSet::new();
     for capability in capabilities {
         let Some(value) = capability.params.get("channels") else { continue };
+        if capability.kind == PUBLISH_CAPABILITY {
+            continue; // parsed by `parse_publications`
+        }
         let is_http = capability.kind == HTTP_CHANNEL_CAPABILITY;
         let is_internal = capability.kind == INTERNAL_CHANNEL_CAPABILITY;
-        if !is_http && !is_internal {
+        let is_provider = capability.kind == PROVIDER_CHANNEL_CAPABILITY;
+        if !is_http && !is_internal && !is_provider {
             return Err(bad(format!("capability '{}' cannot declare channels", capability.kind)));
         }
         let raws: Vec<RawChannel> =
@@ -559,6 +684,8 @@ pub fn parse_channels(capabilities: &[Capability]) -> PkgResult<Vec<ChannelDecl>
             let name = raw.name.clone();
             let decl = if is_http {
                 parse_http_channel(raw).map(ChannelDecl::Http)
+            } else if is_provider {
+                parse_provider_channel(raw).map(ChannelDecl::Provider)
             } else {
                 parse_internal_channel(raw).map(ChannelDecl::Internal)
             };
@@ -583,30 +710,45 @@ fn percent_encode(value: &str) -> String {
     out
 }
 
+/// Validate widget-supplied parameters against declarations (unknown names are rejected, required ones
+/// must be present, defaults apply) and return the canonical values.
+pub fn check_param_values(
+    params: &BTreeMap<String, ParamSpec>,
+    supplied: &BTreeMap<String, String>,
+) -> Result<BTreeMap<String, String>, String> {
+    for name in supplied.keys() {
+        if !params.contains_key(name) {
+            return Err(format!("unknown parameter '{name}'"));
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (name, spec) in params {
+        let raw = match supplied.get(name) {
+            Some(v) => v.clone(),
+            None => match (&spec.default, spec.required) {
+                (Some(d), _) => d.clone(),
+                (None, true) => return Err(format!("missing parameter '{name}'")),
+                (None, false) => continue,
+            },
+        };
+        let value = spec.validate_value(&raw).map_err(|e| format!("parameter '{name}': {e}"))?;
+        out.insert(name.clone(), value);
+    }
+    Ok(out)
+}
+
+impl ProviderChannel {
+    pub fn check_params(&self, supplied: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
+        check_param_values(&self.params, supplied)
+    }
+}
+
 impl HttpChannel {
     /// Validate the widget-supplied `params` against the declaration (unknown
     /// names are rejected, required ones must be present, defaults apply) and
     /// return the canonical values.
     pub fn check_params(&self, supplied: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>, String> {
-        for name in supplied.keys() {
-            if !self.params.contains_key(name) {
-                return Err(format!("unknown parameter '{name}'"));
-            }
-        }
-        let mut out = BTreeMap::new();
-        for (name, spec) in &self.params {
-            let raw = match supplied.get(name) {
-                Some(v) => v.clone(),
-                None => match (&spec.default, spec.required) {
-                    (Some(d), _) => d.clone(),
-                    (None, true) => return Err(format!("missing parameter '{name}'")),
-                    (None, false) => continue,
-                },
-            };
-            let value = spec.validate_value(&raw).map_err(|e| format!("parameter '{name}': {e}"))?;
-            out.insert(name.clone(), value);
-        }
-        Ok(out)
+        check_param_values(&self.params, supplied)
     }
 
     /// Build the request URL from already-validated values.  Optional parameters

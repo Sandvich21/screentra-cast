@@ -10,7 +10,7 @@
 //! on disk still hash to the digest the manifest lists.
 
 use super::{RuntimeError, HOST_API_VERSION};
-use crate::addon_pkg::channels::{parse_channels, ChannelDecl};
+use crate::addon_pkg::channels::{parse_channels, parse_publications, ChannelDecl, PublishDecl};
 use crate::addon_pkg::manifest::{parse_digest, validate_id, validate_relative_path, PackageManifest, MANIFEST_FILE, SIGNATURE_FILE};
 use crate::addon_pkg::store::{Grant, PackageStore, VersionRecord};
 use crate::addon_pkg::trust::TrustStore;
@@ -73,6 +73,7 @@ pub struct ActiveAddon {
     pub grant: Grant,
     pub manifest: PackageManifest,
     pub channels: Vec<ChannelDecl>,
+    pub publications: Vec<PublishDecl>,
     dir: PathBuf,
 }
 
@@ -144,7 +145,9 @@ impl AddonLoader {
         }
         let channels = parse_channels(&manifest.capabilities)
             .map_err(|_| RuntimeError::new(500, "integrity", "stored channel declarations are invalid"))?;
-        Ok(ActiveAddon { id: id.to_string(), record, grant, manifest, channels, dir })
+        let publications = parse_publications(&manifest.capabilities)
+            .map_err(|_| RuntimeError::new(500, "integrity", "stored publication declarations are invalid"))?;
+        Ok(ActiveAddon { id: id.to_string(), record, grant, manifest, channels, publications, dir })
     }
 }
 
@@ -205,6 +208,11 @@ impl ActiveAddon {
                 ChannelDecl::Http(h) => serde_json::json!({
                     "name": h.name, "type": "http", "params": h.params.keys().collect::<Vec<_>>(),
                     "cache_s": h.cache_s, "min_interval_s": h.min_interval_s,
+                    "granted": self.grant.capabilities.iter().any(|g| g == c.required_capability()),
+                }),
+                ChannelDecl::Provider(p) => serde_json::json!({
+                    "name": p.name, "type": "provider", "params": p.params.keys().collect::<Vec<_>>(),
+                    "cache_s": p.cache_s, "min_interval_s": p.min_interval_s,
                     "granted": self.grant.capabilities.iter().any(|g| g == c.required_capability()),
                 }),
                 ChannelDecl::Internal(i) => serde_json::json!({

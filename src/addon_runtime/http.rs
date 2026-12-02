@@ -13,7 +13,8 @@
 //! what it answered before Phase 2a (404) without touching the disk.
 
 use super::assets::{permissions_policy, AddonLoader, LiveTrust, WIDGET_CSP};
-use super::gateway::{Gateway, GatewayConfig, NoProviders};
+use super::gateway::{Gateway, GatewayConfig};
+use super::provider::{default_helper_path, ProviderConfig, ProviderHost, ENV_PROVIDERS};
 use super::net::Fetcher;
 use super::secrets::FileSecrets;
 use super::{flag_enabled, kill_file_path, RuntimeError, ENV_WIDGETS};
@@ -60,7 +61,17 @@ pub fn global() -> Option<&'static Arc<Runtime>> {
             ));
             let loader = Arc::new(AddonLoader::new(store, trust));
             let secrets = Arc::new(FileSecrets::new(crate::addons::data_dir().join("addon-secrets")));
-            let gateway = Gateway::new(loader, Fetcher::system(), secrets, Arc::new(NoProviders), GatewayConfig::default());
+            let mut gateway = Gateway::new(loader, Fetcher::system(), secrets, GatewayConfig::default());
+            // Phase 2b: WASM providers run in the sandboxed helper process, behind a second opt-in flag.
+            if flag_enabled(std::env::var(ENV_PROVIDERS).ok().as_deref()) {
+                let helper = default_helper_path();
+                if helper.is_file() {
+                    gateway = gateway.with_provider_host(Arc::new(ProviderHost::new(ProviderConfig::new(helper))));
+                    log::info!("add-on WASM providers enabled ({ENV_PROVIDERS})");
+                } else {
+                    log::error!("{ENV_PROVIDERS} is set but the add-on host helper is missing; provider channels stay off");
+                }
+            }
             log::info!("add-on widget runtime enabled ({ENV_WIDGETS})");
             Some(Arc::new(Runtime::new(gateway, kill_file_path())))
         })

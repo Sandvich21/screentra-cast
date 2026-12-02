@@ -3,7 +3,7 @@
 //! service, sudo or systemctl: DNS and the transport are in-memory mocks.
 
 use super::assets::{permissions_policy, AddonLoader, StaticTrust, WIDGET_CSP};
-use super::gateway::{Gateway, GatewayConfig, NoProviders, ProviderRegistry};
+use super::gateway::{Gateway, GatewayConfig};
 use super::http::{serve_asset, serve_data, serve_descriptor, Runtime};
 use super::net::*;
 use super::secrets::{FileSecrets, MemorySecrets, SecretStore};
@@ -94,13 +94,6 @@ impl Transport for MockTransport {
     }
 }
 
-struct FixedProvider;
-impl ProviderRegistry for FixedProvider {
-    fn serve(&self, provider: &str, channel: &str) -> Option<serde_json::Value> {
-        (provider == "screentra.calendar" && channel == "events").then(|| serde_json::json!({ "events": [] }))
-    }
-}
-
 // ---- world ------------------------------------------------------------------
 
 const ID: &str = "acme.widget";
@@ -162,7 +155,7 @@ struct World {
     kill_dir: TempDir,
 }
 
-fn world_with(capabilities: serde_json::Value, providers: Arc<dyn ProviderRegistry>, config: GatewayConfig) -> World {
+fn world_with(capabilities: serde_json::Value, config: GatewayConfig) -> World {
     let key = key();
     let trust = Arc::new(store_with(vec![trust_key(&key, Tier::Local, &["acme"])]));
     let store = TestStore::new("rt");
@@ -182,7 +175,6 @@ fn world_with(capabilities: serde_json::Value, providers: Arc<dyn ProviderRegist
         loader,
         Fetcher::new(resolver.clone(), transport.clone()),
         secrets.clone(),
-        providers,
         config,
     );
     let kill_dir = temp_dir("rt-kill");
@@ -191,7 +183,7 @@ fn world_with(capabilities: serde_json::Value, providers: Arc<dyn ProviderRegist
 }
 
 fn world() -> World {
-    world_with(channels_json(), Arc::new(NoProviders), GatewayConfig::default())
+    world_with(channels_json(), GatewayConfig::default())
 }
 
 fn params(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -344,7 +336,7 @@ fn revoked(mutate: impl FnOnce(&World, &mut Revocations)) -> World {
     let mut trust = (*w.trust).clone();
     mutate(&w, &mut trust.revocations);
     let loader = Arc::new(AddonLoader::new(PackageStore::new(w.store.root().to_path_buf()), Arc::new(StaticTrust(Arc::new(trust)))));
-    let gateway = Gateway::new(loader, Fetcher::new(w.resolver.clone(), w.transport.clone()), w.secrets.clone(), Arc::new(NoProviders), GatewayConfig::default());
+    let gateway = Gateway::new(loader, Fetcher::new(w.resolver.clone(), w.transport.clone()), w.secrets.clone(), GatewayConfig::default());
     World { rt: Arc::new(Runtime::new(gateway, w.kill_dir.join("addons.disabled"))), ..w }
 }
 
@@ -388,7 +380,7 @@ fn a_revocation_list_signed_by_a_trusted_root_applies_to_a_running_widget() {
     let digest = state.current_record().unwrap().manifest_sha256.clone();
     let make = |trust: &TrustStore| {
         let loader = Arc::new(AddonLoader::new(PackageStore::new(store.root().to_path_buf()), Arc::new(StaticTrust(Arc::new(trust.clone())))));
-        let gateway = Gateway::new(loader, Fetcher::new(Arc::new(MockResolver::default()), Arc::new(MockTransport::default())), Arc::new(MemorySecrets::default()), Arc::new(NoProviders), GatewayConfig::default());
+        let gateway = Gateway::new(loader, Fetcher::new(Arc::new(MockResolver::default()), Arc::new(MockTransport::default())), Arc::new(MemorySecrets::default()), GatewayConfig::default());
         Runtime::new(gateway, store.root().join("no-kill-file"))
     };
     assert_eq!(serve_asset(&make(&trust), ID, &digest, "web/app.js", &HeaderMap::new()).status(), 200);
@@ -817,7 +809,7 @@ async fn oversized_wrong_type_and_non_utf8_responses_are_rejected() {
 #[tokio::test]
 async fn request_rate_and_upstream_interval_are_limited() {
     let config = GatewayConfig { per_addon_rpm: 5, ..GatewayConfig::default() };
-    let w = world_with(channels_json(), Arc::new(NoProviders), config);
+    let w = world_with(channels_json(), config);
     let t = Instant::now();
     w.transport.ok_json("{\"n\":1}");
     ask(&w, "weather", &[("city", "a")], t).await.unwrap();
@@ -836,19 +828,16 @@ async fn request_rate_and_upstream_interval_are_limited() {
 }
 
 #[tokio::test]
-async fn cross_add_on_calendar_channel_is_a_permission_checked_stub() {
+async fn cross_add_on_channel_without_a_publisher_is_refused() {
     let w = world();
-    // Declared and granted, but no provider exists in Phase 2a.
-    assert_eq!(code(ask(&w, "calendar", &[], Instant::now()).await), (501, "provider_unavailable"));
+    // Declared and granted, but the named publisher is not installed (full both-ways tests: provider_tests.rs).
+    assert_eq!(code(ask(&w, "calendar", &[], Instant::now()).await), (503, "publisher_unavailable"));
     assert_eq!(code(ask(&w, "calendar", &[("x", "1")], Instant::now()).await), (400, "bad_params"));
-    // With a provider registered it is served; without the capability it is refused first.
-    let w2 = world_with(channels_json(), Arc::new(FixedProvider), GatewayConfig::default());
-    let r = ask(&w2, "calendar", &[], Instant::now()).await.unwrap();
-    assert_eq!(r.payload, serde_json::json!({ "events": [] }));
-    let state_path = w2.store.root().join(ID).join("state.json");
+    // Without the capability in the grant it is refused before anything else.
+    let state_path = w.store.root().join(ID).join("state.json");
     let state = std::fs::read_to_string(&state_path).unwrap();
     std::fs::write(&state_path, state.replace("\"host_api_read\"", "\"config_read\"")).unwrap();
-    assert_eq!(code(ask(&w2, "calendar", &[], Instant::now()).await), (403, "not_granted"));
+    assert_eq!(code(ask(&w, "calendar", &[], Instant::now()).await), (403, "not_granted"));
 }
 
 #[tokio::test]
@@ -963,7 +952,7 @@ async fn checked_in_hello_widget_package_installs_serves_and_uses_its_declared_c
     resolver.script("api.hello.example.com", vec![vec!["93.184.216.34"]]);
     let transport = Arc::new(MockTransport::default());
     let loader = Arc::new(AddonLoader::new(PackageStore::new(store.root().to_path_buf()), Arc::new(StaticTrust(trust))));
-    let gateway = Gateway::new(loader, Fetcher::new(resolver, transport.clone()), Arc::new(MemorySecrets::default()), Arc::new(NoProviders), GatewayConfig::default());
+    let gateway = Gateway::new(loader, Fetcher::new(resolver, transport.clone()), Arc::new(MemorySecrets::default()), GatewayConfig::default());
     let kill_dir = temp_dir("rt-fixture-kill");
     let rt = Arc::new(Runtime::new(gateway, kill_dir.join("addons.disabled")));
 
@@ -998,3 +987,7 @@ async fn with_the_flag_off_every_new_route_answers_404_and_touches_nothing() {
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
     assert!(super::http::data_response(ID, "weather", Some("city=x")).await.is_none(), "caller keeps its old behaviour");
 }
+
+// Phase 2b: WASM providers, the channel bus, hostile cases.
+#[path = "provider_tests.rs"]
+mod provider_tests;
