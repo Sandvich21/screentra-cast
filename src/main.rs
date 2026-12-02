@@ -1,6 +1,7 @@
 mod api;
 mod addon_pkg;
 mod addon_pkg_host;
+mod addon_runtime;
 mod addons;
 mod addon_capabilities;
 mod auth;

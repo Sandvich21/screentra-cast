@@ -1264,6 +1264,12 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/api/addons/_v2/{id}/disable", post(addon_v2::disable_v2))
         .route("/api/addons/_v2/{id}/rollback", post(addon_v2::rollback_v2))
         .route("/api/addons/_v2/{id}", delete(addon_v2::remove_v2))
+        // Sandboxed widget runtime (Phase 2a): descriptor for the host shell.  Answers 404
+        // unless SCREENTRA_CAST_ADDON_WIDGETS is set.
+        .route(
+            "/api/addons/{addon_id}/widget",
+            get(crate::addon_runtime::http::descriptor_handler),
+        )
         .route(
             "/api/addons/package",
             post(upload_addon_package)
@@ -1779,6 +1785,12 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .layer(axum::Extension(auth.clone()))
         .route("/uploads", get(serve_upload))
         .route("/uploads/{*path}", get(serve_upload))
+        // Content-addressed, verified widget files (Phase 2a).  Open like static assets
+        // (a null-origin iframe carries no credentials); 404 unless the runtime is enabled.
+        .route(
+            "/addon-assets/{id}/{digest}/{*path}",
+            get(crate::addon_runtime::http::asset_handler),
+        )
         .fallback_service(
             tower_http::services::ServeDir::new("static").append_index_html_on_directories(true),
         )
@@ -2324,7 +2336,14 @@ async fn audit_addon_event(
 
 async fn get_addon_data_channel(
     Path((addon_id, channel)): Path<(String, String)>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    // Add-on widget runtime (Phase 2a); `None` unless SCREENTRA_CAST_ADDON_WIDGETS is set.
+    if let Some(response) =
+        crate::addon_runtime::http::data_response(&addon_id, &channel, raw_query.as_deref()).await
+    {
+        return Ok(response);
+    }
     crate::addons::validate_addon_storage_namespace(&addon_id)
         .and(crate::addons::validate_addon_storage_key(&channel))
         .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
@@ -3041,7 +3060,7 @@ async fn player_log(AxumJson(body): AxumJson<serde_json::Value>) -> AxumJson<ser
 
 // ── ICS Proxy ───────────────────────────────────────────────
 
-fn disallowed_proxy_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn disallowed_proxy_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -13214,8 +13233,12 @@ const CSP_HEADER: &str = "default-src 'self'; script-src 'self' https://www.yout
 async fn csp_layer(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut resp = next.run(req).await;
     let value = axum::http::HeaderValue::from_static(CSP_HEADER);
-    resp.headers_mut()
-        .insert(axum::http::header::CONTENT_SECURITY_POLICY, value);
+    // A handler that sets its own, stricter policy (sandboxed add-on widget assets)
+    // keeps it.  No existing handler sets one, so built-in behavior is unchanged.
+    if !resp.headers().contains_key(axum::http::header::CONTENT_SECURITY_POLICY) {
+        resp.headers_mut()
+            .insert(axum::http::header::CONTENT_SECURITY_POLICY, value);
+    }
     resp.headers_mut().insert(
         axum::http::header::X_FRAME_OPTIONS,
         axum::http::HeaderValue::from_static("SAMEORIGIN"),

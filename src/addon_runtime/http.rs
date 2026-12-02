@@ -1,0 +1,211 @@
+//! HTTP surface of the widget runtime.
+//!
+//! * `GET /addon-assets/{id}/{digest}/{*path}` — verified, content-addressed widget
+//!   files (open like the other static assets: an iframe with a null origin cannot
+//!   carry a session cookie or bearer token).
+//! * `GET /api/addons/{id}/widget` — descriptor the host shell mounts widgets from
+//!   (authenticated like every `/api/` route).
+//! * `GET /api/addons/{id}/data/{channel}?name=value…` — the data gateway
+//!   (authenticated; the pre-existing scaffold route, answered by the gateway when
+//!   the runtime is enabled and 404 otherwise).
+//!
+//! With `SCREENTRA_CAST_ADDON_WIDGETS` unset every one of these answers exactly
+//! what it answered before Phase 2a (404) without touching the disk.
+
+use super::assets::{permissions_policy, AddonLoader, LiveTrust, WIDGET_CSP};
+use super::gateway::{Gateway, GatewayConfig, NoProviders};
+use super::net::Fetcher;
+use super::secrets::FileSecrets;
+use super::{flag_enabled, kill_file_path, RuntimeError, ENV_WIDGETS};
+use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use chrono::Utc;
+use std::collections::BTreeMap;
+use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
+
+pub struct Runtime {
+    pub gateway: Gateway,
+    kill_file: std::path::PathBuf,
+}
+
+impl Runtime {
+    pub fn new(gateway: Gateway, kill_file: std::path::PathBuf) -> Runtime {
+        Runtime { gateway, kill_file }
+    }
+
+    pub fn loader(&self) -> &AddonLoader {
+        self.gateway.loader()
+    }
+
+    /// Global kill switch: the flag file exists.
+    pub fn killed(&self) -> bool {
+        self.kill_file.exists()
+    }
+}
+
+static RUNTIME: OnceLock<Option<Arc<Runtime>>> = OnceLock::new();
+
+/// The process-wide runtime, built on first use iff the opt-in flag is set.
+pub fn global() -> Option<&'static Arc<Runtime>> {
+    RUNTIME
+        .get_or_init(|| {
+            if !flag_enabled(std::env::var(ENV_WIDGETS).ok().as_deref()) {
+                return None;
+            }
+            let store = crate::addon_pkg_host::store();
+            let trust = Arc::new(LiveTrust::new(
+                Box::new(|now| crate::addon_pkg_host::load_trust(now)),
+                Duration::from_secs(5),
+            ));
+            let loader = Arc::new(AddonLoader::new(store, trust));
+            let secrets = Arc::new(FileSecrets::new(crate::addons::data_dir().join("addon-secrets")));
+            let gateway = Gateway::new(loader, Fetcher::system(), secrets, Arc::new(NoProviders), GatewayConfig::default());
+            log::info!("add-on widget runtime enabled ({ENV_WIDGETS})");
+            Some(Arc::new(Runtime::new(gateway, kill_file_path())))
+        })
+        .as_ref()
+}
+
+fn plain(status: u16, code: &'static str) -> Response {
+    let mut response = (StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR), code).into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response.headers_mut().insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
+fn error_response(error: &RuntimeError) -> Response {
+    let body = serde_json::json!({ "error": error.code, "message": error.message });
+    let mut response = (
+        StatusCode::from_u16(error.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        axum::Json(body),
+    )
+        .into_response();
+    response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+fn set(headers: &mut HeaderMap, name: &'static str, value: &str) {
+    if let Ok(value) = HeaderValue::from_str(value) {
+        headers.insert(HeaderName::from_static(name), value);
+    }
+}
+
+/// Serve one widget asset.  Audits nothing itself; an integrity failure is logged.
+pub fn serve_asset(rt: &Runtime, id: &str, digest: &str, path: &str, request_headers: &HeaderMap) -> Response {
+    if rt.killed() {
+        return plain(503, "execution_off");
+    }
+    let addon = match rt.loader().load_active(id, Utc::now()) {
+        Ok(a) => a,
+        Err(e) => return error_response(&e),
+    };
+    let file = match addon.read_asset(digest, path) {
+        Ok(f) => f,
+        Err(e) => {
+            if e.code == "integrity" {
+                log::error!("add-on {id}: asset integrity failure for a request");
+            }
+            return error_response(&e);
+        }
+    };
+    let etag = format!("\"{}\"", file.digest);
+    let not_modified = request_headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|candidate| candidate.trim().trim_start_matches("W/") == etag));
+    let mut response = if not_modified {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        (StatusCode::OK, file.bytes).into_response()
+    };
+    let headers = response.headers_mut();
+    if !not_modified {
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(file.content_type));
+    }
+    set(headers, "etag", &etag);
+    // Content-addressed files are immutable; the HTML document is revalidated on every
+    // load so a disabled, revoked or updated add-on stops being served immediately.
+    set(
+        headers,
+        "cache-control",
+        if file.is_html { "no-cache" } else { "public, max-age=31536000, immutable" },
+    );
+    set(headers, "content-security-policy", WIDGET_CSP);
+    set(headers, "permissions-policy", &permissions_policy());
+    set(headers, "x-content-type-options", "nosniff");
+    set(headers, "referrer-policy", "no-referrer");
+    set(headers, "x-frame-options", "SAMEORIGIN");
+    set(headers, "cross-origin-opener-policy", "same-origin");
+    // Module scripts requested by the null-origin document are CORS requests; the
+    // files are non-secret and only served while the add-on is active.
+    set(headers, "access-control-allow-origin", "*");
+    response
+}
+
+pub fn serve_descriptor(rt: &Runtime, id: &str) -> Response {
+    if rt.killed() {
+        return plain(503, "execution_off");
+    }
+    match rt.loader().load_active(id, Utc::now()) {
+        Ok(addon) => {
+            let mut response = axum::Json(addon.descriptor()).into_response();
+            response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            response
+        }
+        Err(e) => error_response(&e),
+    }
+}
+
+pub async fn serve_data(rt: &Runtime, id: &str, channel: &str, raw_query: Option<&str>) -> Response {
+    if rt.killed() {
+        return plain(503, "execution_off");
+    }
+    let mut params = BTreeMap::new();
+    if let Some(query) = raw_query {
+        if query.len() > 2048 {
+            return error_response(&RuntimeError::new(400, "bad_params", "query is too long"));
+        }
+        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if params.insert(name.into_owned(), value.into_owned()).is_some() {
+                return error_response(&RuntimeError::new(400, "bad_params", "duplicate parameter"));
+            }
+        }
+    }
+    match rt.gateway.request(id, channel, &params, Utc::now(), Instant::now()).await {
+        Ok(response) => {
+            let mut out = axum::Json(serde_json::json!({
+                "payload": response.payload, "stale": response.stale, "at": response.at,
+            }))
+            .into_response();
+            out.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            out
+        }
+        Err(e) => error_response(&e),
+    }
+}
+
+// ---- axum handlers (global runtime) -----------------------------------------
+
+pub async fn asset_handler(
+    axum::extract::Path((id, digest, path)): axum::extract::Path<(String, String, String)>,
+    headers: HeaderMap,
+) -> Response {
+    match global() {
+        Some(rt) => serve_asset(rt, &id, &digest, &path, &headers),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+pub async fn descriptor_handler(axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    match global() {
+        Some(rt) => serve_descriptor(rt, &id),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// `None` when the runtime is disabled so the caller can keep its old behavior.
+pub async fn data_response(id: &str, channel: &str, raw_query: Option<&str>) -> Option<Response> {
+    let rt = global()?;
+    Some(serve_data(rt, id, channel, raw_query).await)
+}
