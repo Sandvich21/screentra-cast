@@ -3,7 +3,6 @@ use crate::trusted_service_database::{
     DatabaseOperation, DatabaseRequest, DatabaseResponse, TrustedServiceDatabaseContract,
     MAX_REQUEST_BYTES,
 };
-use crate::trusted_service_runtime::EXECUTION_ENABLED;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
@@ -35,6 +34,10 @@ pub enum GatewayStorageOperation {
     Delete { key: String },
     List { prefix: String, limit: u32 },
 }
+
+/// Hard gate: add-on execution has never been enabled. The trusted-service
+/// runtime that used to own this constant was removed in Phase 0.
+pub const EXECUTION_ENABLED: bool = false;
 
 pub const GATEWAY_PROTOCOL_VERSION: u16 = 1;
 pub const GATEWAY_SOCKET_PATH: &str = "/run/screentra/gateway.sock";

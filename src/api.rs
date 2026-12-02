@@ -1353,9 +1353,13 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/addons/package/{id}/rollback",
             post(rollback_signed_client_package_handler),
         )
+        // Trusted server services were never executable (EXECUTION_ENABLED was
+        // always false) and their staging/runtime code was removed in Phase 0 of
+        // the add-on revamp.  The routes remain for two releases and answer
+        // with a clear "not available" instead of 404.
         .route(
             "/api/addons/trusted-service/stage",
-            post(stage_trusted_service_manifest).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+            post(trusted_service_unavailable),
         )
         .route(
             "/api/addons/trusted-service/staged",
@@ -1363,11 +1367,11 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         .route(
             "/api/addons/trusted-service/staged/{id}",
-            delete(remove_trusted_service_stage),
+            delete(trusted_service_unavailable),
         )
         .route(
             "/api/addons/trusted-service/staged/{id}/approve",
-            post(approve_trusted_service),
+            post(trusted_service_unavailable),
         )
         .route(
             "/api/addons/trusted-service/runtime",
@@ -1375,7 +1379,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         .route(
             "/api/addons/trusted-service/runtime/{id}/disable",
-            post(disable_trusted_service),
+            post(trusted_service_unavailable),
         )
         .route(
             "/api/addons/{addon_id}/storage/{storage_key}",
@@ -2334,22 +2338,6 @@ fn addon_error_response(error: AddonError) -> (StatusCode, String) {
     }
 }
 
-fn trusted_service_runtime_error_response(
-    error: crate::trusted_service_runtime::RuntimeError,
-) -> (StatusCode, String) {
-    use crate::trusted_service_runtime::RuntimeError;
-    match error {
-        RuntimeError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
-        RuntimeError::Conflict(message) => (StatusCode::CONFLICT, message),
-        RuntimeError::Blocked(message) => (StatusCode::CONFLICT, message),
-        RuntimeError::NotFound => (StatusCode::NOT_FOUND, error.to_string()),
-        RuntimeError::Io(message) => {
-            log::error!("Trusted service runtime storage failure: {message}");
-            internal_server_error()
-        }
-    }
-}
-
 fn require_addon_storage_admin(
     principal: &crate::middleware::AuthenticatedPrincipal,
 ) -> Result<(), (StatusCode, String)> {
@@ -2707,285 +2695,30 @@ async fn list_addon_widget_types() -> Result<AxumJson<Vec<AddonWidgetRegistratio
         .map_err(addon_error_response)
 }
 
+const TRUSTED_SERVICE_UNAVAILABLE: &str = "Trusted server services are not available: add-on execution was never enabled and the staging/runtime code was removed (add-on revamp, Phase 0). Existing staged data is left untouched.";
+
+/// Compatibility shim: always an empty list (nothing can be staged any more).
 async fn list_trusted_service_stages(
     Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
-) -> Result<AxumJson<Vec<crate::addons::TrustedServiceStage>>, (StatusCode, String)> {
+) -> Result<AxumJson<Vec<serde_json::Value>>, (StatusCode, String)> {
     require_addon_storage_admin(&principal)?;
-    crate::addons::list_trusted_service_stages()
-        .map(AxumJson)
-        .map_err(addon_error_response)
+    Ok(AxumJson(Vec::new()))
 }
 
+/// Compatibility shim: always an empty list (there is no runtime registry).
 async fn list_trusted_service_runtime(
     Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
-) -> Result<AxumJson<Vec<crate::trusted_service_runtime::TrustedServiceRuntimeRecord>>, (StatusCode, String)> {
+) -> Result<AxumJson<Vec<serde_json::Value>>, (StatusCode, String)> {
     require_addon_storage_admin(&principal)?;
-    crate::trusted_service_runtime::list()
-        .map(AxumJson)
-        .map_err(trusted_service_runtime_error_response)
+    Ok(AxumJson(Vec::new()))
 }
 
-async fn approve_trusted_service(
-    State(state): State<RuntimeState>,
+/// Compatibility shim for the removed stage/approve/disable/remove routes.
+async fn trusted_service_unavailable(
     Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
-    Path(id): Path<String>,
-) -> Result<AxumJson<crate::trusted_service_runtime::TrustedServiceRuntimeRecord>, (StatusCode, String)> {
-    require_addon_storage_admin(&principal)?;
-    let record = crate::trusted_service_runtime::approve(&id, &principal.username)
-        .map_err(trusted_service_runtime_error_response)?;
-    audit_trusted_service_stage_event(
-        &state,
-        &principal,
-        "trusted_service_approval",
-        &id,
-        "success",
-        None,
-    )
-    .await
-    .map_err(|error| {
-        log::error!("trusted service audit persistence failed: {error}");
-        internal_server_error()
-    })?;
-    Ok(AxumJson(record))
-}
-
-async fn disable_trusted_service(
-    State(state): State<RuntimeState>,
-    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
-    Path(id): Path<String>,
-) -> Result<AxumJson<crate::trusted_service_runtime::TrustedServiceRuntimeRecord>, (StatusCode, String)> {
-    require_addon_storage_admin(&principal)?;
-    let record = crate::trusted_service_runtime::disable(&id)
-        .map_err(trusted_service_runtime_error_response)?;
-    audit_trusted_service_stage_event(
-        &state,
-        &principal,
-        "trusted_service_disable",
-        &id,
-        "success",
-        None,
-    )
-    .await
-    .map_err(|error| {
-        log::error!("trusted service audit persistence failed: {error}");
-        internal_server_error()
-    })?;
-    Ok(AxumJson(record))
-}
-
-async fn remove_trusted_service_stage(
-    State(state): State<RuntimeState>,
-    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
-    Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_addon_storage_admin(&principal)?;
-    crate::trusted_service_runtime::remove(&id)
-        .map_err(trusted_service_runtime_error_response)?;
-    crate::addons::remove_trusted_service_stage(&id).map_err(addon_error_response)?;
-    audit_trusted_service_stage_event(
-        &state,
-        &principal,
-        "trusted_service_stage_remove",
-        &id,
-        "success",
-        None,
-    )
-    .await
-    .map_err(|error| {
-        log::error!("trusted service audit persistence failed: {error}");
-        internal_server_error()
-    })?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-fn reject_symlinked_trusted_service_upload_ancestors(path: &StdPath) -> std::io::Result<()> {
-    let mut current = path;
-    loop {
-        match fs::symlink_metadata(current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "upload path contains a symlinked ancestor",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let Some(parent) = current.parent() else {
-            return Ok(());
-        };
-        current = parent;
-    }
-}
-
-fn create_private_trusted_service_upload_dir(path: &StdPath) -> std::io::Result<()> {
-    reject_symlinked_trusted_service_upload_ancestors(path)?;
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "upload parent is missing")
-    })?;
-    let parent_metadata = fs::symlink_metadata(parent)?;
-    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "upload parent is not a real directory",
-        ));
-    }
-    let mut directory_builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory_builder.mode(0o700);
-    }
-    directory_builder.create(path)?;
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        let _ = fs::remove_dir(path);
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "upload staging path is not a real directory",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = metadata.permissions();
-        permissions.set_mode(0o700);
-        if let Err(error) = fs::set_permissions(path, permissions) {
-            let _ = fs::remove_dir(path);
-            return Err(error);
-        }
-    }
-    Ok(())
-}
-
-fn create_private_trusted_service_upload_file(path: &StdPath) -> std::io::Result<fs::File> {
-    reject_symlinked_trusted_service_upload_ancestors(path)?;
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "upload parent is missing")
-    })?;
-    let parent_metadata = fs::symlink_metadata(parent)?;
-    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "upload parent is not a real directory",
-        ));
-    }
-    let mut file_options = fs::OpenOptions::new();
-    file_options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        file_options.mode(0o600);
-    }
-    let file = file_options.open(path)?;
-    #[cfg(unix)]
-    {
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            let _ = fs::remove_file(path);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "upload target is not a regular file",
-            ));
-        }
-    }
-    Ok(file)
-}
-
-async fn stage_trusted_service_manifest(
-    State(state): State<RuntimeState>,
-    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
-    mut multipart: Multipart,
-) -> Result<(StatusCode, AxumJson<crate::addons::TrustedServiceStage>), (StatusCode, String)> {
-    require_addon_storage_admin(&principal)?;
-    let temp_dir = std::env::temp_dir().join(format!("screentra-trusted-service-{}", Uuid::new_v4()));
-    create_private_trusted_service_upload_dir(&temp_dir)
-        .map_err(|_| internal_server_error())?;
-    let manifest_path = temp_dir.join("manifest.json");
-    let signature_path = temp_dir.join("manifest.sig");
-    let image_signature_path = temp_dir.join("image.sig");
-    let mut seen_manifest = false;
-    let mut seen_signature = false;
-    let mut seen_image_signature = false;
-    let mut result = Ok(());
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Unable to read trusted service upload".to_string()))?
-    {
-        let Some(name) = field.name() else {
-            result = Err((StatusCode::BAD_REQUEST, "Trusted service upload fields must be named".to_string()));
-            break;
-        };
-        let (path, seen, limit) = match name {
-            "manifest" => (&manifest_path, &mut seen_manifest, 1024 * 1024),
-            "signature" => (&signature_path, &mut seen_signature, 64 * 1024),
-            "image_signature" => (&image_signature_path, &mut seen_image_signature, 64 * 1024),
-            _ => {
-                result = Err((StatusCode::BAD_REQUEST, "Unknown trusted service upload field".to_string()));
-                break;
-            }
-        };
-        if *seen {
-            result = Err((StatusCode::BAD_REQUEST, "Trusted service upload field repeated".to_string()));
-            break;
-        }
-        *seen = true;
-        let mut file = create_private_trusted_service_upload_file(path)
-            .map_err(|_| internal_server_error())?;
-        let mut total = 0usize;
-        while let Some(chunk) = field
-            .chunk()
-            .await
-            .map_err(|_| (StatusCode::BAD_REQUEST, "Unable to read trusted service upload".to_string()))?
-        {
-            total = total.saturating_add(chunk.len());
-            if total > limit {
-                result = Err((StatusCode::BAD_REQUEST, "Trusted service upload field is too large".to_string()));
-                break;
-            }
-            file.write_all(&chunk).map_err(|_| internal_server_error())?;
-        }
-        if result.is_err() {
-            break;
-        }
-        file.flush().map_err(|_| internal_server_error())?;
-    }
-    if result.is_ok() && (!seen_manifest || !seen_signature || !seen_image_signature) {
-        result = Err((
-            StatusCode::BAD_REQUEST,
-            "Trusted service upload requires manifest, signature, and image_signature fields".to_string(),
-        ));
-    }
-    let staged = if result.is_ok() {
-        crate::addons::stage_trusted_service_manifest(
-            &manifest_path,
-            &signature_path,
-            &image_signature_path,
-        )
-            .map_err(addon_error_response)
-            .map(Some)
-    } else {
-        Ok(None)
-    };
-    let _ = fs::remove_dir_all(&temp_dir);
-    result?;
-    let stage = staged?.ok_or_else(internal_server_error)?;
-    audit_trusted_service_stage_event(
-        &state,
-        &principal,
-        "trusted_service_stage_create",
-        &stage.manifest.id,
-        "success",
-        None,
-    )
-    .await
-    .map_err(|error| {
-        log::error!("trusted service audit persistence failed: {error}");
-        internal_server_error()
-    })?;
-    Ok((StatusCode::CREATED, AxumJson(stage)))
+    Err((StatusCode::GONE, TRUSTED_SERVICE_UNAVAILABLE.to_string()))
 }
 
 async fn upload_addon_package(
@@ -3193,12 +2926,8 @@ async fn delete_addon(
         log::error!("addon storage cleanup failed before addon removal: {error}");
         internal_server_error()
     })?;
-    crate::trusted_service_runtime::remove(&id).map_err(|error| {
-        log::error!("trusted service runtime cleanup failed before addon removal: {error}");
-        internal_server_error()
-    })?;
-    crate::addons::remove_trusted_service_stage(&id).map_err(|error| {
-        log::error!("trusted service staging cleanup failed before addon removal: {error}");
+    crate::addons::remove_legacy_trusted_service_data(&id).map_err(|error| {
+        log::error!("legacy trusted service data cleanup failed before addon removal: {error}");
         internal_server_error()
     })?;
     crate::addons::remove(&id).map_err(addon_error_response)?;
@@ -11640,64 +11369,6 @@ mod tests {
     }
 
     #[test]
-    fn trusted_service_upload_files_are_exclusive_and_private() {
-        let root = std::env::temp_dir().join(format!("screentra-upload-{}", Uuid::new_v4()));
-        create_private_trusted_service_upload_dir(&root)
-            .expect("create private upload test directory");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::symlink_metadata(&root)
-                    .expect("inspect upload directory")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-        }
-        let path = root.join("manifest.json");
-        let file = create_private_trusted_service_upload_file(&path)
-            .expect("create private upload file");
-        drop(file);
-        assert!(matches!(
-            create_private_trusted_service_upload_file(&path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists
-        ));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::symlink_metadata(&path)
-                    .expect("inspect upload file")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn trusted_service_upload_rejects_symlinked_ancestors() {
-        use std::os::unix::fs::symlink;
-
-        let root = std::env::temp_dir().join(format!("screentra-upload-path-{}", Uuid::new_v4()));
-        let real_dir = root.join("real");
-        let linked_dir = root.join("linked");
-        fs::create_dir_all(&real_dir).unwrap();
-        symlink(&real_dir, &linked_dir).unwrap();
-
-        let error = create_private_trusted_service_upload_file(&linked_dir.join("payload"))
-            .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("symlinked ancestor"));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
     fn weather_alerts_are_assigned_to_each_overlapping_forecast_day() {
         let alerts = vec![
             serde_json::json!({"properties":{"event":"Snow Squall Warning","onset":"2026-10-08T12:00:00-04:00","ends":"2026-10-09T01:00:00-04:00"}}),
@@ -11997,72 +11668,32 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trusted_service_stage_removal_is_audited() {
-        let _guard = crate::PROCESS_ENV_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap();
-        let db_path = std::env::temp_dir().join(format!("screentra-trusted-stage-audit-{}.db", Uuid::new_v4()));
-        let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open test database"));
-        let state = RuntimeState::sqlite(db);
-        let admin = crate::middleware::AuthenticatedPrincipal {
-            username: "stage-admin".to_string(),
-            role: "admin".to_string(),
-        };
-        let root = std::env::temp_dir().join(format!("screentra-trusted-stage-root-{}", Uuid::new_v4()));
-        let old_data_root = std::env::var("SIGNAGE_DATA_DIR").ok();
-        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &root); }
-        let stage_id = format!("missing.{}", Uuid::new_v4().simple());
-
-        let removed = remove_trusted_service_stage(
-            State(state.clone()),
-            Extension(admin.clone()),
-            Path(stage_id.clone()),
-        )
-        .await
-        .expect("admin should be allowed to remove a staged service");
-        assert_eq!(removed, StatusCode::NO_CONTENT);
-
-        let events = state
-            .client_repository()
-            .list_audit_events(10)
-            .await
-            .expect("audit listing should succeed");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, "trusted_service_stage_remove");
-        assert_eq!(events[0].target.as_deref(), Some(stage_id.as_str()));
-        assert_eq!(events[0].outcome, "success");
-        if let Some(value) = old_data_root {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
-        } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
-        }
-        let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn trusted_service_stage_handlers_require_admin() {
-        let db_path = std::env::temp_dir().join(format!("screentra-trusted-stage-auth-{}.db", Uuid::new_v4()));
-        let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open test database"));
-        let state = RuntimeState::sqlite(db);
+    async fn trusted_service_compat_shims_are_admin_only_and_report_unavailable() {
         let viewer = crate::middleware::AuthenticatedPrincipal {
             username: "stage-viewer".to_string(),
             role: "viewer".to_string(),
         };
-        let listed = list_trusted_service_stages(Extension(viewer.clone()))
-            .await
-            .expect_err("viewer must not list trusted service stages");
-        assert_eq!(listed.0, StatusCode::FORBIDDEN);
-        let removed = remove_trusted_service_stage(
-            State(state),
-            Extension(viewer),
-            Path("example.weather".to_string()),
-        )
-        .await
-        .expect_err("viewer must not remove trusted service stages");
-        assert_eq!(removed.0, StatusCode::FORBIDDEN);
-        let _ = std::fs::remove_file(db_path);
+        let admin = crate::middleware::AuthenticatedPrincipal {
+            username: "stage-admin".to_string(),
+            role: "admin".to_string(),
+        };
+        assert_eq!(
+            list_trusted_service_stages(Extension(viewer.clone())).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            list_trusted_service_runtime(Extension(viewer.clone())).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            trusted_service_unavailable(Extension(viewer)).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(list_trusted_service_stages(Extension(admin.clone())).await.unwrap().0.is_empty());
+        assert!(list_trusted_service_runtime(Extension(admin.clone())).await.unwrap().0.is_empty());
+        let (status, message) = trusted_service_unavailable(Extension(admin)).await.unwrap_err();
+        assert_eq!(status, StatusCode::GONE);
+        assert!(message.contains("not available"));
     }
 
     #[test]

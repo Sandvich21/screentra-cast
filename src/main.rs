@@ -24,8 +24,6 @@ mod traffic;
 mod trusted_service_credentials;
 mod trusted_service_database;
 mod trusted_service_gateway;
-mod trusted_service_oci;
-mod trusted_service_runtime;
 mod version;
 
 use crate::api::{
