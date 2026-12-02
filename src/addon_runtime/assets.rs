@@ -195,6 +195,37 @@ impl ActiveAddon {
         Ok(AssetFile { bytes, content_type, digest: expected.to_string(), is_html: content_type.starts_with("text/html") })
     }
 
+    /// Copy every file of the signed manifest into `dest`, verifying each against its signed digest (the files the
+    /// service tier executes are the verified ones, never a re-read of the store).  `exec` files get mode 0755,
+    /// everything else 0644.  Returns the number of bytes written.
+    pub fn stage_to(&self, dest: &std::path::Path, exec: &[String]) -> Result<u64, RuntimeError> {
+        use std::os::unix::fs::PermissionsExt;
+        const MAX_FILE: u64 = 64 * 1024 * 1024;
+        const MAX_TOTAL: u64 = 256 * 1024 * 1024;
+        let io = |_| RuntimeError::new(500, "io", "cannot stage package files");
+        let mut total = 0u64;
+        for (path, listed) in &self.manifest.files {
+            validate_relative_path(path).map_err(|_| RuntimeError::new(500, "integrity", "bad file path"))?;
+            let expected = parse_digest(listed).map_err(|_| RuntimeError::new(500, "integrity", "manifest digest is invalid"))?;
+            let bytes = read_limited(&self.dir.join(path), MAX_FILE)?;
+            if sha256_hex(&bytes) != expected {
+                return Err(RuntimeError::new(500, "integrity", "file does not match its signed digest"));
+            }
+            total += bytes.len() as u64;
+            if total > MAX_TOTAL {
+                return Err(RuntimeError::new(413, "too_large", "package is too large to stage"));
+            }
+            let target = dest.join(path);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(io)?;
+            }
+            std::fs::write(&target, &bytes).map_err(io)?;
+            let mode = if exec.iter().any(|e| e == path) { 0o755 } else { 0o644 };
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(mode)).map_err(io)?;
+        }
+        Ok(total)
+    }
+
     /// What the host shell needs to mount this add-on's widgets.  Never contains
     /// URL templates, hosts, secret slots or grants' internals.
     pub fn descriptor(&self) -> serde_json::Value {

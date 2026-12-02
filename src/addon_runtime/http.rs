@@ -15,7 +15,9 @@
 use super::assets::{permissions_policy, AddonLoader, LiveTrust, WIDGET_CSP};
 use super::gateway::{Gateway, GatewayConfig};
 use super::provider::{default_helper_path, ProviderConfig, ProviderHost, ENV_PROVIDERS};
+use super::cgroup::CgroupManager;
 use super::net::Fetcher;
+use super::service::{default_launch_path, ServiceConfig, Supervisor, ENV_NET_LOOPBACK, ENV_RUN_DIR, ENV_SERVICES};
 use super::secrets::FileSecrets;
 use super::{flag_enabled, kill_file_path, RuntimeError, ENV_WIDGETS};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
@@ -28,11 +30,22 @@ use std::time::{Duration, Instant};
 pub struct Runtime {
     pub gateway: Gateway,
     kill_file: std::path::PathBuf,
+    /// Phase 2c: the service-tier supervisor (only with `SCREENTRA_CAST_ADDON_SERVICES`).
+    services: Option<Arc<Supervisor>>,
 }
 
 impl Runtime {
     pub fn new(gateway: Gateway, kill_file: std::path::PathBuf) -> Runtime {
-        Runtime { gateway, kill_file }
+        Runtime { gateway, kill_file, services: None }
+    }
+
+    pub fn with_services(mut self, supervisor: Arc<Supervisor>) -> Runtime {
+        self.services = Some(supervisor);
+        self
+    }
+
+    pub fn services(&self) -> Option<&Arc<Supervisor>> {
+        self.services.as_ref()
     }
 
     pub fn loader(&self) -> &AddonLoader {
@@ -41,7 +54,7 @@ impl Runtime {
 
     /// Start the periodic sweep + scheduler task when providers are on (needs a tokio runtime; otherwise a no-op).
     pub fn start_background(self: Arc<Self>) {
-        if self.gateway.provider_host().is_none() {
+        if self.gateway.provider_host().is_none() && self.services.is_none() {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else { return };
@@ -57,6 +70,12 @@ impl Runtime {
                     continue;
                 }
                 rt.enforce(Utc::now()).await;
+                if let Some(s) = rt.services() {
+                    let r = s.reconcile(rt.loader(), Utc::now()).await;
+                    for e in &r.errors {
+                        log::warn!("add-on service reconcile: {e}");
+                    }
+                }
                 scheduler.tick(&rt.gateway, Utc::now(), Instant::now()).await;
             }
         });
@@ -67,6 +86,9 @@ impl Runtime {
         if let Some(host) = self.gateway.provider_host() {
             host.stop_all().await;
         }
+        if let Some(s) = &self.services {
+            s.stop_all().await;
+        }
     }
 
     /// Stop everything this runtime runs for one add-on (provider helpers; service components too once supervised).
@@ -76,6 +98,9 @@ impl Runtime {
         if let Some(host) = self.gateway.provider_host() {
             host.stop_addon(addon_id).await;
         }
+        if let Some(s) = &self.services {
+            s.stop_addon(addon_id).await;
+        }
     }
 
     /// Enforcement sweep: stop anything whose add-on is no longer active, was updated (different package digest) or
@@ -83,6 +108,9 @@ impl Runtime {
     /// upload) and periodically.  Returns how many provider helpers were stopped.
     pub async fn enforce(&self, now: chrono::DateTime<Utc>) -> usize {
         let mut stopped = 0;
+        if let Some(s) = &self.services {
+            stopped += s.prune(self.loader(), now).await.len();
+        }
         if let Some(host) = self.gateway.provider_host() {
             for key in host.live_keys() {
                 let keep = match self.loader().load_active(&key.addon_id, now) {
@@ -132,7 +160,27 @@ pub fn global() -> Option<&'static Arc<Runtime>> {
                 }
             }
             log::info!("add-on widget runtime enabled ({ENV_WIDGETS})");
-            let runtime = Arc::new(Runtime::new(gateway, kill_file_path()));
+            let mut runtime = Runtime::new(gateway, kill_file_path());
+            // Phase 2c: service-tier components, behind a third opt-in flag.
+            if flag_enabled(std::env::var(ENV_SERVICES).ok().as_deref()) {
+                let launch = default_launch_path();
+                if launch.is_file() {
+                    let run_dir = std::env::var(ENV_RUN_DIR).map(std::path::PathBuf::from).unwrap_or_else(|_| crate::addons::data_dir().join("addon-run"));
+                    let mut cfg = ServiceConfig::new(launch, run_dir);
+                    cfg.allow_loopback_targets = flag_enabled(std::env::var(ENV_NET_LOOPBACK).ok().as_deref());
+                    let sup = Supervisor::new(cfg, CgroupManager::global());
+                    let status = CgroupManager::global().status();
+                    if status.enforced {
+                        log::info!("add-on services enabled ({ENV_SERVICES}); cgroup limits enforced at {:?}", status.base);
+                    } else {
+                        log::warn!("add-on services enabled ({ENV_SERVICES}) WITHOUT cgroup limits (rlimit fallbacks only): {}", status.reason);
+                    }
+                    runtime = runtime.with_services(Arc::new(sup));
+                } else {
+                    log::error!("{ENV_SERVICES} is set but the launcher {} is missing; services stay off", launch.display());
+                }
+            }
+            let runtime = Arc::new(runtime);
             runtime.clone().start_background();
             Some(runtime)
         })

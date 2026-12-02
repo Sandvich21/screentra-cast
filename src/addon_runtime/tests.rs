@@ -997,3 +997,7 @@ async fn with_the_flag_off_every_new_route_answers_404_and_touches_nothing() {
 // Phase 2b: WASM providers, the channel bus, hostile cases.
 #[path = "provider_tests.rs"]
 mod provider_tests;
+
+// Phase 2c: service-tier supervisor, cgroups, hostile service fixtures.
+#[path = "service_tests.rs"]
+mod service_tests;

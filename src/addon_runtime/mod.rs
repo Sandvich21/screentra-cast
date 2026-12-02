@@ -14,6 +14,7 @@
 
 pub mod assets;
 pub mod bus;
+pub mod cgroup;
 pub mod gateway;
 pub mod http;
 pub mod limits;
@@ -21,6 +22,7 @@ pub mod net;
 pub mod provider;
 pub mod scheduler;
 pub mod secrets;
+pub mod service;
 
 #[cfg(test)]
 mod tests;

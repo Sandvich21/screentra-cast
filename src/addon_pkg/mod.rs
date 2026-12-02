@@ -16,6 +16,7 @@ pub mod crypto;
 pub mod manifest;
 pub mod seed;
 pub mod semver;
+pub mod service;
 pub mod store;
 pub mod trust;
 

@@ -39,12 +39,14 @@ pub const KNOWN_CAPABILITIES: &[&str] = &[
     "secret",
     "widget_provide",
     "config_read",
+    "service_runtime",
+    "network_connect",
 ];
 
 /// Capabilities that run code against hardware, models or the LAN.  Never
 /// approved implicitly by an administrator "enable" click.
 pub const HIGH_RISK_CAPABILITIES: &[&str] =
-    &["camera_capture", "microphone_capture", "speaker_output", "local_inference"];
+    &["camera_capture", "microphone_capture", "speaker_output", "local_inference", "network_connect"];
 
 const COMPONENT_TYPES: &[&str] = &["widget", "service", "provider"];
 
@@ -314,6 +316,16 @@ impl PackageManifest {
                 return Err(invalid("a provider component's entry must be a .wasm file"));
             }
         }
+        // Service tier (Phase 2c): declarations must name service components of this package.
+        let services = super::service::parse_services(&self.capabilities)?;
+        let targets = super::service::parse_targets(&self.capabilities)?;
+        let is_service = |id: &str| self.components.iter().any(|c| c.kind == "service" && c.id == id);
+        if let Some(s) = services.iter().find(|s| !is_service(&s.component)) {
+            return Err(invalid(format!("service_runtime names '{}', which is not a service component", s.component)));
+        }
+        if let Some(t) = targets.iter().find(|t| !is_service(&t.component)) {
+            return Err(invalid(format!("network target '{}' names '{}', which is not a service component", t.name, t.component)));
+        }
         for decl in &channels {
             if let super::channels::ChannelDecl::Provider(p) = decl {
                 if !self.components.iter().any(|c| c.kind == "provider" && c.id == p.component) {
@@ -405,6 +417,53 @@ mod tests {
         m.capabilities.push(Capability { kind: "camera_capture".into(), params: BTreeMap::new() });
         m.validate().unwrap();
         assert!(m.is_high_risk());
+    }
+
+    #[test]
+    fn service_runtime_and_network_targets_are_validated() {
+        use serde_json::json;
+        let mut m = base();
+        m.components.push(Component {
+            kind: "service".into(), id: "ingest".into(), entry: None, target: None, runtime: None,
+            exec: vec!["bin/run".into()], widget_types: vec![],
+        });
+        m.files.insert("bin/run".into(), format!("sha256:{}", "c".repeat(64)));
+        let cap = |kind: &str, key: &str, v: serde_json::Value| Capability { kind: kind.into(), params: BTreeMap::from([(key.to_string(), v)]) };
+        let with = |caps: Vec<Capability>| {
+            let mut m = m.clone();
+            m.capabilities = caps;
+            m.validate()
+        };
+        let rt = |v| cap("service_runtime", "services", v);
+        let nc = |v| cap("network_connect", "targets", v);
+        with(vec![rt(json!([{ "component": "ingest", "memory_mb": 512, "restart": "always", "health_silence_s": 30 }])),
+                  nc(json!([{ "name": "cam1", "component": "ingest", "host": "192.168.1.20", "port": 554 },
+                            { "name": "cam2", "component": "ingest", "host": "cam2.lan", "port": 8554 }]))]).unwrap();
+        for bad in [
+            rt(json!([{ "component": "nope" }])),
+            rt(json!([{ "component": "ingest", "memory_mb": 8 }])),
+            rt(json!([{ "component": "ingest", "memory_mb": 99999 }])),
+            rt(json!([{ "component": "ingest", "restart": "sometimes" }])),
+            rt(json!([{ "component": "ingest", "health_silence_s": 2 }])),
+            rt(json!([{ "component": "ingest", "surprise": 1 }])),
+            rt(json!([{ "component": "ingest" }, { "component": "ingest" }])),
+            nc(json!([{ "name": "c", "component": "ingest", "host": "CAM.lan", "port": 554 }])),
+            nc(json!([{ "name": "c", "component": "ingest", "host": "a b", "port": 554 }])),
+            nc(json!([{ "name": "c", "component": "ingest", "host": "http://x", "port": 554 }])),
+            nc(json!([{ "name": "c", "component": "ingest", "host": "10.0.0.1", "port": 0 }])),
+            nc(json!([{ "name": "c", "component": "ingest", "host": "10.0.0.1", "port": 70000 }])),
+            nc(json!([{ "name": "c", "component": "widget-x", "host": "10.0.0.1", "port": 80 }])),
+            nc(json!([{ "name": "c", "component": "ingest", "host": "10.0.0.1", "port": 80, "path": "/x" }])),
+            nc(json!([{ "name": "c", "component": "ingest", "host": "10.0.0.1", "port": 80 }, { "name": "c", "component": "ingest", "host": "10.0.0.2", "port": 80 }])),
+        ] {
+            assert!(with(vec![bad.clone()]).is_err(), "{bad:?}");
+        }
+        let nine: Vec<_> = (0..9).map(|i| json!({ "name": format!("c{i}"), "component": "ingest", "host": "10.0.0.1", "port": 80 + i })).collect();
+        assert!(with(vec![nc(json!(nine))]).is_err());
+        assert!(super::super::service::host_ok("::1") && super::super::service::host_ok("2001:db8::5"));
+        let mut hr = m.clone();
+        hr.capabilities = vec![nc(json!([]))];
+        assert!(hr.is_high_risk());
     }
 
     #[test]
