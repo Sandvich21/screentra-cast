@@ -1,0 +1,10 @@
+{
+  "schema_version": 2,
+  "id": "screentra.fixture-clock",
+  "name": "Fixture clock",
+  "version": "1.0.0",
+  "description": "Test fixture for offline seeding; not a real add-on.",
+  "compat": { "min_server_version": "0.1.4", "host_api": "1" },
+  "components": [ { "type": "widget", "id": "clock", "entry": "web/index.html" } ],
+  "capabilities": [ { "kind": "addon_storage", "quota_mb": 1 } ]
+}

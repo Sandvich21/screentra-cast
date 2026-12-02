@@ -1,5 +1,6 @@
 mod api;
 mod addon_pkg;
+mod addon_pkg_host;
 mod addons;
 mod addon_capabilities;
 mod auth;
@@ -688,6 +689,9 @@ async fn main() {
         ),
         Err(error) => log::error!("Failed to install bundled standard addons: {error}"),
     }
+    // Offline seeding of first-party v2 packages; a no-op unless
+    // SCREENTRA_CAST_ADDON_SEED is enabled (default off).
+    crate::addon_pkg_host::startup(&runtime_state).await;
 
     let scheduler_repository = runtime_state.client_repository();
     tokio::spawn(async move {
