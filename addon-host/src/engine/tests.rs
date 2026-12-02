@@ -46,7 +46,7 @@ fn small() -> Limits {
 
 /// A complete, well-behaved provider: logs, reads the clock, fetches `quote`, publishes `latest`,
 /// and answers `{"echo":<request>,"fetched":<fetch response>}`.
-pub const GOOD: &str = include_str!("../../../tests/fixtures/addon-provider-src/provider.wat");
+pub const GOOD: &str = include_str!("../../../tests/fixtures/addon-provider-wat/provider.wat");
 
 #[test]
 fn a_well_behaved_provider_round_trips_requests_fetches_and_publishes() {

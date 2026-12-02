@@ -10,7 +10,7 @@ use std::io::Write;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::time::{Duration, Instant};
 
-const GOOD: &str = include_str!("../../tests/fixtures/addon-provider-src/provider.wat");
+const GOOD: &str = include_str!("../../tests/fixtures/addon-provider-wat/provider.wat");
 const HELPER: &str = env!("CARGO_BIN_EXE_screentra-addon-host");
 
 struct Helper {
