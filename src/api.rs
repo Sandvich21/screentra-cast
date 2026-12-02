@@ -1261,6 +1261,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             post(addon_v2::upload_v2).layer(DefaultBodyLimit::max(addon_v2::UPLOAD_BODY_LIMIT)),
         )
         .route("/api/addons/_v2/{id}/enable", post(addon_v2::enable_v2))
+        .route("/api/addons/_v2/_services", get(addon_v2::services_status_v2))
         .route("/api/addons/_v2/{id}/disable", post(addon_v2::disable_v2))
         .route("/api/addons/_v2/{id}/rollback", post(addon_v2::rollback_v2))
         .route(

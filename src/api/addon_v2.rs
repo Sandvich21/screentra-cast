@@ -266,6 +266,24 @@ async fn change_approval(
     finish(&state, &principal, result).await
 }
 
+/// `GET /api/addons/_v2/_services` — what the service tier is doing and what is (and is not) enforced for it:
+/// per component the phase, restarts, breaker state, the verified sandbox report, cgroup mode and live counters.
+/// Admin only; `{"enabled": false}` while `SCREENTRA_CAST_ADDON_SERVICES` is off.
+pub(super) async fn services_status_v2(
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    require_addon_storage_admin(&principal)?;
+    let body = match crate::addon_runtime::http::global().and_then(|rt| rt.services()) {
+        Some(s) => {
+            let mut v = s.status();
+            v["enabled"] = serde_json::json!(true);
+            v
+        }
+        None => serde_json::json!({ "enabled": false, "services": [] }),
+    };
+    Ok(AxumJson(body))
+}
+
 /// `POST /api/addons/_v2/{id}/approvals/{kind}` — give an explicit approval (`providers` / `services`).
 pub(super) async fn grant_approval_v2(
     State(state): State<RuntimeState>,
@@ -367,6 +385,7 @@ mod tests {
             .route("/api/addons/_v2/{id}/disable", post(disable_v2))
             .route("/api/addons/_v2/{id}/rollback", post(rollback_v2))
             .route("/api/addons/_v2/{id}/approvals/{kind}", post(grant_approval_v2).delete(revoke_approval_v2))
+            .route("/api/addons/_v2/_services", get(services_status_v2))
             .route("/api/addons/_v2/{id}", delete(remove_v2))
             .layer(Extension(crate::middleware::AuthenticatedPrincipal {
                 username: "test-user".to_string(),
@@ -549,6 +568,12 @@ mod tests {
         let (status, body) = call(&admin, "DELETE", "/api/addons/_v2/acme.prov/approvals/providers", None).await;
         assert_eq!(status, StatusCode::OK, "{body}");
         assert!(!body.contains("approvals"), "{body}");
+
+        // The service-tier status is admin-only and says "off" while the runtime flag is off.
+        assert_eq!(call(&operator, "GET", "/api/addons/_v2/_services", None).await.0, StatusCode::FORBIDDEN);
+        let (status, body) = call(&admin, "GET", "/api/addons/_v2/_services", None).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(body.contains("\"enabled\":false"), "{body}");
 
         let events = state.client_repository().list_audit_events(100).await.unwrap();
         let seen: Vec<(String, String)> = events.iter().map(|e| (e.event_type.clone(), e.outcome.clone())).collect();

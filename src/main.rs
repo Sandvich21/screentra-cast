@@ -693,6 +693,8 @@ async fn main() {
     // Offline seeding of first-party v2 packages; a no-op unless
     // SCREENTRA_CAST_ADDON_SEED is enabled (default off).
     crate::addon_pkg_host::startup(&runtime_state).await;
+    // Starts the add-on scheduler / service supervisor loops, but only when the opt-in flags are set (default off).
+    crate::addon_runtime::http::init_background();
 
     let scheduler_repository = runtime_state.client_repository();
     tokio::spawn(async move {

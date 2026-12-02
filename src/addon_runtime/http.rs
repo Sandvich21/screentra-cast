@@ -337,6 +337,12 @@ pub async fn stop_addon(id: &str) {
     }
 }
 
+/// Called once at server start (inside the tokio runtime): builds the runtime if its flag is set so the scheduler and
+/// the service supervisor run without waiting for a first request.  Does nothing (no disk, no task) otherwise.
+pub fn init_background() {
+    let _ = global();
+}
+
 /// Hook for the admin handlers: run the enforcement sweep (no-op while the runtime is off).
 pub async fn enforce_now() {
     if let Some(rt) = global() {
