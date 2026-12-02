@@ -25,6 +25,7 @@ mod trusted_service_credentials;
 mod trusted_service_database;
 mod trusted_service_gateway;
 mod version;
+mod widget_registry;
 
 use crate::api::{
     configured_repository_backend, router, ClientRepository, RepositoryBackend, RuntimeState,

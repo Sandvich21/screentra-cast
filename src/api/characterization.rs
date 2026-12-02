@@ -483,3 +483,17 @@ fn golden_widget_type_wire_strings_and_layout_round_trip() {
         }),
     );
 }
+
+#[tokio::test]
+async fn addon_data_channel_scaffold_has_no_channels_yet() {
+    use axum::extract::Path;
+    use axum::http::StatusCode;
+    let (status, _) = super::get_addon_data_channel(Path(("weather".to_string(), "forecast".to_string())))
+        .await
+        .unwrap_err();
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = super::get_addon_data_channel(Path(("bad id!".to_string(), "forecast".to_string())))
+        .await
+        .unwrap_err();
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}

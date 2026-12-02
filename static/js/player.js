@@ -950,6 +950,31 @@ function injectInstalledFontsIntoIframes(root) {
   });
 }
 
+// Generic widget slot.  Add-ons register a renderer for a widget_type string
+// (optionally aliasing a legacy type name); buildWidgetHTML falls through to it
+// for any type it does not render itself.  Empty by default, so rendering of
+// the built-in widget types is unchanged.
+var ripleyWidgetRegistry = (function() {
+  var renderers = Object.create(null);
+  var aliases = Object.create(null);
+  function resolve(type) { return aliases[type] || type; }
+  return {
+    register: function(type, render) {
+      if (typeof type === 'string' && type && typeof render === 'function') renderers[type] = render;
+    },
+    alias: function(from, to) {
+      if (typeof from === 'string' && typeof to === 'string' && from && to) aliases[from] = to;
+    },
+    has: function(type) { return !!renderers[resolve(type)]; },
+    render: function(w, props) {
+      var fn = renderers[resolve(w.widget_type)];
+      if (!fn) return '';
+      try { var out = fn(w, props); return out == null ? '' : String(out); } catch (e) { return ''; }
+    }
+  };
+})();
+if (typeof window !== 'undefined') window.ScreentraWidgetRegistry = ripleyWidgetRegistry;
+
 function buildWidgetHTML(w) {
   // Layout editor responses historically used `type`/`embed`, while the
   // server/player contract uses `widget_type`/`webpage`. Normalize both forms
@@ -1194,6 +1219,10 @@ function buildWidgetHTML(w) {
     } else {
       html += '<iframe src="' + ripleyTplEsc(ripleySafeUrl(p.url)) + '" style="width:100%;height:100%;border:none;"></iframe>';
     }
+  } else if (ripleyWidgetRegistry.has(w.widget_type)) {
+    // Generic widget slot (add-on revamp Phase 0.4): add-on provided widget
+    // types render through the registry.  Nothing is registered yet.
+    html += ripleyWidgetRegistry.render(w, p);
   }
   html += '</div>';
   return html;

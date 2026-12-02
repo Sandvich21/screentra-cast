@@ -1290,6 +1290,12 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/addons/trusted-service/runtime/{id}/disable",
             post(trusted_service_unavailable),
         )
+        // Generic add-on data endpoint scaffold (add-on revamp, Phase 0.4).  No
+        // channel is registered yet, so every request is answered 404.
+        .route(
+            "/api/addons/{addon_id}/data/{channel}",
+            get(get_addon_data_channel),
+        )
         .route(
             "/api/addons/{addon_id}/storage/{storage_key}",
             get(get_addon_storage)
@@ -2285,6 +2291,21 @@ async fn audit_trusted_service_stage_event(
             log::error!("trusted service audit persistence failed: {error}");
             "trusted service audit persistence failed".to_string()
         })
+}
+
+async fn get_addon_data_channel(
+    Path((addon_id, channel)): Path<(String, String)>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    crate::addons::validate_addon_storage_namespace(&addon_id)
+        .and(crate::addons::validate_addon_storage_key(&channel))
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    match crate::widget_registry::find_data_channel(&addon_id, &channel) {
+        // No provider is wired up yet; the registry is empty.
+        Some(_) | None => Err((
+            StatusCode::NOT_FOUND,
+            "Addon data channel not found".to_string(),
+        )),
+    }
 }
 
 async fn get_addon_storage(
