@@ -1,0 +1,10 @@
+{
+  "missing": [
+    400,
+    "Missing q parameter"
+  ],
+  "too_long": [
+    400,
+    "Location query is too long"
+  ]
+}

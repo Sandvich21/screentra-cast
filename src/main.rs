@@ -7,6 +7,8 @@ mod db;
 mod display;
 mod discovery;
 mod fonts;
+#[cfg(test)]
+mod golden;
 mod github_update;
 mod middleware;
 mod models;

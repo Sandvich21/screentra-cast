@@ -549,6 +549,40 @@ pub async fn require_auth(
 mod authorization_tests {
     use super::*;
 
+    /// Characterization: which weather/traffic/camera routes are reachable
+    /// without a session and with which methods (must not change silently).
+    #[test]
+    fn golden_open_and_capability_routes_for_weather_traffic_camera() {
+        let paths = [
+            "/api/weather/forecast",
+            "/api/weather/lookup",
+            "/api/traffic/events",
+            "/api/traffic/map.png",
+            "/camera-stream.mjpeg",
+        ];
+        let methods = ["GET", "POST", "PUT", "DELETE"];
+        let mut rows = serde_json::Map::new();
+        for path in paths {
+            let mut by_method = serde_json::Map::new();
+            for method in methods {
+                by_method.insert(method.to_string(), serde_json::Value::Bool(is_open_path(path, method)));
+            }
+            rows.insert(path.to_string(), serde_json::Value::Object(by_method));
+        }
+        let mut capabilities = serde_json::Map::new();
+        for path in paths {
+            capabilities.insert(
+                path.to_string(),
+                serde_json::Value::String(required_capability(path, "GET").to_string()),
+            );
+        }
+        crate::golden::assert_golden(
+            "routes_weather_traffic_camera",
+            &serde_json::json!({"open": rows, "required_capability_get": capabilities}),
+        );
+    }
+
+
     #[test]
     fn static_gets_are_open_but_static_mutations_are_not() {
         assert!(is_open_path("/", "GET"));

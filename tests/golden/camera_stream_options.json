@@ -1,0 +1,74 @@
+{
+  "layout_assigned": [
+    true,
+    false,
+    false
+  ],
+  "options": [
+    {
+      "fps": 5,
+      "interpolate": false,
+      "props": {},
+      "width": 960
+    },
+    {
+      "fps": 5,
+      "interpolate": false,
+      "props": null,
+      "width": 960
+    },
+    {
+      "fps": 1,
+      "interpolate": false,
+      "props": {
+        "output_fps": 0
+      },
+      "width": 960
+    },
+    {
+      "fps": 1,
+      "interpolate": false,
+      "props": {
+        "frame_interpolation": true,
+        "output_fps": 1
+      },
+      "width": 960
+    },
+    {
+      "fps": 12,
+      "interpolate": true,
+      "props": {
+        "frame_interpolation": true,
+        "output_fps": 12,
+        "output_width": 100
+      },
+      "width": 320
+    },
+    {
+      "fps": 30,
+      "interpolate": false,
+      "props": {
+        "output_fps": 99,
+        "output_width": 99999
+      },
+      "width": 1920
+    },
+    {
+      "fps": 5,
+      "interpolate": false,
+      "props": {
+        "output_fps": "7",
+        "output_width": 640.5
+      },
+      "width": 960
+    },
+    {
+      "fps": 5,
+      "interpolate": true,
+      "props": {
+        "frame_interpolation": true
+      },
+      "width": 960
+    }
+  ]
+}

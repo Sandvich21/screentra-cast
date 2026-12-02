@@ -10885,6 +10885,9 @@ fn reverse_name(ip: &str) -> Option<String> {
 }
 
 #[cfg(test)]
+mod characterization;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::{Widget, WidgetType};

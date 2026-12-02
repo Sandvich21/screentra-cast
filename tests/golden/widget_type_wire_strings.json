@@ -1,0 +1,458 @@
+{
+  "checkboxlist_db_str": "checkbox-list",
+  "db_str_to_variant": [
+    [
+      "text",
+      "text"
+    ],
+    [
+      "image",
+      "image"
+    ],
+    [
+      "video",
+      "video"
+    ],
+    [
+      "clock",
+      "clock"
+    ],
+    [
+      "countdown",
+      "countdown"
+    ],
+    [
+      "webpage",
+      "webpage"
+    ],
+    [
+      "rectangle",
+      "rectangle"
+    ],
+    [
+      "datetime",
+      "datetime"
+    ],
+    [
+      "calendar",
+      "calendar"
+    ],
+    [
+      "weather",
+      "weather"
+    ],
+    [
+      "camera",
+      "camera"
+    ],
+    [
+      "traffic",
+      "traffic"
+    ],
+    [
+      "music",
+      "music"
+    ],
+    [
+      "sound",
+      "sound"
+    ],
+    [
+      "news",
+      "news"
+    ],
+    [
+      "button",
+      "button"
+    ],
+    [
+      "dropdown",
+      "dropdown"
+    ],
+    [
+      "checkbox",
+      "checkbox"
+    ],
+    [
+      "checkbox-list",
+      "checkbox-list"
+    ],
+    [
+      "radio",
+      "radio"
+    ],
+    [
+      "textbox",
+      "textbox"
+    ],
+    [
+      "keyboard",
+      "keyboard"
+    ]
+  ],
+  "round_trip_widgets": [
+    {
+      "h": 0.25,
+      "id": "w0",
+      "props": {
+        "k": "text"
+      },
+      "w": 0.5,
+      "widget_type": "text",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w1",
+      "props": {
+        "k": "image"
+      },
+      "w": 0.5,
+      "widget_type": "image",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w10",
+      "props": {
+        "_addon_type": "rtsp-stream",
+        "output_fps": 8,
+        "stream_url": "rtsp://cam/stream"
+      },
+      "w": 0.5,
+      "widget_type": "camera",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w11",
+      "props": {
+        "latitude": 40.7,
+        "longitude": -74.0,
+        "radius_miles": 10,
+        "show_map": true
+      },
+      "w": 0.5,
+      "widget_type": "traffic",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w12",
+      "props": {
+        "k": "music"
+      },
+      "w": 0.5,
+      "widget_type": "music",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w13",
+      "props": {
+        "k": "sound"
+      },
+      "w": 0.5,
+      "widget_type": "sound",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w14",
+      "props": {
+        "k": "news"
+      },
+      "w": 0.5,
+      "widget_type": "news",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w15",
+      "props": {
+        "k": "button"
+      },
+      "w": 0.5,
+      "widget_type": "button",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w16",
+      "props": {
+        "k": "dropdown"
+      },
+      "w": 0.5,
+      "widget_type": "dropdown",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w17",
+      "props": {
+        "k": "checkbox"
+      },
+      "w": 0.5,
+      "widget_type": "checkbox",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w18",
+      "props": {
+        "k": "checkbox-list"
+      },
+      "w": 0.5,
+      "widget_type": "checkbox-list",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w19",
+      "props": {
+        "k": "radio"
+      },
+      "w": 0.5,
+      "widget_type": "radio",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w2",
+      "props": {
+        "k": "video"
+      },
+      "w": 0.5,
+      "widget_type": "video",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w20",
+      "props": {
+        "k": "textbox"
+      },
+      "w": 0.5,
+      "widget_type": "textbox",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w21",
+      "props": {
+        "k": "keyboard"
+      },
+      "w": 0.5,
+      "widget_type": "keyboard",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w3",
+      "props": {
+        "k": "clock"
+      },
+      "w": 0.5,
+      "widget_type": "clock",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w4",
+      "props": {
+        "k": "countdown"
+      },
+      "w": 0.5,
+      "widget_type": "countdown",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w5",
+      "props": {
+        "k": "webpage"
+      },
+      "w": 0.5,
+      "widget_type": "webpage",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w6",
+      "props": {
+        "k": "rectangle"
+      },
+      "w": 0.5,
+      "widget_type": "rectangle",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w7",
+      "props": {
+        "k": "datetime"
+      },
+      "w": 0.5,
+      "widget_type": "datetime",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w8",
+      "props": {
+        "k": "calendar"
+      },
+      "w": 0.5,
+      "widget_type": "calendar",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    },
+    {
+      "h": 0.25,
+      "id": "w9",
+      "props": {
+        "latitude": 40.7,
+        "longitude": -74.0,
+        "preset_id": "p1",
+        "units": "imperial"
+      },
+      "w": 0.5,
+      "widget_type": "weather",
+      "x": 0.10000000149011612,
+      "y": 0.20000000298023224,
+      "z": 3
+    }
+  ],
+  "serde": [
+    [
+      "text",
+      "text"
+    ],
+    [
+      "image",
+      "image"
+    ],
+    [
+      "video",
+      "video"
+    ],
+    [
+      "clock",
+      "clock"
+    ],
+    [
+      "countdown",
+      "countdown"
+    ],
+    [
+      "webpage",
+      "webpage"
+    ],
+    [
+      "rectangle",
+      "rectangle"
+    ],
+    [
+      "datetime",
+      "datetime"
+    ],
+    [
+      "calendar",
+      "calendar"
+    ],
+    [
+      "weather",
+      "weather"
+    ],
+    [
+      "camera",
+      "camera"
+    ],
+    [
+      "traffic",
+      "traffic"
+    ],
+    [
+      "music",
+      "music"
+    ],
+    [
+      "sound",
+      "sound"
+    ],
+    [
+      "news",
+      "news"
+    ],
+    [
+      "button",
+      "button"
+    ],
+    [
+      "dropdown",
+      "dropdown"
+    ],
+    [
+      "checkbox",
+      "checkbox"
+    ],
+    [
+      "checkbox-list",
+      "checkbox-list"
+    ],
+    [
+      "radio",
+      "radio"
+    ],
+    [
+      "textbox",
+      "textbox"
+    ],
+    [
+      "keyboard",
+      "keyboard"
+    ]
+  ],
+  "unknown_db_str": "text"
+}

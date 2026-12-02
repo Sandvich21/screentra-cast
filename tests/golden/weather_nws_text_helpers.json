@@ -1,0 +1,74 @@
+{
+  "codes": [
+    [
+      "Sunny",
+      0
+    ],
+    [
+      "Mostly Sunny",
+      1
+    ],
+    [
+      "Partly Sunny",
+      2
+    ],
+    [
+      "Patchy Fog then Partly Sunny",
+      2
+    ],
+    [
+      "Chance Showers And Thunderstorms",
+      95
+    ],
+    [
+      "Light Snow",
+      71
+    ],
+    [
+      "Rain And Snow Showers",
+      71
+    ],
+    [
+      "Freezing Rain",
+      66
+    ],
+    [
+      "Drizzle",
+      53
+    ],
+    [
+      "Mostly Cloudy",
+      3
+    ],
+    [
+      "Clear",
+      0
+    ],
+    [
+      "Something Unknown",
+      0
+    ]
+  ],
+  "winds": [
+    [
+      "5 mph",
+      5.0
+    ],
+    [
+      "5 to 15 mph",
+      15.0
+    ],
+    [
+      "10 to 20 mph with gusts as high as 35 mph",
+      35.0
+    ],
+    [
+      "Calm",
+      0.0
+    ],
+    [
+      "",
+      0.0
+    ]
+  ]
+}

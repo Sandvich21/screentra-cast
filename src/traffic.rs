@@ -3854,6 +3854,9 @@ fn normalize_penndot_events(body: &Value, query: &TrafficQuery) -> Vec<Value> {
 }
 
 #[cfg(test)]
+mod characterization;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

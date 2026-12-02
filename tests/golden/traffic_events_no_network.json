@@ -1,0 +1,38 @@
+{
+  "missing_lat": [
+    400,
+    "Missing or invalid lat"
+  ],
+  "new_york_without_key": {
+    "available": false,
+    "center": {
+      "lat": 40.7128,
+      "lon": -74.006
+    },
+    "configured": false,
+    "delayed_or_incomplete": true,
+    "events": [],
+    "fetched_at": "<masked>",
+    "message": "New York 511 provider requires server-side TRAFFIC_511NY_API_KEY",
+    "radius_miles": 25.0,
+    "source": "511ny"
+  },
+  "out_of_range": [
+    400,
+    "Coordinates out of range"
+  ],
+  "unsupported_region_radius_clamped": {
+    "available": false,
+    "center": {
+      "lat": 0.0,
+      "lon": 0.0
+    },
+    "configured": false,
+    "delayed_or_incomplete": false,
+    "events": [],
+    "fetched_at": "<masked>",
+    "message": "No traffic provider is available for this location",
+    "radius_miles": 100.0,
+    "source": "unavailable"
+  }
+}
