@@ -419,7 +419,7 @@ required layer is unavailable the service is *not started* (fail closed) and the
 
 ### Also in this phase
 * **Explicit "providers" approval** (asked for after 2b): `Grant.approvals.providers`, off by default, set only by an
-  admin via `POST /api/addons/_v2/<id>/approvals`, written to the audit log (who/when/what, bound to the grant). The
+  admin via `POST /api/addons/_v2/<id>/approvals/{providers|services}` (`DELETE` withdraws), written to the audit log (who/when/what, bound to the grant). The
   gateway refuses provider calls and `enable` without it (`approval_required`); a grant change/update resets it.
 * **`services` approval**: same mechanism; doubles as the execution approval for any package that ships code
   (`is_high_risk`; `network_connect` is now high-risk too).
