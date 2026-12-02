@@ -333,7 +333,7 @@ impl std::fmt::Display for AddonError {
     }
 }
 
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     std::env::var("SIGNAGE_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/home/board/data"))
@@ -2035,7 +2035,7 @@ fn bounded_signature_command(
     }
 }
 
-fn addon_signing_public_key() -> PathBuf {
+pub(crate) fn addon_signing_public_key() -> PathBuf {
     std::env::var("SCREENTRA_CAST_ADDON_SIGNING_PUBKEY")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/etc/screentra-cast/addon-signing.pub"))
