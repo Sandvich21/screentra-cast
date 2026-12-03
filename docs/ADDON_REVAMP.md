@@ -582,3 +582,94 @@ purpose (parity). Weather variables inside *non-weather* templates now render em
 ### Release
 See `addon-packages/screentra-weather/README.md`. The package must be signed with the first-party release key
 on the release machine. Test instances use a separate test first-party key.
+
+## Phase 4 (branch `addon-revamp/phase4`): Traffic becomes a bundled first-party add-on
+
+Traffic follows the weather pattern: `addon-packages/screentra-traffic` (WASM provider + sandboxed widget frame +
+public channels + an `events_latest` channel for the calendar), compatibility routes in the core for two releases,
+and the core traffic code removed.
+
+### What moved
+| Was (core) | Now |
+|---|---|
+| `src/traffic.rs` (4,639 lines, 20 tests) + `src/traffic/characterization.rs` (3 golden tests) | `provider/src/core.rs` + `core/characterization.rs`: the same code, run in the provider behind a reqwest-shaped client (`provider/src/http.rs`). Edits are marked `Phase 4:`: the `PENNDOT_RCRS_LIVE_URL` override is gone, and `buffer_unordered(16→64)` makes one host batch per round |
+| `api.rs` `traffic_events` / `traffic_map_image` (~385 lines) | `provider/src/lib.rs` (`events`, `map`) + `src/traffic_compat.rs` (old routes) |
+| player.js `ripleyLoadTrafficData`, the `buildWidgetHTML` traffic card, `traffic-runtime.js` on the player/preview | widget `events` frame: `widget.js`, `card.js` (verbatim card), `template-sdk.js` (engine), `traffic-runtime.js` (verbatim, on a storage-backed root) |
+
+The editor (`index.html` + `editor.js`) still loads `traffic-runtime.js` and uses the compatibility routes for its
+previews. The template engine's traffic helpers stay in player.js because other widget types share the engine.
+
+### Runtime additions (generic)
+* **POST egress channels** with a fixed JSON `body` from the manifest (Saskatchewan / Atlantic 511 list queries).
+  The provider cannot change the body.
+* **`deliver: "raw"`** egress channels (provider-only): the provider gets `{content_type, base64}` and decodes it
+  itself (gzip map icons, HTML tooltips, images). `content_types: ["*/*"]` is allowed for raw channels only, and
+  `max_bytes` can go up to 4 MiB. A package may declare at most 96 raw egress channels; every other kind keeps its
+  limit of 16.
+* **Batched host fetches**: `{"batch": [...]}`, at most 64 items, run 16 at a time on the server, answered in order.
+  A batch is one host op against the call's `fetches` budget; every item still goes through the channel's
+  policy, cache and rate limit.
+* Provider component limits `output_kb` (1–1024; the gateway caps provider output by it), plus string parameters
+  up to 512 characters and `network_egress` capability parameters up to 32 KiB rendered (8 KiB for other kinds).
+* **Per-display widget storage** for public first-party widgets: `storage.get` / `storage.set` in the host shell,
+  stored in the display page's localStorage under `screentra-addon:<id>:<key>` (≤16 keys, ≤12 KiB values).
+  `screentra.traffic`'s closure-tracking key is aliased to the player's old key
+  `screentra-cast.traffic-closure-tracking.v1`, so aging state carries over without a copy.
+* The helper reports `memory_bytes` with each result. The gateway logs fuel/memory at debug level and warns past
+  75 % of the fuel budget.
+
+### Compatibility shims (remove in 0.1.12)
+* `GET /api/traffic/events` and `/api/traffic/map.png` (`src/traffic_compat.rs`) keep the old validation (messages,
+  radius clamp 1–100, finite/range checks), response shapes and statuses. They call the public `events` / `map`
+  channels in-process. If the add-on is missing, disabled or unapproved: 503 "Traffic add-on is not installed,
+  enabled or approved". If the runtime is off: 503. Map key missing: the old 503 message.
+* **Settings**: `LegacyEnvSecrets` makes the old environment variables answer for the add-on's empty secret slots
+  (`PENNDOT_RCRS_USERNAME`+`PASSWORD` → `penndot_rcrs`, `TRAFFIC_511NY_API_KEY`, `GOOGLE_MAPS_STATIC_API_KEY`) with
+  the core's own "configured" rules. A stored slot wins. Values are never logged.
+* **Pages/data**: zero-copy. Traffic configuration stays in widget props and presets. The player only drops its
+  private `_traffic_data*` keys and adds `_traffic_widget_id` (the closure-tracking namespace). The v1
+  `traffic-standard-us-ca` record is left in place.
+* Map images inside templates still load from `/api/traffic/map.png` (an `<img>` is the only way a sandboxed frame
+  shows one under `img-src 'self' data:`). Removing that route needs a raw public image route first (follow-up).
+
+### Player
+`buildWidgetHTML` renders a traffic widget as an add-on slot after the weather slot. Presets are still hydrated by
+`ripleyHydrateTrafficTemplates` before mounting. The frame loads data via `getData('events', …)`, renders after the
+data arrives like the player did, refreshes template widgets every 15 minutes, and keeps closure state through the
+storage bridge. The player's own traffic load/refresh is gone. `preview.js` `refreshPreviewTraffic` is a no-op.
+
+### Parity evidence
+* Provider crate: the 20 moved unit tests and 3 golden tests (`traffic_normalizers`, `traffic_helpers`,
+  `traffic_provider_selection`, unchanged files under `tests/golden/`) pass against the moved code. Its e2e tests
+  reproduce the unchanged `traffic_events_no_network` golden byte for byte.
+* Server e2e (`addon_runtime::traffic_tests`: gateway → real helper → the add-on's wasm, mock DNS/transport):
+  * the `traffic_events_no_network` golden again, with zero upstream calls;
+  * PennDOT basic auth, cache, `events_latest` publish and the old 502;
+  * Maryland CHART;
+  * the Static Maps URL, byte-identical to the core's form encoding, image bytes and the old non-image message.
+* Compat routes: the `traffic_map_image_validation` golden and the events validation half of
+  `traffic_events_no_network`.
+* Frame vs old player: 17 cases (11 card incl. unconfigured / provider error / manual blocking / long-term aging,
+  6 template incl. repeat groups and the map placeholder) are byte-identical, with identical data requests and
+  closure-tracking state (`tests/traffic-addon-frame.integration.js`, golden recorded from
+  `addon-revamp/phase3` by `tests/support/traffic-addon-frame.record.js`).
+* Live HTTP, old core binary (3900) vs new (3910) on the test instances, `fetched_at` masked: see the Phase 4
+  report (`/home/tech/addon-phase4-test/compare-*.json`).
+
+### Known differences
+* `PENNDOT_RCRS_LIVE_URL` is gone, since a package reaches only its declared URLs.
+* DriveNWT data files must match `https://drivenwt.ca/Dynamic/{file}`.
+* Upstream fetches run 16 at a time per batch (the core ran 16 tooltips at a time).
+* 511PA events come back in a deterministic order (the core used completion order).
+* Provider output is capped at 1 MiB (the core had no cap; the player read up to 4 MiB). Map images are capped at
+  4 MiB (core 8 MiB).
+* `events` answers are cached for 30 s and may be served stale for up to 1 h when the upstream fails (the core
+  answered 502).
+* `fetched_at` has whole seconds. The upstream User-Agent is `ScreentraCast-AddonHost/1`.
+
+### Still in core (follow-ups)
+The editor's traffic previews and `traffic-runtime.js` copy, the Python player-client renderer (uses the shims), the
+template engine's traffic helpers in player.js, and the `/api/traffic/map.png` image route.
+
+### Release
+See `addon-packages/screentra-traffic/README.md` (same flow as weather; both bundles go in `addon-seed/`).
