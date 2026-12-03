@@ -685,3 +685,44 @@ template engine's traffic helpers in player.js, and the `/api/traffic/map.png` i
 
 ### Release
 See `addon-packages/screentra-traffic/README.md` (same flow as weather; both bundles go in `addon-seed/`).
+
+## Phase 5 — RTSP camera as a first-party add-on (design)
+
+### Inventory (what the core does today)
+* Server: `GET /camera-stream.mjpeg` (`src/api.rs` `camera_stream_mjpeg`, ~200 LOC): admin session or player
+  capability + layout-assignment check, global semaphore of 8, spawns `ffmpeg` (`SCREENTRA_FFMPEG_BIN`) with
+  `-rtsp_transport tcp` (`camera_ffmpeg_args`, golden `camera_player_argv.json`) and streams multipart MJPEG.
+  The stream URL (with credentials) is stored in plain text in the layout widget's `props.stream_url`;
+  `redact_camera_stream_sources` / `preserve_camera_stream_sources` hide it from non-admin reads and keep it
+  through redacted edits (golden `camera_redaction_preservation.json`).
+* Kiosk: `player-client/scripts/screentra-player-renderer.py` has its own ffmpeg relay (`_serve_camera_stream`).
+* Manifests: `camera-widget` (`rtsp-stream`, `host_renderer: camera`) and `magic-mirror-camera` (browser-local
+  capture, `camera_capture` client capability, off by default). Widget code lives in `static/js/player.js`/`preview.js`.
+* DB: no camera tables; `WidgetType::Camera` wire string `"camera"`.
+
+### Target
+* Package `screentra.camera` (first_party, signed), component `relay` with `tier: service`, run by the Phase 2c
+  supervisor through `screentra-addon-launch`: own cgroup (memory.max, pids.max, cpu.max), seccomp, no fs writes
+  except a tmpfs, **network allow-list per component** = exactly the camera `host:port` pairs declared in the
+  install's grants (resolved once, connect() to anything else denied; no UDP, so RTSP is TCP-interleaved only;
+  `rtsps` allowed on the same host/port).
+* ffmpeg argv is built by the host from validated params only (fps 1–30, width 320–1920); the add-on cannot pass
+  arbitrary ffmpeg options or URLs.
+* Credentials: a per-camera **secret** (`camera.<id>.credential`) stored in the add-on secret store, injected by
+  the host into the relay's environment/URL at spawn; layouts keep only `{camera_ref, host, port, path}`; the
+  widget frame, editor and API never see it (redaction becomes a no-op for v2 widgets).
+* Media to the widget: new constrained gateway route `GET /api/addons/v2/media/<addon>/<stream>` serving
+  multipart MJPEG (and `?snapshot=1` single JPEG) from the relay's stdout; per-client grant check (player
+  capability bound to a client that has the stream granted), per-stream fan-out (one ffmpeg per camera shared by
+  viewers), global cap 8 kept. The frame gets an `<img>` URL through the bridge (`media.url(stream)`), no fetch().
+* Grants: services approval **off by default** (`SCREENTRA_CAST_ADDON_SERVICES` unset ⇒ relay never starts);
+  admin approves per install + per client (`camera.view` grant). Audit events: `addon.service.start/stop/crash`,
+  `addon.camera.grant/revoke`, `addon.camera.stream.open/deny` (never containing URLs or credentials).
+* Compat (two releases): `/camera-stream.mjpeg` and `WidgetType::Camera`+`rtsp-stream` stay as shims that map to
+  the add-on stream (migrating `props.stream_url` into a secret on first read by an admin); Phase 6 deletes them.
+* Tests: hostile (frame tries URL/credential exfil, unlisted host connect, UDP, argv injection via params,
+  ungranted client, capacity exhaustion) and a local synthetic pipeline: ffmpeg `testsrc` → local RTSP server on
+  127.0.0.1 (no real cameras).
+
+### Status
+Design only so far (see the Phase 5 interim report); implementation not started.
