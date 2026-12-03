@@ -289,11 +289,13 @@ class PlayerClientAuditTests(unittest.TestCase):
         self.assertNotIn('await r.json()', source)
         self.assertNotIn('await r.text()', source)
 
-    def test_weather_browser_reads_are_bounded(self):
-        source = (ROOT / 'static/js/weather.js').read_text()
-        self.assertIn('readWeatherJsonBounded', source)
-        self.assertIn('reader.cancel()', source)
+    def test_weather_frame_has_no_network_reads(self):
+        # Phase 3: the classic weather templates run in the screentra.weather add-on's sandboxed frame,
+        # which has no network at all; its data comes from the host shell.
+        source = (ROOT / 'addon-packages/screentra-weather/package/web/classic.js').read_text()
+        self.assertNotIn('fetch(`', source)
         self.assertNotIn('response.json()', source)
+        self.assertIn('ScreentraWidget.getData', source)
 
     def test_calendar_browser_reads_are_bounded(self):
         source = (ROOT / 'static/js/calendar.js').read_text()

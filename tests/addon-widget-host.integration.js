@@ -377,6 +377,27 @@ const types = (frame) => frame.posted.map((p) => p.m.type);
     t.m.destroy('again');            // idempotent
   }
 
+  // ---- Phase 3: public mode (players without a session, first-party add-ons) ------------------------
+  {
+    const t = mount({ options: { public: true } });
+    t.send(msg('ready', { sdk: '1' }));
+    t.send(msg('data.get', { channel: 'weather', params: { city: 'x y' } }, 'r1'));
+    await tick();
+    assert.strictEqual(t.fetched[0], '/api/addons/acme.widget/public/weather?city=x%20y');
+    t.clock.advance(L.statusPollMs + 1); await tick();
+    assert.strictEqual(t.fetched[t.fetched.length - 1], '/api/addons/acme.widget/public', 'status poll reads the public descriptor');
+  }
+  {
+    const dom = makeDom(); const clock = makeClock(); const urls = [];
+    const fetchJson = (u) => { urls.push(u); return Promise.resolve(u === '/api/addons/acme.widget/public' ? { status: 200, json: descriptor() } : { status: 200, json: { payload: {} } }); };
+    const m = await Host.mountPublicWidget(dom.container, ID, 'main', { props: { a: 1 } }, { document: dom.doc, window: dom.win, now: clock.now, timers: clock, fetchJson });
+    assert.strictEqual(urls[0], '/api/addons/acme.widget/public');
+    assert(dom.frames.length === 1 && !m.destroyed());
+    await assert.rejects(Host.mountPublicWidget(makeDom().container, ID, 'main', {}, { fetchJson: () => Promise.resolve({ status: 404, json: null }) }), /unavailable \(404\)/);
+    await assert.rejects(Host.mountPublicWidget(makeDom().container, ID, 'main', {}, { fetchJson: () => Promise.resolve({ status: 200, json: descriptor({ id: 'evil.other' }) }) }), /unavailable/);
+    await assert.rejects(Host.mountPublicWidget(makeDom().container, ID, 'main', {}, {}), /no transport/);
+  }
+
   // ---- static files: valid JS, no inline scripts, no network primitives in the host ------------------
   for (const f of ['static/js/addon-widget-host.js', 'static/js/addon-widget-sdk.js', 'tests/fixtures/addon-widget-src/web/widget.js']) {
     new vm.Script(fs.readFileSync(path.join(root, f), 'utf8'), { filename: f });

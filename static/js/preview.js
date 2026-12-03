@@ -126,8 +126,8 @@ function renderShared(layout){
  stage.querySelectorAll('[data-interactive-widget-id]').forEach(function(node){const w=(layout.widgets||[]).find(function(x){return x.id===node.dataset.interactiveWidgetId;});if(!w||w.widget_type==='button')return;node.querySelectorAll('input,select,textarea').forEach(function(input){input.addEventListener('change',function(){let payload={};if(w.widget_type==='checkbox')payload.checked=input.checked;else if(w.widget_type==='checkbox-list')payload.checkedValues=Array.from(node.querySelectorAll('input:checked')).map(function(x){return x.value;});else if(w.widget_type==='radio')payload.selected=input.value;else if(w.widget_type==='dropdown')payload.selected=input.value;else payload.value=input.value;submitInteractive(w,payload,node);});});});
 }
 async function refreshPreviewWeather(layout){
- const widgets=(layout.widgets||[]).filter(function(w){return w&&((w.widget_type||w.type)==='weather')&&w.props&&Number(w.props.lat)&&Number(w.props.lon);});
- await Promise.all(widgets.map(async function(w){try{const r=await fetch('/api/weather/forecast?lat='+encodeURIComponent(w.props.lat)+'&lon='+encodeURIComponent(w.props.lon),{cache:'no-store'});if(r.ok){const fresh=await readPreviewJsonBounded(r);w.props=Object.assign({},w.props,{_weather_data:fresh});}}catch(_e){}}));
+ // Phase 3: weather widgets are the screentra.weather add-on's frame, which loads its own data.
+ return layout;
 }
 async function refreshPreviewTraffic(layout){
  const widgets=(layout.widgets||[]).filter(function(w){return w&&((w.widget_type||w.type)==='traffic')&&w.props;});

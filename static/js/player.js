@@ -195,6 +195,8 @@ function formatDateLikeMoment(d, fmt) {
 // the same family+weight are no-ops.
 function injectInstalledFonts(fonts) {
   if (!Array.isArray(fonts) || !fonts.length) return;
+  // Add-on frames (Phase 3) get the same list so their text uses the installed fonts.
+  if (typeof window !== 'undefined') window.__ripleyInstalledFonts = fonts.slice(0, 200);
   var seen = {};
   for (var i = 0; i < fonts.length; i++) {
     var f = fonts[i];
@@ -222,88 +224,6 @@ function ripleyShapeClipPath(mode) {
   if (m === 'minus') return 'polygon(0% 35%, 100% 35%, 100% 65%, 0% 65%)';
   if (m === 'x') return 'polygon(20% 0%, 50% 30%, 80% 0%, 100% 20%, 70% 50%, 100% 80%, 80% 100%, 50% 70%, 20% 100%, 0% 80%, 30% 50%, 0% 20%)';
   return '';
-}
-function ripleyWmoEmoji(code) {
-  var map = {'0':'☀️','1':'🌤️','2':'⛅','3':'☁️','45':'🌫️','48':'🌫️','51':'🌦️','53':'🌦️','55':'🌦️','61':'🌧️','63':'🌧️','65':'🌧️','71':'❄️','73':'❄️','75':'❄️','80':'🌦️','81':'🌧️','82':'🌧️','95':'⛈️','96':'⛈️','99':'⛈️'};
-  return map[String(code)] || '🌤️';
-}
-function ripleyWmoDescription(code) {
-  return ripleyWeatherIconDescription(code);
-}
-function ripleySampleWeatherData() {
-  return {
-    current_weather: { temperature: 22, weathercode: 2, windspeed: 8, winddirection: 180, is_daytime: true },
-    daily: {
-      weathercode: [2, 3, 61, 80, 95, 71, 1],
-      weather_code_day: [2, 3, 61, 80, 95, 71, 1],
-      weather_code_night: [3, 3, 63, 3, 95, 73, 3],
-      weather_code_morning: [45, null, null, null, null, null, null],
-      weather_morning_until: ['2026-09-29T08:00:00-04:00', null, null, null, null, null, null],
-      temperature_2m_max: [24, 22, 18, 19, 16, 5, 8],
-      temperature_2m_min: [15, 14, 12, 11, 10, -2, 0],
-      precipitation_probability_max: [20, 35, 70, 55, 85, 60, 10]
-    }
-  };
-}
-function ripleyConvertTemp(c, unit) {
-  if (c == null || Number.isNaN(Number(c))) return '';
-  var n = Number(c);
-  return Math.round(String(unit || 'F').toUpperCase() === 'F' ? (n * 9 / 5 + 32) : n);
-}
-function ripleyWeatherForOffset(widgetProps, offset) {
-  var data = widgetProps._weather_data || widgetProps.weather_data || ripleySampleWeatherData();
-  var daily = data.daily || {};
-  var idx = Math.max(0, Math.min(6, Number(offset) || 0));
-  var dayCodes = daily.weather_code_day || daily.weathercode_day || daily.weather_code || daily.weathercode;
-  var nightCodes = daily.weather_code_night || daily.weathercode_night || dayCodes;
-  var dayCode = dayCodes && dayCodes[idx] != null ? dayCodes[idx] : 2;
-  var nightCode = nightCodes && nightCodes[idx] != null ? nightCodes[idx] : dayCode;
-  var morningCodes = daily.weather_code_morning || daily.weathercode_morning || [];
-  var morningUntilSeries = daily.weather_morning_until || daily.morning_weather_until || [];
-  var morningCode = morningCodes[idx] != null ? morningCodes[idx] : null;
-  var morningUntil = morningUntilSeries[idx] || '';
-  var isNight = idx === 0 && data.current_weather && data.current_weather.is_daytime === false;
-  var code = idx === 0 && data.current_weather && data.current_weather.weathercode != null
-    ? data.current_weather.weathercode
-    : (isNight ? nightCode : dayCode);
-  var high = daily.temperature_2m_max && daily.temperature_2m_max[idx] != null ? daily.temperature_2m_max[idx] : (data.current_weather && data.current_weather.temperature);
-  var low = daily.temperature_2m_min && daily.temperature_2m_min[idx] != null ? daily.temperature_2m_min[idx] : high;
-  var precip = daily.precipitation_probability_max && daily.precipitation_probability_max[idx] != null ? daily.precipitation_probability_max[idx] : null;
-  var alertSeries = daily.weather_alerts || daily.weather_alert || [];
-  var alertValue = alertSeries[idx];
-  var alerts = Array.isArray(alertValue) ? alertValue.filter(Boolean).map(String) : (alertValue ? [String(alertValue)] : []);
-  var current = data.current_weather && data.current_weather.temperature != null ? data.current_weather.temperature : high;
-  var windSeries = daily.wind_speed || daily.windspeed || [];
-  var wind = windSeries[idx] != null ? windSeries[idx] : (data.current_weather && data.current_weather.windspeed != null ? data.current_weather.windspeed : null);
-  var windMetric = String(widgetProps.unit || (widgetProps.units === 'metric' ? 'C' : 'F')).toUpperCase() !== 'F';
-  function displayTemp(value) { if (value == null || Number.isNaN(Number(value))) return ''; var n = Number(value); var sourceF = data.source === 'noaa_nws'; var wantF = !windMetric; if (sourceF) return Math.round(wantF ? n : (n - 32) * 5 / 9); return ripleyConvertTemp(n, widgetProps.unit || 'F'); }
-  var morningUntilText = '';
-  if (morningUntil) {
-    var untilDate = new Date(morningUntil);
-    if (!Number.isNaN(untilDate.getTime())) {
-      try { morningUntilText = new Intl.DateTimeFormat(undefined, {hour: 'numeric', minute: '2-digit', timeZone: data.timezone || undefined}).format(untilDate); }
-      catch (_) { morningUntilText = untilDate.toLocaleTimeString(undefined, {hour: 'numeric', minute: '2-digit'}); }
-    }
-  }
-  var morningDesc = morningCode == null ? '' : ripleyWmoDescription(morningCode);
-  var morningSummary = morningDesc ? (morningUntilText ? morningDesc + ' until ' + morningUntilText : morningDesc) : '';
-  var weatherAvailable = data.source !== 'unavailable';
-  return { code: String(code), day_code: String(dayCode), night_code: String(nightCode), morning_code: morningCode == null ? '' : String(morningCode), morning_until: morningUntil, morning_until_text: morningUntilText ? 'until ' + morningUntilText : '', morning_desc: morningDesc, morning_summary: morningSummary, has_morning_transition: morningCode != null && String(morningCode) !== String(dayCode), is_night: !!isNight, weather_available: weatherAvailable, high: displayTemp(high), low: displayTemp(low), current: displayTemp(current), precip: precip == null ? '' : Math.round(Number(precip) || 0), alerts: alerts, alerts_text: alerts.join(' / '), desc: weatherAvailable ? ripleyWmoDescription(code) : '', wind: wind == null ? '' : Math.round((Number(wind) || 0) * (windMetric ? 1.60934 : 1)), windUnit: windMetric ? 'km/h' : 'mph' };
-}
-function ripleyWmoSvg(code, isNight) {
-  return ripleyWeatherIconSvg(code, isNight);
-}
-function ripleyWmoSplitHtml(morningCode, dayCode, untilText, icons) {
-  var morningKey = String(morningCode), dayKey = String(dayCode);
-  var leftUrl = icons[morningKey] || '';
-  var rightUrl = icons[dayKey] || '';
-  var left = leftUrl ? '<img src="' + ripleyTplEsc(leftUrl) + '" alt="' + ripleyTplEsc(ripleyWmoDescription(morningCode)) + '" style="width:100%;height:100%;object-fit:contain;">' : ripleyWmoSvg(morningCode, false);
-  var right = rightUrl ? '<img src="' + ripleyTplEsc(rightUrl) + '" alt="' + ripleyTplEsc(ripleyWmoDescription(dayCode)) + '" style="width:100%;height:100%;object-fit:contain;">' : ripleyWmoSvg(dayCode, false);
-  var label = untilText ? ' title="' + ripleyTplEsc(ripleyWmoDescription(morningCode) + ' ' + untilText + '; then ' + ripleyWmoDescription(dayCode)) + '"' : '';
-  return '<div class="ripley-weather-morning-split"' + label + ' style="display:flex;align-items:center;justify-content:center;width:100%;height:100%;gap:1%;">' +
-    '<div style="width:48%;height:100%;overflow:hidden;">' + left + '</div>' +
-    '<div aria-hidden="true" style="width:4%;font-size:18%;line-height:1;text-align:center;color:#64748b;">→</div>' +
-    '<div style="width:48%;height:100%;overflow:hidden;">' + right + '</div></div>';
 }
 function ripleyTrafficVariableText(widgetProps, key) {
   var events = Array.isArray(widgetProps && widgetProps._traffic_data && widgetProps._traffic_data.events)
@@ -363,30 +283,10 @@ function ripleyTplSample(el, widgetProps) {
   var source = p.variable_source || (el.type === 'variable_icon' ? 'weather' : 'date');
   var key = p.variable_key || (el.type === 'variable_icon' ? 'weather_icon' : 'full_date');
   var weatherOffset = Math.max(0, Math.min(6, Number(p.day_offset ?? p.weather_day_offset) || 0));
-  var wx = ripleyWeatherForOffset(widgetProps || {}, weatherOffset);
-  var severeWeatherIcon = key === 'weather_icon' && p.weather_icon_alerts && weatherOffset === 0 && wx.alerts.length
-    ? ripleyWeatherAlertConditionIconSvg(wx.alerts)
-    : '';
-  if (severeWeatherIcon) return {html: severeWeatherIcon, empty: false};
-  if (key === 'weather-alert-code' && (el.type === 'variable_icon' || p.display_mode === 'weather_icon')) {
-    return {html: ripleyWeatherAlertColorCodeIconSvg(wx.alerts), empty: wx.alerts.length === 0};
-  }
-  if ((key === 'weather_alerts' || key === 'weather-alerts') && (el.type === 'variable_icon' || p.display_mode === 'weather_icon')) {
-    var alertConditionIcon = ripleyWeatherAlertConditionIconSvg(wx.alerts);
-    return {html: alertConditionIcon, empty: alertConditionIcon === ''};
-  }
-  if (source === 'weather' && (key === 'weather_icon' || el.type === 'variable_icon' || p.display_mode === 'weather_icon')) {
-    if (!wx.weather_available) return {html: '', empty: true};
-    var icons = (widgetProps && widgetProps.custom_icons) || {};
-    var autoNight = p.weather_auto_night !== false;
-    var night = autoNight && !!wx.is_night;
-    if (p.weather_icon_mode === 'morning_split' && !night && wx.has_morning_transition) {
-      return {html: ripleyWmoSplitHtml(wx.morning_code, wx.day_code, wx.morning_until_text, icons)};
-    }
-    var iconCode = weatherOffset === 0 ? wx.code : (night ? wx.night_code : wx.day_code);
-    var iconKey = String(iconCode) + (night ? '_night' : '');
-    var iconUrl = icons[iconKey] || icons[String(iconCode)] || '';
-    return {html: iconUrl ? '<img src="' + ripleyTplEsc(iconUrl) + '" style="max-width:100%;max-height:100%;object-fit:contain;">' : ripleyWmoSvg(iconCode, night)};
+  // Weather variables are rendered by the screentra.weather add-on's frame since Phase 3 (the player mounts
+  // that frame for weather widgets, so they never reach this engine); anywhere else they stay empty.
+  if (source === 'weather' || key === 'weather_icon' || key === 'weather-alert-code' || key === 'weather_alerts' || key === 'weather-alerts' || p.display_mode === 'weather_icon') {
+    return {text: '', empty: true};
   }
   if (source === 'date') {
     if (key === 'event') return {text: String(weatherOffset + 1)};
@@ -436,19 +336,6 @@ function ripleyTplSample(el, widgetProps) {
     if (key === 'traffic_event_category') return {text: trafficEvent.category || 'other', empty: false};
     if (key === 'traffic_event_distance') return {text: trafficEvent.distance_miles == null ? '' : Number(trafficEvent.distance_miles).toFixed(1) + ' mi', empty: trafficEvent.distance_miles == null};
     return {text: ripleyTrafficVariableText(widgetProps, 'traffic_summary'), empty: trafficCount === 0};
-  }
-  if (source === 'weather') {
-    var unit = String((widgetProps && (widgetProps.unit || (widgetProps.units === 'metric' ? 'C' : 'F'))) || 'F').toUpperCase() === 'F' ? '°F' : '°C';
-    if (key === 'current_temp') return {text: wx.current === '' ? '' : wx.current + unit, empty: wx.current === ''};
-    if (key === 'high_temp') return {text: wx.high === '' ? '' : 'High ' + wx.high + unit, empty: wx.high === ''};
-    if (key === 'low_temp') return {text: wx.low === '' ? '' : 'Low ' + wx.low + unit, empty: wx.low === ''};
-    if (key === 'weather_description') return {text: wx.desc, empty: wx.desc === ''};
-    if (key === 'weather_alerts' || key === 'weather-alerts' || key === 'weather-alert-code') return {text: wx.alerts_text, empty: wx.alerts.length === 0};
-    if (key === 'morning_weather_condition') return {text: wx.morning_desc, empty: wx.morning_desc === ''};
-    if (key === 'morning_weather_until') return {text: wx.morning_until_text, empty: wx.morning_until_text === ''};
-    if (key === 'morning_weather_summary' || key === 'morning_weather') return {text: wx.morning_summary, empty: wx.morning_summary === ''};
-    if (key === 'precip_chance') return {text: wx.precip === '' ? '' : wx.precip + '%', empty: wx.precip === ''};
-    if (key === 'wind_speed') return {text: wx.wind === '' ? '' : 'Wind ' + wx.wind + ' ' + wx.windUnit, empty: wx.wind === ''};
   }
   return {text: p.default_text || p.label || key};
 }
@@ -836,54 +723,6 @@ async function ripleyLoadCalendarData(widgetProps, layoutId, widgetId) {
   return widgetProps._calendar_events;
 }
 
-function ripleyUnavailableWeatherData() {
-  return {
-    source: 'unavailable',
-    weather_meta: {stale: true, stale_reason: 'Weather provider unavailable and no previous reading exists'},
-    current_weather: {temperature: null, weathercode: null, windspeed: null, is_daytime: true},
-    daily: {
-      weather_code_day: [null, null, null, null, null, null, null],
-      weather_code_night: [null, null, null, null, null, null, null],
-      weather_code_morning: [null, null, null, null, null, null, null],
-      weather_morning_until: [null, null, null, null, null, null, null],
-      temperature_2m_max: [null, null, null, null, null, null, null],
-      temperature_2m_min: [null, null, null, null, null, null, null],
-      precipitation_probability_max: [null, null, null, null, null, null, null],
-      wind_speed: [null, null, null, null, null, null, null]
-    }
-  };
-}
-
-async function ripleyLoadWeatherData(widgetProps) {
-  var lat = Number(widgetProps.lat || 0);
-  var lon = Number(widgetProps.lon || 0);
-  if (!lat || !lon) {
-    widgetProps._weather_data = ripleySampleWeatherData();
-    widgetProps._weather_data_source = 'sample';
-    return widgetProps._weather_data;
-  }
-  try {
-    var response = await playerFetch('/api/weather/forecast?lat=' + encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon), {cache: 'no-store'});
-    if (!response.ok) throw new Error('weather ' + response.status);
-    widgetProps._weather_data = await readPlayerJsonBounded(response);
-    widgetProps._weather_data_source = 'live';
-  } catch (e) {
-    console.warn('weather provider unavailable', e);
-    if (widgetProps._weather_data && widgetProps._weather_data_source !== 'sample' && widgetProps._weather_data_source !== 'unavailable') {
-      widgetProps._weather_data = JSON.parse(JSON.stringify(widgetProps._weather_data));
-      widgetProps._weather_data.weather_meta = Object.assign({}, widgetProps._weather_data.weather_meta, {
-        stale: true,
-        stale_reason: 'Weather provider unavailable; showing last successful reading'
-      });
-      widgetProps._weather_data_source = 'last_known_good';
-    } else {
-      widgetProps._weather_data = ripleyUnavailableWeatherData();
-      widgetProps._weather_data_source = 'unavailable';
-    }
-  }
-  return widgetProps._weather_data;
-}
-
 async function ripleyLoadTrafficData(widgetProps, widgetId) {
   var lat = Number(widgetProps.lat || 0);
   var lon = Number(widgetProps.lon || 0);
@@ -975,6 +814,67 @@ var ripleyWidgetRegistry = (function() {
 })();
 if (typeof window !== 'undefined') window.ScreentraWidgetRegistry = ripleyWidgetRegistry;
 
+// Phase 3: widgets that are first-party add-ons (weather) render as a slot that is filled with the add-on's
+// sandboxed frame through the host shell (static/js/addon-widget-host.js), from the add-on's *public*
+// descriptor and channels (players have no session).  A MutationObserver mounts slots wherever the player
+// or Layout Preview puts the rendered HTML, and unmounts frames whose slot left the document.
+var ripleyAddonSlots = (function() {
+  var slotProps = Object.create(null), seq = 0, mounted = [];
+  function props(p, type) {
+    var out = { _widget_type: type };
+    Object.keys(p || {}).forEach(function(k) { if (k.indexOf('_weather') !== 0) out[k] = p[k]; });
+    if (typeof window !== 'undefined' && Array.isArray(window.__ripleyInstalledFonts)) out._fonts = window.__ripleyInstalledFonts;
+    return out;
+  }
+  function slotHTML(addonId, componentId, p) {
+    seq += 1;
+    var key = 's' + seq;
+    slotProps[key] = p || {};
+    return '<div class="ripley-addon-slot" data-addon-slot="' + key + '" data-addon-id="' + ripleyTplEsc(addonId) + '" data-addon-component="' + ripleyTplEsc(componentId) + '" style="position:relative;width:100%;height:100%;"></div>';
+  }
+  function fetchJson(url) {
+    return window.fetch(url, { cache: 'no-store', credentials: 'omit' }).then(function(r) {
+      return r.json().then(function(j) { return { status: r.status, json: j }; }, function() { return { status: r.status, json: null }; });
+    });
+  }
+  function sweep() {
+    mounted = mounted.filter(function(m) {
+      if (m.node.isConnected) return true;
+      delete slotProps[m.key];
+      try { if (m.handle) m.handle.destroy('removed'); } catch (_) {}
+      return false;
+    });
+  }
+  function mountAll(root) {
+    sweep();
+    var Host = typeof window !== 'undefined' ? window.ScreentraAddonWidgetHost : null;
+    if (!Host || !root || !root.querySelectorAll) return;
+    Array.prototype.forEach.call(root.querySelectorAll('[data-addon-slot]:not([data-addon-mounted])'), function(node) {
+      node.setAttribute('data-addon-mounted', '1');
+      var key = node.getAttribute('data-addon-slot');
+      var entry = { node: node, key: key, handle: null };
+      mounted.push(entry);
+      Host.mountPublicWidget(node, node.getAttribute('data-addon-id'), node.getAttribute('data-addon-component'),
+        { props: slotProps[key] || {}, size: { w: node.clientWidth, h: node.clientHeight } }, { fetchJson: fetchJson })
+        .then(function(handle) {
+          if (!node.isConnected) { handle.destroy('removed'); return; }
+          entry.handle = handle;
+        }, function(e) {
+          try { lg('add-on widget ' + node.getAttribute('data-addon-id') + ' unavailable: ' + (e && e.message ? e.message : e)); } catch (_) {}
+        });
+    });
+  }
+  if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.documentElement && document.documentElement.nodeType) {
+    var queued = false;
+    new MutationObserver(function() {
+      if (queued) return;
+      queued = true;
+      setTimeout(function() { queued = false; mountAll(document); }, 0);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  }
+  return { props: props, slotHTML: slotHTML, mountAll: mountAll };
+})();
+
 function buildWidgetHTML(w) {
   // Layout editor responses historically used `type`/`embed`, while the
   // server/player contract uses `widget_type`/`webpage`. Normalize both forms
@@ -1020,6 +920,10 @@ function buildWidgetHTML(w) {
     } else if (w.widget_type === 'keyboard') {
       html += buildInteractiveKeyboardHTML(w);
     }
+  } else if (w.widget_type === 'weather') {
+    // Phase 3: weather is the bundled first-party add-on screentra.weather.  Its sandboxed frame renders both
+    // presets (template_elements) and the classic templates and reads its own data channel.
+    html += ripleyAddonSlots.slotHTML('screentra.weather', 'forecast', ripleyAddonSlots.props(p, 'weather'));
   } else if (Array.isArray(p.template_elements) && p.template_elements.length) {
     html += ripleyTemplateElementsHTML(Object.assign({ _widget_type: w.widget_type }, p));
   } else if (w.widget_type === 'video' && (Array.isArray(p.playlist) && p.playlist.length ? /(?:youtube\.com|youtu\.be)/i.test(String(p.playlist[0].url || '')) : /(?:youtube\.com|youtu\.be)/i.test(String(p.url || '')))) {
@@ -1196,15 +1100,6 @@ function buildWidgetHTML(w) {
     var calRef = p._calendar_source_configured === true ? 'layout_id=' + encodeURIComponent(w._layout_id || '') + '&widget_id=' + encodeURIComponent(w.id || '') + '&' : '';
     var calSrc = '/calendar.html?' + calRef + 'template=' + encodeURIComponent(p.template || 'list') + '&color=' + encodeURIComponent(p.color || '#ffffff') + '&accent=' + encodeURIComponent(p.accent_color || '#e94560') + '&maxevents=' + ripleyNumber(p.max_events, 5, 1, 50) + '&time_format=' + encodeURIComponent(p.time_format === '24' ? '24' : '12') + '&incweather=' + (p.include_weather === 'true' ? 'true' : 'false') + '&lat=' + ripleyNumber(p.lat, 0, -90, 90) + '&lon=' + ripleyNumber(p.lon, 0, -180, 180) + (p.font_family || p.fontFamily ? '&font_family=' + encodeURIComponent(p.font_family || p.fontFamily) : '');
     html += '<iframe src="' + calSrc + '" style="width:100%;height:100%;border:none;background:transparent;" allowTransparency="true"></iframe>';
-  } else if (w.widget_type === 'weather') {
-    var weatherLocation = p.weather_location || p.location || '';
-    var wSrc = '/weather.html?lat=' + ripleyNumber(p.lat, 0, -90, 90) + '&lon=' + ripleyNumber(p.lon, 0, -180, 180) + '&template=' + encodeURIComponent(p.template || '3day') + '&color=' + encodeURIComponent(p.color || '#ffffff') + '&accent=' + encodeURIComponent(p.accent || p.accent_color || '#4a90d9') + '&location=' + encodeURIComponent(weatherLocation) + '&unit=' + encodeURIComponent(p.unit || 'F') + '&morning_split=' + (p.weather_morning_icon === 'split' ? 'true' : 'false') + (p.font_family || p.fontFamily ? '&font_family=' + encodeURIComponent(p.font_family || p.fontFamily) : '');
-    if (p.bg_color) wSrc += '&bg_color=' + encodeURIComponent(p.bg_color);
-    if (p.bg_opacity !== undefined) wSrc += '&bg_opacity=' + encodeURIComponent(p.bg_opacity);
-    if (p.text_outline_color) wSrc += '&text_outline_color=' + encodeURIComponent(p.text_outline_color);
-    if (p.text_outline_width !== undefined) wSrc += '&text_outline_width=' + encodeURIComponent(p.text_outline_width);
-    if (p.custom_icons) wSrc += '&icons=' + encodeURIComponent(JSON.stringify(p.custom_icons));
-    html += '<iframe src="' + wSrc + '" style="width:100%;height:100%;border:none;background:transparent;" allowTransparency="true"></iframe>';
   } else if (w.widget_type === 'webpage') {
     if (p.web_type === 'google_slides' && p.url) {
       var embedUrl = p.url;
@@ -2016,9 +1911,6 @@ async function init() {
       var ws = (ly.widgets || []).slice().sort(function(a,b){ return a.z - b.z; });
       for (var j = 0; j < ws.length; j++) {
         var wp = ws[j].props || {};
-        if (ws[j].widget_type === 'weather' && Array.isArray(wp.template_elements) && wp.template_elements.length) {
-          await ripleyLoadWeatherData(wp);
-        }
         if (ws[j].widget_type === 'calendar' && Array.isArray(wp.template_elements) && wp.template_elements.length) {
           await ripleyLoadCalendarData(wp, ly.id, ws[j].id);
         }
@@ -2129,14 +2021,14 @@ async function init() {
       if (dateNode) dateNode.textContent = formatDateLikeMoment(new Date(), (w.props || {}).format || 'dddd, MMMM D');
     });
     var widgets = layout.widgets.filter(function(w) {
-      return (w.widget_type === 'weather' || w.widget_type === 'calendar' || w.widget_type === 'traffic') &&
+      // Weather refreshes inside its add-on frame (Phase 3).
+      return (w.widget_type === 'calendar' || w.widget_type === 'traffic') &&
         w.props && Array.isArray(w.props.template_elements) && w.props.template_elements.length;
     });
     await Promise.all(widgets.map(async function(w) {
       var props = w.props || {};
       try {
-        if (w.widget_type === 'weather') await ripleyLoadWeatherData(props);
-        else if (w.widget_type === 'calendar') await ripleyLoadCalendarData(props);
+        if (w.widget_type === 'calendar') await ripleyLoadCalendarData(props);
         else await ripleyLoadTrafficData(props, w.id);
         // A layout change may have completed while the request was in flight.
         if (!layer.classList.contains('active')) return;
