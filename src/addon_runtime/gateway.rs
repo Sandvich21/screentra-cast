@@ -278,7 +278,11 @@ impl Gateway {
                 return fail("bad_request");
             }
             use futures_util::StreamExt;
-            let futs = items.iter().map(|item| self.provider_fetch_one(addon, item, now, mono));
+            type BoxFut<'f> = std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'f>>;
+            let mut futs: Vec<BoxFut<'_>> = Vec::with_capacity(items.len());
+            for item in items {
+                futs.push(Box::pin(self.provider_fetch_one(addon, item, now, mono)));
+            }
             let results: Vec<Value> = futures_util::stream::iter(futs).buffered(BATCH_CONCURRENCY).collect().await;
             return serde_json::json!({ "ok": true, "results": results });
         }
