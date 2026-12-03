@@ -741,8 +741,24 @@ Done (step 1):
 * Tests: `camera_tests.rs` (hostile definitions, argv, credentials, splitter, registry/grants, legacy URLs) and
   `service_tests::camera_relay` (end to end through the launcher sandbox; wrong credential; target allow-list;
   approval revoke stops the relay).
-Not done yet: admin camera API + audit events, media route `/api/addons/v2/media/...`, widget frame, the signed
-`screentra.camera` package/seed, `/camera-stream.mjpeg` + `rtsp-stream` shims, idle stop of unwatched relays,
-kiosk renderer relay.
+Done (step 2):
+* Admin API `GET/PUT/DELETE /api/addons/_v2/_cameras[/{id}]` (admin only, unknown fields refused, credential
+  write-only; audited `addon.camera.update` / `addon.camera.delete` with the granted/revoked clients).
+* Media channel `GET /api/addons/screentra.camera/media/{id}` (multipart MJPEG, `?snapshot=1` one JPEG):
+  admin session, player capability of a granted client, or a **media ticket**; `.../ticket` (player capability +
+  `camera.view`) answers a URL with an HMAC ticket bound to camera + client, 5 min, per-process key.  Opens and
+  denials audited (`addon.camera.stream`), 8 concurrent viewers, a relay nobody watches stops after 60 s.
+* Package `addon-packages/screentra-camera` (signed + seeded like weather/traffic): `relay` service component
+  (on-demand only; the host builds the ffmpeg argv) and the `view` widget frame (`<img>` of the ticket URL; never
+  sees a URL, credential or capability).  SDK `mediaUrl(camera)`; host bridge `media.url` answers only for
+  `screentra.camera` and only through the player's ticket function.  Player renders `camera` widgets with
+  `props.addon_camera` in the add-on slot.
+* Compat shim: `/camera-stream.mjpeg` keeps its auth rules; when the add-on is active and approved and services are
+  on, the widget's legacy `stream_url` is migrated (idempotently) into camera `legacy-<hash(layout,widget)>` + its
+  credential secret and served from the relay; otherwise the old in-process ffmpeg path runs (two releases).
+* Live e2e on the 3920 test instance against the synthetic camera: 39/39 (hostile admin + media requests, ticket
+  binding, sandbox/cgroup report, one network target, shim streaming, revoke stops relays, audit rows).
+Not done: kiosk renderer relay (player-client python), editor UI for cameras, release bundling of the camera
+seed outside the test instance, credential out of the ffmpeg argv.
 Known limitation: the credential is part of the ffmpeg argv inside the sandbox (visible in the host's
 `/proc/<pid>/cmdline`), exactly like the legacy core; moving it out needs RTSP auth in the relay broker.
