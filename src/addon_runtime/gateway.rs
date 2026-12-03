@@ -280,15 +280,16 @@ impl Gateway {
                     return fail("bad_request");
                 }
                 use futures_util::StreamExt;
-                let results: Vec<Value> = futures_util::stream::iter(items.iter().map(|item| async move {
+                type Fut<'f> = std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'f>>;
+                let mut futs: Vec<Fut<'_>> = Vec::with_capacity(items.len());
+                for item in items {
                     if !item.is_object() || item.get("batch").is_some() {
-                        return serde_json::json!({ "ok": false, "error": "bad_request" });
+                        futs.push(Box::pin(std::future::ready(serde_json::json!({ "ok": false, "error": "bad_request" }))));
+                    } else {
+                        futs.push(Box::pin(self.provider_host_op(addon, "fetch", item, now, mono)));
                     }
-                    Box::pin(self.provider_host_op(addon, "fetch", item, now, mono)).await
-                }))
-                .buffered(BATCH_CONCURRENCY)
-                .collect()
-                .await;
+                }
+                let results: Vec<Value> = futures_util::stream::iter(futs).buffered(BATCH_CONCURRENCY).collect().await;
                 serde_json::json!({ "ok": true, "results": results })
             }
             "fetch" => {
