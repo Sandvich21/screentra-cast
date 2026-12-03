@@ -762,3 +762,12 @@ Not done: kiosk renderer relay (player-client python), editor UI for cameras, re
 seed outside the test instance, credential out of the ffmpeg argv.
 Known limitation: the credential is part of the ffmpeg argv inside the sandbox (visible in the host's
 `/proc/<pid>/cmdline`), exactly like the legacy core; moving it out needs RTSP auth in the relay broker.
+
+### Phase 5 follow-ups found by browser checks
+* `/api/addons/{id}/public` was 404 for a first-party add-on with no channels (the camera): the player never mounted
+  the frame.  `public_descriptor()` now serves a channel-less widget add-on (Rust regression test).
+* The camera frame never called `ScreentraWidget.start()`, so the SDK never sent `ready`/heartbeats and the host's
+  watchdog kept reloading it; it also let `#cam{display:block}` override `hidden`.  Fixed + frame test asserts both.
+  Verified in headless Chrome on 3920: ticket 200, `multipart/x-mixed-replace` stream, `<img>` 640px wide, picture shown.
+* Traffic template engine now writes `font-family` for `text`/`variable_text` elements when `font_family` is set
+  (phase4/5 only; test `tests/traffic-template-font.integration.js`).
