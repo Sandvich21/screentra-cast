@@ -305,13 +305,15 @@ async fn e2e_reproduces_the_core_forecast_golden() {
     assert_eq!(cached, fresh);
 
     // 3. Past the TTL with a failing upstream: the provider answers a soft error, the gateway serves stale.  The
-    //    clients mark it the way the core did (`weather_meta.stale` + `stale_reason`, static/js/addon-public.js).
+    //    widgets get the gateway flag as `r.stale` (static/js/addon-widget-host.js).
     let (mut stale, was_stale) = w.forecast("35.1234", "-97.4321", t0 + Duration::from_secs(400)).await.expect("stale weather");
     assert!(was_stale);
     mask(&mut stale, "/weather_meta/fetched_at");
     let mut core_stale = core_golden("stale");
     let meta = core_stale["weather_meta"].as_object_mut().unwrap();
-    assert_eq!(meta.remove("stale"), Some(json!(true)));
+    // The add-on serves the cached payload as it was fetched (`stale: false` inside it); the stale state travels
+    // as the gateway flag checked above.
+    assert_eq!(meta.insert("stale".into(), json!(false)), Some(json!(true)));
     assert!(meta.remove("stale_reason").is_some());
     assert_eq!(stale, core_stale);
 

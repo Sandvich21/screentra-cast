@@ -8,7 +8,7 @@ use super::trust::{Tier, TrustStore, TrustedKey};
 use chrono::{DateTime, TimeZone, Utc};
 use std::collections::BTreeMap;
 
-pub const SERVER: &str = "0.1.10";
+pub const SERVER: &str = "0.1.12";
 
 pub fn now() -> DateTime<Utc> {
     Utc.with_ymd_and_hms(2026, 12, 2, 12, 0, 0).unwrap()
