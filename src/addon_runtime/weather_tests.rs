@@ -75,16 +75,24 @@ struct WX {
     transport: Arc<MockTransport>,
     gateway: Gateway,
     events: Vec<crate::addon_pkg::AuditEvent>,
+    /// `screentra.weather`, or `acme.weather` for other tiers (the `screentra.*` namespace is reserved for
+    /// first-party keys, so the same package under a third-party key has to use another id).
+    id: String,
 }
 
 /// Seed the weather package signed by a key of `tier` (seeding itself only accepts first-party keys, so
-/// other tiers are installed as an admin upload and approved by hand).
+/// other tiers are installed as an admin upload under `acme.weather` and approved by hand).
 fn wx(tier: Tier, helper: Option<PathBuf>) -> WX {
     let key = key();
-    let trust = Arc::new(store_with(vec![trust_key(&key, tier, &["screentra"])]));
+    let trust = Arc::new(store_with(vec![trust_key(&key, tier, &["screentra", "acme"])]));
     let store = TestStore::new("weather");
-    let bytes = build_signed_package(weather_manifest(), &weather_files(), &key, signed_at()).unwrap();
     let seeded = tier == Tier::FirstParty;
+    let mut manifest = weather_manifest();
+    if !seeded {
+        manifest.id = "acme.weather".into();
+    }
+    let id = manifest.id.clone();
+    let bytes = build_signed_package(manifest, &weather_files(), &key, signed_at()).unwrap();
     let opts = InstallOptions {
         server_version: SERVER,
         now: now(),
@@ -96,8 +104,8 @@ fn wx(tier: Tier, helper: Option<PathBuf>) -> WX {
     let outcome = store.install(&raw(&bytes), &trust, &opts).map_err(|f| f.error).unwrap();
     let mut events = outcome.events;
     if !seeded {
-        store.set_enabled(WEATHER, true, now()).map_err(|f| f.error).unwrap();
-        store.set_approval(WEATHER, "providers", true, "test-admin", now()).map_err(|f| f.error).unwrap();
+        store.set_enabled(&id, true, now()).map_err(|f| f.error).unwrap();
+        store.set_approval(&id, "providers", true, "test-admin", now()).map_err(|f| f.error).unwrap();
     }
     let resolver = Arc::new(MockResolver::default());
     resolver.script(NWS, vec![vec!["93.184.216.34"]]);
@@ -111,7 +119,7 @@ fn wx(tier: Tier, helper: Option<PathBuf>) -> WX {
         gateway = gateway.with_provider_host(Arc::new(ProviderHost::new(c)));
     }
     events.retain(|e| e.event_type.starts_with("addon."));
-    WX { store, transport, gateway, events }
+    WX { store, transport, gateway, events, id }
 }
 
 fn geo(transport: &MockTransport, value: &Value) {
@@ -189,7 +197,7 @@ fn the_bundled_manifest_parses_and_declares_only_what_weather_needs() {
         .collect();
     hosts.sort();
     hosts.dedup();
-    assert_eq!(hosts, vec![OSM.to_string(), NWS.to_string()]);
+    assert_eq!(hosts, vec![NWS.to_string(), OSM.to_string()]);
     let public: Vec<&str> = channels
         .iter()
         .filter_map(|c| match c {
@@ -234,13 +242,13 @@ async fn public_channels_are_first_party_only_and_list_nothing_else() {
 
     // The same package signed by a *local* key: no public descriptor, public path refused, private path works.
     let local = wx(Tier::Local, None);
-    let addon = local.gateway.loader().load_active(WEATHER, now()).unwrap();
+    let addon = local.gateway.loader().load_active(&local.id, now()).unwrap();
     assert!(addon.public_descriptor().is_none());
     let params = forecast_params(&q(&[("lat", "35.1234"), ("lon", "-97.4321")])).unwrap();
-    let r = local.gateway.request_public(WEATHER, "forecast", &params, now(), Instant::now()).await;
+    let r = local.gateway.request_public(&local.id, "forecast", &params, now(), Instant::now()).await;
     assert_eq!(r.unwrap_err().code, "unknown_channel");
     // (the authenticated path reaches the provider stage; without a helper that is "providers off")
-    let r = local.gateway.request(WEATHER, "forecast", &params, now(), Instant::now()).await;
+    let r = local.gateway.request(&local.id, "forecast", &params, now(), Instant::now()).await;
     assert_ne!(r.unwrap_err().code, "unknown_channel");
 }
 

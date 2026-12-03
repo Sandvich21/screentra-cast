@@ -43,6 +43,8 @@ pub fn soft_error(code: &str) -> Value {
 #[derive(serde::Deserialize)]
 struct Answer<T> {
     ok: bool,
+    #[serde(default)]
+    stale: bool,
     #[serde(default = "none")]
     payload: Option<T>,
 }
@@ -52,9 +54,13 @@ fn none<T>() -> Option<T> {
 /// The `payload` of a successful host fetch answer, parsed as `T`.  The server delivers JSON content types
 /// (including `application/geo+json`, which NWS uses) already parsed; this add-on is pinned to a server
 /// release that does so.
+///
+/// A `stale: true` answer (the gateway's egress cache serving an old copy because the upstream failed) counts
+/// as a failure: the core never reused raw upstream documents, it answered from its cached *forecast* marked
+/// stale, which is what the gateway does with the soft error this produces.
 pub fn fetched_typed<T: DeserializeOwned>(raw: &[u8]) -> Option<T> {
     match serde_json::from_slice::<Answer<T>>(raw) {
-        Ok(Answer { ok: true, payload }) => payload,
+        Ok(Answer { ok: true, stale: false, payload }) => payload,
         _ => None,
     }
 }
@@ -210,5 +216,18 @@ mod abi {
         let packed = ((bytes.as_ptr() as usize as i64) << 32) | bytes.len() as i64;
         unsafe { LAST_OUTPUT = Some(bytes) };
         packed
+    }
+}
+
+#[cfg(test)]
+mod answer_tests {
+    use super::*;
+
+    #[test]
+    fn a_stale_egress_answer_counts_as_an_upstream_failure() {
+        assert_eq!(fetched_payload(br#"{"ok":true,"status":200,"payload":{"a":1},"stale":false,"at":"x"}"#), Some(json!({"a":1})));
+        assert_eq!(fetched_payload(br#"{"ok":true,"status":200,"payload":{"a":1}}"#), Some(json!({"a":1})));
+        assert_eq!(fetched_payload(br#"{"ok":true,"status":200,"payload":{"a":1},"stale":true,"at":"x"}"#), None);
+        assert_eq!(fetched_payload(br#"{"ok":false,"error":"upstream_failed"}"#), None);
     }
 }

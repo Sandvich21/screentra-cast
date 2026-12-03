@@ -142,7 +142,8 @@ mod tests {
         assert_eq!(forecast_params(&q(&[("lat", "91"), ("lon", "0")])).unwrap_err().1, "Coordinates out of range");
         assert_eq!(forecast_params(&q(&[("lat", "NaN"), ("lon", "0")])).unwrap_err().1, "Coordinates out of range");
         let p = forecast_params(&q(&[("lat", "35.12345"), ("lon", "-97.4321")])).unwrap();
-        assert_eq!(p["lat"], "35.1235");
+        // `{:.4}` rounds the exact binary value (35.12344999…), exactly as the core's NWS URL did.
+        assert_eq!(p["lat"], "35.1234");
         assert_eq!(p["lon"], "-97.4321");
         let p = forecast_params(&q(&[("lat", "1e-9"), ("lon", "-0.00001")])).unwrap();
         assert_eq!((p["lat"].as_str(), p["lon"].as_str()), ("0.0000", "0.0000"));
