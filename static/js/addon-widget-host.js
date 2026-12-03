@@ -361,7 +361,8 @@
         requestData: function (channel, params) {
           if (!fetchJson) return Promise.reject({ code: 'no_transport' });
           var q = Object.keys(params).map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]); }).join('&');
-          var url = '/api/addons/' + encodeURIComponent(descriptor.id) + '/data/' + encodeURIComponent(channel) + (q ? '?' + q : '');
+          // `options.public` (Phase 3): players without a session read a first-party add-on's public channels.
+          var url = '/api/addons/' + encodeURIComponent(descriptor.id) + (options.public ? '/public/' : '/data/') + encodeURIComponent(channel) + (q ? '?' + q : '');
           return fetchJson(url).then(function (res) {
             if (res.status >= 200 && res.status < 300 && res.json) return res.json;
             var e = new Error('gateway'); e.status = res.status; e.code = res.json && res.json.error; throw e;
@@ -425,7 +426,7 @@
     // Kill switch: re-read the descriptor; gone, disabled, revoked or globally switched off => unload.
     if (fetchJson && options.pollStatus !== false) {
       pollTimer = timers.setInterval(function () {
-        fetchJson('/api/addons/' + encodeURIComponent(descriptor.id) + '/widget').then(function (res) {
+        fetchJson('/api/addons/' + encodeURIComponent(descriptor.id) + (options.public ? '/public' : '/widget')).then(function (res) {
           if (destroyed) return;
           if (res.status === 404 || res.status === 410 || res.status === 503) destroy('disabled', 'Widget unavailable');
           else if (res.status === 200 && res.json && res.json.digest !== descriptor.digest) destroy('updated', 'Widget updated');
@@ -445,9 +446,26 @@
     };
   }
 
+  /**
+   * Phase 3: mount a first-party add-on's widget from its *public* descriptor (`/api/addons/{id}/public`), for
+   * players and previews that have no session.  Resolves to the mountWidget handle; rejects when the add-on is
+   * not installed, not first-party or has no public channels.  `deps.fetchJson` is required.
+   */
+  function mountPublicWidget(container, addonId, componentId, options, deps) {
+    deps = deps || {};
+    if (!deps.fetchJson) return Promise.reject(new Error('no transport'));
+    return deps.fetchJson('/api/addons/' + encodeURIComponent(addonId) + '/public').then(function (res) {
+      if (res.status !== 200 || !isPlainObject(res.json) || res.json.id !== addonId) throw new Error('add-on unavailable (' + res.status + ')');
+      var opts = {};
+      Object.keys(options || {}).forEach(function (k) { opts[k] = options[k]; });
+      opts.public = true;
+      return mountWidget(container, res.json, componentId, opts, deps);
+    });
+  }
+
   return {
     HOST_API: HOST_API, LIMITS: LIMITS, SANDBOX: SANDBOX,
-    createBridge: createBridge, mountWidget: mountWidget,
+    createBridge: createBridge, mountWidget: mountWidget, mountPublicWidget: mountPublicWidget,
     _validFrameUrl: validFrameUrl, _isPlainObject: isPlainObject
   };
 });
