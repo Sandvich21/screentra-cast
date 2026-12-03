@@ -28,7 +28,8 @@ path = "src/launch/main.rs"
 # `portable-dispatch` is REQUIRED: the default tail-call dispatch grows the NATIVE stack per executed
 # instruction when the compiler does not eliminate the tail calls (see the stack regression test).
 wasmi = { version = "2.0.5", default-features = false, features = ["std", "validate", "portable-dispatch"] }
-serde_json = "1"
+# Phase 4: correctly rounded floats; the helper parses and re-serializes every provider answer.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 libc = "0.2"
 
 [dev-dependencies]
