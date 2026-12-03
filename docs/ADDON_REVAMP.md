@@ -771,3 +771,69 @@ Known limitation: the credential is part of the ffmpeg argv inside the sandbox (
   Verified in headless Chrome on 3920: ticket 200, `multipart/x-mixed-replace` stream, `<img>` 640px wide, picture shown.
 * Traffic template engine now writes `font-family` for `text`/`variable_text` elements when `font_family` is set
   (phase4/5 only; test `tests/traffic-template-font.integration.js`).
+
+## Phase 6 (branch `addon-revamp/phase6`): remove the compatibility layer (release 0.1.12)
+
+Based on phase5 HEAD (`660dadd`). The phase4 font fix (`0de503f`, template engine `font_family`) was already identical
+on phase5, so the merge (`a35fbf3`) had no conflict and no content change.
+
+### Removed
+* **Weather**: `src/weather_compat.rs`, `static/weather.html`, `static/js/weather-shim.js`, the
+  `/api/weather/lookup` and `/api/weather/forecast` shims and their goldens.
+* **Traffic**: `src/traffic_compat.rs`, the `/api/traffic/events` and `/api/traffic/map.png` shims, `POLICY_TRAFFIC`
+  (re-applying it to the public add-on path would newly throttle player frames).
+* **Camera (core)**: `/camera-stream.mjpeg`, the in-core ffmpeg relay (`camera_stream_mjpeg`, `camera_ffmpeg_args`,
+  `camera_stream_options`, its limiter), the plaintext `stream_url` redaction/preservation helpers, the Phase 5
+  camera shim, the bundled `camera-widget` (RTSP widget) manifest, and the RTSP preview code in `player.js` /
+  `preview.js` / `editor.js` (`previewCameraAuthToken`, `startAuthenticatedCameraPreview`, `initCameraStreamWidgets`).
+* **Kiosk renderer** (`player-client/scripts/screentra-player-renderer.py`): its own ffmpeg relay
+  (`_serve_camera_stream`, `_camera_stream_command`, `CAMERA_*`, `initCachedCameraStreamWidgets`). A layout with a
+  camera now always goes to the live server player (the add-on camera); the cached fallback shows "Camera available
+  in the live player". `_camera_public_layout` stays so a layout cached from an older server never reaches Chromium
+  with a URL.
+
+### Kept (decided)
+* `LegacyEnvSecrets` (traffic env-var fallbacks for empty secret slots). The earlier "remove in 0.1.12" list
+  included it; it is kept by decision, so existing deployments keep working without re-entering keys.
+* The v1 `weather-standard-us-ca` / `traffic-standard-us-ca` records and `READ_ONLY_ENDPOINTS` in `addons.rs`
+  (metadata only; follow-up).
+* The legacy paths stay in the middleware's open list so the 410 answer is reachable without a session.
+
+### Legacy routes now
+`/api/weather/lookup|forecast`, `/api/traffic/events|map.png` and `/camera-stream.mjpeg` answer **410**
+`{"error":"gone","message":"<path> was removed in 0.1.12; use <replacement>","replacement":"<path>"}` (fixed text, no
+runtime detail). The kiosk renderer's local proxy translates its own cached `/api/weather/forecast` and
+`/api/traffic/events` requests to the add-on channels (4-decimal weather coordinates, radius clamp 1–100, payload
+unwrapped, stale forecast marked as before), so already-installed players keep working without a reinstall.
+
+### New
+* `GET /api/addons/{id}/public/{channel}/image`: a public channel whose answer is
+  `{"content_type","data_base64"}` is served as raw bytes (png/jpeg/gif/webp only, 4 MiB cap, `no-store`, `nosniff`;
+  not configured → 503, anything else → 502). Template map images use
+  `/api/addons/screentra.traffic/public/map/image` (category only for crash/closure/delay, as the provider draws).
+* `static/addon-preview.html`: a generic host that mounts one add-on widget (used by the weather preview button).
+* **One-time layout migration** at startup (`migrate_legacy_layouts`, after the add-on seed): every camera widget
+  with a `stream_url` (or the RTSP `_addon_type`) becomes a `screentra.camera` camera: the URL goes to the camera's
+  secret, `props.addon_camera` points to it, fps/width carry over, and `camera.view` is granted to the clients the
+  layout is assigned to at that moment. An unparseable URL is refused: it is parked (mode 0600,
+  `addon-secrets/screentra.camera/unmigrated/<id>`), removed from the layout, and the widget shows
+  `props.addon_camera_error`. A storage error stops the server (fail closed: the public-read redaction is gone).
+  Saving a layout with a camera `stream_url` is refused with 400 and a message pointing to the Camera add-on.
+* Startup removes the retired bundled `camera-widget` install.
+
+### Gaps
+* Camera grants follow the assignment at migration time; later reassignments need an admin grant in the Camera
+  add-on.
+* Third-party callers of the removed routes get 410 and must move to the add-on channels.
+* The signed installer (`player-client/install/player-client.sh`) embeds an older renderer copy and was not
+  touched; newly installed players get the old renderer until the installer is regenerated and re-signed (the
+  renderer's proxy translation covers its weather/traffic calls; its camera relay would get 410).
+
+### Release (version bump note)
+Not applied on the branch (signing happens on the release machine):
+1. `Cargo.toml` version 0.1.10 → **0.1.12**.
+2. `screentra.weather` and `screentra.traffic` package versions → 0.1.12 (their `template-sdk.js` changed; the seed
+   ledger skips a same-or-lower version) and every first-party package's `compat.max` (currently 0.1.11) raised to
+   at least 0.1.12, or core 0.1.12 refuses them. Rebuild and sign with the release key (see each package README).
+3. Regenerate and re-sign the player installer if the kiosk renderer change should reach new installs.
+See `docs/release-notes/2026-12-03-0.1.12-legacy-removal.md`.
