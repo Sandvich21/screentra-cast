@@ -29,6 +29,59 @@ fn viewers() -> Arc<Semaphore> {
     VIEWERS.get_or_init(|| Arc::new(Semaphore::new(MAX_VIEWERS))).clone()
 }
 
+// ------------------------------------------------------------------ media tickets
+//
+// A widget frame never sees the player capability or the camera credential.  The host page (which holds the
+// capability) asks `.../media/{camera}/ticket`; the answer is a URL with a ticket bound to one camera and one
+// client, valid TICKET_TTL, signed with a per-process random key (so a restart invalidates every ticket).
+const TICKET_TTL_S: u64 = 300;
+static TICKET_KEY: OnceLock<[u8; 32]> = OnceLock::new();
+
+fn ticket_key() -> &'static [u8; 32] {
+    TICKET_KEY.get_or_init(|| {
+        let mut k = [0u8; 32];
+        rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut k);
+        k
+    })
+}
+
+fn ticket_mac(exp: u64, camera_id: &str, client: &str) -> hmac::Hmac<sha2::Sha256> {
+    use hmac::Mac;
+    let mut m = <hmac::Hmac<sha2::Sha256> as Mac>::new_from_slice(ticket_key()).expect("hmac key");
+    m.update(format!("screentra.camera.media.v1|{exp}|{camera_id}|{client}").as_bytes());
+    m
+}
+
+fn now_s() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+pub(crate) fn issue_ticket(camera_id: &str, client: &str, now: u64) -> String {
+    use hmac::Mac;
+    let exp = now + TICKET_TTL_S;
+    let sig = ticket_mac(exp, camera_id, client).finalize().into_bytes();
+    let hex: String = sig.iter().map(|b| format!("{b:02x}")).collect();
+    format!("{exp}.{client}.{hex}")
+}
+
+/// The client a ticket was issued to, if it is valid for `camera_id` at `now`.
+pub(crate) fn verify_ticket(ticket: &str, camera_id: &str, now: u64) -> Option<String> {
+    use hmac::Mac;
+    if ticket.len() > 256 {
+        return None;
+    }
+    let mut parts = ticket.splitn(3, '.');
+    let exp: u64 = parts.next()?.parse().ok()?;
+    let client = parts.next()?;
+    let hex = parts.next()?;
+    if exp < now || exp > now + TICKET_TTL_S || !camera::validate_client_id(client) || hex.len() != 64 {
+        return None;
+    }
+    let sig: Vec<u8> = (0..32).map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()).collect::<Option<_>>()?;
+    ticket_mac(exp, camera_id, client).verify_slice(&sig).ok()?;
+    Some(client.to_string())
+}
+
 fn require_admin(principal: &crate::middleware::AuthenticatedPrincipal) -> Result<(), (StatusCode, String)> {
     if principal.role == "admin" { Ok(()) } else { Err((StatusCode::FORBIDDEN, "administrator role required".into())) }
 }
@@ -119,6 +172,7 @@ pub(super) struct MediaQuery {
     client_id: Option<String>,
     player_capability: Option<String>,
     snapshot: Option<String>,
+    ticket: Option<String>,
 }
 
 async fn deny(state: &RuntimeState, who: &str, camera_id: &str, code: StatusCode, why: &str) -> (StatusCode, String) {
@@ -180,7 +234,15 @@ pub(super) async fn media_handler(
         return Err((StatusCode::NOT_FOUND, "not found".into()));
     }
     // who is asking
-    let (who, admin, client) = match (q.client_id.as_deref(), q.player_capability.as_deref()) {
+    let header_cap = headers.get("X-SCREENTRA-PLAYER-CAPABILITY").and_then(|v| v.to_str().ok()).map(str::to_string);
+    let cap = q.player_capability.clone().or(header_cap);
+    if let Some(t) = q.ticket.as_deref() {
+        return match verify_ticket(t, &camera_id, now_s()) {
+            Some(c) => serve(&state, &camera_id, format!("client:{c}"), false, Some(c), q.snapshot.is_some()).await,
+            None => Err(deny(&state, "ticket", &camera_id, StatusCode::UNAUTHORIZED, "invalid or expired media ticket").await),
+        };
+    }
+    let (who, admin, client) = match (q.client_id.as_deref(), cap.as_deref()) {
         (Some(c), Some(cap)) if camera::validate_client_id(c) => match auth.player_capability_display_index(cap, c) {
             Some(i) if auth.verify_player_capability(cap, c, Some(i)) => (format!("client:{c}"), false, Some(c.to_string())),
             _ => return Err(deny(&state, &format!("client:{c}"), &camera_id, StatusCode::UNAUTHORIZED, "invalid player capability").await),
@@ -194,6 +256,47 @@ pub(super) async fn media_handler(
             None => return Err((StatusCode::UNAUTHORIZED, "camera stream authorization required".into())),
         },
     };
+    serve(&state, &camera_id, who, admin, client, q.snapshot.is_some()).await
+}
+
+/// `GET /api/addons/{addon}/media/{camera}/ticket?client_id=` with the player capability (header or query): a
+/// media URL for the widget frame.  Same grant check as the stream itself.
+pub(super) async fn media_ticket_handler(
+    State(state): State<RuntimeState>,
+    Extension(auth): Extension<crate::auth::AuthState>,
+    headers: HeaderMap,
+    Path((addon_id, camera_id)): Path<(String, String)>,
+    Query(q): Query<MediaQuery>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    if addon_id != CAMERA_ADDON || camera::validate_camera_id(&camera_id).is_err() {
+        return Err((StatusCode::NOT_FOUND, "not found".into()));
+    }
+    let header_cap = headers.get("X-SCREENTRA-PLAYER-CAPABILITY").and_then(|v| v.to_str().ok()).map(str::to_string);
+    let cap = q.player_capability.clone().or(header_cap);
+    let client = match (q.client_id.as_deref(), cap.as_deref()) {
+        (Some(c), Some(cap)) if camera::validate_client_id(c) => match auth.player_capability_display_index(cap, c) {
+            Some(i) if auth.verify_player_capability(cap, c, Some(i)) => c.to_string(),
+            _ => return Err(deny(&state, &format!("client:{c}"), &camera_id, StatusCode::UNAUTHORIZED, "invalid player capability").await),
+        },
+        _ => return Err((StatusCode::UNAUTHORIZED, "player capability required".into())),
+    };
+    if registry().get(&camera_id).is_none() {
+        return Err((StatusCode::NOT_FOUND, "no such camera".into()));
+    }
+    if !registry().can_view(&camera_id, Some(&client), false) {
+        return Err(deny(&state, &format!("client:{client}"), &camera_id, StatusCode::FORBIDDEN, "camera.view not granted to this client").await);
+    }
+    let t = issue_ticket(&camera_id, &client, now_s());
+    Ok(AxumJson(serde_json::json!({
+        "url": format!("/api/addons/{CAMERA_ADDON}/media/{camera_id}?ticket={t}"),
+        "snapshot_url": format!("/api/addons/{CAMERA_ADDON}/media/{camera_id}?ticket={t}&snapshot=1"),
+        "expires_in": TICKET_TTL_S,
+    })))
+}
+
+async fn serve(state: &RuntimeState, camera_id: &str, who: String, admin: bool, client: Option<String>, snapshot: bool) -> Result<Response, (StatusCode, String)> {
+    let state = state.clone();
+    let camera_id = camera_id.to_string();
     let Some(def) = registry().get(&camera_id) else { return Err((StatusCode::NOT_FOUND, "no such camera".into())) };
     if !registry().can_view(&camera_id, client.as_deref(), admin) {
         return Err(deny(&state, &who, &camera_id, StatusCode::FORBIDDEN, "camera.view not granted to this client").await);
@@ -206,8 +309,8 @@ pub(super) async fn media_handler(
     hub.viewers.fetch_add(1, Ordering::Relaxed);
     let guard = ViewerGuard(hub.clone(), permit);
     let mut rx = hub.subscribe();
-    crate::addon_pkg_host::record_events(&state, &who, &[AuditEvent::success("addon.camera.stream", &format!("{CAMERA_ADDON}/{camera_id}"), if q.snapshot.is_some() { "snapshot".into() } else { "stream opened".into() })]).await;
-    if q.snapshot.is_some() {
+    crate::addon_pkg_host::record_events(&state, &who, &[AuditEvent::success("addon.camera.stream", &format!("{CAMERA_ADDON}/{camera_id}"), if snapshot { "snapshot".into() } else { "stream opened".into() })]).await;
+    if snapshot {
         let frame = tokio::time::timeout(std::time::Duration::from_secs(15), async {
             loop {
                 if let Some(f) = rx.borrow_and_update().clone() { return Some(f); }
@@ -223,6 +326,10 @@ pub(super) async fn media_handler(
             .body(Body::from(f.as_ref().clone()))
             .map_err(|_| internal_server_error());
     }
+    Ok(mjpeg_response(rx, guard))
+}
+
+fn mjpeg_response(rx: tokio::sync::watch::Receiver<Option<Arc<Vec<u8>>>>, guard: ViewerGuard) -> Response {
     let stream = futures_util::stream::unfold((rx, guard), |(mut rx, guard)| async move {
         if rx.changed().await.is_err() {
             return None;
@@ -238,5 +345,87 @@ pub(super) async fn media_handler(
         .header("Cache-Control", "no-store")
         .header("X-Content-Type-Options", "nosniff")
         .body(Body::from_stream(stream))
-        .map_err(|_| internal_server_error())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+// ------------------------------------------------------------------ compat shim (two releases; Phase 6 removes)
+
+/// Camera id for a legacy `rtsp-stream` widget: stable per layout + widget.
+pub(crate) fn legacy_camera_id(layout_id: &str, widget_id: &str) -> String {
+    use sha2::Digest;
+    let h = sha2::Sha256::digest(format!("{layout_id}\n{widget_id}").as_bytes());
+    let hex: String = h.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("legacy-{hex}")
+}
+
+/// `/camera-stream.mjpeg` through the add-on: the caller already authorized the request exactly like before
+/// (admin session, or player capability + layout assignment).  The widget's `stream_url` is migrated into a camera
+/// definition + host secret (idempotent) and served from the supervised relay.  `Ok(None)` = the add-on path is
+/// not available (services off, add-on missing/inactive/unapproved): the caller keeps the legacy ffmpeg path.
+pub(crate) async fn legacy_shim(layout_id: &str, widget_id: &str, stream_url: &str, fps: u32, width: u32) -> Result<Option<Response>, (StatusCode, String)> {
+    let Some(rt) = crate::addon_runtime::http::global() else { return Ok(None) };
+    if rt.services().is_none() {
+        return Ok(None);
+    }
+    let Ok(addon) = rt.loader().load_active(CAMERA_ADDON, chrono::Utc::now()) else { return Ok(None) };
+    if !addon.grant.has_approval(crate::addon_pkg::store::APPROVAL_SERVICES) {
+        return Ok(None);
+    }
+    let (mut def, credential) = camera::parse_legacy_url(stream_url).map_err(|e| (StatusCode::BAD_REQUEST, format!("camera stream URL: {e}")))?;
+    def.fps = fps.clamp(1, 30);
+    def.width = (width.clamp(320, 1920) / 2) * 2;
+    let id = legacy_camera_id(layout_id, widget_id);
+    let reg = registry();
+    let unchanged = reg.get(&id).as_ref() == Some(&def) && reg.credential(&id) == credential;
+    if !unchanged {
+        let (id2, def2, cred2) = (id.clone(), def.clone(), credential.clone().unwrap_or_default());
+        tokio::task::spawn_blocking(move || registry().put(&id2, def2, Some(cred2.as_str())))
+            .await
+            .map_err(|_| internal_server_error())?
+            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        stop_relay(&id).await;
+        log::info!("camera shim: legacy widget {widget_id} of layout {layout_id} migrated to {CAMERA_ADDON}/{id}");
+    }
+    let permit = viewers().try_acquire_owned().map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "camera stream capacity exhausted".to_string()))?;
+    let hub = relay_hub(&id, &def)?;
+    hub.viewers.fetch_add(1, Ordering::Relaxed);
+    let guard = ViewerGuard(hub.clone(), permit);
+    Ok(Some(mjpeg_response(hub.subscribe(), guard)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_tickets_are_bound_to_camera_client_and_time() {
+        let now = 1_800_000_000;
+        let t = issue_ticket("front", "client-a", now);
+        assert_eq!(verify_ticket(&t, "front", now).as_deref(), Some("client-a"));
+        assert_eq!(verify_ticket(&t, "front", now + TICKET_TTL_S).as_deref(), Some("client-a"));
+        assert!(verify_ticket(&t, "front", now + TICKET_TTL_S + 1).is_none(), "expired");
+        assert!(verify_ticket(&t, "back", now).is_none(), "other camera");
+        let swapped = t.replacen("client-a", "client-b", 1);
+        assert!(verify_ticket(&swapped, "front", now).is_none(), "other client");
+        let mut flipped = t.clone();
+        let last = flipped.pop().unwrap();
+        flipped.push(if last == '0' { '1' } else { '0' });
+        assert!(verify_ticket(&flipped, "front", now).is_none(), "tampered signature");
+        let exp: u64 = t.split('.').next().unwrap().parse().unwrap();
+        let longer = t.replacen(&exp.to_string(), &(exp + 3600).to_string(), 1);
+        assert!(verify_ticket(&longer, "front", now).is_none(), "extended expiry");
+        for junk in ["", "x", "1.2.3", &"9".repeat(300), "18000003000.client a.00"] {
+            assert!(verify_ticket(junk, "front", now).is_none(), "{junk}");
+        }
+        assert!(!t.contains("front"), "the ticket carries no camera details");
+    }
+
+    #[test]
+    fn legacy_ids_are_stable_valid_and_distinct() {
+        let a = legacy_camera_id("layout-1", "cam-1");
+        assert_eq!(a, legacy_camera_id("layout-1", "cam-1"));
+        assert_ne!(a, legacy_camera_id("layout-1", "cam-2"));
+        assert_ne!(legacy_camera_id("a\nb", "c"), legacy_camera_id("a", "b\nc"));
+        camera::validate_camera_id(&a).unwrap();
+    }
 }

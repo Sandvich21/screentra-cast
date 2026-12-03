@@ -70,7 +70,10 @@ fn is_addon_media_path(path: &str) -> bool {
         return false;
     };
     let parts: Vec<&str> = rest.split('/').collect();
-    matches!(parts.as_slice(), [id, "media", cam] if !id.is_empty() && *id != "_v2" && !id.starts_with('.') && !cam.is_empty())
+    match parts.as_slice() {
+        [id, "media", cam] | [id, "media", cam, "ticket"] => !id.is_empty() && *id != "_v2" && !id.starts_with('.') && !cam.is_empty(),
+        _ => false,
+    }
 }
 
 /// `/api/addons/{id}/public` and `/api/addons/{id}/public/{channel}`.
@@ -641,6 +644,7 @@ mod authorization_tests {
         assert!(!is_open_path("/api/addons/screentra.camera/media/front", "POST"));
         assert!(!is_open_path("/api/addons/_v2/media/front", "GET"));
         assert!(!is_open_path("/api/addons/screentra.camera/media/front/x", "GET"));
+        assert!(is_open_path("/api/addons/screentra.camera/media/front/ticket", "GET"));
         assert!(!is_open_path("/api/addons/_v2/_cameras", "GET"));
         assert!(!is_open_path("/api/clients/client-1/player-capability/0/extra", "GET"));
         assert!(is_open_path("/install/player-client.sh", "GET"));

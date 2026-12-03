@@ -1288,6 +1288,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         // Phase 5: the constrained media channel of the camera add-on (auth + camera.view grant in the handler).
         .route("/api/addons/{addon_id}/media/{camera}", get(addon_camera::media_handler))
+        .route("/api/addons/{addon_id}/media/{camera}/ticket", get(addon_camera::media_ticket_handler))
         .route(
             "/api/addons/package",
             post(upload_addon_package)
@@ -9131,6 +9132,14 @@ async fn camera_stream_mjpeg(
         .ok_or((StatusCode::BAD_REQUEST, "Camera stream URL is not configured".to_string()))?;
 
     let (output_fps, output_width, interpolate) = camera_stream_options(&widget.props);
+    // Phase 5 compat shim: served by the camera add-on's supervised relay when it is installed and approved.
+    drop(stream_permit);
+    if let Some(resp) = addon_camera::legacy_shim(&query.layout_id, &query.widget_id, stream_url, output_fps, output_width).await? {
+        return Ok(resp);
+    }
+    let stream_permit = camera_stream_limiter().try_acquire_owned().map_err(|_| {
+        (StatusCode::TOO_MANY_REQUESTS, "camera stream capacity exhausted".to_string())
+    })?;
     let ffmpeg_binary = std::env::var("SCREENTRA_FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
     let mut command = tokio::process::Command::new(ffmpeg_binary);
     command
