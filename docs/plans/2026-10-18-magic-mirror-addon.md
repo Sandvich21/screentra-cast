@@ -4,7 +4,7 @@
 
 Deliver a bounded Magic Mirror add-on for a designated test client first, with local speech-to-text, a Camera widget, and lightweight Halloween filters. Promote only after the client-visible behavior is verified.
 
-The first target is client `11.1.1.56`; the server remains `.25`. No fleet rollout is included until the test client passes.
+The first target is a single dedicated test client; the server stays on the test server. No fleet rollout is included until the test client passes.
 
 ## Implementation status (2026-10-18)
 

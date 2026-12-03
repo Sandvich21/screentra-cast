@@ -62,6 +62,10 @@ def replace_offline_font_bundle(text: str) -> str:
         (PLAYER_ROOT / "static/assets/fonts/butcherman-400.woff2", "butcherman-400.woff2"),
         (PLAYER_ROOT / "static/assets/fonts/creepster-400.woff2", "creepster-400.woff2"),
         (PLAYER_ROOT / "static/assets/fonts/nosifer-400.woff2", "nosifer-400.woff2"),
+        (PLAYER_ROOT / "static/assets/fonts/festive-400.woff2", "festive-400.woff2"),
+        (PLAYER_ROOT / "static/assets/fonts/pinyon-script-400.woff2", "pinyon-script-400.woff2"),
+        (PLAYER_ROOT / "static/assets/fonts/mountains-of-christmas-400.woff2", "mountains-of-christmas-400.woff2"),
+        (PLAYER_ROOT / "static/assets/fonts/mountains-of-christmas-700.woff2", "mountains-of-christmas-700.woff2"),
     ]
     lines = [
         'FONT_ASSET_DIR="$INSTALL_DIR/cache/assets/fonts"',

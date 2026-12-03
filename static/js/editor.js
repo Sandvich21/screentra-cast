@@ -935,7 +935,7 @@ const Editor = {
     ];
     // Some legacy bundled add-ons expose the same widget type as a built-in
     // widget (currently magic-mirror-camera/camera). Do not render that
-    // registration twice; distinct add-on types such as rtsp-stream remain.
+    // registration twice; distinct add-on types remain.
     const builtinLabels = new Map(normalWidgets.map(widget => [widget.type, widget.label]));
     const addonWidgets = (this.addonWidgetTypes || [])
       .filter(addon => builtinLabels.get(addon.id) !== addon.name)
@@ -1038,9 +1038,10 @@ const Editor = {
       const unit = String(p.units || 'metric') === 'imperial' ? 'fahrenheit' : 'celsius';
       const days = Math.max(1, Math.min(5, Number(p.shown_days) || 4));
       try {
-        const response = await fetch('/api/weather/forecast?lat=' + encodeURIComponent(p.lat) + '&lon=' + encodeURIComponent(p.lon), {cache: 'no-store'});
+        // Phase 6: the weather add-on's public channel (the core's /api/weather/forecast was removed in 0.1.12).
+        const response = await fetch('/api/addons/screentra.weather/public/forecast?lat=' + encodeURIComponent(Number(p.lat).toFixed(4)) + '&lon=' + encodeURIComponent(Number(p.lon).toFixed(4)), {cache: 'no-store'});
         if (!response.ok) throw new Error('Weather request failed');
-        const data = await readEditorJsonBounded(response);
+        const data = ((await readEditorJsonBounded(response)) || {}).payload || {};
         const toDisplayTemp = value => { let n = Number(value); if (unit === 'celsius' && data.source === 'noaa_nws') n = (n - 32) * 5 / 9; return Math.round(n); };
         const toDisplayWind = value => { let n = Number(value) || 0; if (unit === 'celsius') n *= 1.60934; return Math.round(n); };
         const windSuffix = unit === 'fahrenheit' ? 'mph' : 'km/h';
@@ -1100,10 +1101,10 @@ const Editor = {
       if (!root) continue;
       const p = w.props || {};
       try {
-        const url = '/api/traffic/events?lat=' + encodeURIComponent(p.lat) + '&lon=' + encodeURIComponent(p.lon) + '&radius_miles=' + encodeURIComponent(p.radius_miles || 25);
+        const url = '/api/addons/screentra.traffic/public/events?lat=' + encodeURIComponent(Number(p.lat)) + '&lon=' + encodeURIComponent(Number(p.lon)) + '&radius_miles=' + encodeURIComponent(Math.min(100, Math.max(1, Number(p.radius_miles) || 25)));
         const response = await fetch(url, {cache: 'no-store'});
         if (!response.ok) throw new Error('Traffic request failed');
-        const data = await readEditorJsonBounded(response);
+        const data = ((await readEditorJsonBounded(response)) || {}).payload || {};
         const rawEvents = Array.isArray(data.events) ? data.events : [];
         const events = (data.configured !== false && data.available !== false && typeof window.ripleyFilterTrafficEvents === 'function')
           ? window.ripleyFilterTrafficEvents(rawEvents, p, w.id)
@@ -1244,7 +1245,7 @@ const Editor = {
         let fitAttrs = '';
         if (['variable_text', 'variable_icon', 'variable', 'date'].includes(el.type) && ep.variable_source === 'traffic' && key === 'traffic_event_map') {
           elementStyle += 'padding:0;background:#0f172a;';
-          content = '<span style="display:block;position:relative;width:100%;height:100%;overflow:hidden;background:#0f172a;"><img src="/api/traffic/map.png?lat=40.4406&lon=-79.9959&category=crash" alt="Sample traffic event map" style="display:block;width:100%;height:100%;object-fit:cover;" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\';"><span style="display:none;align-items:center;justify-content:center;width:100%;height:100%;font-size:42%;background:linear-gradient(135deg,#243447,#0f172a);color:#f8fafc;">🗺️</span></span>';
+          content = '<span style="display:block;position:relative;width:100%;height:100%;overflow:hidden;background:#0f172a;"><img src="/api/addons/screentra.traffic/public/map/image?lat=40.4406&lon=-79.9959&category=crash" alt="Sample traffic event map" style="display:block;width:100%;height:100%;object-fit:cover;" onerror="this.style.display=\'none\';this.nextElementSibling.style.display=\'flex\';"><span style="display:none;align-items:center;justify-content:center;width:100%;height:100%;font-size:42%;background:linear-gradient(135deg,#243447,#0f172a);color:#f8fafc;">🗺️</span></span>';
         } else if (['variable_text', 'variable', 'date'].includes(el.type) && ep.variable_source === 'traffic') {
           const fitGroup = repeatGroupFor(el) || `traffic-${el.type || 'variable'}-${index}`;
           content = `<span class="ripley-template-variable-text" style="display:block;width:100%;max-width:100%;max-height:100%;overflow-wrap:anywhere;word-break:break-word;line-height:1.08;">${content}</span>`;
@@ -1686,8 +1687,10 @@ const Editor = {
     }
     if (w.type === 'video') return `<div style="width:100%;height:100%;background:#111;display:flex;align-items:center;justify-content:center;font-size:12px;color:#666;">▶ Video</div>`;
     if (w.type === 'camera') {
-      if (typeof p.stream_url === 'string' || p._addon_type === 'rtsp-stream') {
-        return `<div style="width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.4rem;background:#020617;border:1px dashed #334155;color:#94a3b8;font-size:12px;text-align:center;"><div>📹 rstp widget</div><small>RTSP/RTSPS stream preview is available on a physical player</small></div>`;
+      // Phase 6: add-on cameras (screentra.camera); legacy rtsp-stream widgets were migrated at server start.
+      if (p.addon_camera || p.addon_camera_error || typeof p.stream_url === 'string' || p._addon_type === 'rtsp-stream') {
+        const label = p.addon_camera ? '📹 Camera: ' + p.addon_camera : (p.addon_camera_error || 'Camera must be set up again in the Camera add-on');
+        return `<div style="width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;padding:.5rem;background:#020617;border:1px dashed #334155;color:#94a3b8;font-size:12px;text-align:center;">${this.esc(label)}</div>`;
       }
       return `<div style="width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.4rem;background:#111827;border:1px dashed #64748b;color:#cbd5e1;font-size:12px;text-align:center;"><div>📷 Camera preview</div><small style="color:#94a3b8;">capture disabled</small></div>`;
     }
@@ -2614,14 +2617,12 @@ const Editor = {
         <div class="prop-group"><label>Video URL</label><input data-prop="url" value="${this.esc(p.url || '')}" placeholder="YouTube or direct .mp4" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
       `;
     } else if (w.type === 'camera') {
-      const streamCamera = typeof p.stream_url === 'string' || p._addon_type === 'rtsp-stream';
+      const streamCamera = !!(p.addon_camera || p.addon_camera_error) || typeof p.stream_url === 'string' || p._addon_type === 'rtsp-stream';
       defaultsHtml = streamCamera ? `
-        <div class="prop-group"><label>RTSP / RTSPS stream URL</label><input type="text" data-prop="stream_url" value="${this.esc(p.stream_url || '')}" placeholder="rtsp://camera-host/path" autocomplete="off" spellcheck="false" class="text-input" style="width:100%;"><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">The physical player converts this stream to MJPEG with FFmpeg. The URL is never written into the rendered image element or player logs.</small></div>
+        ${p.addon_camera_error ? `<div class="prop-group"><small class="tpl-field-help" style="display:block;color:#f59e0b;">${this.esc(p.addon_camera_error)}</small></div>` : ''}
+        <div class="prop-group"><label>Camera (Camera add-on id)</label><input type="text" data-prop="addon_camera" value="${this.esc(p.addon_camera || '')}" placeholder="front-door" autocomplete="off" spellcheck="false" class="text-input" style="width:100%;"><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Cameras, their credentials and which screens may show them are managed in the Camera add-on (screentra.camera). Camera URLs are no longer stored in layouts.</small></div>
         <div class="prop-group"><label>Scaling</label><select data-prop="fit" class="select" style="width:100%;"><option value="cover" ${(p.fit || 'cover') === 'cover' ? 'selected' : ''}>Cover</option><option value="contain" ${p.fit === 'contain' ? 'selected' : ''}>Contain</option><option value="fill" ${p.fit === 'fill' ? 'selected' : ''}>Fill</option></select></div>
         <div class="prop-group"><label>Reconnect every (seconds)</label><input type="number" data-prop="reconnect_seconds" value="${this.esc(String(Math.max(1, Math.min(60, Number(p.reconnect_seconds) || 5))))}" min="1" max="60" step="1" class="text-input" style="width:100%;"></div>
-        <div class="prop-group"><label>Output frame rate</label><select data-prop="output_fps" class="select" style="width:100%;"><option value="1" ${(Number(p.output_fps) || 5) === 1 ? 'selected' : ''}>1 FPS (lowest CPU)</option><option value="5" ${(Number(p.output_fps) || 5) === 5 ? 'selected' : ''}>5 FPS</option><option value="10" ${(Number(p.output_fps) || 5) === 10 ? 'selected' : ''}>10 FPS</option><option value="15" ${(Number(p.output_fps) || 5) === 15 ? 'selected' : ''}>15 FPS</option><option value="20" ${(Number(p.output_fps) || 5) === 20 ? 'selected' : ''}>20 FPS</option><option value="30" ${(Number(p.output_fps) || 5) === 30 ? 'selected' : ''}>30 FPS</option></select></div>
-        <div class="prop-group"><label>Maximum output width</label><select data-prop="output_width" class="select" style="width:100%;"><option value="640" ${(Number(p.output_width) || 960) === 640 ? 'selected' : ''}>640 px</option><option value="960" ${(Number(p.output_width) || 960) === 960 ? 'selected' : ''}>960 px (recommended)</option><option value="1280" ${(Number(p.output_width) || 960) === 1280 ? 'selected' : ''}>1280 px</option><option value="1920" ${(Number(p.output_width) || 960) === 1920 ? 'selected' : ''}>1920 px</option></select></div>
-        <div class="prop-group"><label><input type="checkbox" data-prop="frame_interpolation" ${p.frame_interpolation === true ? 'checked' : ''}> Frame interpolation</label><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Synthesizes in-between frames for smoother motion. It increases CPU usage and is off by default.</small></div>
       ` : `
         <div class="prop-group"><label><input type="checkbox" data-prop="capture_enabled" ${p.capture_enabled === true ? 'checked' : ''}> Enable local browser camera</label><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Off by default. When enabled, the browser requests local camera access; frames stay in this browser and are never uploaded.</small></div>
         <div class="prop-group"><label>Facing</label><select data-prop="facing_mode" class="select" style="width:100%;"><option value="environment" ${(p.facing_mode || 'environment') === 'environment' ? 'selected' : ''}>Back / environment</option><option value="user" ${p.facing_mode === 'user' ? 'selected' : ''}>Front / user</option></select></div>
@@ -2929,9 +2930,9 @@ const Editor = {
         locationLookup.disabled = true;
         if (locationStatus) locationStatus.textContent = 'Searching…';
         try {
-          const response = await fetch('/api/weather/lookup?q=' + encodeURIComponent(query));
+          const response = await fetch('/api/addons/screentra.weather/public/lookup?q=' + encodeURIComponent(query.slice(0, 100)) + '&count=5');
           if (!response.ok) throw new Error('Lookup failed');
-          const data = await readEditorJsonBounded(response);
+          const data = ((await readEditorJsonBounded(response)) || {}).payload || {};
           locationMatches = Array.isArray(data.results) ? data.results : [];
           locationResults.innerHTML = '<option value="">Select a location</option>' + locationMatches.map((place, index) => {
             const label = [place.name, place.admin1, place.country].filter(Boolean).join(', ');
@@ -2970,9 +2971,9 @@ const Editor = {
         trafficLookup.disabled = true;
         if (trafficStatus) trafficStatus.textContent = 'Searching…';
         try {
-          const response = await fetch('/api/weather/lookup?q=' + encodeURIComponent(query));
+          const response = await fetch('/api/addons/screentra.weather/public/lookup?q=' + encodeURIComponent(query.slice(0, 100)) + '&count=5');
           if (!response.ok) throw new Error('Lookup failed');
-          const data = await readEditorJsonBounded(response);
+          const data = ((await readEditorJsonBounded(response)) || {}).payload || {};
           trafficMatches = Array.isArray(data.results) ? data.results : [];
           trafficResults.innerHTML = '<option value="">Select an area</option>' + trafficMatches.map((place, index) => {
             const label = [place.name, place.admin1, place.country].filter(Boolean).join(', ');
@@ -3011,10 +3012,10 @@ const Editor = {
         closureManager.disabled = true;
         closureManagerStatus.textContent = 'Checking the live traffic feed…';
         try {
-          const url = '/api/traffic/events?lat=' + encodeURIComponent(p.lat) + '&lon=' + encodeURIComponent(p.lon) + '&radius_miles=' + encodeURIComponent(p.radius_miles || 25);
+          const url = '/api/addons/screentra.traffic/public/events?lat=' + encodeURIComponent(Number(p.lat)) + '&lon=' + encodeURIComponent(Number(p.lon)) + '&radius_miles=' + encodeURIComponent(Math.min(100, Math.max(1, Number(p.radius_miles) || 25)));
           const response = await fetch(url, { cache: 'no-store' });
           if (!response.ok) throw new Error('Traffic request failed');
-          const data = await readEditorJsonBounded(response);
+          const data = ((await readEditorJsonBounded(response)) || {}).payload || {};
           if (data.available === false || data.configured === false) {
             closureManagerList.innerHTML = '';
             closureManagerStatus.textContent = data.message || 'Traffic feed is unavailable.';
@@ -3508,26 +3509,9 @@ const Editor = {
         let protectedLayout = null;
         try {
           protectedLayout = await API.getLayout(this.currentLayoutId);
-          const current = this.currentLayout;
-          const protectedWidgets = (protectedLayout?.widgets || []).filter(widget => widget.type === 'camera' && widget.props?._addon_type === 'rtsp-stream');
-          protectedWidgets.forEach(widget => {
-            const target = (current?.widgets || []).find(item => item.id === widget.id);
-            const streamUrl = widget.props?.stream_url;
-            if (target && streamUrl && !target.props?.stream_url) {
-              target.props = Object.assign({}, target.props || {}, { stream_url: streamUrl });
-            }
-          });
           this._layoutLoadReadyId = this.currentLayoutId;
         } catch (retryError) {
-          const current = this.currentLayout;
-          const hasProtectedRtsp = (current?.widgets || []).some(widget => widget.type === 'camera' && widget.props?._addon_type === 'rtsp-stream');
-          if (hasProtectedRtsp) {
-            const detail = retryError?.message || e?.message || 'protected layout request failed';
-            throw new Error(`The editable layout could not be loaded; save was blocked to protect the RTSP source. (${detail})`);
-          }
-          // Calendar-only and other layouts contain no protected RTSP source;
-          // their current in-memory edits can be saved safely even if the
-          // optional protected reread was unavailable.
+          // (Phase 6: layouts no longer hold RTSP sources, so there is nothing to protect here.)
           this._layoutLoadReadyId = this.currentLayoutId;
         }
       }

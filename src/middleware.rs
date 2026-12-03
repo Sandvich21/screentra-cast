@@ -64,6 +64,33 @@ fn is_client_addon_package_path(path: &str) -> bool {
         && parts[3] == "package"
 }
 
+/// `/api/addons/{id}/media/{camera}` (Phase 5).
+fn is_addon_media_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/addons/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    match parts.as_slice() {
+        [id, "media", cam] | [id, "media", cam, "ticket"] => !id.is_empty() && *id != "_v2" && !id.starts_with('.') && !cam.is_empty(),
+        _ => false,
+    }
+}
+
+/// `/api/addons/{id}/public`, `/api/addons/{id}/public/{channel}` and (Phase 6) `.../{channel}/image`.
+fn is_addon_public_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/addons/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    let id_ok = |s: &str| !s.is_empty() && s != "_v2" && !s.starts_with('.');
+    match parts.as_slice() {
+        [id, "public"] => id_ok(id),
+        [id, "public", channel] => id_ok(id) && !channel.is_empty(),
+        [id, "public", channel, "image"] => id_ok(id) && !channel.is_empty(),
+        _ => false,
+    }
+}
+
 fn is_player_screenshot_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/clients/") else {
         return false;
@@ -237,6 +264,16 @@ fn is_open_path(path: &str, method: &str) -> bool {
                 return true;
             }
             if path == "/api/weather/lookup" {
+                return true;
+            }
+            // Public provider channels of first-party add-ons (Phase 3; the weather add-on that replaced
+            // the open weather routes).  The handler only serves channels the signed manifest marks public,
+            // for packages signed by a first-party key; everything else is 404.
+            if is_addon_public_path(path) {
+                return true;
+            }
+            // Phase 5: camera media (player capability + camera.view grant, or an admin; checked by the handler).
+            if is_addon_media_path(path) {
                 return true;
             }
             // News headlines are read by the player's news-template.html
@@ -549,6 +586,40 @@ pub async fn require_auth(
 mod authorization_tests {
     use super::*;
 
+    /// Characterization: which weather/traffic/camera routes are reachable
+    /// without a session and with which methods (must not change silently).
+    #[test]
+    fn golden_open_and_capability_routes_for_weather_traffic_camera() {
+        let paths = [
+            "/api/weather/forecast",
+            "/api/weather/lookup",
+            "/api/traffic/events",
+            "/api/traffic/map.png",
+            "/camera-stream.mjpeg",
+        ];
+        let methods = ["GET", "POST", "PUT", "DELETE"];
+        let mut rows = serde_json::Map::new();
+        for path in paths {
+            let mut by_method = serde_json::Map::new();
+            for method in methods {
+                by_method.insert(method.to_string(), serde_json::Value::Bool(is_open_path(path, method)));
+            }
+            rows.insert(path.to_string(), serde_json::Value::Object(by_method));
+        }
+        let mut capabilities = serde_json::Map::new();
+        for path in paths {
+            capabilities.insert(
+                path.to_string(),
+                serde_json::Value::String(required_capability(path, "GET").to_string()),
+            );
+        }
+        crate::golden::assert_golden(
+            "routes_weather_traffic_camera",
+            &serde_json::json!({"open": rows, "required_capability_get": capabilities}),
+        );
+    }
+
+
     #[test]
     fn static_gets_are_open_but_static_mutations_are_not() {
         assert!(is_open_path("/", "GET"));
@@ -569,6 +640,13 @@ mod authorization_tests {
         assert!(is_open_path("/api/clients/client-1/displays", "GET"));
         assert!(!is_open_path("/api/clients/client-1/displays/0/extra", "GET"));
         assert!(is_open_path("/api/clients/client-1/player-capability/0", "GET"));
+        // Phase 5: camera media is reachable (the handler authorizes); only that exact shape.
+        assert!(is_open_path("/api/addons/screentra.camera/media/front", "GET"));
+        assert!(!is_open_path("/api/addons/screentra.camera/media/front", "POST"));
+        assert!(!is_open_path("/api/addons/_v2/media/front", "GET"));
+        assert!(!is_open_path("/api/addons/screentra.camera/media/front/x", "GET"));
+        assert!(is_open_path("/api/addons/screentra.camera/media/front/ticket", "GET"));
+        assert!(!is_open_path("/api/addons/_v2/_cameras", "GET"));
         assert!(!is_open_path("/api/clients/client-1/player-capability/0/extra", "GET"));
         assert!(is_open_path("/install/player-client.sh", "GET"));
         assert!(is_open_path("/install/player-client.sh.sig", "GET"));

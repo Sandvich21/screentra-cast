@@ -1,0 +1,174 @@
+{
+  "cached_within_ttl_equals_fresh": true,
+  "fresh": {
+    "current_weather": {
+      "is_daytime": true,
+      "temperature": 61.0,
+      "weathercode": 2,
+      "windspeed": 15.0
+    },
+    "daily": {
+      "precipitation_probability_max": [
+        40.0,
+        0.0,
+        70.0
+      ],
+      "temperature_2m_max": [
+        61.0,
+        66.0,
+        58.0
+      ],
+      "temperature_2m_min": [
+        44.0,
+        48.0,
+        40.0
+      ],
+      "time": [
+        "2020-03-02",
+        "2020-03-03",
+        "2020-03-04"
+      ],
+      "weather_alerts": [
+        [
+          "Dense Fog Advisory"
+        ],
+        [
+          "Flood Watch"
+        ],
+        [
+          "Flood Watch"
+        ]
+      ],
+      "weather_code": [
+        2,
+        1,
+        71
+      ],
+      "weather_code_day": [
+        2,
+        1,
+        71
+      ],
+      "weather_code_morning": [
+        45,
+        null,
+        null
+      ],
+      "weather_code_night": [
+        63,
+        0,
+        3
+      ],
+      "weather_morning_until": [
+        "2020-03-02T11:00:00-06:00",
+        null,
+        null
+      ],
+      "wind_speed": [
+        15.0,
+        15.0,
+        25.0
+      ]
+    },
+    "source": "noaa_nws",
+    "timezone": "America/Chicago",
+    "weather_meta": {
+      "fetched_at": "<masked>",
+      "stale": false
+    }
+  },
+  "invalid_lon": [
+    400,
+    "Missing or invalid lon"
+  ],
+  "missing_lat": [
+    400,
+    "Missing or invalid lat"
+  ],
+  "out_of_range": [
+    400,
+    "Coordinates out of range"
+  ],
+  "stale": {
+    "current_weather": {
+      "is_daytime": true,
+      "temperature": 61.0,
+      "weathercode": 2,
+      "windspeed": 15.0
+    },
+    "daily": {
+      "precipitation_probability_max": [
+        40.0,
+        0.0,
+        70.0
+      ],
+      "temperature_2m_max": [
+        61.0,
+        66.0,
+        58.0
+      ],
+      "temperature_2m_min": [
+        44.0,
+        48.0,
+        40.0
+      ],
+      "time": [
+        "2020-03-02",
+        "2020-03-03",
+        "2020-03-04"
+      ],
+      "weather_alerts": [
+        [
+          "Dense Fog Advisory"
+        ],
+        [
+          "Flood Watch"
+        ],
+        [
+          "Flood Watch"
+        ]
+      ],
+      "weather_code": [
+        2,
+        1,
+        71
+      ],
+      "weather_code_day": [
+        2,
+        1,
+        71
+      ],
+      "weather_code_morning": [
+        45,
+        null,
+        null
+      ],
+      "weather_code_night": [
+        63,
+        0,
+        3
+      ],
+      "weather_morning_until": [
+        "2020-03-02T11:00:00-06:00",
+        null,
+        null
+      ],
+      "wind_speed": [
+        15.0,
+        15.0,
+        25.0
+      ]
+    },
+    "source": "noaa_nws",
+    "timezone": "America/Chicago",
+    "weather_meta": {
+      "fetched_at": "<masked>",
+      "stale": true,
+      "stale_reason": "NOAA/NWS provider unavailable; showing cached weather"
+    }
+  },
+  "uncached_failure": [
+    502,
+    "NOAA/NWS weather provider unavailable"
+  ]
+}

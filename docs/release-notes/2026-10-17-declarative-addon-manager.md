@@ -36,4 +36,4 @@ The widget definitions, aliases, region scope, and data contracts are independen
 - `cargo build --release --locked` passed.
 - JavaScript syntax checks passed.
 - `git diff --check` passed.
-- Dedicated display verification on test client `11.1.1.30` remains pending because the host was unreachable during the release-preparation preflight.
+- Dedicated display verification on a dedicated physical test client remains pending because the host was unreachable during the release-preparation preflight.

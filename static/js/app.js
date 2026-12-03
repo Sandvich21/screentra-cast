@@ -4664,23 +4664,32 @@ ${targetSection}
         // This is the same format that player.html uses, so the preview shows exactly what the user will see.
         const params = new URLSearchParams();
         switch (widgetType) {
-            case 'weather':
-                params.set('lat', props.lat || 0);
-                params.set('lon', props.lon || 0);
-                params.set('template', props.template || '3day');
-                params.set('color', props.color || '#ffffff');
-                params.set('accent', props.accent || props.accent_color || '#4a90d9');
-                params.set('location', props.location || props.weather_location || '');
+            case 'weather': {
+                // Phase 6: the weather add-on's own frame through the generic preview host (was /weather.html).
+                const weatherProps = {
+                    _widget_type: 'weather',
+                    lat: Number(props.lat) || 0,
+                    lon: Number(props.lon) || 0,
+                    template: props.template || '3day',
+                    color: props.color || '#ffffff',
+                    accent: props.accent || props.accent_color || '#4a90d9',
+                    location: props.location || props.weather_location || '',
+                    weather_morning_icon: 'off',
+                };
                 // Pass custom icons so the preview uses them
                 if (this.currentTemplateAssets) {
                     const iconAssets = this.currentTemplateAssets.filter(a => a.kind === 'weather_icon' && a.url);
                     if (iconAssets.length) {
                         const iconMap = {};
                         iconAssets.forEach(a => { iconMap[a.key] = a.url; });
-                        params.set('icons', JSON.stringify(iconMap));
+                        weatherProps.custom_icons = iconMap;
                     }
                 }
-                return '/weather.html?' + params.toString();
+                params.set('addon', 'screentra.weather');
+                params.set('widget', 'forecast');
+                params.set('props', JSON.stringify(weatherProps));
+                return '/addon-preview.html?' + params.toString();
+            }
             case 'calendar':
                 params.set('template', props.template || 'list');
                 params.set('color', props.color || '#ffffff');

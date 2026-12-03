@@ -1,0 +1,348 @@
+[
+ {
+  "name": "pa511_icons",
+  "url": "https://www.511pa.com/map/mapIcons/{layer}"
+ },
+ {
+  "name": "pa511_tooltip",
+  "url": "https://www.511pa.com/tooltip/{layer}/{id}?lang=en"
+ },
+ {
+  "name": "penndot_rcrs",
+  "secret": {
+   "as": "basic",
+   "slot": "penndot_rcrs"
+  },
+  "url": "https://eventsdata.dot.pa.gov/liveEvents"
+ },
+ {
+  "name": "md_chart",
+  "url": "https://chart.maryland.gov/DataFeeds/GetIncidentJson"
+ },
+ {
+  "name": "ny511",
+  "secret": {
+   "as": "query:key",
+   "slot": "ny511_api_key"
+  },
+  "url": "https://511ny.org/api/getevents?format=json"
+ },
+ {
+  "name": "mb511",
+  "url": "https://services.arcgis.com/wjcPoefzjpzCgffS/ArcGIS/rest/services/Manitoba_511/FeatureServer/{layer}/query?where=1=1&outFields=*&returnGeometry=true&f=json"
+ },
+ {
+  "body": {
+   "columns": [],
+   "draw": 1,
+   "length": 1000,
+   "order": [
+    {
+     "column": 1,
+     "dir": "asc"
+    }
+   ],
+   "search": {
+    "regex": false,
+    "value": ""
+   },
+   "start": 0
+  },
+  "method": "POST",
+  "name": "sk511_list",
+  "url": "https://prod-sk.ibi511.com/List/GetData/traffic"
+ },
+ {
+  "name": "sk511_icons",
+  "url": "https://prod-sk.ibi511.com/map/mapIcons/{layer}"
+ },
+ {
+  "body": {
+   "columns": [],
+   "draw": 1,
+   "length": 1000,
+   "order": [
+    {
+     "column": 1,
+     "dir": "asc"
+    }
+   ],
+   "search": {
+    "regex": false,
+    "value": ""
+   },
+   "start": 0
+  },
+  "method": "POST",
+  "name": "nb511_list",
+  "url": "https://prod-nb.ibi511.com/List/GetData/traffic"
+ },
+ {
+  "name": "nb511_icons",
+  "url": "https://prod-nb.ibi511.com/map/mapIcons/{layer}"
+ },
+ {
+  "body": {
+   "columns": [],
+   "draw": 1,
+   "length": 1000,
+   "order": [
+    {
+     "column": 1,
+     "dir": "asc"
+    }
+   ],
+   "search": {
+    "regex": false,
+    "value": ""
+   },
+   "start": 0
+  },
+  "method": "POST",
+  "name": "ns511_list",
+  "url": "https://511.novascotia.ca/List/GetData/traffic"
+ },
+ {
+  "name": "ns511_icons",
+  "url": "https://511.novascotia.ca/map/mapIcons/{layer}"
+ },
+ {
+  "body": {
+   "columns": [],
+   "draw": 1,
+   "length": 1000,
+   "order": [
+    {
+     "column": 1,
+     "dir": "asc"
+    }
+   ],
+   "search": {
+    "regex": false,
+    "value": ""
+   },
+   "start": 0
+  },
+  "method": "POST",
+  "name": "nl511_list",
+  "url": "https://511nl.ca/List/GetData/traffic"
+ },
+ {
+  "name": "nl511_icons",
+  "url": "https://511nl.ca/map/mapIcons/{layer}"
+ },
+ {
+  "body": {
+   "columns": [],
+   "draw": 1,
+   "length": 1000,
+   "order": [
+    {
+     "column": 1,
+     "dir": "asc"
+    }
+   ],
+   "search": {
+    "regex": false,
+    "value": ""
+   },
+   "start": 0
+  },
+  "method": "POST",
+  "name": "pe511_list",
+  "url": "https://511.gov.pe.ca/List/GetData/traffic"
+ },
+ {
+  "name": "pe511_icons",
+  "url": "https://511.gov.pe.ca/map/mapIcons/{layer}"
+ },
+ {
+  "body": {
+   "columns": [],
+   "draw": 1,
+   "length": 1000,
+   "order": [
+    {
+     "column": 1,
+     "dir": "asc"
+    }
+   ],
+   "search": {
+    "regex": false,
+    "value": ""
+   },
+   "start": 0
+  },
+  "method": "POST",
+  "name": "yt511_list",
+  "url": "https://prod-yt.ibi511.com/List/GetData/traffic"
+ },
+ {
+  "name": "yt511_icons",
+  "url": "https://prod-yt.ibi511.com/map/mapIcons/{layer}"
+ },
+ {
+  "name": "nwt_path",
+  "url": "https://drivenwt.ca/Home/GetJsonDataPath?installationIndex=0"
+ },
+ {
+  "name": "nwt_data",
+  "url": "https://drivenwt.ca/Dynamic/{file}"
+ },
+ {
+  "name": "tn_waze",
+  "url": "https://spatial.tdot.tn.gov/arcgis/rest/services/WAZE/Waze_Smartway/MapServer/0/query?where=1=1&outFields=*&returnGeometry=true&resultRecordCount=2000&f=json"
+ },
+ {
+  "name": "mt_iteris",
+  "url": "https://mt.cdn.iteris-atis.com/geojson/icons/metadata/{file}"
+ },
+ {
+  "name": "sd_iteris",
+  "url": "https://sd.cdn.iteris-atis.com/geojson/icons/metadata/{file}"
+ },
+ {
+  "name": "sc_iteris",
+  "url": "https://sc.cdn.iteris-atis.com/geojson/icons/metadata/{file}"
+ },
+ {
+  "name": "al_algo",
+  "url": "https://api.algotraffic.com/v3.0/TrafficEvents?type={type}"
+ },
+ {
+  "name": "ar_idrive",
+  "url": "https://layers.idrivearkansas.com/closures_points.geojson"
+ },
+ {
+  "name": "ne511",
+  "url": "https://services.arcgis.com/8lRhdTsQyJpO52F1/arcgis/rest/services/CARS511_NE_Events_View/FeatureServer/0/query?where=1=1&outFields=*&returnGeometry=true&outSR=4326&f=json"
+ },
+ {
+  "name": "wv511",
+  "url": "https://wv511.org/wsvc/gmap.asmx/buildEventsKMLc?nocache=1"
+ },
+ {
+  "name": "ct_list",
+  "url": "https://ctroads.org/List/GetData/traffic?query={query}&lang=en-US"
+ },
+ {
+  "name": "ct_icons",
+  "url": "https://ctroads.org/map/mapIcons/{layer}"
+ },
+ {
+  "name": "bc_open511",
+  "url": "https://api.open511.gov.bc.ca/events"
+ },
+ {
+  "name": "wzdx_nj",
+  "url": "https://smartworkzones.njit.edu/nj/wzdx"
+ },
+ {
+  "name": "wzdx_de",
+  "url": "https://wzdx.e-dot.com/del_dot_feed_wzdx_v4.1.geojson"
+ },
+ {
+  "name": "wzdx_ab",
+  "url": "https://511.alberta.ca/api/wzdx"
+ },
+ {
+  "name": "wzdx_ut",
+  "url": "https://udottraffic.utah.gov/wzdx/udot/v40/data"
+ },
+ {
+  "name": "wzdx_ia",
+  "url": "https://iowa-atms.cloud-q-free.com/api/rest/dataprism/wzdx/wzdxfeed"
+ },
+ {
+  "name": "wzdx_wi",
+  "url": "https://511wi.gov/api/wzdx"
+ },
+ {
+  "name": "wzdx_mn",
+  "url": "https://mn.carsprogram.org/carsapi_v1/api/wzdx"
+ },
+ {
+  "name": "wzdx_ky",
+  "url": "https://storage.googleapis.com/kytc-its-2020-openrecords/public/feeds/WZDx/kytc_wzdx_v4.1.geojson"
+ },
+ {
+  "name": "wzdx_id",
+  "url": "https://511.idaho.gov/api/wzdx"
+ },
+ {
+  "name": "wzdx_in",
+  "url": "https://in.carsprogram.org/carsapi_v1/api/wzdx"
+ },
+ {
+  "name": "wzdx_nc",
+  "url": "https://www.drivenc.gov/api/wzdx"
+ },
+ {
+  "name": "wzdx_wa",
+  "url": "https://wzdx.wsdot.wa.gov/api/v4/WorkZoneFeed"
+ },
+ {
+  "name": "wzdx_ms",
+  "url": "https://api.mdottraffic.com/prod/v3/data/wzdx"
+ },
+ {
+  "name": "wzdx_nd",
+  "url": "https://travelfiles.dot.nd.gov/geojson_nc/wzdx_geojson.json"
+ },
+ {
+  "name": "wzdx_az",
+  "url": "https://wzdxapi.aztech.org/construction"
+ },
+ {
+  "name": "wzdx_mo",
+  "url": "https://traveler.modot.org/timconfig/feed/desktop/mo_wzdx.json"
+ },
+ {
+  "name": "wzdx_ks",
+  "url": "https://kscars.kandrive.gov/carsapi_v1/api/wzdx"
+ },
+ {
+  "name": "wzdx_on",
+  "url": "https://511on.ca/api/wzdx"
+ },
+ {
+  "name": "wzdx_atx",
+  "url": "https://data.austintexas.gov/api/views/d9mm-cjw9/files/c5948bed-8e0a-4757-aee6-76f99589638b?filename=wzdx_atx.geojson"
+ },
+ {
+  "name": "wzdx_ak",
+  "url": "https://511.alaska.gov/api/wzdx"
+ },
+ {
+  "name": "wzdx_fl",
+  "url": "https://fl511.com/api/wzdx"
+ },
+ {
+  "name": "wzdx_ga",
+  "url": "https://511ga.org/api/wzdx"
+ },
+ {
+  "name": "wzdx_la",
+  "url": "https://wzdx.e-dot.com/la_dot_d_feed_wzdx_v4.1.geojson"
+ },
+ {
+  "name": "wzdx_hi",
+  "url": "https://ai.blyncsy.io/wzdx/hidot/feed"
+ },
+ {
+  "name": "wzdx_nne",
+  "url": "https://api.dx.ne-compass.com/wzdx-latest/"
+ },
+ {
+  "name": "wzdx_qc",
+  "url": "https://quebec.gewi.com/wzdx/pull"
+ },
+ {
+  "name": "google_static_map",
+  "secret": {
+   "as": "query:key",
+   "slot": "google_maps_static_api_key"
+  },
+  "url": "https://maps.googleapis.com/maps/api/staticmap?center={center}&zoom=14&size=640x360&scale=2&maptype=roadmap&markers={markers}"
+ }
+]

@@ -2,7 +2,8 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 
 const app = fs.readFileSync('static/js/app.js', 'utf8');
-const weather = fs.readFileSync('static/js/weather.js', 'utf8');
+// Phase 3: the classic weather templates moved into the screentra.weather add-on frame.
+const weather = fs.readFileSync('addon-packages/screentra-weather/package/web/classic.js', 'utf8');
 const touch = fs.readFileSync('static/js/touch-calibration.js', 'utf8');
 
 // Status values used in CSS class positions must be reduced to a safe token.

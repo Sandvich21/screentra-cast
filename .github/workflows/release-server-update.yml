@@ -54,8 +54,24 @@ jobs:
           umask 077
           printf '%s\n' "$SERVER_UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/server-update-signing.key"
 
+      - name: Pack and sign first-party add-ons
+        env:
+          ADDON_SIGNING_KEY: ${{ secrets.SCREENTRA_CAST_ADDON_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$ADDON_SIGNING_KEY" || {
+            echo 'SCREENTRA_CAST_ADDON_SIGNING_KEY is not configured' >&2
+            exit 1
+          }
+          umask 077
+          printf '%s\n' "$ADDON_SIGNING_KEY" > "$RUNNER_TEMP/addon-signing.key"
+          bash tools/pack-first-party-addons.sh pack target/release/screentra-addon \
+            "$RUNNER_TEMP/addon-signing.key" "$RUNNER_TEMP/addon-seed"
+          rm -f "$RUNNER_TEMP/addon-signing.key"
+
       - name: Build and verify signed update bundle
         env:
+          SCREENTRA_CAST_ADDON_SEED_EXPORT_DIR: ${{ runner.temp }}/addon-seed
           SCREENTRA_CAST_UPDATE_SIGNING_KEY: ${{ runner.temp }}/server-update-signing.key
           SIGNAGE_GIT_COMMIT: ${{ github.sha }}
           SIGNAGE_BUILD_TIME: ${{ github.event.release.published_at }}
@@ -75,6 +91,10 @@ jobs:
           BUNDLE_ROOT=$(find "$RUNNER_TEMP/verify" -mindepth 1 -maxdepth 1 -type d -print -quit)
           openssl pkeyutl -verify -rawin -pubin -inkey "$RUNNER_TEMP/server-update-signing.pub" \
             -sigfile "$BUNDLE_ROOT/manifest.sig" -in "$BUNDLE_ROOT/manifest.json"
+          # The bundle must carry the three signed first-party add-ons, and they must verify against the built-in key.
+          test -d "$BUNDLE_ROOT/addon-seed"
+          python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m.get("has_addon_seed") is True and len(m.get("addon_seed_sha256", "")) == 64, "manifest does not record the add-on seed"' "$BUNDLE_ROOT/manifest.json"
+          bash tools/pack-first-party-addons.sh verify target/release/screentra-addon "$BUNDLE_ROOT/addon-seed"
           sha256sum "$RUNNER_TEMP/screentra-cast-server-update.tar.gz"
 
       - name: Provision client signing key

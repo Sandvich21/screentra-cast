@@ -1,0 +1,33 @@
+[package]
+name = "screentra-traffic-provider"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "WASM provider of the first-party Screentra traffic add-on (the core's 23 traffic feeds + the Google Static Maps snippet)."
+
+# Built on its own (own lockfile); never part of the server build.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+# Same serde_json as the core had (float formatting and key order must match the core byte for byte).
+# NO float_roundtrip here: the core parsed upstream JSON with serde_json's default (fast, not always correctly
+# rounded) parser, so parity needs the same parse of upstream text.  The helper and the server use
+# float_roundtrip so the provider's shortest-repr output survives their re-parse unchanged.
+serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

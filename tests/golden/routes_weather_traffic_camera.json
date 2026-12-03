@@ -1,0 +1,41 @@
+{
+  "open": {
+    "/api/traffic/events": {
+      "DELETE": false,
+      "GET": true,
+      "POST": false,
+      "PUT": false
+    },
+    "/api/traffic/map.png": {
+      "DELETE": false,
+      "GET": true,
+      "POST": false,
+      "PUT": false
+    },
+    "/api/weather/forecast": {
+      "DELETE": false,
+      "GET": true,
+      "POST": false,
+      "PUT": false
+    },
+    "/api/weather/lookup": {
+      "DELETE": false,
+      "GET": true,
+      "POST": false,
+      "PUT": false
+    },
+    "/camera-stream.mjpeg": {
+      "DELETE": false,
+      "GET": true,
+      "POST": false,
+      "PUT": false
+    }
+  },
+  "required_capability_get": {
+    "/api/traffic/events": "viewer",
+    "/api/traffic/map.png": "viewer",
+    "/api/weather/forecast": "viewer",
+    "/api/weather/lookup": "viewer",
+    "/camera-stream.mjpeg": "viewer"
+  }
+}

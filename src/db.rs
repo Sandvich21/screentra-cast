@@ -2381,31 +2381,7 @@ CREATE INDEX IF NOT EXISTS idx_scene_display_layouts_scene ON scene_display_layo
     /// and `checkboxlist` (what serde writes after stripping the
     /// hyphen under `rename_all = "lowercase"`) are both accepted.
     pub fn widget_type_from_db_str(s: &str) -> WidgetType {
-        match s {
-            "text" => WidgetType::Text,
-            "image" => WidgetType::Image,
-            "video" => WidgetType::Video,
-            "clock" => WidgetType::Clock,
-            "countdown" => WidgetType::Countdown,
-            "webpage" => WidgetType::Webpage,
-            "rectangle" => WidgetType::Rectangle,
-            "datetime" => WidgetType::DateTime,
-            "calendar" => WidgetType::Calendar,
-            "weather" => WidgetType::Weather,
-            "camera" => WidgetType::Camera,
-            "traffic" => WidgetType::Traffic,
-            "music" => WidgetType::Music,
-            "sound" => WidgetType::Sound,
-            "news" => WidgetType::News,
-            "button" => WidgetType::Button,
-            "dropdown" => WidgetType::Dropdown,
-            "checkbox" => WidgetType::Checkbox,
-            "checkbox-list" | "checkboxlist" => WidgetType::CheckboxList,
-            "radio" => WidgetType::Radio,
-            "textbox" => WidgetType::Textbox,
-            "keyboard" => WidgetType::Keyboard,
-            _ => WidgetType::Text,
-        }
+        crate::widget_registry::widget_type_from_wire(s)
     }
 
     fn get_widgets_for_layout(

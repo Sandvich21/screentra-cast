@@ -308,6 +308,17 @@ pub fn configured_service() -> (String, &'static str) {
 }
 
 pub fn restart_configured_service() -> Result<(), String> {
+    // Unit tests must never restart a real service (see backup_api::systemctl_action).
+    #[cfg(test)]
+    {
+        return Err("restart skipped in unit tests".to_string());
+    }
+    #[cfg(not(test))]
+    restart_configured_service_real()
+}
+
+#[cfg(not(test))]
+fn restart_configured_service_real() -> Result<(), String> {
     let (service, kind) = configured_service();
     let mut command = if kind == "user" {
         let mut command = Command::new("systemctl");
@@ -607,6 +618,13 @@ pub struct UpdateManifest {
     pub has_static: bool,
     pub has_changelog: bool,
 
+    /// 0.1.12: the bundle carries the signed first-party add-on packages in `addon-seed/` (seeded on start).
+    /// Both fields are covered by the manifest signature; absent in older bundles.
+    #[serde(default)]
+    pub has_addon_seed: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub addon_seed_sha256: String,
+
     /// Detected runtime dependencies. The importer checks these are present
     /// before swapping the binary.
     pub runtime_dependencies: RuntimeDeps,
@@ -860,6 +878,61 @@ fn verify_update_manifest_signature(
     Ok(())
 }
 
+/// Bundle directory (and install-dir directory) holding the signed first-party add-on packages.
+pub const ADDON_SEED_DIR: &str = "addon-seed";
+/// Release builds point this at the directory of signed `.scpkg` files to put into the bundle.
+pub const ENV_ADDON_SEED_EXPORT_DIR: &str = "SCREENTRA_CAST_ADDON_SEED_EXPORT_DIR";
+const MAX_ADDON_SEED_FILES: usize = 64;
+const MAX_ADDON_SEED_FILE_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Copy the `*.scpkg` files (regular files only, nothing else) of `src` into `dst`.  An empty or missing source
+/// is an error: a release that asked for seed packages must not silently ship without them.
+fn stage_addon_seed(src: &Path, dst: &Path) -> Result<(), String> {
+    let entries = fs::read_dir(src).map_err(|e| format!("read add-on seed dir {}: {e}", src.display()))?;
+    fs::create_dir_all(dst).map_err(|e| format!("create add-on seed staging dir: {e}"))?;
+    let mut count = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| format!("inspect {}: {e}", path.display()))?;
+        let is_pkg = path.extension().and_then(|e| e.to_str()) == Some("scpkg");
+        if !is_pkg {
+            continue;
+        }
+        if !meta.file_type().is_file() || meta.len() > MAX_ADDON_SEED_FILE_BYTES {
+            return Err(format!("add-on seed {} is not a regular file of acceptable size", path.display()));
+        }
+        count += 1;
+        if count > MAX_ADDON_SEED_FILES {
+            return Err("too many add-on seed packages".to_string());
+        }
+        let name = path.file_name().ok_or_else(|| "add-on seed file has no name".to_string())?;
+        fs::copy(&path, dst.join(name)).map_err(|e| format!("copy add-on seed {}: {e}", path.display()))?;
+    }
+    if count == 0 {
+        return Err(format!("no .scpkg add-on seed packages in {}", src.display()));
+    }
+    Ok(())
+}
+
+/// Replace `<install dir>/addon-seed` with the bundle's copy (staged next to it, then renamed).  The packages are
+/// verified again by the add-on trust store when the server seeds them.
+fn install_addon_seed(new_seed: &Path, install_dir: &Path, ts: i64) -> Result<(), String> {
+    let target = install_dir.join(ADDON_SEED_DIR);
+    let next = install_dir.join(format!("{ADDON_SEED_DIR}.next.{ts}"));
+    let old = install_dir.join(format!("{ADDON_SEED_DIR}.old.{ts}"));
+    let _ = fs::remove_dir_all(&next);
+    copy_dir_recursive_excluding(new_seed, &next, &[]).map_err(|e| format!("stage add-on seed: {e}"))?;
+    if target.exists() {
+        fs::rename(&target, &old).map_err(|e| format!("move old add-on seed aside: {e}"))?;
+    }
+    if let Err(e) = fs::rename(&next, &target) {
+        let _ = fs::rename(&old, &target);
+        return Err(format!("install add-on seed: {e}"));
+    }
+    let _ = fs::remove_dir_all(&old);
+    Ok(())
+}
+
 /// Build an update bundle at the given destination. The bundle contains:
 ///   - signage          (the running binary)
 ///   - static/          (the frontend dir, excluding server-local CA trust)
@@ -903,6 +976,20 @@ pub fn export_update_bundle(dest: &Path) -> Result<UpdateManifest, String> {
         let _ = fs::copy(&changelog_src, stage.join("CHANGELOG.md"));
     }
 
+    // 3b. First-party add-on seed packages (release builds: SCREENTRA_CAST_ADDON_SEED_EXPORT_DIR).
+    let seed_dst = stage.join(ADDON_SEED_DIR);
+    let has_addon_seed = match std::env::var_os(ENV_ADDON_SEED_EXPORT_DIR) {
+        Some(dir) => {
+            if let Err(e) = stage_addon_seed(Path::new(&dir), &seed_dst) {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(e);
+            }
+            true
+        }
+        None => false,
+    };
+    let addon_seed_sha256 = if has_addon_seed { sha256_of_directory(&seed_dst)? } else { String::new() };
+
     // 4. Build the manifest
     let binary_sha256 = sha256_of_file(&exe)?;
     let binary_size = file_size(&exe)?;
@@ -921,6 +1008,8 @@ pub fn export_update_bundle(dest: &Path) -> Result<UpdateManifest, String> {
         has_binary: true,
         has_static: true,
         has_changelog,
+        has_addon_seed,
+        addon_seed_sha256,
         runtime_dependencies,
         exported_at: Utc::now().to_rfc3339(),
     };
@@ -1216,6 +1305,17 @@ pub fn import_update_bundle(src: &Path, force_skip_rollback: bool) -> Result<Upd
         ));
     }
 
+    if manifest.has_addon_seed {
+        let actual = sha256_of_directory(&extracted.join(ADDON_SEED_DIR))?;
+        if actual != manifest.addon_seed_sha256 {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(format!(
+                "add-on seed SHA256 mismatch: expected {}, got {}",
+                manifest.addon_seed_sha256, actual
+            ));
+        }
+    }
+
     // 4. Verify binary SHA256
     let new_binary = extracted.join("signage");
     if !new_binary.exists() {
@@ -1368,6 +1468,14 @@ pub fn import_update_bundle(src: &Path, force_skip_rollback: bool) -> Result<Upd
     let backup_static_path = static_rollback_path
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| format!("{}/static.bak.{}", install_dir, ts));
+
+    // 9b. First-party add-on seed packages (verified above against the signed manifest).  Not fatal: the binary
+    // and static tree are already in place, and the packages are seeded on the next start that finds them.
+    if manifest.has_addon_seed {
+        if let Err(e) = install_addon_seed(&extracted.join(ADDON_SEED_DIR), Path::new(&install_dir), ts) {
+            log::warn!("update applied but the add-on seed packages were not installed: {e}");
+        }
+    }
 
     // 10. Save CHANGELOG.md if present and no install-dir one exists
     let changelog_saved = false;
@@ -2142,6 +2250,65 @@ mod update_swap_tests {
     }
 
     #[test]
+    fn manifests_without_addon_seed_fields_still_parse() {
+        // A 0.1.10 bundle manifest (no add-on seed fields) must still be accepted by a 0.1.12 updater.
+        let mut value = serde_json::to_value(sample_manifest_for_seed_test()).unwrap();
+        value.as_object_mut().unwrap().remove("has_addon_seed");
+        value.as_object_mut().unwrap().remove("addon_seed_sha256");
+        let parsed: UpdateManifest = serde_json::from_value(value).unwrap();
+        assert!(!parsed.has_addon_seed);
+        assert!(parsed.addon_seed_sha256.is_empty());
+    }
+
+    fn sample_manifest_for_seed_test() -> UpdateManifest {
+        UpdateManifest {
+            version: "0.1.12".into(),
+            pkg_name: "screentra-cast".into(),
+            build_time: String::new(),
+            git_commit: String::new(),
+            source_binary_path: String::new(),
+            source_install_dir: String::new(),
+            binary_sha256: String::new(),
+            binary_size_bytes: 0,
+            static_sha256: String::new(),
+            has_binary: true,
+            has_static: true,
+            has_changelog: false,
+            has_addon_seed: true,
+            addon_seed_sha256: "ab".into(),
+            runtime_dependencies: RuntimeDeps::default(),
+            exported_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn addon_seed_is_staged_from_scpkg_files_only_and_installed_by_rename() {
+        let root = std::env::temp_dir().join(format!("seed-stage-{}", Uuid::new_v4()));
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        // An empty source is refused: a release that asked for seeds must not ship without them.
+        assert!(stage_addon_seed(&src, &root.join("empty")).is_err());
+        fs::write(src.join("screentra.weather-0.1.12.scpkg"), b"pkg-a").unwrap();
+        fs::write(src.join("screentra.traffic-0.1.12.scpkg"), b"pkg-b").unwrap();
+        fs::write(src.join("notes.txt"), b"ignored").unwrap();
+        let staged = root.join("stage/addon-seed");
+        stage_addon_seed(&src, &staged).unwrap();
+        let mut names: Vec<String> = fs::read_dir(&staged).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        assert_eq!(names, vec!["screentra.traffic-0.1.12.scpkg", "screentra.weather-0.1.12.scpkg"]);
+        let install = root.join("install");
+        fs::create_dir_all(install.join(ADDON_SEED_DIR)).unwrap();
+        fs::write(install.join(ADDON_SEED_DIR).join("screentra.weather-0.1.10.scpkg"), b"old").unwrap();
+        install_addon_seed(&staged, &install, 7).unwrap();
+        let mut now: Vec<String> = fs::read_dir(install.join(ADDON_SEED_DIR)).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        now.sort();
+        assert_eq!(now, names, "the old seed set is replaced, not merged");
+        assert!(!install.join(format!("{ADDON_SEED_DIR}.old.7")).exists());
+        assert_eq!(sha256_of_directory(&staged).unwrap(), sha256_of_directory(&install.join(ADDON_SEED_DIR)).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn swap_static_atomic_replaces_existing_and_keeps_rollback() {
         let root = std::env::temp_dir().join(format!(
             "ripley-static-atomic-{}",
@@ -2246,6 +2413,8 @@ mod update_swap_tests {
             has_binary: true,
             has_static: true,
             has_changelog: false,
+            has_addon_seed: false,
+            addon_seed_sha256: String::new(),
             runtime_dependencies: RuntimeDeps::default(),
             exported_at: chrono::Utc::now().to_rfc3339(),
         };

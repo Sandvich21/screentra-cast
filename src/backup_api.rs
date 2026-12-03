@@ -1196,6 +1196,22 @@ fn configured_service_target_allowed(service: &str, kind: &str) -> bool {
 }
 
 async fn systemctl_action(action: &str, service: &str, kind: &str) -> Result<(), String> {
+    // Unit tests must never act on a real service: the test-only service-name
+    // override is not honored when it is outside the allow-list, so on a box with
+    // the real unit installed `sudo -n systemctl restart screentra-cast-server`
+    // would otherwise restart the production service.  Same result as the
+    // "systemctl failed" path the tests already expect.
+    #[cfg(test)]
+    {
+        let _ = (action, service, kind);
+        return Err("service action failed".to_string());
+    }
+    #[cfg(not(test))]
+    systemctl_action_real(action, service, kind).await
+}
+
+#[cfg(not(test))]
+async fn systemctl_action_real(action: &str, service: &str, kind: &str) -> Result<(), String> {
     if !configured_service_target_allowed(service, kind) {
         log::warn!("refusing systemctl action for unapproved service target: kind={kind}");
         return Err("service action denied".to_string());

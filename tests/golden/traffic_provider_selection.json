@@ -1,0 +1,363 @@
+{
+  "pa_with_credentials": "penndot_rcrs",
+  "pa_with_empty_password": "511pa_public_map",
+  "rows": [
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "harrisburg_pa",
+      "source": "511pa_public_map"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "philadelphia_pa",
+      "source": "511pa_public_map"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "baltimore_md",
+      "source": "maryland_chart"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "nyc_ny",
+      "source": "511ny"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "albany_ny",
+      "source": "511ny"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "winnipeg_mb",
+      "source": "manitoba_511"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": true,
+      "name": "regina_sk",
+      "source": "saskatchewan_511"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": true,
+      "name": "fredericton_nb",
+      "source": "new_brunswick_511"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": true,
+      "name": "halifax_ns",
+      "source": "nova_scotia_511"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": true,
+      "name": "st_johns_nl",
+      "source": "newfoundland_labrador_511"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": true,
+      "name": "charlottetown_pe",
+      "source": "pei_511"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": true,
+      "name": "whitehorse_yt",
+      "source": "yukon_511"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "yellowknife_nt",
+      "source": "nwt_drivenwt"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "nashville_tn",
+      "source": "tennessee_waze"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "billings_mt",
+      "source": "montana_511"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "rapid_city_sd",
+      "source": "south_dakota_511"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "birmingham_al",
+      "source": "alabama_algotraffic"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "little_rock_ar",
+      "source": "arkansas_idrive"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "lincoln_ne",
+      "source": "nebraska_511"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "charleston_wv",
+      "source": "west_virginia_511"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "columbia_sc",
+      "source": "south_carolina_511"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "hartford_ct",
+      "source": "connecticut_ctroads"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "newark_nj",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "calgary_ab",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "salt_lake_ut",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "des_moines_ia",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "madison_wi",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "minneapolis_mn",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "louisville_ky",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "boise_id",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "indianapolis_in",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "raleigh_nc",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "seattle_wa",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "jackson_ms",
+      "source": "wzdx"
+    },
+    {
+      "available": false,
+      "delayed_or_incomplete": false,
+      "is_ibi511": false,
+      "name": "fargo_nd",
+      "source": "unavailable"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "phoenix_az",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "st_louis_mo",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "wichita_ks",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "baton_rouge_la",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "honolulu_hi",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "portland_me",
+      "source": "wzdx"
+    },
+    {
+      "available": false,
+      "delayed_or_incomplete": false,
+      "is_ibi511": false,
+      "name": "montreal_qc",
+      "source": "unavailable"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "toronto_on",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "austin_tx",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "anchorage_ak",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "miami_fl",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "atlanta_ga",
+      "source": "wzdx"
+    },
+    {
+      "available": true,
+      "delayed_or_incomplete": true,
+      "is_ibi511": false,
+      "name": "vancouver_bc",
+      "source": "open511_bc"
+    },
+    {
+      "available": false,
+      "delayed_or_incomplete": false,
+      "is_ibi511": false,
+      "name": "chicago_il",
+      "source": "unavailable"
+    },
+    {
+      "available": false,
+      "delayed_or_incomplete": false,
+      "is_ibi511": false,
+      "name": "london_uk",
+      "source": "unavailable"
+    },
+    {
+      "available": false,
+      "delayed_or_incomplete": false,
+      "is_ibi511": false,
+      "name": "null_island",
+      "source": "unavailable"
+    }
+  ]
+}

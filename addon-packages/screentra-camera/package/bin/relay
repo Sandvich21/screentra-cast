@@ -1,0 +1,6 @@
+#!/bin/sh
+# The camera relay is on-demand and host-built: the server starts `/usr/bin/ffmpeg` with an argv it constructs
+# itself (src/addon_runtime/camera.rs) inside this component's sandbox.  This entry point is never run by the
+# supervisor (`relay` components are not auto-started); it exists so the component is a valid, signed program.
+echo "screentra.camera relay: started by the host only" >&2
+exit 0

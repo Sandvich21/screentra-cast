@@ -100,7 +100,6 @@ function preparePreviewVideoPlayback(root){
 }
 function renderShared(layout){
  window.__previewLayout=layout;
- window.__ripleyCameraLayoutId=layout && layout.id || '';
  ripleySetRenderOrientation(layout);
  document.body.classList.toggle('preview-portrait', layout && layout.canvas_orientation === 'portrait');
  const stage=document.getElementById('stage'); stage.innerHTML=(layout.widgets||[]).slice().sort((a,b)=>(a.z||0)-(b.z||0)).map(function(w){
@@ -115,7 +114,6 @@ function renderShared(layout){
  if(typeof ripleyFitTrafficTemplateText==='function') ripleyFitTrafficTemplateText(stage);
  if(typeof initVideoWidgets==='function') initVideoWidgets(layout.widgets||[], stage);
  if(typeof initCameraWidgets==='function') initCameraWidgets(layout.widgets||[], stage);
- if(typeof initCameraStreamWidgets==='function') initCameraStreamWidgets(layout.widgets||[], stage);
  preparePreviewVideoPlayback(stage);
  if(typeof initImageWidgets==='function') initImageWidgets(layout.widgets||[], stage);
  if(typeof injectInstalledFontsIntoIframes==='function') injectInstalledFontsIntoIframes(stage);
@@ -126,23 +124,12 @@ function renderShared(layout){
  stage.querySelectorAll('[data-interactive-widget-id]').forEach(function(node){const w=(layout.widgets||[]).find(function(x){return x.id===node.dataset.interactiveWidgetId;});if(!w||w.widget_type==='button')return;node.querySelectorAll('input,select,textarea').forEach(function(input){input.addEventListener('change',function(){let payload={};if(w.widget_type==='checkbox')payload.checked=input.checked;else if(w.widget_type==='checkbox-list')payload.checkedValues=Array.from(node.querySelectorAll('input:checked')).map(function(x){return x.value;});else if(w.widget_type==='radio')payload.selected=input.value;else if(w.widget_type==='dropdown')payload.selected=input.value;else payload.value=input.value;submitInteractive(w,payload,node);});});});
 }
 async function refreshPreviewWeather(layout){
- const widgets=(layout.widgets||[]).filter(function(w){return w&&((w.widget_type||w.type)==='weather')&&w.props&&Number(w.props.lat)&&Number(w.props.lon);});
- await Promise.all(widgets.map(async function(w){try{const r=await fetch('/api/weather/forecast?lat='+encodeURIComponent(w.props.lat)+'&lon='+encodeURIComponent(w.props.lon),{cache:'no-store'});if(r.ok){const fresh=await readPreviewJsonBounded(r);w.props=Object.assign({},w.props,{_weather_data:fresh});}}catch(_e){}}));
+ // Phase 3: weather widgets are the screentra.weather add-on's frame, which loads its own data.
+ return layout;
 }
 async function refreshPreviewTraffic(layout){
- const widgets=(layout.widgets||[]).filter(function(w){return w&&((w.widget_type||w.type)==='traffic')&&w.props;});
- await Promise.all(widgets.map(async function(w){
-  var p=w.props||{};
-  if(!Number(p.lat)||!Number(p.lon)){p._traffic_data={configured:false,events:[]};p._traffic_data_source='unavailable';return;}
-  try{
-   var url='/api/traffic/events?lat='+encodeURIComponent(p.lat)+'&lon='+encodeURIComponent(p.lon)+'&radius_miles='+encodeURIComponent(p.radius_miles||25);
-   var r=await fetch(url,{cache:'no-store'});
-   if(!r.ok) throw new Error('traffic request failed');
-   p._traffic_data=await readPreviewJsonBounded(r);
-   if(p._traffic_data.configured!==false && p._traffic_data.available!==false && typeof window.ripleyFilterTrafficEvents==='function') p._traffic_data.events=window.ripleyFilterTrafficEvents(p._traffic_data.events,p,w.id);
-   p._traffic_data_source=p._traffic_data.configured?'live':'unavailable';
-  }catch(_e){p._traffic_data={configured:false,events:[]};p._traffic_data_source='unavailable';}
- }));
+ // Phase 4: traffic widgets are the screentra.traffic add-on's frame, which loads its own data.
+ return layout;
 }
 async function refreshPreviewCalendars(layout){
  const widgets=(layout.widgets||[]).filter(function(w){var p=w&&w.props||{};return w&&((w.widget_type||w.type)==='calendar')&&p._calendar_source_configured===true&&Array.isArray(p.template_elements)&&p.template_elements.length;});

@@ -1927,7 +1927,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 
 [[package]]
 name = "screentra-cast"
-version = "0.1.10"
+version = "0.1.12"
 dependencies = [
  "argon2",
  "axum",
@@ -1944,6 +1944,7 @@ dependencies = [
  "rand_core 0.6.4",
  "rcgen",
  "reqwest",
+ "ring",
  "rusqlite",
  "rustls",
  "serde",

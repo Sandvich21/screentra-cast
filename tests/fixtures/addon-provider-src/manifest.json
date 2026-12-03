@@ -1,0 +1,36 @@
+{
+  "schema_version": 2,
+  "id": "acme.quote-provider",
+  "name": "Quote provider",
+  "version": "1.0.0",
+  "description": "WASM provider used by the Phase 2b tests: fetches its declared `quote` channel, publishes to `latest`, answers `summary`.",
+  "components": [
+    { "type": "provider", "id": "quote", "entry": "wasm/provider.wasm" }
+  ],
+  "capabilities": [
+    {
+      "kind": "network_egress",
+      "channels": [
+        {
+          "name": "quote",
+          "url": "https://api.quotes.example.com/v1/quote",
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "content_types": ["application/json"]
+        }
+      ]
+    },
+    {
+      "kind": "widget_provide",
+      "channels": [
+        { "name": "summary", "component": "quote", "cache_s": 1, "min_interval_s": 0 }
+      ]
+    },
+    {
+      "kind": "events_publish",
+      "channels": [
+        { "name": "latest", "allow": ["acme.reader"], "min_interval_s": 0 }
+      ]
+    }
+  ]
+}

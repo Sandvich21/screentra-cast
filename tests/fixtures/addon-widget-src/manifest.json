@@ -1,0 +1,24 @@
+{
+  "schema_version": 2,
+  "id": "acme.hello-widget",
+  "name": "Hello widget",
+  "version": "1.0.0",
+  "description": "Hello-world sandboxed widget used by the Phase 2a tests.",
+  "components": [
+    { "type": "widget", "id": "hello", "entry": "web/index.html" }
+  ],
+  "capabilities": [
+    {
+      "kind": "network_egress",
+      "channels": [
+        {
+          "name": "greeting",
+          "url": "https://api.hello.example.com/v1/greeting?name={name}",
+          "params": { "name": { "type": "string", "max_len": 40 } },
+          "cache_s": 60,
+          "content_types": ["application/json"]
+        }
+      ]
+    }
+  ]
+}

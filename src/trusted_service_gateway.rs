@@ -3,29 +3,12 @@ use crate::trusted_service_database::{
     DatabaseOperation, DatabaseRequest, DatabaseResponse, TrustedServiceDatabaseContract,
     MAX_REQUEST_BYTES,
 };
-use crate::trusted_service_runtime::EXECUTION_ENABLED;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::future::Future;
-use std::pin::Pin;
-use std::sync::{atomic::{AtomicUsize, Ordering}, Arc, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 #[cfg(unix)]
-use std::{
-    fs,
-    os::unix::fs::FileTypeExt,
-    path::{Path, PathBuf},
-};
-#[cfg(unix)]
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-#[cfg(unix)]
-use tokio::sync::Semaphore;
-#[cfg(unix)]
-use tokio::task::JoinSet;
-#[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
-#[cfg(unix)]
-use std::os::unix::fs::MetadataExt;
+use tokio::net::UnixStream;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "operation", rename_all = "snake_case", deny_unknown_fields)]
@@ -35,6 +18,10 @@ pub enum GatewayStorageOperation {
     Delete { key: String },
     List { prefix: String, limit: u32 },
 }
+
+/// Hard gate: add-on execution has never been enabled. The trusted-service
+/// runtime that used to own this constant was removed in Phase 0.
+pub const EXECUTION_ENABLED: bool = false;
 
 pub const GATEWAY_PROTOCOL_VERSION: u16 = 1;
 pub const GATEWAY_SOCKET_PATH: &str = "/run/screentra/gateway.sock";
@@ -730,252 +717,6 @@ impl GatewaySession {
     }
 }
 
-/// Typed operation handler used by the Unix transport. The transport never
-/// exposes a database connection or accepts an untyped command channel.
-pub trait GatewayOperationHandler: Send + Sync {
-    fn handle<'a>(
-        &'a self,
-        request: DatabaseRequest,
-    ) -> Pin<Box<dyn Future<Output = Result<DatabaseResponse, String>> + Send + 'a>>;
-}
-
-#[derive(Debug, Clone, Default)]
-pub struct GatewayReadiness {
-    active_sessions: Arc<AtomicUsize>,
-}
-
-impl GatewayReadiness {
-    pub fn is_ready(&self) -> bool {
-        self.active_sessions.load(Ordering::Acquire) > 0
-    }
-
-    fn mark_ready(&self) -> GatewayReadinessLease {
-        self.active_sessions.fetch_add(1, Ordering::AcqRel);
-        GatewayReadinessLease {
-            readiness: self.clone(),
-        }
-    }
-
-    fn mark_not_ready(&self) {
-        self.active_sessions.store(0, Ordering::Release);
-    }
-}
-
-struct GatewayReadinessLease {
-    readiness: GatewayReadiness,
-}
-
-impl Drop for GatewayReadinessLease {
-    fn drop(&mut self) {
-        let _ = self
-            .readiness
-            .active_sessions
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_sub(1)
-            });
-    }
-}
-
-#[cfg(unix)]
-pub const MAX_ACTIVE_GATEWAY_CONNECTIONS: usize = 64;
-
-#[cfg(unix)]
-pub struct TrustedServiceUnixGateway {
-    binding: GatewayActivationBinding,
-    peer_policy: GatewayPeerPolicy,
-    admission: GatewayAdmissionState,
-    socket_path: PathBuf,
-    readiness: GatewayReadiness,
-}
-
-#[cfg(unix)]
-struct GatewaySocketCleanup {
-    path: PathBuf,
-    device: u64,
-    inode: u64,
-    readiness: GatewayReadiness,
-}
-
-#[cfg(unix)]
-impl Drop for GatewaySocketCleanup {
-    fn drop(&mut self) {
-        self.readiness.mark_not_ready();
-        let Ok(metadata) = fs::symlink_metadata(&self.path) else {
-            return;
-        };
-        if metadata.file_type().is_socket()
-            && metadata.dev() == self.device
-            && metadata.ino() == self.inode
-        {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn remove_owned_gateway_socket(path: &Path, device: u64, inode: u64) -> Result<(), String> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(_) => return Err("Gateway socket could not be inspected for removal".to_string()),
-    };
-    if !metadata.file_type().is_socket()
-        || metadata.dev() != device
-        || metadata.ino() != inode
-    {
-        return Err("Gateway socket identity changed before removal".to_string());
-    }
-    fs::remove_file(path).map_err(|_| "Gateway socket could not be removed".to_string())
-}
-
-#[cfg(unix)]
-impl TrustedServiceUnixGateway {
-    pub fn new(
-        binding: GatewayActivationBinding,
-        peer_policy: GatewayPeerPolicy,
-    ) -> Result<Self, String> {
-        binding.validate()?;
-        let socket_path = PathBuf::from(GATEWAY_SOCKET_PATH);
-        if !socket_path.is_absolute() || socket_path != Path::new(GATEWAY_SOCKET_PATH) {
-            return Err("Gateway socket path is not fixed".to_string());
-        }
-        Ok(Self {
-            binding,
-            peer_policy,
-            admission: GatewayAdmissionState::new(),
-            socket_path,
-            readiness: GatewayReadiness::default(),
-        })
-    }
-
-    pub fn readiness(&self) -> GatewayReadiness {
-        self.readiness.clone()
-    }
-
-    /// Start the listener only after the global execution gate is enabled.
-    /// The current build intentionally returns before binding any socket.
-    pub async fn run(
-        self,
-        handler: Arc<dyn GatewayOperationHandler>,
-    ) -> Result<(), String> {
-        self.run_until_shutdown(handler, std::future::pending()).await
-    }
-
-    pub async fn run_until_shutdown<S>(
-        self,
-        handler: Arc<dyn GatewayOperationHandler>,
-        shutdown: S,
-    ) -> Result<(), String>
-    where
-        S: Future<Output = ()> + Send + 'static,
-    {
-        if !EXECUTION_ENABLED {
-            return Err("Trusted service gateway is disabled".to_string());
-        }
-        let parent = self
-            .socket_path
-            .parent()
-            .ok_or_else(|| "Gateway socket parent is invalid".to_string())?;
-        let parent_metadata = fs::symlink_metadata(parent)
-            .map_err(|_| "Gateway socket parent is unavailable".to_string())?;
-        if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
-            return Err("Gateway socket parent is not a real directory".to_string());
-        }
-        if fs::symlink_metadata(&self.socket_path).is_ok() {
-            return Err("Gateway socket path already exists".to_string());
-        }
-        let listener = UnixListener::bind(&self.socket_path)
-            .map_err(|_| "Gateway socket could not be bound".to_string())?;
-        let socket_metadata = fs::symlink_metadata(&self.socket_path)
-            .map_err(|_| "Gateway socket could not be inspected".to_string())?;
-        if socket_metadata.file_type().is_symlink() || !socket_metadata.file_type().is_socket() {
-            return Err("Gateway socket is not a Unix socket".to_string());
-        }
-        let _socket_cleanup = GatewaySocketCleanup {
-            path: self.socket_path.clone(),
-            device: socket_metadata.dev(),
-            inode: socket_metadata.ino(),
-            readiness: self.readiness.clone(),
-        };
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = socket_metadata.permissions();
-            permissions.set_mode(0o660);
-            fs::set_permissions(&self.socket_path, permissions)
-                .map_err(|_| "Gateway socket permissions could not be set".to_string())?;
-        }
-        let permits = Arc::new(Semaphore::new(MAX_ACTIVE_GATEWAY_CONNECTIONS));
-        let readiness = self.readiness.clone();
-        let mut tasks = JoinSet::new();
-        let mut shutdown = Box::pin(shutdown);
-        let result = loop {
-            tokio::select! {
-                _ = &mut shutdown => break Ok(()),
-                joined = tasks.join_next(), if !tasks.is_empty() => {
-                    if let Some(Err(_)) = joined {
-                        // Individual connection failures are isolated from the listener.
-                    }
-                }
-                accepted = listener.accept() => {
-                    let (stream, _) = accepted
-                        .map_err(|_| "Gateway socket accept failed".to_string())?;
-                    let Ok(permit) = permits.clone().try_acquire_owned() else {
-                        continue;
-                    };
-                    let binding = self.binding.clone();
-                    let peer_policy = self.peer_policy;
-                    let admission = self.admission.clone();
-                    let handler = handler.clone();
-                    let readiness = readiness.clone();
-                    tasks.spawn(async move {
-                        let _permit = permit;
-                        let _ = handle_unix_connection(
-                            stream,
-                            binding,
-                            peer_policy,
-                            admission,
-                            handler,
-                            readiness,
-                        )
-                        .await;
-                    });
-                }
-            }
-        };
-        tasks.abort_all();
-        while tasks.join_next().await.is_some() {}
-        drop(listener);
-        if result.is_ok() {
-            remove_owned_gateway_socket(
-                &self.socket_path,
-                socket_metadata.dev(),
-                socket_metadata.ino(),
-            )?;
-        }
-        result
-    }
-}
-
-#[cfg(unix)]
-async fn read_unix_frame(stream: &mut UnixStream, maximum_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut header = [0u8; GATEWAY_FRAME_LENGTH_BYTES];
-    stream
-        .read_exact(&mut header)
-        .await
-        .map_err(|_| "Gateway frame header could not be read".to_string())?;
-    let frame_len = u32::from_be_bytes(header) as usize;
-    if frame_len > maximum_bytes {
-        return Err("Gateway frame is too large".to_string());
-    }
-    let mut payload = vec![0u8; frame_len];
-    stream
-        .read_exact(&mut payload)
-        .await
-        .map_err(|_| "Gateway frame payload could not be read".to_string())?;
-    Ok(payload)
-}
-
 #[cfg(target_os = "linux")]
 fn unix_peer_credentials(stream: &UnixStream) -> Result<GatewayPeerCredentials, String> {
     use std::mem::size_of;
@@ -1004,49 +745,6 @@ fn unix_peer_credentials(stream: &UnixStream) -> Result<GatewayPeerCredentials, 
 #[cfg(not(target_os = "linux"))]
 fn unix_peer_credentials(_stream: &UnixStream) -> Result<GatewayPeerCredentials, String> {
     Err("Gateway peer credentials are unsupported on this platform".to_string())
-}
-
-#[cfg(unix)]
-async fn handle_unix_connection(
-    mut stream: UnixStream,
-    binding: GatewayActivationBinding,
-    peer_policy: GatewayPeerPolicy,
-    admission: GatewayAdmissionState,
-    handler: Arc<dyn GatewayOperationHandler>,
-    readiness: GatewayReadiness,
-) -> Result<(), String> {
-    let peer = unix_peer_credentials(&stream)?;
-    let hello = tokio::time::timeout(
-        MAX_REQUEST_DURATION,
-        read_unix_frame(&mut stream, MAX_REQUEST_BYTES),
-    )
-    .await
-    .map_err(|_| "Gateway hello timed out".to_string())??;
-    let mut session = GatewaySession::new(binding, peer_policy, admission);
-    session.accept_hello(&hello, peer)?;
-    let _readiness_lease = readiness.mark_ready();
-    loop {
-        let request = tokio::time::timeout(
-            MAX_REQUEST_DURATION,
-            read_unix_frame(&mut stream, MAX_REQUEST_BYTES),
-        )
-        .await
-        .map_err(|_| "Gateway request timed out".to_string())??;
-        let decoded = session.admit(&request, Instant::now())?;
-        let response = tokio::time::timeout(
-            MAX_REQUEST_DURATION,
-            handler.handle(decoded.database_request),
-        )
-        .await
-        .map_err(|_| "Gateway operation timed out".to_string())?
-        .map_err(|_| "Gateway operation failed".to_string())?;
-        let response_binding = session.response_binding(&decoded.request_id)?;
-        let frame = encode_bound_response_frame(&response_binding, &response)?;
-        stream
-            .write_all(&frame)
-            .await
-            .map_err(|_| "Gateway response could not be written".to_string())?;
-    }
 }
 
 pub const MAX_RESPONSE_BYTES: usize = 64 * 1024;
@@ -1282,10 +980,10 @@ mod tests {
         encode_response, encode_response_frame, validate_connection_hello,
         decode_bound_response_frame, encode_bound_response_frame, GatewayResponseBinding,
         GatewayActivationBinding, GatewayActivationState, GatewayAdmissionState,
-        GatewayConnectionHello, GatewayOperationBudget, GatewayOperationHandler, GatewayReadiness,
+        GatewayConnectionHello, GatewayOperationBudget,
         GatewayPeerCredentials, GatewayPeerPolicy,
         GatewayRateLimiter, GatewayReplayGuard, GatewayRequestAdmission, GatewayRequestEnvelope,
-        GatewaySession, GatewayStorageOperation, TrustedServiceUnixGateway,
+        GatewaySession, GatewayStorageOperation,
         GATEWAY_PROTOCOL_VERSION,
         MAX_OPERATIONS_PER_CONNECTION, MAX_REQUESTS_PER_ACTIVATION, MAX_RESPONSE_BYTES,
         MAX_TRACKED_ACTIVATIONS,
@@ -1293,8 +991,6 @@ mod tests {
     use crate::trusted_service_database::{
         DatabaseResponse, TrustedServiceDatabaseContract, MAX_REQUEST_BYTES,
     };
-    use std::future::Future;
-    use std::pin::Pin;
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
@@ -1304,19 +1000,6 @@ mod tests {
 
     fn binding() -> GatewayActivationBinding {
         GatewayActivationBinding::new(contract())
-    }
-
-    #[cfg(unix)]
-    struct NoopGatewayHandler;
-
-    #[cfg(unix)]
-    impl GatewayOperationHandler for NoopGatewayHandler {
-        fn handle<'a>(
-            &'a self,
-            _request: crate::trusted_service_database::DatabaseRequest,
-        ) -> Pin<Box<dyn Future<Output = Result<DatabaseResponse, String>> + Send + 'a>> {
-            Box::pin(async { Ok(DatabaseResponse::Written) })
-        }
     }
 
     #[test]
@@ -1378,33 +1061,6 @@ mod tests {
             .revoke_lease(&lease)
             .expect("revoke lease");
         assert!(session.admit(&encode_request(&request()).expect("request"), Instant::now()).is_err());
-    }
-
-    #[test]
-    fn gateway_readiness_requires_a_valid_hello() {
-        let readiness = GatewayReadiness::default();
-        assert!(!readiness.is_ready());
-        let first = readiness.mark_ready();
-        assert!(readiness.is_ready());
-        let second = readiness.mark_ready();
-        assert!(readiness.is_ready());
-        drop(first);
-        assert!(readiness.is_ready());
-        drop(second);
-        assert!(!readiness.is_ready());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn unix_gateway_never_binds_while_execution_is_disabled() {
-        let peer_policy = GatewayPeerPolicy::new(1000, 1000, 1).expect("peer policy");
-        let gateway = TrustedServiceUnixGateway::new(binding(), peer_policy)
-            .expect("disabled gateway configuration should validate");
-        let error = gateway
-            .run(Arc::new(NoopGatewayHandler))
-            .await
-            .expect_err("disabled gateway must not bind");
-        assert!(error.contains("disabled"));
     }
 
     #[test]

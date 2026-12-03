@@ -7,22 +7,51 @@ of screens. The platform supports reusable widgets, media, weather, news,
 traffic, calendars, scheduling, remote client management, and signed client
 updates.
 
-**Physical displays only:** virtual-display deployments are not supported.
+**Physical displays only:** up to four displays per client device; virtual-display deployments are not supported.
 
-## Current support status
+## Current status
 
-- **Validated server platform:** Debian 13 amd64
-- **Expected server platform:** Ubuntu Server amd64 with `apt` and `systemd`;
-  validate the selected Ubuntu release before production use
-- **Current stable server release:** [`v0.1.4`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.4)
-- **Nightly channel:** [`Nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly) — current `main` branch, automatically rebuilt, and explicitly untested
-- **Appliance ISO:** does not work as of now. It is amd64/UEFI work in
-  progress and is not included in releases until independent physical boot and
-  installation validation is complete
+- **Latest stable release:** [`v0.1.8`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.8)
+- **Current release candidate:** [`v0.1.12-rc.1`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.12-rc.1)
+  (prerelease; see [0.1.12 changes](#0112-release-candidate) below). The server
+  updater ignores prereleases, so installed servers stay on the stable channel.
+- **Nightly:** [`nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly),
+  rebuilt from `main`; untested, not for production
+- **Validated server platform:** Debian 13 amd64. Ubuntu Server amd64 with `apt`
+  and `systemd` is expected to work; validate it before production use.
+- **Appliance ISO:** not working yet (amd64/UEFI work in progress; not shipped in
+  releases)
+
+## 0.1.12 (release candidate)
+
+Weather, traffic and the RTSP camera now run as **first-party add-ons** on a
+slimmer core instead of inside the server. They ship inside the signed server
+update bundle (`addon-seed/`), signed with the first-party add-on release key
+that the server trusts out of the box, and are installed automatically on start.
+
+Breaking changes (full list and migration notes:
+[`docs/release-notes/2026-12-03-0.1.12-legacy-removal.md`](docs/release-notes/2026-12-03-0.1.12-legacy-removal.md)):
+
+- `/api/weather/*`, `/api/traffic/events`, `/api/traffic/map.png` and
+  `/camera-stream.mjpeg` answer **410 Gone** with the add-on route that
+  replaces them (`/api/addons/screentra.weather/public/…`,
+  `/api/addons/screentra.traffic/public/…`, the Camera add-on's media route).
+- `/weather.html` is gone; widget previews use `/addon-preview.html`.
+- Camera widgets no longer store a stream URL. On first start, existing RTSP
+  camera widgets are converted to Camera add-on cameras (the URL becomes a
+  secret, viewing is granted to the displays the layout is assigned to); a URL
+  that cannot be read is refused with a message in the editor.
+- The traffic environment-variable keys (`PENNDOT_RCRS_*`,
+  `TRAFFIC_511NY_API_KEY`, `GOOGLE_MAPS_STATIC_API_KEY`) still work.
+
+Design and phase history: [`docs/ADDON_REVAMP.md`](docs/ADDON_REVAMP.md).
 
 ## Repository layout
 
 - `src/` — Rust server
+- `addon-packages/` — first-party add-ons (weather, traffic, camera) and the
+  first-party add-on trust key
+- `addon-host/` — sandboxed add-on helper and launcher
 - `static/` — dashboard, previews, player pages, installers, and shared assets
 - `player-client/` — canonical Linux player-client scripts and installer source
 - `iso/` — appliance ISO build materials; see [`iso/README.md`](iso/README.md)
@@ -40,8 +69,8 @@ The release installer verifies the SHA-256 checksums for the server binary,
 static archive, and installer bundle before installing them.
 
 ```bash
-# Stable, validated release. Use RELEASE=nightly only for testing current main.
-RELEASE=v0.1.4
+# Stable, validated release. Use a release candidate or RELEASE=nightly only for testing.
+RELEASE=v0.1.8
 BASE="https://github.com/Sandvich21/screentra-cast/releases/download/$RELEASE"
 
 curl -fsSLo /tmp/screentra-cast-server-install.sh \
@@ -102,7 +131,7 @@ For a GitHub release that publishes `screentra-cast-player-client-bundle.tar.gz`
 download and verify the bundle before extracting it:
 
 ```bash
-RELEASE=v0.1.5-rc.3
+RELEASE=v0.1.8
 BASE="https://github.com/Sandvich21/screentra-cast/releases/download/$RELEASE"
 WORK_DIR=/tmp/screentra-cast-player-client
 mkdir -p "$WORK_DIR"
@@ -306,32 +335,26 @@ client/<entrypoint>.js
 The server verifies the detached Ed25519 signature against
 `/etc/screentra-cast/addon-signing.pub` (or the
 `SCREENTRA_CAST_ADDON_SIGNING_PUBKEY` override), validates the declared entrypoint
-SHA-256, and stores the package without executing it. The future client runtime
-boundary and activation gates are documented in
-`docs/addon-runtime-contract.md`; that document is design-only and does not
-authorize execution. The separate trusted server-container contract is
-`docs/trusted-server-addon-contract.md`; the future service boundary is specified
-in `docs/trusted-server-addon-gateway.md` and its disabled staging and validation
-rules are documented in `docs/trusted-server-addon-operations.md`, illustrated by
-`examples/addons/trusted-service/manifest.json`. The normal addon validator rejects
-that service kind. An administrator can separately stage a signed manifest through
-`POST /api/addons/trusted-service/stage`, supplying separately signed
-`manifest`, `signature`, and `image_signature` multipart fields. The manifest is
-checked with `/etc/screentra-cast/trusted-service-signing.pub`; `image_signature`
-covers the exact manifest `image_digest` and is checked with the separate
-`/etc/screentra-cast/trusted-service-image-signing.pub` key. Staging only stores
-inert metadata; staged records are admin-only at
-`GET /api/addons/trusted-service/staged` and can be removed with the matching
-`DELETE` route. The Phase 1 runtime boundary records explicit approval separately
-from staging: administrators can approve with
-`POST /api/addons/trusted-service/staged/{id}/approve`, inspect inert runtime
-records with `GET /api/addons/trusted-service/runtime`, and disable an approval
-with `POST /api/addons/trusted-service/runtime/{id}/disable`. Approval never
-starts a service; execution, credentials, database access, gateway access, and
-resource policy remain disabled. Successful stage, approval, disable, and
-removal operations are recorded in the audit log. The server does not expose a
-gateway, pull images, or start containers. A staged or approved manifest is not
-proof that a player has installed or activated the extension.
+SHA-256, and stores the package without executing it. Earlier design-only documents for client runtime boundaries and trusted
+server-container add-ons are archived in `docs/archive/`; they do not describe
+shipped behavior. The `/api/addons/trusted-service/*` routes remain only as
+admin-only compatibility shims (list routes return empty results; stage, approve
+and disable return `410 Gone` with a "not available" message). The server does not
+expose a gateway, pull images, or start containers. See `docs/ADDON_REVAMP.md`
+for the add-on revamp plan and what was removed.
+
+### First-party add-ons and release pins
+
+Weather, traffic and the RTSP camera are first-party add-ons (`screentra.weather`,
+`screentra.traffic`, `screentra.camera`). They are **bundled with the core release
+and pinned to it**: each release's signed update bundle contains exactly one
+version of each in `addon-seed/`, and the server seeds them on start (an
+administrator's later disable or removal is kept). Packages are signed with the
+first-party add-on release key in
+[`addon-packages/first-party-trust.json`](addon-packages/first-party-trust.json),
+which is compiled into the server; a key in the server's own
+`/etc/screentra-cast/addon-trust.d/trust.json` with the same id takes precedence.
+Third-party add-ons continue to use the signed-package path above.
 
 ## Player client installation and LAN adoption
 
@@ -365,6 +388,10 @@ SCREENTRA_SERVER_URL=https://server.example:3000 \
   sudo bash payload/install/player-client.sh
 ```
 
+First-party add-on packages are packed and signed by the release workflow with
+the GitHub Actions secret `SCREENTRA_CAST_ADDON_SIGNING_KEY`; the build fails
+unless every package verifies against the built-in first-party key.
+
 The release workflow signs client installers with the separate GitHub Actions
 secret `SCREENTRA_CAST_CLIENT_UPDATE_SIGNING_KEY`; it must match the pinned
 client public key already provisioned on existing clients.
@@ -375,7 +402,8 @@ media through a separate backed-up migration procedure.
 
 ## Project status
 
-The `main` branch contains the current Screentra Cast source and the published
-`v0.1.4` server installation path. Debian 13 amd64 is the validated platform;
-Ubuntu Server amd64 and the appliance ISO require additional independent
-validation before production rollout.
+`main` carries the 0.1.10 line; the 0.1.12 add-on revamp is on
+`release/0.1.12-rc` as release candidate `v0.1.12-rc.1`. The latest stable
+server release is `v0.1.8`. Debian 13 amd64 is the validated platform; Ubuntu
+Server amd64 and the appliance ISO need independent validation before
+production rollout. Security reports: see [`SECURITY.md`](SECURITY.md).

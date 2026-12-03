@@ -192,6 +192,14 @@ class PlayerClientAuditTests(unittest.TestCase):
         source = (ROOT / 'player-client/static/screentra-cast-kiosk@.service').read_text()
         self.assertIn('SuccessExitStatus=143 SIGTERM', source)
 
+    def test_system_actor_can_restart_kiosk_after_power_transition(self):
+        source = (ROOT / 'player-client/install/player-client.sh').read_text()
+        start = source.index('SYSTEM_ACTOR_UNIT=')
+        end = source.index('\nEOF_SYSTEM_ACTOR\n', start)
+        block = source[start:end]
+        self.assertIn('NoNewPrivileges=no', block)
+        self.assertIn('sudo', (ROOT / 'player-client/scripts/screentra-player-actor.py').read_text())
+
     def test_layout_change_marker_is_written_before_kiosk_restart(self):
         source = (ROOT / 'player-client/scripts/screentra-player-heartbeat.py').read_text()
         marker = source.index("if cfg and current_layout_id and current_layout_id != previous_layout_id:")
@@ -281,11 +289,13 @@ class PlayerClientAuditTests(unittest.TestCase):
         self.assertNotIn('await r.json()', source)
         self.assertNotIn('await r.text()', source)
 
-    def test_weather_browser_reads_are_bounded(self):
-        source = (ROOT / 'static/js/weather.js').read_text()
-        self.assertIn('readWeatherJsonBounded', source)
-        self.assertIn('reader.cancel()', source)
+    def test_weather_frame_has_no_network_reads(self):
+        # Phase 3: the classic weather templates run in the screentra.weather add-on's sandboxed frame,
+        # which has no network at all; its data comes from the host shell.
+        source = (ROOT / 'addon-packages/screentra-weather/package/web/classic.js').read_text()
+        self.assertNotIn('fetch(`', source)
         self.assertNotIn('response.json()', source)
+        self.assertIn('ScreentraWidget.getData', source)
 
     def test_calendar_browser_reads_are_bounded(self):
         source = (ROOT / 'static/js/calendar.js').read_text()

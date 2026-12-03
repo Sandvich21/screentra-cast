@@ -91,12 +91,22 @@ class ServerSecurityAuditTests(unittest.TestCase):
         source = (ROOT / 'src/api.rs').read_text(encoding='utf-8')
         for marker, end_marker, forbidden in (
             ('async fn github_update_check_handler(', 'async fn github_update_settings_handler(', ('map_err(|error| (StatusCode::BAD_GATEWAY, error))',)),
-            ('async fn weather_location_lookup(', 'fn weather_code_from_nws(', ('Location lookup failed: {}', 'map_err(|e| (StatusCode::BAD_GATEWAY, e))', 'Location lookup returned {}')),
         ):
             start = source.index(marker)
             end = source.index(end_marker, start + len(marker))
             for needle in forbidden:
                 self.assertNotIn(needle, source[start:end], marker)
+
+        # Phase 6 (0.1.12): the weather/traffic compatibility routes were removed; the routes answer a fixed 410
+        # (no upstream or runtime detail) and the shim modules are gone.
+        self.assertFalse((ROOT / 'src/weather_compat.rs').exists())
+        self.assertFalse((ROOT / 'src/traffic_compat.rs').exists())
+        api = (ROOT / 'src/api.rs').read_text(encoding='utf-8')
+        start = api.index('async fn legacy_route_gone(')
+        block = api[start:api.index('\n}\n', start)]
+        for needle in ('e.message', 'error.to_string()', 'map_err'):
+            self.assertNotIn(needle, block, needle)
+        self.assertNotIn('weather_location_lookup', (ROOT / 'src/api.rs').read_text(encoding='utf-8'))
 
     def test_remaining_internal_error_details_are_opaque(self):
         source = (ROOT / 'src/api.rs').read_text(encoding='utf-8')
