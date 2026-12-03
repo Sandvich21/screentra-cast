@@ -278,7 +278,8 @@ impl ActiveAddon {
     }
 
     /// What `/api/addons/{id}/public` shows an anonymous caller: `None` unless the package is signed by a
-    /// first-party key (live trust) and declares a public provider channel; only public channels are listed.
+    /// first-party key (live trust) and declares a public provider channel (or is a channel-less widget add-on,
+    /// Phase 5); only public channels are listed.
     pub fn public_descriptor(&self) -> Option<serde_json::Value> {
         if self.signer_tier != crate::addon_pkg::trust::Tier::FirstParty {
             return None;
@@ -288,7 +289,11 @@ impl ActiveAddon {
             .as_array()
             .map(|a| a.iter().filter(|c| c["public"] == true).cloned().collect())
             .unwrap_or_default();
-        if public.is_empty() {
+        // A first-party add-on that declares no channels at all but ships a widget (the camera add-on: its data
+        // arrives through the media route, not a provider) is still mountable by a player; add-ons whose channels
+        // are all non-public stay hidden.
+        let widget_only = self.channels.is_empty() && d["components"].as_array().is_some_and(|c| !c.is_empty());
+        if public.is_empty() && !widget_only {
             return None;
         }
         d["channels"] = serde_json::Value::Array(public);

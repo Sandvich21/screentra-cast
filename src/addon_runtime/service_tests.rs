@@ -658,6 +658,46 @@ mod camera_relay {
         }
     }
 
+    /// The player mounts a widget through `/api/addons/{id}/public`.  The camera add-on has a widget but no
+    /// channels: the descriptor must exist for the first-party signed package (regression: it answered 404 and
+    /// the player slot stayed blank), still not for a local-key copy, and an add-on whose only channels are
+    /// private stays hidden.
+    #[test]
+    fn channel_less_first_party_widget_has_a_public_descriptor() {
+        let key = key();
+        let widget_manifest = |id: &str, channels: bool| -> PackageManifest {
+            let mut caps = vec![json!({ "kind": "service_runtime", "services": [{ "component": "relay", "memory_mb": 256, "pids": 32 }] })];
+            if channels {
+                caps.push(json!({ "kind": "network_egress", "channels": [{ "name": "ch", "url": "https://example.com/x", "params": {}, "content_types": ["application/json"], "cache_s": 1, "min_interval_s": 0, "max_bytes": 1000, "redirects": "none" }] }));
+            }
+            serde_json::from_value(json!({
+                "schema_version": 2, "id": id, "name": "Cam", "version": "1.0.0",
+                "components": [{ "type": "service", "id": "relay", "exec": ["bin/svc.py", "ok", "m"] }, { "type": "widget", "id": "view", "entry": "web/index.html" }],
+                "capabilities": caps
+            })).unwrap()
+        };
+        let files = BTreeMap::from([("bin/svc.py".to_string(), SCRIPT.as_bytes().to_vec()), ("web/index.html".to_string(), b"<html></html>".to_vec())]);
+        let check = |tier: Tier, id: &str, channels: bool| -> Option<Value> {
+            let trust = Arc::new(store_with(vec![trust_key(&key, tier, &["screentra", "acme"])]));
+            let store = TestStore::new("pubdesc");
+            let bytes = build_signed_package(widget_manifest(id, channels), &files, &key, signed_at()).unwrap();
+            let seeded = tier == Tier::FirstParty;
+            let opts = InstallOptions { server_version: SERVER, now: now(), allowed_tiers: &Tier::ALL, allow_downgrade: false, source: if seeded { "seed" } else { "upload" }, seed: seeded };
+            store.install(&raw(&bytes), &trust, &opts).map_err(|f| f.error).unwrap();
+            if !seeded {
+                store.set_enabled(id, true, now()).map_err(|f| f.error).unwrap();
+            }
+            let loader = AddonLoader::new(PackageStore::new(store.root().to_path_buf()), Arc::new(StaticTrust(trust)));
+            loader.load_active(id, now()).unwrap().public_descriptor()
+        };
+        let d = check(Tier::FirstParty, "screentra.camera", false).expect("first-party widget add-on without channels");
+        assert_eq!(d["components"][0]["id"], "view");
+        assert_eq!(d["channels"].as_array().unwrap().len(), 0);
+        assert_eq!(d["public"], true);
+        assert!(check(Tier::Local, "acme.camera", false).is_none(), "local-key copy is never public");
+        assert!(check(Tier::FirstParty, "screentra.other", true).is_none(), "private channels only: still hidden");
+    }
+
     fn free_port() -> u16 {
         TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
     }
