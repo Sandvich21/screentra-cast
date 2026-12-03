@@ -510,3 +510,75 @@ fallback) if unrelated processes share the cgroup or memory+pids are not delegat
 6. Defaults (256 MB / 64 pids / backoff 1 s→60 s / silence watchdog) are guesses to tune with a real camera pipeline.
 7. The supervisor reconciles every ~10 s, so a newly approved service starts within about that interval.
 8. Hardware access (GPU/V4L2) is not exposed to components; it needs explicit `addon_capabilities` plumbing.
+
+## Phase 3 (branch `addon-revamp/phase3`): Weather becomes a bundled first-party add-on
+
+Weather was cut over directly (no shadow mode). The core no longer contains NWS/Nominatim code or weather
+renderers. `/api/weather/*` and `/weather.html` remain as **compatibility shims for two releases** (0.1.10,
+0.1.11), and are removed in 0.1.12.
+
+### What moved
+| Was (core) | Now |
+|---|---|
+| `api.rs` NWS forecast + text helpers + Nominatim lookup (~445 lines, 6 tests) | `addon-packages/screentra-weather/provider` (Rust → WASM, provider `nws`) |
+| `static/js/weather.js` (classic templates), player.js weather renderers/loaders, `weather.html` iframe | widget `forecast` frame: `classic.js`, `template-sdk.js` (the core template engine, as an SDK inside the add-on), Meteocons |
+| in-process weather cache (300 s, stale ≤1 h) | gateway caches: `forecast` 300 s, `lookup` 600 s; egress `nws_points` 3600 s, the rest 300 s |
+
+### Runtime additions (used by weather, generic)
+* `limits.fuel` per provider component (1M–200M; helper hard cap 500M).
+* **Public provider channels** (`"public": true` on `widget_provide`): served on `/api/addons/{id}/public` and
+  `/api/addons/{id}/public/{channel}` without a session, **only** while the signer's live trust tier is
+  `first_party`. Anything else (another tier, a non-public channel, `events_publish` channels) gets the same 404
+  as an unknown channel. The descriptor lists public channels only, without hosts or approval state.
+* Soft errors: a provider answer of exactly `{"$error": code}` is not cached. The gateway serves its stale copy if
+  it has one, otherwise 502 `provider_unavailable`. A *stale* egress answer counts as an upstream failure for the
+  weather provider (the core never reused raw upstream documents).
+* `application/*+json` (NWS `geo+json`) is parsed as JSON.
+* Defaults: widgets, providers and seeding are **on** unless the env flag is `0/false/no/off`. Services stay
+  opt-in, and the `cfg(test)` binary keeps everything opt-in.
+* Seeding a first-party package pre-approves `providers` and audits it as `addon.approval.grant` with
+  `actor=seed`. Admins can still revoke it.
+
+### Compatibility shims (remove in 0.1.12)
+* `GET /api/weather/forecast` and `/api/weather/lookup` (`src/weather_compat.rs`): the old validation messages,
+  4-decimal coordinates and `weather_meta` shape (stale responses get `stale: true` and the old `stale_reason`),
+  and the old error statuses and messages. If the add-on is missing, disabled or unapproved: 503 "Weather add-on
+  is not installed, enabled or approved".
+* `/weather.html?lat=…&lon=…&template=…` mounts the add-on frame (`static/js/weather-shim.js` maps the old
+  query parameters to props). Calendar `incweather` and the editor still use these routes.
+* Data: zero-copy. Weather configuration lives in widget props (layouts, presets, `custom_icons` from
+  `widget_preset_assets`) and is handed to the frame unchanged (only the core's private `_weather*` runtime keys
+  are dropped). Nothing is copied, rewritten or deleted. The v1 `weather-widget-standard-us-ca` record (template
+  registrations) is left in place. The v2 runtime has no per-add-on settings store yet. If one is added, a copy
+  migration goes there.
+
+### Player
+`buildWidgetHTML` renders a weather widget as an add-on slot. A MutationObserver mounts it through
+`ScreentraAddonWidgetHost.mountPublicWidget`, which uses the public descriptor and data routes, reads are
+bounded, and the frame has no network access. Players need no session for first-party weather.
+
+### Parity evidence
+* Rust e2e (gateway → real helper → the add-on's wasm, mock DNS/transport) reproduces the **unchanged** pre-Phase-3
+  golden `tests/golden/weather_forecast_nws.json`: fresh, cached, stale, 502 and validation, with the exact
+  4 upstream URLs.
+* The provider's native tests reproduce the core NWS text-helper golden.
+* Frame vs old renderers: 11 template + 4 classic cases are byte-identical (`tests/weather-addon-frame.integration.js`).
+* Live HTTP on the test instance, old core binary vs new (7 cities including a non-US 502, 5 lookups, 4 validation
+  cases): 16/16 identical (`fetched_at` masked).
+
+### Known differences
+`fetched_at` has whole seconds. The upstream User-Agent is `ScreentraCast-AddonHost/1`. There is a rate limit of
+120 req/min per add-on. NWS alerts whose parsed payload is over 256 KiB are dropped (the forecast still works).
+The lookup transport failure message is now "Location lookup unavailable". A lookup can now serve a stale copy.
+JSON with duplicate keys fails the provider's typed parse. The classic templates keep the old °F-as-°C bug on
+purpose (parity). Weather variables inside *non-weather* templates now render empty.
+
+### Still in core (follow-ups)
+* The editor's weather previews and location search (`app.js`/`editor.js`), which use the shims.
+* The calendar `include_weather` path.
+* The Python player-client renderer.
+* Core `weather-icons.js`/Meteocons copies, used by the editor.
+
+### Release
+See `addon-packages/screentra-weather/README.md`. The package must be signed with the first-party release key
+on the release machine. Test instances use a separate test first-party key.
