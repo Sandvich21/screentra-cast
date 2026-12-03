@@ -30,7 +30,9 @@ use wasmi::{
 };
 
 pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
-pub const MAX_HOST_REQUEST_BYTES: usize = 8 * 1024;
+/// One host op (`fetch`, `publish`, `log`).  Phase 4: 64 KiB so a fetch batch (≤64 items, each with up to 512-char
+/// string parameters) fits; was 8 KiB, which a 64-item 511PA tooltip batch could exceed (`bad_pointer`).
+pub const MAX_HOST_REQUEST_BYTES: usize = 64 * 1024;
 pub const MAX_LOG_BYTES: usize = 512;
 pub const MAX_MODULE_BYTES: usize = 4 * 1024 * 1024;
 
