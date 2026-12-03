@@ -10,6 +10,7 @@ const widgetSrc = fs.readFileSync(path.join(web, 'widget.js'), 'utf8');
 const html = fs.readFileSync(path.join(web, 'index.html'), 'utf8');
 assert(!/<script(?![^>]*\bsrc=)[^>]*>/i.test(html) && !/\son\w+\s*=/i.test(html), 'no inline script / handlers');
 assert.deepStrictEqual([...html.matchAll(/<script src="([^"]+)"/g)].map((m) => m[1]), ['sdk.js', 'widget.js']);
+assert(/#cam\[hidden\][^}]*display:\s*none/.test(fs.readFileSync(path.join(web, 'frame.css'), 'utf8')), 'hidden <img> must stay hidden (an author display rule overrides the attribute)');
 for (const f of ['widget.js', 'sdk.js']) {
   const s = fs.readFileSync(path.join(web, f), 'utf8');
   assert(!/\bfetch\s*\(|XMLHttpRequest|localStorage|\beval\b|new Function|innerHTML/.test(s), f + ' reaches nothing but the bridge');
@@ -20,12 +21,13 @@ function run(props, mediaUrl) {
   const msg = { hidden: false, textContent: '' };
   const timers = [];
   let initCb, propsCb;
-  const W = { onInit(cb) { initCb = cb; }, onProps(cb) { propsCb = cb; }, onVisibility() {}, mediaUrl };
+  let started = 0;
+  const W = { start() { started++; }, onInit(cb) { initCb = cb; }, onProps(cb) { propsCb = cb; }, onVisibility() {}, mediaUrl };
   const ctx = { window: null, ScreentraWidget: W, Date, Math, Number, String, isFinite, Promise, clearTimeout() {}, setTimeout(fn, ms) { timers.push({ fn, ms }); return timers.length; },
     document: { getElementById: (id) => (id === 'cam' ? img : id === 'msg' ? msg : null) } };
   ctx.window = ctx; vm.createContext(ctx); vm.runInContext(widgetSrc, ctx);
   initCb({ props });
-  return { img, msg, timers, propsCb, tick: () => new Promise((r) => setImmediate(r)) };
+  return { started: () => started, img, msg, timers, propsCb, tick: () => new Promise((r) => setImmediate(r)) };
 }
 const T = (id) => ({ url: `/api/addons/screentra.camera/media/${id}?ticket=T`, snapshot_url: `/api/addons/screentra.camera/media/${id}?ticket=T&snapshot=1`, expires_in: 300 });
 
@@ -34,6 +36,7 @@ const T = (id) => ({ url: `/api/addons/screentra.camera/media/${id}?ticket=T`, s
   const asked = [];
   let r = run({ camera: 'front', fit: 'contain' }, (c) => { asked.push(c); return Promise.resolve(T(c)); });
   await r.tick();
+  assert.strictEqual(r.started(), 1, 'the frame calls ScreentraWidget.start() (the SDK sends ready/heartbeats only then)');
   assert.deepStrictEqual(asked, ['front']);
   assert.strictEqual(r.img.src, '/api/addons/screentra.camera/media/front?ticket=T');
   assert.strictEqual(r.img.className, 'fit-contain');

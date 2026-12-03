@@ -41,5 +41,8 @@
 
   W.onInit(function (init) { props = init.props || {}; connect(); });
   W.onProps(function (p) { props = p || {}; connect(); });
+  // The SDK only reports `ready` (and starts heartbeating) once the widget calls start(): without it the host's
+  // watchdog reloads the frame forever and nothing is shown.
   W.onVisibility(function (visible) { if (!visible) { gen++; if (timer) clearTimeout(timer); img.removeAttribute('src'); } else connect(); });
+  W.start();
 })();
