@@ -156,7 +156,7 @@ fn main() {
             Some("call") => {
                 let (Some(p), Some(id)) = (provider.as_mut(), msg["id"].as_u64()) else { std::process::exit(4) };
                 let reply = match p.call(id, &msg["request"]) {
-                    Ok((response, fuel_used)) => json!({ "type": "result", "id": id, "ok": true, "response": response, "fuel_used": fuel_used }),
+                    Ok((response, fuel_used)) => json!({ "type": "result", "id": id, "ok": true, "response": response, "fuel_used": fuel_used, "memory_bytes": p.memory_bytes() }),
                     Err(e) => json!({ "type": "result", "id": id, "ok": false, "code": e.code, "message": e.message }),
                 };
                 if write_json(&mut output, &reply).is_err() {

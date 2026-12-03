@@ -315,8 +315,8 @@ fn classify(error: Error) -> ProviderError {
     ProviderError::new(code, message)
 }
 
-#[cfg(test)]
 impl Provider {
+    /// Current linear-memory size (it only grows, so after a call this is the peak); reported per call.
     pub fn memory_bytes(&self) -> usize {
         self.memory.data(&self.store).len()
     }

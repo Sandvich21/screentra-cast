@@ -165,6 +165,8 @@ impl ProviderFailure {
 pub struct ProviderOutput {
     pub response: Value,
     pub fuel_used: u64,
+    /// Linear memory after the call (= peak; 0 from a helper older than Phase 4).
+    pub memory_bytes: u64,
 }
 
 struct Helper {
@@ -550,7 +552,7 @@ impl ProviderHost {
                 }
                 Some("result") if m["id"].as_u64() == Some(id) => {
                     if m["ok"] == true {
-                        return Ok(ProviderOutput { response: m["response"].clone(), fuel_used: m["fuel_used"].as_u64().unwrap_or(0) });
+                        return Ok(ProviderOutput { response: m["response"].clone(), fuel_used: m["fuel_used"].as_u64().unwrap_or(0), memory_bytes: m["memory_bytes"].as_u64().unwrap_or(0) });
                     }
                     let code = match m["code"].as_str().unwrap_or("") {
                         "out_of_fuel" => "out_of_fuel",

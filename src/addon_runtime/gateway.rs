@@ -416,7 +416,14 @@ impl Gateway {
             .call(&key, &module.bytes, request, |op, req| async move { self.provider_host_op(addon, &op, &req, now, mono).await })
             .await;
         let out = match out {
-            Ok(o) => o,
+            Ok(o) => {
+                // Phase 4: resource use per call (debug), and a warning when a call nears its fuel budget.
+                log::debug!("addon {} channel {}: provider fuel_used={} memory_kib={}", addon.id, channel.name, o.fuel_used, o.memory_bytes / 1024);
+                if key.fuel.is_some_and(|f| o.fuel_used > f / 4 * 3) {
+                    log::warn!("addon {} channel {}: provider used {} of its {} fuel", addon.id, channel.name, o.fuel_used, key.fuel.unwrap_or(0));
+                }
+                o
+            }
             Err(failure) => {
                 log::warn!("addon {} channel {}: provider failed: {}", addon.id, channel.name, failure.code);
                 return stale_response(failure.to_runtime());

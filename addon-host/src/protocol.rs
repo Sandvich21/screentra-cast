@@ -15,7 +15,7 @@
 //! * `host`    `{id, call, op:"fetch"|"publish", request}` — the provider asked the host for something;
 //!             the helper blocks until the matching `host_result`
 //! * `log`     `{level, msg}`
-//! * `result`  `{id, ok:true, response, fuel_used}` | `{id, ok:false, code, message, fuel_used}`
+//! * `result`  `{id, ok:true, response, fuel_used, memory_bytes}` (memory_bytes: Phase 4, linear memory after the call) | `{id, ok:false, code, message, fuel_used}`
 //!
 //! server → helper
 //! * `load`        `{limits{memory_bytes, fuel, max_fetches, max_publishes, response_bytes, stack_bytes}}` + BIN frame
