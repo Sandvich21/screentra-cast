@@ -77,7 +77,7 @@ function mount(opts) {
   const events = []; const fetched = [];
   const fetchJson = opts.fetchJson || ((url) => { fetched.push(url); return Promise.resolve({ status: 200, json: { payload: { n: fetched.length }, stale: false, at: 'x' } }); });
   const m = Host.mountWidget(dom.container, opts.descriptor || descriptor(), 'main', opts.options || {}, {
-    document: dom.doc, window: dom.win, now: clock.now, timers: clock, fetchJson, onEvent: (n, d) => events.push([n, d])
+    document: dom.doc, window: dom.win, now: clock.now, timers: clock, fetchJson, onEvent: (n, d) => events.push([n, d]), mediaTicket: opts.mediaTicket
   });
   const frame = dom.frames[dom.frames.length - 1];
   const send = (data, ev) => dom.win.deliver(Object.assign({ source: frame.contentWindow, origin: 'null', data }, ev));
@@ -437,6 +437,34 @@ const types = (frame) => frame.posted.map((p) => p.m.type);
     w.send(msg('storage.get', { key: KEY }, 's3'));
     const wres = w.frame.posted.map((p) => p.m).find((m) => m.type === 'storage.result' && m.id === 's3');
     assert.strictEqual(wres.payload.value, null, 'the legacy alias belongs to screentra.traffic only');
+  }
+
+  // ---- Phase 5: camera media URLs (only screentra.camera, only through the host's ticket function) -----------
+  {
+    const C = 'screentra.camera';
+    const asked = [];
+    const mediaTicket = (addon, stream) => { asked.push([addon, stream]); return Promise.resolve(stream === 'front' ? { url: `/api/addons/${C}/media/front?ticket=T`, snapshot_url: `/api/addons/${C}/media/front?ticket=T&snapshot=1`, expires_in: 300, secret: 'never-forwarded' } : { code: 'forbidden' }); };
+    const t = mount({ descriptor: descriptor({ id: C, components: [{ id: 'main', frame_url: `/addon-assets/${C}/${DIGEST}/web/index.html` }] }), options: { public: true }, mediaTicket });
+    t.send(msg('ready'));
+    t.send(msg('media.url', { stream: 'front' }, 'm1'));
+    await tick(); await tick();
+    const ok = t.frame.posted.map((p) => p.m).find((m) => m.id === 'm1');
+    assert.strictEqual(ok.type, 'media.result');
+    assert.deepStrictEqual(ok.payload, { url: `/api/addons/${C}/media/front?ticket=T`, snapshot_url: `/api/addons/${C}/media/front?ticket=T&snapshot=1`, expires_in: 300 }, 'only the URL fields are forwarded');
+    t.send(msg('media.url', { stream: 'back' }, 'm2'));
+    t.send(msg('media.url', { stream: '../x' }, 'm3'));
+    t.send(msg('media.url', { stream: 5 }, 'm4'));
+    await tick(); await tick();
+    const posted = t.frame.posted.map((p) => p.m);
+    for (const id of ['m2', 'm3', 'm4']) assert.strictEqual(posted.find((m) => m.id === id).type, 'media.error', id);
+    assert.deepStrictEqual(asked, [[C, 'front'], [C, 'back']], 'bad stream names never reach the ticket function');
+    // Any other add-on gets no media, even in a player that has the ticket function.
+    const other = mount({ options: { public: true }, mediaTicket });
+    other.send(msg('ready'));
+    other.send(msg('media.url', { stream: 'front' }, 'o1'));
+    await tick();
+    assert.strictEqual(other.frame.posted.map((p) => p.m).find((m) => m.id === 'o1').type, 'media.error');
+    assert.strictEqual(asked.length, 2);
   }
 
   // ---- static files: valid JS, no inline scripts, no network primitives in the host ------------------

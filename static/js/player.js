@@ -820,6 +820,16 @@ var ripleyAddonSlots = (function() {
       }, function() { return { status: r.status, json: null }; });
     });
   }
+  // Phase 5: camera media tickets.  The page holds the player capability; the frame only gets the ticket URL.
+  function mediaTicket(addonId, stream) {
+    if (!PLAYER_CLIENT_ID || !PLAYER_CAPABILITY) return Promise.resolve({ code: 'unavailable' });
+    var url = '/api/addons/' + encodeURIComponent(addonId) + '/media/' + encodeURIComponent(stream) + '/ticket?client_id=' + encodeURIComponent(PLAYER_CLIENT_ID);
+    return window.fetch(url, { cache: 'no-store', credentials: 'omit', headers: { 'X-SCREENTRA-PLAYER-CAPABILITY': PLAYER_CAPABILITY } }).then(function(r) {
+      if (r.status === 403) return { code: 'forbidden' };
+      if (r.status !== 200) return { code: 'unavailable' };
+      return r.json();
+    });
+  }
   function sweep() {
     mounted = mounted.filter(function(m) {
       if (m.node.isConnected) return true;
@@ -838,7 +848,7 @@ var ripleyAddonSlots = (function() {
       var entry = { node: node, key: key, handle: null };
       mounted.push(entry);
       Host.mountPublicWidget(node, node.getAttribute('data-addon-id'), node.getAttribute('data-addon-component'),
-        { props: slotProps[key] || {}, size: { w: node.clientWidth, h: node.clientHeight } }, { fetchJson: fetchJson })
+        { props: slotProps[key] || {}, size: { w: node.clientWidth, h: node.clientHeight } }, { fetchJson: fetchJson, mediaTicket: mediaTicket })
         .then(function(handle) {
           if (!node.isConnected) { handle.destroy('removed'); return; }
           entry.handle = handle;
@@ -903,6 +913,10 @@ function buildWidgetHTML(w) {
     } else if (w.widget_type === 'keyboard') {
       html += buildInteractiveKeyboardHTML(w);
     }
+  } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
+    // Phase 5: a camera of the screentra.camera add-on (legacy rtsp-stream widgets keep /camera-stream.mjpeg,
+    // which the server now serves through the add-on too).
+    html += ripleyAddonSlots.slotHTML('screentra.camera', 'view', Object.assign(ripleyAddonSlots.props(p, 'camera'), { camera: p.addon_camera }));
   } else if (w.widget_type === 'weather') {
     // Phase 3: weather is the bundled first-party add-on screentra.weather.  Its sandboxed frame renders both
     // presets (template_elements) and the classic templates and reads its own data channel.

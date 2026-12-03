@@ -47,7 +47,7 @@
     maxStorageKeys: 16,               // Phase 4: per-display storage of first-party public widgets
     maxStorageValueChars: 12 * 1024
   };
-  var WIDGET_TYPES = { 'ready': 1, 'heartbeat': 1, 'data.get': 1, 'data.subscribe': 1, 'data.unsubscribe': 1, 'resize': 1, 'log': 1, 'storage.get': 1, 'storage.set': 1 };
+  var WIDGET_TYPES = { 'ready': 1, 'heartbeat': 1, 'data.get': 1, 'data.subscribe': 1, 'data.unsubscribe': 1, 'resize': 1, 'log': 1, 'storage.get': 1, 'storage.set': 1, 'media.url': 1 };
   var ENVELOPE_KEYS = { v: 1, type: 1, id: 1, payload: 1 };
   var ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
   var NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
@@ -261,6 +261,16 @@
           if (typeof data.id !== 'string') { strike(1, 'missing id'); return false; }
           dataRequest(data.id, payload, type === 'data.subscribe');
           return true;
+        case 'media.url':
+          // Phase 5: only a host that wired `opts.mediaUrl` (the camera add-on in a player) answers; the URL is a
+          // ticket bound to this client and camera, so the frame never holds the capability or a credential.
+          var stream = typeof payload.stream === 'string' && /^[a-z0-9][a-z0-9-]{0,39}$/.test(payload.stream) ? payload.stream : '';
+          if (!opts.mediaUrl || !stream) { send('media.error', data.id, { code: 'unavailable' }); break; }
+          Promise.resolve(opts.mediaUrl(stream)).then(function (r) {
+            if (r && typeof r.url === 'string') send('media.result', data.id, { url: r.url, snapshot_url: r.snapshot_url, expires_in: r.expires_in });
+            else send('media.error', data.id, { code: (r && r.code) || 'unavailable' });
+          }, function () { send('media.error', data.id, { code: 'unavailable' }); });
+          break;
         case 'storage.get':
           if (typeof data.id !== 'string' || !payload || typeof payload.key !== 'string' || !STORAGE_KEY_RE.test(payload.key)) { strike(1, 'bad storage request'); return false; }
           send('storage.result', data.id, { key: payload.key, value: opts.storage ? opts.storage.get(payload.key) : null });
@@ -425,7 +435,8 @@
           emit('init', { component: componentId });   // `init` is host -> widget (never a widget message): report that it was sent
         },
         onKill: function (reason) { destroy(reason, 'Widget unavailable'); },
-        storage: options.public ? displayStorage(win, descriptor.id) : null
+        storage: options.public ? displayStorage(win, descriptor.id) : null,
+        mediaUrl: descriptor.id === 'screentra.camera' && deps.mediaTicket ? function (stream) { return deps.mediaTicket(descriptor.id, stream); } : null
       });
       bridge = nextBridge;
       iframe = doc.createElement('iframe');
