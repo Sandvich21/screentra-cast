@@ -42,6 +42,8 @@ pub struct Limits {
     pub max_publishes: u32,
     pub max_logs: u32,
     pub response_bytes: usize,
+    /// Cap for one host answer (fetch/publish result) written into guest memory.
+    pub answer_bytes: usize,
     pub stack_bytes: usize,
 }
 
@@ -54,6 +56,7 @@ impl Default for Limits {
             max_publishes: 4,
             max_logs: 16,
             response_bytes: 256 * 1024,
+            answer_bytes: 256 * 1024,
             stack_bytes: 256 * 1024,
         }
     }
@@ -193,7 +196,7 @@ impl Provider {
             fetches_left: 0,
             publishes_left: 0,
             logs_left: 0,
-            max_response: limits.response_bytes,
+            max_response: limits.answer_bytes,
         };
         let mut store = Store::new(&engine, host);
         store.limiter(|h| &mut h.limits);

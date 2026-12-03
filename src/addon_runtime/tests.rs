@@ -59,6 +59,7 @@ struct Seen {
     url: String,
     ip: IpAddr,
     headers: Vec<(String, String)>,
+    post_json: Option<String>,
 }
 
 #[derive(Default)]
@@ -88,7 +89,7 @@ impl MockTransport {
 impl Transport for MockTransport {
     fn get<'a>(&'a self, request: &'a PinnedRequest<'a>) -> BoxFut<'a, Result<RawResponse, FetchError>> {
         Box::pin(async move {
-            self.seen.lock().unwrap().push(Seen { url: request.url.to_string(), ip: request.ip, headers: request.headers.to_vec() });
+            self.seen.lock().unwrap().push(Seen { url: request.url.to_string(), ip: request.ip, headers: request.headers.to_vec(), post_json: request.post_json.map(str::to_string) });
             self.script.lock().unwrap().pop_front().unwrap_or(Err(FetchError::Connect))
         })
     }
@@ -528,7 +529,7 @@ fn ip_policy_rejects_every_non_public_range_and_embedded_private_addresses() {
 fn plan(url: &str, redirects: Redirects) -> FetchPlan {
     FetchPlan {
         url: url.to_string(), host: HOST.to_string(), port: 443, headers: vec![], max_bytes: 4096,
-        content_types: vec!["application/json".to_string()], redirects, timeout: Duration::from_secs(5),
+        content_types: vec!["application/json".to_string()], redirects, timeout: Duration::from_secs(5), post_json: None,
     }
 }
 

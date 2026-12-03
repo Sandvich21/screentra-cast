@@ -27,6 +27,12 @@ use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_CHANNELS: usize = 16;
+/// `network_egress` channels are counted separately (Phase 4: the traffic add-on reaches ~60 fixed feeds).
+pub const MAX_EGRESS_CHANNELS: usize = 96;
+/// `deliver: "raw"` channels (provider-only) may carry larger bodies than widget-facing ones.
+pub const MAX_RAW_MAX_BYTES: usize = 4 * 1024 * 1024;
+/// Fixed JSON request bodies of `POST` channels.
+pub const MAX_POST_BODY_BYTES: usize = 4096;
 pub const MAX_PARAMS: usize = 8;
 pub const MAX_URL_TEMPLATE_BYTES: usize = 1024;
 pub const DEFAULT_CACHE_S: u64 = 30;
@@ -101,6 +107,13 @@ pub enum Redirects {
     SameHost,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpMethod {
+    Get,
+    /// Phase 4: a POST with a fixed JSON body from the signed manifest (no parameters in the body).
+    Post,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HttpChannel {
     pub name: String,
@@ -114,6 +127,12 @@ pub struct HttpChannel {
     pub max_bytes: usize,
     pub content_types: Vec<String>,
     pub redirects: Redirects,
+    pub method: HttpMethod,
+    /// Serialized fixed JSON body (POST only).
+    pub body: Option<String>,
+    /// Phase 4: `deliver: "raw"` — the body is handed to the package's own providers as base64 bytes (never
+    /// parsed by the host, any content type when `content_types` is `["*/*"]`); widgets cannot read it.
+    pub raw: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,6 +260,10 @@ struct RawChannel {
     schedule_s: Option<u64>,
     #[serde(default)]
     public: Option<bool>,
+    #[serde(default)]
+    body: Option<serde_json::Value>,
+    #[serde(default)]
+    deliver: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -498,9 +521,31 @@ fn parse_http_channel(raw: RawChannel) -> Result<HttpChannel, String> {
         return Err("network_egress channels cannot name a provider or a schedule".into());
     }
     let url = raw.url.ok_or_else(|| "channel needs a url".to_string())?;
-    if raw.method.as_deref().is_some_and(|m| m != "GET") {
-        return Err("only GET channels are supported".into());
-    }
+    let method = match raw.method.as_deref() {
+        None | Some("GET") => HttpMethod::Get,
+        Some("POST") => HttpMethod::Post,
+        Some(_) => return Err("method must be GET or POST".into()),
+    };
+    let body = match (&method, raw.body) {
+        (HttpMethod::Get, None) => None,
+        (HttpMethod::Get, Some(_)) => return Err("only POST channels have a body".into()),
+        (HttpMethod::Post, None) => return Err("a POST channel needs a fixed JSON body".into()),
+        (HttpMethod::Post, Some(v)) => {
+            if !(v.is_object() || v.is_array()) {
+                return Err("a POST body must be a JSON object or array".into());
+            }
+            let s = serde_json::to_string(&v).map_err(|e| e.to_string())?;
+            if s.len() > MAX_POST_BODY_BYTES {
+                return Err("a POST body must be at most 4096 bytes".into());
+            }
+            Some(s)
+        }
+    };
+    let deliver_raw = match raw.deliver.as_deref() {
+        None | Some("parsed") => false,
+        Some("raw") => true,
+        Some(_) => return Err("deliver must be 'parsed' or 'raw'".into()),
+    };
     let (host, port, tail) = split_template(&url)?;
     let used = placeholders(&tail)?;
     if raw.params.len() > MAX_PARAMS {
@@ -530,10 +575,15 @@ fn parse_http_channel(raw: RawChannel) -> Result<HttpChannel, String> {
         return Err("min_interval_s must be at most 3600".into());
     }
     let max_bytes = raw.max_bytes.unwrap_or(DEFAULT_MAX_BYTES);
-    if !(1024..=MAX_MAX_BYTES).contains(&max_bytes) {
+    if deliver_raw {
+        if !(1024..=MAX_RAW_MAX_BYTES).contains(&max_bytes) {
+            return Err("max_bytes must be 1024-4194304 for raw channels".into());
+        }
+    } else if !(1024..=MAX_MAX_BYTES).contains(&max_bytes) {
         return Err("max_bytes must be 1024-1048576".into());
     }
     let content_types = match raw.content_types {
+        Some(list) if deliver_raw && list.len() == 1 && list[0] == "*/*" => list,
         Some(list) => {
             let ok = !list.is_empty()
                 && list.len() <= 8
@@ -556,6 +606,9 @@ fn parse_http_channel(raw: RawChannel) -> Result<HttpChannel, String> {
         Some("same_host") => Redirects::SameHost,
         Some(_) => return Err("redirects must be 'none' or 'same_host'".into()),
     };
+    if method == HttpMethod::Post && redirects != Redirects::None {
+        return Err("POST channels cannot follow redirects".into());
+    }
     Ok(HttpChannel {
         name: raw.name,
         url_template: url,
@@ -568,6 +621,9 @@ fn parse_http_channel(raw: RawChannel) -> Result<HttpChannel, String> {
         max_bytes,
         content_types,
         redirects,
+        method,
+        body,
+        raw: deliver_raw,
     })
 }
 
@@ -584,6 +640,8 @@ fn parse_internal_channel(raw: RawChannel) -> Result<InternalChannel, String> {
         || raw.component.is_some()
         || raw.schedule_s.is_some()
         || raw.public.is_some()
+        || raw.body.is_some()
+        || raw.deliver.is_some()
     {
         return Err("host_api_read channels only name a provider and a channel".into());
     }
@@ -605,6 +663,8 @@ fn parse_provider_channel(raw: RawChannel) -> Result<ProviderChannel, String> {
         || raw.redirects.is_some()
         || raw.provider.is_some()
         || raw.channel.is_some()
+        || raw.body.is_some()
+        || raw.deliver.is_some()
     {
         return Err("widget_provide channels only name a component, parameters and cache settings".into());
     }
@@ -713,7 +773,8 @@ pub fn parse_channels(capabilities: &[Capability]) -> PkgResult<Vec<ChannelDecl>
                 parse_internal_channel(raw).map(ChannelDecl::Internal)
             };
             out.push(decl.map_err(|e| bad(format!("channel '{name}': {e}")))?);
-            if out.len() > MAX_CHANNELS {
+            let egress = out.iter().filter(|d| matches!(d, ChannelDecl::Http(_))).count();
+            if egress > MAX_EGRESS_CHANNELS || out.len() - egress > MAX_CHANNELS {
                 return Err(bad("too many channels"));
             }
         }

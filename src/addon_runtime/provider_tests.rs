@@ -306,7 +306,7 @@ fn script(name: &str, body: &str) -> (TempDir, PathBuf) {
 }
 
 fn key_for(digest: &str) -> ProviderKey {
-    ProviderKey { addon_id: PROVIDER_ID.into(), digest: digest.into(), component: "quote".into(), fuel: None }
+    ProviderKey::new(PROVIDER_ID, digest, "quote")
 }
 
 async fn nohost(_op: String, _req: Value) -> Value {

@@ -33,7 +33,8 @@ pub const ABI_VERSION: i32 = 1;
 pub const HOST_MODULE: &str = "screentra_host_v1";
 pub const KIND_JSON: u8 = 1;
 pub const KIND_BIN: u8 = 2;
-pub const MAX_JSON_FRAME: usize = 1024 * 1024;
+/// Phase 4: 8 MiB, so a host answer carrying a raw upstream body (≤ 4 MiB as base64) fits in one frame.
+pub const MAX_JSON_FRAME: usize = 8 * 1024 * 1024;
 pub const MAX_BIN_FRAME: usize = 8 * 1024 * 1024;
 pub const HEADER_LEN: usize = 5;
 

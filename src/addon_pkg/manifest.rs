@@ -100,10 +100,22 @@ pub struct Component {
 pub struct ComponentLimits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fuel: Option<u64>,
+    /// Phase 4: linear-memory cap in MiB (host default 16, 1–256).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_mb: Option<u64>,
+    /// Phase 4: host `fetch` calls per provider call (host default 4, 1–32; a batch counts once and holds ≤ 64).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fetches: Option<u32>,
+    /// Phase 4: overall wall-clock cap per call in seconds, including upstream waits (host default 30, 5–120).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_s: Option<u64>,
 }
 
 pub const MIN_PROVIDER_FUEL: u64 = 1_000_000;
-pub const MAX_PROVIDER_FUEL: u64 = 200_000_000;
+pub const MAX_PROVIDER_FUEL: u64 = 2_000_000_000;
+pub const MAX_PROVIDER_MEMORY_MB: u64 = 256;
+pub const MAX_PROVIDER_FETCHES: u32 = 32;
+pub const MAX_PROVIDER_TIMEOUT_S: u64 = 120;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Capability {
@@ -329,9 +341,18 @@ impl PackageManifest {
             if !entry.ends_with(".wasm") {
                 return Err(invalid("a provider component's entry must be a .wasm file"));
             }
-            if let Some(fuel) = component.limits.as_ref().and_then(|l| l.fuel) {
-                if !(MIN_PROVIDER_FUEL..=MAX_PROVIDER_FUEL).contains(&fuel) {
-                    return Err(invalid("a provider's fuel limit must be 1000000-200000000"));
+            if let Some(limits) = component.limits.as_ref() {
+                if limits.fuel.is_some_and(|f| !(MIN_PROVIDER_FUEL..=MAX_PROVIDER_FUEL).contains(&f)) {
+                    return Err(invalid("a provider's fuel limit must be 1000000-2000000000"));
+                }
+                if limits.memory_mb.is_some_and(|m| !(1..=MAX_PROVIDER_MEMORY_MB).contains(&m)) {
+                    return Err(invalid("a provider's memory_mb must be 1-256"));
+                }
+                if limits.fetches.is_some_and(|f| !(1..=MAX_PROVIDER_FETCHES).contains(&f)) {
+                    return Err(invalid("a provider's fetches limit must be 1-32"));
+                }
+                if limits.timeout_s.is_some_and(|s| !(5..=MAX_PROVIDER_TIMEOUT_S).contains(&s)) {
+                    return Err(invalid("a provider's timeout_s must be 5-120"));
                 }
             }
         }

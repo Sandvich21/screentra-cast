@@ -58,6 +58,9 @@ pub struct ProviderConfig {
     pub fuel: u64,
     pub memory_bytes: u64,
     pub response_bytes: usize,
+    /// Cap for one host answer (a `fetch` result) copied into the guest; raw channels need room for a
+    /// base64 body of up to 4 MiB (Phase 4).
+    pub answer_bytes: usize,
     pub max_fetches: u32,
     pub max_publishes: u32,
     pub address_space_mb: u64,
@@ -87,6 +90,7 @@ impl ProviderConfig {
             fuel: 20_000_000,
             memory_bytes: 16 * 1024 * 1024,
             response_bytes: super::gateway::MAX_PAYLOAD_BYTES,
+            answer_bytes: 6 * 1024 * 1024,
             max_fetches: 4,
             max_publishes: 4,
             address_space_mb: 768,
@@ -114,6 +118,16 @@ pub struct ProviderKey {
     pub component: String,
     /// Per-call fuel from the signed manifest's component `limits` (None = host default).
     pub fuel: Option<u64>,
+    /// Phase 4 component limits (None = host default): linear memory, host fetches, overall time cap.
+    pub memory_mb: Option<u64>,
+    pub fetches: Option<u32>,
+    pub timeout_s: Option<u64>,
+}
+
+impl ProviderKey {
+    pub fn new(addon_id: &str, digest: &str, component: &str) -> ProviderKey {
+        ProviderKey { addon_id: addon_id.into(), digest: digest.into(), component: component.into(), fuel: None, memory_mb: None, fetches: None, timeout_s: None }
+    }
 }
 
 /// Why a provider call failed.  `code` is stable and safe to show; nothing here carries provider-controlled text
@@ -331,7 +345,7 @@ impl ProviderHost {
         }
     }
 
-    async fn spawn(&self, module: &[u8], fuel: Option<u64>) -> Result<Helper, ProviderFailure> {
+    async fn spawn(&self, module: &[u8], key: &ProviderKey) -> Result<Helper, ProviderFailure> {
         if self.live.load(Ordering::SeqCst) >= self.config.max_helpers {
             self.reap_idle(Duration::from_secs(1)).await;
             if self.live.load(Ordering::SeqCst) >= self.config.max_helpers {
@@ -362,7 +376,7 @@ impl ProviderHost {
             return Err(ProviderFailure::new("unavailable", "helper stdio is unavailable"));
         };
         let mut helper = Helper { child, stdin, stdout, pid, started: Instant::now(), last_used: Instant::now(), calls: 0, next_id: 0 };
-        match tokio::time::timeout(c.start_timeout, self.handshake(&mut helper, module, fuel)).await {
+        match tokio::time::timeout(c.start_timeout, self.handshake(&mut helper, module, key)).await {
             Ok(Ok(())) => Ok(helper),
             Ok(Err(f)) => {
                 kill(&mut helper, &self.live).await;
@@ -375,7 +389,7 @@ impl ProviderHost {
         }
     }
 
-    async fn handshake(&self, helper: &mut Helper, module: &[u8], fuel: Option<u64>) -> Result<(), ProviderFailure> {
+    async fn handshake(&self, helper: &mut Helper, module: &[u8], key: &ProviderKey) -> Result<(), ProviderFailure> {
         let c = &self.config;
         let Frame::Json(hello) = read_frame_async(&mut helper.stdout).await? else {
             return Err(ProviderFailure::new("crashed", "helper did not say hello"));
@@ -400,8 +414,9 @@ impl ProviderHost {
             }
         }
         let load = json!({ "type": "load", "limits": {
-            "memory_bytes": c.memory_bytes, "fuel": fuel.unwrap_or(c.fuel), "max_fetches": c.max_fetches, "max_publishes": c.max_publishes,
-            "response_bytes": c.response_bytes,
+            "memory_bytes": key.memory_mb.map(|m| m * 1024 * 1024).unwrap_or(c.memory_bytes), "fuel": key.fuel.unwrap_or(c.fuel),
+            "max_fetches": key.fetches.unwrap_or(c.max_fetches), "max_publishes": c.max_publishes,
+            "response_bytes": c.response_bytes, "answer_bytes": c.answer_bytes,
         }});
         write_all(&mut helper.stdin, &encode_json(&load)).await?;
         write_all(&mut helper.stdin, &encode_frame(KIND_BIN, module)).await?;
@@ -459,7 +474,7 @@ impl ProviderHost {
             }
         }
         if state.helper.is_none() {
-            match self.spawn(module, key.fuel).await {
+            match self.spawn(module, key).await {
                 Ok(h) => state.helper = Some(h),
                 Err(f) => {
                     if matches!(f.code, "invalid_module" | "crashed" | "timeout" | "sandbox") {
@@ -470,7 +485,8 @@ impl ProviderHost {
             }
         }
         let mut helper = state.helper.take().expect("helper present");
-        let outcome = self.run_call(&mut helper, request, &mut on_host).await;
+        let total = key.timeout_s.map(Duration::from_secs).unwrap_or(self.config.total_timeout);
+        let outcome = self.run_call(&mut helper, request, total, &mut on_host).await;
         helper.last_used = Instant::now();
         helper.calls += 1;
         match outcome {
@@ -487,7 +503,7 @@ impl ProviderHost {
         }
     }
 
-    async fn run_call<F, Fut>(&self, helper: &mut Helper, request: Value, on_host: &mut F) -> Result<ProviderOutput, ProviderFailure>
+    async fn run_call<F, Fut>(&self, helper: &mut Helper, request: Value, total_timeout: Duration, on_host: &mut F) -> Result<ProviderOutput, ProviderFailure>
     where
         F: FnMut(String, Value) -> Fut,
         Fut: Future<Output = Value>,
@@ -499,11 +515,11 @@ impl ProviderHost {
         let mut waiting = Duration::ZERO; // time spent answering host requests: not charged to the provider
         loop {
             let elapsed = started.elapsed();
-            if elapsed >= self.config.total_timeout {
+            if elapsed >= total_timeout {
                 return Err(ProviderFailure::new("timeout", "call exceeded its overall time cap"));
             }
             let compute_used = elapsed.saturating_sub(waiting);
-            let budget = self.config.compute_timeout.saturating_sub(compute_used).min(self.config.total_timeout - elapsed);
+            let budget = self.config.compute_timeout.saturating_sub(compute_used).min(total_timeout - elapsed);
             if budget.is_zero() {
                 return Err(ProviderFailure::new("timeout", "provider exceeded its compute time"));
             }

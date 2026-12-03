@@ -26,6 +26,9 @@ use std::time::{Duration, Instant};
 
 /// A payload delivered to a widget is at most this large (design 6.4: 256 KiB).
 pub const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
+/// Phase 4: requests in one provider `fetch` batch (`{"batch": [...]}`, answered in order, ≤ 16 in flight).
+pub const MAX_FETCH_BATCH: usize = 64;
+const BATCH_CONCURRENCY: usize = 16;
 
 #[derive(Debug, Clone)]
 pub struct GatewayConfig {
@@ -42,8 +45,8 @@ impl Default for GatewayConfig {
     fn default() -> Self {
         GatewayConfig {
             per_addon_rpm: 120,
-            cache_max_entries: 256,
-            cache_max_bytes: 8 * 1024 * 1024,
+            cache_max_entries: 2048,
+            cache_max_bytes: 32 * 1024 * 1024,
             stale_max_age: Duration::from_secs(3600),
             fetch_timeout: Duration::from_secs(10),
         }
@@ -236,6 +239,8 @@ impl Gateway {
                 self.read_published(&addon.id, &internal.provider, &internal.channel, now)
             }
             ChannelDecl::Provider(provider) => self.provider_channel(&addon, provider, supplied, now, mono).await,
+            // Raw channels exist for the package's own providers only (bodies are not parsed or shaped for widgets).
+            ChannelDecl::Http(http) if http.raw => Err(RuntimeError::new(404, "unknown_channel", "the add-on does not declare this channel")),
             ChannelDecl::Http(http) => self.http_channel(&addon, http, supplied, now, mono).await,
         }
     }
@@ -268,6 +273,24 @@ impl Gateway {
         let fail = |code: &str| serde_json::json!({ "ok": false, "error": code });
         let Some(name) = request.get("channel").and_then(Value::as_str) else { return fail("bad_request") };
         match op {
+            "fetch" if request.get("batch").is_some() => {
+                // Phase 4: several fetches in one host call, run concurrently (bounded) and answered in order.
+                let Some(items) = request.get("batch").and_then(Value::as_array) else { return fail("bad_request") };
+                if items.is_empty() || items.len() > MAX_FETCH_BATCH {
+                    return fail("bad_request");
+                }
+                use futures_util::StreamExt;
+                let results: Vec<Value> = futures_util::stream::iter(items.iter().map(|item| async move {
+                    if !item.is_object() || item.get("batch").is_some() {
+                        return serde_json::json!({ "ok": false, "error": "bad_request" });
+                    }
+                    Box::pin(self.provider_host_op(addon, "fetch", item, now, mono)).await
+                }))
+                .buffered(BATCH_CONCURRENCY)
+                .collect()
+                .await;
+                serde_json::json!({ "ok": true, "results": results })
+            }
             "fetch" => {
                 let mut supplied = BTreeMap::new();
                 if let Some(params) = request.get("params") {
@@ -367,8 +390,13 @@ impl Gateway {
             .ok_or_else(|| RuntimeError::new(500, "integrity", "the provider component is missing"))?;
         let entry = component.entry.as_deref().ok_or_else(|| RuntimeError::new(500, "integrity", "the provider has no module"))?;
         let module = addon.read_asset(addon.url_digest(), entry)?;
-        let fuel = component.limits.as_ref().and_then(|l| l.fuel);
-        let key = ProviderKey { addon_id: addon.id.clone(), digest: addon.record.manifest_sha256.clone(), component: component.id.clone(), fuel };
+        let mut key = ProviderKey::new(&addon.id, &addon.record.manifest_sha256, &component.id);
+        if let Some(l) = component.limits.as_ref() {
+            key.fuel = l.fuel;
+            key.memory_mb = l.memory_mb;
+            key.fetches = l.fetches;
+            key.timeout_s = l.timeout_s;
+        }
         let request = serde_json::json!({ "channel": channel.name, "params": values });
         let out = host
             .call(&key, &module.bytes, request, |op, req| async move { self.provider_host_op(addon, &op, &req, now, mono).await })
@@ -461,6 +489,7 @@ impl Gateway {
             content_types: channel.content_types.clone(),
             redirects: channel.redirects,
             timeout: self.config.fetch_timeout,
+            post_json: channel.body.clone(),
         };
         let fetched = match self.fetcher.fetch(&plan).await {
             Ok(f) => f,
@@ -470,7 +499,12 @@ impl Gateway {
             }
         };
         let body = scrub(fetched.body, secret.as_deref());
-        let payload = if is_json_type(&fetched.content_type) {
+        let payload = if channel.raw {
+            serde_json::json!({
+                "content_type": fetched.content_type,
+                "base64": base64::engine::general_purpose::STANDARD.encode(&body),
+            })
+        } else if is_json_type(&fetched.content_type) {
             serde_json::from_slice::<Value>(&body)
                 .map_err(|_| RuntimeError::new(502, "bad_payload", "upstream JSON could not be parsed"))?
         } else {
@@ -478,7 +512,9 @@ impl Gateway {
             serde_json::json!({ "content_type": fetched.content_type, "text": text })
         };
         let size = serde_json::to_vec(&payload).map(|v| v.len()).unwrap_or(usize::MAX);
-        if size > MAX_PAYLOAD_BYTES {
+        // Widget-facing answers keep the widget payload cap; a provider's own fetch is bounded by the channel's
+        // declared max_bytes (already enforced on the body) and the helper's answer cap.
+        if count_request && size > MAX_PAYLOAD_BYTES {
             return stale_response(RuntimeError::new(502, "too_large", "payload exceeds the widget payload cap"));
         }
         let at = now.to_rfc3339();

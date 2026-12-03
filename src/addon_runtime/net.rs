@@ -110,6 +110,8 @@ pub struct PinnedRequest<'a> {
     pub headers: &'a [(String, String)],
     pub max_bytes: usize,
     pub timeout: Duration,
+    /// Phase 4: `Some(json)` = POST this fixed JSON body (from the signed manifest), `None` = GET.
+    pub post_json: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -157,7 +159,14 @@ impl Transport for ReqwestTransport {
                 .resolve(request.host, SocketAddr::new(request.ip, request.port))
                 .build()
                 .map_err(|_| FetchError::Connect)?;
-            let mut builder = client.get(request.url).header("Accept-Encoding", "identity");
+            let mut builder = match request.post_json {
+                Some(body) => client
+                    .post(request.url)
+                    .header("Content-Type", "application/json")
+                    .body(body.to_string()),
+                None => client.get(request.url),
+            }
+            .header("Accept-Encoding", "identity");
             for (name, value) in request.headers {
                 builder = builder.header(name.as_str(), value.as_str());
             }
@@ -194,6 +203,8 @@ pub struct FetchPlan {
     pub content_types: Vec<String>,
     pub redirects: Redirects,
     pub timeout: Duration,
+    /// Phase 4: fixed JSON body for a POST channel (redirects are refused for POST at parse time).
+    pub post_json: Option<String>,
 }
 
 #[derive(Debug)]
@@ -272,6 +283,7 @@ impl Fetcher {
                 headers,
                 max_bytes: plan.max_bytes,
                 timeout: plan.timeout,
+                post_json: if hop == 0 { plan.post_json.as_deref() } else { None },
             };
             let response = self.transport.get(&request).await?;
             match response.status {
@@ -282,7 +294,9 @@ impl Fetcher {
                         .and_then(|v| v.split(';').next())
                         .map(|v| v.trim().to_ascii_lowercase())
                         .unwrap_or_default();
-                    if !plan.content_types.iter().any(|allowed| *allowed == content_type) {
+                    // `*/*` is only accepted by the manifest parser for provider-only raw channels.
+                    let any = plan.content_types.len() == 1 && plan.content_types[0] == "*/*";
+                    if !any && !plan.content_types.iter().any(|allowed| *allowed == content_type) {
                         return Err(FetchError::ContentType);
                     }
                     if response.body.len() > plan.max_bytes {

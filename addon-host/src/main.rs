@@ -19,9 +19,11 @@ use std::os::unix::io::FromRawFd;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // Hard ceilings: whatever the server asks for is clamped to these.
-const HARD_MEMORY_BYTES: u64 = 64 * 1024 * 1024;
-const HARD_FUEL: u64 = 500_000_000;
+const HARD_MEMORY_BYTES: u64 = 256 * 1024 * 1024;
+const HARD_FUEL: u64 = 2_000_000_000;
 const HARD_RESPONSE_BYTES: u64 = 1024 * 1024;
+/// Phase 4: one host answer copied into the guest (a raw upstream body of ≤ 4 MiB as base64 plus envelope).
+const HARD_ANSWER_BYTES: u64 = 6 * 1024 * 1024;
 const DEFAULT_IDLE_SECONDS: i32 = 120;
 
 struct StdioBridge {
@@ -73,7 +75,7 @@ fn limits_from(value: &Value) -> Limits {
         limits.fuel = v.clamp(1_000, HARD_FUEL);
     }
     if let Some(v) = get("max_fetches") {
-        limits.max_fetches = v.min(16) as u32;
+        limits.max_fetches = v.min(32) as u32;
     }
     if let Some(v) = get("max_publishes") {
         limits.max_publishes = v.min(16) as u32;
@@ -81,6 +83,11 @@ fn limits_from(value: &Value) -> Limits {
     if let Some(v) = get("response_bytes") {
         limits.response_bytes = v.clamp(1024, HARD_RESPONSE_BYTES) as usize;
     }
+    // Older servers do not send `answer_bytes`: host answers keep the provider response cap then.
+    limits.answer_bytes = match get("answer_bytes") {
+        Some(v) => v.clamp(1024, HARD_ANSWER_BYTES) as usize,
+        None => limits.response_bytes,
+    };
     if let Some(v) = get("stack_bytes") {
         limits.stack_bytes = v.clamp(64 * 1024, 2 * 1024 * 1024) as usize;
     }
