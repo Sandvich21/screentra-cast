@@ -827,7 +827,7 @@ var ripleyAddonSlots = (function() {
     return window.fetch(url, { cache: 'no-store', credentials: 'omit', headers: { 'X-SCREENTRA-PLAYER-CAPABILITY': PLAYER_CAPABILITY } }).then(function(r) {
       if (r.status === 403) return { code: 'forbidden' };
       if (r.status !== 200) return { code: 'unavailable' };
-      return r.json();
+      return readPlayerTextBounded(r, 4096).then(function(text) { try { return JSON.parse(text); } catch (_) { return { code: 'unavailable' }; } });
     });
   }
   function sweep() {

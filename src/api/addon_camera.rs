@@ -350,10 +350,11 @@ fn mjpeg_response(rx: tokio::sync::watch::Receiver<Option<Arc<Vec<u8>>>>, guard:
 
 // ------------------------------------------------------------------ compat shim (two releases; Phase 6 removes)
 
-/// Camera id for a legacy `rtsp-stream` widget: stable per layout + widget.
+/// Camera id for a legacy `rtsp-stream` widget: stable per layout + widget (length-prefixed, so no two pairs share
+/// an input).
 pub(crate) fn legacy_camera_id(layout_id: &str, widget_id: &str) -> String {
     use sha2::Digest;
-    let h = sha2::Sha256::digest(format!("{layout_id}\n{widget_id}").as_bytes());
+    let h = sha2::Sha256::digest(format!("{}:{layout_id}|{widget_id}", layout_id.len()).as_bytes());
     let hex: String = h.iter().take(8).map(|b| format!("{b:02x}")).collect();
     format!("legacy-{hex}")
 }
