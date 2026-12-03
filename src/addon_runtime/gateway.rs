@@ -271,47 +271,20 @@ impl Gateway {
     /// answer is a small JSON object the provider can parse.
     async fn provider_host_op(&self, addon: &ActiveAddon, op: &str, request: &Value, now: DateTime<Utc>, mono: Instant) -> Value {
         let fail = |code: &str| serde_json::json!({ "ok": false, "error": code });
+        if op == "fetch" && request.get("batch").is_some() {
+            // Phase 4: several fetches in one host call, run concurrently (bounded) and answered in order.
+            let Some(items) = request.get("batch").and_then(Value::as_array) else { return fail("bad_request") };
+            if items.is_empty() || items.len() > MAX_FETCH_BATCH {
+                return fail("bad_request");
+            }
+            use futures_util::StreamExt;
+            let futs = items.iter().map(|item| self.provider_fetch_one(addon, item, now, mono));
+            let results: Vec<Value> = futures_util::stream::iter(futs).buffered(BATCH_CONCURRENCY).collect().await;
+            return serde_json::json!({ "ok": true, "results": results });
+        }
         let Some(name) = request.get("channel").and_then(Value::as_str) else { return fail("bad_request") };
         match op {
-            "fetch" if request.get("batch").is_some() => {
-                // Phase 4: several fetches in one host call, run concurrently (bounded) and answered in order.
-                let Some(items) = request.get("batch").and_then(Value::as_array) else { return fail("bad_request") };
-                if items.is_empty() || items.len() > MAX_FETCH_BATCH {
-                    return fail("bad_request");
-                }
-                use futures_util::StreamExt;
-                type Fut<'f> = std::pin::Pin<Box<dyn std::future::Future<Output = Value> + Send + 'f>>;
-                let mut futs: Vec<Fut<'_>> = Vec::with_capacity(items.len());
-                for item in items {
-                    if !item.is_object() || item.get("batch").is_some() {
-                        futs.push(Box::pin(std::future::ready(serde_json::json!({ "ok": false, "error": "bad_request" }))));
-                    } else {
-                        futs.push(Box::pin(self.provider_host_op(addon, "fetch", item, now, mono)));
-                    }
-                }
-                let results: Vec<Value> = futures_util::stream::iter(futs).buffered(BATCH_CONCURRENCY).collect().await;
-                serde_json::json!({ "ok": true, "results": results })
-            }
-            "fetch" => {
-                let mut supplied = BTreeMap::new();
-                if let Some(params) = request.get("params") {
-                    let Some(map) = params.as_object() else { return fail("bad_request") };
-                    for (k, v) in map {
-                        let Some(s) = v.as_str() else { return fail("bad_request") };
-                        supplied.insert(k.clone(), s.to_string());
-                    }
-                }
-                let Some(ChannelDecl::Http(http)) = addon.channels.iter().find(|c| c.name() == name) else {
-                    return fail("unknown_channel");
-                };
-                if !addon.grant.capabilities.iter().any(|g| g == "network_egress") {
-                    return fail("not_granted");
-                }
-                match self.http_channel_counted(addon, http, &supplied, now, mono, false).await {
-                    Ok(r) => serde_json::json!({ "ok": true, "status": 200, "payload": r.payload, "stale": r.stale, "at": r.at }),
-                    Err(e) => fail(e.code),
-                }
-            }
+            "fetch" => self.provider_fetch_one(addon, request, now, mono).await,
             "publish" => {
                 let Some(value) = request.get("value") else { return fail("bad_request") };
                 if !addon.grant.capabilities.iter().any(|g| g == PUBLISH_CAPABILITY) {
@@ -333,6 +306,33 @@ impl Gateway {
                 }
             }
             _ => fail("bad_request"),
+        }
+    }
+
+    /// One provider `fetch` (also the items of a batch; a batch item cannot itself be a batch).
+    async fn provider_fetch_one(&self, addon: &ActiveAddon, request: &Value, now: DateTime<Utc>, mono: Instant) -> Value {
+        let fail = |code: &str| serde_json::json!({ "ok": false, "error": code });
+        if !request.is_object() || request.get("batch").is_some() {
+            return fail("bad_request");
+        }
+        let Some(name) = request.get("channel").and_then(Value::as_str) else { return fail("bad_request") };
+        let mut supplied = BTreeMap::new();
+        if let Some(params) = request.get("params") {
+            let Some(map) = params.as_object() else { return fail("bad_request") };
+            for (k, v) in map {
+                let Some(s) = v.as_str() else { return fail("bad_request") };
+                supplied.insert(k.clone(), s.to_string());
+            }
+        }
+        let Some(ChannelDecl::Http(http)) = addon.channels.iter().find(|c| c.name() == name) else {
+            return fail("unknown_channel");
+        };
+        if !addon.grant.capabilities.iter().any(|g| g == "network_egress") {
+            return fail("not_granted");
+        }
+        match self.http_channel_counted(addon, http, &supplied, now, mono, false).await {
+            Ok(r) => serde_json::json!({ "ok": true, "status": 200, "payload": r.payload, "stale": r.stale, "at": r.at }),
+            Err(e) => fail(e.code),
         }
     }
 
