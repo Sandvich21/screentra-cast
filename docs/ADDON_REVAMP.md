@@ -725,4 +725,24 @@ See `addon-packages/screentra-traffic/README.md` (same flow as weather; both bun
   127.0.0.1 (no real cameras).
 
 ### Status
-Design only so far (see the Phase 5 interim report); implementation not started.
+Done (step 1):
+* `src/addon_runtime/camera.rs`: `CameraDef` (scheme/host/port/path/fps/width/clients, `deny_unknown_fields`,
+  strict validation), host-built ffmpeg argv (fixed `/usr/bin/ffmpeg`, `-rtsp_transport tcp`, `-an -sn -dn`,
+  MJPEG to stdout, URL always `127.0.0.1:<relay port>`), `CameraRegistry` (cameras.json 0600; credential in
+  `addon-secrets/screentra.camera/camera.<id>` 0600, write-only, symlinks refused; `can_view` = per-client
+  `camera.view` grant), `MjpegSplitter` + `FrameHub` (one ffmpeg per camera, latest frame shared),
+  `parse_legacy_url` for the `rtsp-stream` shim migration.
+* Supervisor: `ensure_instance` runs host-built instances (`relay@<camera>`) of a package's `relay` component,
+  only with the `services` approval, argv must be a `/usr/bin/` binary, the camera is the instance's only network
+  target; binary stdout goes to the frame hub; `reconcile` never auto-starts `relay` and stops instances when the
+  add-on is disabled/updated/unapproved.
+* Synthetic camera `tests/fixtures/rtsp_testsrc_server.py` (ffmpeg testsrc → RTP/MJPEG → RTSP, TCP-interleaved
+  only, UDP SETUP refused with 461, optional Basic auth, 127.0.0.1 only).
+* Tests: `camera_tests.rs` (hostile definitions, argv, credentials, splitter, registry/grants, legacy URLs) and
+  `service_tests::camera_relay` (end to end through the launcher sandbox; wrong credential; target allow-list;
+  approval revoke stops the relay).
+Not done yet: admin camera API + audit events, media route `/api/addons/v2/media/...`, widget frame, the signed
+`screentra.camera` package/seed, `/camera-stream.mjpeg` + `rtsp-stream` shims, idle stop of unwatched relays,
+kiosk renderer relay.
+Known limitation: the credential is part of the ffmpeg argv inside the sandbox (visible in the host's
+`/proc/<pid>/cmdline`), exactly like the legacy core; moving it out needs RTSP auth in the relay broker.
