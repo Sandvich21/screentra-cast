@@ -1,6 +1,7 @@
 [package]
 name = "screentra-cast"
 version = "0.1.12"
+default-run = "screentra-cast"
 edition = "2021"
 
 [dependencies]
