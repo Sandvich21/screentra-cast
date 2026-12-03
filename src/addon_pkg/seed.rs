@@ -5,15 +5,16 @@
 //! * Release bundles ship `*.scpkg` files in one directory (default
 //!   `<install dir>/addon-seed`).  They are ordinary v2 packages: the same
 //!   verifier, trust store and revocations apply, no network is needed.
-//! * Seeding is behind `SCREENTRA_CAST_ADDON_SEED` and **off by default**; when off
-//!   it does not even read the directory, so existing servers see no change.
+//! * Seeding is controlled by `SCREENTRA_CAST_ADDON_SEED`, **on by default since Phase 3**
+//!   (`=0` turns it off; when off it does not even read the directory).
 //! * Only keys of tier `first_party` are accepted (a `local` or `third_party` key
 //!   cannot seed, whatever the file name).
 //! * Idempotent and conservative: an add-on already installed at the same or a newer
 //!   version is skipped; an add-on an administrator removed is not re-seeded (the
 //!   ledger in `.trust-state.json` remembers it); an older bundle never downgrades.
 //! * A seeded add-on gets a `seed` grant for exactly the capabilities in its signed
-//!   manifest and is enabled on first install; an administrator's later disable is
+//!   manifest (plus the audited `providers` approval when it has WASM providers; never
+//!   `services`) and is enabled on first install; an administrator's later disable is
 //!   preserved across upgrades.
 //! * One bad bundle never blocks the others or server start-up.
 
@@ -37,8 +38,10 @@ pub struct SeedConfig {
 
 impl SeedConfig {
     pub fn from_env(default_dir: PathBuf) -> SeedConfig {
-        let enabled = std::env::var(ENV_ENABLE)
-            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"))
+        // Phase 3: on by default (the bundled first-party add-ons such as weather replace core features);
+        // `SCREENTRA_CAST_ADDON_SEED=0` (or false/no/off) turns it off.
+        let enabled = !std::env::var(ENV_ENABLE)
+            .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
             .unwrap_or(false);
         let dir = std::env::var(ENV_DIR).map(PathBuf::from).unwrap_or(default_dir);
         SeedConfig { enabled, dir }

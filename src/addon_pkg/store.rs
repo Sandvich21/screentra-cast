@@ -395,6 +395,14 @@ impl PackageStore {
             .as_ref()
             .and_then(|s| s.versions.get(&version))
             .and_then(|r| r.grant.clone());
+        // Phase 3: a seeded (bundled, first-party only) package's WASM providers are pre-approved -- the
+        // release ships them as part of the core -- but the approval is still recorded and audited below.
+        // Service components are never pre-approved.
+        let seed_approvals: Vec<String> = if opts.seed && verified.manifest.components.iter().any(|c| c.kind == "provider") {
+            vec![APPROVAL_PROVIDERS.to_string()]
+        } else {
+            Vec::new()
+        };
         let grant = if opts.seed {
             Some(Grant {
                 source: "seed".into(),
@@ -402,7 +410,7 @@ impl PackageStore {
                 capabilities: capabilities.clone(),
                 granted_by: "seed".into(),
                 granted_at: now.clone(),
-                approvals: Vec::new(),
+                approvals: seed_approvals.clone(),
             })
         } else if let Some(old) = own_old_grant {
             Some(old)
@@ -494,12 +502,15 @@ impl PackageStore {
         if let Some(from) = from_version {
             detail.push_str(&format!(" from={from}"));
         }
-        Ok(InstallOutcome {
-            kind,
-            state: Some(state),
-            events: vec![AuditEvent::success(event_type, &id, detail)],
-            skip_reason: None,
-        })
+        let mut events = vec![AuditEvent::success(event_type, &id, detail)];
+        for approval in &seed_approvals {
+            events.push(AuditEvent::success(
+                "addon.approval.grant",
+                &id,
+                format!("approval={approval} actor=seed version={version} tier={}", verified.tier.as_str()),
+            ));
+        }
+        Ok(InstallOutcome { kind, state: Some(state), events, skip_reason: None })
     }
 
     fn write_version_dir(&self, id: &str, final_dir: &Path, raw: &RawPackage) -> PkgResult<()> {

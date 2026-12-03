@@ -28,6 +28,7 @@ mod trusted_service_credentials;
 mod trusted_service_database;
 mod trusted_service_gateway;
 mod version;
+mod weather_compat;
 mod widget_registry;
 
 use crate::api::{
@@ -691,9 +692,9 @@ async fn main() {
         Err(error) => log::error!("Failed to install bundled standard addons: {error}"),
     }
     // Offline seeding of first-party v2 packages; a no-op unless
-    // SCREENTRA_CAST_ADDON_SEED is enabled (default off).
+    // SCREENTRA_CAST_ADDON_SEED is switched off (on by default since Phase 3).
     crate::addon_pkg_host::startup(&runtime_state).await;
-    // Starts the add-on scheduler / service supervisor loops, but only when the opt-in flags are set (default off).
+    // Starts the add-on runtime (on by default since Phase 3), its scheduler and, when opted in, the service supervisor.
     crate::addon_runtime::http::init_background();
 
     let scheduler_repository = runtime_state.client_repository();

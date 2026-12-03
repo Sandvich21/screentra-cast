@@ -1,7 +1,7 @@
 //! Isolation runtime, checkpoint 2a (widget tier): sandboxed widget assets, a
 //! host-mediated data gateway and its limits.  Everything here is behind
-//! `SCREENTRA_CAST_ADDON_WIDGETS` (default off); with the flag off no route does
-//! anything, no file is read and no directory is created.  See
+//! `SCREENTRA_CAST_ADDON_WIDGETS` (on by default since Phase 3, `=0` turns it off); with the
+//! flag off no route does anything, no file is read and no directory is created.  See
 //! `docs/ADDON_REVAMP.md` (Phase 2a) for the threat model.
 //!
 //! A widget is signed HTML/JS from a verified v2 package.  It runs in a
@@ -29,7 +29,7 @@ mod tests;
 
 use std::fmt;
 
-/// Opt-in switch for the whole widget runtime.
+/// Switch for the whole widget runtime (on by default since Phase 3; `=0` turns it off).
 pub const ENV_WIDGETS: &str = "SCREENTRA_CAST_ADDON_WIDGETS";
 /// Global kill switch honoured offline: if this file exists every widget route
 /// answers 503 (design 6.8).  Default `/etc/screentra-cast/addons.disabled`.
@@ -40,6 +40,13 @@ pub const HOST_API_VERSION: &str = "1";
 
 pub fn flag_enabled(value: Option<&str>) -> bool {
     matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("1" | "true" | "yes" | "on"))
+}
+
+/// Flags that are on unless explicitly switched off (Phase 3: widgets, providers and seeding, which the
+/// bundled first-party add-ons need).  Only `0`, `false`, `no` and `off` disable; anything else, including
+/// unset, leaves them on.
+pub fn flag_default_on(value: Option<&str>) -> bool {
+    !matches!(value.map(|v| v.trim().to_ascii_lowercase()).as_deref(), Some("0" | "false" | "no" | "off"))
 }
 
 pub fn kill_file_path() -> std::path::PathBuf {

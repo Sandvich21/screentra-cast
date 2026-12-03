@@ -496,6 +496,16 @@ fn flag_parsing_defaults_to_off() {
     }
 }
 
+#[test]
+fn default_on_flags_only_turn_off_when_told_to() {
+    for off in [Some("0"), Some("false"), Some(" OFF "), Some("no")] {
+        assert!(!super::flag_default_on(off), "{off:?}");
+    }
+    for on in [None, Some(""), Some("1"), Some("true"), Some("yes"), Some("whatever")] {
+        assert!(super::flag_default_on(on), "{on:?}");
+    }
+}
+
 // ---- IP policy and the fetcher ----------------------------------------------
 
 #[test]
