@@ -19,6 +19,15 @@ pub const HOST_API_VERSION: &str = "1";
 pub const RESERVED_ID_PREFIX: &str = "screentra";
 
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
+
+/// Rendered size cap of one capability's parameters.  Egress declarations get more room (Phase 4: the traffic
+/// add-on declares the core's 58 upstream channels, ~14 KiB); everything else keeps the Phase 1 cap of 8 KiB.
+pub const MAX_CAPABILITY_PARAMS_BYTES: usize = 8 * 1024;
+pub const MAX_EGRESS_PARAMS_BYTES: usize = 32 * 1024;
+
+pub fn max_capability_params_bytes(kind: &str) -> usize {
+    if kind == "network_egress" { MAX_EGRESS_PARAMS_BYTES } else { MAX_CAPABILITY_PARAMS_BYTES }
+}
 pub const MAX_ID_LEN: usize = 64;
 pub const MAX_PATH_LEN: usize = 240;
 pub const MAX_FILES: usize = 2_000;
@@ -332,7 +341,7 @@ impl PackageManifest {
             }
             // A manifest never carries secrets, URLs with credentials or host paths.
             let rendered = serde_json::to_string(&capability.params).unwrap_or_default();
-            if rendered.len() > 8 * 1024 {
+            if rendered.len() > max_capability_params_bytes(&capability.kind) {
                 return Err(invalid("capability parameters are too large"));
             }
         }

@@ -134,6 +134,9 @@ fn the_bundled_manifest_parses_and_declares_the_cores_feeds_only() {
         }
     }
     assert_eq!(egress, 58);
+    let egress_bytes = serde_json::to_string(&m.capabilities.iter().find(|c| c.kind == "network_egress").unwrap().params).unwrap().len();
+    assert!(egress_bytes > crate::addon_pkg::manifest::MAX_CAPABILITY_PARAMS_BYTES && egress_bytes <= crate::addon_pkg::manifest::MAX_EGRESS_PARAMS_BYTES, "{egress_bytes}");
+    assert_eq!(crate::addon_pkg::manifest::max_capability_params_bytes("widget_provide"), 8 * 1024);
     let public: Vec<&str> = channels
         .iter()
         .filter_map(|c| match c {
