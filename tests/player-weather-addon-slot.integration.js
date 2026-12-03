@@ -27,6 +27,16 @@ const slots = ctx.slots;
 
 const props = slots.props({ lat: 40, lon: -75, template: '3day', _weather_data: { stale: 1 }, template_elements: [{ type: 'text' }] }, 'weather');
 assert.deepStrictEqual(Object.keys(props).sort(), ['_fonts', '_widget_type', 'lat', 'lon', 'template', 'template_elements']);
+// Zero-copy migration: a weather widget's stored configuration (layout/preset props, custom icon map) reaches the
+// add-on frame unchanged; only the core's private runtime keys (_weather*) are dropped.
+const stored = { location: 'Norman, OK', lat: '35.1234', lon: '-97.4321', units: 'fahrenheit', template: 'standard', days: '5',
+  show_alerts: 'true', font_family: 'Inter', bg_color: '#000000', bg_opacity: '0.3', custom_icons: { '2': '/uploads/icons/two.png', '1_night': '/uploads/b.png' },
+  template_elements: [{ type: 'variable', variable_key: 'weather_temp' }], _weather_data: { x: 1 }, _weather_loaded_at: 5 };
+const mapped = slots.props(JSON.parse(JSON.stringify(stored)), 'weather');
+for (const k of Object.keys(stored)) {
+  if (k.indexOf('_weather') === 0) assert(!(k in mapped), k);
+  else assert.strictEqual(JSON.stringify(mapped[k]), JSON.stringify(stored[k]), k);
+}
 const html = slots.slotHTML('screentra.weather', 'forecast', props);
 assert.match(html, /^<div class="ripley-addon-slot" data-addon-slot="s1" data-addon-id="screentra\.weather" data-addon-component="forecast"/);
 
