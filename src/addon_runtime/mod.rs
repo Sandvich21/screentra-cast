@@ -14,6 +14,7 @@
 
 pub mod assets;
 pub mod bus;
+pub mod camera;
 pub mod cgroup;
 pub mod gateway;
 pub mod http;

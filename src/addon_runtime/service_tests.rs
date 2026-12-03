@@ -634,3 +634,148 @@ async fn e2e_updating_the_package_replaces_the_running_service() {
     assert!(r.started.is_empty());
     assert!(wait_gone(marker, 5).await);
 }
+
+// ------------------------------------------------------------------ Phase 5: camera relay instances
+
+mod camera_relay {
+    use super::*;
+    use crate::addon_runtime::camera::*;
+
+    const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/rtsp_testsrc_server.py");
+
+    impl SW {
+        fn install_camera(&self, id: &str) {
+            let manifest: PackageManifest = serde_json::from_value(json!({
+                "schema_version": 2, "id": id, "name": "Cam", "version": "1.0.0",
+                "components": [{ "type": "service", "id": "relay", "exec": ["bin/svc.py", "ok", "unused"] }],
+                "capabilities": [{ "kind": "service_runtime", "services": [{ "component": "relay", "memory_mb": 256, "pids": 32 }] }]
+            }))
+            .unwrap();
+            let files = BTreeMap::from([("bin/svc.py".to_string(), SCRIPT.as_bytes().to_vec())]);
+            let bytes = build_signed_package(manifest, &files, &self.key, signed_at()).unwrap();
+            let opts = InstallOptions { server_version: SERVER, now: now(), allowed_tiers: &Tier::ALL, allow_downgrade: false, source: "upload", seed: false };
+            self.store.install(&raw(&bytes), &self.trust, &opts).map_err(|f| f.error).unwrap();
+        }
+    }
+
+    fn free_port() -> u16 {
+        TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    }
+
+    struct Fake(std::process::Child);
+    impl Drop for Fake {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn fake_camera(port: u16, user: &str, pass: &str) -> Fake {
+        let mut c = std::process::Command::new(PY);
+        c.arg(FIXTURE).arg(port.to_string()).args(["--user", user, "--password", pass]).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+        let mut child = c.spawn().unwrap();
+        let mut out = child.stdout.take().unwrap();
+        let mut b = [0u8; 6];
+        use std::io::Read;
+        let _ = out.read_exact(&mut b);
+        assert_eq!(&b, b"READY\n");
+        Fake(child)
+    }
+
+    fn cam(port: u16) -> CameraDef {
+        CameraDef { scheme: "rtsp".into(), host: "127.0.0.1".into(), port, path: "/cam".into(), fps: 5, width: 320, clients: vec!["client-a".into()] }
+    }
+
+    async fn wait_frames(hub: &FrameHub, n: usize, secs: u64) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline {
+            if hub.frames.load(std::sync::atomic::Ordering::Relaxed) >= n {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        false
+    }
+
+    /// End to end with the synthetic camera: sandboxed ffmpeg reaches the camera only through the relayed target,
+    /// with the host-injected credential, and publishes JPEG frames; without the approval nothing starts; a wrong
+    /// credential yields no frame; reconcile does not auto-start the relay but stops instances when approval goes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn relay_instance_streams_the_synthetic_camera() {
+        let bin = need_launcher!();
+        if !Path::new(FFMPEG).exists() {
+            eprintln!("SKIP (not run): {FFMPEG} missing");
+            return;
+        }
+        let w = sw(bin, |c| c.allow_loopback_targets = true);
+        w.install_camera("acme.camera");
+        let port = free_port();
+        let _cam = fake_camera(port, "cam", "pw:with@odd/chars");
+        let def = cam(port);
+
+        // not approved: refused
+        let loaded = w.loader.load_active("acme.camera", now());
+        if let Ok(a) = &loaded {
+            let r = w.sup.ensure_instance(a, RELAY_COMPONENT, Instance { name: "front".into(), argv: ffmpeg_argv(&def, Some("cam:pw:with@odd/chars")), targets: vec![def.target("front")], sink: Some(Arc::new(FrameHub::default())) });
+            assert!(r.is_err(), "no services approval, no relay");
+        }
+        w.approve("acme.camera");
+        let rec = w.reconcile().await;
+        assert!(rec.started.is_empty(), "the relay component is on-demand only: {:?}", rec.started);
+        let a = w.loader.load_active("acme.camera", now()).unwrap();
+
+        // hostile instance shapes
+        for bad in [
+            Instance { name: "x".into(), argv: vec!["/app/bin/svc.py".into()], targets: vec![], sink: None },
+            Instance { name: "Bad Name".into(), argv: vec![FFMPEG.into()], targets: vec![], sink: None },
+        ] {
+            assert!(w.sup.ensure_instance(&a, RELAY_COMPONENT, bad).is_err());
+        }
+
+        let hub = Arc::new(FrameHub::default());
+        let key = w.sup.ensure_instance(&a, RELAY_COMPONENT, Instance { name: "front".into(), argv: ffmpeg_argv(&def, Some("cam:pw:with@odd/chars")), targets: vec![def.target("front")], sink: Some(hub.clone()) }).unwrap();
+        assert!(wait_frames(&hub, 3, 30).await, "frames from the synthetic camera; status {}", serde_json::to_string_pretty(&w.sup.status()).unwrap());
+        let f = hub.latest().unwrap();
+        assert_eq!(&f[..2], &[0xFF, 0xD8]);
+        assert_eq!(&f[f.len() - 2..], &[0xFF, 0xD9]);
+        let st = w.sup.status().to_string();
+        assert!(!st.contains("pw:with") && !st.contains("odd%2Fchars"), "status never shows the credential");
+
+        // wrong credential: the instance runs but never gets a frame
+        let hub2 = Arc::new(FrameHub::default());
+        w.sup.ensure_instance(&a, RELAY_COMPONENT, Instance { name: "wrong".into(), argv: ffmpeg_argv(&def, Some("cam:nope")), targets: vec![def.target("wrong")], sink: Some(hub2.clone()) }).unwrap();
+        assert!(!wait_frames(&hub2, 1, 4).await, "401 from the camera, no frames");
+
+        // revoking the approval stops the instances
+        w.store.set_approval("acme.camera", "services", false, "test-admin", now()).map_err(|f| f.error).unwrap();
+        let rec = w.reconcile().await;
+        assert!(rec.stopped.iter().any(|s| s.contains("relay@front")), "{:?}", rec.stopped);
+        assert!(w.sup.hub(&key).is_none());
+        w.sup.stop_all().await;
+    }
+
+    /// The relay's network namespace has no route to anything but its one target: a camera definition pointing at a
+    /// different port is reached through the relay listener only if it is the target (target = allow-list).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn relay_cannot_reach_a_port_outside_its_target() {
+        let bin = need_launcher!();
+        if !Path::new(FFMPEG).exists() {
+            eprintln!("SKIP (not run): {FFMPEG} missing");
+            return;
+        }
+        let w = sw(bin, |c| c.allow_loopback_targets = true);
+        w.install_camera("acme.camera");
+        w.approve("acme.camera");
+        let a = w.loader.load_active("acme.camera", now()).unwrap();
+        let port = free_port();
+        let _cam = fake_camera(port, "cam", "pw");
+        // argv for the real camera, but the only target is an unused port: no frame can arrive
+        let def = cam(port);
+        let mut decoy = def.clone();
+        decoy.port = free_port();
+        let hub = Arc::new(FrameHub::default());
+        w.sup.ensure_instance(&a, RELAY_COMPONENT, Instance { name: "decoy".into(), argv: ffmpeg_argv(&def, Some("cam:pw")), targets: vec![decoy.target("decoy")], sink: Some(hub.clone()) }).unwrap();
+        assert!(!wait_frames(&hub, 1, 5).await);
+        w.sup.stop_all().await;
+    }
+}

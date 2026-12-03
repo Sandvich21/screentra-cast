@@ -1059,6 +1059,8 @@ mod provider_tests;
 // Phase 2c: service-tier supervisor, cgroups, hostile service fixtures.
 #[path = "service_tests.rs"]
 mod service_tests;
+#[path = "camera_tests.rs"]
+mod camera_tests;
 
 // Phase 3: the bundled first-party weather add-on end to end.
 #[path = "weather_tests.rs"]

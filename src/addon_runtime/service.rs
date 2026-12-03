@@ -254,6 +254,18 @@ struct Spec {
     targets: Vec<NetTarget>,
     root_dir: PathBuf,
     app_dir: PathBuf,
+    /// Phase 5: binary stdout of an on-demand instance goes to this frame hub instead of the log.
+    sink: Option<Arc<super::camera::FrameHub>>,
+}
+
+/// Phase 5: an on-demand instance of a service component whose argv and network targets the HOST built (the
+/// camera relay).  Its key is `<component>@<name>`; `reconcile` keeps it while the add-on stays active, at the
+/// same digest and approved, and stops it otherwise.
+pub struct Instance {
+    pub name: String,
+    pub argv: Vec<String>,
+    pub targets: Vec<NetTarget>,
+    pub sink: Option<Arc<super::camera::FrameHub>>,
 }
 
 impl Shared {
@@ -365,7 +377,30 @@ impl Supervisor {
 
     /// Start supervising one service component of an active, approved add-on (idempotent).
     pub fn ensure(&self, addon: &ActiveAddon, component: &str) -> Result<(), String> {
-        let key = ServiceKey { addon_id: addon.id.clone(), digest: addon.record.manifest_sha256.clone(), component: component.to_string() };
+        self.ensure_inner(addon, component, None)
+    }
+
+    /// Start (or keep) a host-built instance of `component`; requires the `services` approval like `ensure`.
+    pub fn ensure_instance(&self, addon: &ActiveAddon, component: &str, inst: Instance) -> Result<ServiceKey, String> {
+        if !addon.grant.has_approval(APPROVAL_SERVICES) {
+            return Err("the services approval is not given".into());
+        }
+        let name_ok = !inst.name.is_empty() && inst.name.len() <= 40 && inst.name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
+        if !name_ok || inst.argv.is_empty() || !inst.argv[0].starts_with("/usr/bin/") || inst.targets.len() > 4 {
+            return Err("invalid instance".into());
+        }
+        let key = ServiceKey { addon_id: addon.id.clone(), digest: addon.record.manifest_sha256.clone(), component: format!("{component}@{}", inst.name) };
+        self.ensure_inner(addon, component, Some(inst))?;
+        Ok(key)
+    }
+
+    pub fn hub(&self, key: &ServiceKey) -> Option<Arc<super::camera::FrameHub>> {
+        self.services.lock().unwrap_or_else(|e| e.into_inner()).get(key).and_then(|h| h.shared.spec.sink.clone())
+    }
+
+    fn ensure_inner(&self, addon: &ActiveAddon, component: &str, inst: Option<Instance>) -> Result<(), String> {
+        let key_component = match &inst { Some(i) => format!("{component}@{}", i.name), None => component.to_string() };
+        let key = ServiceKey { addon_id: addon.id.clone(), digest: addon.record.manifest_sha256.clone(), component: key_component };
         let mut map = self.services.lock().unwrap_or_else(|e| e.into_inner());
         if map.contains_key(&key) {
             return Ok(());
@@ -379,8 +414,11 @@ impl Supervisor {
             .into_iter()
             .find(|d| d.component == component)
             .unwrap_or_else(|| ServiceDecl::defaults_for(component));
-        let targets: Vec<NetTarget> = parse_targets(&addon.manifest.capabilities).map_err(|e| e.message)?.into_iter().filter(|t| t.component == component).collect();
-        let stage_dir = self.run_root.join(format!("{}-{}-{}", addon.id, &addon.record.manifest_sha256[..12.min(addon.record.manifest_sha256.len())], component));
+        let targets: Vec<NetTarget> = match &inst {
+            Some(i) => i.targets.clone(),
+            None => parse_targets(&addon.manifest.capabilities).map_err(|e| e.message)?.into_iter().filter(|t| t.component == component).collect(),
+        };
+        let stage_dir = self.run_root.join(format!("{}-{}-{}", addon.id, &addon.record.manifest_sha256[..12.min(addon.record.manifest_sha256.len())], key.component.replace('@', "-")));
         let _ = std::fs::remove_dir_all(&stage_dir);
         let app_dir = stage_dir.join("app");
         let root_dir = stage_dir.join("root");
@@ -390,10 +428,16 @@ impl Supervisor {
             std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&root_dir).map_err(|e| format!("stage: {e}"))?;
             std::fs::DirBuilder::new().recursive(true).mode(0o755).create(&app_dir).map_err(|e| format!("stage: {e}"))?;
         }
-        addon.stage_to(&app_dir, &comp.exec[..1]).map_err(|e| format!("stage: {}", e.message))?;
-        let mut argv = vec![format!("/app/{}", comp.exec[0])];
-        argv.extend(comp.exec[1..].iter().cloned());
-        let spec = Spec { decl, argv, targets: targets.clone(), root_dir, app_dir };
+        let (argv, sink) = match inst {
+            Some(i) => (i.argv, i.sink),
+            None => {
+                addon.stage_to(&app_dir, &comp.exec[..1]).map_err(|e| format!("stage: {}", e.message))?;
+                let mut argv = vec![format!("/app/{}", comp.exec[0])];
+                argv.extend(comp.exec[1..].iter().cloned());
+                (argv, None)
+            }
+        };
+        let spec = Spec { decl, argv, targets: targets.clone(), root_dir, app_dir, sink };
         let broker = Arc::new(NetBroker {
             targets,
             allow_loopback: self.cfg.allow_loopback_targets,
@@ -476,7 +520,8 @@ impl Supervisor {
             if !addon.grant.has_approval(APPROVAL_SERVICES) {
                 continue;
             }
-            for c in addon.manifest.components.iter().filter(|c| c.kind == "service") {
+            // A component named `relay` is on-demand only (Phase 5): the host starts host-built instances of it.
+            for c in addon.manifest.components.iter().filter(|c| c.kind == "service" && c.id != super::camera::RELAY_COMPONENT) {
                 let key = ServiceKey { addon_id: addon.id.clone(), digest: addon.record.manifest_sha256.clone(), component: c.id.clone() };
                 desired.insert(key.clone());
                 let had = self.services.lock().unwrap_or_else(|e| e.into_inner()).contains_key(&key);
@@ -488,6 +533,16 @@ impl Supervisor {
             }
         }
         for key in self.keys() {
+            if key.component.contains('@') {
+                let keep = match loader.load_active(&key.addon_id, now) {
+                    Ok(a) => a.record.manifest_sha256 == key.digest && a.grant.has_approval(APPROVAL_SERVICES),
+                    Err(_) => false,
+                };
+                if !keep && self.stop_key(&key).await {
+                    report.stopped.push(key.label());
+                }
+                continue;
+            }
             if !desired.contains(&key) && self.stop_key(&key).await {
                 report.stopped.push(key.label());
             }
@@ -613,6 +668,22 @@ async fn read_stream(mut r: impl tokio::io::AsyncRead + Unpin, shared: Arc<Share
     }
 }
 
+async fn read_frames(mut r: impl tokio::io::AsyncRead + Unpin, shared: Arc<Shared>, hub: Arc<super::camera::FrameHub>) {
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut split = super::camera::MjpegSplitter::default();
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                shared.touch_output();
+                for f in split.push(&buf[..n]) {
+                    hub.publish(f);
+                }
+            }
+        }
+    }
+}
+
 fn launcher_config(cfg: &ServiceConfig, shared: &Shared, cg: Option<&ServiceCgroup>) -> (Value, Limits) {
     let d = &shared.spec.decl;
     let memory_mb = d.memory_mb.min(cfg.max_memory_mb);
@@ -690,7 +761,10 @@ async fn run_once(cfg: &ServiceConfig, cgroups: &'static CgroupManager, shared: 
     drop(theirs);
     let mut tasks = Vec::new();
     if let Some(o) = child.stdout.take() {
-        tasks.push(tokio::spawn(read_stream(o, shared.clone())));
+        match shared.spec.sink.clone() {
+            Some(hub) => tasks.push(tokio::spawn(read_frames(o, shared.clone(), hub))),
+            None => tasks.push(tokio::spawn(read_stream(o, shared.clone()))),
+        }
     }
     if let Some(e) = child.stderr.take() {
         tasks.push(tokio::spawn(read_stream(e, shared.clone())));
