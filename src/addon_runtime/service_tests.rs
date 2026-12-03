@@ -668,7 +668,7 @@ mod camera_relay {
         let widget_manifest = |id: &str, channels: bool| -> PackageManifest {
             let mut caps = vec![json!({ "kind": "service_runtime", "services": [{ "component": "relay", "memory_mb": 256, "pids": 32 }] })];
             if channels {
-                caps.push(json!({ "kind": "network_egress", "channels": [{ "name": "ch", "url": "https://example.com/x", "params": {}, "content_types": ["application/json"], "cache_s": 1, "min_interval_s": 0, "max_bytes": 1000, "redirects": "none" }] }));
+                caps.push(json!({ "kind": "network_egress", "channels": [{ "name": "ch", "url": "https://example.com/x", "params": {}, "content_types": ["application/json"], "cache_s": 1, "min_interval_s": 0, "max_bytes": 1024, "redirects": "none" }] }));
             }
             serde_json::from_value(json!({
                 "schema_version": 2, "id": id, "name": "Cam", "version": "1.0.0",
@@ -685,6 +685,8 @@ mod camera_relay {
             let opts = InstallOptions { server_version: SERVER, now: now(), allowed_tiers: &Tier::ALL, allow_downgrade: false, source: if seeded { "seed" } else { "upload" }, seed: seeded };
             store.install(&raw(&bytes), &trust, &opts).map_err(|f| f.error).unwrap();
             if !seeded {
+                // A non-seeded service add-on needs an execution approval before it can be enabled (high risk).
+                store.set_approval(id, "services", true, "test-admin", now()).map_err(|f| f.error).unwrap();
                 store.set_enabled(id, true, now()).map_err(|f| f.error).unwrap();
             }
             let loader = AddonLoader::new(PackageStore::new(store.root().to_path_buf()), Arc::new(StaticTrust(trust)));
