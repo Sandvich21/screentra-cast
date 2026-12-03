@@ -440,6 +440,12 @@ function ripleyTemplateExpandedBounds(widgetProps, elements) {
   });
   return { width: width, height: height };
 }
+// Phase 5 follow-up: the template engine never wrote `font_family` into element styles (the editor offers it and
+// the core had the same gap), so text fell back to the browser's default serif.  Written when set and valid.
+function ripleyTemplateFontFamilyCss(p) {
+  var ff = ripleyCssFontFamily(p && (p.font_family || p.fontFamily));
+  return ff ? 'font-family:' + ripleyTplEsc(ff) + ';' : '';
+}
 function ripleyTemplateElementsHTML(widgetProps) {
   var elements = Array.isArray(widgetProps.template_elements) ? widgetProps.template_elements : [];
   if (!elements.length) return '';
@@ -484,12 +490,14 @@ function ripleyTemplateElementsHTML(widgetProps) {
          inner = p.url ? '<img src="' + ripleyTplEsc(p.url) + '" alt="' + ripleyTplEsc(p.alt || '') + '" style="width:100%;height:100%;object-fit:' + imageFit + ';border-radius:' + imageRadius + ';clip-path:' + imageClip + ';-webkit-clip-path:' + imageClip + ';">' : '';
       } else if (el.type === 'text') {
         var fs = Number(p.font_size)||24;
+        style += ripleyTemplateFontFamilyCss(p);
         style += 'color:' + ripleyTplEsc(p.color || '#fff') + ';font-size:clamp(6px,calc(' + (fs / designW * 100) + 'cqw),' + (fs * 4) + 'px);font-weight:' + ripleyTplEsc(p.font_weight || 700) + ';';
         inner = ripleyTplEsc(p.text || 'Text box');
       } else if (el.type === 'variable_text' || el.type === 'variable_icon' || el.type === 'variable' || el.type === 'date') {
         var sample = ripleyTplSample(renderEl, widgetProps);
         if (p.hide_if_empty && sample.empty) continue;
         var fs = Number(p.font_size)||26;
+        style += ripleyTemplateFontFamilyCss(p);
         style += 'color:' + ripleyTplEsc(p.color || '#fff') + ';font-size:clamp(4px,min(calc(' + (fs / designW * 100) + 'cqw),calc(' + (fs / designH * 100) + 'cqh)),' + (fs * 4) + 'px);font-weight:800;line-height:1.08;';
         inner = sample.html || ripleyTplEsc(sample.text || '');
         if (p.variable_source === 'traffic' && el.type !== 'variable_icon') {
