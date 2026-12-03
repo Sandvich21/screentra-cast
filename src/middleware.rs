@@ -64,6 +64,15 @@ fn is_client_addon_package_path(path: &str) -> bool {
         && parts[3] == "package"
 }
 
+/// `/api/addons/{id}/media/{camera}` (Phase 5).
+fn is_addon_media_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/addons/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    matches!(parts.as_slice(), [id, "media", cam] if !id.is_empty() && *id != "_v2" && !id.starts_with('.') && !cam.is_empty())
+}
+
 /// `/api/addons/{id}/public` and `/api/addons/{id}/public/{channel}`.
 fn is_addon_public_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/addons/") else {
@@ -257,6 +266,10 @@ fn is_open_path(path: &str, method: &str) -> bool {
             // the open weather routes).  The handler only serves channels the signed manifest marks public,
             // for packages signed by a first-party key; everything else is 404.
             if is_addon_public_path(path) {
+                return true;
+            }
+            // Phase 5: camera media (player capability + camera.view grant, or an admin; checked by the handler).
+            if is_addon_media_path(path) {
                 return true;
             }
             // News headlines are read by the player's news-template.html

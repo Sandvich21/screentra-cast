@@ -1261,6 +1261,8 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         .route("/api/addons/_v2/{id}/enable", post(addon_v2::enable_v2))
         .route("/api/addons/_v2/_services", get(addon_v2::services_status_v2))
+        .route("/api/addons/_v2/_cameras", get(addon_camera::cameras_list_v2))
+        .route("/api/addons/_v2/_cameras/{camera}", put(addon_camera::camera_put_v2).delete(addon_camera::camera_delete_v2))
         .route("/api/addons/_v2/{id}/disable", post(addon_v2::disable_v2))
         .route("/api/addons/_v2/{id}/rollback", post(addon_v2::rollback_v2))
         .route(
@@ -1284,6 +1286,8 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/addons/{addon_id}/public/{channel}",
             get(crate::addon_runtime::http::public_data_handler),
         )
+        // Phase 5: the constrained media channel of the camera add-on (auth + camera.view grant in the handler).
+        .route("/api/addons/{addon_id}/media/{camera}", get(addon_camera::media_handler))
         .route(
             "/api/addons/package",
             post(upload_addon_package)
@@ -9847,6 +9851,7 @@ fn reverse_name(ip: &str) -> Option<String> {
 }
 
 mod addon_v2;
+mod addon_camera;
 
 #[cfg(test)]
 mod characterization;
