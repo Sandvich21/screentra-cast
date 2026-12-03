@@ -32,8 +32,10 @@
       var data = result && result.payload;
       if (!data || typeof data !== 'object') throw new Error('traffic payload is missing');
       p._traffic_data = data;
-      if (typeof window.ripleyFilterTrafficEvents === 'function' && p._traffic_data.configured !== false && p._traffic_data.available !== false) {
-        p._traffic_data.events = window.ripleyFilterTrafficEvents(p._traffic_data.events, p, p._traffic_widget_id);
+      // traffic-runtime.js installs its helpers on its storage-backed root (storage.js), not on window.
+      var R = window.ScreentraTrafficRuntimeRoot || window;
+      if (typeof R.ripleyFilterTrafficEvents === 'function' && p._traffic_data.configured !== false && p._traffic_data.available !== false) {
+        p._traffic_data.events = R.ripleyFilterTrafficEvents(p._traffic_data.events, p, p._traffic_widget_id);
       }
       p._traffic_data_source = p._traffic_data.configured ? 'live' : 'unconfigured';
     }, function (e) {

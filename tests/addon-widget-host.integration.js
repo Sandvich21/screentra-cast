@@ -398,6 +398,47 @@ const types = (frame) => frame.posted.map((p) => p.m.type);
     await assert.rejects(Host.mountPublicWidget(makeDom().container, ID, 'main', {}, {}), /no transport/);
   }
 
+  // ---- Phase 4: per-display storage for public (first-party) widgets -------------------------------------
+  {
+    const store = new Map();
+    const ls = { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => store.set(k, String(v)) };
+    const T = 'screentra.traffic';
+    const KEY = 'screentra-cast.traffic-closure-tracking.v1';
+    store.set(KEY, '{"w":{"id:c1":1}}');                          // what the built-in player left behind
+    const t = mount({ descriptor: descriptor({ id: T, components: [{ id: 'main', frame_url: `/addon-assets/${T}/${DIGEST}/web/index.html` }] }), options: { public: true } });
+    t.dom.win.localStorage = ls;
+    t.send(msg('ready'));
+    t.send(msg('storage.get', { key: KEY }, 's1'));
+    const res = t.frame.posted.map((p) => p.m).find((m) => m.type === 'storage.result' && m.id === 's1');
+    assert(res, 'storage.get is answered');
+    assert.deepStrictEqual(res.payload, { key: KEY, value: '{"w":{"id:c1":1}}' }, 'the legacy key is read in place (no migration copy)');
+    t.send(msg('storage.set', { key: KEY, value: '{"w":{}}' }));
+    assert.strictEqual(store.get(KEY), '{"w":{}}', 'and written in place');
+    t.send(msg('storage.set', { key: 'other', value: 'x' }));
+    assert.strictEqual(store.get(`screentra-addon:${T}:other`), 'x', 'other keys are namespaced per add-on');
+    for (let i = 0; i < L.maxStorageKeys + 4; i++) t.send(msg('storage.set', { key: 'k' + i, value: 'v' }));
+    const own = [...store.keys()].filter((k) => k.startsWith(`screentra-addon:${T}:`) || k === KEY);
+    assert.strictEqual(own.length, L.maxStorageKeys, 'at most maxStorageKeys keys per add-on and display');
+    assert(!t.m.destroyed(), 'well-formed storage use is not a strike');
+    // Bad keys / values are strikes; a non-public (session) mount gets no storage at all.
+    t.send(msg('storage.set', { key: '../x', value: 'v' }));
+    t.send(msg('storage.set', { key: 'ok', value: 5 }));
+    assert(![...store.keys()].some((k) => k.includes('../x')));
+    const priv = mount();
+    priv.dom.win.localStorage = ls;
+    priv.send(msg('ready'));
+    priv.send(msg('storage.get', { key: 'other' }, 's2'));
+    const pres = priv.frame.posted.map((p) => p.m).find((m) => m.type === 'storage.result' && m.id === 's2');
+    assert(!pres || pres.payload.value === null, 'no display storage without a public first-party mount');
+    // A different add-on cannot read the traffic keys.
+    const w = mount({ options: { public: true } });
+    w.dom.win.localStorage = ls;
+    w.send(msg('ready'));
+    w.send(msg('storage.get', { key: KEY }, 's3'));
+    const wres = w.frame.posted.map((p) => p.m).find((m) => m.type === 'storage.result' && m.id === 's3');
+    assert.strictEqual(wres.payload.value, null, 'the legacy alias belongs to screentra.traffic only');
+  }
+
   // ---- static files: valid JS, no inline scripts, no network primitives in the host ------------------
   for (const f of ['static/js/addon-widget-host.js', 'static/js/addon-widget-sdk.js', 'tests/fixtures/addon-widget-src/web/widget.js']) {
     new vm.Script(fs.readFileSync(path.join(root, f), 'utf8'), { filename: f });
