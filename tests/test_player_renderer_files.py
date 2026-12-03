@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import importlib.util
 import tempfile
 import unittest
@@ -144,6 +145,27 @@ class PlayerRendererFileTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 renderer._atomic_write_text(redirected / 'status.json', '{"safe":true}')
             self.assertFalse((outside / 'status.json').exists())
+
+    def test_legacy_data_routes_are_translated_to_the_add_on_channels(self):
+        # Phase 6 (0.1.12): the server's /api/weather/forecast and /api/traffic/events are gone (410); the cached
+        # renderer's proxy asks the add-ons' public channels and answers in the old shape.
+        self.assertEqual(renderer._legacy_channel_query('/api/weather/forecast', 'lat=35.12344&lon=-97.4321'), 'lat=35.1234&lon=-97.4321')
+        self.assertEqual(renderer._legacy_channel_query('/api/traffic/events', 'lat=40&lon=-74.006&radius_miles=500'), 'lat=40&lon=-74.006&radius_miles=100')
+        self.assertEqual(renderer._legacy_channel_query('/api/traffic/events', 'lat=40&lon=-74&radius_miles=x'), 'lat=40&lon=-74&radius_miles=25')
+        for bad in ('lat=91&lon=0', 'lat=nan&lon=0', 'lon=1', ''):
+            with self.assertRaises((ValueError, KeyError)):
+                renderer._legacy_channel_query('/api/weather/forecast', bad)
+        stale = json.dumps({'payload': {'daily': {}, 'weather_meta': {'source': 'noaa_nws'}}, 'stale': True, 'at': 'x'}).encode()
+        out = json.loads(renderer._unwrap_channel_answer('/api/addons/screentra.weather/public/forecast', stale))
+        self.assertEqual(out['weather_meta']['stale'], True)
+        self.assertEqual(out['weather_meta']['stale_reason'], renderer.WEATHER_STALE_REASON)
+        events = json.dumps({'payload': {'source': 'wzdx', 'events': []}, 'stale': False}).encode()
+        self.assertEqual(json.loads(renderer._unwrap_channel_answer('/api/addons/screentra.traffic/public/events', events)), {'source': 'wzdx', 'events': []})
+        self.assertEqual(renderer._unwrap_channel_answer('/x', b'not json'), b'not json')
+        source = MODULE_PATH.read_text()
+        self.assertNotIn('_serve_camera_stream', source)
+        self.assertNotIn('ffmpeg', source.lower().replace('ffmpeg relay is gone', ''))
+        self.assertNotIn('initCachedCameraStreamWidgets', source)
 
     def test_cached_template_matches_server_text_and_weather_alert_semantics(self):
         source = renderer.PLAYER_HTML

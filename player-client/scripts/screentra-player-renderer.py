@@ -23,6 +23,7 @@ import base64
 import threading
 import selectors
 import tarfile
+import math
 import shutil
 import signal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -41,9 +42,6 @@ MAX_SYSTEM_METRICS_BYTES = 64 * 1024
 MAX_GPU_HELPER_OUTPUT_BYTES = 64 * 1024
 MAX_ERROR_BYTES = 512
 MAX_STATIC_HTML_BYTES = 2 * 1024 * 1024
-CAMERA_STREAM_URL_BYTES = 4096
-CAMERA_WIDGET_ID_BYTES = 128
-CAMERA_STREAM_FPS = 15
 WEATHER_ICON_SLUGS = frozenset({
     'clear-day', 'clear-night', 'mostly-clear-day', 'mostly-clear-night',
     'partly-cloudy-day', 'partly-cloudy-night', 'overcast-day', 'overcast-night',
@@ -1287,7 +1285,6 @@ function cachedCameraFilterName(value){return ['none','grayscale','sepia','hallo
 function cachedCameraFilterCss(value){return ({none:'none',grayscale:'grayscale(1)',sepia:'sepia(1)',halloween:'saturate(1.35) contrast(1.15) hue-rotate(300deg)'})[cachedCameraFilterName(value)];}
 function cachedCameraFilterOverlay(value,id){return cachedCameraFilterName(value)==='halloween'?`<span data-camera-filter-overlay="halloween" data-camera-filter-overlay-id="${esc(id||'')}" aria-hidden="true" style="position:absolute;inset:0;pointer-events:none;background:linear-gradient(135deg,rgba(249,115,22,.34),rgba(88,28,135,.42));mix-blend-mode:screen;opacity:.8;"></span>`:'';}
 function initCachedCameraWidgets(widgets){const nodes=document.querySelectorAll('[data-camera-widget-id]');nodes.forEach(node=>{const id=node.getAttribute('data-camera-widget-id'),widget=(widgets||[]).find(item=>String(item.id)===String(id)),p=widget&&props(widget);if(!p||p.capture_enabled!==true||!navigator.mediaDevices||typeof navigator.mediaDevices.getUserMedia!=='function'||node.tagName!=='VIDEO')return;const facing=['user','environment','left','right'].includes(p.facing_mode)?p.facing_mode:'environment';const constraints={video:{facingMode:{ideal:facing},width:{ideal:1280,max:1280},height:{ideal:720,max:720},frameRate:{ideal:30,max:30}},audio:false};node.muted=true;node.autoplay=true;node.playsInline=true;navigator.mediaDevices.getUserMedia(constraints).then(stream=>{node.srcObject=stream;const result=typeof node.play==='function'?node.play():null;if(result&&typeof result.catch==='function')result.catch(()=>{});}).catch(()=>{});});}
-function initCachedCameraStreamWidgets(widgets){const nodes=document.querySelectorAll('[data-camera-stream-widget-id]');nodes.forEach(node=>{const id=node.getAttribute('data-camera-stream-widget-id'),widget=(widgets||[]).find(item=>String(item.id)===String(id)),p=widget&&props(widget);if(!p||node.tagName!=='IMG')return;const wait=Math.max(1000,Math.min(60000,Number(p.reconnect_seconds)*1000||5000)),stallLimit=90000;let timer=null,reconnecting=false,lastSignature='',unchangedSince=Date.now();const base='/camera-stream.mjpeg?widget_id='+encodeURIComponent(id);const reconnect=()=>{if(reconnecting)return;reconnecting=true;if(timer){clearTimeout(timer);timer=null;}node.removeAttribute('src');node.src='about:blank';setTimeout(()=>{node.src=base+'&retry='+Date.now();reconnecting=false;},400);};node.onerror=()=>{if(timer||reconnecting)return;timer=setTimeout(()=>{timer=null;reconnect();},wait);};const canvas=document.createElement('canvas');canvas.width=16;canvas.height=9;const context=canvas.getContext('2d',{willReadFrequently:true});if(context){node.__cameraWatchdog=setInterval(()=>{if(!node.isConnected){clearInterval(node.__cameraWatchdog);return;}if(!node.complete||!node.naturalWidth||reconnecting)return;let signature='';try{context.drawImage(node,0,0,16,9);const pixels=context.getImageData(0,0,16,9).data;let sum=0;for(let i=0;i<pixels.length;i+=16)sum=(sum+pixels[i]*3+pixels[i+1]*5+pixels[i+2]*7)>>>0;signature=String(sum);}catch(_e){return;}if(signature!==lastSignature){lastSignature=signature;unchangedSince=Date.now();}else if(Date.now()-unchangedSince>=stallLimit)reconnect();},5000);}}); }
 function parseVideoWaitAfter(value){var text=String(value==null?'':value).trim().toLowerCase().replace(/\s*(?:seconds?|secs?|s)\s*$/,'').trim(),range=text.match(/^(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)$/),min,max;if(range){min=Number(range[1]);max=Number(range[2]);}else if(/^\d+(?:\.\d+)?$/.test(text)){min=max=Number(text);}else{return{min:0,max:0};}if(!Number.isFinite(min)||!Number.isFinite(max))return{min:0,max:0};min=Math.max(0,Math.min(86400,min));max=Math.max(0,Math.min(86400,max));if(max<min){var swap=min;min=max;max=swap;}return{min:min,max:max};}
 function videoWaitAfterSeconds(value){var parsed=parseVideoWaitAfter(value);if(parsed.max<=parsed.min)return parsed.min;var random=Math.max(0,Math.min(.999999999,Math.random()));return Number.isInteger(parsed.min)&&Number.isInteger(parsed.max)?parsed.min+Math.floor(random*(parsed.max-parsed.min+1)):parsed.min+(parsed.max-parsed.min)*random;}
 function videoWaitAfterHasDelay(value){return parseVideoWaitAfter(value).max>0;}
@@ -1300,7 +1297,7 @@ async function renderWidget(w){const t=normWidgetType(w),p=Object.assign({_widge
  else if(t==='countdown') { const target=p.countdown_mode==='duration' ? Date.now() + Math.max(1,Number(p.duration_value||1))*({seconds:1000,minutes:60000,hours:3600000,days:86400000}[p.duration_unit||'minutes']||60000) : new Date(p.targetDate||'').getTime(); const diff=Math.max(0,target-Date.now()); const d=Math.floor(diff/86400000),h=Math.floor(diff%86400000/3600000),m=Math.floor(diff%3600000/60000),s=Math.floor(diff%60000/1000); const text=Number.isFinite(target)&&target>0?(d?d+'d '+h+'h':h?h+'h '+m+'m':m?m+'m '+s+'s':s+'s'):(p.expiry_text||'Choose a date and time'); inner=`<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};text-align:center;overflow:hidden;"><div style="font-size:${cachedResponsiveFontSize(countdownFontSize(p))};font-weight:800;line-height:1;white-space:nowrap;">${esc(text)}</div></div>`; }
  else if(t==='video') { const list=Array.isArray(p.playlist)&&p.playlist.length?p.playlist:(p.url?[{url:p.url}]:[]),u=String((list[0]||{}).url||''); const fit=['cover','contain','fill','none','scale-down'].includes(p.fit)?p.fit:'cover'; inner=`<video data-video-widget-id="${esc(w.id||'')}" src="${esc(cachedAssetUrl(u))}" autoplay playsinline preload="auto" ${p.loop !== false && list.length === 1 ? 'loop' : ''} ${p.muted||p.mute?'muted':''} style="width:100%;height:100%;object-fit:${fit};background:#000;"></video>`;}
  else if(t==='image') { const list=Array.isArray(p.playlist)&&p.playlist.length?p.playlist:(p.url?[{url:p.url}]:[]),u=String((list[0]||{}).url||''); const fit=['cover','contain','fill','none','scale-down'].includes(p.fit)?p.fit:'cover'; const imageRadius=cachedCornerRadiusCss(p),imageClip=cachedCornerRadiusClipCss(p); inner=`<img data-image-widget-id="${esc(w.id||'')}" src="${esc(cachedAssetUrl(u))}" alt="${esc(p.alt||'')}" style="width:100%;height:100%;object-fit:${fit};border-radius:${imageRadius};clip-path:${imageClip};-webkit-clip-path:${imageClip};">`; }
- else if(t==='camera') { if(w._addon_type==='rtsp-stream'||p._addon_type==='rtsp-stream'){const fit=['cover','contain','fill'].includes(p.fit)?p.fit:'cover'; inner=`<div style="position:relative;width:100%;height:100%;background:#020617;overflow:hidden;"><img data-camera-stream-widget-id="${esc(w.id||'')}" src="/camera-stream.mjpeg?widget_id=${encodeURIComponent(String(w.id||''))}" style="width:100%;height:100%;object-fit:${fit};background:#020617;"></div>`;}else{const cameraFilter=cachedCameraFilterName(p.filter);const facing=['user','environment','left','right'].includes(p.facing_mode)?p.facing_mode:'environment';if(p.capture_enabled===true) inner=`<div style="position:relative;width:100%;height:100%;background:#020617;color:#cbd5e1;"><video data-camera-widget-id="${esc(w.id||'')}" data-camera-filter="${cameraFilter}" autoplay playsinline muted style="width:100%;height:100%;object-fit:cover;background:#020617;filter:${cachedCameraFilterCss(cameraFilter)};"></video>${cachedCameraFilterOverlay(cameraFilter,w.id)}<span style="position:absolute;left:.5rem;bottom:.5rem;padding:.2rem .45rem;border-radius:.25rem;background:rgba(2,6,23,.75);font:600 12px system-ui;">Camera · ${esc(facing)}</span></div>`;else inner=`<div data-camera-widget-id="${esc(w.id||'')}" style="width:100%;height:100%;display:grid;place-items:center;border:1px dashed #334155;background:#020617;color:#94a3b8;font:600 14px system-ui;text-align:center;">📷 Camera preview<br><small style="font-weight:400;">capture disabled</small></div>`;}}
+ else if(t==='camera') { if(p.addon_camera||p.addon_camera_error||w._addon_type==='rtsp-stream'||p._addon_type==='rtsp-stream'){inner=`<div data-camera-offline="${esc(w.id||'')}" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#020617;color:#94a3b8;font:600 16px system-ui,sans-serif;text-align:center;">Camera available in the live player</div>`;}else{const cameraFilter=cachedCameraFilterName(p.filter);const facing=['user','environment','left','right'].includes(p.facing_mode)?p.facing_mode:'environment';if(p.capture_enabled===true) inner=`<div style="position:relative;width:100%;height:100%;background:#020617;color:#cbd5e1;"><video data-camera-widget-id="${esc(w.id||'')}" data-camera-filter="${cameraFilter}" autoplay playsinline muted style="width:100%;height:100%;object-fit:cover;background:#020617;filter:${cachedCameraFilterCss(cameraFilter)};"></video>${cachedCameraFilterOverlay(cameraFilter,w.id)}<span style="position:absolute;left:.5rem;bottom:.5rem;padding:.2rem .45rem;border-radius:.25rem;background:rgba(2,6,23,.75);font:600 12px system-ui;">Camera · ${esc(facing)}</span></div>`;else inner=`<div data-camera-widget-id="${esc(w.id||'')}" style="width:100%;height:100%;display:grid;place-items:center;border:1px dashed #334155;background:#020617;color:#94a3b8;font:600 14px system-ui;text-align:center;">📷 Camera preview<br><small style="font-weight:400;">capture disabled</small></div>`;}}
  else if(t==='video') { const list=Array.isArray(p.playlist)&&p.playlist.length?p.playlist:(p.url?[{url:p.url}]:[]), u=String((list[0]||{}).url||''); if(isYouTubeUrl(u)){ inner=`<iframe src="${esc(youtubeEmbedUrl(u,Object.assign({},p,{muted:true})))}" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen style="width:100%;height:100%;border:0;background:#000;"></iframe>`; } else { const fit=['cover','contain','fill','none','scale-down'].includes(p.fit)?p.fit:'cover'; inner=`<video src="${esc(cachedAssetUrl(u))}" autoplay playsinline preload="auto" ${p.loop !== false && list.length === 1 ? 'loop' : ''} ${p.muted||p.mute?'muted':''} style="width:100%;height:100%;object-fit:${fit};background:#000;"></video>`; } }
  else if(t==='clock') inner=`<div class="clock" data-clock data-clock-format="${esc(p.format||'HH:mm')}" style="color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};font-size:${cachedResponsiveFontSize(Number(p.font_size||p.fontSize||48))}"></div>`;
  else if(t==='datetime'||t==='date') inner=`<div class="date" data-date data-date-format="${esc(p.format||'dddd, MMMM D')}" style="color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};font-size:${cachedResponsiveFontSize(Number(p.font_size||p.fontSize||36))}"></div>`;
@@ -1315,7 +1312,7 @@ async function renderWidget(w){const t=normWidgetType(w),p=Object.assign({_widge
  return `<div class="widget" style="${styleFor(outputWidget)}">${inner}</div>`;}
 function tickClocks(){const now=new Date();document.querySelectorAll('[data-clock]').forEach(e=>e.textContent=cachedClockText(now,e.getAttribute('data-clock-format')||'HH:mm'));document.querySelectorAll('[data-date]').forEach(e=>e.textContent=cachedDateText(now,e.getAttribute('data-date-format')||'dddd, MMMM D'));tickCountdowns();}
 function applyOrientation(value){const v=String(value||'normal');document.body.dataset.orientation=['normal','flipped','rotated_left','rotated_right'].includes(v)?v:'normal';}
-async function loadLayout(){try{const r=await fetch('/assigned-layout.json?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw new Error('no assigned layout');const txt=await readTextBounded(r,4*1024*1024);try{const c=await fetch('/api/client-config.json?ts='+Date.now(),{cache:'no-store'});if(c.ok)applyOrientation(JSON.parse(await readTextBounded(c,256*1024)).orientation);}catch(_e){}if(txt===currentHash)return;currentHash=txt;const layout=JSON.parse(txt);const layoutId=String(layout.id||layout.layout_id||'');const ws=(layout.widgets||[]).map(w=>Object.assign({_layout_id:layoutId},w)).slice().sort((a,b)=>(a.z||0)-(b.z||0));const rendered=await Promise.all(ws.map(renderWidget));document.getElementById('player').innerHTML=rendered.join('')||'<div class="fallback"><div><strong>Empty Layout</strong></div></div>';tickClocks();initCachedImageWidgets(ws);initCachedVideoWidgets(ws);initCachedCameraWidgets(ws);initCachedCameraStreamWidgets(ws);}catch(e){if(!currentHash)document.getElementById('player').innerHTML='<div class="fallback"><div><strong>Waiting for cached assigned layout</strong><span>'+esc(e.message)+'</span></div></div>';}}
+async function loadLayout(){try{const r=await fetch('/assigned-layout.json?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw new Error('no assigned layout');const txt=await readTextBounded(r,4*1024*1024);try{const c=await fetch('/api/client-config.json?ts='+Date.now(),{cache:'no-store'});if(c.ok)applyOrientation(JSON.parse(await readTextBounded(c,256*1024)).orientation);}catch(_e){}if(txt===currentHash)return;currentHash=txt;const layout=JSON.parse(txt);const layoutId=String(layout.id||layout.layout_id||'');const ws=(layout.widgets||[]).map(w=>Object.assign({_layout_id:layoutId},w)).slice().sort((a,b)=>(a.z||0)-(b.z||0));const rendered=await Promise.all(ws.map(renderWidget));document.getElementById('player').innerHTML=rendered.join('')||'<div class="fallback"><div><strong>Empty Layout</strong></div></div>';tickClocks();initCachedImageWidgets(ws);initCachedVideoWidgets(ws);initCachedCameraWidgets(ws);}catch(e){if(!currentHash)document.getElementById('player').innerHTML='<div class="fallback"><div><strong>Waiting for cached assigned layout</strong><span>'+esc(e.message)+'</span></div></div>';}}
 setInterval(tickClocks,1000);setInterval(loadLayout,5000);setInterval(()=>{currentHash='';loadLayout().catch(()=>{});},15*60*1000);loadLayout();
 
 // === Cursor auto-hide (3.5s default, configurable via /api/cursor-config.json) ===
@@ -1559,83 +1556,12 @@ def _live_player_redirect_html(server_url: str, display_index: int, connector: s
     )
 
 
-def _camera_layout_path(cache_dir: Path) -> Path:
-    display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
-    target = cache_dir / f'assigned-layout-display-{display_index}.json'
-    if display_index == 0 and not target.exists():
-        target = cache_dir / 'assigned-layout.json'
-    return target
-
-
-def _camera_stream_url(cache_dir: Path, widget_id: str) -> str | None:
-    if not isinstance(widget_id, str) or not widget_id or len(widget_id.encode('utf-8')) > CAMERA_WIDGET_ID_BYTES:
-        return None
-    try:
-        layout = _read_json_file(_camera_layout_path(cache_dir), {})
-        widgets = layout.get('widgets', [])
-        if not isinstance(widgets, list):
-            return None
-        widget = next((item for item in widgets if isinstance(item, dict) and str(item.get('id', '')) == widget_id), None)
-        props = widget.get('props', {}) if isinstance(widget, dict) else {}
-        raw_url = props.get('stream_url') if isinstance(props, dict) else None
-        if not isinstance(raw_url, str) or not raw_url or len(raw_url.encode('utf-8')) > CAMERA_STREAM_URL_BYTES:
-            return None
-        if any(character in raw_url for character in '\r\n\x00'):
-            return None
-        parsed = urllib.parse.urlparse(raw_url)
-        if parsed.scheme.lower() not in ('rtsp', 'rtsps') or not parsed.hostname:
-            return None
-        try:
-            _ = parsed.port
-        except ValueError:
-            return None
-        return raw_url
-    except Exception:
-        return None
-
-
-def _camera_stream_props(cache_dir: Path, widget_id: str) -> dict:
-    try:
-        layout = _read_json_file(_camera_layout_path(cache_dir), {})
-        widgets = layout.get('widgets', []) if isinstance(layout, dict) else []
-        if not isinstance(widgets, list):
-            return {}
-        widget = next((item for item in widgets if isinstance(item, dict) and str(item.get('id', '')) == widget_id), None)
-        props = widget.get('props', {}) if isinstance(widget, dict) else {}
-        return dict(props) if isinstance(props, dict) else {}
-    except Exception:
-        return {}
-
-
-def _camera_layout_has_rtsp_widget(cache_dir: Path) -> bool:
-    try:
-        layout = _read_json_file(_camera_layout_path(cache_dir), {})
-        widgets = layout.get('widgets', [])
-        return isinstance(widgets, list) and any(
-            isinstance(item, dict)
-            and (item.get('_addon_type') == 'rtsp-stream'
-                 or isinstance(item.get('props'), dict)
-                 and item['props'].get('_addon_type') == 'rtsp-stream')
-            for item in widgets
-        )
-    except Exception:
-        return False
-
-
-def _camera_layout_has_stream(cache_dir: Path) -> bool:
-    layout = _read_json_file(_camera_layout_path(cache_dir), {})
-    widgets = layout.get('widgets', []) if isinstance(layout, dict) else []
-    if not isinstance(widgets, list):
-        return False
-    return any(
-        _camera_stream_url(cache_dir, str(item.get('id', '')))
-        for item in widgets
-        if isinstance(item, dict) and item.get('id')
-    )
-
-
 def _camera_public_layout(layout: dict) -> dict:
-    """Remove RTSP/RTSPS source values before serving layout JSON to Chromium."""
+    """Remove RTSP/RTSPS source values before serving layout JSON to Chromium.
+
+    Phase 6 (0.1.12): servers no longer store camera URLs in layouts; this only protects a layout cached from an
+    older server until the next refresh.
+    """
     if not isinstance(layout, dict):
         return {}
     public = dict(layout)
@@ -1659,6 +1585,45 @@ def _camera_public_layout(layout: dict) -> dict:
     return public
 
 
+_LEGACY_ADDON_CHANNELS = {
+    '/api/weather/forecast': '/api/addons/screentra.weather/public/forecast',
+    '/api/traffic/events': '/api/addons/screentra.traffic/public/events',
+}
+WEATHER_STALE_REASON = 'NOAA/NWS provider unavailable; showing cached weather'
+
+
+def _legacy_channel_query(path: str, query: str) -> str:
+    """The old routes' parameters as the channel takes them (weather: 4 decimals; traffic: radius 1-100)."""
+    params = urllib.parse.parse_qs(query or '', keep_blank_values=False)
+    lat, lon = float(params['lat'][0]), float(params['lon'][0])
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError('coordinates out of range')
+    if path == '/api/weather/forecast':
+        return urllib.parse.urlencode({'lat': f'{lat:.4f}', 'lon': f'{lon:.4f}'})
+    try:
+        radius = float(params.get('radius_miles', ['25'])[0])
+    except ValueError:
+        radius = 25.0
+    radius = max(1.0, min(100.0, radius if math.isfinite(radius) else 25.0))
+    num = lambda v: str(int(v)) if float(v).is_integer() and abs(v) < 1e15 else repr(v)
+    return urllib.parse.urlencode({'lat': num(lat), 'lon': num(lon), 'radius_miles': num(radius)})
+
+
+def _unwrap_channel_answer(channel: str, body: bytes) -> bytes:
+    """`{"payload": …, "stale": …}` -> the payload; a stale forecast is marked like the core did."""
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        return body
+    if not isinstance(answer, dict) or 'payload' not in answer:
+        return body
+    payload = answer['payload']
+    if channel.endswith('/forecast') and answer.get('stale') and isinstance(payload, dict) and isinstance(payload.get('weather_meta'), dict):
+        payload['weather_meta']['stale'] = True
+        payload['weather_meta']['stale_reason'] = WEATHER_STALE_REASON
+    return json.dumps(payload).encode()
+
+
 def _proxy_live_data_request(path: str, query: str, cache_dir: Path):
     """Proxy safe live data APIs through the local renderer.
 
@@ -1669,6 +1634,15 @@ def _proxy_live_data_request(path: str, query: str, cache_dir: Path):
     """
     if path not in ('/api/weather/forecast', '/api/ics-proxy', '/api/traffic/events'):
         return None
+    # Phase 6 (0.1.12): the server's weather/traffic compatibility routes are gone; ask the add-ons' public
+    # channels and answer the cached renderer in the old shape.
+    addon_channel = _LEGACY_ADDON_CHANNELS.get(path)
+    if addon_channel is not None:
+        try:
+            query = _legacy_channel_query(path, query)
+        except ValueError:
+            return 400, 'application/json', json.dumps({'error': 'invalid request'}).encode()
+        path = addon_channel
     server = _live_player_url()
     if not server:
         return None
@@ -1702,6 +1676,8 @@ def _proxy_live_data_request(path: str, query: str, cache_dir: Path):
         if len(body) > MAX_DATA_PROXY_BYTES:
             raise ValueError('proxied data response exceeds its size limit')
         content_type = response.headers.get('Content-Type', 'application/octet-stream')
+        if addon_channel is not None:
+            return response.status, 'application/json', _unwrap_channel_answer(addon_channel, body)
         return response.status, content_type, body
 
 
@@ -1743,153 +1719,6 @@ def _proxy_weather_icon_asset(path: str, cache_dir: Path):
         if len(body) > 256 * 1024:
             raise ValueError('weather icon asset exceeds its size limit')
         return response.status, response.headers.get('Content-Type', 'image/svg+xml'), body
-
-
-def _terminate_camera_process(process) -> None:
-    if process is None:
-        return
-    if process.poll() is not None:
-        try:
-            process.wait(timeout=0.5)
-        except Exception:
-            pass
-        return
-    try:
-        if os.name == 'posix':
-            os.killpg(process.pid, signal.SIGTERM)
-        else:
-            process.terminate()
-        process.wait(timeout=1.5)
-    except Exception:
-        try:
-            if os.name == 'posix':
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
-            process.wait(timeout=1)
-        except Exception:
-            pass
-
-
-def _camera_stream_command(stream_url: str, props: dict | None = None) -> list[str]:
-    # Chromium does not decode RTSP/RTSPS directly. FFmpeg converts the one
-    # configured stream to a bounded-rate multipart JPEG response, while the
-    # URL remains server-side in the cached layout and is never placed in DOM.
-    # Per-widget settings are clamped here as a defense-in-depth boundary.
-    props = props if isinstance(props, dict) else {}
-    try:
-        camera_max_fps = max(1, min(30, int(os.environ.get('SCREENTRA_CAMERA_MAX_FPS', '30'))))
-    except (TypeError, ValueError):
-        camera_max_fps = 30
-    try:
-        output_fps = max(1, min(camera_max_fps, int(props.get('output_fps', CAMERA_STREAM_FPS))))
-    except (TypeError, ValueError):
-        output_fps = min(CAMERA_STREAM_FPS, camera_max_fps)
-    try:
-        camera_max_width = max(320, min(1920, int(os.environ.get('SCREENTRA_CAMERA_MAX_WIDTH', '1920'))))
-    except (TypeError, ValueError):
-        camera_max_width = 1920
-    try:
-        output_width = max(320, min(camera_max_width, int(props.get('output_width', 960))))
-    except (TypeError, ValueError):
-        output_width = min(960, camera_max_width)
-    # Synthetic interpolation is opt-in. With the VA-API path, minterpolate runs
-    # after hwdownload and can stall the MJPEG relay under load; plain fps
-    # output keeps the Radeon decode/scale path continuous and duplicates only as needed.
-    interpolate = props.get('frame_interpolation', False) is True and output_fps > 1
-    hwaccel = os.environ.get('SCREENTRA_FFMPEG_HWACCEL', '').strip().lower()
-    vaapi_device = os.environ.get('SCREENTRA_VAAPI_DEVICE', '/dev/dri/renderD129').strip()
-    use_vaapi = hwaccel == 'vaapi' and vaapi_device.startswith('/dev/dri/')
-    if use_vaapi:
-        # Keep interpolation in system memory because minterpolate is not a
-        # VA-API filter. Decode and resize on the Radeon, then download once for
-        # fps/interpolation and the CPU MJPEG encoder.
-        gpu_scale = f'scale_vaapi=w={output_width}:h=-2:force_original_aspect_ratio=decrease,hwdownload,format=nv12'
-        if interpolate:
-            source_fps = max(1, (output_fps + 1) // 2)
-            video_filter = (
-                f'{gpu_scale},fps={source_fps},'
-                f'minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,format=yuv420p'
-            )
-        else:
-            video_filter = f'{gpu_scale},fps={output_fps},format=yuv420p'
-    elif interpolate:
-        source_fps = max(1, (output_fps + 1) // 2)
-        video_filter = (
-            f'fps={source_fps},scale={output_width}:-2:force_original_aspect_ratio=decrease,'
-            f'minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,format=yuv420p'
-        )
-    else:
-        video_filter = f'fps={output_fps},scale={output_width}:-2:force_original_aspect_ratio=decrease'
-    ffmpeg_bin = os.environ.get('SCREENTRA_FFMPEG_BIN') or shutil.which('ffmpeg') or 'ffmpeg'
-    command = [
-        ffmpeg_bin,
-        '-nostdin',
-        '-hide_banner',
-        '-loglevel', 'error',
-        '-fflags', 'nobuffer',
-        '-flags', 'low_delay',
-        '-analyzeduration', '1000000',
-        '-probesize', '1000000',
-        '-rtsp_transport', 'tcp',
-        '-timeout', '10000000',
-    ]
-    if use_vaapi:
-        command.extend(['-hwaccel', 'vaapi', '-hwaccel_device', vaapi_device, '-hwaccel_output_format', 'vaapi'])
-    command.extend([
-        '-i', stream_url,
-        '-an',
-        '-vf', video_filter,
-        '-q:v', '8',
-        '-fps_mode', 'vfr',
-        '-f', 'mpjpeg',
-        'pipe:1',
-    ])
-    return command
-
-
-def _serve_camera_stream(handler, widget_id: str) -> None:
-    stream_url = _camera_stream_url(handler.cache_dir, widget_id)
-    ffmpeg_bin = os.environ.get('SCREENTRA_FFMPEG_BIN') or shutil.which('ffmpeg')
-    if not stream_url or not ffmpeg_bin:
-        return handler.send_text(503, 'camera stream unavailable')
-    stream_props = _camera_stream_props(handler.cache_dir, widget_id)
-    process = None
-    try:
-        process = _sp.Popen(
-            _camera_stream_command(stream_url, stream_props),
-            stdin=_sp.DEVNULL,
-            stdout=_sp.PIPE,
-            stderr=_sp.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
-        handler.send_response(200)
-        handler.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=ffmpeg')
-        handler.send_header('Cache-Control', 'no-store, no-cache, must-revalidate')
-        handler.send_header('Pragma', 'no-cache')
-        handler.send_header('Connection', 'close')
-        handler.end_headers()
-        while True:
-            chunk = process.stdout.read(64 * 1024) if process.stdout else b''
-            if not chunk:
-                break
-            handler.wfile.write(chunk)
-            handler.wfile.flush()
-    except (BrokenPipeError, ConnectionResetError, TimeoutError):
-        pass
-    except Exception:
-        # Never send the source URL or subprocess diagnostics to the browser
-        # or renderer log. The next image reconnect will retry the stream.
-        pass
-    finally:
-        if process is not None:
-            _terminate_camera_process(process)
-            try:
-                if process.stdout:
-                    process.stdout.close()
-            except Exception:
-                pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -2063,11 +1892,9 @@ class Handler(BaseHTTPRequestHandler):
         if not LOCAL_ADMIN_ENABLED and (path == '/login' or path == '/login.html' or path == '/admin.html' or path.startswith('/api/admin')):
             return self.send_text(404, 'not found')
         if path == '/camera-stream.mjpeg':
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, keep_blank_values=False)
-            widget_ids = query.get('widget_id', [])
-            if len(widget_ids) != 1:
-                return self.send_text(400, 'invalid camera stream request')
-            return _serve_camera_stream(self, widget_ids[0])
+            # Phase 6 (0.1.12): the local ffmpeg relay is gone; camera widgets are screentra.camera add-on widgets
+            # and play in the live server player.
+            return self.send_text(410, 'camera stream removed; cameras play in the live player (screentra.camera)')
         if path.startswith('/assets/weather/meteocons/'):
             try:
                 proxied = _proxy_weather_icon_asset(path, self.cache_dir)
@@ -2149,7 +1976,6 @@ class Handler(BaseHTTPRequestHandler):
             live_url = _live_player_url()
             if (ENABLE_LIVE_PLAYER_REDIRECT
                     and _heartbeat_has_live_assignment(self.cache_dir)
-                    and not _camera_layout_has_rtsp_widget(self.cache_dir)
                     and live_url
                     and _server_reachable(live_url, LIVE_PROBE_TIMEOUT_SECS)):
                 connector = _connector_for_display_index(display_index)
