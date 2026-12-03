@@ -346,6 +346,17 @@ impl TrustStore {
     /// revocation list from `dir`.  A missing directory or file is an empty store;
     /// anything present but malformed, unsigned or group/world-writable is an error.
     pub fn load(dir: &Path, legacy_key_path: Option<&Path>, now: DateTime<Utc>) -> PkgResult<TrustStore> {
+        Self::load_with_builtin(dir, legacy_key_path, &[], now)
+    }
+
+    /// Like [`TrustStore::load`], plus keys compiled into the release (the first-party add-on release key).  A
+    /// `trust.json` entry with the same id wins; a revocation list can still revoke a built-in key by id.
+    pub fn load_with_builtin(
+        dir: &Path,
+        legacy_key_path: Option<&Path>,
+        builtin: &[TrustedKey],
+        now: DateTime<Utc>,
+    ) -> PkgResult<TrustStore> {
         let mut keys: Vec<TrustedKey> = Vec::new();
         if let Some(bytes) = read_trust_file(&dir.join(TRUST_FILE))? {
             let file: TrustFile = serde_json::from_slice(&bytes)
@@ -354,6 +365,11 @@ impl TrustStore {
                 return Err(trust_err("invalid_trust", "unsupported trust.json format"));
             }
             keys = file.keys;
+        }
+        for key in builtin {
+            if !keys.iter().any(|k| k.id == key.id) {
+                keys.push(key.clone());
+            }
         }
         if let Some(path) = legacy_key_path {
             if let Some(bytes) = read_trust_file_limited(path, 64 * 1024)? {

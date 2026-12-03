@@ -1,0 +1,16 @@
+{
+  "format": "screentra-trust-1",
+  "keys": [
+    {
+      "id": "ed25519:1f9011325d03ccdc",
+      "label": "Screentra Cast first-party add-on release key (2026-12)",
+      "tier": "first_party",
+      "public_key": "xDTtCK++ZOHd1qsQ/UzIUmAA23pHAizdHSA2+vIu8kU=",
+      "allowed_id_prefixes": [
+        "screentra"
+      ],
+      "can_sign_revocations": false,
+      "legacy": false
+    }
+  ]
+}
