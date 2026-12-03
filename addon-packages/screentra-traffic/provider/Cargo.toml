@@ -14,7 +14,7 @@ path = "src/lib.rs"
 
 [dependencies]
 # Same serde_json as the server (float formatting and key order must match the core byte for byte).
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.154", default-features = false, features = ["std", "float_roundtrip"] }
 serde = { version = "1", default-features = false, features = ["std", "derive"] }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }

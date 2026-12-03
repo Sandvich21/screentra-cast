@@ -656,6 +656,13 @@ storage bridge. The player's own traffic load/refresh is gone. `preview.js` `ref
 * Live HTTP, old core binary (3900) vs new (3910) on the test instances, `fetched_at` masked: see the Phase 4
   report (`/home/tech/addon-phase4-test/compare-*.json`).
 
+### Live-parity fixes found by the comparison
+* A 100-mile 511PA request queued 64 tooltip fetches in one host op, over the helper's 8 KiB host-request cap
+  (`bad_pointer`, 502). Host ops may now be 64 KiB.
+* A Nebraska coordinate differed by 1 ULP (`-96.71214699999999` vs `-96.712147`): `serde_json`'s default float
+  parser is not correctly rounded and a provider answer is parsed twice (provider, gateway). `float_roundtrip` is now
+  enabled in the server and in the provider.
+
 ### Known differences
 * `PENNDOT_RCRS_LIVE_URL` is gone, since a package reaches only its declared URLs.
 * DriveNWT data files must match `https://drivenwt.ca/Dynamic/{file}`.
