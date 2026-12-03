@@ -1,0 +1,214 @@
+{
+  "schema_version": 2,
+  "id": "screentra.weather",
+  "name": "Weather",
+  "version": "0.1.10",
+  "description": "First-party weather add-on (Phase 3): NOAA/NWS forecasts and OpenStreetMap place search as a sandboxed WASM provider, plus the weather widget frame. Bundled with and pinned to the core release.",
+  "publisher": {
+    "name": "Screentra Cast"
+  },
+  "compat": {
+    "min_server_version": "0.1.10",
+    "max_server_version": "0.1.11",
+    "host_api": "1"
+  },
+  "components": [
+    {
+      "type": "provider",
+      "id": "nws",
+      "entry": "wasm/weather.wasm",
+      "limits": {
+        "fuel": 60000000
+      }
+    },
+    {
+      "type": "widget",
+      "id": "forecast",
+      "entry": "web/index.html"
+    }
+  ],
+  "capabilities": [
+    {
+      "kind": "network_egress",
+      "channels": [
+        {
+          "name": "nws_points",
+          "url": "https://api.weather.gov/points/{lat},{lon}",
+          "params": {
+            "lat": {
+              "type": "number",
+              "min": -90,
+              "max": 90
+            },
+            "lon": {
+              "type": "number",
+              "min": -180,
+              "max": 180
+            }
+          },
+          "cache_s": 3600,
+          "min_interval_s": 0,
+          "max_bytes": 65536,
+          "content_types": [
+            "application/geo+json",
+            "application/json"
+          ]
+        },
+        {
+          "name": "nws_forecast",
+          "url": "https://api.weather.gov/gridpoints/{office}/{x},{y}/forecast",
+          "params": {
+            "office": {
+              "type": "string",
+              "max_len": 4
+            },
+            "x": {
+              "type": "integer",
+              "min": 0,
+              "max": 9999
+            },
+            "y": {
+              "type": "integer",
+              "min": 0,
+              "max": 9999
+            }
+          },
+          "cache_s": 300,
+          "min_interval_s": 0,
+          "max_bytes": 262144,
+          "content_types": [
+            "application/geo+json",
+            "application/json"
+          ]
+        },
+        {
+          "name": "nws_hourly",
+          "url": "https://api.weather.gov/gridpoints/{office}/{x},{y}/forecast/hourly",
+          "params": {
+            "office": {
+              "type": "string",
+              "max_len": 4
+            },
+            "x": {
+              "type": "integer",
+              "min": 0,
+              "max": 9999
+            },
+            "y": {
+              "type": "integer",
+              "min": 0,
+              "max": 9999
+            }
+          },
+          "cache_s": 300,
+          "min_interval_s": 0,
+          "max_bytes": 1048576,
+          "content_types": [
+            "application/geo+json",
+            "application/json"
+          ]
+        },
+        {
+          "name": "nws_alerts",
+          "url": "https://api.weather.gov/alerts/active?point={lat},{lon}",
+          "params": {
+            "lat": {
+              "type": "number",
+              "min": -90,
+              "max": 90
+            },
+            "lon": {
+              "type": "number",
+              "min": -180,
+              "max": 180
+            }
+          },
+          "cache_s": 300,
+          "min_interval_s": 0,
+          "max_bytes": 1048576,
+          "content_types": [
+            "application/geo+json",
+            "application/json"
+          ]
+        },
+        {
+          "name": "nominatim",
+          "url": "https://nominatim.openstreetmap.org/search?q={q}&limit={limit}&format=jsonv2&addressdetails=1",
+          "params": {
+            "q": {
+              "type": "string",
+              "max_len": 110
+            },
+            "limit": {
+              "type": "integer",
+              "min": 1,
+              "max": 10
+            }
+          },
+          "cache_s": 600,
+          "min_interval_s": 0,
+          "max_bytes": 1048576,
+          "content_types": [
+            "application/json"
+          ]
+        }
+      ]
+    },
+    {
+      "kind": "widget_provide",
+      "channels": [
+        {
+          "name": "forecast",
+          "component": "nws",
+          "public": true,
+          "cache_s": 300,
+          "min_interval_s": 0,
+          "params": {
+            "lat": {
+              "type": "number",
+              "min": -90,
+              "max": 90
+            },
+            "lon": {
+              "type": "number",
+              "min": -180,
+              "max": 180
+            }
+          }
+        },
+        {
+          "name": "lookup",
+          "component": "nws",
+          "public": true,
+          "cache_s": 600,
+          "min_interval_s": 0,
+          "params": {
+            "q": {
+              "type": "string",
+              "max_len": 100
+            },
+            "count": {
+              "type": "integer",
+              "min": 1,
+              "max": 10,
+              "required": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "kind": "events_publish",
+      "channels": [
+        {
+          "name": "forecast_latest",
+          "allow": [
+            "screentra.calendar"
+          ],
+          "min_interval_s": 0,
+          "max_bytes": 16384
+        }
+      ]
+    }
+  ]
+}
