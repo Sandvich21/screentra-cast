@@ -271,7 +271,10 @@ function ripleyTrafficMapImageHtml(event) {
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) return ripleyTrafficMapPlaceholderHtml();
   var category = String(event.category || 'other');
   var label = [event.road || 'Traffic event', event.direction || '', event.description || ''].filter(Boolean).join(' · ');
-  var src = '/api/traffic/map.png?lat=' + encodeURIComponent(lat.toFixed(6)) + '&lon=' + encodeURIComponent(lon.toFixed(6)) + '&category=' + encodeURIComponent(category);
+  // Phase 6: the traffic add-on's raw image channel (was the core's /api/traffic/map.png); only the three styled
+  // categories travel, everything else is drawn as "other" by the provider.
+  var mapCategory = String(category).toLowerCase();
+  var src = '/api/addons/screentra.traffic/public/map/image?lat=' + encodeURIComponent(lat.toFixed(6)) + '&lon=' + encodeURIComponent(lon.toFixed(6)) + (['crash', 'closure', 'delay'].indexOf(mapCategory) >= 0 ? '&category=' + mapCategory : '');
   return '<span style="display:block;position:relative;width:100%;height:100%;overflow:hidden;background:#0f172a;">' +
     '<img data-ripley-fallback="1" src="' + ripleyTplEsc(src) + '" alt="' + ripleyTplEsc(label) + '" loading="eager" style="display:block;width:100%;height:100%;object-fit:cover;">' +
     '<span aria-hidden="true" style="display:none;align-items:center;justify-content:center;width:100%;height:100%;font-size:42%;background:linear-gradient(135deg,#243447,#0f172a);color:#f8fafc;">🗺️</span>' +

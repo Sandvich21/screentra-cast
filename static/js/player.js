@@ -5,18 +5,6 @@ const PLAYER_HASH_PARAMS = new URLSearchParams(window.location.hash.slice(1));
 const PLAYER_CAPABILITY = PLAYER_HASH_PARAMS.get('player_capability') || PLAYER_URL_PARAMS.get('player_capability') || '';
 const PLAYER_RENDERER_URL = PLAYER_HASH_PARAMS.get('renderer_url') || '';
 const PLAYER_CLIENT_ID = PLAYER_URL_PARAMS.get('client_id') || '';
-function cameraStreamUrl(widgetId, layoutId) {
-  if (PLAYER_RENDERER_URL) {
-    return PLAYER_RENDERER_URL.replace(/\/?$/, '/') + 'camera-stream.mjpeg?widget_id=' + encodeURIComponent(String(widgetId || ''));
-  }
-  layoutId = layoutId || window.__ripleyCameraLayoutId || '';
-  if (!layoutId) return '';
-  var url = '/camera-stream.mjpeg?layout_id=' + encodeURIComponent(String(layoutId)) + '&widget_id=' + encodeURIComponent(String(widgetId || ''));
-  if (PLAYER_CLIENT_ID && PLAYER_CAPABILITY) {
-    url += '&client_id=' + encodeURIComponent(PLAYER_CLIENT_ID) + '&player_capability=' + encodeURIComponent(PLAYER_CAPABILITY);
-  }
-  return url;
-}
 function playerFetch(url, options) {
   options = options || {};
   const headers = new Headers(options.headers || {});
@@ -254,7 +242,10 @@ function ripleyTrafficMapImageHtml(event) {
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) return ripleyTrafficMapPlaceholderHtml();
   var category = String(event.category || 'other');
   var label = [event.road || 'Traffic event', event.direction || '', event.description || ''].filter(Boolean).join(' · ');
-  var src = '/api/traffic/map.png?lat=' + encodeURIComponent(lat.toFixed(6)) + '&lon=' + encodeURIComponent(lon.toFixed(6)) + '&category=' + encodeURIComponent(category);
+  // Phase 6: the traffic add-on's raw image channel (was the core's /api/traffic/map.png); only the three styled
+  // categories travel, everything else is drawn as "other" by the provider.
+  var mapCategory = String(category).toLowerCase();
+  var src = '/api/addons/screentra.traffic/public/map/image?lat=' + encodeURIComponent(lat.toFixed(6)) + '&lon=' + encodeURIComponent(lon.toFixed(6)) + (['crash', 'closure', 'delay'].indexOf(mapCategory) >= 0 ? '&category=' + mapCategory : '');
   return '<span style="display:block;position:relative;width:100%;height:100%;overflow:hidden;background:#0f172a;">' +
     '<img data-ripley-fallback="1" src="' + ripleyTplEsc(src) + '" alt="' + ripleyTplEsc(label) + '" loading="eager" style="display:block;width:100%;height:100%;object-fit:cover;">' +
     '<span aria-hidden="true" style="display:none;align-items:center;justify-content:center;width:100%;height:100%;font-size:42%;background:linear-gradient(135deg,#243447,#0f172a);color:#f8fafc;">🗺️</span>' +
@@ -914,8 +905,7 @@ function buildWidgetHTML(w) {
       html += buildInteractiveKeyboardHTML(w);
     }
   } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
-    // Phase 5: a camera of the screentra.camera add-on (legacy rtsp-stream widgets keep /camera-stream.mjpeg,
-    // which the server now serves through the add-on too).
+    // Phase 5: a camera of the screentra.camera add-on.
     html += ripleyAddonSlots.slotHTML('screentra.camera', 'view', Object.assign(ripleyAddonSlots.props(p, 'camera'), { camera: p.addon_camera }));
   } else if (w.widget_type === 'weather') {
     // Phase 3: weather is the bundled first-party add-on screentra.weather.  Its sandboxed frame renders both
@@ -1063,15 +1053,12 @@ function buildWidgetHTML(w) {
       html += '<div data-image-widget-id="' + ripleyTplEsc(w.id) + '" aria-hidden="true" style="width:100%;height:100%;"></div>';
     }
   } else if (w.widget_type === 'camera') {
-    var cameraStreamWidget = w._addon_type === 'rtsp-stream' || p._addon_type === 'rtsp-stream';
-    if (cameraStreamWidget) {
-      var cameraStreamUrlValue = cameraStreamUrl(w.id, w._layout_id);
-      var streamFit = ['cover', 'contain', 'fill'].indexOf(p.fit) >= 0 ? p.fit : 'cover';
-      if (cameraStreamUrlValue) {
-        html += '<div style="width:100%;height:100%;position:relative;background:#020617;overflow:hidden;"><img data-camera-stream-widget-id="' + ripleyTplEsc(w.id) + '" data-camera-stream-reconnect="' + ripleyTplEsc(String(Math.max(1, Math.min(60, Number(p.reconnect_seconds) || 5)))) + '" src="' + ripleyTplEsc(cameraStreamUrlValue) + '" alt="" style="width:100%;height:100%;object-fit:' + streamFit + ';background:#020617;"><span data-camera-stream-status="' + ripleyTplEsc(w.id) + '" style="position:absolute;left:.5rem;bottom:.5rem;padding:.25rem .45rem;border-radius:.35rem;background:rgba(2,6,23,.8);color:#cbd5e1;font:600 12px system-ui,sans-serif;">Connecting to camera…</span></div>';
-      } else {
-        html += '<div data-camera-stream-widget-id="' + ripleyTplEsc(w.id) + '" style="width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.4rem;background:#020617;border:1px dashed #334155;color:#94a3b8;font:600 clamp(12px,2cqw,22px) system-ui,sans-serif;text-align:center;"><div>📹 rstp widget</div><small style="font-weight:400;">Available on a physical player with FFmpeg</small></div>';
-      }
+    // Phase 6 (0.1.12): the legacy rtsp-stream path is gone; the layout migration turned those widgets into
+    // screentra.camera cameras (props.addon_camera, rendered above) or marked them with addon_camera_error.
+    var cameraLegacyError = typeof p.addon_camera_error === 'string' && p.addon_camera_error ? p.addon_camera_error
+      : ((w._addon_type === 'rtsp-stream' || p._addon_type === 'rtsp-stream' || typeof p.stream_url === 'string') ? 'This camera must be set up again in the Camera add-on' : '');
+    if (cameraLegacyError) {
+      html += '<div data-camera-migration-error="' + ripleyTplEsc(w.id) + '" style="width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;padding:1em;text-align:center;background:#020617;border:1px dashed #334155;color:#94a3b8;font:600 clamp(12px,2cqmin,22px) system-ui,sans-serif;">' + ripleyTplEsc(cameraLegacyError) + '</div>';
     } else {
       var cameraCaptureEnabled = p.capture_enabled === true;
       var cameraFilter = ripleyCameraFilterName(p.filter);
@@ -1296,13 +1283,11 @@ async function startCountdownRuntime(root, currentLayout, clientId, layoutCache,
     // fallback if the fresh request fails.
     var target = await fetchAndCacheLayout(targetId, true) || layoutCache[targetId];
     if (!target) { lg('Countdown target layout missing: ' + targetId); return; }
-    window.__ripleyCameraLayoutId = target.id || '';
     root.innerHTML = (target.widgets || []).slice().sort(function(a,b){ return a.z - b.z; }).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id})); }).join('');
     ripleyFitTrafficTemplateText(root);
     injectInstalledFontsIntoIframes(root);
     initVideoWidgets(target.widgets || [], root);
     initCameraWidgets(target.widgets || [], root);
-    initCameraStreamWidgets(target.widgets || [], root);
     initImageWidgets(target.widgets || [], root);
     cacheLayout(target);
     await startCountdownRuntime(root, target, clientId, layoutCache, fetchAndCacheLayout, cacheLayout, wireInteractiveRuntime);
@@ -1416,137 +1401,6 @@ function initCameraWidgets(widgets, root) {
       var status = root.querySelector ? root.querySelector('[data-camera-status="' + ripleyTplEsc(w.id) + '"]') : null;
       if (status) status.textContent = 'Camera unavailable';
     });
-  });
-}
-
-function previewCameraAuthToken() {
-  try {
-    var token = localStorage.getItem('signage.adminToken') || '';
-    return token ? (token.indexOf('Bearer ') === 0 ? token : 'Bearer ' + token) : '';
-  } catch (_) { return ''; }
-}
-function startAuthenticatedCameraPreview(node, status, retryMs) {
-  if (node.__cameraPreviewRetry) { clearTimeout(node.__cameraPreviewRetry); node.__cameraPreviewRetry = null; }
-  if (node.__cameraPreviewAbort) { try { node.__cameraPreviewAbort.abort(); } catch (_) {} }
-  var token = previewCameraAuthToken();
-  if (!token) {
-    if (status) status.textContent = 'Preview authentication required';
-    return;
-  }
-  var controller = new AbortController();
-  node.__cameraPreviewAbort = controller;
-  var responseUrl = node.getAttribute('data-camera-stream-url') || node.src;
-  fetch(responseUrl, { headers: { Authorization: token }, cache: 'no-store', signal: controller.signal }).then(function(response) {
-    if (!response.ok || !response.body) throw new Error('camera stream HTTP ' + response.status);
-    if (status) status.textContent = '';
-    var reader = response.body.getReader();
-    var buffer = new Uint8Array(0);
-    var previousUrl = '';
-    function append(part) {
-      var merged = new Uint8Array(buffer.length + part.length);
-      merged.set(buffer); merged.set(part, buffer.length); buffer = merged;
-    }
-    function consume() {
-      var soi = -1, eoi = -1;
-      for (var i = 0; i + 1 < buffer.length; i++) {
-        if (buffer[i] === 0xff && buffer[i + 1] === 0xd8) { soi = i; break; }
-      }
-      if (soi < 0) { if (buffer.length > 65536) buffer = buffer.slice(buffer.length - 2); return false; }
-      for (var j = soi + 2; j + 1 < buffer.length; j++) {
-        if (buffer[j] === 0xff && buffer[j + 1] === 0xd9) { eoi = j + 2; break; }
-      }
-      if (eoi < 0) { if (soi > 0) buffer = buffer.slice(soi); return false; }
-      var blob = new Blob([buffer.slice(soi, eoi)], { type: 'image/jpeg' });
-      var nextUrl = URL.createObjectURL(blob);
-      node.src = nextUrl;
-      if (previousUrl) URL.revokeObjectURL(previousUrl);
-      previousUrl = nextUrl;
-      buffer = buffer.slice(eoi);
-      return true;
-    }
-    function read() {
-      return reader.read().then(function(part) {
-        if (part.done) throw new Error('camera stream ended');
-        append(part.value || new Uint8Array());
-        while (consume()) {}
-        return read();
-      });
-    }
-    return read();
-  }).catch(function(error) {
-    if (controller.signal.aborted) return;
-    if (status) status.textContent = 'Camera unavailable; retrying…';
-    node.__cameraPreviewRetry = setTimeout(function() {
-      node.__cameraPreviewRetry = null;
-      startAuthenticatedCameraPreview(node, status, retryMs);
-    }, retryMs);
-  });
-}
-function initCameraStreamWidgets(widgets, root) {
-  root = root || document;
-  var nodes = root.querySelectorAll ? root.querySelectorAll('[data-camera-stream-widget-id]') : [];
-  (widgets || []).forEach(function(w) {
-    var p = w.props || {};
-    if (w.widget_type !== 'camera' || (typeof p.stream_url !== 'string' && p._addon_type !== 'rtsp-stream')) return;
-    var node = null;
-    for (var i = 0; i < nodes.length; i++) {
-      if (nodes[i].getAttribute('data-camera-stream-widget-id') === String(w.id) && nodes[i].tagName === 'IMG') { node = nodes[i]; break; }
-    }
-    if (!node || !node.src) return;
-    var status = root.querySelector ? root.querySelector('[data-camera-stream-status="' + ripleyTplEsc(w.id) + '"]') : null;
-    var retryMs = Math.max(1000, Math.min(60000, Number(node.getAttribute('data-camera-stream-reconnect')) * 1000 || 5000));
-    var stallLimit = 90000;
-    var retryTimer = null;
-    var reconnecting = false;
-    var baseUrl = cameraStreamUrl(w.id);
-    function reconnect() {
-      if (reconnecting || !baseUrl) return;
-      reconnecting = true;
-      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
-      node.removeAttribute('src');
-      node.src = 'about:blank';
-      setTimeout(function() {
-        node.src = baseUrl + '&retry=' + Date.now();
-        reconnecting = false;
-      }, 400);
-    }
-    if (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode) {
-      node.setAttribute('data-camera-stream-url', node.src);
-      node.onerror = null;
-      startAuthenticatedCameraPreview(node, status, retryMs);
-      return;
-    }
-    node.onerror = function() {
-      if (status) status.textContent = 'Camera unavailable; retrying…';
-      if (retryTimer || reconnecting) return;
-      retryTimer = setTimeout(function() { retryTimer = null; reconnect(); }, retryMs);
-    };
-    node.onload = function() { if (status) status.textContent = ''; };
-    var canvas = document.createElement('canvas');
-    canvas.width = 16;
-    canvas.height = 9;
-    var context = canvas.getContext('2d', {willReadFrequently: true});
-    if (!context) return;
-    var lastSignature = '';
-    var unchangedSince = Date.now();
-    node.__cameraWatchdog = setInterval(function() {
-      if (!node.isConnected) { clearInterval(node.__cameraWatchdog); return; }
-      if (!node.complete || !node.naturalWidth || reconnecting) return;
-      var signature = '';
-      try {
-        context.drawImage(node, 0, 0, 16, 9);
-        var pixels = context.getImageData(0, 0, 16, 9).data;
-        var sum = 0;
-        for (var j = 0; j < pixels.length; j += 16) sum = (sum + pixels[j] * 3 + pixels[j + 1] * 5 + pixels[j + 2] * 7) >>> 0;
-        signature = String(sum);
-      } catch (_) { return; }
-      if (signature !== lastSignature) {
-        lastSignature = signature;
-        unchangedSince = Date.now();
-      } else if (Date.now() - unchangedSince >= stallLimit) {
-        reconnect();
-      }
-    }, 5000);
   });
 }
 
@@ -1847,20 +1701,17 @@ async function init() {
         // slideshow; for interactive layouts we just render straight into the
         // single region (the slideshow is paused while interactive is up).
         var rg = root;
-        window.__ripleyCameraLayoutId = currentLayout.id || '';
         rg.innerHTML = widgetsFilter(currentLayout.widgets).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: currentLayout.id})); }).join('');
         ripleyFitTrafficTemplateText(rg);
         cacheLayout(currentLayout);
         var targetWidgets = widgetsFilter(target.widgets).sort(function(a,b){ return a.z - b.z; });
         // Defer the swap so any error above doesn't strand the user.
         setTimeout(function(){
-          window.__ripleyCameraLayoutId = target.id || '';
           rg.innerHTML = targetWidgets.map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id})); }).join('');
           ripleyFitTrafficTemplateText(rg);
           injectInstalledFontsIntoIframes(rg);
           initVideoWidgets(target.widgets || [], rg);
           initCameraWidgets(target.widgets || [], rg);
-          initCameraStreamWidgets(target.widgets || [], rg);
           initImageWidgets(target.widgets || [], rg);
           cacheLayout(target);
           wireInteractiveRuntime(rg, target, clientId);
@@ -1917,7 +1768,6 @@ async function init() {
         }
       }
       var html = '';
-      window.__ripleyCameraLayoutId = ly.id || '';
       for (var j = 0; j < ws.length; j++) { html += buildWidgetHTML(Object.assign({}, ws[j], {_layout_id: ly.id})); }
       layer.innerHTML = html;
       ripleyFitTrafficTemplateText(layer);
@@ -1925,7 +1775,6 @@ async function init() {
       initMusicWidgets(ws);
       initVideoWidgets(ws, layer);
       initCameraWidgets(ws, layer);
-      initCameraStreamWidgets(ws, layer);
       initImageWidgets(ws, layer);
       // Wire interactive runtime if this layer is the active one and the
       // layout is interactive (the slideshow engine for non-interactive

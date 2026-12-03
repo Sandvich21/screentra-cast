@@ -136,8 +136,9 @@ function getWeatherIcon(dateStr) {
 
 function fetchWeatherData() {
   if (!INCLUDE_WEATHER || !LAT || !LON) return Promise.resolve();
-  var url = '/api/weather/forecast?lat=' + encodeURIComponent(LAT) + '&lon=' + encodeURIComponent(LON);
-  return fetch(url).then(function(r){return readCalendarJsonBounded(r);}).then(function(d){weatherData=d;}).catch(function(){});
+  // Phase 6: the weather add-on's public channel (the core's /api/weather/forecast was removed in 0.1.12).
+  var url = '/api/addons/screentra.weather/public/forecast?lat=' + encodeURIComponent(Number(LAT).toFixed(4)) + '&lon=' + encodeURIComponent(Number(LON).toFixed(4));
+  return fetch(url).then(function(r){return readCalendarJsonBounded(r);}).then(function(d){weatherData=d && d.payload && d.payload.daily ? d.payload : null;}).catch(function(){});
 }
 
 function parseICS(text) {

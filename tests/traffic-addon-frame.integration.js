@@ -15,6 +15,11 @@ const lib = require('./support/traffic-addon-frame.lib.js');
 const web = path.join(__dirname, '..', 'addon-packages', 'screentra-traffic', 'package', 'web');
 const read = (f) => fs.readFileSync(path.join(web, f), 'utf8');
 const golden = JSON.parse(fs.readFileSync(path.join(__dirname, 'golden', 'traffic_addon_frame.json'), 'utf8'));
+// Phase 6 (0.1.12): the only intended change: the event map image comes from the add-on's raw image channel instead
+// of the removed core /api/traffic/map.png, and only crash/closure/delay travel as a category.
+const phase6MapUrl = (html) => html.replace(/\/api\/traffic\/map\.png\?(lat=[^&"]+&amp;lon=[^&"]+)(?:&amp;category=([a-z_]+))?/g,
+  (m, coords, cat) => `/api/addons/screentra.traffic/public/map/image?${coords}${['crash', 'closure', 'delay'].includes(cat) ? `&amp;category=${cat}` : ''}`);
+for (const k of Object.keys(golden)) golden[k].html = phase6MapUrl(golden[k].html);
 
 // index.html order after sdk.js (the host bridge, mocked here).
 const order = [...read('index.html').matchAll(/<script src="([^"]+)"><\/script>/g)].map((m) => m[1]);

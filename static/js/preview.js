@@ -100,7 +100,6 @@ function preparePreviewVideoPlayback(root){
 }
 function renderShared(layout){
  window.__previewLayout=layout;
- window.__ripleyCameraLayoutId=layout && layout.id || '';
  ripleySetRenderOrientation(layout);
  document.body.classList.toggle('preview-portrait', layout && layout.canvas_orientation === 'portrait');
  const stage=document.getElementById('stage'); stage.innerHTML=(layout.widgets||[]).slice().sort((a,b)=>(a.z||0)-(b.z||0)).map(function(w){
@@ -115,7 +114,6 @@ function renderShared(layout){
  if(typeof ripleyFitTrafficTemplateText==='function') ripleyFitTrafficTemplateText(stage);
  if(typeof initVideoWidgets==='function') initVideoWidgets(layout.widgets||[], stage);
  if(typeof initCameraWidgets==='function') initCameraWidgets(layout.widgets||[], stage);
- if(typeof initCameraStreamWidgets==='function') initCameraStreamWidgets(layout.widgets||[], stage);
  preparePreviewVideoPlayback(stage);
  if(typeof initImageWidgets==='function') initImageWidgets(layout.widgets||[], stage);
  if(typeof injectInstalledFontsIntoIframes==='function') injectInstalledFontsIntoIframes(stage);
