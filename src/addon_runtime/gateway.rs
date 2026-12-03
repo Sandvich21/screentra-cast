@@ -184,12 +184,44 @@ impl Gateway {
         now: DateTime<Utc>,
         mono: Instant,
     ) -> Result<ChannelResponse, RuntimeError> {
+        self.request_scoped(addon_id, channel, supplied, now, mono, false).await
+    }
+
+    /// The unauthenticated path (`/api/addons/{id}/public/{channel}`, and the core's compatibility routes):
+    /// only `widget_provide` channels the signed manifest marks `public`, and only for packages signed by a
+    /// key the *live* trust store lists as first-party.  Everything else looks like an unknown channel.
+    pub async fn request_public(
+        &self,
+        addon_id: &str,
+        channel: &str,
+        supplied: &BTreeMap<String, String>,
+        now: DateTime<Utc>,
+        mono: Instant,
+    ) -> Result<ChannelResponse, RuntimeError> {
+        self.request_scoped(addon_id, channel, supplied, now, mono, true).await
+    }
+
+    async fn request_scoped(
+        &self,
+        addon_id: &str,
+        channel: &str,
+        supplied: &BTreeMap<String, String>,
+        now: DateTime<Utc>,
+        mono: Instant,
+        public_only: bool,
+    ) -> Result<ChannelResponse, RuntimeError> {
         let addon = self.loader.load_active(addon_id, now)?;
         let decl = addon
             .channels
             .iter()
             .find(|c| c.name() == channel)
             .ok_or_else(|| RuntimeError::new(404, "unknown_channel", "the add-on does not declare this channel"))?;
+        if public_only {
+            let public = matches!(decl, ChannelDecl::Provider(p) if p.public);
+            if !public || addon.signer_tier != crate::addon_pkg::trust::Tier::FirstParty {
+                return Err(RuntimeError::new(404, "unknown_channel", "the add-on does not declare this channel"));
+            }
+        }
         if !addon.grant.capabilities.iter().any(|g| g == decl.required_capability()) {
             return Err(RuntimeError::new(403, "not_granted", "the add-on was not granted this channel's capability"));
         }
@@ -335,7 +367,8 @@ impl Gateway {
             .ok_or_else(|| RuntimeError::new(500, "integrity", "the provider component is missing"))?;
         let entry = component.entry.as_deref().ok_or_else(|| RuntimeError::new(500, "integrity", "the provider has no module"))?;
         let module = addon.read_asset(addon.url_digest(), entry)?;
-        let key = ProviderKey { addon_id: addon.id.clone(), digest: addon.record.manifest_sha256.clone(), component: component.id.clone() };
+        let fuel = component.limits.as_ref().and_then(|l| l.fuel);
+        let key = ProviderKey { addon_id: addon.id.clone(), digest: addon.record.manifest_sha256.clone(), component: component.id.clone(), fuel };
         let request = serde_json::json!({ "channel": channel.name, "params": values });
         let out = host
             .call(&key, &module.bytes, request, |op, req| async move { self.provider_host_op(addon, &op, &req, now, mono).await })
@@ -347,6 +380,13 @@ impl Gateway {
                 return stale_response(failure.to_runtime());
             }
         };
+        // A *soft error* (`{"$error": "<code>"}`, ABI v1): the provider ran fine but has nothing fresh to say
+        // (its upstream is down, the location is not covered, …).  Not cached, not counted against the
+        // provider's breaker; the stale cache answers if it can.
+        if let Some(code) = soft_error_code(&out.response) {
+            log::info!("addon {} channel {}: provider soft error: {code}", addon.id, channel.name);
+            return stale_response(RuntimeError::new(502, "provider_unavailable", format!("the provider has no data ({code})")));
+        }
         let size = serde_json::to_vec(&out.response).map(|v| v.len()).unwrap_or(usize::MAX);
         if size > MAX_PAYLOAD_BYTES {
             return stale_response(RuntimeError::new(502, "too_large", "payload exceeds the widget payload cap"));
@@ -430,7 +470,7 @@ impl Gateway {
             }
         };
         let body = scrub(fetched.body, secret.as_deref());
-        let payload = if fetched.content_type == "application/json" {
+        let payload = if is_json_type(&fetched.content_type) {
             serde_json::from_slice::<Value>(&body)
                 .map_err(|_| RuntimeError::new(502, "bad_payload", "upstream JSON could not be parsed"))?
         } else {
@@ -445,4 +485,22 @@ impl Gateway {
         self.cache.put(&cache_key, Cached { payload: payload.clone(), at: at.clone() }, size, mono, self.config.stale_max_age);
         Ok(ChannelResponse { payload, stale: false, at })
     }
+}
+
+/// `application/json` and structured-syntax `+json` types (`application/geo+json`, which NWS serves, …)
+/// are handed to widgets and providers parsed.
+pub fn is_json_type(content_type: &str) -> bool {
+    content_type == "application/json"
+        || content_type.strip_prefix("application/").is_some_and(|sub| sub.ends_with("+json") && sub.len() > 5)
+}
+
+/// `{"$error": "<code>"}` (and nothing else) from a provider = soft error; the code is sanitised.
+pub fn soft_error_code(response: &Value) -> Option<String> {
+    let map = response.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    let code = map.get("$error")?.as_str()?;
+    let clean: String = code.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '_').take(48).collect();
+    Some(if clean.is_empty() { "unknown".to_string() } else { clean })
 }

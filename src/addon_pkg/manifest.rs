@@ -89,7 +89,21 @@ pub struct Component {
     pub exec: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub widget_types: Vec<serde_json::Value>,
+    /// Provider components only (Phase 3): a larger per-call fuel budget than the host default
+    /// (20 M), 1 M–200 M.  Part of the signed manifest, so an administrator approves it with the package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<ComponentLimits>,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ComponentLimits {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fuel: Option<u64>,
+}
+
+pub const MIN_PROVIDER_FUEL: u64 = 1_000_000;
+pub const MAX_PROVIDER_FUEL: u64 = 200_000_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Capability {
@@ -315,6 +329,14 @@ impl PackageManifest {
             if !entry.ends_with(".wasm") {
                 return Err(invalid("a provider component's entry must be a .wasm file"));
             }
+            if let Some(fuel) = component.limits.as_ref().and_then(|l| l.fuel) {
+                if !(MIN_PROVIDER_FUEL..=MAX_PROVIDER_FUEL).contains(&fuel) {
+                    return Err(invalid("a provider's fuel limit must be 1000000-200000000"));
+                }
+            }
+        }
+        if self.components.iter().any(|c| c.kind != "provider" && c.limits.is_some()) {
+            return Err(invalid("only provider components may declare limits"));
         }
         // Service tier (Phase 2c): declarations must name service components of this package.
         let services = super::service::parse_services(&self.capabilities)?;
@@ -394,7 +416,7 @@ mod tests {
         let mut m = base();
         m.components.push(Component {
             kind: "widget".into(), id: "w".into(), entry: Some("missing.html".into()),
-            target: None, runtime: None, exec: vec![], widget_types: vec![],
+            target: None, runtime: None, exec: vec![], widget_types: vec![], limits: None,
         });
         assert!(m.validate().is_err());
     }
@@ -404,7 +426,7 @@ mod tests {
         let mut m = base();
         m.components.push(Component {
             kind: "service".into(), id: "svc".into(), entry: None, target: Some("server".into()),
-            runtime: Some("systemd".into()), exec: vec!["bin/run".into()], widget_types: vec![],
+            runtime: Some("systemd".into()), exec: vec!["bin/run".into()], widget_types: vec![], limits: None,
         });
         assert!(m.validate().is_err());
         m.files.insert("bin/run".into(), format!("sha256:{}", "c".repeat(64)));
@@ -425,7 +447,7 @@ mod tests {
         let mut m = base();
         m.components.push(Component {
             kind: "service".into(), id: "ingest".into(), entry: None, target: None, runtime: None,
-            exec: vec!["bin/run".into()], widget_types: vec![],
+            exec: vec!["bin/run".into()], widget_types: vec![], limits: None,
         });
         m.files.insert("bin/run".into(), format!("sha256:{}", "c".repeat(64)));
         let cap = |kind: &str, key: &str, v: serde_json::Value| Capability { kind: kind.into(), params: BTreeMap::from([(key.to_string(), v)]) };

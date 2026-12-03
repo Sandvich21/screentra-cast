@@ -135,6 +135,10 @@ pub struct ProviderChannel {
     /// Run the provider on this period without anyone asking (30 s–24 h), so a publisher keeps its published
     /// channels fresh.  Only for channels that need no parameters.
     pub schedule_s: Option<u64>,
+    /// Readable without a session through `/api/addons/{id}/public/{channel}` (Phase 3: what the core's
+    /// open `/api/weather/*` routes were).  Honoured only for add-ons signed by a first-party key; validated
+    /// here, enforced by the gateway at request time.
+    pub public: bool,
 }
 
 /// A channel the add-on may publish to; `allow` names the add-ons that may read it.
@@ -235,6 +239,8 @@ struct RawChannel {
     component: Option<String>,
     #[serde(default)]
     schedule_s: Option<u64>,
+    #[serde(default)]
+    public: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -488,7 +494,7 @@ fn parse_secret(raw: RawSecret, template_tail: &str) -> Result<SecretUse, String
 }
 
 fn parse_http_channel(raw: RawChannel) -> Result<HttpChannel, String> {
-    if raw.provider.is_some() || raw.channel.is_some() || raw.component.is_some() || raw.schedule_s.is_some() {
+    if raw.provider.is_some() || raw.channel.is_some() || raw.component.is_some() || raw.schedule_s.is_some() || raw.public.is_some() {
         return Err("network_egress channels cannot name a provider or a schedule".into());
     }
     let url = raw.url.ok_or_else(|| "channel needs a url".to_string())?;
@@ -577,6 +583,7 @@ fn parse_internal_channel(raw: RawChannel) -> Result<InternalChannel, String> {
         || raw.redirects.is_some()
         || raw.component.is_some()
         || raw.schedule_s.is_some()
+        || raw.public.is_some()
     {
         return Err("host_api_read channels only name a provider and a channel".into());
     }
@@ -628,7 +635,7 @@ fn parse_provider_channel(raw: RawChannel) -> Result<ProviderChannel, String> {
             Some(s)
         }
     };
-    Ok(ProviderChannel { name: raw.name, component, params, cache_s, min_interval_s, schedule_s })
+    Ok(ProviderChannel { name: raw.name, component, params, cache_s, min_interval_s, schedule_s, public: raw.public.unwrap_or(false) })
 }
 
 /// Parse the channels an add-on may publish to (`events_publish`).  Pure; called from manifest validation.

@@ -112,6 +112,8 @@ pub struct ProviderKey {
     /// Manifest digest: an updated package gets its own helper.
     pub digest: String,
     pub component: String,
+    /// Per-call fuel from the signed manifest's component `limits` (None = host default).
+    pub fuel: Option<u64>,
 }
 
 /// Why a provider call failed.  `code` is stable and safe to show; nothing here carries provider-controlled text
@@ -329,7 +331,7 @@ impl ProviderHost {
         }
     }
 
-    async fn spawn(&self, module: &[u8]) -> Result<Helper, ProviderFailure> {
+    async fn spawn(&self, module: &[u8], fuel: Option<u64>) -> Result<Helper, ProviderFailure> {
         if self.live.load(Ordering::SeqCst) >= self.config.max_helpers {
             self.reap_idle(Duration::from_secs(1)).await;
             if self.live.load(Ordering::SeqCst) >= self.config.max_helpers {
@@ -360,7 +362,7 @@ impl ProviderHost {
             return Err(ProviderFailure::new("unavailable", "helper stdio is unavailable"));
         };
         let mut helper = Helper { child, stdin, stdout, pid, started: Instant::now(), last_used: Instant::now(), calls: 0, next_id: 0 };
-        match tokio::time::timeout(c.start_timeout, self.handshake(&mut helper, module)).await {
+        match tokio::time::timeout(c.start_timeout, self.handshake(&mut helper, module, fuel)).await {
             Ok(Ok(())) => Ok(helper),
             Ok(Err(f)) => {
                 kill(&mut helper, &self.live).await;
@@ -373,7 +375,7 @@ impl ProviderHost {
         }
     }
 
-    async fn handshake(&self, helper: &mut Helper, module: &[u8]) -> Result<(), ProviderFailure> {
+    async fn handshake(&self, helper: &mut Helper, module: &[u8], fuel: Option<u64>) -> Result<(), ProviderFailure> {
         let c = &self.config;
         let Frame::Json(hello) = read_frame_async(&mut helper.stdout).await? else {
             return Err(ProviderFailure::new("crashed", "helper did not say hello"));
@@ -398,7 +400,7 @@ impl ProviderHost {
             }
         }
         let load = json!({ "type": "load", "limits": {
-            "memory_bytes": c.memory_bytes, "fuel": c.fuel, "max_fetches": c.max_fetches, "max_publishes": c.max_publishes,
+            "memory_bytes": c.memory_bytes, "fuel": fuel.unwrap_or(c.fuel), "max_fetches": c.max_fetches, "max_publishes": c.max_publishes,
             "response_bytes": c.response_bytes,
         }});
         write_all(&mut helper.stdin, &encode_json(&load)).await?;
@@ -457,7 +459,7 @@ impl ProviderHost {
             }
         }
         if state.helper.is_none() {
-            match self.spawn(module).await {
+            match self.spawn(module, key.fuel).await {
                 Ok(h) => state.helper = Some(h),
                 Err(f) => {
                     if matches!(f.code, "invalid_module" | "crashed" | "timeout" | "sandbox") {

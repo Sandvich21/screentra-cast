@@ -9,8 +9,11 @@
 //!   (authenticated; the pre-existing scaffold route, answered by the gateway when
 //!   the runtime is enabled and 404 otherwise).
 //!
-//! With `SCREENTRA_CAST_ADDON_WIDGETS` unset every one of these answers exactly
-//! what it answered before Phase 2a (404) without touching the disk.
+//! * `GET /api/addons/{id}/public` and `/api/addons/{id}/public/{channel}` (Phase 3, open) — the
+//!   public provider channels of first-party add-ons (weather), see [`serve_public_data`].
+//!
+//! The runtime is on by default since Phase 3; with `SCREENTRA_CAST_ADDON_WIDGETS=0` every one of
+//! these answers exactly what it answered before Phase 2a (404) without touching the disk.
 
 use super::assets::{permissions_policy, AddonLoader, LiveTrust, WIDGET_CSP};
 use super::gateway::{Gateway, GatewayConfig};
@@ -19,7 +22,7 @@ use super::cgroup::CgroupManager;
 use super::net::Fetcher;
 use super::service::{default_launch_path, ServiceConfig, Supervisor, ENV_NET_LOOPBACK, ENV_RUN_DIR, ENV_SERVICES};
 use super::secrets::FileSecrets;
-use super::{flag_enabled, kill_file_path, RuntimeError, ENV_WIDGETS};
+use super::{flag_default_on, flag_enabled, kill_file_path, RuntimeError, ENV_WIDGETS};
 use axum::http::{header, HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use chrono::Utc;
@@ -138,7 +141,11 @@ static RUNTIME: OnceLock<Option<Arc<Runtime>>> = OnceLock::new();
 pub fn global() -> Option<&'static Arc<Runtime>> {
     RUNTIME
         .get_or_init(|| {
-            if !flag_enabled(std::env::var(ENV_WIDGETS).ok().as_deref()) {
+            // On by default since Phase 3 (the bundled first-party add-ons replace core features).  The unit
+            // test binary keeps the old opt-in behaviour so no test ever builds the global runtime over the
+            // real data dir or kill file by accident.
+            let on = |v: Option<&str>| if cfg!(test) { flag_enabled(v) } else { flag_default_on(v) };
+            if !on(std::env::var(ENV_WIDGETS).ok().as_deref()) {
                 return None;
             }
             let store = crate::addon_pkg_host::store();
@@ -149,8 +156,8 @@ pub fn global() -> Option<&'static Arc<Runtime>> {
             let loader = Arc::new(AddonLoader::new(store, trust));
             let secrets = Arc::new(FileSecrets::new(crate::addons::data_dir().join("addon-secrets")));
             let mut gateway = Gateway::new(loader, Fetcher::system(), secrets, GatewayConfig::default());
-            // Phase 2b: WASM providers run in the sandboxed helper process, behind a second opt-in flag.
-            if flag_enabled(std::env::var(ENV_PROVIDERS).ok().as_deref()) {
+            // Phase 2b: WASM providers run in the sandboxed helper process (on by default since Phase 3).
+            if on(std::env::var(ENV_PROVIDERS).ok().as_deref()) {
                 let helper = default_helper_path();
                 if helper.is_file() {
                     gateway = gateway.with_provider_host(Arc::new(ProviderHost::new(ProviderConfig::new(helper))));
@@ -277,22 +284,67 @@ pub fn serve_descriptor(rt: &Runtime, id: &str) -> Response {
     }
 }
 
+/// The public descriptor (Phase 3): only for packages signed by a live first-party key that declare at least
+/// one `public` provider channel, and it lists only those channels.  Players (no session) use it to mount
+/// the first-party widget frames that replaced built-in widgets.
+pub fn serve_public_descriptor(rt: &Runtime, id: &str) -> Response {
+    if rt.killed() {
+        return plain(503, "execution_off");
+    }
+    match rt.loader().load_active(id, Utc::now()) {
+        Ok(addon) => match addon.public_descriptor() {
+            Some(d) => {
+                let mut response = axum::Json(d).into_response();
+                response.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+                response
+            }
+            None => error_response(&RuntimeError::new(404, "not_found", "add-on not found")),
+        },
+        // Do not tell an anonymous caller *why* an add-on is unavailable.
+        Err(e) if e.status == 503 => error_response(&e),
+        Err(_) => error_response(&RuntimeError::new(404, "not_found", "add-on not found")),
+    }
+}
+
+fn parse_query(raw_query: Option<&str>) -> Result<BTreeMap<String, String>, RuntimeError> {
+    let mut params = BTreeMap::new();
+    if let Some(query) = raw_query {
+        if query.len() > 2048 {
+            return Err(RuntimeError::new(400, "bad_params", "query is too long"));
+        }
+        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
+            if params.insert(name.into_owned(), value.into_owned()).is_some() {
+                return Err(RuntimeError::new(400, "bad_params", "duplicate parameter"));
+            }
+        }
+    }
+    Ok(params)
+}
+
+pub async fn serve_public_data(rt: &Runtime, id: &str, channel: &str, raw_query: Option<&str>) -> Response {
+    if rt.killed() {
+        return plain(503, "execution_off");
+    }
+    let params = match parse_query(raw_query) {
+        Ok(p) => p,
+        Err(e) => return error_response(&e),
+    };
+    data_json(rt.gateway.request_public(id, channel, &params, Utc::now(), Instant::now()).await)
+}
+
 pub async fn serve_data(rt: &Runtime, id: &str, channel: &str, raw_query: Option<&str>) -> Response {
     if rt.killed() {
         return plain(503, "execution_off");
     }
-    let mut params = BTreeMap::new();
-    if let Some(query) = raw_query {
-        if query.len() > 2048 {
-            return error_response(&RuntimeError::new(400, "bad_params", "query is too long"));
-        }
-        for (name, value) in url::form_urlencoded::parse(query.as_bytes()) {
-            if params.insert(name.into_owned(), value.into_owned()).is_some() {
-                return error_response(&RuntimeError::new(400, "bad_params", "duplicate parameter"));
-            }
-        }
-    }
-    match rt.gateway.request(id, channel, &params, Utc::now(), Instant::now()).await {
+    let params = match parse_query(raw_query) {
+        Ok(p) => p,
+        Err(e) => return error_response(&e),
+    };
+    data_json(rt.gateway.request(id, channel, &params, Utc::now(), Instant::now()).await)
+}
+
+fn data_json(result: Result<super::gateway::ChannelResponse, RuntimeError>) -> Response {
+    match result {
         Ok(response) => {
             let mut out = axum::Json(serde_json::json!({
                 "payload": response.payload, "stale": response.stale, "at": response.at,
@@ -322,6 +374,37 @@ pub async fn descriptor_handler(axum::extract::Path(id): axum::extract::Path<Str
         Some(rt) => serve_descriptor(rt, &id),
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+pub async fn public_descriptor_handler(axum::extract::Path(id): axum::extract::Path<String>) -> Response {
+    match global() {
+        Some(rt) => serve_public_descriptor(rt, &id),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+pub async fn public_data_handler(
+    axum::extract::Path((id, channel)): axum::extract::Path<(String, String)>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> Response {
+    match global() {
+        Some(rt) => serve_public_data(rt, &id, &channel, raw_query.as_deref()).await,
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+/// In-process call of a public first-party channel (the core's compatibility routes, e.g.
+/// `/api/weather/forecast`).  `None` while the runtime is off or killed.
+pub async fn public_channel(
+    id: &str,
+    channel: &str,
+    params: &BTreeMap<String, String>,
+) -> Option<Result<super::gateway::ChannelResponse, RuntimeError>> {
+    let rt = global()?;
+    if rt.killed() {
+        return None;
+    }
+    Some(rt.gateway.request_public(id, channel, params, Utc::now(), Instant::now()).await)
 }
 
 /// `None` when the runtime is disabled so the caller can keep its old behavior.

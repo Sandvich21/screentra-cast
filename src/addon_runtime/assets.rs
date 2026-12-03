@@ -74,6 +74,8 @@ pub struct ActiveAddon {
     pub manifest: PackageManifest,
     pub channels: Vec<ChannelDecl>,
     pub publications: Vec<PublishDecl>,
+    /// Tier of the key that signed the package, as the *live* trust store says now.
+    pub signer_tier: crate::addon_pkg::trust::Tier,
     dir: PathBuf,
 }
 
@@ -140,9 +142,13 @@ impl AddonLoader {
             .trust
             .trust(now)
             .map_err(|_| RuntimeError::new(503, "trust_unavailable", "trust store is unavailable"))?;
-        trust
+        let key_id = trust
             .check_installed(id, &record.version, &record.package_sha256, &manifest_bytes, &sig_bytes)
             .map_err(|e| RuntimeError::new(410, "inactive", format!("package is no longer trusted ({})", e.code)))?;
+        let signer_tier = trust
+            .key(&key_id)
+            .map(|k| k.tier)
+            .ok_or_else(|| RuntimeError::new(410, "inactive", "package is no longer trusted (unknown_key)"))?;
         let manifest = PackageManifest::parse(&manifest_bytes)
             .map_err(|_| RuntimeError::new(500, "integrity", "stored manifest is invalid"))?;
         if manifest.id != id || manifest.version != record.version {
@@ -152,7 +158,7 @@ impl AddonLoader {
             .map_err(|_| RuntimeError::new(500, "integrity", "stored channel declarations are invalid"))?;
         let publications = parse_publications(&manifest.capabilities)
             .map_err(|_| RuntimeError::new(500, "integrity", "stored publication declarations are invalid"))?;
-        Ok(ActiveAddon { id: id.to_string(), record, grant, manifest, channels, publications, dir })
+        Ok(ActiveAddon { id: id.to_string(), record, grant, manifest, channels, publications, signer_tier, dir })
     }
 }
 
@@ -249,6 +255,7 @@ impl ActiveAddon {
                 ChannelDecl::Provider(p) => serde_json::json!({
                     "name": p.name, "type": "provider", "params": p.params.keys().collect::<Vec<_>>(),
                     "cache_s": p.cache_s, "min_interval_s": p.min_interval_s, "schedule_s": p.schedule_s,
+                    "public": p.public,
                     "granted": self.grant.capabilities.iter().any(|g| g == c.required_capability()),
                 }),
                 ChannelDecl::Internal(i) => serde_json::json!({
@@ -268,6 +275,28 @@ impl ActiveAddon {
             "providers_approved": self.grant.has_approval(crate::addon_pkg::store::APPROVAL_PROVIDERS),
             "limits": host_limits_json(),
         })
+    }
+
+    /// What `/api/addons/{id}/public` shows an anonymous caller: `None` unless the package is signed by a
+    /// first-party key (live trust) and declares a public provider channel; only public channels are listed.
+    pub fn public_descriptor(&self) -> Option<serde_json::Value> {
+        if self.signer_tier != crate::addon_pkg::trust::Tier::FirstParty {
+            return None;
+        }
+        let mut d = self.descriptor();
+        let public: Vec<serde_json::Value> = d["channels"]
+            .as_array()
+            .map(|a| a.iter().filter(|c| c["public"] == true).cloned().collect())
+            .unwrap_or_default();
+        if public.is_empty() {
+            return None;
+        }
+        d["channels"] = serde_json::Value::Array(public);
+        d["public"] = serde_json::Value::Bool(true);
+        if let Some(map) = d.as_object_mut() {
+            map.remove("providers_approved");
+        }
+        Some(d)
     }
 }
 
