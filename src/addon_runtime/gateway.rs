@@ -313,6 +313,13 @@ impl Gateway {
         }
     }
 
+    /// Test hook: run a provider host op for an installed, active add-on without a WASM helper.
+    #[cfg(test)]
+    pub(crate) async fn provider_host_op_for_test(&self, addon_id: &str, op: &str, request: &Value, now: DateTime<Utc>, mono: Instant) -> Value {
+        let addon = self.loader.load_active(addon_id, now).expect("active add-on");
+        self.provider_host_op(&addon, op, request, now, mono).await
+    }
+
     /// One provider `fetch` (also the items of a batch; a batch item cannot itself be a batch).
     async fn provider_fetch_one(&self, addon: &ActiveAddon, request: &Value, now: DateTime<Utc>, mono: Instant) -> Value {
         let fail = |code: &str| serde_json::json!({ "ok": false, "error": code });

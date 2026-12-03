@@ -773,8 +773,10 @@ pub fn parse_channels(capabilities: &[Capability]) -> PkgResult<Vec<ChannelDecl>
                 parse_internal_channel(raw).map(ChannelDecl::Internal)
             };
             out.push(decl.map_err(|e| bad(format!("channel '{name}': {e}")))?);
-            let egress = out.iter().filter(|d| matches!(d, ChannelDecl::Http(_))).count();
-            if egress > MAX_EGRESS_CHANNELS || out.len() - egress > MAX_CHANNELS {
+            // Provider-only raw egress channels (Phase 4) may number up to MAX_EGRESS_CHANNELS; everything
+            // else (widget-reachable http, provider and internal channels) keeps the original MAX_CHANNELS cap.
+            let raw_egress = out.iter().filter(|d| matches!(d, ChannelDecl::Http(h) if h.raw)).count();
+            if raw_egress > MAX_EGRESS_CHANNELS || out.len() - raw_egress > MAX_CHANNELS {
                 return Err(bad("too many channels"));
             }
         }
@@ -1032,6 +1034,36 @@ mod tests {
         assert!(parse_channels(&dup).is_err());
         let many: Vec<_> = (0..17).map(|i| json!({ "name": format!("c{i}"), "url": "https://a.example.com/" })).collect();
         assert!(parse_channels(&caps(json!([{ "kind": "network_egress", "channels": many }]))).is_err());
+        let raw = |n: usize| -> Vec<_> { (0..n).map(|i| json!({ "name": format!("r{i}"), "url": "https://a.example.com/",
+            "deliver": "raw", "content_types": ["*/*"] })).collect() };
+        assert!(parse_channels(&caps(json!([{ "kind": "network_egress", "channels": raw(MAX_EGRESS_CHANNELS) }]))).is_ok());
+        assert!(parse_channels(&caps(json!([{ "kind": "network_egress", "channels": raw(MAX_EGRESS_CHANNELS + 1) }]))).is_err());
+    }
+
+    #[test]
+    fn post_and_raw_channels_parse_with_their_limits() {
+        let u = "https://a.example.com/q";
+        let decl = http(json!({ "name": "p", "url": u, "method": "POST", "body": { "draw": 1, "length": 1000 } })).unwrap();
+        let ChannelDecl::Http(h) = &decl[0] else { panic!("http") };
+        assert_eq!(h.method, HttpMethod::Post);
+        assert_eq!(h.body.as_deref(), Some(r#"{"draw":1,"length":1000}"#));
+        assert!(!h.raw);
+        assert!(http(json!({ "name": "p", "url": u, "body": {} })).is_err(), "GET with a body");
+        assert!(http(json!({ "name": "p", "url": u, "method": "POST", "body": "x" })).is_err(), "scalar body");
+        assert!(http(json!({ "name": "p", "url": u, "method": "POST", "body": { "a": "x".repeat(5000) } })).is_err());
+        assert!(http(json!({ "name": "p", "url": u, "method": "POST", "body": {}, "redirects": "same_host" })).is_err());
+        assert!(http(json!({ "name": "p", "url": u, "method": "PUT", "body": {} })).is_err());
+        let decl = http(json!({ "name": "r", "url": u, "deliver": "raw", "content_types": ["*/*"], "max_bytes": 4194304 })).unwrap();
+        let ChannelDecl::Http(h) = &decl[0] else { panic!("http") };
+        assert!(h.raw);
+        assert_eq!(h.max_bytes, MAX_RAW_MAX_BYTES);
+        assert!(http(json!({ "name": "r", "url": u, "deliver": "raw", "max_bytes": 4194305 })).is_err());
+        assert!(http(json!({ "name": "r", "url": u, "max_bytes": 2097152 })).is_err(), "parsed keeps the 1 MiB cap");
+        assert!(http(json!({ "name": "r", "url": u, "deliver": "bytes" })).is_err());
+        let prov = caps(json!([{ "kind": "widget_provide", "channels": [{ "name": "x", "component": "p", "deliver": "raw" }] }]));
+        let ok = caps(json!([{ "kind": "widget_provide", "channels": [{ "name": "x", "component": "p" }] }]));
+        assert!(parse_channels(&ok).is_ok());
+        assert!(parse_channels(&prov).is_err());
     }
 
     #[test]

@@ -541,6 +541,53 @@ fn fetcher() -> (Fetcher, Arc<MockResolver>, Arc<MockTransport>) {
 }
 
 #[tokio::test]
+async fn provider_fetch_batches_post_fixed_bodies_and_deliver_raw_bytes_in_order() {
+    use base64::Engine as _;
+    let caps = serde_json::json!([{ "kind": "network_egress", "channels": [
+        { "name": "post", "url": format!("https://{HOST}/v1/search"), "method": "POST",
+          "body": { "draw": 1, "length": 1000 }, "deliver": "raw", "content_types": ["*/*"], "cache_s": 1, "min_interval_s": 0 },
+        { "name": "weather", "url": format!("https://{HOST}/v1/forecast?city={{city}}"),
+          "params": { "city": { "type": "string", "max_len": 40 } }, "cache_s": 1, "min_interval_s": 0 }
+    ] }]);
+    let w = world_with(caps, GatewayConfig::default());
+    w.transport.ok_json(r#"{"v":1}"#);
+    w.transport.ok_json(r#"{"v":1}"#);
+    let req = serde_json::json!({ "batch": [
+        { "channel": "post" },
+        { "channel": "weather", "params": { "city": "Erie" } },
+        { "channel": "nope" },
+        { "batch": [] },
+        "not an object"
+    ] });
+    let answer = w.rt.gateway.provider_host_op_for_test(ID, "fetch", &req, now(), Instant::now()).await;
+    assert_eq!(answer["ok"], true);
+    let results = answer["results"].as_array().unwrap();
+    assert_eq!(results.len(), 5);
+    assert_eq!(results[0]["ok"], true);
+    let b64 = results[0]["payload"]["base64"].as_str().unwrap();
+    assert_eq!(base64::engine::general_purpose::STANDARD.decode(b64).unwrap(), br#"{"v":1}"#);
+    assert_eq!(results[0]["payload"]["content_type"], "application/json; charset=utf-8");
+    assert_eq!(results[1]["payload"], serde_json::json!({ "v": 1 }));
+    assert_eq!(results[2]["error"], "unknown_channel");
+    assert_eq!(results[3]["error"], "bad_request", "nested batches are refused");
+    assert_eq!(results[4]["error"], "bad_request");
+    let seen = w.transport.seen.lock().unwrap().clone();
+    assert_eq!(seen.len(), 2);
+    let post = seen.iter().find(|s| s.url.contains("/v1/search")).unwrap();
+    assert_eq!(post.post_json.as_deref(), Some(r#"{"draw":1,"length":1000}"#));
+    let get = seen.iter().find(|s| s.url.contains("/v1/forecast")).unwrap();
+    assert!(get.post_json.is_none());
+    // Empty and oversized batches are refused outright.
+    let empty = w.rt.gateway.provider_host_op_for_test(ID, "fetch", &serde_json::json!({ "batch": [] }), now(), Instant::now()).await;
+    assert_eq!(empty["error"], "bad_request");
+    let big: Vec<_> = (0..65).map(|_| serde_json::json!({ "channel": "weather" })).collect();
+    let big = w.rt.gateway.provider_host_op_for_test(ID, "fetch", &serde_json::json!({ "batch": big }), now(), Instant::now()).await;
+    assert_eq!(big["error"], "bad_request");
+    // A raw channel is never reachable from a widget.
+    assert_eq!(code(ask(&w, "post", &[], Instant::now()).await), (404, "unknown_channel"));
+}
+
+#[tokio::test]
 async fn fetcher_refuses_urls_that_leave_the_declared_destination() {
     let (f, resolver, transport) = fetcher();
     for url in [
