@@ -91,12 +91,21 @@ class ServerSecurityAuditTests(unittest.TestCase):
         source = (ROOT / 'src/api.rs').read_text(encoding='utf-8')
         for marker, end_marker, forbidden in (
             ('async fn github_update_check_handler(', 'async fn github_update_settings_handler(', ('map_err(|error| (StatusCode::BAD_GATEWAY, error))',)),
-            ('async fn weather_location_lookup(', 'fn weather_code_from_nws(', ('Location lookup failed: {}', 'map_err(|e| (StatusCode::BAD_GATEWAY, e))', 'Location lookup returned {}')),
         ):
             start = source.index(marker)
             end = source.index(end_marker, start + len(marker))
             for needle in forbidden:
                 self.assertNotIn(needle, source[start:end], marker)
+
+        # Phase 3: the weather routes are compatibility shims over the screentra.weather add-on; their error
+        # mapping must stay opaque (fixed messages, never an upstream or runtime detail).
+        source = (ROOT / 'src/weather_compat.rs').read_text(encoding='utf-8')
+        start = source.index('fn addon_error(')
+        end = source.index('#[cfg(test)]', start)
+        block = source[start:end]
+        for needle in ('Location lookup failed: {}', 'Location lookup returned {}', 'map_err(|e| (StatusCode::BAD_GATEWAY, e))', 'e.message', 'format!('):
+            self.assertNotIn(needle, block, needle)
+        self.assertNotIn('weather_location_lookup', (ROOT / 'src/api.rs').read_text(encoding='utf-8'))
 
     def test_remaining_internal_error_details_are_opaque(self):
         source = (ROOT / 'src/api.rs').read_text(encoding='utf-8')

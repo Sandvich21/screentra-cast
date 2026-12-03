@@ -834,7 +834,12 @@ var ripleyAddonSlots = (function() {
   }
   function fetchJson(url) {
     return window.fetch(url, { cache: 'no-store', credentials: 'omit' }).then(function(r) {
-      return r.json().then(function(j) { return { status: r.status, json: j }; }, function() { return { status: r.status, json: null }; });
+      // Bounded like every other player read (descriptors and channel payloads are capped server-side too).
+      return readPlayerTextBounded(r, 512 * 1024).then(function(text) {
+        var j = null;
+        try { j = JSON.parse(text); } catch (_) {}
+        return { status: r.status, json: j };
+      }, function() { return { status: r.status, json: null }; });
     });
   }
   function sweep() {
