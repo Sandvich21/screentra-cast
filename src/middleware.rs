@@ -64,6 +64,20 @@ fn is_client_addon_package_path(path: &str) -> bool {
         && parts[3] == "package"
 }
 
+/// `/api/addons/{id}/public` and `/api/addons/{id}/public/{channel}`.
+fn is_addon_public_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/addons/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    let id_ok = |s: &str| !s.is_empty() && s != "_v2" && !s.starts_with('.');
+    match parts.as_slice() {
+        [id, "public"] => id_ok(id),
+        [id, "public", channel] => id_ok(id) && !channel.is_empty(),
+        _ => false,
+    }
+}
+
 fn is_player_screenshot_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/clients/") else {
         return false;
@@ -237,6 +251,12 @@ fn is_open_path(path: &str, method: &str) -> bool {
                 return true;
             }
             if path == "/api/weather/lookup" {
+                return true;
+            }
+            // Public provider channels of first-party add-ons (Phase 3; the weather add-on that replaced
+            // the open weather routes).  The handler only serves channels the signed manifest marks public,
+            // for packages signed by a first-party key; everything else is 404.
+            if is_addon_public_path(path) {
                 return true;
             }
             // News headlines are read by the player's news-template.html

@@ -1,6 +1,6 @@
-//! Characterization (golden) tests for the built-in weather, traffic and
-//! RTSP/camera features.  They run offline: weather shells out to `curl`, so a
-//! fake `curl` on PATH serves canned NWS payloads; traffic uses its no-network
+//! Characterization (golden) tests for the weather compatibility routes (weather
+//! itself is the `screentra.weather` add-on since Phase 3), traffic and
+//! RTSP/camera features.  They run offline: traffic uses its no-network
 //! response paths; camera uses pure helpers plus an in-memory layout round
 //! trip.  Goldens live in `tests/golden/`.
 
@@ -35,75 +35,12 @@ impl Drop for EnvRestore {
 }
 
 // ---------------------------------------------------------------- weather --
-
-fn nws_period(start: &str, day: bool, temp: i64, wind: &str, short: &str, pop: Option<i64>) -> Value {
-    json!({
-        "startTime": start,
-        "endTime": start,
-        "isDaytime": day,
-        "temperature": temp,
-        "windSpeed": wind,
-        "shortForecast": short,
-        "probabilityOfPrecipitation": {"value": pop}
-    })
-}
-
-fn write_nws_fixtures(dir: &std::path::Path) {
-    let points = json!({"properties": {
-        "forecast": "https://api.weather.gov/gridpoints/TST/10,10/forecast",
-        "forecastHourly": "https://api.weather.gov/gridpoints/TST/10,10/forecast/hourly",
-        "timeZone": "America/Chicago"
-    }});
-    let forecast = json!({"properties": {"periods": [
-        nws_period("2020-03-02T06:00:00-06:00", true, 61, "5 to 15 mph", "Patchy Fog then Partly Sunny", Some(20)),
-        nws_period("2020-03-02T18:00:00-06:00", false, 44, "10 mph", "Chance Showers And Thunderstorms", Some(40)),
-        nws_period("2020-03-03T06:00:00-06:00", true, 66, "15 mph", "Mostly Sunny", None),
-        nws_period("2020-03-03T18:00:00-06:00", false, 48, "5 mph", "Clear", Some(0)),
-        nws_period("2020-03-04T06:00:00-06:00", true, 58, "20 to 25 mph", "Rain And Snow Showers", Some(70))
-    ]}});
-    let hourly = json!({"properties": {"periods": [
-        nws_period("2020-03-02T07:00:00-06:00", true, 50, "5 mph", "Patchy Fog", Some(10)),
-        nws_period("2020-03-02T09:00:00-06:00", true, 53, "5 mph", "Patchy Fog", Some(10)),
-        nws_period("2020-03-02T11:00:00-06:00", true, 58, "8 mph", "Partly Sunny", Some(15)),
-        nws_period("2020-03-02T12:00:00-06:00", true, 60, "9 mph", "Partly Sunny", Some(25)),
-        nws_period("2020-03-02T15:00:00-06:00", true, 61, "10 mph", "Sunny", Some(5)),
-        nws_period("2020-03-02T22:00:00-06:00", false, 44, "10 mph", "Chance Showers", Some(30)),
-        nws_period("2020-03-04T13:00:00-06:00", true, 55, "20 mph", "Light Snow", Some(70)),
-        nws_period("2020-03-04T23:00:00-06:00", false, 40, "10 mph", "Cloudy", Some(20))
-    ]}});
-    let alerts = json!({"features": [
-        {"properties": {"event": "Dense Fog Advisory", "onset": "2020-03-02T05:00:00-06:00", "ends": "2020-03-02T10:00:00-06:00"}},
-        {"properties": {"event": "Flood Watch", "effective": "2020-03-03T00:00:00-06:00", "expires": "2020-03-04T12:00:00-06:00"}},
-        {"properties": {"event": "Flood Watch", "onset": "2020-03-03T01:00:00-06:00", "ends": "2020-03-03T02:00:00-06:00"}},
-        {"properties": {"event": "  ", "onset": "2020-03-02T01:00:00-06:00", "ends": "2020-03-05T02:00:00-06:00"}},
-        {"properties": {"event": "No Dates"}}
-    ]});
-    for (name, value) in [
-        ("points.json", points),
-        ("forecast.json", forecast),
-        ("hourly.json", hourly),
-        ("alerts.json", alerts),
-    ] {
-        std::fs::write(dir.join(name), serde_json::to_vec(&value).unwrap()).unwrap();
-    }
-}
-
-/// Writes a fake `curl` into `dir`.  With `serve == false` it fails like
-/// `curl -f` on an HTTP error (exit 22).  Real network is never reachable.
-fn write_fake_curl(dir: &std::path::Path, serve: bool) {
-    use std::os::unix::fs::PermissionsExt;
-    let d = dir.display();
-    let body = if serve {
-        format!(
-            "#!/bin/sh\nurl=\"\"\nfor a in \"$@\"; do url=\"$a\"; done\ncase \"$url\" in\n  https://api.weather.gov/points/*) /bin/cat {d}/points.json ;;\n  */forecast/hourly) /bin/cat {d}/hourly.json ;;\n  */forecast) /bin/cat {d}/forecast.json ;;\n  https://api.weather.gov/alerts/active*) /bin/cat {d}/alerts.json ;;\n  *) exit 22 ;;\nesac\n"
-        )
-    } else {
-        "#!/bin/sh\nexit 22\n".to_string()
-    };
-    let path = dir.join("curl");
-    std::fs::write(&path, body).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-}
+//
+// Phase 3: weather is the bundled `screentra.weather` add-on.  The full forecast golden (fresh / cached /
+// stale / 502 / validation) is reproduced end to end -- compatibility route mapping, gateway, sandboxed
+// helper, the add-on's WASM provider -- by `addon_runtime::tests::weather_tests`; the NWS text helpers by
+// the provider crate's own tests (`addon-packages/screentra-weather/provider`).  What stays here are the
+// paths the compatibility routes answer themselves, against the same goldens.
 
 fn weather_query(lat: &str, lon: &str) -> axum::extract::Query<HashMap<String, String>> {
     let mut params = HashMap::new();
@@ -112,102 +49,33 @@ fn weather_query(lat: &str, lon: &str) -> axum::extract::Query<HashMap<String, S
     axum::extract::Query(params)
 }
 
-#[tokio::test]
-async fn golden_weather_forecast_from_canned_nws_then_stale_then_error() {
-    let _guard = env_lock();
-    let _path = EnvRestore::capture("PATH");
-    let dir = std::env::temp_dir().join(format!("screentra-golden-weather-{}", Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    write_nws_fixtures(&dir);
-    write_fake_curl(&dir, true);
-    let original_path = std::env::var("PATH").unwrap_or_default();
-    unsafe { std::env::set_var("PATH", format!("{}:{original_path}", dir.display())) };
-
-    // 1. Fresh fetch through the NWS transform.
-    let AxumJson(mut fresh) = weather_forecast(weather_query("35.1234", "-97.4321"))
-        .await
-        .expect("fresh weather");
-    mask(&mut fresh, "/weather_meta/fetched_at");
-
-    // 2. Within the cache TTL the cached value is returned unchanged even if
-    //    the provider now fails.
-    write_fake_curl(&dir, false);
-    let AxumJson(mut cached) = weather_forecast(weather_query("35.1234", "-97.4321"))
-        .await
-        .expect("cached weather");
-    mask(&mut cached, "/weather_meta/fetched_at");
-
-    // 3. Past the TTL with a failing provider: stale cached value.
-    {
-        let mut cache = weather_cache().lock().unwrap();
-        let entry = cache.get_mut(&weather_cache_key(35.1234, -97.4321)).unwrap();
-        entry.stored_at = Instant::now()
-            .checked_sub(WEATHER_CACHE_TTL + Duration::from_secs(5))
-            .expect("monotonic clock is far enough from its origin");
-    }
-    let AxumJson(mut stale) = weather_forecast(weather_query("35.1234", "-97.4321"))
-        .await
-        .expect("stale weather");
-    mask(&mut stale, "/weather_meta/fetched_at");
-
-    // 4. Never cached + failing provider: 502.
-    let uncached = weather_forecast(weather_query("12.3456", "-45.6789")).await;
-    let (status, message) = uncached.err().expect("provider failure");
-
-    // 5. Validation errors.
-    let missing = weather_forecast(axum::extract::Query(HashMap::new())).await.err().unwrap();
-    let range = weather_forecast(weather_query("91", "0")).await.err().unwrap();
-    let bad_lon = weather_forecast(weather_query("10", "abc")).await.err().unwrap();
-
-    let _ = std::fs::remove_dir_all(&dir);
-    assert_golden(
-        "weather_forecast_nws",
-        &json!({
-            "fresh": fresh,
-            "cached_within_ttl_equals_fresh": cached == fresh,
-            "stale": stale,
-            "uncached_failure": [status.as_u16(), message],
-            "missing_lat": [missing.0.as_u16(), missing.1],
-            "out_of_range": [range.0.as_u16(), range.1],
-            "invalid_lon": [bad_lon.0.as_u16(), bad_lon.1],
-        }),
-    );
+fn golden_value(name: &str) -> Value {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(format!("{name}.json"));
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-#[test]
-fn golden_nws_text_helpers() {
-    let phrases = [
-        "Sunny",
-        "Mostly Sunny",
-        "Partly Sunny",
-        "Patchy Fog then Partly Sunny",
-        "Chance Showers And Thunderstorms",
-        "Light Snow",
-        "Rain And Snow Showers",
-        "Freezing Rain",
-        "Drizzle",
-        "Mostly Cloudy",
-        "Clear",
-        "Something Unknown",
-    ];
-    let codes: Vec<Value> = phrases
-        .iter()
-        .map(|text| json!([text, weather_code_from_nws(text)]))
-        .collect();
-    let winds: Vec<Value> = ["5 mph", "5 to 15 mph", "10 to 20 mph with gusts as high as 35 mph", "Calm", ""]
-        .iter()
-        .map(|text| json!([text, nws_wind_speed(text)]))
-        .collect();
-    assert_golden("weather_nws_text_helpers", &json!({"codes": codes, "winds": winds}));
+#[tokio::test]
+async fn golden_weather_forecast_validation_via_compat_route() {
+    use crate::weather_compat::forecast;
+    let missing = forecast(axum::extract::Query(HashMap::new())).await.err().unwrap();
+    let range = forecast(weather_query("91", "0")).await.err().unwrap();
+    let bad_lon = forecast(weather_query("10", "abc")).await.err().unwrap();
+    let golden = golden_value("weather_forecast_nws");
+    assert_eq!(json!([missing.0.as_u16(), missing.1]), golden["missing_lat"]);
+    assert_eq!(json!([range.0.as_u16(), range.1]), golden["out_of_range"]);
+    assert_eq!(json!([bad_lon.0.as_u16(), bad_lon.1]), golden["invalid_lon"]);
+    // With the runtime off (the unit-test default) a valid request is a clear 503, not a panic or a 404.
+    let off = forecast(weather_query("35.1234", "-97.4321")).await.err().unwrap();
+    assert_eq!(off.0.as_u16(), 503);
 }
 
 #[tokio::test]
 async fn golden_weather_location_lookup_validation_only() {
-    // Only the validation paths: the happy path needs a live geocoder.
-    let missing = weather_location_lookup(axum::extract::Query(HashMap::new())).await.err().unwrap();
+    // Only the validation paths: the happy path is covered by the add-on's tests.
+    let missing = crate::weather_compat::lookup(axum::extract::Query(HashMap::new())).await.err().unwrap();
     let mut long = HashMap::new();
     long.insert("q".to_string(), "x".repeat(101));
-    let too_long = weather_location_lookup(axum::extract::Query(long)).await.err().unwrap();
+    let too_long = crate::weather_compat::lookup(axum::extract::Query(long)).await.err().unwrap();
     assert_golden(
         "weather_lookup_validation",
         &json!({"missing": [missing.0.as_u16(), missing.1], "too_long": [too_long.0.as_u16(), too_long.1]}),
