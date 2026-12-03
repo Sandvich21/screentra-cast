@@ -408,7 +408,9 @@ impl Gateway {
             key.memory_mb = l.memory_mb;
             key.fetches = l.fetches;
             key.timeout_s = l.timeout_s;
+            key.output_bytes = l.output_kb.map(|k| k as usize * 1024);
         }
+        let output_cap = key.output_bytes.unwrap_or(MAX_PAYLOAD_BYTES);
         let request = serde_json::json!({ "channel": channel.name, "params": values });
         let out = host
             .call(&key, &module.bytes, request, |op, req| async move { self.provider_host_op(addon, &op, &req, now, mono).await })
@@ -428,8 +430,8 @@ impl Gateway {
             return stale_response(RuntimeError::new(502, "provider_unavailable", format!("the provider has no data ({code})")));
         }
         let size = serde_json::to_vec(&out.response).map(|v| v.len()).unwrap_or(usize::MAX);
-        if size > MAX_PAYLOAD_BYTES {
-            return stale_response(RuntimeError::new(502, "too_large", "payload exceeds the widget payload cap"));
+        if size > output_cap {
+            return stale_response(RuntimeError::new(502, "too_large", "payload exceeds the provider's output cap"));
         }
         let at = now.to_rfc3339();
         self.cache.put(&cache_key, Cached { payload: out.response.clone(), at: at.clone() }, size, mono, self.config.stale_max_age);

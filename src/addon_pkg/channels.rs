@@ -35,6 +35,8 @@ pub const MAX_RAW_MAX_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_POST_BODY_BYTES: usize = 4096;
 pub const MAX_PARAMS: usize = 8;
 pub const MAX_URL_TEMPLATE_BYTES: usize = 1024;
+/// Longest string parameter value (Phase 4: 512, was 256; CTroads takes a ~300-byte JSON list query).
+pub const MAX_STRING_PARAM_LEN: usize = 512;
 pub const DEFAULT_CACHE_S: u64 = 30;
 pub const MAX_CACHE_S: u64 = 3600;
 pub const DEFAULT_MIN_INTERVAL_S: u64 = 1;
@@ -404,7 +406,7 @@ fn parse_param(name: &str, raw: RawParam) -> Result<ParamSpec, String> {
             && v != ".."
     };
     let kind = match raw.kind.as_str() {
-        "string" => ParamKind::String { max_len: raw.max_len.unwrap_or(128).clamp(1, 256) },
+        "string" => ParamKind::String { max_len: raw.max_len.unwrap_or(128).clamp(1, MAX_STRING_PARAM_LEN) },
         "integer" => {
             let to_i = |v: Option<f64>| v.filter(|f| f.is_finite() && f.abs() < 9e15).map(|f| f as i64);
             ParamKind::Integer { min: to_i(raw.min), max: to_i(raw.max) }

@@ -109,6 +109,10 @@ pub struct ComponentLimits {
     /// Phase 4: overall wall-clock cap per call in seconds, including upstream waits (host default 30, 5–120).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_s: Option<u64>,
+    /// Phase 4: largest answer a provider call may return, in KiB (host default 256, 1–1024; the helper's hard
+    /// cap is 1 MiB).  Also the cap on what its channels hand to a widget.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_kb: Option<u64>,
 }
 
 pub const MIN_PROVIDER_FUEL: u64 = 1_000_000;
@@ -116,6 +120,7 @@ pub const MAX_PROVIDER_FUEL: u64 = 2_000_000_000;
 pub const MAX_PROVIDER_MEMORY_MB: u64 = 256;
 pub const MAX_PROVIDER_FETCHES: u32 = 32;
 pub const MAX_PROVIDER_TIMEOUT_S: u64 = 120;
+pub const MAX_PROVIDER_OUTPUT_KB: u64 = 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Capability {
@@ -353,6 +358,9 @@ impl PackageManifest {
                 }
                 if limits.timeout_s.is_some_and(|s| !(5..=MAX_PROVIDER_TIMEOUT_S).contains(&s)) {
                     return Err(invalid("a provider's timeout_s must be 5-120"));
+                }
+                if limits.output_kb.is_some_and(|k| !(1..=MAX_PROVIDER_OUTPUT_KB).contains(&k)) {
+                    return Err(invalid("a provider's output_kb must be 1-1024"));
                 }
             }
         }

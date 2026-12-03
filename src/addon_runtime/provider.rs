@@ -122,11 +122,13 @@ pub struct ProviderKey {
     pub memory_mb: Option<u64>,
     pub fetches: Option<u32>,
     pub timeout_s: Option<u64>,
+    /// Largest answer in bytes (None = host default `response_bytes`).
+    pub output_bytes: Option<usize>,
 }
 
 impl ProviderKey {
     pub fn new(addon_id: &str, digest: &str, component: &str) -> ProviderKey {
-        ProviderKey { addon_id: addon_id.into(), digest: digest.into(), component: component.into(), fuel: None, memory_mb: None, fetches: None, timeout_s: None }
+        ProviderKey { addon_id: addon_id.into(), digest: digest.into(), component: component.into(), fuel: None, memory_mb: None, fetches: None, timeout_s: None, output_bytes: None }
     }
 }
 
@@ -416,7 +418,7 @@ impl ProviderHost {
         let load = json!({ "type": "load", "limits": {
             "memory_bytes": key.memory_mb.map(|m| m * 1024 * 1024).unwrap_or(c.memory_bytes), "fuel": key.fuel.unwrap_or(c.fuel),
             "max_fetches": key.fetches.unwrap_or(c.max_fetches), "max_publishes": c.max_publishes,
-            "response_bytes": c.response_bytes, "answer_bytes": c.answer_bytes,
+            "response_bytes": key.output_bytes.unwrap_or(c.response_bytes), "answer_bytes": c.answer_bytes,
         }});
         write_all(&mut helper.stdin, &encode_json(&load)).await?;
         write_all(&mut helper.stdin, &encode_frame(KIND_BIN, module)).await?;
