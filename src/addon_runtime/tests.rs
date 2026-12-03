@@ -1063,3 +1063,5 @@ mod service_tests;
 // Phase 3: the bundled first-party weather add-on end to end.
 #[path = "weather_tests.rs"]
 mod weather_tests;
+#[path = "traffic_tests.rs"]
+mod traffic_tests;

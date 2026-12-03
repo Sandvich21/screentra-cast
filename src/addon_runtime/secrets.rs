@@ -73,3 +73,69 @@ impl SecretStore for FileSecrets {
         Some(value)
     }
 }
+
+/// Phase 4 compatibility (two releases: 0.1.10 and 0.1.11): the traffic feature used to read its keys from
+/// the server's environment.  Now that traffic is the `screentra.traffic` add-on, those variables still answer
+/// for its secret slots when the slot has no stored value, so an existing install keeps working unchanged.
+/// A stored value (`<data>/addon-secrets/screentra.traffic/<slot>`) always wins.
+pub struct LegacyEnvSecrets<S> {
+    inner: S,
+}
+
+pub const TRAFFIC_ADDON_ID: &str = "screentra.traffic";
+
+impl<S: SecretStore> LegacyEnvSecrets<S> {
+    pub fn new(inner: S) -> LegacyEnvSecrets<S> {
+        LegacyEnvSecrets { inner }
+    }
+}
+
+/// The legacy environment value for a traffic slot, with the core's own "is it configured" rules.
+pub fn legacy_traffic_secret(slot: &str, env: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    let set = |name: &str| env(name).filter(|v| !v.is_empty());
+    match slot {
+        // `TrafficProvider::from_credentials`: both non-empty; sent as HTTP basic `user:password`.
+        "penndot_rcrs" => Some(format!("{}:{}", set("PENNDOT_RCRS_USERNAME")?, set("PENNDOT_RCRS_PASSWORD")?)),
+        // The core required a non-blank key and sent it as given.
+        "ny511_api_key" => env("TRAFFIC_511NY_API_KEY").filter(|v| !v.trim().is_empty()),
+        // The core trimmed the Static Maps key.
+        "google_maps_static_api_key" => env("GOOGLE_MAPS_STATIC_API_KEY").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()),
+        _ => None,
+    }
+    .filter(|v| !v.chars().any(|c| c.is_control()))
+}
+
+impl<S: SecretStore> SecretStore for LegacyEnvSecrets<S> {
+    fn get(&self, addon_id: &str, slot: &str) -> Option<String> {
+        self.inner.get(addon_id, slot).or_else(|| {
+            if addon_id != TRAFFIC_ADDON_ID {
+                return None;
+            }
+            legacy_traffic_secret(slot, &|name| std::env::var(name).ok())
+        })
+    }
+}
+
+#[cfg(test)]
+mod legacy_tests {
+    use super::*;
+
+    #[test]
+    fn traffic_slots_fall_back_to_the_old_environment_variables_with_the_old_rules() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| move |name: &str| pairs.iter().find(|(k, _)| *k == name).map(|(_, v)| v.to_string());
+        let both = env(&[("PENNDOT_RCRS_USERNAME", "u"), ("PENNDOT_RCRS_PASSWORD", "p")]);
+        assert_eq!(legacy_traffic_secret("penndot_rcrs", &both).as_deref(), Some("u:p"));
+        assert_eq!(legacy_traffic_secret("penndot_rcrs", &env(&[("PENNDOT_RCRS_USERNAME", "u")])), None);
+        assert_eq!(legacy_traffic_secret("penndot_rcrs", &env(&[("PENNDOT_RCRS_USERNAME", "u"), ("PENNDOT_RCRS_PASSWORD", "")])), None);
+        assert_eq!(legacy_traffic_secret("ny511_api_key", &env(&[("TRAFFIC_511NY_API_KEY", "   ")])), None);
+        assert_eq!(legacy_traffic_secret("ny511_api_key", &env(&[("TRAFFIC_511NY_API_KEY", "k1")])).as_deref(), Some("k1"));
+        assert_eq!(legacy_traffic_secret("google_maps_static_api_key", &env(&[("GOOGLE_MAPS_STATIC_API_KEY", " g ")])).as_deref(), Some("g"));
+        assert_eq!(legacy_traffic_secret("other", &both), None);
+        // A stored value wins, and only the traffic add-on gets the fallback.
+        let mem = MemorySecrets::default();
+        mem.set(TRAFFIC_ADDON_ID, "ny511_api_key", "stored");
+        let s = LegacyEnvSecrets::new(mem);
+        assert_eq!(s.get(TRAFFIC_ADDON_ID, "ny511_api_key").as_deref(), Some("stored"));
+        assert_eq!(s.get("acme.widget", "penndot_rcrs"), None);
+    }
+}

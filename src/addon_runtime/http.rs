@@ -154,7 +154,8 @@ pub fn global() -> Option<&'static Arc<Runtime>> {
                 Duration::from_secs(5),
             ));
             let loader = Arc::new(AddonLoader::new(store, trust));
-            let secrets = Arc::new(FileSecrets::new(crate::addons::data_dir().join("addon-secrets")));
+            // Phase 4: the traffic add-on's slots fall back to the core's old environment variables.
+            let secrets = Arc::new(super::secrets::LegacyEnvSecrets::new(FileSecrets::new(crate::addons::data_dir().join("addon-secrets"))));
             let mut gateway = Gateway::new(loader, Fetcher::system(), secrets, GatewayConfig::default());
             // Phase 2b: WASM providers run in the sandboxed helper process (on by default since Phase 3).
             if on(std::env::var(ENV_PROVIDERS).ok().as_deref()) {
@@ -405,6 +406,13 @@ pub async fn public_channel(
         return None;
     }
     Some(rt.gateway.request_public(id, channel, params, Utc::now(), Instant::now()).await)
+}
+
+/// Whether a secret slot has a value (stored, or the Phase 4 legacy environment fallback).  Used by the
+/// compatibility routes to keep their old "not configured" answers; never returns the value.
+pub fn secret_configured(addon_id: &str, slot: &str) -> bool {
+    use super::secrets::SecretStore;
+    super::secrets::LegacyEnvSecrets::new(FileSecrets::new(crate::addons::data_dir().join("addon-secrets"))).get(addon_id, slot).is_some()
 }
 
 /// `None` when the runtime is disabled so the caller can keep its old behavior.

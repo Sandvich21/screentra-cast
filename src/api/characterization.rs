@@ -88,46 +88,34 @@ fn params(pairs: &[(&str, &str)]) -> Query<HashMap<String, String>> {
     Query(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
 }
 
+// Phase 4: traffic is the bundled `screentra.traffic` add-on.  The no-network response bodies of the
+// `traffic_events_no_network` golden (unsupported region, New York without a key) are reproduced by the
+// provider crate (`addon-packages/screentra-traffic/provider/tests/provider_e2e.rs`), the feed normalizers,
+// helpers and provider selection by its copy of the core's characterization tests, against the same goldens.
+// What stays here are the paths the compatibility routes answer themselves.
+
 #[tokio::test]
-async fn golden_traffic_events_no_network_paths() {
-    let _guard = env_lock();
-    let _a = EnvRestore::capture("PENNDOT_RCRS_USERNAME");
-    let _b = EnvRestore::capture("PENNDOT_RCRS_PASSWORD");
-    let _c = EnvRestore::capture("TRAFFIC_511NY_API_KEY");
-    unsafe {
-        std::env::remove_var("PENNDOT_RCRS_USERNAME");
-        std::env::remove_var("PENNDOT_RCRS_PASSWORD");
-        std::env::remove_var("TRAFFIC_511NY_API_KEY");
-    }
-    let AxumJson(mut unsupported) = traffic_events(params(&[("lat", "0"), ("lon", "0"), ("radius_miles", "500")]))
-        .await
-        .expect("unsupported region");
-    mask(&mut unsupported, "/fetched_at");
-    let AxumJson(mut new_york) = traffic_events(params(&[("lat", "40.7128"), ("lon", "-74.0060")]))
-        .await
-        .expect("new york unconfigured");
-    mask(&mut new_york, "/fetched_at");
-    let missing = traffic_events(params(&[("lon", "1")])).await.err().unwrap();
-    let range = traffic_events(params(&[("lat", "100"), ("lon", "1")])).await.err().unwrap();
-    assert_golden(
-        "traffic_events_no_network",
-        &json!({
-            "unsupported_region_radius_clamped": unsupported,
-            "new_york_without_key": new_york,
-            "missing_lat": [missing.0.as_u16(), missing.1],
-            "out_of_range": [range.0.as_u16(), range.1],
-        }),
-    );
+async fn golden_traffic_events_validation_via_compat_route() {
+    use crate::traffic_compat::events;
+    let missing = events(params(&[("lon", "1")])).await.err().unwrap();
+    let range = events(params(&[("lat", "100"), ("lon", "1")])).await.err().unwrap();
+    let golden = golden_value("traffic_events_no_network");
+    assert_eq!(json!([missing.0.as_u16(), missing.1]), golden["missing_lat"]);
+    assert_eq!(json!([range.0.as_u16(), range.1]), golden["out_of_range"]);
+    // With the runtime off (the unit-test default) a valid request is a clear 503.
+    let off = events(params(&[("lat", "40.2732"), ("lon", "-76.8867")])).await.err().unwrap();
+    assert_eq!(off.0.as_u16(), 503);
 }
 
 #[tokio::test]
 async fn golden_traffic_map_image_unconfigured_and_validation() {
+    use crate::traffic_compat::map;
     let _guard = env_lock();
     let _key = EnvRestore::capture("GOOGLE_MAPS_STATIC_API_KEY");
     unsafe { std::env::remove_var("GOOGLE_MAPS_STATIC_API_KEY") };
-    let unconfigured = traffic_map_image(params(&[("lat", "40"), ("lon", "-75")])).await.err().unwrap();
-    let missing = traffic_map_image(params(&[("lon", "-75")])).await.err().unwrap();
-    let range = traffic_map_image(params(&[("lat", "200"), ("lon", "-75")])).await.err().unwrap();
+    let unconfigured = map(params(&[("lat", "40"), ("lon", "-75")])).await.err().unwrap();
+    let missing = map(params(&[("lon", "-75")])).await.err().unwrap();
+    let range = map(params(&[("lat", "200"), ("lon", "-75")])).await.err().unwrap();
     assert_golden(
         "traffic_map_image_validation",
         &json!({

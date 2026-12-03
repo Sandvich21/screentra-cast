@@ -23,12 +23,12 @@ mod schedule;
 mod safe_archive;
 mod screenshot;
 mod system;
-mod traffic;
 mod trusted_service_credentials;
 mod trusted_service_database;
 mod trusted_service_gateway;
 mod version;
 mod weather_compat;
+mod traffic_compat;
 mod widget_registry;
 
 use crate::api::{
