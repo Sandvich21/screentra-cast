@@ -205,3 +205,17 @@ mod tests {
         assert_eq!(map_image(ok(serde_json::json!({"content_type": "text/html", "base64": ""}), false)).unwrap_err().0, StatusCode::BAD_GATEWAY);
     }
 }
+
+#[cfg(test)]
+mod float_tests {
+    /// Phase 4 live parity: a provider answer is serialized (shortest round-trip) by the add-on and parsed again
+    /// by the helper and the gateway.  Those re-parses must be exact (`float_roundtrip`), or a value the core
+    /// produced moves by 1 ULP (e.g. `-96.71214699999999` -> `-96.712147`).
+    #[test]
+    fn provider_output_numbers_reparse_exactly() {
+        for text in ["-96.71214699999999", "40.827076999999996", "40.827077"] {
+            let v: serde_json::Value = serde_json::from_str(text).unwrap();
+            assert_eq!(v.to_string(), text);
+        }
+    }
+}

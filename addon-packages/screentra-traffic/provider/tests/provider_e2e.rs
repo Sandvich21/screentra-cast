@@ -168,3 +168,11 @@ fn map_snippet_builds_the_cores_marker_and_needs_its_key() {
     // The mock labels every body application/json: not an image.
     assert_eq!(ask(&mut host, "map", json!({"lat": "40", "lon": "-75"})), json!({"$error": "not_an_image"}));
 }
+
+#[test]
+fn upstream_numbers_parse_like_the_core_did() {
+    // Live Nebraska parity (Phase 4): the core parsed upstream text with serde_json's default parser, which is not
+    // always correctly rounded.  The provider must do the same, or coordinates move by 1 ULP vs the old server.
+    let v: Value = serde_json::from_str("-96.71214699999999").unwrap();
+    assert_eq!(v.as_f64().unwrap().to_string(), "-96.712147", "default (core) parse, not float_roundtrip");
+}

@@ -659,9 +659,14 @@ storage bridge. The player's own traffic load/refresh is gone. `preview.js` `ref
 ### Live-parity fixes found by the comparison
 * A 100-mile 511PA request queued 64 tooltip fetches in one host op, over the helper's 8 KiB host-request cap
   (`bad_pointer`, 502). Host ops may now be 64 KiB.
-* A Nebraska coordinate differed by 1 ULP (`-96.71214699999999` vs `-96.712147`): `serde_json`'s default float
-  parser is not correctly rounded and a provider answer is parsed twice (provider, gateway). `float_roundtrip` is now
-  enabled in the server and in the provider.
+* Nebraska coordinates differed by 1 ULP. Cause: the core parsed upstream JSON with serde_json's default float
+  parser, which is fast but not always correctly rounded (`"-96.71214699999999"` parses to the double printed as
+  `-96.712147`). The add-on parses the same upstream text, then its answer is serialized (shortest round-trip) and
+  parsed again by the helper and the gateway. Parity needs: the provider uses the **default** parser (same doubles
+  as the core), and the helper + server use `float_roundtrip` (re-parses are exact). Turning `float_roundtrip` on in
+  the provider too moved a different coordinate the other way (`40.827077` vs `40.827076999999996`). Regression
+  tests: provider `upstream_numbers_parse_like_the_core_did`, server `traffic_compat::float_tests`.
+  Side effect: every other server-side JSON float parse is now correctly rounded (≤1 ULP change, more correct).
 
 ### Known differences
 * `PENNDOT_RCRS_LIVE_URL` is gone, since a package reaches only its declared URLs.
