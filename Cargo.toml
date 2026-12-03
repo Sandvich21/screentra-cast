@@ -12,7 +12,9 @@ tokio = { version = "1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# Phase 4: correctly rounded float parsing.  Provider answers are serialized by the add-on and parsed again by the
+# gateway; the default fast parser can move a value by 1 ULP on that second parse (e.g. -96.71214699999999 -> -96.712147).
+serde_json = { version = "1", features = ["float_roundtrip"] }
 lru = "0.11"
 
 # Database
