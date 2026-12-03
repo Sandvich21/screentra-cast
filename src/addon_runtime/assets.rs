@@ -303,7 +303,8 @@ impl ActiveAddon {
 pub fn host_limits_json() -> serde_json::Value {
     serde_json::json!({
         "max_message_bytes": 16 * 1024,
-        "max_payload_bytes": super::gateway::MAX_PAYLOAD_BYTES,
+        // Phase 4: what a provider channel may hand a widget (http channels keep MAX_PAYLOAD_BYTES).
+        "max_payload_bytes": crate::addon_pkg::manifest::MAX_PROVIDER_OUTPUT_KB as usize * 1024,
         "messages_per_second": 20,
         "log_per_second": 5,
         "heartbeat_ms": 5000,

@@ -1,0 +1,6 @@
+/* Frame-only additions (Phase 3; traffic Phase 4). */
+.loading { display: flex; align-items: center; justify-content: center; height: 100%; }
+#tpl { position: absolute; inset: 0; width: 100%; height: 100%; overflow: hidden; }
+#tpl[hidden] { display: none; }
+html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
+#app { position: absolute; inset: 0; width: 100%; height: 100%; overflow: hidden; }

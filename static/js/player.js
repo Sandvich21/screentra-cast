@@ -723,30 +723,7 @@ async function ripleyLoadCalendarData(widgetProps, layoutId, widgetId) {
   return widgetProps._calendar_events;
 }
 
-async function ripleyLoadTrafficData(widgetProps, widgetId) {
-  var lat = Number(widgetProps.lat || 0);
-  var lon = Number(widgetProps.lon || 0);
-  if (!lat || !lon) {
-    widgetProps._traffic_data = {configured: false, events: []};
-    widgetProps._traffic_data_source = 'unavailable';
-    return widgetProps._traffic_data;
-  }
-  try {
-    var url = '/api/traffic/events?lat=' + encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon) + '&radius_miles=' + encodeURIComponent(widgetProps.radius_miles || 25);
-    var response = await playerFetch(url, {cache: 'no-store'});
-    if (!response.ok) throw new Error('traffic ' + response.status);
-    widgetProps._traffic_data = await readPlayerJsonBounded(response);
-    if (typeof ripleyFilterTrafficEvents === 'function' && widgetProps._traffic_data.configured !== false && widgetProps._traffic_data.available !== false) {
-      widgetProps._traffic_data.events = ripleyFilterTrafficEvents(widgetProps._traffic_data.events, widgetProps, widgetId);
-    }
-    widgetProps._traffic_data_source = widgetProps._traffic_data.configured ? 'live' : 'unconfigured';
-  } catch (e) {
-    console.warn('traffic provider unavailable', e);
-    widgetProps._traffic_data = {configured: false, events: [], message: 'Traffic provider unavailable'};
-    widgetProps._traffic_data_source = 'unavailable';
-  }
-  return widgetProps._traffic_data;
-}
+// Phase 4: ripleyLoadTrafficData moved into the screentra.traffic add-on frame (addon-packages/screentra-traffic).
 
 async function ripleyHydrateTrafficTemplates(layout) {
   var widgets = layout && Array.isArray(layout.widgets) ? layout.widgets : [];
@@ -822,7 +799,8 @@ var ripleyAddonSlots = (function() {
   var slotProps = Object.create(null), seq = 0, mounted = [];
   function props(p, type) {
     var out = { _widget_type: type };
-    Object.keys(p || {}).forEach(function(k) { if (k.indexOf('_weather') !== 0) out[k] = p[k]; });
+    // Data the core used to attach (_weather*, _traffic_data*) is the frame's own business now.
+    Object.keys(p || {}).forEach(function(k) { if (k.indexOf('_weather') !== 0 && k.indexOf('_traffic_data') !== 0) out[k] = p[k]; });
     if (typeof window !== 'undefined' && Array.isArray(window.__ripleyInstalledFonts)) out._fonts = window.__ripleyInstalledFonts;
     return out;
   }
@@ -835,7 +813,7 @@ var ripleyAddonSlots = (function() {
   function fetchJson(url) {
     return window.fetch(url, { cache: 'no-store', credentials: 'omit' }).then(function(r) {
       // Bounded like every other player read (descriptors and channel payloads are capped server-side too).
-      return readPlayerTextBounded(r, 512 * 1024).then(function(text) {
+      return readPlayerTextBounded(r, 1536 * 1024).then(function(text) {
         var j = null;
         try { j = JSON.parse(text); } catch (_) {}
         return { status: r.status, json: j };
@@ -929,6 +907,11 @@ function buildWidgetHTML(w) {
     // Phase 3: weather is the bundled first-party add-on screentra.weather.  Its sandboxed frame renders both
     // presets (template_elements) and the classic templates and reads its own data channel.
     html += ripleyAddonSlots.slotHTML('screentra.weather', 'forecast', ripleyAddonSlots.props(p, 'weather'));
+  } else if (w.widget_type === 'traffic') {
+    // Phase 4: traffic is the bundled first-party add-on screentra.traffic.  Its sandboxed frame renders presets
+    // (template_elements) and the default card, reads its own `events` channel and applies the closure rules
+    // with this display's tracking state (the widget id scopes it, as before).
+    html += ripleyAddonSlots.slotHTML('screentra.traffic', 'events', Object.assign(ripleyAddonSlots.props(p, 'traffic'), { _traffic_widget_id: String(w.id || '') }));
   } else if (Array.isArray(p.template_elements) && p.template_elements.length) {
     html += ripleyTemplateElementsHTML(Object.assign({ _widget_type: w.widget_type }, p));
   } else if (w.widget_type === 'video' && (Array.isArray(p.playlist) && p.playlist.length ? /(?:youtube\.com|youtu\.be)/i.test(String(p.playlist[0].url || '')) : /(?:youtube\.com|youtu\.be)/i.test(String(p.url || '')))) {
@@ -1086,21 +1069,6 @@ function buildWidgetHTML(w) {
         html += '<div data-camera-widget-id="' + ripleyTplEsc(w.id) + '" data-camera-placeholder="' + ripleyTplEsc(w.id) + '" style="width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.4rem;background:#111827;border:1px dashed #64748b;color:#cbd5e1;font:600 clamp(12px,2cqw,22px) system-ui,sans-serif;text-align:center;"><div>📷 Camera preview</div><small style="color:#94a3b8;font-size:.7em;">capture disabled</small></div>';
       }
     }
-  } else if (w.widget_type === 'traffic') {
-    var trafficAllEvents = Array.isArray(p._traffic_data && p._traffic_data.events) ? p._traffic_data.events : [];
-    var trafficDefaultKey = p.traffic_variable || 'traffic_summary';
-    var trafficEvents = trafficDefaultKey === 'traffic_crashes_closures'
-      ? trafficAllEvents.filter(function(event){ return event.category === 'crash' || event.category === 'closure'; })
-      : trafficAllEvents;
-    var trafficLimit = Math.max(1, Math.min(10, Number(p.max_events) || 3));
-    var trafficDefaultValue = ripleyTrafficVariableText(p, trafficDefaultKey);
-    var trafficDefaultHtml = trafficEvents.length || p.hide_if_empty === false
-      ? '<div class="traffic-default-variable" style="font-size:1.15em;font-weight:700;margin-top:.35rem;">' + ripleyTplEsc(trafficDefaultValue) + '</div>'
-      : '';
-    var trafficRows = trafficEvents.slice(0, trafficLimit).map(function(event) {
-      return '<div style="padding:.35rem 0;border-bottom:1px solid rgba(148,163,184,.25);"><b>' + ripleyTplEsc(event.category || 'Event') + '</b> · ' + ripleyTplEsc(event.road || 'Road') + ' ' + ripleyTplEsc(event.direction || '') + '<br><small>' + ripleyTplEsc(event.description || '') + '</small></div>';
-    }).join('');
-    html += '<div style="width:100%;height:100%;box-sizing:border-box;overflow:hidden;padding:.6rem;color:#fff;background:rgba(30,41,59,.55);font-family:system-ui,sans-serif;"><div style="font-weight:700;">🚧 ' + ripleyTplEsc(p.area_label || 'Traffic') + '</div>' + trafficDefaultHtml + '<div style="font-size:.85em;margin-top:.4rem;">' + (trafficRows || (p.hide_if_empty !== false ? '' : '<div>No active traffic events</div>')) + '</div></div>';
   } else if (w.widget_type === 'calendar') {
     var calRef = p._calendar_source_configured === true ? 'layout_id=' + encodeURIComponent(w._layout_id || '') + '&widget_id=' + encodeURIComponent(w.id || '') + '&' : '';
     var calSrc = '/calendar.html?' + calRef + 'template=' + encodeURIComponent(p.template || 'list') + '&color=' + encodeURIComponent(p.color || '#ffffff') + '&accent=' + encodeURIComponent(p.accent_color || '#e94560') + '&maxevents=' + ripleyNumber(p.max_events, 5, 1, 50) + '&time_format=' + encodeURIComponent(p.time_format === '24' ? '24' : '12') + '&incweather=' + (p.include_weather === 'true' ? 'true' : 'false') + '&lat=' + ripleyNumber(p.lat, 0, -90, 90) + '&lon=' + ripleyNumber(p.lon, 0, -180, 180) + (p.font_family || p.fontFamily ? '&font_family=' + encodeURIComponent(p.font_family || p.fontFamily) : '');
@@ -1919,9 +1887,6 @@ async function init() {
         if (ws[j].widget_type === 'calendar' && Array.isArray(wp.template_elements) && wp.template_elements.length) {
           await ripleyLoadCalendarData(wp, ly.id, ws[j].id);
         }
-        if (ws[j].widget_type === 'traffic') {
-          await ripleyLoadTrafficData(wp, ws[j].id);
-        }
         // Pre-fetch headlines for News widgets that don't use a template
         // (template-driven news widgets fetch inside the /news-template.html
         // iframe instead, so they don't need a pre-fetch here). The result
@@ -2026,15 +1991,14 @@ async function init() {
       if (dateNode) dateNode.textContent = formatDateLikeMoment(new Date(), (w.props || {}).format || 'dddd, MMMM D');
     });
     var widgets = layout.widgets.filter(function(w) {
-      // Weather refreshes inside its add-on frame (Phase 3).
-      return (w.widget_type === 'calendar' || w.widget_type === 'traffic') &&
+      // Weather (Phase 3) and traffic (Phase 4) refresh inside their add-on frames.
+      return w.widget_type === 'calendar' &&
         w.props && Array.isArray(w.props.template_elements) && w.props.template_elements.length;
     });
     await Promise.all(widgets.map(async function(w) {
       var props = w.props || {};
       try {
-        if (w.widget_type === 'calendar') await ripleyLoadCalendarData(props);
-        else await ripleyLoadTrafficData(props, w.id);
+        await ripleyLoadCalendarData(props);
         // A layout change may have completed while the request was in flight.
         if (!layer.classList.contains('active')) return;
         var node = findWidgetNode(w);

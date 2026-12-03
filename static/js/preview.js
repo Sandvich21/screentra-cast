@@ -130,19 +130,8 @@ async function refreshPreviewWeather(layout){
  return layout;
 }
 async function refreshPreviewTraffic(layout){
- const widgets=(layout.widgets||[]).filter(function(w){return w&&((w.widget_type||w.type)==='traffic')&&w.props;});
- await Promise.all(widgets.map(async function(w){
-  var p=w.props||{};
-  if(!Number(p.lat)||!Number(p.lon)){p._traffic_data={configured:false,events:[]};p._traffic_data_source='unavailable';return;}
-  try{
-   var url='/api/traffic/events?lat='+encodeURIComponent(p.lat)+'&lon='+encodeURIComponent(p.lon)+'&radius_miles='+encodeURIComponent(p.radius_miles||25);
-   var r=await fetch(url,{cache:'no-store'});
-   if(!r.ok) throw new Error('traffic request failed');
-   p._traffic_data=await readPreviewJsonBounded(r);
-   if(p._traffic_data.configured!==false && p._traffic_data.available!==false && typeof window.ripleyFilterTrafficEvents==='function') p._traffic_data.events=window.ripleyFilterTrafficEvents(p._traffic_data.events,p,w.id);
-   p._traffic_data_source=p._traffic_data.configured?'live':'unavailable';
-  }catch(_e){p._traffic_data={configured:false,events:[]};p._traffic_data_source='unavailable';}
- }));
+ // Phase 4: traffic widgets are the screentra.traffic add-on's frame, which loads its own data.
+ return layout;
 }
 async function refreshPreviewCalendars(layout){
  const widgets=(layout.widgets||[]).filter(function(w){var p=w&&w.props||{};return w&&((w.widget_type||w.type)==='calendar')&&p._calendar_source_configured===true&&Array.isArray(p.template_elements)&&p.template_elements.length;});

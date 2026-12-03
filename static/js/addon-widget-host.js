@@ -27,7 +27,7 @@
   var HOST_API = '1';
   var LIMITS = {
     maxMessageBytes: 16 * 1024,       // widget -> host
-    maxPayloadBytes: 256 * 1024,      // host -> widget data payload
+    maxPayloadBytes: 1024 * 1024,     // host -> widget data payload (Phase 4: = the largest provider output_kb)
     messagesPerSecond: 20,            // sustained; burst = 2x
     logPerSecond: 5,
     maxLogChars: 512,
@@ -43,13 +43,18 @@
     heartbeatMs: 5000,
     maxReloads: 3,
     statusPollMs: 30000,
-    maxHeight: 4096
+    maxHeight: 4096,
+    maxStorageKeys: 16,               // Phase 4: per-display storage of first-party public widgets
+    maxStorageValueChars: 12 * 1024
   };
-  var WIDGET_TYPES = { 'ready': 1, 'heartbeat': 1, 'data.get': 1, 'data.subscribe': 1, 'data.unsubscribe': 1, 'resize': 1, 'log': 1 };
+  var WIDGET_TYPES = { 'ready': 1, 'heartbeat': 1, 'data.get': 1, 'data.subscribe': 1, 'data.unsubscribe': 1, 'resize': 1, 'log': 1, 'storage.get': 1, 'storage.set': 1 };
   var ENVELOPE_KEYS = { v: 1, type: 1, id: 1, payload: 1 };
   var ID_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
   var NAME_RE = /^[a-z][a-z0-9_-]{0,31}$/;
   var PARAM_RE = /^[a-z][a-z0-9_]{0,31}$/;
+  var STORAGE_KEY_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+  // Keys the built-in widgets used before they became add-ons, so a display keeps its state (Phase 4).
+  var LEGACY_STORAGE = { 'screentra.traffic': { 'screentra-cast.traffic-closure-tracking.v1': 'screentra-cast.traffic-closure-tracking.v1' } };
   var FRAME_URL_RE = /^\/addon-assets\/[a-z0-9][a-z0-9.-]{0,63}\/[0-9a-f]{64}\/[A-Za-z0-9._\/-]{1,200}$/;
   // The only sandbox tokens ever used.  There is deliberately no allow-same-origin,
   // allow-top-navigation, allow-popups, allow-forms, allow-modals or allow-downloads.
@@ -86,6 +91,7 @@
    *   opts.requestData(channel, params) -> Promise<{payload, stale, at}>   (server gateway)
    *   opts.onLog(level, msg), opts.onKill(reason), opts.onReady(), opts.onHeartbeat(), opts.onResize(h)
    *   opts.timers {setTimeout, clearTimeout}
+   *   opts.storage {get(key) -> string|null, set(key, value)}   (Phase 4; absent = storage.* answers nothing)
    */
   function createBridge(opts) {
     var now = opts.now || Date.now;
@@ -255,6 +261,15 @@
           if (typeof data.id !== 'string') { strike(1, 'missing id'); return false; }
           dataRequest(data.id, payload, type === 'data.subscribe');
           return true;
+        case 'storage.get':
+          if (typeof data.id !== 'string' || !payload || typeof payload.key !== 'string' || !STORAGE_KEY_RE.test(payload.key)) { strike(1, 'bad storage request'); return false; }
+          send('storage.result', data.id, { key: payload.key, value: opts.storage ? opts.storage.get(payload.key) : null });
+          return true;
+        case 'storage.set':
+          if (!payload || typeof payload.key !== 'string' || !STORAGE_KEY_RE.test(payload.key) || typeof payload.value !== 'string') { strike(1, 'bad storage request'); return false; }
+          if (!opts.storage || payload.value.length > LIMITS.maxStorageValueChars) return false;
+          opts.storage.set(payload.key, payload.value);
+          return true;
         case 'data.unsubscribe':
           if (typeof data.id === 'string' && Object.prototype.hasOwnProperty.call(state.subs, data.id)) {
             timers.clearTimeout(state.subs[data.id].timer);
@@ -279,6 +294,25 @@
     if (typeof url !== 'string' || !FRAME_URL_RE.test(url) || url.indexOf('..') >= 0 || url.indexOf('//') >= 0) return false;
     var prefix = '/addon-assets/' + descriptor.id + '/' + descriptor.digest + '/';
     return url.indexOf(prefix) === 0;
+  }
+
+  /**
+   * Phase 4: a first-party public widget's per-display storage, kept in the host page's localStorage under
+   * `screentra-addon:<id>:<key>` (or the legacy key the built-in widget used).  At most maxStorageKeys keys.
+   */
+  function displayStorage(win, addonId) {
+    var legacy = LEGACY_STORAGE[addonId] || {};
+    var used = Object.create(null), count = 0;
+    function storageKey(key) { return Object.prototype.hasOwnProperty.call(legacy, key) ? legacy[key] : 'screentra-addon:' + addonId + ':' + key; }
+    function ls() { try { return win.localStorage || null; } catch (e) { return null; } }
+    return {
+      get: function (key) { var s = ls(); try { return s ? s.getItem(storageKey(key)) : null; } catch (e) { return null; } },
+      set: function (key, value) {
+        if (!used[key]) { if (count >= LIMITS.maxStorageKeys) return; used[key] = true; count++; }
+        var s = ls();
+        try { if (s) s.setItem(storageKey(key), value); } catch (e) { /* full or private mode: the widget keeps memory state */ }
+      }
+    };
   }
 
   /**
@@ -390,7 +424,8 @@
           emit('ready', {});
           emit('init', { component: componentId });   // `init` is host -> widget (never a widget message): report that it was sent
         },
-        onKill: function (reason) { destroy(reason, 'Widget unavailable'); }
+        onKill: function (reason) { destroy(reason, 'Widget unavailable'); },
+        storage: options.public ? displayStorage(win, descriptor.id) : null
       });
       bridge = nextBridge;
       iframe = doc.createElement('iframe');
