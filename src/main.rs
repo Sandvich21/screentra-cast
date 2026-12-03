@@ -27,8 +27,6 @@ mod trusted_service_credentials;
 mod trusted_service_database;
 mod trusted_service_gateway;
 mod version;
-mod weather_compat;
-mod traffic_compat;
 mod widget_registry;
 
 use crate::api::{
@@ -694,6 +692,8 @@ async fn main() {
     // Offline seeding of first-party v2 packages; a no-op unless
     // SCREENTRA_CAST_ADDON_SEED is switched off (on by default since Phase 3).
     crate::addon_pkg_host::startup(&runtime_state).await;
+    // Phase 6: legacy `rtsp-stream` camera widgets become screentra.camera cameras (one-time, idempotent).
+    crate::api::migrate_legacy_layouts(&runtime_state.client_repository()).await;
     // Starts the add-on runtime (on by default since Phase 3), its scheduler and, when opted in, the service supervisor.
     crate::addon_runtime::http::init_background();
 

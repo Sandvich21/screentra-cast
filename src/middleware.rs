@@ -76,7 +76,7 @@ fn is_addon_media_path(path: &str) -> bool {
     }
 }
 
-/// `/api/addons/{id}/public` and `/api/addons/{id}/public/{channel}`.
+/// `/api/addons/{id}/public`, `/api/addons/{id}/public/{channel}` and (Phase 6) `.../{channel}/image`.
 fn is_addon_public_path(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("/api/addons/") else {
         return false;
@@ -86,6 +86,7 @@ fn is_addon_public_path(path: &str) -> bool {
     match parts.as_slice() {
         [id, "public"] => id_ok(id),
         [id, "public", channel] => id_ok(id) && !channel.is_empty(),
+        [id, "public", channel, "image"] => id_ok(id) && !channel.is_empty(),
         _ => false,
     }
 }

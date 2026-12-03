@@ -348,7 +348,7 @@ fn mjpeg_response(rx: tokio::sync::watch::Receiver<Option<Arc<Vec<u8>>>>, guard:
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
-// ------------------------------------------------------------------ compat shim (two releases; Phase 6 removes)
+// ------------------------------------------------------------------ Phase 6: one-time layout migration
 
 /// Camera id for a legacy `rtsp-stream` widget: stable per layout + widget (length-prefixed, so no two pairs share
 /// an input).
@@ -359,39 +359,106 @@ pub(crate) fn legacy_camera_id(layout_id: &str, widget_id: &str) -> String {
     format!("legacy-{hex}")
 }
 
-/// `/camera-stream.mjpeg` through the add-on: the caller already authorized the request exactly like before
-/// (admin session, or player capability + layout assignment).  The widget's `stream_url` is migrated into a camera
-/// definition + host secret (idempotent) and served from the supervised relay.  `Ok(None)` = the add-on path is
-/// not available (services off, add-on missing/inactive/unapproved): the caller keeps the legacy ffmpeg path.
-pub(crate) async fn legacy_shim(layout_id: &str, widget_id: &str, stream_url: &str, fps: u32, width: u32) -> Result<Option<Response>, (StatusCode, String)> {
-    let Some(rt) = crate::addon_runtime::http::global() else { return Ok(None) };
-    if rt.services().is_none() {
-        return Ok(None);
+/// A camera widget from before Phase 6: the v1 `rtsp-stream` type or any camera widget holding a `stream_url`.
+fn is_legacy_camera(w: &crate::models::Widget) -> bool {
+    w.widget_type == WidgetType::Camera
+        && (w.props.get("_addon_type").and_then(serde_json::Value::as_str) == Some("rtsp-stream") || w.props.get("stream_url").is_some())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct LegacyCameraReport {
+    pub layouts: usize,
+    pub migrated: usize,
+    pub refused: usize,
+}
+
+/// Converts the legacy camera widgets of one layout in place.  A parseable URL becomes camera `legacy-<hash>`
+/// (definition + credential secret; `camera.view` granted to `clients`, the clients the layout is assigned to) and
+/// the widget gets `props.addon_camera`.  Anything else is refused with `props.addon_camera_error` (shown by the
+/// player and the editor) and the URL is parked for the administrator.  `stream_url` never stays in the layout.
+pub(crate) fn convert_layout(layout: &mut Layout, clients: &[String], reg: &CameraRegistry) -> LegacyCameraReport {
+    let mut report = LegacyCameraReport::default();
+    let layout_id = layout.id.clone();
+    for w in layout.widgets.iter_mut().filter(|w| is_legacy_camera(w)) {
+        let Some(props) = w.props.as_object_mut() else { continue };
+        let url = props.remove("stream_url").and_then(|v| v.as_str().map(|s| s.trim().to_string())).unwrap_or_default();
+        if props.get("_addon_type").and_then(serde_json::Value::as_str) == Some("rtsp-stream") {
+            props.remove("_addon_type");
+        }
+        let id = legacy_camera_id(&layout_id, &w.id);
+        let num = |k: &str, d: u64, lo: u64, hi: u64| props.get(k).and_then(serde_json::Value::as_u64).unwrap_or(d).clamp(lo, hi) as u32;
+        let (fps, width) = (num("output_fps", 5, 1, 30), (num("output_width", 960, 320, 1920) / 2) * 2);
+        let outcome = if url.is_empty() {
+            Err("this camera widget had no stream URL".to_string())
+        } else {
+            camera::parse_legacy_url(&url).and_then(|(mut def, credential)| {
+                def.fps = fps;
+                def.width = width;
+                let mut granted: Vec<String> = clients.iter().filter(|c| camera::validate_client_id(c)).cloned().collect();
+                granted.sort();
+                granted.dedup();
+                def.clients = granted;
+                reg.put(&id, def, Some(credential.as_deref().unwrap_or("")))
+            })
+        };
+        match outcome {
+            Ok(()) => {
+                props.insert("addon_camera".into(), serde_json::Value::String(id.clone()));
+                props.remove("addon_camera_error");
+                report.migrated += 1;
+                log::info!("camera migration: widget {} of layout {layout_id} now uses {CAMERA_ADDON}/{id}", w.id);
+            }
+            Err(why) => {
+                let parked = if url.is_empty() { None } else { reg.park_unmigrated(&id, &url).ok() };
+                let message = match parked {
+                    Some(_) => format!("Camera not migrated ({why}); the old URL was saved for the administrator as addon-secrets/{CAMERA_ADDON}/unmigrated/{id}. Add the camera in the Camera add-on and select it."),
+                    None => format!("Camera not migrated ({why}). Add the camera in the Camera add-on and select it."),
+                };
+                props.insert("addon_camera_error".into(), serde_json::Value::String(message));
+                report.refused += 1;
+                log::warn!("camera migration: widget {} of layout {layout_id} was not migrated ({why})", w.id);
+            }
+        }
     }
-    let Ok(addon) = rt.loader().load_active(CAMERA_ADDON, chrono::Utc::now()) else { return Ok(None) };
-    if !addon.grant.has_approval(crate::addon_pkg::store::APPROVAL_SERVICES) {
-        return Ok(None);
+    report
+}
+
+/// Phase 6 (0.1.12), run once at every start before the server listens (idempotent: a converted layout has no
+/// legacy widget left).  Layouts from before 0.1.12 (or restored from an older backup and the server restarted)
+/// are rewritten; nothing else is touched.
+pub(crate) async fn migrate_legacy_camera_widgets(repository: &ClientRepository) -> Result<LegacyCameraReport, String> {
+    migrate_legacy_camera_widgets_into(repository, registry()).await
+}
+
+pub(crate) async fn migrate_legacy_camera_widgets_into(repository: &ClientRepository, reg: &CameraRegistry) -> Result<LegacyCameraReport, String> {
+    let layouts = repository.list_layouts().await?;
+    let mut total = LegacyCameraReport::default();
+    if !layouts.iter().any(|l| l.widgets.iter().any(is_legacy_camera)) {
+        return Ok(total);
     }
-    let (mut def, credential) = camera::parse_legacy_url(stream_url).map_err(|e| (StatusCode::BAD_REQUEST, format!("camera stream URL: {e}")))?;
-    def.fps = fps.clamp(1, 30);
-    def.width = (width.clamp(320, 1920) / 2) * 2;
-    let id = legacy_camera_id(layout_id, widget_id);
-    let reg = registry();
-    let unchanged = reg.get(&id).as_ref() == Some(&def) && reg.credential(&id) == credential;
-    if !unchanged {
-        let (id2, def2, cred2) = (id.clone(), def.clone(), credential.clone().unwrap_or_default());
-        tokio::task::spawn_blocking(move || registry().put(&id2, def2, Some(cred2.as_str())))
-            .await
-            .map_err(|_| internal_server_error())?
-            .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
-        stop_relay(&id).await;
-        log::info!("camera shim: legacy widget {widget_id} of layout {layout_id} migrated to {CAMERA_ADDON}/{id}");
+    // Which clients show which layout (client-level assignment or any display), for the initial camera.view grants:
+    // before 0.1.12 the stream was open to any player the layout was assigned to.
+    let mut assigned: std::collections::HashMap<String, Vec<String>> = std::collections::HashMap::new();
+    for row in repository.list_registered_clients().await? {
+        let client = row.0.clone();
+        let mut ids: Vec<String> = repository.get_client_assignment(&client).await.ok().flatten().into_iter().collect();
+        if let Ok((_, _, displays)) = repository.list_client_displays(&client).await {
+            ids.extend(displays.into_iter().filter_map(|d| d.assigned_layout_id));
+        }
+        for id in ids {
+            assigned.entry(id).or_default().push(client.clone());
+        }
     }
-    let permit = viewers().try_acquire_owned().map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "camera stream capacity exhausted".to_string()))?;
-    let hub = relay_hub(&id, &def)?;
-    hub.viewers.fetch_add(1, Ordering::Relaxed);
-    let guard = ViewerGuard(hub.clone(), permit);
-    Ok(Some(mjpeg_response(hub.subscribe(), guard)))
+    for mut layout in layouts.into_iter().filter(|l| l.widgets.iter().any(is_legacy_camera)) {
+        let clients = assigned.get(&layout.id).cloned().unwrap_or_default();
+        let report = convert_layout(&mut layout, &clients, reg);
+        repository.save_layout(&layout).await?;
+        total.layouts += 1;
+        total.migrated += report.migrated;
+        total.refused += report.refused;
+    }
+    log::info!("camera migration: {} layout(s), {} widget(s) migrated, {} refused", total.layouts, total.migrated, total.refused);
+    Ok(total)
 }
 
 #[cfg(test)]

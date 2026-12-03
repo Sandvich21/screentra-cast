@@ -344,6 +344,55 @@ pub async fn serve_data(rt: &Runtime, id: &str, channel: &str, raw_query: Option
     data_json(rt.gateway.request(id, channel, &params, Utc::now(), Instant::now()).await)
 }
 
+/// Largest image a public `image` channel answer may carry (decoded).
+pub const MAX_PUBLIC_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Phase 6: `GET /api/addons/{id}/public/{channel}/image` serves a public first-party channel whose answer is
+/// `{"content_type": "image/png|jpeg|gif|webp", "base64": "…"}` as raw image bytes (what an `<img>` inside a
+/// sandboxed frame can load under `img-src 'self'`).  Same gate as the JSON route (first-party signer, channel
+/// marked public, gateway cache/rate limit); replaces the core's `/api/traffic/map.png`.
+pub async fn serve_public_image(rt: &Runtime, id: &str, channel: &str, raw_query: Option<&str>) -> Response {
+    if rt.killed() {
+        return plain(503, "execution_off");
+    }
+    let params = match parse_query(raw_query) {
+        Ok(p) => p,
+        Err(e) => return error_response(&e),
+    };
+    image_response(rt.gateway.request_public(id, channel, &params, Utc::now(), Instant::now()).await)
+}
+
+/// Maps a channel answer to an image response (pure, tested without a runtime).
+pub fn image_response(result: Result<super::gateway::ChannelResponse, RuntimeError>) -> Response {
+    use base64::Engine as _;
+    let response = match result {
+        Ok(r) => r,
+        // A provider that reports a missing key (`{"$error": "not_configured"}`) is a configuration problem.
+        Err(e) if e.message.contains("(not_configured)") => return plain(503, "not_configured"),
+        Err(e) => return error_response(&e),
+    };
+    let content_type = response.payload.get("content_type").and_then(serde_json::Value::as_str).unwrap_or("").to_ascii_lowercase();
+    if !matches!(content_type.as_str(), "image/png" | "image/jpeg" | "image/gif" | "image/webp") {
+        return plain(502, "not_an_image");
+    }
+    let Some(body) = response
+        .payload
+        .get("base64")
+        .and_then(serde_json::Value::as_str)
+        .filter(|b| b.len() <= MAX_PUBLIC_IMAGE_BYTES / 3 * 4 + 4)
+        .and_then(|b| base64::engine::general_purpose::STANDARD.decode(b).ok())
+        .filter(|b| !b.is_empty() && b.len() <= MAX_PUBLIC_IMAGE_BYTES)
+    else {
+        return plain(502, "invalid_image");
+    };
+    let mut out = body.into_response();
+    let h = out.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_str(&content_type).expect("static image type"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store, max-age=0"));
+    h.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    out
+}
+
 fn data_json(result: Result<super::gateway::ChannelResponse, RuntimeError>) -> Response {
     match result {
         Ok(response) => {
@@ -394,25 +443,14 @@ pub async fn public_data_handler(
     }
 }
 
-/// In-process call of a public first-party channel (the core's compatibility routes, e.g.
-/// `/api/weather/forecast`).  `None` while the runtime is off or killed.
-pub async fn public_channel(
-    id: &str,
-    channel: &str,
-    params: &BTreeMap<String, String>,
-) -> Option<Result<super::gateway::ChannelResponse, RuntimeError>> {
-    let rt = global()?;
-    if rt.killed() {
-        return None;
+pub async fn public_image_handler(
+    axum::extract::Path((id, channel)): axum::extract::Path<(String, String)>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> Response {
+    match global() {
+        Some(rt) => serve_public_image(rt, &id, &channel, raw_query.as_deref()).await,
+        None => StatusCode::NOT_FOUND.into_response(),
     }
-    Some(rt.gateway.request_public(id, channel, params, Utc::now(), Instant::now()).await)
-}
-
-/// Whether a secret slot has a value (stored, or the Phase 4 legacy environment fallback).  Used by the
-/// compatibility routes to keep their old "not configured" answers; never returns the value.
-pub fn secret_configured(addon_id: &str, slot: &str) -> bool {
-    use super::secrets::SecretStore;
-    super::secrets::LegacyEnvSecrets::new(FileSecrets::new(crate::addons::data_dir().join("addon-secrets"))).get(addon_id, slot).is_some()
 }
 
 /// `None` when the runtime is disabled so the caller can keep its old behavior.

@@ -1212,7 +1212,6 @@ pub fn ensure_bundled_standard_addons() -> Result<Vec<AddonRecord>, AddonError> 
         include_str!("../addon-packages/weather-widget-standard-us-ca/manifest.json"),
         include_str!("../addon-packages/traffic-standard-us-ca/manifest.json"),
         include_str!("../addon-packages/magic-mirror-camera/manifest.json"),
-        include_str!("../addon-packages/camera-widget/manifest.json"),
     ];
     let root = checked_addon_storage_dir(true)?.ok_or_else(|| {
         AddonError::Io("Addon storage directory is unavailable".to_string())
@@ -1249,7 +1248,23 @@ pub fn ensure_bundled_standard_addons() -> Result<Vec<AddonRecord>, AddonError> 
     if !marker_exists {
         write_addon_file_atomic(&marker, b"seeded\n", "standard-addon-seed")?;
     }
+    remove_retired_bundled_addons(&existing)?;
     migrate_legacy_standard_renderer_fields()
+}
+
+/// Bundled declarative add-ons retired by a release.  Phase 6 (0.1.12): `camera-widget` (the `rtsp-stream` widget
+/// with a plaintext `stream_url`, served by the removed in-core ffmpeg relay); its widgets were converted to the
+/// `screentra.camera` add-on by the layout migration.
+const RETIRED_BUNDLED_ADDONS: &[&str] = &["camera-widget"];
+
+fn remove_retired_bundled_addons(existing: &[AddonRecord]) -> Result<(), AddonError> {
+    for id in RETIRED_BUNDLED_ADDONS {
+        if existing.iter().any(|addon| addon.manifest.id == *id) {
+            remove(id)?;
+            log::info!("removed the retired bundled add-on {id}");
+        }
+    }
+    Ok(())
 }
 
 /// Rewrite the two bundled declarative manifests through the canonical
@@ -1260,7 +1275,6 @@ fn migrate_legacy_standard_renderer_fields() -> Result<Vec<AddonRecord>, AddonEr
         "weather-widget-standard-us-ca",
         "traffic-standard-us-ca",
         "magic-mirror-camera",
-        "camera-widget",
     ];
     let Some(root) = checked_addon_storage_dir(false)? else {
         return Ok(Vec::new());
@@ -3786,14 +3800,6 @@ mod tests {
         validate_manifest(&camera).expect("bundled camera addon must validate");
         assert_eq!(camera.kind, "declarative");
         assert!(camera.data_contract.is_none());
-        let stream_camera: AddonManifest = serde_json::from_str(include_str!(
-            "../addon-packages/camera-widget/manifest.json"
-        ))
-        .expect("valid stream camera addon JSON");
-        validate_manifest(&stream_camera).expect("stream camera addon must validate");
-        assert_eq!(stream_camera.widget_types[0].id, "rtsp-stream");
-        assert_eq!(stream_camera.widget_types[0].host_renderer, "camera");
-        assert!(stream_camera.data_contract.is_none());
     }
 
     #[test]
@@ -3882,7 +3888,7 @@ mod tests {
 
         ensure_bundled_standard_addons().unwrap();
         let seeded = list().unwrap();
-        assert_eq!(seeded.len(), 4);
+        assert_eq!(seeded.len(), 3);
         let camera = seeded
             .iter()
             .find(|addon| addon.manifest.id == "magic-mirror-camera")
@@ -3936,7 +3942,7 @@ mod tests {
         let after_remove = ensure_bundled_standard_addons().unwrap();
         // Bundled standard addons are reconciled on every startup, so a
         // removed bundled addon is restored on the next reconciliation.
-        assert_eq!(after_remove.len(), 4);
+        assert_eq!(after_remove.len(), 3);
         assert!(after_remove
             .iter()
             .any(|addon| addon.manifest.id == "magic-mirror-camera"));
@@ -5206,11 +5212,11 @@ mod tests {
         }
 
         let first = ensure_bundled_standard_addons().unwrap();
-        assert_eq!(first.len(), 4);
+        assert_eq!(first.len(), 3);
         assert!(first.iter().all(|addon| addon.enabled));
         let second = ensure_bundled_standard_addons().unwrap();
-        assert_eq!(second.len(), 4);
-        assert_eq!(list().unwrap().len(), 4);
+        assert_eq!(second.len(), 3);
+        assert_eq!(list().unwrap().len(), 3);
         assert!(list()
             .unwrap()
             .iter()
@@ -5223,12 +5229,12 @@ mod tests {
             .unwrap()
             .iter()
             .any(|addon| addon.manifest.id == "magic-mirror-camera"));
-        assert!(list()
+        assert!(!list()
             .unwrap()
             .iter()
             .any(|addon| addon.manifest.id == "camera-widget"));
         let registrations = enabled_widget_registrations().unwrap();
-        assert_eq!(registrations.len(), 4);
+        assert_eq!(registrations.len(), 3);
         assert!(registrations
             .iter()
             .any(|registration| registration.id == "weather-standard"));
@@ -5238,14 +5244,22 @@ mod tests {
         assert!(registrations
             .iter()
             .any(|registration| registration.id == "camera"));
-        assert!(registrations
+        assert!(!registrations
             .iter()
             .any(|registration| registration.id == "rtsp-stream"));
+        // Phase 6: an install from an older release still has the retired `camera-widget` (rtsp-stream); the next
+        // startup removes it.
+        let retired: AddonManifest =
+            serde_json::from_str(include_str!("../tests/fixtures/retired-camera-widget-manifest.json")).unwrap();
+        install(retired).unwrap();
+        assert!(list().unwrap().iter().any(|addon| addon.manifest.id == "camera-widget"));
+        assert_eq!(ensure_bundled_standard_addons().unwrap().len(), 3);
+        assert!(!list().unwrap().iter().any(|addon| addon.manifest.id == "camera-widget"));
 
         let weather_dir = root.join("addons/weather-widget-standard-us-ca");
         fs::remove_dir_all(weather_dir).unwrap();
         let after_remove = ensure_bundled_standard_addons().unwrap();
-        assert_eq!(after_remove.len(), 4);
+        assert_eq!(after_remove.len(), 3);
         assert!(after_remove
             .iter()
             .any(|addon| addon.manifest.id == "weather-widget-standard-us-ca"));

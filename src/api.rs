@@ -1201,7 +1201,8 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/api/layouts/{id}/render", get(render_layout))
         .route("/api/layouts/{id}/player", get(get_player_layout))
         .route("/api/layouts/{id}/edit", get(get_edit_layout))
-        .route("/camera-stream.mjpeg", get(camera_stream_mjpeg))
+        // Phase 6 (0.1.12): the legacy in-core camera stream is gone; camera widgets use screentra.camera.
+        .route("/camera-stream.mjpeg", get(legacy_route_gone))
         .route("/api/layouts/{id}/publish", post(publish_layout))
         .route("/api/layouts/{id}/revisions", get(list_layout_revisions))
         .route("/api/layouts/{id}/propagation", get(layout_propagation_status))
@@ -1276,8 +1277,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/addons/{addon_id}/widget",
             get(crate::addon_runtime::http::descriptor_handler),
         )
-        // Phase 3: public provider channels of first-party add-ons (what the open `/api/weather/*` routes
-        // were); the gateway refuses anything else with 404.
+        // Phase 3: public provider channels of first-party add-ons; the gateway refuses anything else with 404.
         .route(
             "/api/addons/{addon_id}/public",
             get(crate::addon_runtime::http::public_descriptor_handler),
@@ -1285,6 +1285,11 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route(
             "/api/addons/{addon_id}/public/{channel}",
             get(crate::addon_runtime::http::public_data_handler),
+        )
+        // Phase 6: a public channel answering an image (the traffic map) as raw bytes for `<img>`.
+        .route(
+            "/api/addons/{addon_id}/public/{channel}/image",
+            get(crate::addon_runtime::http::public_image_handler),
         )
         // Phase 5: the constrained media channel of the camera add-on (auth + camera.view grant in the handler).
         .route("/api/addons/{addon_id}/media/{camera}", get(addon_camera::media_handler))
@@ -1486,12 +1491,11 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             post(player_log).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/ics-proxy", get(ics_proxy))
-        // Phase 3: weather is the bundled first-party `screentra.weather` add-on; these are its
-        // compatibility routes (kept for two releases, 0.1.10 and 0.1.11).
-        .route("/api/weather/lookup", get(crate::weather_compat::lookup))
-        .route("/api/weather/forecast", get(crate::weather_compat::forecast))
-        .route("/api/traffic/events", get(crate::traffic_compat::events))
-        .route("/api/traffic/map.png", get(crate::traffic_compat::map))
+        // Phase 6 (0.1.12): the weather/traffic compatibility routes were removed; 410 names the add-on route.
+        .route("/api/weather/lookup", get(legacy_route_gone))
+        .route("/api/weather/forecast", get(legacy_route_gone))
+        .route("/api/traffic/events", get(legacy_route_gone))
+        .route("/api/traffic/map.png", get(legacy_route_gone))
         .route("/api/news/headlines", get(get_news_headlines))
         .route("/api/news/refresh", post(post_news_refresh))
         .route(
@@ -1917,7 +1921,6 @@ async fn list_layouts(
         .map_err(|_| internal_server_error())?
         .into_iter()
         .map(|mut layout| {
-            redact_camera_stream_sources(&mut layout);
             redact_calendar_sources(&mut layout);
             layout
         })
@@ -1935,7 +1938,6 @@ async fn get_layout(
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
-    redact_camera_stream_sources(&mut layout);
     redact_calendar_sources(&mut layout);
     Ok(AxumJson(layout))
 }
@@ -1958,6 +1960,7 @@ const MAX_LAYOUT_ITEMS: usize = 256;
 const MAX_WIDGET_PROPS_BYTES: usize = 256 * 1024;
 
 fn validate_layout_payload(layout: &Layout) -> Result<(), (StatusCode, String)> {
+    reject_legacy_camera_urls(layout)?;
     if layout.id.trim().is_empty()
         || layout.id.len() > 256
         || layout.name.trim().is_empty()
@@ -2045,7 +2048,6 @@ async fn update_layout(
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
     layout.id = id;
-    preserve_camera_stream_sources(&existing, &mut layout);
     preserve_calendar_sources(&existing, &mut layout);
     if layout.page_type.is_empty() {
         layout.page_type = "single".to_string();
@@ -8787,22 +8789,6 @@ struct LayoutRender {
     canvas_orientation: String,
 }
 
-fn redact_camera_stream_sources(layout: &mut Layout) {
-    for widget in &mut layout.widgets {
-        let is_rtsp_addon = widget.widget_type == crate::models::WidgetType::Camera
-            && widget
-                .props
-                .get("_addon_type")
-                .and_then(serde_json::Value::as_str)
-                == Some("rtsp-stream");
-        if is_rtsp_addon {
-            if let Some(props) = widget.props.as_object_mut() {
-                props.remove("stream_url");
-            }
-        }
-    }
-}
-
 fn calendar_source_url(layout: &Layout, widget_id: &str) -> Option<String> {
     let widget = layout
         .widgets
@@ -8848,49 +8834,6 @@ fn redact_calendar_sources(layout: &mut Layout) {
             );
         } else {
             props.remove("_calendar_source_configured");
-        }
-    }
-}
-
-/// Keep protected RTSP credentials from being destroyed by a redacted layout
-/// round-trip. Public layout reads intentionally omit `stream_url`; an older
-/// editor or a non-editor write may therefore send the same widget back
-/// without that property. A missing URL is not an explicit disconnect action,
-/// so preserve the authoritative value on updates.
-fn preserve_camera_stream_sources(existing: &Layout, incoming: &mut Layout) {
-    for old_widget in &existing.widgets {
-        let is_rtsp = old_widget.widget_type == crate::models::WidgetType::Camera
-            && old_widget
-                .props
-                .get("_addon_type")
-                .and_then(serde_json::Value::as_str)
-                == Some("rtsp-stream");
-        let Some(stream_url) = old_widget
-            .props
-            .get("stream_url")
-            .and_then(serde_json::Value::as_str)
-            .filter(|url| !url.trim().is_empty())
-        else {
-            continue;
-        };
-        if !is_rtsp {
-            continue;
-        }
-        let Some(new_widget) = incoming.widgets.iter_mut().find(|widget| widget.id == old_widget.id) else {
-            continue;
-        };
-        if new_widget.widget_type != crate::models::WidgetType::Camera {
-            continue;
-        }
-        let Some(props) = new_widget.props.as_object_mut() else {
-            continue;
-        };
-        let missing = props
-            .get("stream_url")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(|url| url.trim().is_empty());
-        if missing {
-            props.insert("stream_url".to_string(), serde_json::Value::String(stream_url.to_string()));
         }
     }
 }
@@ -8954,218 +8897,58 @@ async fn get_player_layout(
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
-    redact_camera_stream_sources(&mut layout);
     redact_calendar_sources(&mut layout);
     Ok(AxumJson(layout))
 }
 
-#[derive(Debug, Deserialize)]
-struct CameraStreamQuery {
-    layout_id: String,
-    widget_id: String,
-    client_id: Option<String>,
-    player_capability: Option<String>,
-}
-
-const MAX_CONCURRENT_CAMERA_STREAMS: usize = 8;
-static CAMERA_STREAM_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
-
-fn camera_stream_limiter() -> Arc<Semaphore> {
-    CAMERA_STREAM_LIMITER
-        .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_CAMERA_STREAMS)))
-        .clone()
-}
-
-fn camera_stream_layout_is_assigned(
-    assigned_layout_id: Option<&str>,
-    requested_layout_id: &str,
-) -> bool {
-    assigned_layout_id == Some(requested_layout_id)
-}
-
-fn camera_stream_options(props: &serde_json::Value) -> (u32, u32, bool) {
-    let object = props.as_object();
-    let bounded_u32 = |key: &str, default: u32, minimum: u32, maximum: u32| {
-        object
-            .and_then(|values| values.get(key))
-            .and_then(serde_json::Value::as_u64)
-            .map(|value| (value as u32).clamp(minimum, maximum))
-            .unwrap_or(default)
-    };
-    let output_fps = bounded_u32("output_fps", 5, 1, 30);
-    let output_width = bounded_u32("output_width", 960, 320, 1920);
-    let interpolate = object
-        .and_then(|values| values.get("frame_interpolation"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-        && output_fps > 1;
-    (output_fps, output_width, interpolate)
-}
-
-/// Builds the ffmpeg argument list for the RTSP camera MJPEG proxy.
-///
-/// Extracted verbatim from `camera_stream_mjpeg` so the argv can be pinned by a
-/// golden test (see `api::characterization`).
-fn camera_ffmpeg_args(
-    stream_url: &str,
-    output_fps: u32,
-    output_width: u32,
-    interpolate: bool,
-) -> Vec<String> {
-    let video_filter = if interpolate {
-        let source_fps = ((output_fps + 1) / 2).max(1);
-        format!(
-            "fps={source_fps},scale={output_width}:-2:force_original_aspect_ratio=decrease,minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,format=yuv420p"
-        )
-    } else {
-        format!("fps={output_fps},scale={output_width}:-2:force_original_aspect_ratio=decrease")
-    };
-    let mut args: Vec<String> = [
-        "-nostdin",
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-fflags",
-        "nobuffer",
-        "-flags",
-        "low_delay",
-        "-analyzeduration",
-        "1000000",
-        "-probesize",
-        "1000000",
-        "-rtsp_transport",
-        "tcp",
-        "-timeout",
-        "10000000",
-        "-i",
-    ]
-    .iter()
-    .map(|value| value.to_string())
-    .collect();
-    args.push(stream_url.to_string());
-    args.extend(["-an", "-vf"].iter().map(|value| value.to_string()));
-    args.push(video_filter);
-    args.extend(
-        ["-q:v", "8", "-fps_mode", "vfr", "-f", "mpjpeg", "pipe:1"]
-            .iter()
-            .map(|value| value.to_string()),
-    );
-    args
-}
-
-async fn camera_stream_mjpeg(
-    State(repository): State<ClientRepository>,
-    Extension(auth): Extension<crate::auth::AuthState>,
-    headers: HeaderMap,
-    Query(query): Query<CameraStreamQuery>,
-) -> Result<Response, (StatusCode, String)> {
-    validate_optional_layout_id(Some(&query.layout_id))?;
-    if query.widget_id.trim().is_empty() || query.widget_id.len() > 128 {
-        return Err((StatusCode::BAD_REQUEST, "invalid camera widget identifier".to_string()));
+/// Phase 6 (0.1.12): converts legacy camera widgets once, before the server listens.  Public layout reads no longer
+/// redact `stream_url`, so a failure here stops the start instead of serving layouts that may still hold one.
+pub(crate) async fn migrate_legacy_layouts(repository: &ClientRepository) {
+    if let Err(error) = addon_camera::migrate_legacy_camera_widgets(repository).await {
+        eprintln!("FATAL: legacy camera widget migration failed: {error}");
+        std::process::exit(1);
     }
+}
 
-    let authorized = match (query.client_id.as_deref(), query.player_capability.as_deref()) {
-        (Some(client_id), Some(capability)) => {
-            match auth.player_capability_display_index(capability, client_id) {
-                Some(display_index)
-                    if auth.verify_player_capability(capability, client_id, Some(display_index)) =>
-                {
-                    let (assigned_layout_id, _) = repository
-                        .get_display_config(client_id, display_index)
-                        .await
-                        .map_err(|_| internal_server_error())?;
-                    camera_stream_layout_is_assigned(
-                        assigned_layout_id.as_deref(),
-                        &query.layout_id,
-                    )
-                }
-                _ => false,
-            }
-        }
-        _ => match crate::auth::extract_token(&headers) {
-            Some(token) => auth.token_payload(&token).await.is_some(),
-            None => false,
-        },
-    };
-    if !authorized {
+/// Phase 6 (0.1.12): routes removed together with the weather/traffic/camera compatibility shims.  `410 Gone`
+/// names the add-on route that replaced each one (old players and bookmarks get a clear answer, not the SPA).
+async fn legacy_route_gone(uri: axum::http::Uri) -> (StatusCode, AxumJson<serde_json::Value>) {
+    let path = uri.path().to_string();
+    let replacement = legacy_route_replacement(&path);
+    (
+        StatusCode::GONE,
+        AxumJson(serde_json::json!({
+            "error": "gone",
+            "message": format!("{path} was removed in 0.1.12; use {replacement}"),
+            "replacement": replacement,
+        })),
+    )
+}
+
+fn legacy_route_replacement(path: &str) -> &'static str {
+    match path {
+        "/api/weather/forecast" => "/api/addons/screentra.weather/public/forecast",
+        "/api/weather/lookup" => "/api/addons/screentra.weather/public/lookup",
+        "/api/traffic/events" => "/api/addons/screentra.traffic/public/events",
+        "/api/traffic/map.png" => "/api/addons/screentra.traffic/public/map/image",
+        _ => "the screentra.camera add-on (/api/addons/screentra.camera/media/{camera})",
+    }
+}
+
+/// Phase 6: camera URLs and credentials are no longer stored in layouts.  A camera widget that still carries a
+/// `stream_url` (an old editor or API client) is refused instead of silently storing a plaintext credential.
+fn reject_legacy_camera_urls(layout: &Layout) -> Result<(), (StatusCode, String)> {
+    let legacy = layout.widgets.iter().any(|w| {
+        w.widget_type == WidgetType::Camera
+            && w.props.get("stream_url").and_then(serde_json::Value::as_str).is_some_and(|u| !u.trim().is_empty())
+    });
+    if legacy {
         return Err((
-            StatusCode::UNAUTHORIZED,
-            "camera stream authorization required".to_string(),
+            StatusCode::BAD_REQUEST,
+            "Camera widgets no longer take a stream_url: add the camera in the Camera add-on (screentra.camera) and select it".to_string(),
         ));
     }
-
-    let stream_permit = camera_stream_limiter().try_acquire_owned().map_err(|_| {
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            "camera stream capacity exhausted".to_string(),
-        )
-    })?;
-
-    let layout = repository
-        .get_layout(&query.layout_id)
-        .await
-        .map_err(|_| internal_server_error())?
-        .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
-    let widget = layout
-        .widgets
-        .iter()
-        .find(|widget| widget.id == query.widget_id)
-        .ok_or((StatusCode::NOT_FOUND, "Camera widget not found".to_string()))?;
-    let is_rtsp_addon = widget.widget_type == crate::models::WidgetType::Camera
-        && widget
-            .props
-            .get("_addon_type")
-            .and_then(serde_json::Value::as_str)
-            == Some("rtsp-stream");
-    if !is_rtsp_addon {
-        return Err((StatusCode::BAD_REQUEST, "Widget is not an RTSP camera".to_string()));
-    }
-    let stream_url = widget
-        .props
-        .get("stream_url")
-        .and_then(serde_json::Value::as_str)
-        .filter(|url| {
-            url.len() <= 4096
-                && (url.to_ascii_lowercase().starts_with("rtsp://")
-                    || url.to_ascii_lowercase().starts_with("rtsps://"))
-        })
-        .ok_or((StatusCode::BAD_REQUEST, "Camera stream URL is not configured".to_string()))?;
-
-    let (output_fps, output_width, interpolate) = camera_stream_options(&widget.props);
-    // Phase 5 compat shim: served by the camera add-on's supervised relay when it is installed and approved.
-    drop(stream_permit);
-    if let Some(resp) = addon_camera::legacy_shim(&query.layout_id, &query.widget_id, stream_url, output_fps, output_width).await? {
-        return Ok(resp);
-    }
-    let stream_permit = camera_stream_limiter().try_acquire_owned().map_err(|_| {
-        (StatusCode::TOO_MANY_REQUESTS, "camera stream capacity exhausted".to_string())
-    })?;
-    let ffmpeg_binary = std::env::var("SCREENTRA_FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
-    let mut command = tokio::process::Command::new(ffmpeg_binary);
-    command
-        .kill_on_drop(true)
-        .args(camera_ffmpeg_args(stream_url, output_fps, output_width, interpolate))
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = command
-        .spawn()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "FFmpeg is unavailable".to_string()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "FFmpeg output unavailable".to_string()))?;
-    let stream = tokio_util::io::ReaderStream::new(stdout).map(move |chunk| {
-        let _stream_permit = &stream_permit;
-        let _child = &child;
-        chunk
-    });
-    let body = Body::from_stream(stream);
-    Response::builder()
-        .header("content-type", "multipart/x-mixed-replace; boundary=ffserver")
-        .header("cache-control", "no-store, no-cache, must-revalidate, max-age=0")
-        .header("x-content-type-options", "nosniff")
-        .body(body)
-        .map_err(|_| internal_server_error())
+    Ok(())
 }
 
 async fn render_layout(
@@ -9179,7 +8962,6 @@ async fn render_layout(
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, format!("Layout {} not found", id)))?;
     let mut public_layout = layout;
-    redact_camera_stream_sources(&mut public_layout);
     redact_calendar_sources(&mut public_layout);
     let widgets_json = serde_json::to_value(&public_layout.widgets)
         .map_err(|_| internal_server_error())?;
@@ -9945,19 +9727,6 @@ mod tests {
         cleared.widgets[0].props["ical_url"] = serde_json::Value::String(String::new());
         preserve_calendar_sources(&existing, &mut cleared);
         assert_eq!(calendar_source_url(&cleared, "calendar-1"), None);
-    }
-
-    #[test]
-    fn camera_stream_rejects_unassigned_layouts() {
-        assert!(camera_stream_layout_is_assigned(
-            Some("layout-1"),
-            "layout-1"
-        ));
-        assert!(!camera_stream_layout_is_assigned(
-            Some("layout-1"),
-            "layout-2"
-        ));
-        assert!(!camera_stream_layout_is_assigned(None, "layout-1"));
     }
 
     #[test]
@@ -12321,8 +12090,6 @@ async fn rate_limit_files_layer(
         ("clients", crate::rate_limit::POLICY_REGISTER)
     } else if path == "/api/interactive/submit" {
         ("interactive_submit", crate::rate_limit::POLICY_INTERACTIVE_SUBMIT)
-    } else if path == "/api/traffic/events" || path == "/api/traffic/map.png" {
-        ("traffic", crate::rate_limit::POLICY_TRAFFIC)
     } else if path == "/api/ics-proxy" {
         ("ics_proxy", crate::rate_limit::POLICY_ICS_PROXY)
     } else {

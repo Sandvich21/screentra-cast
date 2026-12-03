@@ -97,13 +97,14 @@ class ServerSecurityAuditTests(unittest.TestCase):
             for needle in forbidden:
                 self.assertNotIn(needle, source[start:end], marker)
 
-        # Phase 3: the weather routes are compatibility shims over the screentra.weather add-on; their error
-        # mapping must stay opaque (fixed messages, never an upstream or runtime detail).
-        source = (ROOT / 'src/weather_compat.rs').read_text(encoding='utf-8')
-        start = source.index('fn addon_error(')
-        end = source.index('#[cfg(test)]', start)
-        block = source[start:end]
-        for needle in ('Location lookup failed: {}', 'Location lookup returned {}', 'map_err(|e| (StatusCode::BAD_GATEWAY, e))', 'e.message', 'format!('):
+        # Phase 6 (0.1.12): the weather/traffic compatibility routes were removed; the routes answer a fixed 410
+        # (no upstream or runtime detail) and the shim modules are gone.
+        self.assertFalse((ROOT / 'src/weather_compat.rs').exists())
+        self.assertFalse((ROOT / 'src/traffic_compat.rs').exists())
+        api = (ROOT / 'src/api.rs').read_text(encoding='utf-8')
+        start = api.index('async fn legacy_route_gone(')
+        block = api[start:api.index('\n}\n', start)]
+        for needle in ('e.message', 'error.to_string()', 'map_err'):
             self.assertNotIn(needle, block, needle)
         self.assertNotIn('weather_location_lookup', (ROOT / 'src/api.rs').read_text(encoding='utf-8'))
 

@@ -1,5 +1,5 @@
 //! Phase 4: the bundled first-party traffic add-on (`addon-packages/screentra-traffic`) end to end:
-//! compatibility-route mapping -> public gateway path -> sandboxed helper -> the add-on's WASM provider (the
+//! public gateway path -> sandboxed helper -> the add-on's WASM provider (the
 //! core's `traffic.rs`, moved) -> its declared egress channels (mock DNS + transport).  The no-network answers
 //! must reproduce the core's pre-Phase-4 golden `tests/golden/traffic_events_no_network.json` exactly.
 //!
@@ -9,8 +9,7 @@ use super::super::assets::TrustSource;
 use super::*;
 use crate::addon_pkg::PkgResult;
 use crate::addon_runtime::provider::{ProviderConfig, ProviderHost};
-use crate::golden::{assert_golden, mask};
-use crate::traffic_compat::{events_params, map_events, map_image, map_params};
+use crate::golden::mask;
 use base64::Engine as _;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
@@ -107,15 +106,21 @@ fn tx(helper: Option<PathBuf>, secrets: &[(&str, &str)]) -> TX {
     TX { store, transport, gateway, events }
 }
 
-fn q(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+fn params(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
 impl TX {
-    async fn compat_events(&self, pairs: &[(&str, &str)], at: Instant) -> Result<Value, (axum::http::StatusCode, String)> {
-        let params = events_params(&q(pairs))?;
-        map_events(Some(self.gateway.request_public(TRAFFIC, "events", &params, now(), at).await))
+    /// What `/api/addons/screentra.traffic/public/events` answers (the payload).
+    async fn events(&self, pairs: &[(&str, &str)], at: Instant) -> Result<Value, crate::addon_runtime::RuntimeError> {
+        self.gateway.request_public(TRAFFIC, "events", &params(pairs), now(), at).await.map(|r| r.payload)
     }
+}
+
+/// A part of the Phase 4 golden (recorded through the removed compatibility route), kept as the parity reference.
+fn phase4_golden(key: &str) -> Value {
+    let all: Value = serde_json::from_str(include_str!("../../tests/golden/traffic_events_no_network.json")).unwrap();
+    all[key].clone()
 }
 
 // ---- no helper needed -------------------------------------------------------
@@ -186,22 +191,14 @@ async fn e2e_reproduces_the_core_no_network_golden() {
     let bin = need_helper!();
     let t = tx(Some(bin), &[]);
     let t0 = Instant::now();
-    let mut unsupported = t.compat_events(&[("lat", "0"), ("lon", "0"), ("radius_miles", "500")], t0).await.expect("unsupported region");
+    // (the removed route clamped radius_miles to 1-100; the channel takes the clamped value)
+    let mut unsupported = t.events(&[("lat", "0"), ("lon", "0"), ("radius_miles", "100")], t0).await.expect("unsupported region");
     mask(&mut unsupported, "/fetched_at");
-    let mut new_york = t.compat_events(&[("lat", "40.7128"), ("lon", "-74.0060")], t0).await.expect("new york without a key");
+    let mut new_york = t.events(&[("lat", "40.7128"), ("lon", "-74.006"), ("radius_miles", "25")], t0).await.expect("new york without a key");
     mask(&mut new_york, "/fetched_at");
     assert_eq!(t.transport.calls(), 0, "no upstream request for either answer");
-    let missing = events_params(&q(&[("lon", "1")])).err().unwrap();
-    let range = events_params(&q(&[("lat", "100"), ("lon", "1")])).err().unwrap();
-    assert_golden(
-        "traffic_events_no_network",
-        &json!({
-            "unsupported_region_radius_clamped": unsupported,
-            "new_york_without_key": new_york,
-            "missing_lat": [missing.0.as_u16(), missing.1],
-            "out_of_range": [range.0.as_u16(), range.1],
-        }),
-    );
+    assert_eq!(unsupported, phase4_golden("unsupported_region_radius_clamped"));
+    assert_eq!(new_york, phase4_golden("new_york_without_key"));
 }
 
 #[tokio::test]
@@ -211,7 +208,7 @@ async fn e2e_penndot_login_cache_publish_and_failure() {
     let t0 = Instant::now();
     t.transport.ok_json(r#"{"Values":[{"EventID":7,"IncidentLocLatLong":"40.2732,-76.8867","EventType":"Closure","Facility":"PA-581"}]}"#);
     let started = Instant::now();
-    let fresh = t.compat_events(&[("lat", "40.2732"), ("lon", "-76.8867"), ("radius_miles", "5")], t0).await.expect("penndot");
+    let fresh = t.events(&[("lat", "40.2732"), ("lon", "-76.8867"), ("radius_miles", "5")], t0).await.expect("penndot");
     eprintln!("penndot provider round trip: {:?}", started.elapsed());
     assert_eq!(fresh["source"], "penndot_rcrs");
     assert_eq!(fresh["configured"], true);
@@ -223,7 +220,7 @@ async fn e2e_penndot_login_cache_publish_and_failure() {
     let basic = format!("Basic {}", base64::engine::general_purpose::STANDARD.encode("u:p"));
     assert!(seen.headers.iter().any(|(k, v)| k == "Authorization" && *v == basic), "the login travels as HTTP basic");
     // Cached for 30 s at the events channel.
-    let cached = t.compat_events(&[("lat", "40.2732"), ("lon", "-76.8867"), ("radius_miles", "5")], t0 + Duration::from_secs(10)).await.unwrap();
+    let cached = t.events(&[("lat", "40.2732"), ("lon", "-76.8867"), ("radius_miles", "5")], t0 + Duration::from_secs(10)).await.unwrap();
     assert_eq!(cached, fresh);
     assert_eq!(t.transport.calls(), 1);
     // Published for the calendar.
@@ -232,8 +229,8 @@ async fn e2e_penndot_login_cache_publish_and_failure() {
     assert_eq!(latest["count"], 1);
     assert_eq!(latest["source"], "penndot_rcrs");
     // Another place, upstream down, nothing cached: the old 502 message (a login that fails does not fall back).
-    let e = t.compat_events(&[("lat", "40.5"), ("lon", "-76.5")], t0 + Duration::from_secs(11)).await.unwrap_err();
-    assert_eq!((e.0.as_u16(), e.1.as_str()), (502, "Traffic provider unavailable"));
+    let e = t.events(&[("lat", "40.5"), ("lon", "-76.5"), ("radius_miles", "25")], t0 + Duration::from_secs(11)).await.unwrap_err();
+    assert_eq!((e.status, e.code), (502, "provider_unavailable"));
 }
 
 #[tokio::test]
@@ -241,7 +238,7 @@ async fn e2e_maryland_chart_public_feed() {
     let bin = need_helper!();
     let t = tx(Some(bin), &[]);
     t.transport.ok_json(r#"{"data":[]}"#);
-    let r = t.compat_events(&[("lat", "39.29"), ("lon", "-76.61")], Instant::now()).await;
+    let r = t.events(&[("lat", "39.29"), ("lon", "-76.61"), ("radius_miles", "25")], Instant::now()).await;
     let urls: Vec<String> = t.transport.seen.lock().unwrap().iter().map(|s| s.url.clone()).collect();
     assert_eq!(urls, vec!["https://chart.maryland.gov/DataFeeds/GetIncidentJson"]);
     let v = r.expect("maryland");
@@ -255,16 +252,30 @@ async fn e2e_map_snippet_url_and_image() {
     let bin = need_helper!();
     let t = tx(Some(bin), &[("google_maps_static_api_key", "k")]);
     t.transport.push(Ok(RawResponse { status: 200, location: None, content_type: Some("image/png".into()), body: vec![0x89, b'P', b'N', b'G', 1, 2, 3] }));
-    let params = map_params(&q(&[("lat", "40"), ("lon", "-75"), ("category", "Closure")])).unwrap();
-    let (ct, body) = map_image(Some(t.gateway.request_public(TRAFFIC, "map", &params, now(), Instant::now()).await)).expect("image");
-    assert_eq!(ct, "image/png");
-    assert_eq!(body, vec![0x89, b'P', b'N', b'G', 1, 2, 3]);
+    // Served raw by `/api/addons/screentra.traffic/public/map/image` (Phase 6; was `/api/traffic/map.png`).
+    let r = t.gateway.request_public(TRAFFIC, "map", &params(&[("lat", "40"), ("lon", "-75"), ("category", "closure")]), now(), Instant::now()).await;
+    let resp = crate::addon_runtime::http::image_response(r);
+    assert_eq!(resp.status(), 200);
+    assert_eq!(resp.headers()["content-type"], "image/png");
+    assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+    let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(body.to_vec(), vec![0x89, b'P', b'N', b'G', 1, 2, 3]);
     let url = t.transport.last().url;
     let expected = "https://maps.googleapis.com/maps/api/staticmap?center=40.000000%2C-75.000000&zoom=14&size=640x360&scale=2&maptype=roadmap&markers=color%3Aorange%7Clabel%3AR%7C40.000000%2C-75.000000&key=k";
     assert!(url == expected, "map URL differs from the core's: {}", url.replace("key=k", "key=<k>"));
-    // Not an image: the old message.
+    // Not an image: 502, never the upstream body.
     t.transport.push(Ok(RawResponse { status: 200, location: None, content_type: Some("text/html".into()), body: b"<html>".to_vec() }));
-    let params = map_params(&q(&[("lat", "41"), ("lon", "-75")])).unwrap();
-    let e = map_image(Some(t.gateway.request_public(TRAFFIC, "map", &params, now(), Instant::now()).await)).unwrap_err();
-    assert_eq!(e.1, "Google Static Maps returned a non-image response");
+    let r = t.gateway.request_public(TRAFFIC, "map", &params(&[("lat", "41"), ("lon", "-75")]), now(), Instant::now()).await;
+    assert_eq!(crate::addon_runtime::http::image_response(r).status(), 502);
+}
+
+/// Phase 4 live parity: a provider answer is serialized (shortest round-trip) by the add-on and parsed again by the
+/// helper and the gateway.  Those re-parses must be exact (`float_roundtrip`), or a value the core produced moves by
+/// 1 ULP (e.g. `-96.71214699999999` -> `-96.712147`).  (Moved from the removed `traffic_compat.rs`.)
+#[test]
+fn provider_output_numbers_reparse_exactly() {
+    for text in ["-96.71214699999999", "40.827076999999996", "40.827077"] {
+        let v: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(v.to_string(), text);
+    }
 }

@@ -1,132 +1,14 @@
-//! Characterization (golden) tests for the weather compatibility routes (weather
-//! itself is the `screentra.weather` add-on since Phase 3), traffic and
-//! RTSP/camera features.  They run offline: traffic uses its no-network
-//! response paths; camera uses pure helpers plus an in-memory layout round
-//! trip.  Goldens live in `tests/golden/`.
+//! Characterization (golden) tests: widget wire strings and the layout round trip, plus (Phase 6, 0.1.12) what
+//! replaced the removed weather/traffic/camera compatibility paths: the `410 Gone` legacy routes, the one-time
+//! legacy camera widget migration, the refusal of new `stream_url`s and the raw image channel route.
+//! Goldens live in `tests/golden/`.
 
 use super::*;
-use crate::golden::{assert_golden, mask};
+use crate::golden::assert_golden;
 use crate::models::{Widget, WidgetType};
 use serde_json::{json, Value};
 
-fn env_lock() -> std::sync::MutexGuard<'static, ()> {
-    crate::PROCESS_ENV_TEST_LOCK
-        .get_or_init(|| std::sync::Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-/// Restores an environment variable when dropped.
-struct EnvRestore(&'static str, Option<std::ffi::OsString>);
-impl EnvRestore {
-    fn capture(name: &'static str) -> Self {
-        Self(name, std::env::var_os(name))
-    }
-}
-impl Drop for EnvRestore {
-    fn drop(&mut self) {
-        unsafe {
-            match &self.1 {
-                Some(value) => std::env::set_var(self.0, value),
-                None => std::env::remove_var(self.0),
-            }
-        }
-    }
-}
-
-// ---------------------------------------------------------------- weather --
-//
-// Phase 3: weather is the bundled `screentra.weather` add-on.  The full forecast golden (fresh / cached /
-// stale / 502 / validation) is reproduced end to end -- compatibility route mapping, gateway, sandboxed
-// helper, the add-on's WASM provider -- by `addon_runtime::tests::weather_tests`; the NWS text helpers by
-// the provider crate's own tests (`addon-packages/screentra-weather/provider`).  What stays here are the
-// paths the compatibility routes answer themselves, against the same goldens.
-
-fn weather_query(lat: &str, lon: &str) -> axum::extract::Query<HashMap<String, String>> {
-    let mut params = HashMap::new();
-    params.insert("lat".to_string(), lat.to_string());
-    params.insert("lon".to_string(), lon.to_string());
-    axum::extract::Query(params)
-}
-
-fn golden_value(name: &str) -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/golden").join(format!("{name}.json"));
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
-}
-
-#[tokio::test]
-async fn golden_weather_forecast_validation_via_compat_route() {
-    use crate::weather_compat::forecast;
-    let missing = forecast(axum::extract::Query(HashMap::new())).await.err().unwrap();
-    let range = forecast(weather_query("91", "0")).await.err().unwrap();
-    let bad_lon = forecast(weather_query("10", "abc")).await.err().unwrap();
-    let golden = golden_value("weather_forecast_nws");
-    assert_eq!(json!([missing.0.as_u16(), missing.1]), golden["missing_lat"]);
-    assert_eq!(json!([range.0.as_u16(), range.1]), golden["out_of_range"]);
-    assert_eq!(json!([bad_lon.0.as_u16(), bad_lon.1]), golden["invalid_lon"]);
-    // With the runtime off (the unit-test default) a valid request is a clear 503, not a panic or a 404.
-    let off = forecast(weather_query("35.1234", "-97.4321")).await.err().unwrap();
-    assert_eq!(off.0.as_u16(), 503);
-}
-
-#[tokio::test]
-async fn golden_weather_location_lookup_validation_only() {
-    // Only the validation paths: the happy path is covered by the add-on's tests.
-    let missing = crate::weather_compat::lookup(axum::extract::Query(HashMap::new())).await.err().unwrap();
-    let mut long = HashMap::new();
-    long.insert("q".to_string(), "x".repeat(101));
-    let too_long = crate::weather_compat::lookup(axum::extract::Query(long)).await.err().unwrap();
-    assert_golden(
-        "weather_lookup_validation",
-        &json!({"missing": [missing.0.as_u16(), missing.1], "too_long": [too_long.0.as_u16(), too_long.1]}),
-    );
-}
-
-// ---------------------------------------------------------------- traffic --
-
-fn params(pairs: &[(&str, &str)]) -> Query<HashMap<String, String>> {
-    Query(pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
-}
-
-// Phase 4: traffic is the bundled `screentra.traffic` add-on.  The no-network response bodies of the
-// `traffic_events_no_network` golden (unsupported region, New York without a key) are reproduced by the
-// provider crate (`addon-packages/screentra-traffic/provider/tests/provider_e2e.rs`), the feed normalizers,
-// helpers and provider selection by its copy of the core's characterization tests, against the same goldens.
-// What stays here are the paths the compatibility routes answer themselves.
-
-#[tokio::test]
-async fn golden_traffic_events_validation_via_compat_route() {
-    use crate::traffic_compat::events;
-    let missing = events(params(&[("lon", "1")])).await.err().unwrap();
-    let range = events(params(&[("lat", "100"), ("lon", "1")])).await.err().unwrap();
-    let golden = golden_value("traffic_events_no_network");
-    assert_eq!(json!([missing.0.as_u16(), missing.1]), golden["missing_lat"]);
-    assert_eq!(json!([range.0.as_u16(), range.1]), golden["out_of_range"]);
-    // With the runtime off (the unit-test default) a valid request is a clear 503.
-    let off = events(params(&[("lat", "40.2732"), ("lon", "-76.8867")])).await.err().unwrap();
-    assert_eq!(off.0.as_u16(), 503);
-}
-
-#[tokio::test]
-async fn golden_traffic_map_image_unconfigured_and_validation() {
-    use crate::traffic_compat::map;
-    let _guard = env_lock();
-    let _key = EnvRestore::capture("GOOGLE_MAPS_STATIC_API_KEY");
-    unsafe { std::env::remove_var("GOOGLE_MAPS_STATIC_API_KEY") };
-    let unconfigured = map(params(&[("lat", "40"), ("lon", "-75")])).await.err().unwrap();
-    let missing = map(params(&[("lon", "-75")])).await.err().unwrap();
-    let range = map(params(&[("lat", "200"), ("lon", "-75")])).await.err().unwrap();
-    assert_golden(
-        "traffic_map_image_validation",
-        &json!({
-            "unconfigured": [unconfigured.0.as_u16(), unconfigured.1],
-            "missing_lat": [missing.0.as_u16(), missing.1],
-            "out_of_range": [range.0.as_u16(), range.1],
-        }),
-    );
-}
-
-// ----------------------------------------------------------------- camera --
+// ---------------------------------------------------------------- helpers --
 
 fn widget(id: &str, widget_type: WidgetType, props: Value) -> Widget {
     Widget { id: id.to_string(), widget_type, x: 0.1, y: 0.2, w: 0.5, h: 0.25, z: 3, props }
@@ -148,124 +30,6 @@ fn camera_layout(widgets: Vec<Widget>) -> Layout {
         created_at: String::new(),
         updated_at: String::new(),
     }
-}
-
-#[test]
-fn golden_camera_redaction_and_preservation() {
-    let rtsp = |url: Option<&str>| {
-        let mut props = json!({"_addon_type": "rtsp-stream", "output_fps": 10, "label": "Dock"});
-        if let Some(url) = url {
-            props["stream_url"] = json!(url);
-        }
-        props
-    };
-    let mut layout = camera_layout(vec![
-        widget("cam-rtsp", WidgetType::Camera, rtsp(Some("rtsp://user:secret@10.0.0.5/stream1"))),
-        widget("cam-local", WidgetType::Camera, json!({"stream_url": "keep-me", "facing": "user"})),
-        widget("text", WidgetType::Text, json!({"stream_url": "also-kept", "_addon_type": "rtsp-stream"})),
-    ]);
-    let stored = layout.clone();
-    redact_camera_stream_sources(&mut layout);
-    let redacted = serde_json::to_value(&layout.widgets).unwrap();
-
-    // Preservation: an incoming save with a blank/missing stream_url gets the
-    // stored URL back; an explicit new URL wins; other widgets are untouched.
-    let mut incoming_missing = camera_layout(vec![widget("cam-rtsp", WidgetType::Camera, rtsp(None))]);
-    preserve_camera_stream_sources(&stored, &mut incoming_missing);
-    let mut incoming_blank = camera_layout(vec![widget("cam-rtsp", WidgetType::Camera, rtsp(Some("  ")))]);
-    preserve_camera_stream_sources(&stored, &mut incoming_blank);
-    let mut incoming_new = camera_layout(vec![widget("cam-rtsp", WidgetType::Camera, rtsp(Some("rtsp://new/stream")))]);
-    preserve_camera_stream_sources(&stored, &mut incoming_new);
-    let mut incoming_other_id = camera_layout(vec![widget("cam-other", WidgetType::Camera, rtsp(None))]);
-    preserve_camera_stream_sources(&stored, &mut incoming_other_id);
-    let mut incoming_wrong_type = camera_layout(vec![widget("cam-rtsp", WidgetType::Text, json!({}))]);
-    preserve_camera_stream_sources(&stored, &mut incoming_wrong_type);
-
-    assert_golden(
-        "camera_redaction_preservation",
-        &json!({
-            "redacted_widgets": redacted,
-            "preserved_when_missing": serde_json::to_value(&incoming_missing.widgets).unwrap(),
-            "preserved_when_blank": serde_json::to_value(&incoming_blank.widgets).unwrap(),
-            "new_url_wins": serde_json::to_value(&incoming_new.widgets).unwrap(),
-            "other_id_untouched": serde_json::to_value(&incoming_other_id.widgets).unwrap(),
-            "wrong_type_untouched": serde_json::to_value(&incoming_wrong_type.widgets).unwrap(),
-        }),
-    );
-}
-
-#[test]
-fn golden_camera_stream_options_and_authorization_rule() {
-    let cases = [
-        json!({}),
-        json!(null),
-        json!({"output_fps": 0}),
-        json!({"output_fps": 1, "frame_interpolation": true}),
-        json!({"output_fps": 12, "output_width": 100, "frame_interpolation": true}),
-        json!({"output_fps": 99, "output_width": 99999}),
-        json!({"output_fps": "7", "output_width": 640.5}),
-        json!({"frame_interpolation": true}),
-    ];
-    let rows: Vec<Value> = cases
-        .iter()
-        .map(|props| {
-            let (fps, width, interpolate) = camera_stream_options(props);
-            json!({"props": props, "fps": fps, "width": width, "interpolate": interpolate})
-        })
-        .collect();
-    assert_golden(
-        "camera_stream_options",
-        &json!({
-            "options": rows,
-            "layout_assigned": [
-                camera_stream_layout_is_assigned(Some("a"), "a"),
-                camera_stream_layout_is_assigned(Some("a"), "b"),
-                camera_stream_layout_is_assigned(None, "a")
-            ],
-        }),
-    );
-}
-
-/// The argv is spelled out literally (copied from the original in-line code
-/// in `camera_stream_mjpeg`) rather than via a golden file, so this also
-/// proves the helper extraction changed nothing.
-#[test]
-fn camera_ffmpeg_args_match_original_inline_argv() {
-    let prefix = [
-        "-nostdin", "-hide_banner", "-loglevel", "error", "-fflags", "nobuffer", "-flags",
-        "low_delay", "-analyzeduration", "1000000", "-probesize", "1000000", "-rtsp_transport",
-        "tcp", "-timeout", "10000000", "-i",
-    ];
-    let suffix = ["-q:v", "8", "-fps_mode", "vfr", "-f", "mpjpeg", "pipe:1"];
-    let expected = |url: &str, filter: &str| -> Vec<String> {
-        prefix
-            .iter()
-            .map(|s| s.to_string())
-            .chain([url.to_string(), "-an".to_string(), "-vf".to_string(), filter.to_string()])
-            .chain(suffix.iter().map(|s| s.to_string()))
-            .collect()
-    };
-    assert_eq!(
-        camera_ffmpeg_args("rtsp://cam/s", 5, 960, false),
-        expected(
-            "rtsp://cam/s",
-            "fps=5,scale=960:-2:force_original_aspect_ratio=decrease"
-        )
-    );
-    assert_eq!(
-        camera_ffmpeg_args("rtsps://cam/s", 10, 640, true),
-        expected(
-            "rtsps://cam/s",
-            "fps=5,scale=640:-2:force_original_aspect_ratio=decrease,minterpolate=fps=10:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,format=yuv420p"
-        )
-    );
-    assert_eq!(
-        camera_ffmpeg_args("rtsp://cam/s", 2, 320, true),
-        expected(
-            "rtsp://cam/s",
-            "fps=1,scale=320:-2:force_original_aspect_ratio=decrease,minterpolate=fps=2:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,format=yuv420p"
-        )
-    );
 }
 
 // ----------------------------------------------- widget wire strings/DB ----
@@ -352,4 +116,134 @@ async fn addon_data_channel_scaffold_has_no_channels_yet() {
         .await
         .unwrap_err();
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// ------------------------------------------------- Phase 6: removed routes --
+
+#[tokio::test]
+async fn legacy_routes_answer_410_with_their_replacement() {
+    for (path, replacement) in [
+        ("/api/weather/forecast", "/api/addons/screentra.weather/public/forecast"),
+        ("/api/weather/lookup", "/api/addons/screentra.weather/public/lookup"),
+        ("/api/traffic/events", "/api/addons/screentra.traffic/public/events"),
+        ("/api/traffic/map.png", "/api/addons/screentra.traffic/public/map/image"),
+    ] {
+        let (status, body) = legacy_route_gone(format!("{path}?lat=1&lon=2").parse().unwrap()).await;
+        assert_eq!(status, axum::http::StatusCode::GONE, "{path}");
+        assert_eq!(body.0["replacement"], replacement);
+        assert!(body.0["message"].as_str().unwrap().contains("removed in 0.1.12"));
+    }
+    let (status, body) = legacy_route_gone("/camera-stream.mjpeg?layout_id=l&widget_id=w".parse().unwrap()).await;
+    assert_eq!(status, axum::http::StatusCode::GONE);
+    assert!(body.0["replacement"].as_str().unwrap().contains("screentra.camera"));
+}
+
+#[test]
+fn layouts_with_a_camera_stream_url_are_refused() {
+    let ok = camera_layout(vec![widget("cam", WidgetType::Camera, json!({"addon_camera": "front", "fit": "cover"}))]);
+    assert!(validate_layout_payload(&ok).is_ok());
+    let blank = camera_layout(vec![widget("cam", WidgetType::Camera, json!({"stream_url": "  "}))]);
+    assert!(validate_layout_payload(&blank).is_ok(), "an empty leftover is not a credential");
+    let legacy = camera_layout(vec![widget("cam", WidgetType::Camera, json!({"_addon_type": "rtsp-stream", "stream_url": "rtsp://u:p@cam/s"}))]);
+    let (status, message) = validate_layout_payload(&legacy).unwrap_err();
+    assert_eq!(status, axum::http::StatusCode::BAD_REQUEST);
+    assert!(message.contains("Camera add-on") && !message.contains("u:p"));
+    // Only camera widgets: a text widget may hold any string.
+    let text = camera_layout(vec![widget("t", WidgetType::Text, json!({"stream_url": "rtsp://x"}))]);
+    assert!(validate_layout_payload(&text).is_ok());
+}
+
+#[test]
+fn legacy_camera_widgets_are_migrated_once_or_refused_with_a_message() {
+    use crate::addon_runtime::camera::CameraRegistry;
+    let dir = std::env::temp_dir().join(format!("p6-cam-migration-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()));
+    let reg = CameraRegistry::open(&dir);
+    let mut layout = camera_layout(vec![
+        widget("dock", WidgetType::Camera, json!({"_addon_type": "rtsp-stream", "stream_url": "rtsp://op%40x:s3cret@10.0.0.5:8554/live", "output_fps": 10, "output_width": 641, "fit": "contain"})),
+        widget("bad", WidgetType::Camera, json!({"_addon_type": "rtsp-stream", "stream_url": "http://not-rtsp/cam"})),
+        widget("empty", WidgetType::Camera, json!({"_addon_type": "rtsp-stream", "stream_url": ""})),
+        widget("mirror", WidgetType::Camera, json!({"facing_mode": "user"})),
+        widget("note", WidgetType::Text, json!({"stream_url": "rtsp://kept/as/text"})),
+    ]);
+    let report = addon_camera::convert_layout(&mut layout, &["client-b".into(), "client-a".into(), "client-a".into(), "bad id".into()], &reg);
+    assert_eq!(report, addon_camera::LegacyCameraReport { layouts: 0, migrated: 1, refused: 2 });
+
+    let dock = &layout.widgets[0].props;
+    let id = addon_camera::legacy_camera_id("layout-golden", "dock");
+    assert_eq!(dock["addon_camera"], json!(id));
+    assert!(dock.get("stream_url").is_none() && dock.get("_addon_type").is_none());
+    assert_eq!(dock["fit"], "contain", "display props are kept");
+    let def = reg.get(&id).expect("camera definition");
+    assert_eq!((def.scheme.as_str(), def.host.as_str(), def.port, def.path.as_str()), ("rtsp", "10.0.0.5", 8554, "/live"));
+    assert_eq!((def.fps, def.width), (10, 640));
+    assert_eq!(def.clients, vec!["client-a".to_string(), "client-b".to_string()], "granted to the layout's clients");
+    assert_eq!(reg.credential(&id).as_deref(), Some("op@x:s3cret"));
+
+    for (index, name) in [(1usize, "bad"), (2, "empty")] {
+        let props = &layout.widgets[index].props;
+        assert!(props.get("stream_url").is_none() && props.get("addon_camera").is_none(), "{name}");
+        assert!(props["addon_camera_error"].as_str().unwrap().contains("Camera add-on"), "{name}");
+    }
+    let parked = dir.join("addon-secrets/screentra.camera/unmigrated").join(addon_camera::legacy_camera_id("layout-golden", "bad"));
+    assert_eq!(std::fs::read_to_string(&parked).unwrap(), "http://not-rtsp/cam");
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&parked).unwrap().permissions().mode() & 0o777, 0o600);
+    assert!(!layout.widgets[1].props["addon_camera_error"].as_str().unwrap().contains("not-rtsp"), "the URL is never in the layout");
+
+    assert_eq!(layout.widgets[3].props, json!({"facing_mode": "user"}), "the local (browser) camera is not legacy");
+    assert_eq!(layout.widgets[4].props, json!({"stream_url": "rtsp://kept/as/text"}));
+    assert!(validate_layout_payload(&layout).is_ok(), "the migrated layout passes the new write rule");
+
+    let before = serde_json::to_value(&layout.widgets).unwrap();
+    assert_eq!(addon_camera::convert_layout(&mut layout, &[], &reg), addon_camera::LegacyCameraReport::default(), "idempotent");
+    assert_eq!(serde_json::to_value(&layout.widgets).unwrap(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn startup_migration_rewrites_stored_layouts_once() {
+    use crate::addon_runtime::camera::CameraRegistry;
+    let data = std::env::temp_dir().join(format!("p6-startup-migration-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()));
+    let reg = CameraRegistry::open(&data);
+    let db = Database::open(":memory:").expect("db");
+    let mut layout = camera_layout(vec![widget("dock", WidgetType::Camera, json!({"_addon_type": "rtsp-stream", "stream_url": "rtsp://cam.local/s"}))]);
+    layout.id = "layout-startup".into();
+    db.save_layout(&layout).unwrap();
+    let repository = ClientRepository::Sqlite(std::sync::Arc::new(db));
+    let report = addon_camera::migrate_legacy_camera_widgets_into(&repository, &reg).await.unwrap();
+    assert_eq!((report.layouts, report.migrated, report.refused), (1, 1, 0));
+    let stored = repository.get_layout("layout-startup").await.unwrap().unwrap();
+    assert!(stored.widgets[0].props.get("stream_url").is_none());
+    let id = addon_camera::legacy_camera_id("layout-startup", "dock");
+    assert_eq!(stored.widgets[0].props["addon_camera"], json!(id));
+    assert_eq!(reg.get(&id).unwrap().host, "cam.local");
+    let again = addon_camera::migrate_legacy_camera_widgets_into(&repository, &reg).await.unwrap();
+    assert_eq!((again.layouts, again.migrated), (0, 0), "nothing left to migrate");
+    let _ = std::fs::remove_dir_all(&data);
+}
+
+#[test]
+fn image_channel_answers_are_served_as_raw_images_only() {
+    use crate::addon_runtime::gateway::ChannelResponse;
+    use crate::addon_runtime::http::image_response;
+    use crate::addon_runtime::RuntimeError;
+    let ok = |payload: Value| Ok(ChannelResponse { payload, stale: false, at: "x".into() });
+    let r = image_response(ok(json!({"content_type": "image/PNG", "base64": "iVBORw=="})));
+    assert_eq!(r.status(), 200);
+    assert_eq!(r.headers()["content-type"], "image/png");
+    assert_eq!(r.headers()["cache-control"], "no-store, max-age=0");
+    for bad in [
+        json!({"content_type": "text/html", "base64": "PGh0bWw+"}),
+        json!({"content_type": "image/svg+xml", "base64": "PHN2Zz4="}),
+        json!({"content_type": "image/png", "base64": "not base64!"}),
+        json!({"content_type": "image/png", "base64": ""}),
+        json!({"content_type": "image/png", "base64": "A".repeat(6 * 1024 * 1024)}),
+        json!({"events": []}),
+    ] {
+        assert_eq!(image_response(ok(bad.clone())).status(), 502, "{}", &bad.to_string()[..40.min(bad.to_string().len())]);
+    }
+    let soft = |code: &str| Err(RuntimeError::new(502, "provider_unavailable", format!("the provider has no data ({code})")));
+    assert_eq!(image_response(soft("not_configured")).status(), 503);
+    assert_eq!(image_response(soft("upstream_unavailable")).status(), 502);
+    assert_eq!(image_response(Err(RuntimeError::new(404, "not_found", "x"))).status(), 404);
 }

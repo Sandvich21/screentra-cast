@@ -1,7 +1,7 @@
 //! Phase 3: the bundled first-party weather add-on (`addon-packages/screentra-weather`) end to end:
-//! compatibility-route mapping -> public gateway path -> sandboxed helper -> the add-on's WASM provider ->
-//! its declared NWS channels (mock DNS + transport).  The forecast must reproduce the core's pre-Phase-3
-//! golden `tests/golden/weather_forecast_nws.json` exactly (fresh, cached, stale, 502, validation).
+//! public gateway path -> sandboxed helper -> the add-on's WASM provider -> its declared NWS channels (mock DNS +
+//! transport).  The forecast must reproduce the core's pre-Phase-3 golden `tests/golden/weather_forecast_nws.json`
+//! (fresh, cached, stale).  Its validation/502 rows were the removed compatibility route's (Phase 6).
 //!
 //! `e2e_` tests need the real helper binary (`SCREENTRA_CAST_ADDON_HOST_BIN`) and skip loudly otherwise.
 
@@ -9,8 +9,7 @@ use super::super::assets::TrustSource;
 use super::*;
 use crate::addon_pkg::PkgResult;
 use crate::addon_runtime::provider::{ProviderConfig, ProviderHost};
-use crate::golden::{assert_golden, mask};
-use crate::weather_compat::{forecast_params, lookup_params, map_forecast, map_lookup};
+use crate::golden::mask;
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -169,14 +168,21 @@ fn serve_nws(transport: &MockTransport) {
     ]}));
 }
 
-fn q(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+fn params(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
     pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
 }
 
+/// A part of the pre-Phase-3 core golden (the core's own `/api/weather/forecast` answers), kept as the parity
+/// reference after the compatibility route was removed in Phase 6.
+fn core_golden(key: &str) -> Value {
+    let all: Value = serde_json::from_str(include_str!("../../tests/golden/weather_forecast_nws.json")).unwrap();
+    all[key].clone()
+}
+
 impl WX {
-    async fn compat_forecast(&self, lat: &str, lon: &str, at: Instant) -> Result<Value, (axum::http::StatusCode, String)> {
-        let params = forecast_params(&q(&[("lat", lat), ("lon", lon)]))?;
-        map_forecast(Some(self.gateway.request_public(WEATHER, "forecast", &params, now(), at).await))
+    /// What `/api/addons/screentra.weather/public/forecast` answers (payload + stale flag).
+    async fn forecast(&self, lat: &str, lon: &str, at: Instant) -> Result<(Value, bool), crate::addon_runtime::RuntimeError> {
+        self.gateway.request_public(WEATHER, "forecast", &params(&[("lat", lat), ("lon", lon)]), now(), at).await.map(|r| (r.payload, r.stale))
     }
 }
 
@@ -244,7 +250,7 @@ async fn public_channels_are_first_party_only_and_list_nothing_else() {
     let local = wx(Tier::Local, None);
     let addon = local.gateway.loader().load_active(&local.id, now()).unwrap();
     assert!(addon.public_descriptor().is_none());
-    let params = forecast_params(&q(&[("lat", "35.1234"), ("lon", "-97.4321")])).unwrap();
+    let params = params(&[("lat", "35.1234"), ("lon", "-97.4321")]);
     let r = local.gateway.request_public(&local.id, "forecast", &params, now(), Instant::now()).await;
     assert_eq!(r.unwrap_err().code, "unknown_channel");
     // (the authenticated path reaches the provider stage; without a helper that is "providers off")
@@ -275,7 +281,8 @@ async fn e2e_reproduces_the_core_forecast_golden() {
 
     // 1. Fresh fetch through the add-on's NWS transform.
     serve_nws(&w.transport);
-    let mut fresh = w.compat_forecast("35.1234", "-97.4321", t0).await.expect("fresh weather");
+    let (mut fresh, was_stale) = w.forecast("35.1234", "-97.4321", t0).await.expect("fresh weather");
+    assert!(!was_stale);
     let urls: Vec<String> = w.transport.seen.lock().unwrap().iter().map(|s| s.url.clone()).collect();
     assert_eq!(
         urls,
@@ -289,36 +296,28 @@ async fn e2e_reproduces_the_core_forecast_golden() {
     );
     assert!(fresh["weather_meta"]["fetched_at"].as_str().is_some_and(|s| s.ends_with("+00:00")));
     mask(&mut fresh, "/weather_meta/fetched_at");
+    assert_eq!(fresh, core_golden("fresh"), "same answer as the core's forecast");
 
     // 2. Within the cache TTL the cached value is returned unchanged even if the upstream now fails.
-    let mut cached = w.compat_forecast("35.1234", "-97.4321", t0 + Duration::from_secs(10)).await.expect("cached weather");
+    let (mut cached, _) = w.forecast("35.1234", "-97.4321", t0 + Duration::from_secs(10)).await.expect("cached weather");
     assert_eq!(w.transport.calls(), 4, "served from the gateway cache");
     mask(&mut cached, "/weather_meta/fetched_at");
+    assert_eq!(cached, fresh);
 
-    // 3. Past the TTL with a failing upstream: the provider answers a soft error, the gateway serves stale.
-    let mut stale = w.compat_forecast("35.1234", "-97.4321", t0 + Duration::from_secs(400)).await.expect("stale weather");
+    // 3. Past the TTL with a failing upstream: the provider answers a soft error, the gateway serves stale.  The
+    //    clients mark it the way the core did (`weather_meta.stale` + `stale_reason`, static/js/addon-public.js).
+    let (mut stale, was_stale) = w.forecast("35.1234", "-97.4321", t0 + Duration::from_secs(400)).await.expect("stale weather");
+    assert!(was_stale);
     mask(&mut stale, "/weather_meta/fetched_at");
+    let mut core_stale = core_golden("stale");
+    let meta = core_stale["weather_meta"].as_object_mut().unwrap();
+    assert_eq!(meta.remove("stale"), Some(json!(true)));
+    assert!(meta.remove("stale_reason").is_some());
+    assert_eq!(stale, core_stale);
 
-    // 4. Never cached + failing upstream: 502.
-    let (status, message) = w.compat_forecast("12.3456", "-45.6789", t0 + Duration::from_secs(401)).await.err().expect("provider failure");
-
-    // 5. Validation errors (answered by the compatibility route before the gateway).
-    let missing = forecast_params(&HashMap::new()).err().unwrap();
-    let range = forecast_params(&q(&[("lat", "91"), ("lon", "0")])).err().unwrap();
-    let bad_lon = forecast_params(&q(&[("lat", "10"), ("lon", "abc")])).err().unwrap();
-
-    assert_golden(
-        "weather_forecast_nws",
-        &json!({
-            "fresh": fresh,
-            "cached_within_ttl_equals_fresh": cached == fresh,
-            "stale": stale,
-            "uncached_failure": [status.as_u16(), message],
-            "missing_lat": [missing.0.as_u16(), missing.1],
-            "out_of_range": [range.0.as_u16(), range.1],
-            "invalid_lon": [bad_lon.0.as_u16(), bad_lon.1],
-        }),
-    );
+    // 4. Never cached + failing upstream: 502 provider_unavailable (the route's JSON error).
+    let e = w.forecast("12.3456", "-45.6789", t0 + Duration::from_secs(401)).await.err().expect("provider failure");
+    assert_eq!((e.status, e.code), (502, "provider_unavailable"));
 }
 
 #[tokio::test]
@@ -328,18 +327,16 @@ async fn e2e_lookup_through_the_add_on() {
     // First candidate empty, the comma rewrite answers (as the core did).
     w.transport.ok_json("[]");
     w.transport.ok_json(r#"[{"name":"Denver","lat":"39.7392","lon":"-104.9903","address":{"country":"United States","state":"Colorado"}}]"#);
-    let params = lookup_params(&q(&[("q", "Denver CO"), ("count", "3")])).unwrap();
-    let r = map_lookup(Some(w.gateway.request_public(WEATHER, "lookup", &params, now(), Instant::now()).await)).unwrap();
+    let r = w.gateway.request_public(WEATHER, "lookup", &params(&[("q", "Denver CO"), ("count", "3")]), now(), Instant::now()).await.unwrap().payload;
     assert_eq!(r, json!({"results": [{"name":"Denver","latitude":39.7392,"longitude":-104.9903,"country":"United States","admin1":"Colorado","timezone":""}]}));
     let urls: Vec<String> = w.transport.seen.lock().unwrap().iter().map(|s| s.url.clone()).collect();
     assert_eq!(urls, vec![
         "https://nominatim.openstreetmap.org/search?q=Denver%20CO&limit=3&format=jsonv2&addressdetails=1",
         "https://nominatim.openstreetmap.org/search?q=Denver%2C%20CO&limit=3&format=jsonv2&addressdetails=1",
     ]);
-    // Upstream down, nothing cached: the old 502 message.
-    let params = lookup_params(&q(&[("q", "Nowhere")])).unwrap();
-    let e = map_lookup(Some(w.gateway.request_public(WEATHER, "lookup", &params, now(), Instant::now()).await)).unwrap_err();
-    assert_eq!((e.0.as_u16(), e.1.as_str()), (502, "Location lookup unavailable"));
+    // Upstream down, nothing cached: 502.
+    let e = w.gateway.request_public(WEATHER, "lookup", &params(&[("q", "Nowhere"), ("count", "5")]), now(), Instant::now()).await.unwrap_err();
+    assert_eq!(e.status, 502);
 }
 
 #[tokio::test]
@@ -347,7 +344,7 @@ async fn e2e_the_forecast_is_published_for_the_calendar_only() {
     let bin = need_helper!();
     let w = wx(Tier::FirstParty, Some(bin));
     serve_nws(&w.transport);
-    w.compat_forecast("35.1234", "-97.4321", Instant::now()).await.expect("fresh weather");
+    w.forecast("35.1234", "-97.4321", Instant::now()).await.expect("fresh weather");
     let (value, _) = w.gateway.bus().read(WEATHER, &w.gateway.loader().load_active(WEATHER, now()).unwrap().record.manifest_sha256, "forecast_latest").expect("published");
     assert_eq!(value["daily"]["time"], json!(["2020-03-02", "2020-03-03", "2020-03-04"]));
     assert_eq!(value["timezone"], "America/Chicago");

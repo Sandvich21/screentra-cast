@@ -293,6 +293,15 @@ impl CameraRegistry {
         Ok(had)
     }
 
+    /// Phase 6 migration: a legacy widget URL that cannot become a camera definition is kept for the administrator
+    /// (it may hold a credential) in `addon-secrets/screentra.camera/unmigrated/<id>` (0600), never in a layout.
+    pub fn park_unmigrated(&self, id: &str, url: &str) -> Result<std::path::PathBuf, String> {
+        validate_camera_id(id)?;
+        let path = self.secrets_dir.join("unmigrated").join(id);
+        write_private(&path, url.as_bytes())?;
+        Ok(path)
+    }
+
     pub fn credential(&self, id: &str) -> Option<String> {
         let path = self.secrets_dir.join(credential_slot(id));
         let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -319,8 +328,8 @@ impl CameraRegistry {
     }
 }
 
-/// Migrates a legacy `rtsp-stream` widget URL (`rtsp://user:pass@host:port/path`) into a camera definition and a
-/// credential (compat shim; Phase 6 removes the legacy prop).
+/// Parses a legacy `rtsp-stream` widget URL (`rtsp://user:pass@host:port/path`) into a camera definition and a
+/// credential (used by the Phase 6 one-time layout migration).
 pub fn parse_legacy_url(url: &str) -> Result<(CameraDef, Option<String>), String> {
     let lower = url.to_ascii_lowercase();
     let (scheme, rest) = if lower.starts_with("rtsps://") { ("rtsps", &url[8..]) } else if lower.starts_with("rtsp://") { ("rtsp", &url[7..]) } else { return Err("not an rtsp:// URL".into()) };
