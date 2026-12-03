@@ -6,7 +6,7 @@ TCP-interleaved transport only (DESCRIBE / SETUP / PLAY / TEARDOWN; UDP transpor
 Basic auth (`--user u --password p`) answers 401 without the right credential.  Listens on 127.0.0.1 only.
 Usage: rtsp_testsrc_server.py PORT [--user U --password P] [--ffmpeg /usr/bin/ffmpeg]
 """
-import argparse, base64, os, socket, subprocess, sys, tempfile, threading, time
+import argparse, base64, ctypes, os, signal, socket, subprocess, sys, tempfile, threading, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("port", type=int)
@@ -15,17 +15,33 @@ ap.add_argument("--password")
 ap.add_argument("--ffmpeg", default="/usr/bin/ffmpeg")
 a = ap.parse_args()
 
+# Bind the RTSP port first: a second copy on a busy port must fail before it starts an encoder (an orphaned
+# encoder per failed start, restarted every second by a keepalive loop, once exhausted a test VM's memory).
+srv = socket.socket()
+srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+srv.bind(("127.0.0.1", a.port))
+srv.listen(8)
+
+
+def _die_with_parent():
+    # PR_SET_PDEATHSIG: the encoder gets SIGKILL when this process exits, however it exits.
+    ctypes.CDLL("libc.so.6", use_errno=True).prctl(1, signal.SIGKILL)
+
+
 udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
 udp.bind(("127.0.0.1", 0))
 rtp_port = udp.getsockname()[1]
 sdp_path = os.path.join(tempfile.mkdtemp(prefix="rtsp-testsrc-"), "s.sdp")
 ff = subprocess.Popen([a.ffmpeg, "-nostdin", "-loglevel", "error", "-re", "-f", "lavfi", "-i",
                        "testsrc=size=320x240:rate=5", "-pix_fmt", "yuvj420p", "-c:v", "mjpeg", "-q:v", "8", "-huffman", "default", "-f", "rtp", "-sdp_file", sdp_path,
-                       f"rtp://127.0.0.1:{rtp_port}?pkt_size=1200"], stdin=subprocess.DEVNULL)
-for _ in range(100):
+                       f"rtp://127.0.0.1:{rtp_port}?pkt_size=1200"], stdin=subprocess.DEVNULL, preexec_fn=_die_with_parent)
+for _ in range(200):
     if os.path.exists(sdp_path) and os.path.getsize(sdp_path) > 0:
         break
     time.sleep(0.05)
+else:
+    ff.kill()
+    sys.exit("encoder did not start")
 sdp = open(sdp_path).read().replace("\r\n", "\n").strip().split("\n")
 sdp = [l for l in sdp if not l.startswith("c=")]
 out = []
@@ -104,10 +120,6 @@ def serve(c):
             else:
                 reply("405 Method Not Allowed")
 
-srv = socket.socket()
-srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-srv.bind(("127.0.0.1", a.port))
-srv.listen(8)
 print("READY", flush=True)
 try:
     while True:
