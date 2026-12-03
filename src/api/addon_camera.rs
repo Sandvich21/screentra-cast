@@ -11,7 +11,8 @@
 //!   `IDLE_STOP`.
 use super::*;
 use crate::addon_pkg::AuditEvent;
-use crate::addon_runtime::camera::{self, CameraDef, CameraRegistry, FrameHub, Instance, CAMERA_ADDON, RELAY_COMPONENT};
+use crate::addon_runtime::camera::{self, CameraDef, CameraRegistry, FrameHub, CAMERA_ADDON, RELAY_COMPONENT};
+use crate::addon_runtime::service::Instance;
 use std::sync::atomic::Ordering;
 
 const MAX_VIEWERS: usize = 8;

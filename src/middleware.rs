@@ -636,6 +636,12 @@ mod authorization_tests {
         assert!(is_open_path("/api/clients/client-1/displays", "GET"));
         assert!(!is_open_path("/api/clients/client-1/displays/0/extra", "GET"));
         assert!(is_open_path("/api/clients/client-1/player-capability/0", "GET"));
+        // Phase 5: camera media is reachable (the handler authorizes); only that exact shape.
+        assert!(is_open_path("/api/addons/screentra.camera/media/front", "GET"));
+        assert!(!is_open_path("/api/addons/screentra.camera/media/front", "POST"));
+        assert!(!is_open_path("/api/addons/_v2/media/front", "GET"));
+        assert!(!is_open_path("/api/addons/screentra.camera/media/front/x", "GET"));
+        assert!(!is_open_path("/api/addons/_v2/_cameras", "GET"));
         assert!(!is_open_path("/api/clients/client-1/player-capability/0/extra", "GET"));
         assert!(is_open_path("/install/player-client.sh", "GET"));
         assert!(is_open_path("/install/player-client.sh.sig", "GET"));
