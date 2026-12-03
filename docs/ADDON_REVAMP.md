@@ -522,7 +522,7 @@ renderers. `/api/weather/*` and `/weather.html` remain as **compatibility shims 
 |---|---|
 | `api.rs` NWS forecast + text helpers + Nominatim lookup (~445 lines, 6 tests) | `addon-packages/screentra-weather/provider` (Rust → WASM, provider `nws`) |
 | `static/js/weather.js` (classic templates), player.js weather renderers/loaders, `weather.html` iframe | widget `forecast` frame: `classic.js`, `template-sdk.js` (the core template engine, as an SDK inside the add-on), Meteocons |
-| in-process weather cache (300 s, stale ≤1 h) | gateway caches: `forecast` 300 s, `lookup` 600 s; egress `nws_points` 3600 s, the rest 300 s |
+| in-process weather cache (300 s, stale ≤1 h) | gateway caches: `forecast` 300 s, `lookup` 600 s; egress `nws_points` 3600 s, `nominatim` 600 s, other NWS channels 300 s |
 
 ### Runtime additions (used by weather, generic)
 * `limits.fuel` per provider component (1M–200M; helper hard cap 500M).
