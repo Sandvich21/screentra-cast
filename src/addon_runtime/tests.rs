@@ -566,7 +566,7 @@ async fn provider_fetch_batches_post_fixed_bodies_and_deliver_raw_bytes_in_order
     assert_eq!(results[0]["ok"], true);
     let b64 = results[0]["payload"]["base64"].as_str().unwrap();
     assert_eq!(base64::engine::general_purpose::STANDARD.decode(b64).unwrap(), br#"{"v":1}"#);
-    assert_eq!(results[0]["payload"]["content_type"], "application/json; charset=utf-8");
+    assert_eq!(results[0]["payload"]["content_type"], "application/json", "media type essence");
     assert_eq!(results[1]["payload"], serde_json::json!({ "v": 1 }));
     assert_eq!(results[2]["error"], "unknown_channel");
     assert_eq!(results[3]["error"], "bad_request", "nested batches are refused");
