@@ -829,11 +829,19 @@ unwrapped, stale forecast marked as before), so already-installed players keep w
   touched; newly installed players get the old renderer until the installer is regenerated and re-signed (the
   renderer's proxy translation covers its weather/traffic calls; its camera relay would get 410).
 
-### Release (version bump note)
-Not applied on the branch (signing happens on the release machine):
-1. `Cargo.toml` version 0.1.10 → **0.1.12**.
-2. `screentra.weather` and `screentra.traffic` package versions → 0.1.12 (their `template-sdk.js` changed; the seed
-   ledger skips a same-or-lower version) and every first-party package's `compat.max` (currently 0.1.11) raised to
-   at least 0.1.12, or core 0.1.12 refuses them. Rebuild and sign with the release key (see each package README).
-3. Regenerate and re-sign the player installer if the kiosk renderer change should reach new installs.
+### Release (applied on `release/0.1.12-rc`)
+1. `Cargo.toml` 0.1.10 → **0.1.12**; `screentra.weather`/`screentra.traffic`/`screentra.camera` → 0.1.12
+   (weather/traffic `compat` 0.1.12–0.1.13, camera 0.1.10–0.1.13).
+2. **First-party add-on release key** `ed25519:1f9011325d03ccdc` (`addon-packages/first-party-trust.json`,
+   `first-party-addon-signing.pub`) is compiled into the server (`addon_pkg_host::builtin_trust_keys`, merged by
+   `TrustStore::load_with_builtin`; a `trust.json` entry with the same id wins). It is first-party, scoped to
+   `screentra`, and cannot sign revocations. Test keys only ever live in a test instance's `trust.json`.
+3. The release workflow (`release-server-update.yml`, and `nightly.yml`) packs the three packages with
+   `screentra-addon pack --key` from the `SCREENTRA_CAST_ADDON_SIGNING_KEY` secret, refuses a secret whose public
+   key is not the built-in one, verifies each package (`screentra-addon verify --tier first_party` against the
+   built-in trust file), and exports them with `SCREENTRA_CAST_ADDON_SEED_EXPORT_DIR` into the bundle's
+   `addon-seed/`. The bundle manifest records `has_addon_seed` and `addon_seed_sha256` (signed); the updater checks
+   the digest and installs `<install dir>/addon-seed`, which the server seeds from on start.
+4. Still open: regenerate and re-sign the player installer for the kiosk renderer change; the fresh-install script
+   does not lay out `addon-seed/`.
 See `docs/release-notes/2026-12-03-0.1.12-legacy-removal.md`.

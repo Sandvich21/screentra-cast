@@ -104,5 +104,5 @@ The client receives only normalized data and a separately signed renderer packag
 - container cannot read protected core tables or files;
 - service can use only its own schema/API namespace;
 - client receives normalized data and stages, but does not execute, the client package;
-- physical/visual confirmation on test client `11.1.1.30`;
+- physical/visual confirmation on a dedicated physical test client;
 - no production deployment or push until explicitly authorized.
