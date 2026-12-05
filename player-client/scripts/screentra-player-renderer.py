@@ -1274,7 +1274,7 @@ function cachedTrafficRelevantEvents(p,key){const events=cachedTrafficEvents(p),
 function cachedTrafficVariableText(p,key,index){const events=cachedTrafficRelevantEvents(p,key),k=key||'traffic_summary';if(k==='traffic_crashes_closures'){const event=events[Math.min(Math.max(0,Number(index)||0),Math.max(0,events.length-1))];return String(event?cachedTrafficDescription(event):'');}return String(events.length)+' traffic event'+(events.length===1?'':'s');}
 function cachedDateText(d,fmt){const months=['January','February','March','April','May','June','July','August','September','October','November','December'],days=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'],shortMonths=months.map(x=>x.slice(0,3)),shortDays=days.map(x=>x.slice(0,3)),tokens={YYYY:String(d.getFullYear()),YY:String(d.getFullYear()).slice(-2),MMMM:months[d.getMonth()],MMM:shortMonths[d.getMonth()],MM:String(d.getMonth()+1).padStart(2,'0'),M:String(d.getMonth()+1),dddd:days[d.getDay()],ddd:shortDays[d.getDay()],DD:String(d.getDate()).padStart(2,'0'),D:String(d.getDate())};return String(fmt||'dddd, MMMM D').replace(/YYYY|MMMM|dddd|MMM|ddd|MM|DD|YY|M|D/g,m=>tokens[m]);}
 function cachedClockText(d,fmt){const h24=d.getHours(),h12=h24%12||12,minutes=String(d.getMinutes()).padStart(2,'0'),seconds=String(d.getSeconds()).padStart(2,'0'),ampm=h24>=12?'PM':'AM';return String(fmt||'HH:mm').replace(/HH|hh|ss|H|h|mm|m|s|A/g,m=>({HH:String(h24).padStart(2,'0'),hh:String(h12).padStart(2,'0'),ss:seconds,H:String(h24),h:String(h12),mm:minutes,m:String(d.getMinutes()),s:String(d.getSeconds()),A:ampm}[m]));}
-function cachedFontFamily(p){const raw=String((p&& (p.font_family||p.fontFamily))||'').toLowerCase();if(raw.includes('berkshire swash'))return "'Berkshire Swash',sans-serif";if(raw.includes('butcherman'))return "'Butcherman',sans-serif";if(raw.includes('creepster'))return "'Creepster',sans-serif";if(raw.includes('nosifer'))return "'Nosifer',sans-serif";if(raw.includes('festive'))return "'Festive',sans-serif";if(raw.includes('pinyon script'))return "'Pinyon Script',sans-serif";if(raw.includes('mountains of christmas'))return "'Mountains of Christmas',sans-serif";return "system-ui,-apple-system,'Segoe UI',sans-serif";}
+function cachedFontFamily(p){const raw=String((p&& (p.font_family||p.fontFamily))||'').toLowerCase();if(raw.includes('berkshire swash'))return "'Berkshire Swash',sans-serif";if(raw.includes('butcherman'))return "'Butcherman',sans-serif";if(raw.includes('creepster'))return "'Creepster',sans-serif";if(raw.includes('nosifer'))return "'Nosifer',sans-serif";if(raw.includes('festive'))return "'Festive',sans-serif";if(raw.includes('pinyon script'))return "'Pinyon Script',sans-serif";if(raw.includes('mountains of christmas'))return "'Mountains of Christmas',sans-serif";const synced=(window.__SYNCED_FONT_FAMILIES||[]).find(f=>raw.split(',')[0].replace(/['"]/g,'').trim()===String(f).toLowerCase());if(synced)return "'"+synced+"',system-ui,sans-serif";return "system-ui,-apple-system,'Segoe UI',sans-serif";}
 function cachedCornerRadiusCss(p){const base=Number(p&&p.radius!=null?p.radius:0)||0,get=k=>Number(p&&p[k]!=null?p[k]:base)||0;return get('radius_tl')+'px '+get('radius_tr')+'px '+get('radius_br')+'px '+get('radius_bl')+'px';}
 function cachedCornerRadiusClipCss(p){return `inset(0 round ${cachedCornerRadiusCss(p)})`; }
 function cachedResponsiveFontSize(value){const size=Math.max(1,Number(value)||1);return `clamp(6px,calc(${size/960*100}cqw),${size*4}px)`;}
@@ -1746,6 +1746,60 @@ def _proxy_live_data_request(path: str, query: str, cache_dir: Path):
         return response.status, content_type, body
 
 
+SYNCED_FONT_FILENAME_RE = __import__('re').compile(r'^[A-Za-z0-9_-]{1,96}-[0-9]{3}\.woff2$')
+SYNCED_FONT_FAMILY_RE = __import__('re').compile(r'^[A-Za-z0-9 _-]{1,96}$')
+
+
+def _synced_fonts(cache_dir: Path) -> list:
+    """Fonts the heartbeat mirrored from the server (fonts/manifest.json), validated for use in CSS."""
+    try:
+        manifest = json.loads(_read_real_file(Path(cache_dir) / 'fonts' / 'manifest.json', 512 * 1024))
+    except Exception:
+        return []
+    out = []
+    for item in (manifest.get('fonts') or [])[:200]:
+        if not isinstance(item, dict):
+            continue
+        filename, family = str(item.get('filename') or ''), str(item.get('family') or '')
+        try:
+            weight = int(item.get('weight') or 400)
+        except (TypeError, ValueError):
+            continue
+        if SYNCED_FONT_FILENAME_RE.match(filename) and SYNCED_FONT_FAMILY_RE.match(family) and 100 <= weight <= 900:
+            out.append({'family': family, 'weight': weight, 'filename': filename})
+    return out
+
+
+def _synced_font_css(cache_dir: Path) -> str:
+    return ''.join(
+        "@font-face{font-family:'%s';font-style:normal;font-weight:%d;font-display:swap;src:url('/assets/synced-fonts/%s') format('woff2')}"
+        % (f['family'], f['weight'], f['filename']) for f in _synced_fonts(cache_dir))
+
+
+def _cached_icon_path(cache_dir: Path, path: str) -> Path:
+    return Path(cache_dir) / 'icon-cache' / (hashlib.sha256(path.encode()).hexdigest() + '.svg')
+
+
+def _proxy_weather_icon_asset_cached(path: str, cache_dir: Path):
+    """Weather icons: live from the server when it answers, else the copy saved last time (offline-first)."""
+    try:
+        live = _proxy_weather_icon_asset(path, cache_dir)
+    except Exception:
+        live = None
+    target = _cached_icon_path(cache_dir, path)
+    if live is not None and live[0] == 200:
+        try:
+            if _ensure_real_directory(target.parent, create=True):
+                _atomic_write_text(target, live[2].decode('utf-8'), 0o644)
+        except Exception:
+            pass
+        return live
+    try:
+        return 200, 'image/svg+xml', _read_real_file(target, 512 * 1024)
+    except Exception:
+        return live
+
+
 def _proxy_weather_icon_asset(path: str, cache_dir: Path):
     """Proxy only the vendored weather icon assets needed by offline playback."""
     prefix = '/assets/weather/meteocons/'
@@ -1960,9 +2014,24 @@ class Handler(BaseHTTPRequestHandler):
             # Phase 6 (0.1.12): the local ffmpeg relay is gone; camera widgets are screentra.camera add-on widgets
             # and play in the live server player.
             return self.send_text(410, 'camera stream removed; cameras play in the live player (screentra.camera)')
+        if path.startswith('/assets/synced-fonts/'):
+            name = path[len('/assets/synced-fonts/'):]
+            if not SYNCED_FONT_FILENAME_RE.match(name) or name not in {f['filename'] for f in _synced_fonts(self.cache_dir)}:
+                return self.send_text(404, 'font not found')
+            try:
+                data = _read_real_file(Path(self.cache_dir) / 'fonts' / name, 8 * 1024 * 1024)
+            except Exception:
+                return self.send_text(404, 'font not found')
+            self.send_response(200)
+            self.send_header('Content-Type', 'font/woff2')
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-cache')
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path.startswith('/assets/weather/meteocons/'):
             try:
-                proxied = _proxy_weather_icon_asset(path, self.cache_dir)
+                proxied = _proxy_weather_icon_asset_cached(path, self.cache_dir)
                 if proxied is None:
                     return self.send_text(404, 'weather icon not found')
                 status, content_type, data = proxied
@@ -2055,6 +2124,8 @@ class Handler(BaseHTTPRequestHandler):
             display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
             html = PLAYER_HTML.replace('<title>Screentra Cast Cached Player</title>', f'<title>Screentra Cast Display {display_index}</title>')
             html = html.replace('__SCREENTRA_SERVER_URL__', json.dumps(_live_player_url() or ''))
+            synced = _synced_fonts(self.cache_dir)
+            html = html.replace('</head>', '<style id="synced-fonts">' + _synced_font_css(self.cache_dir) + '</style><script>window.__SYNCED_FONT_FAMILIES=' + json.dumps(sorted({f['family'] for f in synced})).replace('<', '\\u003c') + ';</script></head>', 1)
             return self.send_text(200, html, 'text/html; charset=utf-8')
         if path == '/admin.html':
             return self.send_text(200, ADMIN_HTML, 'text/html; charset=utf-8')

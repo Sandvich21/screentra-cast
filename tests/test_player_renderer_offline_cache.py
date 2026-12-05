@@ -46,5 +46,30 @@ class OfflineLiveDataCacheTests(unittest.TestCase):
                 self.assertIsNone(renderer._cached_live_data(cache, '/api/traffic/events', 'q'))
 
 
+class SyncedFontTests(unittest.TestCase):
+    def test_only_valid_synced_fonts_become_font_faces(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fonts = Path(tmp) / 'fonts'
+            fonts.mkdir()
+            (fonts / 'manifest.json').write_text(json.dumps({'fonts': [
+                {'family': 'Lobster', 'weight': 400, 'filename': 'lobster-400.woff2', 'sha256': 'a' * 64},
+                {'family': "Evil'}body{", 'weight': 400, 'filename': 'evil-400.woff2'},
+                {'family': 'Bad', 'weight': 400, 'filename': '../etc/passwd'},
+            ]}))
+            css = renderer._synced_font_css(Path(tmp))
+            self.assertIn("font-family:'Lobster'", css)
+            self.assertIn('/assets/synced-fonts/lobster-400.woff2', css)
+            self.assertNotIn('Evil', css)
+            self.assertNotIn('passwd', css)
+
+    def test_weather_icons_fall_back_to_the_saved_copy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = '/assets/weather/meteocons/fill/clear-day.svg'
+            with mock.patch.object(renderer, '_proxy_weather_icon_asset', return_value=(200, 'image/svg+xml', b'<svg/>')):
+                renderer._proxy_weather_icon_asset_cached(path, Path(tmp))
+            with mock.patch.object(renderer, '_proxy_weather_icon_asset', side_effect=OSError('down')):
+                self.assertEqual(renderer._proxy_weather_icon_asset_cached(path, Path(tmp)), (200, 'image/svg+xml', b'<svg/>'))
+
+
 if __name__ == '__main__':
     unittest.main()

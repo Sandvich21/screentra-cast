@@ -41,6 +41,18 @@ pub struct InstalledFont {
     pub url: String,
     pub filename: String,
     pub size_bytes: u64,
+    /// 0.1.12-rc.2: SHA-256 (hex) of the woff2 file, so clients can sync installed fonts into their offline cache
+    /// and verify what they downloaded.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
+}
+
+fn font_file_sha256(path: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    match std::fs::read(path) {
+        Ok(bytes) if bytes.len() as u64 <= 16 * 1024 * 1024 => format!("{:x}", Sha256::digest(&bytes)),
+        _ => String::new(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -387,6 +399,10 @@ pub async fn download_family(family_id: &str, weights: &[u32]) -> Result<Vec<Ins
             url: format!("/uploads/fonts/{filename}"),
             filename,
             size_bytes: buf.len() as u64,
+            sha256: {
+                use sha2::{Digest, Sha256};
+                format!("{:x}", Sha256::digest(&buf))
+            },
         });
     }
     if installed.is_empty() {
@@ -464,6 +480,7 @@ pub fn list_installed() -> Result<Vec<InstalledFont>, String> {
             url: format!("/uploads/fonts/{filename}"),
             filename,
             size_bytes: size,
+            sha256: font_file_sha256(&path),
         });
     }
     out.sort_by(|a, b| a.family.cmp(&b.family).then(a.weight.cmp(&b.weight)));

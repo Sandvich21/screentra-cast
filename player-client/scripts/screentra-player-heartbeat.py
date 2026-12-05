@@ -1088,6 +1088,78 @@ def sync_client_addons(server, client_id, cache_dir):
     return status
 
 
+FONT_SYNC_MAX_FONTS = 200
+FONT_SYNC_MAX_BYTES = 8 * 1024 * 1024
+FONT_FILENAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,96}-[0-9]{3}\.woff2$')
+FONT_FAMILY_RE = re.compile(r'^[A-Za-z0-9 _-]{1,96}$')
+
+
+def sync_installed_fonts(server, cache_dir):
+    """Offline-first (0.1.12-rc.2): mirror the server's installed Google Fonts into the client cache.
+
+    Lists /api/fonts/installed, downloads new or changed woff2 files (verified against the server's SHA-256),
+    removes fonts the server no longer has, and writes fonts/manifest.json for the cached renderer, which
+    generates an @font-face rule for every synced font.  On any network error the existing cache is kept.
+    """
+    fonts_dir = Path(cache_dir) / 'fonts'
+    if not _ensure_real_directory(fonts_dir, create=True):
+        return {'error': 'fonts cache directory is not a real directory'}
+    req = urllib.request.Request(server.rstrip('/') + '/api/fonts/installed', headers=client_auth_headers())
+    with urlopen_ripley(req, timeout=10) as response:
+        listing = json.loads(_read_bounded_response(response, 512 * 1024))
+    if not isinstance(listing, list):
+        return {'error': 'unexpected font listing'}
+    manifest_path = fonts_dir / 'manifest.json'
+    previous = {f.get('filename'): f for f in (_read_cache_json(manifest_path, {}).get('fonts') or []) if isinstance(f, dict)}
+    synced, errors = [], []
+    for item in listing[:FONT_SYNC_MAX_FONTS]:
+        if not isinstance(item, dict):
+            continue
+        filename = str(item.get('filename') or '')
+        family = str(item.get('family') or '')
+        sha = str(item.get('sha256') or '').lower()
+        try:
+            weight = int(item.get('weight') or 400)
+        except (TypeError, ValueError):
+            continue
+        if not FONT_FILENAME_RE.match(filename) or not FONT_FAMILY_RE.match(family) or not (100 <= weight <= 900):
+            continue
+        if not re.fullmatch(r'[0-9a-f]{64}', sha):
+            continue  # older servers do not publish a digest; nothing to verify against
+        target = fonts_dir / filename
+        have = previous.get(filename)
+        if have and have.get('sha256') == sha and target.is_file() and not target.is_symlink():
+            synced.append(have)
+            continue
+        try:
+            freq = urllib.request.Request(server.rstrip('/') + '/uploads/fonts/' + quote(filename), headers=client_auth_headers())
+            with urlopen_ripley(freq, timeout=20) as response:
+                data = response.read(FONT_SYNC_MAX_BYTES + 1)
+            if not isinstance(data, (bytes, bytearray)) or len(data) > FONT_SYNC_MAX_BYTES:
+                raise ValueError('font exceeds its size bound')
+            if hashlib.sha256(data).hexdigest() != sha:
+                raise ValueError('sha256 mismatch')
+            tmp = fonts_dir / (filename + '.tmp')
+            with open(tmp, 'wb') as fh:
+                fh.write(data)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, target)
+            synced.append({'family': family, 'weight': weight, 'filename': filename, 'sha256': sha})
+        except Exception as error:
+            errors.append(f'{filename}: {error}')
+            if have and target.is_file():
+                synced.append(have)
+    keep = {f['filename'] for f in synced}
+    for entry in fonts_dir.iterdir():
+        if entry.name.endswith('.woff2') and entry.name not in keep and entry.is_file():
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+    _atomic_write_text_if_changed(manifest_path, json.dumps({'fonts': synced}, indent=1, sort_keys=True), 0o644)
+    return {'fonts': len(synced), 'errors': errors[:5]}
+
+
 def post_addon_status(server, client_id, status):
     validate_status_report(status)
     url = server.rstrip('/') + '/api/clients/' + quote(client_id, safe='') + '/addons/status'
@@ -1445,6 +1517,12 @@ def main():
         fetch_all_displays(args.server, data['client_id'], args.cache_dir, len(data.get('displays') or []), args.display_config_pattern, start_index=1)
         fetch_admin_users(args.server, data['client_id'], args.cache_dir)
         addon_status = sync_client_addons(args.server, data['client_id'], args.cache_dir)
+        try:
+            font_status = sync_installed_fonts(args.server, args.cache_dir)
+            if font_status.get('errors') or font_status.get('error'):
+                print(f'font sync: {json.dumps(font_status, separators=(",", ":"))}', flush=True)
+        except Exception as error:
+            print(f'font sync skipped (keeping cached fonts): {error}', flush=True)
         try:
             post_addon_status(args.server, data['client_id'], addon_status)
         except Exception as error:
