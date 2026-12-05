@@ -306,3 +306,24 @@ fn approving_services_is_the_execution_approval_for_a_high_risk_package() {
     let (state, _) = store.set_enabled("acme.svc", true, now()).unwrap();
     assert!(state.is_active());
 }
+
+#[test]
+fn seeding_a_re_signed_copy_of_the_installed_version_is_skipped_not_a_conflict() {
+    // 0.1.12-rc.2: release builds re-sign the bundled packages; an unchanged add-on (same manifest and files, new
+    // signature envelope) must not fail seeding on servers that already have it.
+    let (key, trust) = first_party();
+    let store = new_store();
+    let first = build_signed_package(template("acme.air", "1.0.0"), &files(), &key, signed_at()).unwrap();
+    let resigned = build_signed_package(template("acme.air", "1.0.0"), &files(), &key, "2026-12-01T12:00:00Z").unwrap();
+    assert_ne!(first, resigned);
+    install(&store, &trust, &first).unwrap();
+    let tiers = Tier::ALL;
+    let seed = InstallOptions { seed: true, source: "seed", ..opts(&tiers) };
+    let out = store.install(&raw(&resigned), &trust, &seed).unwrap();
+    assert_eq!(out.kind, InstallKind::Skipped);
+    // Different contents under the same version still conflict, seed or not.
+    let mut other_files = files();
+    other_files.insert("web/index.html".into(), b"different".to_vec());
+    let other = build_signed_package(template("acme.air", "1.0.0"), &other_files, &key, signed_at()).unwrap();
+    assert_eq!(store.install(&raw(&other), &trust, &seed).unwrap_err().error.code, "version_conflict");
+}

@@ -67,6 +67,25 @@ jobs:
             "$RUNNER_TEMP/addon-signing.key" "$RUNNER_TEMP/addon-seed"
           rm -f "$RUNNER_TEMP/addon-signing.key"
 
+      - name: Regenerate and sign the served player installer
+        env:
+          CLIENT_UPDATE_SIGNING_KEY: ${{ secrets.SCREENTRA_CAST_CLIENT_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          # The server bundle serves static/install/player-client.sh(.sig) to clients, which verify it against the
+          # pinned client-update key; regenerate it from the player sources and sign it so it never ships stale.
+          python3 player-client/scripts/build-installer.py
+          cp player-client/static/install/player-client.sh static/install/player-client.sh
+          umask 077
+          printf '%s\n' "$CLIENT_UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/client-installer-signing.key"
+          openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/client-installer-signing.key" \
+            -in static/install/player-client.sh -out static/install/player-client.sh.sig
+          openssl pkey -in "$RUNNER_TEMP/client-installer-signing.key" -pubout -out "$RUNNER_TEMP/client-installer-signing.pub"
+          openssl pkeyutl -verify -rawin -pubin -inkey "$RUNNER_TEMP/client-installer-signing.pub" \
+            -sigfile static/install/player-client.sh.sig -in static/install/player-client.sh
+          cp static/install/player-client.sh.sig player-client/static/install/player-client.sh.sig
+          rm -f "$RUNNER_TEMP/client-installer-signing.key"
+
       - name: Build and verify signed server bundle
         env:
           SCREENTRA_CAST_ADDON_SEED_EXPORT_DIR: ${{ runner.temp }}/addon-seed
