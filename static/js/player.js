@@ -5,6 +5,15 @@ const PLAYER_HASH_PARAMS = new URLSearchParams(window.location.hash.slice(1));
 const PLAYER_CAPABILITY = PLAYER_HASH_PARAMS.get('player_capability') || PLAYER_URL_PARAMS.get('player_capability') || '';
 const PLAYER_RENDERER_URL = PLAYER_HASH_PARAMS.get('renderer_url') || '';
 const PLAYER_CLIENT_ID = PLAYER_URL_PARAMS.get('client_id') || '';
+// The layout editor stores clock format as '12h'/'24h' plus show_seconds (widget-schemas.js); clock.js only
+// understands its four explicit patterns, so translate here (an unknown value used to fall back to 24h).
+function ripleyClockFormat(p) {
+  var raw = String((p && p.format) || '');
+  if (raw === 'HH:mm' || raw === 'HH:mm:ss' || raw === 'hh:mm A' || raw === 'hh:mm:ss A') return raw;
+  var secs = !!(p && (p.show_seconds === true || p.show_seconds === 'true'));
+  if (raw === '12h') return secs ? 'hh:mm:ss A' : 'hh:mm A';
+  return secs ? 'HH:mm:ss' : 'HH:mm';
+}
 function playerFetch(url, options) {
   options = options || {};
   const headers = new Headers(options.headers || {});
@@ -1018,7 +1027,7 @@ function buildWidgetHTML(w) {
     var clkBaseSize = Math.max(6, Math.min(400, Number(w.props && w.props.font_size) || 36));
     var clkFS = '&font_size=' + encodeURIComponent(ripleyScaledPixels(clkBaseSize));
     var clkVersion = '&v=20261009101500-clock-color-preview';
-    html += '<iframe src="/clock.html?format=' + encodeURIComponent((w.props && w.props.format) || 'HH:mm') + clkFS + clkFF + clkColorParam + clkVersion + '" style="width:100%;height:100%;border:none;background:transparent;" allowTransparency="true"></iframe>';
+    html += '<iframe src="/clock.html?format=' + encodeURIComponent(ripleyClockFormat(w.props || {})) + clkFS + clkFF + clkColorParam + clkVersion + '" style="width:100%;height:100%;border:none;background:transparent;" allowTransparency="true"></iframe>';
   } else if (w.widget_type === 'text') {
     var ffEsc = ripleyTplEsc(ripleyCssFontFamily(p.font_family || p.fontFamily || ''));
     var ffStyle = ffEsc ? 'font-family:' + ffEsc + ';' : '';
