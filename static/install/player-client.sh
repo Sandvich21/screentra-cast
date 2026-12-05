@@ -5738,6 +5738,10 @@ function cachedTrafficDescription(e){return String(e&&((e.description||e.headlin
 function cachedTrafficRelevantEvents(p,key){const events=cachedTrafficEvents(p),k=key||'traffic_summary',terms=k==='traffic_incidents'?['crash','incident']:k==='traffic_closures'?['closure']:k==='traffic_delays'?['delay','congestion']:k==='traffic_crashes_closures'?['crash','closure']:null;return terms?events.filter(e=>terms.some(term=>cachedTrafficKind(e).includes(term))):events;}
 function cachedTrafficVariableText(p,key,index){const events=cachedTrafficRelevantEvents(p,key),k=key||'traffic_summary';if(k==='traffic_crashes_closures'){const event=events[Math.min(Math.max(0,Number(index)||0),Math.max(0,events.length-1))];return String(event?cachedTrafficDescription(event):'');}return String(events.length)+' traffic event'+(events.length===1?'':'s');}
 function cachedDateText(d,fmt){const months=['January','February','March','April','May','June','July','August','September','October','November','December'],days=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'],shortMonths=months.map(x=>x.slice(0,3)),shortDays=days.map(x=>x.slice(0,3)),tokens={YYYY:String(d.getFullYear()),YY:String(d.getFullYear()).slice(-2),MMMM:months[d.getMonth()],MMM:shortMonths[d.getMonth()],MM:String(d.getMonth()+1).padStart(2,'0'),M:String(d.getMonth()+1),dddd:days[d.getDay()],ddd:shortDays[d.getDay()],DD:String(d.getDate()).padStart(2,'0'),D:String(d.getDate())};return String(fmt||'dddd, MMMM D').replace(/YYYY|MMMM|dddd|MMM|ddd|MM|DD|YY|M|D/g,m=>tokens[m]);}
+function cachedWeatherUpdatedNote(d){const meta=(d&&d.weather_meta)||{},off=d&&d.offline_cache;if(!(off&&off.cached)&&!meta.stale)return '';const at=new Date((off&&off.saved_at)||meta.last_updated||meta.fetched_at||'');const when=Number.isNaN(at.getTime())?'':at.toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});return `<div style="opacity:.65;font-size:.7em;margin-top:.6em;">Offline · last updated ${esc(when)}</div>`;}
+function cachedOfflineNote(d){const off=d&&d.offline_cache;if(!(off&&off.cached))return '';const at=new Date(off.saved_at||'');const when=Number.isNaN(at.getTime())?'':at.toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});return `<div style="opacity:.65;font-size:.75em;margin-top:.6em;">Offline · last updated ${esc(when)}</div>`;}
+function cachedClassicWeather(p){const d=p._weather_data,color=p.color||'#fff',ff=cachedFontFamily(p);if(!d||!d.daily){return `<div style="width:100%;height:100%;display:grid;place-items:center;color:${color};font-family:${ff};font-size:4rem;">${esc(p.location||'Weather')}</div>`;}const tpl=String(p.template||'3day'),n=tpl==='today'?1:(tpl==='5day'?6:(tpl==='7day'?7:4)),times=(d.daily.time||[]).slice(0,n),now=weatherFor(p,0),dayName=(t,i)=>{if(i===0)return 'Today';const dt=new Date(String(t)+'T12:00:00');return Number.isNaN(dt.getTime())?'':dt.toLocaleDateString([], {weekday:'short'});};const rows=times.map((t,i)=>{const w=weatherFor(p,i);return `<div style="display:flex;align-items:center;justify-content:space-between;background:rgba(255,255,255,.05);border-radius:.3em;padding:.5em .6em;"><span style="flex:1">${esc(dayName(t,i))}</span><span style="flex:1;text-align:center">${esc(w.icon)}</span><span style="flex:1;text-align:right"><strong>${esc(w.high)}${esc(w.unit)}</strong> <span style="opacity:.6">${esc(w.low)}${esc(w.unit)}</span></span></div>`;}).join('');return `<div style="width:100%;height:100%;box-sizing:border-box;padding:.4em;color:${color};font-family:${ff};font-size:2.6vh;display:flex;flex-direction:column;gap:.5em;"><div style="display:flex;justify-content:space-between;align-items:baseline;"><strong>${esc(p.location||'')}</strong><strong style="font-size:1.6em">${esc(now.current)}${esc(now.unit)}</strong></div>${rows}${cachedWeatherUpdatedNote(d)}</div>`;}
+function cachedClockFormat(p){const raw=String(p.format||''),secs=p.show_seconds===true||p.show_seconds==='true';if(raw==='12h')return secs?'h:mm:ss A':'h:mm A';if(raw==='24h'||!raw)return secs?'HH:mm:ss':'HH:mm';return /^[HhmsA: ]{1,16}$/.test(raw)?raw:'HH:mm';}
 function cachedClockText(d,fmt){const h24=d.getHours(),h12=h24%12||12,minutes=String(d.getMinutes()).padStart(2,'0'),seconds=String(d.getSeconds()).padStart(2,'0'),ampm=h24>=12?'PM':'AM';return String(fmt||'HH:mm').replace(/HH|hh|ss|H|h|mm|m|s|A/g,m=>({HH:String(h24).padStart(2,'0'),hh:String(h12).padStart(2,'0'),ss:seconds,H:String(h24),h:String(h12),mm:minutes,m:String(d.getMinutes()),s:String(d.getSeconds()),A:ampm}[m]));}
 function cachedFontFamily(p){const raw=String((p&& (p.font_family||p.fontFamily))||'').toLowerCase();if(raw.includes('berkshire swash'))return "'Berkshire Swash',sans-serif";if(raw.includes('butcherman'))return "'Butcherman',sans-serif";if(raw.includes('creepster'))return "'Creepster',sans-serif";if(raw.includes('nosifer'))return "'Nosifer',sans-serif";if(raw.includes('festive'))return "'Festive',sans-serif";if(raw.includes('pinyon script'))return "'Pinyon Script',sans-serif";if(raw.includes('mountains of christmas'))return "'Mountains of Christmas',sans-serif";const synced=(window.__SYNCED_FONT_FAMILIES||[]).find(f=>raw.split(',')[0].replace(/['"]/g,'').trim()===String(f).toLowerCase());if(synced)return "'"+synced+"',system-ui,sans-serif";return "system-ui,-apple-system,'Segoe UI',sans-serif";}
 function cachedCornerRadiusCss(p){const base=Number(p&&p.radius!=null?p.radius:0)||0,get=k=>Number(p&&p[k]!=null?p[k]:base)||0;return get('radius_tl')+'px '+get('radius_tr')+'px '+get('radius_br')+'px '+get('radius_bl')+'px';}
@@ -5764,12 +5768,12 @@ async function renderWidget(w){const t=normWidgetType(w),p=Object.assign({_widge
  else if(t==='image') { const list=Array.isArray(p.playlist)&&p.playlist.length?p.playlist:(p.url?[{url:p.url}]:[]),u=String((list[0]||{}).url||''); const fit=['cover','contain','fill','none','scale-down'].includes(p.fit)?p.fit:'cover'; const imageRadius=cachedCornerRadiusCss(p),imageClip=cachedCornerRadiusClipCss(p); inner=`<img data-image-widget-id="${esc(w.id||'')}" src="${esc(cachedAssetUrl(u))}" alt="${esc(p.alt||'')}" style="width:100%;height:100%;object-fit:${fit};border-radius:${imageRadius};clip-path:${imageClip};-webkit-clip-path:${imageClip};">`; }
  else if(t==='camera') { if(p.addon_camera||p.addon_camera_error||w._addon_type==='rtsp-stream'||p._addon_type==='rtsp-stream'){inner=`<div data-camera-offline="${esc(w.id||'')}" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#020617;color:#94a3b8;font:600 16px system-ui,sans-serif;text-align:center;">Camera available in the live player</div>`;}else{const cameraFilter=cachedCameraFilterName(p.filter);const facing=['user','environment','left','right'].includes(p.facing_mode)?p.facing_mode:'environment';if(p.capture_enabled===true) inner=`<div style="position:relative;width:100%;height:100%;background:#020617;color:#cbd5e1;"><video data-camera-widget-id="${esc(w.id||'')}" data-camera-filter="${cameraFilter}" autoplay playsinline muted style="width:100%;height:100%;object-fit:cover;background:#020617;filter:${cachedCameraFilterCss(cameraFilter)};"></video>${cachedCameraFilterOverlay(cameraFilter,w.id)}<span style="position:absolute;left:.5rem;bottom:.5rem;padding:.2rem .45rem;border-radius:.25rem;background:rgba(2,6,23,.75);font:600 12px system-ui;">Camera · ${esc(facing)}</span></div>`;else inner=`<div data-camera-widget-id="${esc(w.id||'')}" style="width:100%;height:100%;display:grid;place-items:center;border:1px dashed #334155;background:#020617;color:#94a3b8;font:600 14px system-ui;text-align:center;">📷 Camera preview<br><small style="font-weight:400;">capture disabled</small></div>`;}}
  else if(t==='video') { const list=Array.isArray(p.playlist)&&p.playlist.length?p.playlist:(p.url?[{url:p.url}]:[]), u=String((list[0]||{}).url||''); if(isYouTubeUrl(u)){ inner=`<iframe src="${esc(youtubeEmbedUrl(u,Object.assign({},p,{muted:true})))}" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen style="width:100%;height:100%;border:0;background:#000;"></iframe>`; } else { const fit=['cover','contain','fill','none','scale-down'].includes(p.fit)?p.fit:'cover'; inner=`<video src="${esc(cachedAssetUrl(u))}" autoplay playsinline preload="auto" ${p.loop !== false && list.length === 1 ? 'loop' : ''} ${p.muted||p.mute?'muted':''} style="width:100%;height:100%;object-fit:${fit};background:#000;"></video>`; } }
- else if(t==='clock') inner=`<div class="clock" data-clock data-clock-format="${esc(p.format||'HH:mm')}" style="color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};font-size:${cachedResponsiveFontSize(Number(p.font_size||p.fontSize||48))}"></div>`;
+ else if(t==='clock') inner=`<div class="clock" data-clock data-clock-format="${esc(cachedClockFormat(p))}" style="white-space:nowrap;color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};font-size:${cachedResponsiveFontSize(Number(p.font_size||p.fontSize||48))}"></div>`;
  else if(t==='datetime'||t==='date') inner=`<div class="date" data-date data-date-format="${esc(p.format||'dddd, MMMM D')}" style="color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};font-size:${cachedResponsiveFontSize(Number(p.font_size||p.fontSize||36))}"></div>`;
- else if(t==='traffic'){const all=cachedTrafficEvents(p),key=p.traffic_variable||'traffic_summary',events=key==='traffic_crashes_closures'?all.filter(e=>{const kind=cachedTrafficKind(e);return kind.includes('crash')||kind.includes('closure');}):all,limit=Math.max(1,Math.min(10,Number(p.max_events)||3)),summary=events.length||p.hide_if_empty===false?cachedTrafficVariableText(p,key):'',rows=events.slice(0,limit).map(e=>`<div style="padding:.35rem 0;border-bottom:1px solid rgba(148,163,184,.25);"><b>${esc(e.category||'Event')}</b> · ${esc(e.road||'Road')} ${esc(e.direction||'')}<br><small>${esc(e.description||'')}</small></div>`).join(''),body=rows||(p._traffic_data&&p._traffic_data.available===false?'Traffic data unavailable':p.hide_if_empty===false?'<div>No active traffic events</div>':'');inner=`<div style="width:100%;height:100%;box-sizing:border-box;overflow:hidden;padding:.6rem;color:#fff;background:rgba(30,41,59,.55);font-family:system-ui,sans-serif;"><div style="font-weight:700;">🚧 ${esc(p.area_label||'Traffic')}</div>${summary?`<div style="font-size:1.15em;font-weight:700;margin-top:.35rem;">${esc(summary)}</div>`:''}<div style="font-size:.85em;margin-top:.4rem;">${body}</div></div>`;}
+ else if(t==='traffic'){const all=cachedTrafficEvents(p),key=p.traffic_variable||'traffic_summary',events=key==='traffic_crashes_closures'?all.filter(e=>{const kind=cachedTrafficKind(e);return kind.includes('crash')||kind.includes('closure');}):all,limit=Math.max(1,Math.min(10,Number(p.max_events)||3)),summary=events.length||p.hide_if_empty===false?cachedTrafficVariableText(p,key):'',rows=events.slice(0,limit).map(e=>`<div style="padding:.35rem 0;border-bottom:1px solid rgba(148,163,184,.25);"><b>${esc(e.category||'Event')}</b> · ${esc(e.road||'Road')} ${esc(e.direction||'')}<br><small>${esc(e.description||'')}</small></div>`).join(''),body=rows||(p._traffic_data&&p._traffic_data.available===false?'Traffic data unavailable':p.hide_if_empty===false?'<div>No active traffic events</div>':'');inner=`<div style="width:100%;height:100%;box-sizing:border-box;overflow:hidden;padding:.6rem;color:#fff;background:rgba(30,41,59,.55);font-family:system-ui,sans-serif;"><div style="font-weight:700;">🚧 ${esc(p.area_label||'Traffic')}</div>${summary?`<div style="font-size:1.15em;font-weight:700;margin-top:.35rem;">${esc(summary)}</div>`:''}<div style="font-size:.85em;margin-top:.4rem;">${body}</div>${cachedOfflineNote(p._traffic_data)}</div>`;}
  else if(t==='rectangle') {const shapeMode=String(p.shape_mode||'rectangle'),radius=shapeMode==='circle'?'50%':(shapeMode==='pill'?'999px':cachedCornerRadiusCss(p)); inner=`<div style="width:100%;height:100%;background:${p.color||'#e94560'};opacity:${cachedOpacity(p.opacity)};border-radius:${radius};"></div>`;}
  else if(t==='webpage') inner=`<iframe src="${esc(p.url||'about:blank')}" style="width:100%;height:100%;border:0;"></iframe>`;
- else if(t==='weather') inner=`<div style="width:100%;height:100%;display:grid;place-items:center;color:${p.color||'#fff'};font-size:4rem;">${esc(p.location||'Weather')}</div>`;
+ else if(t==='weather') inner=cachedClassicWeather(p);
  else if(t==='calendar') inner=`<div style="width:100%;height:100%;display:grid;place-items:center;color:${p.color||'#fff'};font-size:4rem;">${esc(p.label||'Calendar')}</div>`;
  else inner=`<div style="width:100%;height:100%;display:grid;place-items:center;border:1px dashed #334155;color:#94a3b8;">${esc(t||'widget')}</div>`;
  if(t==='countdown'){const mode=p.countdown_mode==='duration'?'duration':'date',started=Date.now(),durationValue=Math.max(1,Number(p.duration_value||1)),durationUnit=p.duration_unit||'minutes',target=p.targetDate||'',fake={getAttribute:(name)=>({'data-countdown-mode':mode,'data-countdown-duration-value':durationValue,'data-countdown-duration-unit':durationUnit,'data-countdown-started-at':started,'data-countdown-target-date':target,'data-countdown-expiry-text':p.expiry_text||'Time\u2019s up!','data-countdown-invalid-text':'Choose a date and time'}[name]||'')},text=countdownText(fake,started);inner=`<div data-countdown-widget data-countdown-mode="${esc(mode)}" data-countdown-duration-value="${durationValue}" data-countdown-duration-unit="${esc(durationUnit)}" data-countdown-started-at="${started}" data-countdown-target-date="${esc(target)}" data-countdown-expiry-text="${esc(p.expiry_text||'Time\u2019s up!')}" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};text-align:center;overflow:hidden;"><div class="countdown-value" style="font-size:${cachedResponsiveFontSize(countdownFontSize(p))};font-weight:800;line-height:1;white-space:nowrap;">${esc(text)}</div></div>`;}
@@ -6093,8 +6097,19 @@ LIVE_DATA_CACHE_DIRNAME = 'live-data-cache'
 LIVE_DATA_CACHE_MAX_AGE_SECONDS = 14 * 24 * 3600
 
 
+def _live_data_cache_key(path: str, query: str) -> str:
+    """Weather/traffic answers are keyed on the canonical channel query, so the warm-up thread and the
+    cached page share an entry even when they format the coordinates differently."""
+    if path in _LEGACY_ADDON_CHANNELS:
+        try:
+            return f'{path}?{_legacy_channel_query(path, query)}'
+        except Exception:
+            pass
+    return f'{path}?{query or ""}'
+
+
 def _live_data_cache_file(cache_dir: Path, path: str, query: str) -> Path:
-    key = hashlib.sha256(f'{path}?{query or ""}'.encode()).hexdigest()
+    key = hashlib.sha256(_live_data_cache_key(path, query).encode()).hexdigest()
     return Path(cache_dir) / LIVE_DATA_CACHE_DIRNAME / f'{key}.json'
 
 
@@ -6152,6 +6167,93 @@ def _proxy_live_data_request_cached(path: str, query: str, cache_dir: Path):
         return live
     cached = _cached_live_data(cache_dir, path, query)
     return cached if cached is not None else live
+
+
+LIVE_DATA_WARM_INTERVAL_SECONDS = 60
+
+
+def _js_number(value) -> str:
+    v = float(value)
+    return str(int(v)) if v.is_integer() and abs(v) < 1e15 else repr(v)
+
+
+def _live_data_warm_requests(cache_dir: Path) -> list:
+    """The weather/traffic requests the cached page would make for the layouts assigned to this client.
+
+    While the server is up the kiosk shows the live player straight from the server, so the renderer never
+    sees those requests; warming them here means the cached page has data the moment the server goes away."""
+    requests = []
+    seen = set()
+
+    def visit(node, depth=0):
+        if depth > 8:
+            return
+        if isinstance(node, list):
+            for item in node[:500]:
+                visit(item, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        kind = str(node.get('widget_type') or node.get('type') or '').lower()
+        props = node.get('props') if isinstance(node.get('props'), dict) else None
+        if props is not None and ('weather' in kind or 'traffic' in kind):
+            try:
+                lat, lon = float(props.get('lat') or 0), float(props.get('lon') or 0)
+            except (TypeError, ValueError):
+                lat = lon = 0.0
+            if lat and lon and math.isfinite(lat) and math.isfinite(lon):
+                if 'weather' in kind:
+                    req = ('/api/weather/forecast', urllib.parse.urlencode({'lat': _js_number(lat), 'lon': _js_number(lon)}))
+                else:
+                    try:
+                        radius = float(props.get('radius_miles') or 25)
+                    except (TypeError, ValueError):
+                        radius = 25.0
+                    radius = max(1.0, min(100.0, radius if math.isfinite(radius) and radius else 25.0))
+                    req = ('/api/traffic/events', urllib.parse.urlencode({'lat': _js_number(lat), 'lon': _js_number(lon), 'radius_miles': _js_number(radius)}))
+                if req not in seen:
+                    seen.add(req)
+                    requests.append(req)
+        for value in node.values():
+            if isinstance(value, (list, dict)):
+                visit(value, depth + 1)
+
+    try:
+        files = sorted(Path(cache_dir).glob('assigned-layout*.json'))[:16]
+    except Exception:
+        files = []
+    for f in files:
+        try:
+            visit(json.loads(_read_real_file(f, 4 * 1024 * 1024)))
+        except Exception:
+            continue
+    return requests[:32]
+
+
+def _warm_live_data_cache_once(cache_dir: Path) -> int:
+    live_url = _live_player_url()
+    if not live_url or not _server_reachable(live_url, LIVE_PROBE_TIMEOUT_SECS):
+        return 0
+    stored = 0
+    for path, query in _live_data_warm_requests(cache_dir):
+        try:
+            live = _proxy_live_data_request(path, query, cache_dir)
+        except Exception:
+            continue
+        if live is not None and live[0] == 200:
+            _store_live_data(cache_dir, path, query, live[1], live[2])
+            stored += 1
+    return stored
+
+
+def _live_data_warm_loop(cache_dir: Path) -> None:
+    time.sleep(15)
+    while True:
+        try:
+            _warm_live_data_cache_once(cache_dir)
+        except Exception:
+            pass
+        time.sleep(LIVE_DATA_WARM_INTERVAL_SECONDS)
 
 
 def _proxy_live_data_request(path: str, query: str, cache_dir: Path):
@@ -6756,6 +6858,7 @@ def main():
     Handler.cache_dir=Path(args.cache_dir)
     _ensure_real_directory(Handler.cache_dir, create=True)
     print(f'Screentra Cast cached player renderer listening on http://{args.host}:{args.port}/ using {Handler.cache_dir}', flush=True)
+    threading.Thread(target=_live_data_warm_loop, args=(Handler.cache_dir,), daemon=True, name='live-data-warm').start()
     ThreadingHTTPServer((args.host,args.port), Handler).serve_forever()
 if __name__=='__main__': main()
 
