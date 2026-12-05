@@ -2128,6 +2128,26 @@ async function init() {
 
   await renderLoop();
   setInterval(renderLoop, 10000);
+  // Offline-first (0.1.12-rc.2): if the server stops answering for about a minute, hand the display back to the
+  // local cached renderer, which keeps showing the last layout, media, fonts and data from the client's own cache
+  // (and returns here by itself once the server is reachable again).  The current frame stays up meanwhile.
+  if (PLAYER_RENDERER_URL) {
+    var serverMisses = 0;
+    setInterval(function() {
+      var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      var timer = ctl ? setTimeout(function() { ctl.abort(); }, 8000) : null;
+      window.fetch('/api/system/liveness?ts=' + Date.now(), { cache: 'no-store', signal: ctl ? ctl.signal : undefined })
+        .then(function(r) { serverMisses = r.status >= 500 ? serverMisses + 1 : 0; })
+        .catch(function() { serverMisses++; })
+        .then(function() {
+          if (timer) clearTimeout(timer);
+          if (serverMisses >= 3) {
+            lg('Server unreachable for ~1 minute; switching to the local cached renderer');
+            window.location.replace(PLAYER_RENDERER_URL);
+          }
+        });
+    }, 20000);
+  }
   // Refresh only weather/calendar template contents. Do not clear the active
   // layer or rebuild the whole layout: a slow external feed must never turn
   // the physical display black.

@@ -1313,7 +1313,7 @@ async function renderWidget(w){const t=normWidgetType(w),p=Object.assign({_widge
 function tickClocks(){const now=new Date();document.querySelectorAll('[data-clock]').forEach(e=>e.textContent=cachedClockText(now,e.getAttribute('data-clock-format')||'HH:mm'));document.querySelectorAll('[data-date]').forEach(e=>e.textContent=cachedDateText(now,e.getAttribute('data-date-format')||'dddd, MMMM D'));tickCountdowns();}
 function applyOrientation(value){const v=String(value||'normal');document.body.dataset.orientation=['normal','flipped','rotated_left','rotated_right'].includes(v)?v:'normal';}
 async function loadLayout(){try{const r=await fetch('/assigned-layout.json?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw new Error('no assigned layout');const txt=await readTextBounded(r,4*1024*1024);try{const c=await fetch('/api/client-config.json?ts='+Date.now(),{cache:'no-store'});if(c.ok)applyOrientation(JSON.parse(await readTextBounded(c,256*1024)).orientation);}catch(_e){}if(txt===currentHash)return;currentHash=txt;const layout=JSON.parse(txt);const layoutId=String(layout.id||layout.layout_id||'');const ws=(layout.widgets||[]).map(w=>Object.assign({_layout_id:layoutId},w)).slice().sort((a,b)=>(a.z||0)-(b.z||0));const rendered=await Promise.all(ws.map(renderWidget));document.getElementById('player').innerHTML=rendered.join('')||'<div class="fallback"><div><strong>Empty Layout</strong></div></div>';tickClocks();initCachedImageWidgets(ws);initCachedVideoWidgets(ws);initCachedCameraWidgets(ws);}catch(e){if(!currentHash)document.getElementById('player').innerHTML='<div class="fallback"><div><strong>Waiting for cached assigned layout</strong><span>'+esc(e.message)+'</span></div></div>';}}
-setInterval(tickClocks,1000);setInterval(loadLayout,5000);setInterval(()=>{currentHash='';loadLayout().catch(()=>{});},15*60*1000);loadLayout();
+setInterval(tickClocks,1000);setInterval(loadLayout,5000);setInterval(()=>{fetch('/api/live-available',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(j=>{if(j&&j.available===true)window.location.replace('/');}).catch(()=>{});},30000);setInterval(()=>{currentHash='';loadLayout().catch(()=>{});},15*60*1000);loadLayout();
 
 // === Cursor auto-hide (3.5s default, configurable via /api/cursor-config.json) ===
 let __cursorIdle = Date.now();
@@ -2108,6 +2108,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_text(200, html, 'text/html; charset=utf-8')
             except FileNotFoundError:
                 return self.send_text(404, 'calibration page not installed', 'text/plain')
+        if path == '/api/live-available':
+            # Offline-first (0.1.12-rc.2): the cached page polls this and goes back to the live player once the
+            # server answers again, so the display catches up on its own after an outage.
+            live_url = _live_player_url()
+            available = bool(ENABLE_LIVE_PLAYER_REDIRECT and live_url
+                             and _heartbeat_has_live_assignment(self.cache_dir)
+                             and _server_reachable(live_url, LIVE_PROBE_TIMEOUT_SECS))
+            return self.send_text(200, json.dumps({'available': available}), 'application/json')
         if path == '/api/status.json':
             # Debug: track JS heartbeat from the kiosk page (UA has
             # 'Chrome' in it). External curls (this script's debugging)
