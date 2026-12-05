@@ -1624,6 +1624,71 @@ def _unwrap_channel_answer(channel: str, body: bytes) -> bytes:
     return json.dumps(payload).encode()
 
 
+LIVE_DATA_CACHE_DIRNAME = 'live-data-cache'
+LIVE_DATA_CACHE_MAX_AGE_SECONDS = 14 * 24 * 3600
+
+
+def _live_data_cache_file(cache_dir: Path, path: str, query: str) -> Path:
+    key = hashlib.sha256(f'{path}?{query or ""}'.encode()).hexdigest()
+    return Path(cache_dir) / LIVE_DATA_CACHE_DIRNAME / f'{key}.json'
+
+
+def _store_live_data(cache_dir: Path, path: str, query: str, content_type: str, body: bytes) -> None:
+    """Offline-first (0.1.12-rc.2): remember the last successful weather/traffic/calendar answer on disk."""
+    try:
+        target = _live_data_cache_file(cache_dir, path, query)
+        if not _ensure_real_directory(target.parent, create=True):
+            return
+        record = {'saved_at': time.time(), 'content_type': content_type, 'body': body.decode('utf-8')}
+        _atomic_write_text(target, json.dumps(record))
+    except Exception:
+        pass
+
+
+def _mark_offline_payload(path: str, body: bytes, saved_at: float) -> bytes:
+    """Tag a cached answer so widgets can show a subtle "last updated" note instead of an error."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return body
+    stamp = _dt.fromtimestamp(saved_at, _tz.utc).isoformat()
+    if isinstance(data, dict):
+        data['offline_cache'] = {'cached': True, 'saved_at': stamp}
+        if path == '/api/weather/forecast':
+            meta = data.get('weather_meta') if isinstance(data.get('weather_meta'), dict) else {}
+            meta = dict(meta, stale=True, stale_reason='Server unreachable; showing last update', last_updated=stamp)
+            data['weather_meta'] = meta
+    return json.dumps(data).encode()
+
+
+def _cached_live_data(cache_dir: Path, path: str, query: str):
+    try:
+        target = _live_data_cache_file(cache_dir, path, query)
+        record = json.loads(_read_real_file(target, MAX_DATA_PROXY_BYTES * 2))
+        saved_at = float(record.get('saved_at') or 0)
+        if time.time() - saved_at > LIVE_DATA_CACHE_MAX_AGE_SECONDS:
+            return None
+        body = str(record.get('body') or '').encode('utf-8')
+        return 200, record.get('content_type') or 'application/json', _mark_offline_payload(path, body, saved_at)
+    except Exception:
+        return None
+
+
+def _proxy_live_data_request_cached(path: str, query: str, cache_dir: Path):
+    """Live answer when the server answers; otherwise the last good answer from disk (offline-first)."""
+    try:
+        live = _proxy_live_data_request(path, query, cache_dir)
+    except Exception:
+        live = None
+    if live is not None and live[0] == 200:
+        _store_live_data(cache_dir, path, query, live[1], live[2])
+        return live
+    if live is not None and live[0] == 400:
+        return live
+    cached = _cached_live_data(cache_dir, path, query)
+    return cached if cached is not None else live
+
+
 def _proxy_live_data_request(path: str, query: str, cache_dir: Path):
     """Proxy safe live data APIs through the local renderer.
 
@@ -1913,7 +1978,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ('/api/weather/forecast', '/api/ics-proxy', '/api/traffic/events'):
             try:
                 query = urllib.parse.urlparse(self.path).query
-                proxied = _proxy_live_data_request(path, query, self.cache_dir)
+                proxied = _proxy_live_data_request_cached(path, query, self.cache_dir)
                 if proxied is None:
                     return self.send_text(503, json.dumps({'error': 'live server unavailable'}), 'application/json')
                 status, content_type, data = proxied
