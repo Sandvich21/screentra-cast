@@ -77,11 +77,21 @@
             return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
         }
 
-        function convertTemp(c, unit) {
-            if (unit === 'F') {
-                return Math.round((c * 9/5) + 32);
-            }
-            return Math.round(c);
+        // NOAA/NWS forecasts (data.source === 'noaa_nws', the only live provider) are already in degrees
+        // Fahrenheit; the built-in sample dataset is in Celsius. Convert from whichever unit the data uses
+        // (rc.1 always assumed Celsius and showed 135°F for a 57°F reading).
+        function dataIsFahrenheit() {
+            const d = state.data || {};
+            if (d.source === 'noaa_nws') return true;
+            const u = String(d.temperature_unit || (d.daily_units && d.daily_units.temperature_2m_max) || '').toUpperCase();
+            return u === 'F' || u === '°F' || u === 'FAHRENHEIT';
+        }
+        function convertTemp(value, unit) {
+            const n = Number(value);
+            if (!Number.isFinite(n)) return '';
+            const srcF = dataIsFahrenheit();
+            if (unit === 'F') return Math.round(srcF ? n : (n * 9 / 5) + 32);
+            return Math.round(srcF ? (n - 32) * 5 / 9 : n);
         }
 
         async function init() {
@@ -101,6 +111,8 @@
             if (!Number.isFinite(state.textOutlineWidth)) state.textOutlineWidth = 0;
             state.location = params.get('location') || '';
             state.unit = (params.get('unit') || 'C').toUpperCase();
+            if (state.unit === 'IMPERIAL' || state.unit === 'US' || state.unit === 'FAHRENHEIT') state.unit = 'F';
+            if (state.unit === 'METRIC' || state.unit === 'CELSIUS') state.unit = 'C';
             state.compact = params.get('compact') === 'true';
             const rhParam = parseFloat(params.get('row_height'));
             state.rowHeight = (Number.isFinite(rhParam) && rhParam > 0) ? rhParam : 8;

@@ -625,6 +625,11 @@ pub struct UpdateManifest {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub addon_seed_sha256: String,
 
+    /// 0.1.12-rc.2: add-on helper executables (`screentra-addon-host`, `screentra-addon-launch`) carried in
+    /// `helpers/`, name -> SHA256.  Covered by the manifest signature; installed next to the server binary.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub helpers: std::collections::BTreeMap<String, String>,
+
     /// Detected runtime dependencies. The importer checks these are present
     /// before swapping the binary.
     pub runtime_dependencies: RuntimeDeps,
@@ -883,6 +888,79 @@ pub const ADDON_SEED_DIR: &str = "addon-seed";
 /// Release builds point this at the directory of signed `.scpkg` files to put into the bundle.
 pub const ENV_ADDON_SEED_EXPORT_DIR: &str = "SCREENTRA_CAST_ADDON_SEED_EXPORT_DIR";
 const MAX_ADDON_SEED_FILES: usize = 64;
+/// Bundle directory holding the add-on helper executables.
+pub const HELPERS_DIR: &str = "helpers";
+/// Release builds point this at the directory holding the built helper executables.
+pub const ENV_ADDON_HELPERS_EXPORT_DIR: &str = "SCREENTRA_CAST_ADDON_HELPERS_EXPORT_DIR";
+/// The only helper names a bundle may carry (the server looks for them next to its own binary).
+pub const BUNDLE_HELPER_NAMES: [&str; 2] = [
+    crate::addon_runtime::provider::HELPER_NAME,
+    crate::addon_runtime::service::LAUNCH_NAME,
+];
+
+/// Copy the known helper executables of `src` into `dst` and return name -> SHA256.  The provider helper is
+/// required (a release that asked for helpers must not ship without it); the launcher is optional.
+fn stage_addon_helpers(src: &Path, dst: &Path) -> Result<std::collections::BTreeMap<String, String>, String> {
+    fs::create_dir_all(dst).map_err(|e| format!("create helper staging dir: {e}"))?;
+    let mut out = std::collections::BTreeMap::new();
+    for name in BUNDLE_HELPER_NAMES {
+        let path = src.join(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_file() => {
+                fs::copy(&path, dst.join(name)).map_err(|e| format!("copy helper {name}: {e}"))?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(dst.join(name), fs::Permissions::from_mode(0o755));
+                }
+                out.insert(name.to_string(), sha256_of_file(&dst.join(name))?);
+            }
+            Ok(_) => return Err(format!("helper {} is not a regular file", path.display())),
+            Err(_) if name == crate::addon_runtime::service::LAUNCH_NAME => {}
+            Err(e) => return Err(format!("helper {} missing: {e}", path.display())),
+        }
+    }
+    Ok(out)
+}
+
+/// Verify the bundle's helpers against the signed manifest (only known names, exact SHA256).
+fn verify_bundle_helpers(extracted: &Path, manifest: &UpdateManifest) -> Result<(), String> {
+    for (name, want) in &manifest.helpers {
+        if !BUNDLE_HELPER_NAMES.contains(&name.as_str()) {
+            return Err(format!("bundle lists unknown helper `{name}`"));
+        }
+        let path = extracted.join(HELPERS_DIR).join(name);
+        let meta = fs::symlink_metadata(&path).map_err(|e| format!("bundle helper {name}: {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("bundle helper {name} is not a regular file"));
+        }
+        let got = sha256_of_file(&path)?;
+        if &got != want {
+            return Err(format!("helper {name} SHA256 mismatch: expected {want}, got {got}"));
+        }
+    }
+    Ok(())
+}
+
+/// Install the verified helpers next to the server binary (copy to a temp name, chmod 0755, rename).
+fn install_bundle_helpers(extracted: &Path, manifest: &UpdateManifest, bin_dir: &Path) -> Result<(), String> {
+    for name in manifest.helpers.keys() {
+        let src = extracted.join(HELPERS_DIR).join(name);
+        let dst = bin_dir.join(name);
+        let tmp = bin_dir.join(format!(".{name}.new.{}", Uuid::new_v4()));
+        fs::copy(&src, &tmp).map_err(|e| format!("stage helper {name}: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755));
+        }
+        if let Err(e) = fs::rename(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("install helper {name}: {e}"));
+        }
+    }
+    Ok(())
+}
 const MAX_ADDON_SEED_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Copy the `*.scpkg` files (regular files only, nothing else) of `src` into `dst`.  An empty or missing source
@@ -990,6 +1068,18 @@ pub fn export_update_bundle(dest: &Path) -> Result<UpdateManifest, String> {
     };
     let addon_seed_sha256 = if has_addon_seed { sha256_of_directory(&seed_dst)? } else { String::new() };
 
+    // 3c. Add-on helper executables (release builds: SCREENTRA_CAST_ADDON_HELPERS_EXPORT_DIR).
+    let helpers = match std::env::var_os(ENV_ADDON_HELPERS_EXPORT_DIR) {
+        Some(dir) => match stage_addon_helpers(Path::new(&dir), &stage.join(HELPERS_DIR)) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&stage);
+                return Err(e);
+            }
+        },
+        None => std::collections::BTreeMap::new(),
+    };
+
     // 4. Build the manifest
     let binary_sha256 = sha256_of_file(&exe)?;
     let binary_size = file_size(&exe)?;
@@ -1010,6 +1100,7 @@ pub fn export_update_bundle(dest: &Path) -> Result<UpdateManifest, String> {
         has_changelog,
         has_addon_seed,
         addon_seed_sha256,
+        helpers,
         runtime_dependencies,
         exported_at: Utc::now().to_rfc3339(),
     };
@@ -1316,6 +1407,11 @@ pub fn import_update_bundle(src: &Path, force_skip_rollback: bool) -> Result<Upd
         }
     }
 
+    if let Err(e) = verify_bundle_helpers(&extracted, &manifest) {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(e);
+    }
+
     // 4. Verify binary SHA256
     let new_binary = extracted.join("signage");
     if !new_binary.exists() {
@@ -1474,6 +1570,16 @@ pub fn import_update_bundle(src: &Path, force_skip_rollback: bool) -> Result<Upd
     if manifest.has_addon_seed {
         if let Err(e) = install_addon_seed(&extracted.join(ADDON_SEED_DIR), Path::new(&install_dir), ts) {
             log::warn!("update applied but the add-on seed packages were not installed: {e}");
+        }
+    }
+
+    // 9c. Add-on helper executables (verified above against the signed manifest) go next to the binary, where
+    // the provider supervisor and the service launcher look for them.  Not fatal for the same reason as 9b.
+    if !manifest.helpers.is_empty() {
+        if let Some(bin_dir) = exe.parent() {
+            if let Err(e) = install_bundle_helpers(&extracted, &manifest, bin_dir) {
+                log::warn!("update applied but the add-on helpers were not installed: {e}");
+            }
         }
     }
 
@@ -2276,9 +2382,39 @@ mod update_swap_tests {
             has_changelog: false,
             has_addon_seed: true,
             addon_seed_sha256: "ab".into(),
+            helpers: Default::default(),
             runtime_dependencies: RuntimeDeps::default(),
             exported_at: String::new(),
         }
+    }
+
+    #[test]
+    fn addon_helpers_are_staged_verified_and_installed_next_to_the_binary() {
+        let root = std::env::temp_dir().join(format!("helper-stage-{}", Uuid::new_v4()));
+        let src = root.join("src");
+        fs::create_dir_all(&src).unwrap();
+        // The provider helper is required.
+        assert!(stage_addon_helpers(&src, &root.join("empty")).is_err());
+        fs::write(src.join("screentra-addon-host"), b"host-bin").unwrap();
+        fs::write(src.join("other-tool"), b"ignored").unwrap();
+        let extracted = root.join("bundle");
+        let helpers = stage_addon_helpers(&src, &extracted.join(HELPERS_DIR)).unwrap();
+        assert_eq!(helpers.keys().cloned().collect::<Vec<_>>(), vec!["screentra-addon-host".to_string()]);
+        assert!(!extracted.join(HELPERS_DIR).join("other-tool").exists());
+        let mut m = sample_manifest_for_seed_test();
+        m.helpers = helpers;
+        verify_bundle_helpers(&extracted, &m).unwrap();
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        install_bundle_helpers(&extracted, &m, &bin).unwrap();
+        assert_eq!(fs::read(bin.join("screentra-addon-host")).unwrap(), b"host-bin");
+        // Tampered contents and unknown names are refused.
+        fs::write(extracted.join(HELPERS_DIR).join("screentra-addon-host"), b"evil").unwrap();
+        assert!(verify_bundle_helpers(&extracted, &m).is_err());
+        let mut m2 = sample_manifest_for_seed_test();
+        m2.helpers.insert("sh".into(), "00".into());
+        assert!(verify_bundle_helpers(&extracted, &m2).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2415,6 +2551,7 @@ mod update_swap_tests {
             has_changelog: false,
             has_addon_seed: false,
             addon_seed_sha256: String::new(),
+            helpers: Default::default(),
             runtime_dependencies: RuntimeDeps::default(),
             exported_at: chrono::Utc::now().to_rfc3339(),
         };

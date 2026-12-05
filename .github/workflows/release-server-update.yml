@@ -43,6 +43,13 @@ jobs:
           SIGNAGE_BUILD_TIME: ${{ github.event.release.published_at }}
         run: cargo build --release
 
+      - name: Build add-on helpers
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path addon-host/Cargo.toml
+          mkdir -p "$RUNNER_TEMP/addon-helpers"
+          cp addon-host/target/release/screentra-addon-host addon-host/target/release/screentra-addon-launch "$RUNNER_TEMP/addon-helpers/"
+
       - name: Provision signing key
         env:
           SERVER_UPDATE_SIGNING_KEY: ${{ secrets.SCREENTRA_CAST_SERVER_UPDATE_SIGNING_KEY }}
@@ -72,6 +79,7 @@ jobs:
       - name: Build and verify signed update bundle
         env:
           SCREENTRA_CAST_ADDON_SEED_EXPORT_DIR: ${{ runner.temp }}/addon-seed
+          SCREENTRA_CAST_ADDON_HELPERS_EXPORT_DIR: ${{ runner.temp }}/addon-helpers
           SCREENTRA_CAST_UPDATE_SIGNING_KEY: ${{ runner.temp }}/server-update-signing.key
           SIGNAGE_GIT_COMMIT: ${{ github.sha }}
           SIGNAGE_BUILD_TIME: ${{ github.event.release.published_at }}
@@ -95,6 +103,10 @@ jobs:
           test -d "$BUNDLE_ROOT/addon-seed"
           python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m.get("has_addon_seed") is True and len(m.get("addon_seed_sha256", "")) == 64, "manifest does not record the add-on seed"' "$BUNDLE_ROOT/manifest.json"
           bash tools/pack-first-party-addons.sh verify target/release/screentra-addon "$BUNDLE_ROOT/addon-seed"
+          # ...and the add-on helpers, recorded with their SHA256 in the signed manifest.
+          test -x "$BUNDLE_ROOT/helpers/screentra-addon-host"
+          test -x "$BUNDLE_ROOT/helpers/screentra-addon-launch"
+          python3 -c 'import json,sys,hashlib,os; m=json.load(open(sys.argv[1])); h=m.get("helpers") or {}; assert set(h)=={"screentra-addon-host","screentra-addon-launch"}, h; [ (_ for _ in ()).throw(SystemExit("helper sha mismatch: "+n)) for n,v in h.items() if hashlib.sha256(open(os.path.join(sys.argv[2],n),"rb").read()).hexdigest()!=v ]' "$BUNDLE_ROOT/manifest.json" "$BUNDLE_ROOT/helpers"
           sha256sum "$RUNNER_TEMP/screentra-cast-server-update.tar.gz"
 
       - name: Provision client signing key
