@@ -1628,8 +1628,19 @@ LIVE_DATA_CACHE_DIRNAME = 'live-data-cache'
 LIVE_DATA_CACHE_MAX_AGE_SECONDS = 14 * 24 * 3600
 
 
+def _live_data_cache_key(path: str, query: str) -> str:
+    """Weather/traffic answers are keyed on the canonical channel query, so the warm-up thread and the
+    cached page share an entry even when they format the coordinates differently."""
+    if path in _LEGACY_ADDON_CHANNELS:
+        try:
+            return f'{path}?{_legacy_channel_query(path, query)}'
+        except Exception:
+            pass
+    return f'{path}?{query or ""}'
+
+
 def _live_data_cache_file(cache_dir: Path, path: str, query: str) -> Path:
-    key = hashlib.sha256(f'{path}?{query or ""}'.encode()).hexdigest()
+    key = hashlib.sha256(_live_data_cache_key(path, query).encode()).hexdigest()
     return Path(cache_dir) / LIVE_DATA_CACHE_DIRNAME / f'{key}.json'
 
 
@@ -1687,6 +1698,93 @@ def _proxy_live_data_request_cached(path: str, query: str, cache_dir: Path):
         return live
     cached = _cached_live_data(cache_dir, path, query)
     return cached if cached is not None else live
+
+
+LIVE_DATA_WARM_INTERVAL_SECONDS = 300
+
+
+def _js_number(value) -> str:
+    v = float(value)
+    return str(int(v)) if v.is_integer() and abs(v) < 1e15 else repr(v)
+
+
+def _live_data_warm_requests(cache_dir: Path) -> list:
+    """The weather/traffic requests the cached page would make for the layouts assigned to this client.
+
+    While the server is up the kiosk shows the live player straight from the server, so the renderer never
+    sees those requests; warming them here means the cached page has data the moment the server goes away."""
+    requests = []
+    seen = set()
+
+    def visit(node, depth=0):
+        if depth > 8:
+            return
+        if isinstance(node, list):
+            for item in node[:500]:
+                visit(item, depth + 1)
+            return
+        if not isinstance(node, dict):
+            return
+        kind = str(node.get('widget_type') or node.get('type') or '').lower()
+        props = node.get('props') if isinstance(node.get('props'), dict) else None
+        if props is not None and ('weather' in kind or 'traffic' in kind):
+            try:
+                lat, lon = float(props.get('lat') or 0), float(props.get('lon') or 0)
+            except (TypeError, ValueError):
+                lat = lon = 0.0
+            if lat and lon and math.isfinite(lat) and math.isfinite(lon):
+                if 'weather' in kind:
+                    req = ('/api/weather/forecast', urllib.parse.urlencode({'lat': _js_number(lat), 'lon': _js_number(lon)}))
+                else:
+                    try:
+                        radius = float(props.get('radius_miles') or 25)
+                    except (TypeError, ValueError):
+                        radius = 25.0
+                    radius = max(1.0, min(100.0, radius if math.isfinite(radius) and radius else 25.0))
+                    req = ('/api/traffic/events', urllib.parse.urlencode({'lat': _js_number(lat), 'lon': _js_number(lon), 'radius_miles': _js_number(radius)}))
+                if req not in seen:
+                    seen.add(req)
+                    requests.append(req)
+        for value in node.values():
+            if isinstance(value, (list, dict)):
+                visit(value, depth + 1)
+
+    try:
+        files = sorted(Path(cache_dir).glob('assigned-layout*.json'))[:16]
+    except Exception:
+        files = []
+    for f in files:
+        try:
+            visit(json.loads(_read_real_file(f, 4 * 1024 * 1024)))
+        except Exception:
+            continue
+    return requests[:32]
+
+
+def _warm_live_data_cache_once(cache_dir: Path) -> int:
+    live_url = _live_player_url()
+    if not live_url or not _server_reachable(live_url, LIVE_PROBE_TIMEOUT_SECS):
+        return 0
+    stored = 0
+    for path, query in _live_data_warm_requests(cache_dir):
+        try:
+            live = _proxy_live_data_request(path, query, cache_dir)
+        except Exception:
+            continue
+        if live is not None and live[0] == 200:
+            _store_live_data(cache_dir, path, query, live[1], live[2])
+            stored += 1
+    return stored
+
+
+def _live_data_warm_loop(cache_dir: Path) -> None:
+    time.sleep(15)
+    while True:
+        try:
+            _warm_live_data_cache_once(cache_dir)
+        except Exception:
+            pass
+        time.sleep(LIVE_DATA_WARM_INTERVAL_SECONDS)
 
 
 def _proxy_live_data_request(path: str, query: str, cache_dir: Path):
@@ -2291,5 +2389,6 @@ def main():
     Handler.cache_dir=Path(args.cache_dir)
     _ensure_real_directory(Handler.cache_dir, create=True)
     print(f'Screentra Cast cached player renderer listening on http://{args.host}:{args.port}/ using {Handler.cache_dir}', flush=True)
+    threading.Thread(target=_live_data_warm_loop, args=(Handler.cache_dir,), daemon=True, name='live-data-warm').start()
     ThreadingHTTPServer((args.host,args.port), Handler).serve_forever()
 if __name__=='__main__': main()

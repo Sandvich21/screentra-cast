@@ -38,6 +38,31 @@ class OfflineLiveDataCacheTests(unittest.TestCase):
             with mock.patch.object(renderer, '_proxy_live_data_request', return_value=bad):
                 self.assertEqual(renderer._proxy_live_data_request_cached('/api/traffic/events', 'lat=1', cache), bad)
 
+    def test_warm_up_fills_the_cache_the_cached_page_reads(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            layout = {'widgets': [
+                {'widget_type': 'weather', 'props': {'lat': 40.4406, 'lon': -79.9959}},
+                {'widget_type': 'traffic', 'props': {'lat': 40.4406, 'lon': -79.9959, 'radius_miles': 25}},
+                {'widget_type': 'clock', 'props': {}},
+            ]}
+            (cache / 'assigned-layout-display-0.json').write_text(json.dumps(layout))
+            reqs = renderer._live_data_warm_requests(cache)
+            self.assertEqual(reqs, [
+                ('/api/weather/forecast', 'lat=40.4406&lon=-79.9959'),
+                ('/api/traffic/events', 'lat=40.4406&lon=-79.9959&radius_miles=25'),
+            ])
+            good = (200, 'application/json', json.dumps({'weather_meta': {}, 'events': []}).encode())
+            with mock.patch.object(renderer, '_live_player_url', return_value='https://srv'), \
+                    mock.patch.object(renderer, '_server_reachable', return_value=True), \
+                    mock.patch.object(renderer, '_proxy_live_data_request', return_value=good):
+                self.assertEqual(renderer._warm_live_data_cache_once(cache), 2)
+            # The cached page formats the query its own way (JS numbers); it still hits the warmed entry.
+            with mock.patch.object(renderer, '_proxy_live_data_request', side_effect=OSError('server down')):
+                status, _, body = renderer._proxy_live_data_request_cached('/api/traffic/events', 'lat=40.4406&lon=-79.9959&radius_miles=25.0', cache)
+            self.assertEqual(status, 200)
+            self.assertTrue(json.loads(body)['offline_cache']['cached'])
+
     def test_expired_cache_is_ignored(self):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp)
