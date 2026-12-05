@@ -1704,7 +1704,7 @@ def _proxy_live_data_request_cached(path: str, query: str, cache_dir: Path):
     return cached if cached is not None else live
 
 
-LIVE_DATA_WARM_INTERVAL_SECONDS = 300
+LIVE_DATA_WARM_INTERVAL_SECONDS = 60
 
 
 def _js_number(value) -> str:
