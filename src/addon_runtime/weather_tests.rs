@@ -192,7 +192,13 @@ impl WX {
 fn the_bundled_manifest_parses_and_declares_only_what_weather_needs() {
     let m = weather_manifest();
     assert_eq!(m.id, WEATHER);
-    assert_eq!(m.version, SERVER, "the bundled add-on is pinned to the core release");
+    // Pinned to the core release line: a packaging-only fix (0.1.12-rc.2: the classic widget's unit fix) bumps the
+    // add-on's patch version past the core's, because an installed version can never be replaced by different
+    // contents under the same version number.  It must stay on the core's major.minor and accept this core.
+    let v = crate::addon_pkg::semver::Version::parse(&m.version).unwrap();
+    let core = crate::addon_pkg::semver::Version::parse(SERVER).unwrap();
+    assert!(v >= core && v.major == core.major && v.minor == core.minor, "the bundled add-on follows the core release line");
+    assert!(crate::addon_pkg::semver::Version::parse(m.compat.min_server_version.as_deref().unwrap()).unwrap() <= core);
     let channels = crate::addon_pkg::channels::parse_channels(&m.capabilities).unwrap();
     let mut hosts: Vec<String> = channels
         .iter()
