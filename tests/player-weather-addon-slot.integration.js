@@ -26,7 +26,9 @@ vm.runInContext(source.slice(start, end) + '\nthis.slots = ripleyAddonSlots;', c
 const slots = ctx.slots;
 
 const props = slots.props({ lat: 40, lon: -75, template: '3day', _weather_data: { stale: 1 }, template_elements: [{ type: 'text' }] }, 'weather');
-assert.deepStrictEqual(Object.keys(props).sort(), ['_fonts', '_widget_type', 'lat', 'lon', 'template', 'template_elements']);
+// 0.1.12-rc.2: frames get only the fonts their props name, as data: URLs prepared by the player page (a sandboxed
+// frame cannot fetch /uploads/fonts itself); a widget without font_family gets none.
+assert.deepStrictEqual(Object.keys(props).sort(), ['_widget_type', 'lat', 'lon', 'template', 'template_elements']);
 // Zero-copy migration: a weather widget's stored configuration (layout/preset props, custom icon map) reaches the
 // add-on frame unchanged; only the core's private runtime keys (_weather*) are dropped.
 const stored = { location: 'Norman, OK', lat: '35.1234', lon: '-97.4321', units: 'fahrenheit', template: 'standard', days: '5',

@@ -407,9 +407,25 @@
           var q = Object.keys(params).map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]); }).join('&');
           // `options.public` (Phase 3): players without a session read a first-party add-on's public channels.
           var url = '/api/addons/' + encodeURIComponent(descriptor.id) + (options.public ? '/public/' : '/data/') + encodeURIComponent(channel) + (q ? '?' + q : '');
+          // 0.1.12-rc.2 offline-first: remember the last good answer per channel+params in the host page's storage
+          // and, while the server is unreachable, answer with it marked stale (with its time) instead of an error.
+          var cacheKey = 'screentra-addon-data:' + descriptor.id + ':' + channel + '?' + q;
+          function ls() { try { return win.localStorage || null; } catch (e) { return null; } }
           return fetchJson(url).then(function (res) {
-            if (res.status >= 200 && res.status < 300 && res.json) return res.json;
+            if (res.status >= 200 && res.status < 300 && res.json) {
+              try {
+                var text = JSON.stringify({ payload: res.json.payload, at: res.json.at || new Date().toISOString(), saved: Date.now() });
+                var st = ls(); if (st && text.length <= 512 * 1024) st.setItem(cacheKey, text);
+              } catch (e) { /* storage full: keep going live-only */ }
+              return res.json;
+            }
             var e = new Error('gateway'); e.status = res.status; e.code = res.json && res.json.error; throw e;
+          }).catch(function (err) {
+            var offline = !err || !err.status || err.status === 502 || err.status === 504;
+            var cached = null;
+            if (offline) { try { var st = ls(); cached = st && JSON.parse(st.getItem(cacheKey) || 'null'); } catch (e) { cached = null; } }
+            if (cached && cached.payload !== undefined) return { payload: cached.payload, stale: true, offline: true, at: String(cached.at || '') };
+            throw err;
           });
         },
         onLog: function (level, msg) { emit('log', { level: level, msg: msg }); },

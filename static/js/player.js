@@ -185,7 +185,8 @@ function injectInstalledFonts(fonts) {
   if (!Array.isArray(fonts) || !fonts.length) return;
   // Add-on frames (Phase 3) get the same list so their text uses the installed fonts.
   if (typeof window !== 'undefined') window.__ripleyInstalledFonts = fonts.slice(0, 200);
-  var seen = {};
+  var seen = (typeof window !== 'undefined' && window.__ripleyInjectedFontKeys) || {};
+  if (typeof window !== 'undefined') window.__ripleyInjectedFontKeys = seen;
   for (var i = 0; i < fonts.length; i++) {
     var f = fonts[i];
     if (!f || !f.family || !f.weight || !f.url) continue;
@@ -199,6 +200,35 @@ function injectInstalledFonts(fonts) {
     style.textContent = css;
     document.head.appendChild(style);
   }
+}
+// 0.1.12-rc.2: add-on widget frames are sandboxed (null origin, CSP font-src 'self' data:), so they cannot load
+// /uploads/fonts/*.woff2 themselves.  The host page reads the installed fonts once and hands frames the ones
+// their props name as data: URLs (bounded), which the frame's existing @font-face injection uses unchanged.
+var ripleyAddonFontData = Object.create(null);
+var RIPLEY_ADDON_FONT_MAX_BYTES = 2 * 1024 * 1024;
+function ripleyPrepareAddonFonts(fonts) {
+  if (!Array.isArray(fonts) || typeof FileReader === 'undefined') return Promise.resolve();
+  return Promise.all(fonts.slice(0, 200).map(function(f) {
+    if (!f || !f.url || !f.family || ripleyAddonFontData[f.url] || !/^\/uploads\/fonts\/[A-Za-z0-9_-]+\.woff2$/.test(String(f.url))) return null;
+    if (Number(f.size_bytes) > RIPLEY_ADDON_FONT_MAX_BYTES) return null;
+    return window.fetch(f.url, { cache: 'force-cache' }).then(function(r) { return r.ok ? r.blob() : null; }).then(function(b) {
+      if (!b || b.size > RIPLEY_ADDON_FONT_MAX_BYTES) return;
+      return new Promise(function(resolve) {
+        var rd = new FileReader();
+        rd.onload = function() { if (typeof rd.result === 'string') ripleyAddonFontData[f.url] = rd.result.replace(/^data:[^;,]*/, 'data:font/woff2'); resolve(); };
+        rd.onerror = function() { resolve(); };
+        rd.readAsDataURL(b);
+      });
+    }).catch(function() {});
+  }));
+}
+function ripleyAddonFontsFor(p) {
+  var all = (typeof window !== 'undefined' && Array.isArray(window.__ripleyInstalledFonts)) ? window.__ripleyInstalledFonts : [];
+  var wanted = String((p && (p.font_family || p.fontFamily)) || '').toLowerCase();
+  if (!wanted) return [];
+  return all.filter(function(f) {
+    return f && f.family && wanted.indexOf(String(f.family).toLowerCase()) >= 0 && ripleyAddonFontData[f.url];
+  }).slice(0, 8).map(function(f) { return { family: f.family, weight: f.weight, url: ripleyAddonFontData[f.url] }; });
 }
 function ripleyShapeClipPath(mode) {
   var m = mode || 'rounded';
@@ -792,7 +822,8 @@ var ripleyAddonSlots = (function() {
     var out = { _widget_type: type };
     // Data the core used to attach (_weather*, _traffic_data*) is the frame's own business now.
     Object.keys(p || {}).forEach(function(k) { if (k.indexOf('_weather') !== 0 && k.indexOf('_traffic_data') !== 0) out[k] = p[k]; });
-    if (typeof window !== 'undefined' && Array.isArray(window.__ripleyInstalledFonts)) out._fonts = window.__ripleyInstalledFonts;
+    var addonFonts = typeof ripleyAddonFontsFor === 'function' ? ripleyAddonFontsFor(p) : [];
+    if (addonFonts.length) out._fonts = addonFonts;
     return out;
   }
   function slotHTML(addonId, componentId, p) {
@@ -1555,8 +1586,17 @@ async function init() {
     if (fontsResp.ok) {
       var fontsList = await readPlayerJsonBounded(fontsResp);
       injectInstalledFonts(fontsList);
+      await ripleyPrepareAddonFonts(fontsList);
     }
   } catch (_fe) { /* ignore — fonts are optional */ }
+  // 0.1.12-rc.2: pick up fonts installed while the player runs (new families only; no reload needed).
+  setInterval(function() {
+    playerFetch('/api/fonts/installed').then(function(r) { return r.ok ? readPlayerJsonBounded(r) : null; }).then(function(list) {
+      if (!Array.isArray(list)) return;
+      injectInstalledFonts(list);
+      return ripleyPrepareAddonFonts(list);
+    }).catch(function() {});
+  }, 120000);
 
   // Prefer fetching THIS client's displays (DP-2/DP-4 etc. on the player box
   // rather than the server's own outputs). Fall back to /api/displays when

@@ -161,7 +161,12 @@
                 const result = await window.ScreentraWidget.getData('forecast', { lat: state.lat.toFixed(4), lon: state.lon.toFixed(4) });
                 const data = result && result.payload;
                 if (!data || !data.daily) throw new Error('weather payload is missing');
-                if (result.stale && data.weather_meta) {
+                if (result.offline) {
+                    // The host answered from the display's own cache because the server is unreachable.
+                    let when = '';
+                    try { when = result.at ? new Date(result.at).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }) : ''; } catch (e) { when = ''; }
+                    data.weather_meta = Object.assign({}, data.weather_meta || {}, { stale: true, stale_reason: 'Offline' + (when ? ' · last updated ' + when : '') });
+                } else if (result.stale && data.weather_meta) {
                     data.weather_meta = Object.assign({}, data.weather_meta, { stale: true, stale_reason: 'NOAA/NWS provider unavailable; showing cached weather' });
                 }
                 state.data = data;
