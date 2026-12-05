@@ -5,8 +5,16 @@ SERVER_URL="${SCREENTRA_SERVER_URL:-${RIPLEY_SERVER_URL:-}}"
 DISCOVERED_CA_B64=""
 DISCOVERED_SERVER_NAME=""
 INSTALL_DIR="${SCREENTRA_CLIENT_DIR:-/home/${SCREENTRA_BOARD_USER:-board}/.local/share/screentra-client}"
-BIN_DIR="$HOME/.local/bin"
-SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
+# 0.1.12-rc.2: helper links and user units belong to the player account, never /root/.local (the installer
+# usually runs as root through sudo).
+PLAYER_HOME="/home/${SCREENTRA_BOARD_USER:-board}"
+if [ "$(id -u)" = "0" ]; then
+    BIN_DIR="$PLAYER_HOME/.local/bin"
+    SYSTEMD_USER_DIR="$PLAYER_HOME/.config/systemd/user"
+else
+    BIN_DIR="$HOME/.local/bin"
+    SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
+fi
 CLIENT_ID_FILE="$INSTALL_DIR/client-id"
 HEARTBEAT="$INSTALL_DIR/screentra-client-heartbeat.py"
 RENDERER="$INSTALL_DIR/screentra-client-renderer.py"
@@ -367,11 +375,62 @@ install_client_update_public_key() {
         else
             echo "Verified existing pinned client-update public key at $target."
         fi
+    elif [ ! -s "$target" ] && [ -n "${SERVER_URL:-}" ] && [ -s "${RIPLEY_CA_CERT:-}" ]; then
+        # First install without a bundled key: fetch the server's published key over TLS pinned to the server CA
+        # the operator supplied (the same trust channel the installer itself came through), then pin it.
+        local fetched
+        fetched="$(mktemp)"
+        if curl --fail --silent --show-error --max-time 20 --proto '=https' --tlsv1.2 --cacert "$RIPLEY_CA_CERT" \
+                -o "$fetched" "$SERVER_URL/install/screentra-cast-client-update.pub" \
+            && grep -q 'BEGIN PUBLIC KEY' "$fetched" \
+            && openssl pkey -pubin -in "$fetched" -noout >/dev/null 2>&1; then
+            run_privileged install -D -o root -g root -m 0644 "$fetched" "$target"
+            echo "Installed client-update public key from $SERVER_URL (verified over the server CA) at $target."
+        else
+            echo "WARNING: could not fetch the client-update public key from the server; client self-updates will remain disabled." >&2
+        fi
+        rm -f "$fetched"
     elif [ ! -s "$target" ]; then
         echo "WARNING: client-update public key is missing; client self-updates will remain disabled." >&2
     fi
 }
 
+
+install_kiosk_control_units() {
+    # 0.1.12-rc.2: the player services run with NoNewPrivileges, so `sudo systemctl restart` cannot work from
+    # them.  They drop a request file instead; this root path unit restarts only screentra-cast-kiosk@0-7.
+    local board_user="${SCREENTRA_BOARD_USER:-board}"
+    printf 'd /run/screentra-cast/control 0770 root %s -\n' "$board_user" | run_privileged tee /etc/tmpfiles.d/screentra-cast-control.conf >/dev/null
+    run_privileged systemd-tmpfiles --create /etc/tmpfiles.d/screentra-cast-control.conf || true
+    run_privileged tee /usr/local/libexec/screentra-cast-kiosk-control >/dev/null <<'EOF_CONTROL'
+#!/bin/sh
+# Handle kiosk restart requests dropped by the player account (allowlisted: restart-kiosk@0..7).
+for f in /run/screentra-cast/control/restart-kiosk@*; do
+    [ -e "$f" ] || continue
+    name="${f##*/}"; idx="${name#restart-kiosk@}"
+    rm -f -- "$f"
+    case "$idx" in [0-7]) systemctl restart "screentra-cast-kiosk@$idx.service" ;; esac
+done
+EOF_CONTROL
+    run_privileged chmod 0755 /usr/local/libexec/screentra-cast-kiosk-control
+    run_privileged tee /etc/systemd/system/screentra-cast-kiosk-control.service >/dev/null <<'EOF_CONTROL'
+[Unit]
+Description=Screentra Cast kiosk restart requests
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/screentra-cast-kiosk-control
+EOF_CONTROL
+    run_privileged tee /etc/systemd/system/screentra-cast-kiosk-control.path >/dev/null <<'EOF_CONTROL'
+[Unit]
+Description=Watch for Screentra Cast kiosk restart requests
+[Path]
+PathExistsGlob=/run/screentra-cast/control/restart-kiosk@*
+[Install]
+WantedBy=multi-user.target
+EOF_CONTROL
+    run_privileged systemctl daemon-reload
+    run_privileged systemctl enable --now screentra-cast-kiosk-control.path || echo "WARNING: kiosk control path unit could not be enabled." >&2
+}
 
 install_screentra_cast_service() {
     echo "Installing screentra-cast-kiosk@.service..."
@@ -651,11 +710,24 @@ create_board_user() {
     run_privileged gpasswd -d "$board_user" sudo 2>/dev/null || true
     # Grant only the device-control commands used by the actor. Do not add the
     # player account to sudo or grant unrestricted NOPASSWD access.
-    run_privileged tee /etc/sudoers.d/"$board_user" > /dev/null << 'SUDOERS'
-Cmnd_Alias SCREENTRA_DEVICE_CONTROL = /usr/bin/ddcutil, /usr/bin/cec-client, /usr/bin/systemctl start screentra-cast-kiosk@*.service, /usr/bin/systemctl stop screentra-cast-kiosk@*.service, /usr/bin/systemctl restart screentra-cast-kiosk@*.service, /usr/bin/systemctl try-restart screentra-cast-kiosk@*.service, /usr/bin/systemctl disable --now screentra-cast-kiosk@*.service, /usr/bin/systemctl reboot, /usr/sbin/reboot
-board ALL=(root) NOPASSWD: SCREENTRA_DEVICE_CONTROL
-SUDOERS
+    # sudo-rs (Ubuntu 26.04's default sudo) rejects wildcards in command arguments, so the kiosk units are
+    # enumerated (displays 0-7) instead of `screentra-cast-kiosk@*.service`.
+    local kiosk_cmds="" idx action
+    for idx in 0 1 2 3 4 5 6 7; do
+        for action in start stop restart try-restart "disable --now" is-active; do
+            kiosk_cmds="$kiosk_cmds, /usr/bin/systemctl $action screentra-cast-kiosk@$idx.service"
+        done
+    done
+    printf 'Cmnd_Alias SCREENTRA_DEVICE_CONTROL = /usr/bin/ddcutil, /usr/bin/cec-client%s, /usr/bin/systemctl reboot, /usr/sbin/reboot\n%s ALL=(root) NOPASSWD: SCREENTRA_DEVICE_CONTROL\n' \
+        "$kiosk_cmds" "$board_user" | run_privileged tee /etc/sudoers.d/"$board_user" > /dev/null
     run_privileged chmod 0440 /etc/sudoers.d/"$board_user" 2>/dev/null || true
+    if command -v visudo >/dev/null 2>&1 && ! run_privileged visudo -cf /etc/sudoers.d/"$board_user" >/dev/null 2>&1; then
+        echo "WARNING: sudo rejected /etc/sudoers.d/$board_user; device control falls back to the kiosk control units." >&2
+    fi
+    # Chrome and the user services need these to belong to the player account (a root-owned ~/.config crashed
+    # the browser on Ubuntu 26.04).
+    run_privileged install -d -o "$board_user" -g "$board_user" -m 0755 "$board_home/.config" "$board_home/.local" "$board_home/.local/share" "$board_home/.local/state"
+    run_privileged chown "$board_user:$board_user" "$board_home/.config" "$board_home/.local"
     run_privileged chown -R "$board_user:$board_user" "$INSTALL_DIR"
     echo "[board] board user ready at $board_home"
 }
@@ -728,7 +800,9 @@ required_packages() {
             # python3, sudo, curl, wget, openssl, ca-certificates, dbus, logind
             # display:  (only supported kiosk compositor) + sway (for wlr-randr)
             # browser: chromium
-            echo "python3 python3-venv sudo curl wget openssl ca-certificates dbus libnss3-tools  sway wlrctl seatd chromium ddcutil cec-utils ffmpeg firmware-amd-graphics mesa-va-drivers vainfo"
+            # 0.1.12-rc.2: the browser (chromium / chromium-browser / google-chrome) is detected separately and
+            # distro-specific extras (firmware-amd-graphics is Debian-only) are optional_packages.
+            echo "python3 python3-venv sudo curl wget openssl ca-certificates dbus libnss3-tools sway seatd ffmpeg fonts-noto-color-emoji"
             ;;
         fedora|rhel)
             echo "python3 sudo curl wget openssl ca-certificates dbus nss-tools  seatd chromium ffmpeg"
@@ -746,6 +820,53 @@ required_packages() {
             echo ""
             ;;
     esac
+}
+
+# Best-effort extras: installed one by one when the distribution has them, never fatal.
+optional_packages() {
+    case "$OS_FAMILY" in
+        debian) echo "wlrctl ddcutil cec-utils mesa-va-drivers vainfo firmware-amd-graphics" ;;
+        *) echo "" ;;
+    esac
+}
+
+# Find a Chromium-family browser binary (Debian: chromium; Ubuntu: chromium-browser snap or Google Chrome).
+find_kiosk_browser() {
+    local b
+    for b in chromium chromium-browser google-chrome-stable google-chrome; do
+        if command -v "$b" >/dev/null 2>&1; then command -v "$b"; return 0; fi
+    done
+    return 1
+}
+
+# A stale installer-media entry ("deb cdrom:...") makes `apt-get update` fail on fresh installs; disable it.
+disable_stale_cdrom_sources() {
+    [ -f /etc/apt/sources.list ] || return 0
+    if grep -Eq '^[[:space:]]*deb[[:space:]]+cdrom:' /etc/apt/sources.list; then
+        run_privileged sed -i -E 's/^([[:space:]]*deb[[:space:]]+cdrom:)/# disabled by screentra-cast installer: \1/' /etc/apt/sources.list || true
+        echo "Disabled stale cdrom apt source in /etc/apt/sources.list."
+    fi
+}
+
+ensure_kiosk_browser() {
+    if find_kiosk_browser >/dev/null; then
+        echo "Kiosk browser: $(find_kiosk_browser)"
+        return 0
+    fi
+    case "$OS_PKG" in
+        apt-get)
+            run_privileged apt-get install -y chromium 2>/dev/null \
+                || run_privileged apt-get install -y chromium-browser 2>/dev/null || true ;;
+        dnf|yum) run_privileged $OS_PKG install -y chromium || true ;;
+        pacman) run_privileged pacman -Sy --noconfirm chromium || true ;;
+        apk) run_privileged apk add chromium || true ;;
+        zypper) run_privileged zypper --non-interactive install chromium || true ;;
+    esac
+    if find_kiosk_browser >/dev/null; then
+        echo "Kiosk browser: $(find_kiosk_browser)"
+    else
+        echo "WARNING: no Chromium-family browser found. Install chromium or Google Chrome, then rerun the installer." >&2
+    fi
 }
 
 # Install any missing required packages using the host package manager.
@@ -776,7 +897,8 @@ install_os_dependencies() {
     fi
     case "$OS_PKG" in
         apt-get)
-            run_privileged apt-get update
+            disable_stale_cdrom_sources
+            run_privileged apt-get update || echo "WARNING: apt-get update reported errors; continuing with the existing package lists." >&2
             run_privileged apt-get install -y $missing
             ;;
         dnf|yum)
@@ -797,6 +919,32 @@ install_os_dependencies() {
             ;;
     esac
     echo "Installed:$missing"
+}
+
+install_optional_dependencies() {
+    [ "$OS_PKG" = "apt-get" ] || return 0
+    local p
+    for p in $(optional_packages); do
+        dpkg -s "$p" >/dev/null 2>&1 && continue
+        if apt-cache show "$p" >/dev/null 2>&1; then
+            run_privileged apt-get install -y "$p" >/dev/null 2>&1 || echo "NOTE: optional package $p could not be installed."
+        fi
+    done
+}
+
+# Device timezone: RIPLEY_TIMEZONE (e.g. America/New_York), else the server's timezone from /api/system/time,
+# else leave it alone.  RIPLEY_TIMEZONE=keep skips this step.
+configure_device_timezone() {
+    local tz="${RIPLEY_TIMEZONE:-}"
+    [ "$tz" = "keep" ] && return 0
+    if [ -z "$tz" ] && [ -n "$SERVER_URL" ] && [ -s "${RIPLEY_CA_CERT:-}" ]; then
+        tz="$(curl --fail --silent --max-time 10 --proto '=https' --cacert "$RIPLEY_CA_CERT" "$SERVER_URL/api/system/time" 2>/dev/null \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("timezone") or d.get("tz") or "")' 2>/dev/null || true)"
+    fi
+    case "$tz" in ''|*[!A-Za-z0-9/_+-]*) return 0 ;; esac
+    if [ -e "/usr/share/zoneinfo/$tz" ] && command -v timedatectl >/dev/null 2>&1; then
+        run_privileged timedatectl set-timezone "$tz" && echo "Device timezone set to $tz."
+    fi
 }
 
 
@@ -1058,6 +1206,8 @@ ensure_seat_daemon() {
 detect_os
 VERSION="$CLIENT_VERSION"
 install_os_dependencies
+install_optional_dependencies
+ensure_kiosk_browser
 ensure_dbus
 
 ensure_user_groups
@@ -1078,6 +1228,7 @@ write_os_marker
 export RIPLEY_CLIENT_DIR="$INSTALL_DIR"
 export RIPLEY_SERVER_URL="$SERVER_URL"
 export RIPLEY_CA_CERT="$INSTALL_DIR/screentra-cast-signage-ca.crt"
+configure_device_timezone
 
 # Display-governance runs LATER, after the heredoc that writes
 # ripley-display-governance.py to disk. Done at the end of install.
@@ -2565,6 +2716,96 @@ def sync_client_addons(server, client_id, cache_dir):
     return status
 
 
+FONT_SYNC_MAX_FONTS = 200
+FONT_SYNC_MAX_BYTES = 8 * 1024 * 1024
+FONT_FILENAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,96}-[0-9]{3}\.woff2$')
+FONT_FAMILY_RE = re.compile(r'^[A-Za-z0-9 _-]{1,96}$')
+
+
+def sync_installed_fonts(server, cache_dir):
+    """Offline-first (0.1.12-rc.2): mirror the server's installed Google Fonts into the client cache.
+
+    Lists /api/fonts/installed, downloads new or changed woff2 files (verified against the server's SHA-256),
+    removes fonts the server no longer has, and writes fonts/manifest.json for the cached renderer, which
+    generates an @font-face rule for every synced font.  On any network error the existing cache is kept.
+    """
+    fonts_dir = Path(cache_dir) / 'fonts'
+    if not _ensure_real_directory(fonts_dir, create=True):
+        return {'error': 'fonts cache directory is not a real directory'}
+    req = urllib.request.Request(server.rstrip('/') + '/api/fonts/installed', headers=client_auth_headers())
+    with urlopen_ripley(req, timeout=10) as response:
+        listing = json.loads(_read_bounded_response(response, 512 * 1024))
+    if not isinstance(listing, list):
+        return {'error': 'unexpected font listing'}
+    manifest_path = fonts_dir / 'manifest.json'
+    previous = {f.get('filename'): f for f in (_read_cache_json(manifest_path, {}).get('fonts') or []) if isinstance(f, dict)}
+    synced, errors = [], []
+    for item in listing[:FONT_SYNC_MAX_FONTS]:
+        if not isinstance(item, dict):
+            continue
+        filename = str(item.get('filename') or '')
+        family = str(item.get('family') or '')
+        sha = str(item.get('sha256') or '').lower()
+        try:
+            weight = int(item.get('weight') or 400)
+        except (TypeError, ValueError):
+            continue
+        if not FONT_FILENAME_RE.match(filename) or not FONT_FAMILY_RE.match(family) or not (100 <= weight <= 900):
+            continue
+        if not re.fullmatch(r'[0-9a-f]{64}', sha):
+            continue  # older servers do not publish a digest; nothing to verify against
+        target = fonts_dir / filename
+        have = previous.get(filename)
+        if have and have.get('sha256') == sha and target.is_file() and not target.is_symlink():
+            synced.append(have)
+            continue
+        try:
+            freq = urllib.request.Request(server.rstrip('/') + '/uploads/fonts/' + quote(filename), headers=client_auth_headers())
+            with urlopen_ripley(freq, timeout=20) as response:
+                data = response.read(FONT_SYNC_MAX_BYTES + 1)
+            if not isinstance(data, (bytes, bytearray)) or len(data) > FONT_SYNC_MAX_BYTES:
+                raise ValueError('font exceeds its size bound')
+            if hashlib.sha256(data).hexdigest() != sha:
+                raise ValueError('sha256 mismatch')
+            tmp = fonts_dir / (filename + '.tmp')
+            with open(tmp, 'wb') as fh:
+                fh.write(data)
+            os.chmod(tmp, 0o644)
+            os.replace(tmp, target)
+            synced.append({'family': family, 'weight': weight, 'filename': filename, 'sha256': sha})
+        except Exception as error:
+            errors.append(f'{filename}: {error}')
+            if have and target.is_file():
+                synced.append(have)
+    keep = {f['filename'] for f in synced}
+    for entry in fonts_dir.iterdir():
+        if entry.name.endswith('.woff2') and entry.name not in keep and entry.is_file():
+            try:
+                entry.unlink()
+            except OSError:
+                pass
+    _atomic_write_text_if_changed(manifest_path, json.dumps({'fonts': synced}, indent=1, sort_keys=True), 0o644)
+    return {'fonts': len(synced), 'errors': errors[:5]}
+
+
+KIOSK_CONTROL_DIR = Path('/run/screentra-cast/control')
+
+
+def request_kiosk_restart(index=0):
+    """Restart screentra-cast-kiosk@<index>: a request file for the root path unit (works under
+    NoNewPrivileges), falling back to the narrowly scoped sudo rule on older installs."""
+    index = int(index)
+    if not 0 <= index <= 7:
+        raise ValueError('display index out of range')
+    try:
+        if KIOSK_CONTROL_DIR.is_dir() and not KIOSK_CONTROL_DIR.is_symlink():
+            (KIOSK_CONTROL_DIR / f'restart-kiosk@{index}').write_text('1')
+            return
+    except OSError:
+        pass
+    subprocess.run(['sudo', '-n', 'systemctl', 'restart', f'screentra-cast-kiosk@{index}.service'], check=True, timeout=15)
+
+
 def post_addon_status(server, client_id, status):
     validate_status_report(status)
     url = server.rstrip('/') + '/api/clients/' + quote(client_id, safe='') + '/addons/status'
@@ -2907,7 +3148,7 @@ def main():
                 # The kiosk restart can restart this heartbeat service too; writing
                 # afterward caused the same assignment to trigger repeatedly.
                 _atomic_write_text_if_changed(prev_layout_path, current_layout_id)
-                subprocess.run(['sudo', '-n', 'systemctl', 'restart', 'screentra-cast-kiosk@0.service'], check=True, timeout=15)
+                request_kiosk_restart(0)
                 print(f'layout changed {previous_layout_id} -> {current_layout_id}; kiosk restarted', flush=True)
             except Exception as e:
                 print(f'layout-change restart failed: {e}', flush=True)
@@ -2915,13 +3156,19 @@ def main():
             _atomic_write_text_if_changed(prev_layout_path, current_layout_id or '')
         if cfg and current_orientation != previous_orientation:
             try:
-                subprocess.run(['sudo', '-n', 'systemctl', 'restart', 'screentra-cast-kiosk@0.service'], check=True, timeout=15)
+                request_kiosk_restart(0)
                 print(f'orientation changed {previous_orientation} -> {current_orientation}; kiosk restarted', flush=True)
             except Exception as e:
                 print(f'orientation restart failed: {e}', flush=True)
         fetch_all_displays(args.server, data['client_id'], args.cache_dir, len(data.get('displays') or []), args.display_config_pattern, start_index=1)
         fetch_admin_users(args.server, data['client_id'], args.cache_dir)
         addon_status = sync_client_addons(args.server, data['client_id'], args.cache_dir)
+        try:
+            font_status = sync_installed_fonts(args.server, args.cache_dir)
+            if font_status.get('errors') or font_status.get('error'):
+                print(f'font sync: {json.dumps(font_status, separators=(",", ":"))}', flush=True)
+        except Exception as error:
+            print(f'font sync skipped (keeping cached fonts): {error}', flush=True)
         try:
             post_addon_status(args.server, data['client_id'], addon_status)
         except Exception as error:
@@ -4241,6 +4488,7 @@ import base64
 import threading
 import selectors
 import tarfile
+import math
 import shutil
 import signal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -4259,9 +4507,6 @@ MAX_SYSTEM_METRICS_BYTES = 64 * 1024
 MAX_GPU_HELPER_OUTPUT_BYTES = 64 * 1024
 MAX_ERROR_BYTES = 512
 MAX_STATIC_HTML_BYTES = 2 * 1024 * 1024
-CAMERA_STREAM_URL_BYTES = 4096
-CAMERA_WIDGET_ID_BYTES = 128
-CAMERA_STREAM_FPS = 15
 WEATHER_ICON_SLUGS = frozenset({
     'clear-day', 'clear-night', 'mostly-clear-day', 'mostly-clear-night',
     'partly-cloudy-day', 'partly-cloudy-night', 'overcast-day', 'overcast-night',
@@ -5494,7 +5739,7 @@ function cachedTrafficRelevantEvents(p,key){const events=cachedTrafficEvents(p),
 function cachedTrafficVariableText(p,key,index){const events=cachedTrafficRelevantEvents(p,key),k=key||'traffic_summary';if(k==='traffic_crashes_closures'){const event=events[Math.min(Math.max(0,Number(index)||0),Math.max(0,events.length-1))];return String(event?cachedTrafficDescription(event):'');}return String(events.length)+' traffic event'+(events.length===1?'':'s');}
 function cachedDateText(d,fmt){const months=['January','February','March','April','May','June','July','August','September','October','November','December'],days=['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'],shortMonths=months.map(x=>x.slice(0,3)),shortDays=days.map(x=>x.slice(0,3)),tokens={YYYY:String(d.getFullYear()),YY:String(d.getFullYear()).slice(-2),MMMM:months[d.getMonth()],MMM:shortMonths[d.getMonth()],MM:String(d.getMonth()+1).padStart(2,'0'),M:String(d.getMonth()+1),dddd:days[d.getDay()],ddd:shortDays[d.getDay()],DD:String(d.getDate()).padStart(2,'0'),D:String(d.getDate())};return String(fmt||'dddd, MMMM D').replace(/YYYY|MMMM|dddd|MMM|ddd|MM|DD|YY|M|D/g,m=>tokens[m]);}
 function cachedClockText(d,fmt){const h24=d.getHours(),h12=h24%12||12,minutes=String(d.getMinutes()).padStart(2,'0'),seconds=String(d.getSeconds()).padStart(2,'0'),ampm=h24>=12?'PM':'AM';return String(fmt||'HH:mm').replace(/HH|hh|ss|H|h|mm|m|s|A/g,m=>({HH:String(h24).padStart(2,'0'),hh:String(h12).padStart(2,'0'),ss:seconds,H:String(h24),h:String(h12),mm:minutes,m:String(d.getMinutes()),s:String(d.getSeconds()),A:ampm}[m]));}
-function cachedFontFamily(p){const raw=String((p&& (p.font_family||p.fontFamily))||'').toLowerCase();if(raw.includes('berkshire swash'))return "'Berkshire Swash',sans-serif";if(raw.includes('butcherman'))return "'Butcherman',sans-serif";if(raw.includes('creepster'))return "'Creepster',sans-serif";if(raw.includes('nosifer'))return "'Nosifer',sans-serif";if(raw.includes('festive'))return "'Festive',sans-serif";if(raw.includes('pinyon script'))return "'Pinyon Script',sans-serif";if(raw.includes('mountains of christmas'))return "'Mountains of Christmas',sans-serif";return "system-ui,-apple-system,'Segoe UI',sans-serif";}
+function cachedFontFamily(p){const raw=String((p&& (p.font_family||p.fontFamily))||'').toLowerCase();if(raw.includes('berkshire swash'))return "'Berkshire Swash',sans-serif";if(raw.includes('butcherman'))return "'Butcherman',sans-serif";if(raw.includes('creepster'))return "'Creepster',sans-serif";if(raw.includes('nosifer'))return "'Nosifer',sans-serif";if(raw.includes('festive'))return "'Festive',sans-serif";if(raw.includes('pinyon script'))return "'Pinyon Script',sans-serif";if(raw.includes('mountains of christmas'))return "'Mountains of Christmas',sans-serif";const synced=(window.__SYNCED_FONT_FAMILIES||[]).find(f=>raw.split(',')[0].replace(/['"]/g,'').trim()===String(f).toLowerCase());if(synced)return "'"+synced+"',system-ui,sans-serif";return "system-ui,-apple-system,'Segoe UI',sans-serif";}
 function cachedCornerRadiusCss(p){const base=Number(p&&p.radius!=null?p.radius:0)||0,get=k=>Number(p&&p[k]!=null?p[k]:base)||0;return get('radius_tl')+'px '+get('radius_tr')+'px '+get('radius_br')+'px '+get('radius_bl')+'px';}
 function cachedCornerRadiusClipCss(p){return `inset(0 round ${cachedCornerRadiusCss(p)})`; }
 function cachedResponsiveFontSize(value){const size=Math.max(1,Number(value)||1);return `clamp(6px,calc(${size/960*100}cqw),${size*4}px)`;}
@@ -5505,7 +5750,6 @@ function cachedCameraFilterName(value){return ['none','grayscale','sepia','hallo
 function cachedCameraFilterCss(value){return ({none:'none',grayscale:'grayscale(1)',sepia:'sepia(1)',halloween:'saturate(1.35) contrast(1.15) hue-rotate(300deg)'})[cachedCameraFilterName(value)];}
 function cachedCameraFilterOverlay(value,id){return cachedCameraFilterName(value)==='halloween'?`<span data-camera-filter-overlay="halloween" data-camera-filter-overlay-id="${esc(id||'')}" aria-hidden="true" style="position:absolute;inset:0;pointer-events:none;background:linear-gradient(135deg,rgba(249,115,22,.34),rgba(88,28,135,.42));mix-blend-mode:screen;opacity:.8;"></span>`:'';}
 function initCachedCameraWidgets(widgets){const nodes=document.querySelectorAll('[data-camera-widget-id]');nodes.forEach(node=>{const id=node.getAttribute('data-camera-widget-id'),widget=(widgets||[]).find(item=>String(item.id)===String(id)),p=widget&&props(widget);if(!p||p.capture_enabled!==true||!navigator.mediaDevices||typeof navigator.mediaDevices.getUserMedia!=='function'||node.tagName!=='VIDEO')return;const facing=['user','environment','left','right'].includes(p.facing_mode)?p.facing_mode:'environment';const constraints={video:{facingMode:{ideal:facing},width:{ideal:1280,max:1280},height:{ideal:720,max:720},frameRate:{ideal:30,max:30}},audio:false};node.muted=true;node.autoplay=true;node.playsInline=true;navigator.mediaDevices.getUserMedia(constraints).then(stream=>{node.srcObject=stream;const result=typeof node.play==='function'?node.play():null;if(result&&typeof result.catch==='function')result.catch(()=>{});}).catch(()=>{});});}
-function initCachedCameraStreamWidgets(widgets){const nodes=document.querySelectorAll('[data-camera-stream-widget-id]');nodes.forEach(node=>{const id=node.getAttribute('data-camera-stream-widget-id'),widget=(widgets||[]).find(item=>String(item.id)===String(id)),p=widget&&props(widget);if(!p||node.tagName!=='IMG')return;const wait=Math.max(1000,Math.min(60000,Number(p.reconnect_seconds)*1000||5000)),stallLimit=90000;let timer=null,reconnecting=false,lastSignature='',unchangedSince=Date.now();const base='/camera-stream.mjpeg?widget_id='+encodeURIComponent(id);const reconnect=()=>{if(reconnecting)return;reconnecting=true;if(timer){clearTimeout(timer);timer=null;}node.removeAttribute('src');node.src='about:blank';setTimeout(()=>{node.src=base+'&retry='+Date.now();reconnecting=false;},400);};node.onerror=()=>{if(timer||reconnecting)return;timer=setTimeout(()=>{timer=null;reconnect();},wait);};const canvas=document.createElement('canvas');canvas.width=16;canvas.height=9;const context=canvas.getContext('2d',{willReadFrequently:true});if(context){node.__cameraWatchdog=setInterval(()=>{if(!node.isConnected){clearInterval(node.__cameraWatchdog);return;}if(!node.complete||!node.naturalWidth||reconnecting)return;let signature='';try{context.drawImage(node,0,0,16,9);const pixels=context.getImageData(0,0,16,9).data;let sum=0;for(let i=0;i<pixels.length;i+=16)sum=(sum+pixels[i]*3+pixels[i+1]*5+pixels[i+2]*7)>>>0;signature=String(sum);}catch(_e){return;}if(signature!==lastSignature){lastSignature=signature;unchangedSince=Date.now();}else if(Date.now()-unchangedSince>=stallLimit)reconnect();},5000);}}); }
 function parseVideoWaitAfter(value){var text=String(value==null?'':value).trim().toLowerCase().replace(/\s*(?:seconds?|secs?|s)\s*$/,'').trim(),range=text.match(/^(\d+(?:\.\d+)?)\s*[-–—]\s*(\d+(?:\.\d+)?)$/),min,max;if(range){min=Number(range[1]);max=Number(range[2]);}else if(/^\d+(?:\.\d+)?$/.test(text)){min=max=Number(text);}else{return{min:0,max:0};}if(!Number.isFinite(min)||!Number.isFinite(max))return{min:0,max:0};min=Math.max(0,Math.min(86400,min));max=Math.max(0,Math.min(86400,max));if(max<min){var swap=min;min=max;max=swap;}return{min:min,max:max};}
 function videoWaitAfterSeconds(value){var parsed=parseVideoWaitAfter(value);if(parsed.max<=parsed.min)return parsed.min;var random=Math.max(0,Math.min(.999999999,Math.random()));return Number.isInteger(parsed.min)&&Number.isInteger(parsed.max)?parsed.min+Math.floor(random*(parsed.max-parsed.min+1)):parsed.min+(parsed.max-parsed.min)*random;}
 function videoWaitAfterHasDelay(value){return parseVideoWaitAfter(value).max>0;}
@@ -5518,7 +5762,7 @@ async function renderWidget(w){const t=normWidgetType(w),p=Object.assign({_widge
  else if(t==='countdown') { const target=p.countdown_mode==='duration' ? Date.now() + Math.max(1,Number(p.duration_value||1))*({seconds:1000,minutes:60000,hours:3600000,days:86400000}[p.duration_unit||'minutes']||60000) : new Date(p.targetDate||'').getTime(); const diff=Math.max(0,target-Date.now()); const d=Math.floor(diff/86400000),h=Math.floor(diff%86400000/3600000),m=Math.floor(diff%3600000/60000),s=Math.floor(diff%60000/1000); const text=Number.isFinite(target)&&target>0?(d?d+'d '+h+'h':h?h+'h '+m+'m':m?m+'m '+s+'s':s+'s'):(p.expiry_text||'Choose a date and time'); inner=`<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};text-align:center;overflow:hidden;"><div style="font-size:${cachedResponsiveFontSize(countdownFontSize(p))};font-weight:800;line-height:1;white-space:nowrap;">${esc(text)}</div></div>`; }
  else if(t==='video') { const list=Array.isArray(p.playlist)&&p.playlist.length?p.playlist:(p.url?[{url:p.url}]:[]),u=String((list[0]||{}).url||''); const fit=['cover','contain','fill','none','scale-down'].includes(p.fit)?p.fit:'cover'; inner=`<video data-video-widget-id="${esc(w.id||'')}" src="${esc(cachedAssetUrl(u))}" autoplay playsinline preload="auto" ${p.loop !== false && list.length === 1 ? 'loop' : ''} ${p.muted||p.mute?'muted':''} style="width:100%;height:100%;object-fit:${fit};background:#000;"></video>`;}
  else if(t==='image') { const list=Array.isArray(p.playlist)&&p.playlist.length?p.playlist:(p.url?[{url:p.url}]:[]),u=String((list[0]||{}).url||''); const fit=['cover','contain','fill','none','scale-down'].includes(p.fit)?p.fit:'cover'; const imageRadius=cachedCornerRadiusCss(p),imageClip=cachedCornerRadiusClipCss(p); inner=`<img data-image-widget-id="${esc(w.id||'')}" src="${esc(cachedAssetUrl(u))}" alt="${esc(p.alt||'')}" style="width:100%;height:100%;object-fit:${fit};border-radius:${imageRadius};clip-path:${imageClip};-webkit-clip-path:${imageClip};">`; }
- else if(t==='camera') { if(w._addon_type==='rtsp-stream'||p._addon_type==='rtsp-stream'){const fit=['cover','contain','fill'].includes(p.fit)?p.fit:'cover'; inner=`<div style="position:relative;width:100%;height:100%;background:#020617;overflow:hidden;"><img data-camera-stream-widget-id="${esc(w.id||'')}" src="/camera-stream.mjpeg?widget_id=${encodeURIComponent(String(w.id||''))}" style="width:100%;height:100%;object-fit:${fit};background:#020617;"></div>`;}else{const cameraFilter=cachedCameraFilterName(p.filter);const facing=['user','environment','left','right'].includes(p.facing_mode)?p.facing_mode:'environment';if(p.capture_enabled===true) inner=`<div style="position:relative;width:100%;height:100%;background:#020617;color:#cbd5e1;"><video data-camera-widget-id="${esc(w.id||'')}" data-camera-filter="${cameraFilter}" autoplay playsinline muted style="width:100%;height:100%;object-fit:cover;background:#020617;filter:${cachedCameraFilterCss(cameraFilter)};"></video>${cachedCameraFilterOverlay(cameraFilter,w.id)}<span style="position:absolute;left:.5rem;bottom:.5rem;padding:.2rem .45rem;border-radius:.25rem;background:rgba(2,6,23,.75);font:600 12px system-ui;">Camera · ${esc(facing)}</span></div>`;else inner=`<div data-camera-widget-id="${esc(w.id||'')}" style="width:100%;height:100%;display:grid;place-items:center;border:1px dashed #334155;background:#020617;color:#94a3b8;font:600 14px system-ui;text-align:center;">📷 Camera preview<br><small style="font-weight:400;">capture disabled</small></div>`;}}
+ else if(t==='camera') { if(p.addon_camera||p.addon_camera_error||w._addon_type==='rtsp-stream'||p._addon_type==='rtsp-stream'){inner=`<div data-camera-offline="${esc(w.id||'')}" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:#020617;color:#94a3b8;font:600 16px system-ui,sans-serif;text-align:center;">Camera available in the live player</div>`;}else{const cameraFilter=cachedCameraFilterName(p.filter);const facing=['user','environment','left','right'].includes(p.facing_mode)?p.facing_mode:'environment';if(p.capture_enabled===true) inner=`<div style="position:relative;width:100%;height:100%;background:#020617;color:#cbd5e1;"><video data-camera-widget-id="${esc(w.id||'')}" data-camera-filter="${cameraFilter}" autoplay playsinline muted style="width:100%;height:100%;object-fit:cover;background:#020617;filter:${cachedCameraFilterCss(cameraFilter)};"></video>${cachedCameraFilterOverlay(cameraFilter,w.id)}<span style="position:absolute;left:.5rem;bottom:.5rem;padding:.2rem .45rem;border-radius:.25rem;background:rgba(2,6,23,.75);font:600 12px system-ui;">Camera · ${esc(facing)}</span></div>`;else inner=`<div data-camera-widget-id="${esc(w.id||'')}" style="width:100%;height:100%;display:grid;place-items:center;border:1px dashed #334155;background:#020617;color:#94a3b8;font:600 14px system-ui;text-align:center;">📷 Camera preview<br><small style="font-weight:400;">capture disabled</small></div>`;}}
  else if(t==='video') { const list=Array.isArray(p.playlist)&&p.playlist.length?p.playlist:(p.url?[{url:p.url}]:[]), u=String((list[0]||{}).url||''); if(isYouTubeUrl(u)){ inner=`<iframe src="${esc(youtubeEmbedUrl(u,Object.assign({},p,{muted:true})))}" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen style="width:100%;height:100%;border:0;background:#000;"></iframe>`; } else { const fit=['cover','contain','fill','none','scale-down'].includes(p.fit)?p.fit:'cover'; inner=`<video src="${esc(cachedAssetUrl(u))}" autoplay playsinline preload="auto" ${p.loop !== false && list.length === 1 ? 'loop' : ''} ${p.muted||p.mute?'muted':''} style="width:100%;height:100%;object-fit:${fit};background:#000;"></video>`; } }
  else if(t==='clock') inner=`<div class="clock" data-clock data-clock-format="${esc(p.format||'HH:mm')}" style="color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};font-size:${cachedResponsiveFontSize(Number(p.font_size||p.fontSize||48))}"></div>`;
  else if(t==='datetime'||t==='date') inner=`<div class="date" data-date data-date-format="${esc(p.format||'dddd, MMMM D')}" style="color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};font-size:${cachedResponsiveFontSize(Number(p.font_size||p.fontSize||36))}"></div>`;
@@ -5533,8 +5777,8 @@ async function renderWidget(w){const t=normWidgetType(w),p=Object.assign({_widge
  return `<div class="widget" style="${styleFor(outputWidget)}">${inner}</div>`;}
 function tickClocks(){const now=new Date();document.querySelectorAll('[data-clock]').forEach(e=>e.textContent=cachedClockText(now,e.getAttribute('data-clock-format')||'HH:mm'));document.querySelectorAll('[data-date]').forEach(e=>e.textContent=cachedDateText(now,e.getAttribute('data-date-format')||'dddd, MMMM D'));tickCountdowns();}
 function applyOrientation(value){const v=String(value||'normal');document.body.dataset.orientation=['normal','flipped','rotated_left','rotated_right'].includes(v)?v:'normal';}
-async function loadLayout(){try{const r=await fetch('/assigned-layout.json?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw new Error('no assigned layout');const txt=await readTextBounded(r,4*1024*1024);try{const c=await fetch('/api/client-config.json?ts='+Date.now(),{cache:'no-store'});if(c.ok)applyOrientation(JSON.parse(await readTextBounded(c,256*1024)).orientation);}catch(_e){}if(txt===currentHash)return;currentHash=txt;const layout=JSON.parse(txt);const layoutId=String(layout.id||layout.layout_id||'');const ws=(layout.widgets||[]).map(w=>Object.assign({_layout_id:layoutId},w)).slice().sort((a,b)=>(a.z||0)-(b.z||0));const rendered=await Promise.all(ws.map(renderWidget));document.getElementById('player').innerHTML=rendered.join('')||'<div class="fallback"><div><strong>Empty Layout</strong></div></div>';tickClocks();initCachedImageWidgets(ws);initCachedVideoWidgets(ws);initCachedCameraWidgets(ws);initCachedCameraStreamWidgets(ws);}catch(e){if(!currentHash)document.getElementById('player').innerHTML='<div class="fallback"><div><strong>Waiting for cached assigned layout</strong><span>'+esc(e.message)+'</span></div></div>';}}
-setInterval(tickClocks,1000);setInterval(loadLayout,5000);setInterval(()=>{currentHash='';loadLayout().catch(()=>{});},15*60*1000);loadLayout();
+async function loadLayout(){try{const r=await fetch('/assigned-layout.json?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw new Error('no assigned layout');const txt=await readTextBounded(r,4*1024*1024);try{const c=await fetch('/api/client-config.json?ts='+Date.now(),{cache:'no-store'});if(c.ok)applyOrientation(JSON.parse(await readTextBounded(c,256*1024)).orientation);}catch(_e){}if(txt===currentHash)return;currentHash=txt;const layout=JSON.parse(txt);const layoutId=String(layout.id||layout.layout_id||'');const ws=(layout.widgets||[]).map(w=>Object.assign({_layout_id:layoutId},w)).slice().sort((a,b)=>(a.z||0)-(b.z||0));const rendered=await Promise.all(ws.map(renderWidget));document.getElementById('player').innerHTML=rendered.join('')||'<div class="fallback"><div><strong>Empty Layout</strong></div></div>';tickClocks();initCachedImageWidgets(ws);initCachedVideoWidgets(ws);initCachedCameraWidgets(ws);}catch(e){if(!currentHash)document.getElementById('player').innerHTML='<div class="fallback"><div><strong>Waiting for cached assigned layout</strong><span>'+esc(e.message)+'</span></div></div>';}}
+setInterval(tickClocks,1000);setInterval(loadLayout,5000);setInterval(()=>{fetch('/api/live-available',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(j=>{if(j&&j.available===true)window.location.replace('/');}).catch(()=>{});},30000);setInterval(()=>{currentHash='';loadLayout().catch(()=>{});},15*60*1000);loadLayout();
 
 // === Cursor auto-hide (3.5s default, configurable via /api/cursor-config.json) ===
 let __cursorIdle = Date.now();
@@ -5777,83 +6021,12 @@ def _live_player_redirect_html(server_url: str, display_index: int, connector: s
     )
 
 
-def _camera_layout_path(cache_dir: Path) -> Path:
-    display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
-    target = cache_dir / f'assigned-layout-display-{display_index}.json'
-    if display_index == 0 and not target.exists():
-        target = cache_dir / 'assigned-layout.json'
-    return target
-
-
-def _camera_stream_url(cache_dir: Path, widget_id: str) -> str | None:
-    if not isinstance(widget_id, str) or not widget_id or len(widget_id.encode('utf-8')) > CAMERA_WIDGET_ID_BYTES:
-        return None
-    try:
-        layout = _read_json_file(_camera_layout_path(cache_dir), {})
-        widgets = layout.get('widgets', [])
-        if not isinstance(widgets, list):
-            return None
-        widget = next((item for item in widgets if isinstance(item, dict) and str(item.get('id', '')) == widget_id), None)
-        props = widget.get('props', {}) if isinstance(widget, dict) else {}
-        raw_url = props.get('stream_url') if isinstance(props, dict) else None
-        if not isinstance(raw_url, str) or not raw_url or len(raw_url.encode('utf-8')) > CAMERA_STREAM_URL_BYTES:
-            return None
-        if any(character in raw_url for character in '\r\n\x00'):
-            return None
-        parsed = urllib.parse.urlparse(raw_url)
-        if parsed.scheme.lower() not in ('rtsp', 'rtsps') or not parsed.hostname:
-            return None
-        try:
-            _ = parsed.port
-        except ValueError:
-            return None
-        return raw_url
-    except Exception:
-        return None
-
-
-def _camera_stream_props(cache_dir: Path, widget_id: str) -> dict:
-    try:
-        layout = _read_json_file(_camera_layout_path(cache_dir), {})
-        widgets = layout.get('widgets', []) if isinstance(layout, dict) else []
-        if not isinstance(widgets, list):
-            return {}
-        widget = next((item for item in widgets if isinstance(item, dict) and str(item.get('id', '')) == widget_id), None)
-        props = widget.get('props', {}) if isinstance(widget, dict) else {}
-        return dict(props) if isinstance(props, dict) else {}
-    except Exception:
-        return {}
-
-
-def _camera_layout_has_rtsp_widget(cache_dir: Path) -> bool:
-    try:
-        layout = _read_json_file(_camera_layout_path(cache_dir), {})
-        widgets = layout.get('widgets', [])
-        return isinstance(widgets, list) and any(
-            isinstance(item, dict)
-            and (item.get('_addon_type') == 'rtsp-stream'
-                 or isinstance(item.get('props'), dict)
-                 and item['props'].get('_addon_type') == 'rtsp-stream')
-            for item in widgets
-        )
-    except Exception:
-        return False
-
-
-def _camera_layout_has_stream(cache_dir: Path) -> bool:
-    layout = _read_json_file(_camera_layout_path(cache_dir), {})
-    widgets = layout.get('widgets', []) if isinstance(layout, dict) else []
-    if not isinstance(widgets, list):
-        return False
-    return any(
-        _camera_stream_url(cache_dir, str(item.get('id', '')))
-        for item in widgets
-        if isinstance(item, dict) and item.get('id')
-    )
-
-
 def _camera_public_layout(layout: dict) -> dict:
-    """Remove RTSP/RTSPS source values before serving layout JSON to Chromium."""
+    """Remove RTSP/RTSPS source values before serving layout JSON to Chromium.
+
+    Phase 6 (0.1.12): servers no longer store camera URLs in layouts; this only protects a layout cached from an
+    older server until the next refresh.
+    """
     if not isinstance(layout, dict):
         return {}
     public = dict(layout)
@@ -5877,6 +6050,110 @@ def _camera_public_layout(layout: dict) -> dict:
     return public
 
 
+_LEGACY_ADDON_CHANNELS = {
+    '/api/weather/forecast': '/api/addons/screentra.weather/public/forecast',
+    '/api/traffic/events': '/api/addons/screentra.traffic/public/events',
+}
+WEATHER_STALE_REASON = 'NOAA/NWS provider unavailable; showing cached weather'
+
+
+def _legacy_channel_query(path: str, query: str) -> str:
+    """The old routes' parameters as the channel takes them (weather: 4 decimals; traffic: radius 1-100)."""
+    params = urllib.parse.parse_qs(query or '', keep_blank_values=False)
+    lat, lon = float(params['lat'][0]), float(params['lon'][0])
+    if not (math.isfinite(lat) and math.isfinite(lon) and -90 <= lat <= 90 and -180 <= lon <= 180):
+        raise ValueError('coordinates out of range')
+    if path == '/api/weather/forecast':
+        return urllib.parse.urlencode({'lat': f'{lat:.4f}', 'lon': f'{lon:.4f}'})
+    try:
+        radius = float(params.get('radius_miles', ['25'])[0])
+    except ValueError:
+        radius = 25.0
+    radius = max(1.0, min(100.0, radius if math.isfinite(radius) else 25.0))
+    num = lambda v: str(int(v)) if float(v).is_integer() and abs(v) < 1e15 else repr(v)
+    return urllib.parse.urlencode({'lat': num(lat), 'lon': num(lon), 'radius_miles': num(radius)})
+
+
+def _unwrap_channel_answer(channel: str, body: bytes) -> bytes:
+    """`{"payload": …, "stale": …}` -> the payload; a stale forecast is marked like the core did."""
+    try:
+        answer = json.loads(body)
+    except ValueError:
+        return body
+    if not isinstance(answer, dict) or 'payload' not in answer:
+        return body
+    payload = answer['payload']
+    if channel.endswith('/forecast') and answer.get('stale') and isinstance(payload, dict) and isinstance(payload.get('weather_meta'), dict):
+        payload['weather_meta']['stale'] = True
+        payload['weather_meta']['stale_reason'] = WEATHER_STALE_REASON
+    return json.dumps(payload).encode()
+
+
+LIVE_DATA_CACHE_DIRNAME = 'live-data-cache'
+LIVE_DATA_CACHE_MAX_AGE_SECONDS = 14 * 24 * 3600
+
+
+def _live_data_cache_file(cache_dir: Path, path: str, query: str) -> Path:
+    key = hashlib.sha256(f'{path}?{query or ""}'.encode()).hexdigest()
+    return Path(cache_dir) / LIVE_DATA_CACHE_DIRNAME / f'{key}.json'
+
+
+def _store_live_data(cache_dir: Path, path: str, query: str, content_type: str, body: bytes) -> None:
+    """Offline-first (0.1.12-rc.2): remember the last successful weather/traffic/calendar answer on disk."""
+    try:
+        target = _live_data_cache_file(cache_dir, path, query)
+        if not _ensure_real_directory(target.parent, create=True):
+            return
+        record = {'saved_at': time.time(), 'content_type': content_type, 'body': body.decode('utf-8')}
+        _atomic_write_text(target, json.dumps(record))
+    except Exception:
+        pass
+
+
+def _mark_offline_payload(path: str, body: bytes, saved_at: float) -> bytes:
+    """Tag a cached answer so widgets can show a subtle "last updated" note instead of an error."""
+    try:
+        data = json.loads(body)
+    except ValueError:
+        return body
+    stamp = _dt.fromtimestamp(saved_at, _tz.utc).isoformat()
+    if isinstance(data, dict):
+        data['offline_cache'] = {'cached': True, 'saved_at': stamp}
+        if path == '/api/weather/forecast':
+            meta = data.get('weather_meta') if isinstance(data.get('weather_meta'), dict) else {}
+            meta = dict(meta, stale=True, stale_reason='Server unreachable; showing last update', last_updated=stamp)
+            data['weather_meta'] = meta
+    return json.dumps(data).encode()
+
+
+def _cached_live_data(cache_dir: Path, path: str, query: str):
+    try:
+        target = _live_data_cache_file(cache_dir, path, query)
+        record = json.loads(_read_real_file(target, MAX_DATA_PROXY_BYTES * 2))
+        saved_at = float(record.get('saved_at') or 0)
+        if time.time() - saved_at > LIVE_DATA_CACHE_MAX_AGE_SECONDS:
+            return None
+        body = str(record.get('body') or '').encode('utf-8')
+        return 200, record.get('content_type') or 'application/json', _mark_offline_payload(path, body, saved_at)
+    except Exception:
+        return None
+
+
+def _proxy_live_data_request_cached(path: str, query: str, cache_dir: Path):
+    """Live answer when the server answers; otherwise the last good answer from disk (offline-first)."""
+    try:
+        live = _proxy_live_data_request(path, query, cache_dir)
+    except Exception:
+        live = None
+    if live is not None and live[0] == 200:
+        _store_live_data(cache_dir, path, query, live[1], live[2])
+        return live
+    if live is not None and live[0] == 400:
+        return live
+    cached = _cached_live_data(cache_dir, path, query)
+    return cached if cached is not None else live
+
+
 def _proxy_live_data_request(path: str, query: str, cache_dir: Path):
     """Proxy safe live data APIs through the local renderer.
 
@@ -5887,6 +6164,15 @@ def _proxy_live_data_request(path: str, query: str, cache_dir: Path):
     """
     if path not in ('/api/weather/forecast', '/api/ics-proxy', '/api/traffic/events'):
         return None
+    # Phase 6 (0.1.12): the server's weather/traffic compatibility routes are gone; ask the add-ons' public
+    # channels and answer the cached renderer in the old shape.
+    addon_channel = _LEGACY_ADDON_CHANNELS.get(path)
+    if addon_channel is not None:
+        try:
+            query = _legacy_channel_query(path, query)
+        except ValueError:
+            return 400, 'application/json', json.dumps({'error': 'invalid request'}).encode()
+        path = addon_channel
     server = _live_player_url()
     if not server:
         return None
@@ -5920,7 +6206,63 @@ def _proxy_live_data_request(path: str, query: str, cache_dir: Path):
         if len(body) > MAX_DATA_PROXY_BYTES:
             raise ValueError('proxied data response exceeds its size limit')
         content_type = response.headers.get('Content-Type', 'application/octet-stream')
+        if addon_channel is not None:
+            return response.status, 'application/json', _unwrap_channel_answer(addon_channel, body)
         return response.status, content_type, body
+
+
+SYNCED_FONT_FILENAME_RE = __import__('re').compile(r'^[A-Za-z0-9_-]{1,96}-[0-9]{3}\.woff2$')
+SYNCED_FONT_FAMILY_RE = __import__('re').compile(r'^[A-Za-z0-9 _-]{1,96}$')
+
+
+def _synced_fonts(cache_dir: Path) -> list:
+    """Fonts the heartbeat mirrored from the server (fonts/manifest.json), validated for use in CSS."""
+    try:
+        manifest = json.loads(_read_real_file(Path(cache_dir) / 'fonts' / 'manifest.json', 512 * 1024))
+    except Exception:
+        return []
+    out = []
+    for item in (manifest.get('fonts') or [])[:200]:
+        if not isinstance(item, dict):
+            continue
+        filename, family = str(item.get('filename') or ''), str(item.get('family') or '')
+        try:
+            weight = int(item.get('weight') or 400)
+        except (TypeError, ValueError):
+            continue
+        if SYNCED_FONT_FILENAME_RE.match(filename) and SYNCED_FONT_FAMILY_RE.match(family) and 100 <= weight <= 900:
+            out.append({'family': family, 'weight': weight, 'filename': filename})
+    return out
+
+
+def _synced_font_css(cache_dir: Path) -> str:
+    return ''.join(
+        "@font-face{font-family:'%s';font-style:normal;font-weight:%d;font-display:swap;src:url('/assets/synced-fonts/%s') format('woff2')}"
+        % (f['family'], f['weight'], f['filename']) for f in _synced_fonts(cache_dir))
+
+
+def _cached_icon_path(cache_dir: Path, path: str) -> Path:
+    return Path(cache_dir) / 'icon-cache' / (hashlib.sha256(path.encode()).hexdigest() + '.svg')
+
+
+def _proxy_weather_icon_asset_cached(path: str, cache_dir: Path):
+    """Weather icons: live from the server when it answers, else the copy saved last time (offline-first)."""
+    try:
+        live = _proxy_weather_icon_asset(path, cache_dir)
+    except Exception:
+        live = None
+    target = _cached_icon_path(cache_dir, path)
+    if live is not None and live[0] == 200:
+        try:
+            if _ensure_real_directory(target.parent, create=True):
+                _atomic_write_text(target, live[2].decode('utf-8'), 0o644)
+        except Exception:
+            pass
+        return live
+    try:
+        return 200, 'image/svg+xml', _read_real_file(target, 512 * 1024)
+    except Exception:
+        return live
 
 
 def _proxy_weather_icon_asset(path: str, cache_dir: Path):
@@ -5961,153 +6303,6 @@ def _proxy_weather_icon_asset(path: str, cache_dir: Path):
         if len(body) > 256 * 1024:
             raise ValueError('weather icon asset exceeds its size limit')
         return response.status, response.headers.get('Content-Type', 'image/svg+xml'), body
-
-
-def _terminate_camera_process(process) -> None:
-    if process is None:
-        return
-    if process.poll() is not None:
-        try:
-            process.wait(timeout=0.5)
-        except Exception:
-            pass
-        return
-    try:
-        if os.name == 'posix':
-            os.killpg(process.pid, signal.SIGTERM)
-        else:
-            process.terminate()
-        process.wait(timeout=1.5)
-    except Exception:
-        try:
-            if os.name == 'posix':
-                os.killpg(process.pid, signal.SIGKILL)
-            else:
-                process.kill()
-            process.wait(timeout=1)
-        except Exception:
-            pass
-
-
-def _camera_stream_command(stream_url: str, props: dict | None = None) -> list[str]:
-    # Chromium does not decode RTSP/RTSPS directly. FFmpeg converts the one
-    # configured stream to a bounded-rate multipart JPEG response, while the
-    # URL remains server-side in the cached layout and is never placed in DOM.
-    # Per-widget settings are clamped here as a defense-in-depth boundary.
-    props = props if isinstance(props, dict) else {}
-    try:
-        camera_max_fps = max(1, min(30, int(os.environ.get('SCREENTRA_CAMERA_MAX_FPS', '30'))))
-    except (TypeError, ValueError):
-        camera_max_fps = 30
-    try:
-        output_fps = max(1, min(camera_max_fps, int(props.get('output_fps', CAMERA_STREAM_FPS))))
-    except (TypeError, ValueError):
-        output_fps = min(CAMERA_STREAM_FPS, camera_max_fps)
-    try:
-        camera_max_width = max(320, min(1920, int(os.environ.get('SCREENTRA_CAMERA_MAX_WIDTH', '1920'))))
-    except (TypeError, ValueError):
-        camera_max_width = 1920
-    try:
-        output_width = max(320, min(camera_max_width, int(props.get('output_width', 960))))
-    except (TypeError, ValueError):
-        output_width = min(960, camera_max_width)
-    # Synthetic interpolation is opt-in. With the VA-API path, minterpolate runs
-    # after hwdownload and can stall the MJPEG relay under load; plain fps
-    # output keeps the Radeon decode/scale path continuous and duplicates only as needed.
-    interpolate = props.get('frame_interpolation', False) is True and output_fps > 1
-    hwaccel = os.environ.get('SCREENTRA_FFMPEG_HWACCEL', '').strip().lower()
-    vaapi_device = os.environ.get('SCREENTRA_VAAPI_DEVICE', '/dev/dri/renderD129').strip()
-    use_vaapi = hwaccel == 'vaapi' and vaapi_device.startswith('/dev/dri/')
-    if use_vaapi:
-        # Keep interpolation in system memory because minterpolate is not a
-        # VA-API filter. Decode and resize on the Radeon, then download once for
-        # fps/interpolation and the CPU MJPEG encoder.
-        gpu_scale = f'scale_vaapi=w={output_width}:h=-2:force_original_aspect_ratio=decrease,hwdownload,format=nv12'
-        if interpolate:
-            source_fps = max(1, (output_fps + 1) // 2)
-            video_filter = (
-                f'{gpu_scale},fps={source_fps},'
-                f'minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,format=yuv420p'
-            )
-        else:
-            video_filter = f'{gpu_scale},fps={output_fps},format=yuv420p'
-    elif interpolate:
-        source_fps = max(1, (output_fps + 1) // 2)
-        video_filter = (
-            f'fps={source_fps},scale={output_width}:-2:force_original_aspect_ratio=decrease,'
-            f'minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,format=yuv420p'
-        )
-    else:
-        video_filter = f'fps={output_fps},scale={output_width}:-2:force_original_aspect_ratio=decrease'
-    ffmpeg_bin = os.environ.get('SCREENTRA_FFMPEG_BIN') or shutil.which('ffmpeg') or 'ffmpeg'
-    command = [
-        ffmpeg_bin,
-        '-nostdin',
-        '-hide_banner',
-        '-loglevel', 'error',
-        '-fflags', 'nobuffer',
-        '-flags', 'low_delay',
-        '-analyzeduration', '1000000',
-        '-probesize', '1000000',
-        '-rtsp_transport', 'tcp',
-        '-timeout', '10000000',
-    ]
-    if use_vaapi:
-        command.extend(['-hwaccel', 'vaapi', '-hwaccel_device', vaapi_device, '-hwaccel_output_format', 'vaapi'])
-    command.extend([
-        '-i', stream_url,
-        '-an',
-        '-vf', video_filter,
-        '-q:v', '8',
-        '-fps_mode', 'vfr',
-        '-f', 'mpjpeg',
-        'pipe:1',
-    ])
-    return command
-
-
-def _serve_camera_stream(handler, widget_id: str) -> None:
-    stream_url = _camera_stream_url(handler.cache_dir, widget_id)
-    ffmpeg_bin = os.environ.get('SCREENTRA_FFMPEG_BIN') or shutil.which('ffmpeg')
-    if not stream_url or not ffmpeg_bin:
-        return handler.send_text(503, 'camera stream unavailable')
-    stream_props = _camera_stream_props(handler.cache_dir, widget_id)
-    process = None
-    try:
-        process = _sp.Popen(
-            _camera_stream_command(stream_url, stream_props),
-            stdin=_sp.DEVNULL,
-            stdout=_sp.PIPE,
-            stderr=_sp.DEVNULL,
-            start_new_session=True,
-            close_fds=True,
-        )
-        handler.send_response(200)
-        handler.send_header('Content-Type', 'multipart/x-mixed-replace; boundary=ffmpeg')
-        handler.send_header('Cache-Control', 'no-store, no-cache, must-revalidate')
-        handler.send_header('Pragma', 'no-cache')
-        handler.send_header('Connection', 'close')
-        handler.end_headers()
-        while True:
-            chunk = process.stdout.read(64 * 1024) if process.stdout else b''
-            if not chunk:
-                break
-            handler.wfile.write(chunk)
-            handler.wfile.flush()
-    except (BrokenPipeError, ConnectionResetError, TimeoutError):
-        pass
-    except Exception:
-        # Never send the source URL or subprocess diagnostics to the browser
-        # or renderer log. The next image reconnect will retry the stream.
-        pass
-    finally:
-        if process is not None:
-            _terminate_camera_process(process)
-            try:
-                if process.stdout:
-                    process.stdout.close()
-            except Exception:
-                pass
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -6281,14 +6476,27 @@ class Handler(BaseHTTPRequestHandler):
         if not LOCAL_ADMIN_ENABLED and (path == '/login' or path == '/login.html' or path == '/admin.html' or path.startswith('/api/admin')):
             return self.send_text(404, 'not found')
         if path == '/camera-stream.mjpeg':
-            query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query, keep_blank_values=False)
-            widget_ids = query.get('widget_id', [])
-            if len(widget_ids) != 1:
-                return self.send_text(400, 'invalid camera stream request')
-            return _serve_camera_stream(self, widget_ids[0])
+            # Phase 6 (0.1.12): the local ffmpeg relay is gone; camera widgets are screentra.camera add-on widgets
+            # and play in the live server player.
+            return self.send_text(410, 'camera stream removed; cameras play in the live player (screentra.camera)')
+        if path.startswith('/assets/synced-fonts/'):
+            name = path[len('/assets/synced-fonts/'):]
+            if not SYNCED_FONT_FILENAME_RE.match(name) or name not in {f['filename'] for f in _synced_fonts(self.cache_dir)}:
+                return self.send_text(404, 'font not found')
+            try:
+                data = _read_real_file(Path(self.cache_dir) / 'fonts' / name, 8 * 1024 * 1024)
+            except Exception:
+                return self.send_text(404, 'font not found')
+            self.send_response(200)
+            self.send_header('Content-Type', 'font/woff2')
+            self.send_header('Content-Length', str(len(data)))
+            self.send_header('Cache-Control', 'no-cache')
+            self.end_headers()
+            self.wfile.write(data)
+            return
         if path.startswith('/assets/weather/meteocons/'):
             try:
-                proxied = _proxy_weather_icon_asset(path, self.cache_dir)
+                proxied = _proxy_weather_icon_asset_cached(path, self.cache_dir)
                 if proxied is None:
                     return self.send_text(404, 'weather icon not found')
                 status, content_type, data = proxied
@@ -6304,7 +6512,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ('/api/weather/forecast', '/api/ics-proxy', '/api/traffic/events'):
             try:
                 query = urllib.parse.urlparse(self.path).query
-                proxied = _proxy_live_data_request(path, query, self.cache_dir)
+                proxied = _proxy_live_data_request_cached(path, query, self.cache_dir)
                 if proxied is None:
                     return self.send_text(503, json.dumps({'error': 'live server unavailable'}), 'application/json')
                 status, content_type, data = proxied
@@ -6367,7 +6575,6 @@ class Handler(BaseHTTPRequestHandler):
             live_url = _live_player_url()
             if (ENABLE_LIVE_PLAYER_REDIRECT
                     and _heartbeat_has_live_assignment(self.cache_dir)
-                    and not _camera_layout_has_rtsp_widget(self.cache_dir)
                     and live_url
                     and _server_reachable(live_url, LIVE_PROBE_TIMEOUT_SECS)):
                 connector = _connector_for_display_index(display_index)
@@ -6382,6 +6589,8 @@ class Handler(BaseHTTPRequestHandler):
             display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
             html = PLAYER_HTML.replace('<title>Screentra Cast Cached Player</title>', f'<title>Screentra Cast Display {display_index}</title>')
             html = html.replace('__SCREENTRA_SERVER_URL__', json.dumps(_live_player_url() or ''))
+            synced = _synced_fonts(self.cache_dir)
+            html = html.replace('</head>', '<style id="synced-fonts">' + _synced_font_css(self.cache_dir) + '</style><script>window.__SYNCED_FONT_FAMILIES=' + json.dumps(sorted({f['family'] for f in synced})).replace('<', '\\u003c') + ';</script></head>', 1)
             return self.send_text(200, html, 'text/html; charset=utf-8')
         if path == '/admin.html':
             return self.send_text(200, ADMIN_HTML, 'text/html; charset=utf-8')
@@ -6435,6 +6644,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_text(200, html, 'text/html; charset=utf-8')
             except FileNotFoundError:
                 return self.send_text(404, 'calibration page not installed', 'text/plain')
+        if path == '/api/live-available':
+            # Offline-first (0.1.12-rc.2): the cached page polls this and goes back to the live player once the
+            # server answers again, so the display catches up on its own after an outage.
+            live_url = _live_player_url()
+            available = bool(ENABLE_LIVE_PLAYER_REDIRECT and live_url
+                             and _heartbeat_has_live_assignment(self.cache_dir)
+                             and _server_reachable(live_url, LIVE_PROBE_TIMEOUT_SECS))
+            return self.send_text(200, json.dumps({'available': available}), 'application/json')
         if path == '/api/status.json':
             # Debug: track JS heartbeat from the kiosk page (UA has
             # 'Chrome' in it). External curls (this script's debugging)
@@ -8295,6 +8512,24 @@ def _run_list(args: list[str], timeout: int = 20, input_data: str | None = None,
             selector.close()
 
 
+def _restart_kiosk(index=0):
+    """0.1.12-rc.2: kiosk restart via the root path unit's request file (NoNewPrivileges-safe), else sudo."""
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        return 1, '', 'bad display index'
+    if not 0 <= index <= 7:
+        return 1, '', 'display index out of range'
+    control = Path('/run/screentra-cast/control')
+    try:
+        if control.is_dir() and not control.is_symlink():
+            (control / f'restart-kiosk@{index}').write_text('1')
+            return 0, 'restart requested', ''
+    except OSError:
+        pass
+    return _run_list(['sudo', '-n', 'systemctl', 'restart', f'screentra-cast-kiosk@{index}.service'])
+
+
 def ddcutil_detect(bus: str | None = None) -> tuple[bool, str]:
     """Run ddcutil detect to refresh display cache. Returns (ok, message)."""
     bus = _validate_ddc_bus(bus)
@@ -8657,10 +8892,7 @@ def restart_system_kiosk() -> tuple[bool, str]:
     the user-unit path cannot work. Restarting the kiosk wrapper is the
     supported fallback and brings the renderer/browser pair back together.
     """
-    rc, out, err = _run_list(
-        ['sudo', '-n', 'systemctl', 'restart', 'screentra-cast-kiosk@0.service'],
-        timeout=30,
-    )
+    rc, out, err = _restart_kiosk(0)
     return rc == 0, _bound_hardware_message((out or err or f'restart screentra-cast-kiosk@0.service rc={rc}').strip())
 
 
@@ -8768,7 +9000,7 @@ def apply_display_count(cache_dir: Path, max_displays) -> tuple[bool, str, dict]
                 details['steps'].append({'output': name, 'action': 'off', 'code': rc, 'stderr': _bound_hardware_message(err)})
     except Exception as e:
         details['steps'].append({'output_policy': 'skipped', 'error': _bound_hardware_message(str(e))})
-        rc,out,err = _run_list(['sudo', '-n', 'systemctl', 'restart', 'screentra-cast-kiosk@0.service'])
+        rc,out,err = _restart_kiosk(0)
         details['steps'].append({'unit': 'screentra-cast-kiosk@0.service', 'restart_code': rc, 'message': _bound_hardware_message(out or err)})
 
     ok = has_systemctl_user()
@@ -8898,7 +9130,7 @@ def apply_touch_binding(cache_dir: Path, payload: dict) -> tuple[bool, str, dict
         _atomic_write_text(Path(cache_dir, 'touch-device.json'), json.dumps({'path': dev_path, 'name': dev_name}, indent=2))
     details = {'config_path': str(config_path), 'touch_binding': binding, 'steps': []}
     # Restart labwc so rc.xml <touch> mapping is reloaded, then let browser services return.
-    rc, out, err = _run_list(['sudo', '-n', 'systemctl', 'restart', 'screentra-cast-kiosk@0.service'])
+    rc, out, err = _restart_kiosk(0)
     details['steps'].append({'unit': 'screentra-cast-kiosk@0.service', 'restart_code': rc, 'message': _bound_hardware_message(out or err)})
     if has_systemctl_user():
         systemctl_user('restart', 'screentra-client-heartbeat.service')
@@ -9933,7 +10165,7 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
             restarted = False
             restart_message = ''
             if ok and (after_orientation != before_orientation or (requested_orientation is not None and after_orientation == requested_orientation)):
-                rc, out, err = _run_list(['sudo', '-n', 'systemctl', 'restart', 'screentra-cast-kiosk@0.service'])
+                rc, out, err = _restart_kiosk(0)
                 restarted = rc == 0
                 restart_message = _bound_hardware_message(out or err)
             return {'action': action, 'display_index': display_index, 'all_displays': True, 'ok': ok and (restarted or (after_orientation == before_orientation and requested_orientation is None)), 'orientation_changed': after_orientation != before_orientation or requested_orientation is not None, 'kiosk_restarted': restarted, 'message': 'all display configs re-fetched' + ('; kiosk restarted for orientation change' if restarted else (': ' + restart_message if restart_message else '')), 'started_at': started}
@@ -9947,7 +10179,7 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
         restart_message = ''
         if ok and (after_orientation != before_orientation or (requested_orientation is not None and after_orientation == requested_orientation)):
             restart_index = display_index if display_index is not None else 0
-            rc, out, err = _run_list(['sudo', '-n', 'systemctl', 'restart', f'screentra-cast-kiosk@{restart_index}.service'])
+            rc, out, err = _restart_kiosk(restart_index)
             restarted = rc == 0
             restart_message = _bound_hardware_message(out or err)
         return {'action': action, 'display_index': display_index, 'ok': ok and (restarted or (after_orientation == before_orientation and requested_orientation is None)), 'orientation_changed': after_orientation != before_orientation or requested_orientation is not None, 'kiosk_restarted': restarted, 'message': 'config re-fetched' + ('; kiosk restarted for orientation change' if restarted else (': ' + restart_message if restart_message else '')), 'started_at': started}
@@ -10351,7 +10583,15 @@ chown root:root "$SWAY_CONFIG_DIR"
 chmod 0755 "$SWAY_CONFIG_DIR"
 
 # Kill stale children from an earlier compositor/browser stack.
-for prog in sway chromium swaybg; do
+# 0.1.12-rc.2: Ubuntu has no Debian chromium package; use whichever Chromium-family browser is installed.
+KIOSK_BROWSER="${SCREENTRA_BROWSER_BIN:-}"
+if [ -z "$KIOSK_BROWSER" ]; then
+    for candidate in chromium chromium-browser google-chrome-stable google-chrome; do
+        if command -v "$candidate" >/dev/null 2>&1; then KIOSK_BROWSER="$(command -v "$candidate")"; break; fi
+    done
+fi
+KIOSK_BROWSER="${KIOSK_BROWSER:-chromium}"
+for prog in sway chromium swaybg chrome; do
     pkill -9 -u "$BOARD_USER" "$prog" 2>/dev/null || true
 done
 sleep 1
@@ -10665,7 +10905,7 @@ while IFS='|' read -r idx connector port; do
     # fullscreen deterministic on every restart.
     CHROMIUM_PID=""
     for i in $(seq 1 20); do
-        CHROMIUM_PID="$( (pgrep -P "$BROWSER_WRAPPER_PID" -f '/usr/lib/chromium/chromium' || true) | python3 -c 'import sys; print(next((x.strip() for x in sys.stdin if x.strip()), ""))' )"
+        CHROMIUM_PID="$( (pgrep -P "$BROWSER_WRAPPER_PID" -f '/usr/lib/chromium/chromium|/opt/google/chrome/chrome|chromium-browser' || true) | python3 -c 'import sys; print(next((x.strip() for x in sys.stdin if x.strip()), ""))' )"
         [ -n "$CHROMIUM_PID" ] && break
         sleep 0.25
     done
@@ -10713,6 +10953,7 @@ chmod +x "$KIOSK_LAUNCHER"
 ln -sf "$KIOSK_LAUNCHER" "$BIN_DIR/screentra-kiosk-launcher"
 
 install_screentra_cast_service
+install_kiosk_control_units
 
 cat > "$SERVICE" <<EOF
 [Unit]

@@ -400,6 +400,24 @@ def _run_list(args: list[str], timeout: int = 20, input_data: str | None = None,
             selector.close()
 
 
+def _restart_kiosk(index=0):
+    """0.1.12-rc.2: kiosk restart via the root path unit's request file (NoNewPrivileges-safe), else sudo."""
+    try:
+        index = int(index)
+    except (TypeError, ValueError):
+        return 1, '', 'bad display index'
+    if not 0 <= index <= 7:
+        return 1, '', 'display index out of range'
+    control = Path('/run/screentra-cast/control')
+    try:
+        if control.is_dir() and not control.is_symlink():
+            (control / f'restart-kiosk@{index}').write_text('1')
+            return 0, 'restart requested', ''
+    except OSError:
+        pass
+    return _run_list(['sudo', '-n', 'systemctl', 'restart', f'screentra-cast-kiosk@{index}.service'])
+
+
 def ddcutil_detect(bus: str | None = None) -> tuple[bool, str]:
     """Run ddcutil detect to refresh display cache. Returns (ok, message)."""
     bus = _validate_ddc_bus(bus)
@@ -762,10 +780,7 @@ def restart_system_kiosk() -> tuple[bool, str]:
     the user-unit path cannot work. Restarting the kiosk wrapper is the
     supported fallback and brings the renderer/browser pair back together.
     """
-    rc, out, err = _run_list(
-        ['sudo', '-n', 'systemctl', 'restart', 'screentra-cast-kiosk@0.service'],
-        timeout=30,
-    )
+    rc, out, err = _restart_kiosk(0)
     return rc == 0, _bound_hardware_message((out or err or f'restart screentra-cast-kiosk@0.service rc={rc}').strip())
 
 
@@ -873,7 +888,7 @@ def apply_display_count(cache_dir: Path, max_displays) -> tuple[bool, str, dict]
                 details['steps'].append({'output': name, 'action': 'off', 'code': rc, 'stderr': _bound_hardware_message(err)})
     except Exception as e:
         details['steps'].append({'output_policy': 'skipped', 'error': _bound_hardware_message(str(e))})
-        rc,out,err = _run_list(['sudo', '-n', 'systemctl', 'restart', 'screentra-cast-kiosk@0.service'])
+        rc,out,err = _restart_kiosk(0)
         details['steps'].append({'unit': 'screentra-cast-kiosk@0.service', 'restart_code': rc, 'message': _bound_hardware_message(out or err)})
 
     ok = has_systemctl_user()
@@ -1003,7 +1018,7 @@ def apply_touch_binding(cache_dir: Path, payload: dict) -> tuple[bool, str, dict
         _atomic_write_text(Path(cache_dir, 'touch-device.json'), json.dumps({'path': dev_path, 'name': dev_name}, indent=2))
     details = {'config_path': str(config_path), 'touch_binding': binding, 'steps': []}
     # Restart labwc so rc.xml <touch> mapping is reloaded, then let browser services return.
-    rc, out, err = _run_list(['sudo', '-n', 'systemctl', 'restart', 'screentra-cast-kiosk@0.service'])
+    rc, out, err = _restart_kiosk(0)
     details['steps'].append({'unit': 'screentra-cast-kiosk@0.service', 'restart_code': rc, 'message': _bound_hardware_message(out or err)})
     if has_systemctl_user():
         systemctl_user('restart', 'screentra-client-heartbeat.service')
@@ -2038,7 +2053,7 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
             restarted = False
             restart_message = ''
             if ok and (after_orientation != before_orientation or (requested_orientation is not None and after_orientation == requested_orientation)):
-                rc, out, err = _run_list(['sudo', '-n', 'systemctl', 'restart', 'screentra-cast-kiosk@0.service'])
+                rc, out, err = _restart_kiosk(0)
                 restarted = rc == 0
                 restart_message = _bound_hardware_message(out or err)
             return {'action': action, 'display_index': display_index, 'all_displays': True, 'ok': ok and (restarted or (after_orientation == before_orientation and requested_orientation is None)), 'orientation_changed': after_orientation != before_orientation or requested_orientation is not None, 'kiosk_restarted': restarted, 'message': 'all display configs re-fetched' + ('; kiosk restarted for orientation change' if restarted else (': ' + restart_message if restart_message else '')), 'started_at': started}
@@ -2052,7 +2067,7 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
         restart_message = ''
         if ok and (after_orientation != before_orientation or (requested_orientation is not None and after_orientation == requested_orientation)):
             restart_index = display_index if display_index is not None else 0
-            rc, out, err = _run_list(['sudo', '-n', 'systemctl', 'restart', f'screentra-cast-kiosk@{restart_index}.service'])
+            rc, out, err = _restart_kiosk(restart_index)
             restarted = rc == 0
             restart_message = _bound_hardware_message(out or err)
         return {'action': action, 'display_index': display_index, 'ok': ok and (restarted or (after_orientation == before_orientation and requested_orientation is None)), 'orientation_changed': after_orientation != before_orientation or requested_orientation is not None, 'kiosk_restarted': restarted, 'message': 'config re-fetched' + ('; kiosk restarted for orientation change' if restarted else (': ' + restart_message if restart_message else '')), 'started_at': started}

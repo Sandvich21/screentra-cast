@@ -34,7 +34,15 @@ chown root:root "$SWAY_CONFIG_DIR"
 chmod 0755 "$SWAY_CONFIG_DIR"
 
 # Kill stale children from an earlier compositor/browser stack.
-for prog in sway chromium swaybg; do
+# 0.1.12-rc.2: Ubuntu has no Debian chromium package; use whichever Chromium-family browser is installed.
+KIOSK_BROWSER="${SCREENTRA_BROWSER_BIN:-}"
+if [ -z "$KIOSK_BROWSER" ]; then
+    for candidate in chromium chromium-browser google-chrome-stable google-chrome; do
+        if command -v "$candidate" >/dev/null 2>&1; then KIOSK_BROWSER="$(command -v "$candidate")"; break; fi
+    done
+fi
+KIOSK_BROWSER="${KIOSK_BROWSER:-chromium}"
+for prog in sway chromium swaybg chrome; do
     pkill -9 -u "$BOARD_USER" "$prog" 2>/dev/null || true
 done
 sleep 1
@@ -348,7 +356,7 @@ while IFS='|' read -r idx connector port; do
     # fullscreen deterministic on every restart.
     CHROMIUM_PID=""
     for i in $(seq 1 20); do
-        CHROMIUM_PID="$( (pgrep -P "$BROWSER_WRAPPER_PID" -f '/usr/lib/chromium/chromium' || true) | python3 -c 'import sys; print(next((x.strip() for x in sys.stdin if x.strip()), ""))' )"
+        CHROMIUM_PID="$( (pgrep -P "$BROWSER_WRAPPER_PID" -f '/usr/lib/chromium/chromium|/opt/google/chrome/chrome|chromium-browser' || true) | python3 -c 'import sys; print(next((x.strip() for x in sys.stdin if x.strip()), ""))' )"
         [ -n "$CHROMIUM_PID" ] && break
         sleep 0.25
     done

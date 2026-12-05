@@ -5,8 +5,16 @@ SERVER_URL="${SCREENTRA_SERVER_URL:-${RIPLEY_SERVER_URL:-}}"
 DISCOVERED_CA_B64=""
 DISCOVERED_SERVER_NAME=""
 INSTALL_DIR="${SCREENTRA_CLIENT_DIR:-/home/${SCREENTRA_BOARD_USER:-board}/.local/share/screentra-client}"
-BIN_DIR="$HOME/.local/bin"
-SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
+# 0.1.12-rc.2: helper links and user units belong to the player account, never /root/.local (the installer
+# usually runs as root through sudo).
+PLAYER_HOME="/home/${SCREENTRA_BOARD_USER:-board}"
+if [ "$(id -u)" = "0" ]; then
+    BIN_DIR="$PLAYER_HOME/.local/bin"
+    SYSTEMD_USER_DIR="$PLAYER_HOME/.config/systemd/user"
+else
+    BIN_DIR="$HOME/.local/bin"
+    SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
+fi
 CLIENT_ID_FILE="$INSTALL_DIR/client-id"
 HEARTBEAT="$INSTALL_DIR/screentra-client-heartbeat.py"
 RENDERER="$INSTALL_DIR/screentra-client-renderer.py"
@@ -189,11 +197,62 @@ install_client_update_public_key() {
         else
             echo "Verified existing pinned client-update public key at $target."
         fi
+    elif [ ! -s "$target" ] && [ -n "${SERVER_URL:-}" ] && [ -s "${RIPLEY_CA_CERT:-}" ]; then
+        # First install without a bundled key: fetch the server's published key over TLS pinned to the server CA
+        # the operator supplied (the same trust channel the installer itself came through), then pin it.
+        local fetched
+        fetched="$(mktemp)"
+        if curl --fail --silent --show-error --max-time 20 --proto '=https' --tlsv1.2 --cacert "$RIPLEY_CA_CERT" \
+                -o "$fetched" "$SERVER_URL/install/screentra-cast-client-update.pub" \
+            && grep -q 'BEGIN PUBLIC KEY' "$fetched" \
+            && openssl pkey -pubin -in "$fetched" -noout >/dev/null 2>&1; then
+            run_privileged install -D -o root -g root -m 0644 "$fetched" "$target"
+            echo "Installed client-update public key from $SERVER_URL (verified over the server CA) at $target."
+        else
+            echo "WARNING: could not fetch the client-update public key from the server; client self-updates will remain disabled." >&2
+        fi
+        rm -f "$fetched"
     elif [ ! -s "$target" ]; then
         echo "WARNING: client-update public key is missing; client self-updates will remain disabled." >&2
     fi
 }
 
+
+install_kiosk_control_units() {
+    # 0.1.12-rc.2: the player services run with NoNewPrivileges, so `sudo systemctl restart` cannot work from
+    # them.  They drop a request file instead; this root path unit restarts only screentra-cast-kiosk@0-7.
+    local board_user="${SCREENTRA_BOARD_USER:-board}"
+    printf 'd /run/screentra-cast/control 0770 root %s -\n' "$board_user" | run_privileged tee /etc/tmpfiles.d/screentra-cast-control.conf >/dev/null
+    run_privileged systemd-tmpfiles --create /etc/tmpfiles.d/screentra-cast-control.conf || true
+    run_privileged tee /usr/local/libexec/screentra-cast-kiosk-control >/dev/null <<'EOF_CONTROL'
+#!/bin/sh
+# Handle kiosk restart requests dropped by the player account (allowlisted: restart-kiosk@0..7).
+for f in /run/screentra-cast/control/restart-kiosk@*; do
+    [ -e "$f" ] || continue
+    name="${f##*/}"; idx="${name#restart-kiosk@}"
+    rm -f -- "$f"
+    case "$idx" in [0-7]) systemctl restart "screentra-cast-kiosk@$idx.service" ;; esac
+done
+EOF_CONTROL
+    run_privileged chmod 0755 /usr/local/libexec/screentra-cast-kiosk-control
+    run_privileged tee /etc/systemd/system/screentra-cast-kiosk-control.service >/dev/null <<'EOF_CONTROL'
+[Unit]
+Description=Screentra Cast kiosk restart requests
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/screentra-cast-kiosk-control
+EOF_CONTROL
+    run_privileged tee /etc/systemd/system/screentra-cast-kiosk-control.path >/dev/null <<'EOF_CONTROL'
+[Unit]
+Description=Watch for Screentra Cast kiosk restart requests
+[Path]
+PathExistsGlob=/run/screentra-cast/control/restart-kiosk@*
+[Install]
+WantedBy=multi-user.target
+EOF_CONTROL
+    run_privileged systemctl daemon-reload
+    run_privileged systemctl enable --now screentra-cast-kiosk-control.path || echo "WARNING: kiosk control path unit could not be enabled." >&2
+}
 
 install_screentra_cast_service() {
     echo "Installing screentra-cast-kiosk@.service..."
@@ -466,11 +525,24 @@ create_board_user() {
     run_privileged gpasswd -d "$board_user" sudo 2>/dev/null || true
     # Grant only the device-control commands used by the actor. Do not add the
     # player account to sudo or grant unrestricted NOPASSWD access.
-    run_privileged tee /etc/sudoers.d/"$board_user" > /dev/null << 'SUDOERS'
-Cmnd_Alias SCREENTRA_DEVICE_CONTROL = /usr/bin/ddcutil, /usr/bin/cec-client, /usr/bin/systemctl start screentra-cast-kiosk@*.service, /usr/bin/systemctl stop screentra-cast-kiosk@*.service, /usr/bin/systemctl restart screentra-cast-kiosk@*.service, /usr/bin/systemctl try-restart screentra-cast-kiosk@*.service, /usr/bin/systemctl disable --now screentra-cast-kiosk@*.service, /usr/bin/systemctl reboot, /usr/sbin/reboot
-board ALL=(root) NOPASSWD: SCREENTRA_DEVICE_CONTROL
-SUDOERS
+    # sudo-rs (Ubuntu 26.04's default sudo) rejects wildcards in command arguments, so the kiosk units are
+    # enumerated (displays 0-7) instead of `screentra-cast-kiosk@*.service`.
+    local kiosk_cmds="" idx action
+    for idx in 0 1 2 3 4 5 6 7; do
+        for action in start stop restart try-restart "disable --now" is-active; do
+            kiosk_cmds="$kiosk_cmds, /usr/bin/systemctl $action screentra-cast-kiosk@$idx.service"
+        done
+    done
+    printf 'Cmnd_Alias SCREENTRA_DEVICE_CONTROL = /usr/bin/ddcutil, /usr/bin/cec-client%s, /usr/bin/systemctl reboot, /usr/sbin/reboot\n%s ALL=(root) NOPASSWD: SCREENTRA_DEVICE_CONTROL\n' \
+        "$kiosk_cmds" "$board_user" | run_privileged tee /etc/sudoers.d/"$board_user" > /dev/null
     run_privileged chmod 0440 /etc/sudoers.d/"$board_user" 2>/dev/null || true
+    if command -v visudo >/dev/null 2>&1 && ! run_privileged visudo -cf /etc/sudoers.d/"$board_user" >/dev/null 2>&1; then
+        echo "WARNING: sudo rejected /etc/sudoers.d/$board_user; device control falls back to the kiosk control units." >&2
+    fi
+    # Chrome and the user services need these to belong to the player account (a root-owned ~/.config crashed
+    # the browser on Ubuntu 26.04).
+    run_privileged install -d -o "$board_user" -g "$board_user" -m 0755 "$board_home/.config" "$board_home/.local" "$board_home/.local/share" "$board_home/.local/state"
+    run_privileged chown "$board_user:$board_user" "$board_home/.config" "$board_home/.local"
     run_privileged chown -R "$board_user:$board_user" "$INSTALL_DIR"
     echo "[board] board user ready at $board_home"
 }
@@ -543,7 +615,9 @@ required_packages() {
             # python3, sudo, curl, wget, openssl, ca-certificates, dbus, logind
             # display:  (only supported kiosk compositor) + sway (for wlr-randr)
             # browser: chromium
-            echo "python3 python3-venv sudo curl wget openssl ca-certificates dbus libnss3-tools  sway wlrctl seatd chromium ddcutil cec-utils ffmpeg firmware-amd-graphics mesa-va-drivers vainfo"
+            # 0.1.12-rc.2: the browser (chromium / chromium-browser / google-chrome) is detected separately and
+            # distro-specific extras (firmware-amd-graphics is Debian-only) are optional_packages.
+            echo "python3 python3-venv sudo curl wget openssl ca-certificates dbus libnss3-tools sway seatd ffmpeg fonts-noto-color-emoji"
             ;;
         fedora|rhel)
             echo "python3 sudo curl wget openssl ca-certificates dbus nss-tools  seatd chromium ffmpeg"
@@ -561,6 +635,53 @@ required_packages() {
             echo ""
             ;;
     esac
+}
+
+# Best-effort extras: installed one by one when the distribution has them, never fatal.
+optional_packages() {
+    case "$OS_FAMILY" in
+        debian) echo "wlrctl ddcutil cec-utils mesa-va-drivers vainfo firmware-amd-graphics" ;;
+        *) echo "" ;;
+    esac
+}
+
+# Find a Chromium-family browser binary (Debian: chromium; Ubuntu: chromium-browser snap or Google Chrome).
+find_kiosk_browser() {
+    local b
+    for b in chromium chromium-browser google-chrome-stable google-chrome; do
+        if command -v "$b" >/dev/null 2>&1; then command -v "$b"; return 0; fi
+    done
+    return 1
+}
+
+# A stale installer-media entry ("deb cdrom:...") makes `apt-get update` fail on fresh installs; disable it.
+disable_stale_cdrom_sources() {
+    [ -f /etc/apt/sources.list ] || return 0
+    if grep -Eq '^[[:space:]]*deb[[:space:]]+cdrom:' /etc/apt/sources.list; then
+        run_privileged sed -i -E 's/^([[:space:]]*deb[[:space:]]+cdrom:)/# disabled by screentra-cast installer: \1/' /etc/apt/sources.list || true
+        echo "Disabled stale cdrom apt source in /etc/apt/sources.list."
+    fi
+}
+
+ensure_kiosk_browser() {
+    if find_kiosk_browser >/dev/null; then
+        echo "Kiosk browser: $(find_kiosk_browser)"
+        return 0
+    fi
+    case "$OS_PKG" in
+        apt-get)
+            run_privileged apt-get install -y chromium 2>/dev/null \
+                || run_privileged apt-get install -y chromium-browser 2>/dev/null || true ;;
+        dnf|yum) run_privileged $OS_PKG install -y chromium || true ;;
+        pacman) run_privileged pacman -Sy --noconfirm chromium || true ;;
+        apk) run_privileged apk add chromium || true ;;
+        zypper) run_privileged zypper --non-interactive install chromium || true ;;
+    esac
+    if find_kiosk_browser >/dev/null; then
+        echo "Kiosk browser: $(find_kiosk_browser)"
+    else
+        echo "WARNING: no Chromium-family browser found. Install chromium or Google Chrome, then rerun the installer." >&2
+    fi
 }
 
 # Install any missing required packages using the host package manager.
@@ -591,7 +712,8 @@ install_os_dependencies() {
     fi
     case "$OS_PKG" in
         apt-get)
-            run_privileged apt-get update
+            disable_stale_cdrom_sources
+            run_privileged apt-get update || echo "WARNING: apt-get update reported errors; continuing with the existing package lists." >&2
             run_privileged apt-get install -y $missing
             ;;
         dnf|yum)
@@ -612,6 +734,32 @@ install_os_dependencies() {
             ;;
     esac
     echo "Installed:$missing"
+}
+
+install_optional_dependencies() {
+    [ "$OS_PKG" = "apt-get" ] || return 0
+    local p
+    for p in $(optional_packages); do
+        dpkg -s "$p" >/dev/null 2>&1 && continue
+        if apt-cache show "$p" >/dev/null 2>&1; then
+            run_privileged apt-get install -y "$p" >/dev/null 2>&1 || echo "NOTE: optional package $p could not be installed."
+        fi
+    done
+}
+
+# Device timezone: RIPLEY_TIMEZONE (e.g. America/New_York), else the server's timezone from /api/system/time,
+# else leave it alone.  RIPLEY_TIMEZONE=keep skips this step.
+configure_device_timezone() {
+    local tz="${RIPLEY_TIMEZONE:-}"
+    [ "$tz" = "keep" ] && return 0
+    if [ -z "$tz" ] && [ -n "$SERVER_URL" ] && [ -s "${RIPLEY_CA_CERT:-}" ]; then
+        tz="$(curl --fail --silent --max-time 10 --proto '=https' --cacert "$RIPLEY_CA_CERT" "$SERVER_URL/api/system/time" 2>/dev/null \
+            | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d.get("timezone") or d.get("tz") or "")' 2>/dev/null || true)"
+    fi
+    case "$tz" in ''|*[!A-Za-z0-9/_+-]*) return 0 ;; esac
+    if [ -e "/usr/share/zoneinfo/$tz" ] && command -v timedatectl >/dev/null 2>&1; then
+        run_privileged timedatectl set-timezone "$tz" && echo "Device timezone set to $tz."
+    fi
 }
 
 
@@ -873,6 +1021,8 @@ ensure_seat_daemon() {
 detect_os
 VERSION="$CLIENT_VERSION"
 install_os_dependencies
+install_optional_dependencies
+ensure_kiosk_browser
 ensure_dbus
 
 ensure_user_groups
@@ -893,6 +1043,7 @@ write_os_marker
 export RIPLEY_CLIENT_DIR="$INSTALL_DIR"
 export RIPLEY_SERVER_URL="$SERVER_URL"
 export RIPLEY_CA_CERT="$INSTALL_DIR/screentra-cast-signage-ca.crt"
+configure_device_timezone
 
 # Display-governance runs LATER, after the heredoc that writes
 # ripley-display-governance.py to disk. Done at the end of install.
@@ -6741,7 +6892,15 @@ chown "$BOARD_USER:$BOARD_USER" "$XDG_RUNTIME_DIR" "$CACHE_DIR"
 chmod 0700 "$XDG_RUNTIME_DIR"
 
 # Kill stale children from an earlier compositor/browser stack.
-for prog in sway chromium swaybg; do
+# 0.1.12-rc.2: Ubuntu has no Debian chromium package; use whichever Chromium-family browser is installed.
+KIOSK_BROWSER="${SCREENTRA_BROWSER_BIN:-}"
+if [ -z "$KIOSK_BROWSER" ]; then
+    for candidate in chromium chromium-browser google-chrome-stable google-chrome; do
+        if command -v "$candidate" >/dev/null 2>&1; then KIOSK_BROWSER="$(command -v "$candidate")"; break; fi
+    done
+fi
+KIOSK_BROWSER="${KIOSK_BROWSER:-chromium}"
+for prog in sway chromium swaybg chrome; do
     pkill -9 -u "$BOARD_USER" "$prog" 2>/dev/null || true
 done
 sleep 1
@@ -6933,7 +7092,7 @@ while IFS='|' read -r idx connector port; do
     sudo -u "$BOARD_USER" env \
         HOME="$BOARD_HOME" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
         WAYLAND_DISPLAY="$WAYLAND_DISPLAY" \
-        chromium \
+        "$KIOSK_BROWSER" \
         --class="screentra-cast-display-${idx}" \
         --ozone-platform=wayland --hide-cursor --ash-hide-cursor \
         --app="$BROWSER_URL" --kiosk --start-fullscreen \
@@ -6952,7 +7111,7 @@ while IFS='|' read -r idx connector port; do
     # fullscreen deterministic on every restart.
     CHROMIUM_PID=""
     for i in $(seq 1 20); do
-        CHROMIUM_PID="$( (pgrep -P "$BROWSER_WRAPPER_PID" -f '/usr/lib/chromium/chromium' || true) | python3 -c 'import sys; print(next((x.strip() for x in sys.stdin if x.strip()), ""))' )"
+        CHROMIUM_PID="$( (pgrep -P "$BROWSER_WRAPPER_PID" -f '/usr/lib/chromium/chromium|/opt/google/chrome/chrome|chromium-browser' || true) | python3 -c 'import sys; print(next((x.strip() for x in sys.stdin if x.strip()), ""))' )"
         [ -n "$CHROMIUM_PID" ] && break
         sleep 0.25
     done
@@ -7000,6 +7159,7 @@ chmod +x "$KIOSK_LAUNCHER"
 ln -sf "$KIOSK_LAUNCHER" "$BIN_DIR/screentra-kiosk-launcher"
 
 install_screentra_cast_service
+install_kiosk_control_units
 
 cat > "$SERVICE" <<EOF
 [Unit]

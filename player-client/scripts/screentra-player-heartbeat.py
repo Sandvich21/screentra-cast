@@ -1160,6 +1160,24 @@ def sync_installed_fonts(server, cache_dir):
     return {'fonts': len(synced), 'errors': errors[:5]}
 
 
+KIOSK_CONTROL_DIR = Path('/run/screentra-cast/control')
+
+
+def request_kiosk_restart(index=0):
+    """Restart screentra-cast-kiosk@<index>: a request file for the root path unit (works under
+    NoNewPrivileges), falling back to the narrowly scoped sudo rule on older installs."""
+    index = int(index)
+    if not 0 <= index <= 7:
+        raise ValueError('display index out of range')
+    try:
+        if KIOSK_CONTROL_DIR.is_dir() and not KIOSK_CONTROL_DIR.is_symlink():
+            (KIOSK_CONTROL_DIR / f'restart-kiosk@{index}').write_text('1')
+            return
+    except OSError:
+        pass
+    subprocess.run(['sudo', '-n', 'systemctl', 'restart', f'screentra-cast-kiosk@{index}.service'], check=True, timeout=15)
+
+
 def post_addon_status(server, client_id, status):
     validate_status_report(status)
     url = server.rstrip('/') + '/api/clients/' + quote(client_id, safe='') + '/addons/status'
@@ -1502,7 +1520,7 @@ def main():
                 # The kiosk restart can restart this heartbeat service too; writing
                 # afterward caused the same assignment to trigger repeatedly.
                 _atomic_write_text_if_changed(prev_layout_path, current_layout_id)
-                subprocess.run(['sudo', '-n', 'systemctl', 'restart', 'screentra-cast-kiosk@0.service'], check=True, timeout=15)
+                request_kiosk_restart(0)
                 print(f'layout changed {previous_layout_id} -> {current_layout_id}; kiosk restarted', flush=True)
             except Exception as e:
                 print(f'layout-change restart failed: {e}', flush=True)
@@ -1510,7 +1528,7 @@ def main():
             _atomic_write_text_if_changed(prev_layout_path, current_layout_id or '')
         if cfg and current_orientation != previous_orientation:
             try:
-                subprocess.run(['sudo', '-n', 'systemctl', 'restart', 'screentra-cast-kiosk@0.service'], check=True, timeout=15)
+                request_kiosk_restart(0)
                 print(f'orientation changed {previous_orientation} -> {current_orientation}; kiosk restarted', flush=True)
             except Exception as e:
                 print(f'orientation restart failed: {e}', flush=True)

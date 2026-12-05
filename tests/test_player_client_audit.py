@@ -206,7 +206,7 @@ class PlayerClientAuditTests(unittest.TestCase):
         block = source[marker:source.index('        elif cfg and current_layout_id:', marker)]
         self.assertLess(
             block.index('_atomic_write_text_if_changed(prev_layout_path'),
-            block.index('subprocess.run'),
+            block.index('request_kiosk_restart('),
         )
         self.assertIn('_read_real_file(prev_layout_path, 4096)', source)
         self.assertIn("cached_previous = _read_json_file(Path(args.cache_dir) / 'client-config.json', {})", source)
