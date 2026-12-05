@@ -368,15 +368,6 @@ impl PackageStore {
                             skip_reason: None,
                         });
                     }
-                } else if opts.seed && record.manifest_sha256 == verified.manifest_sha256 {
-                    // 0.1.12-rc.2: a re-signed copy of the same bundled package (identical signed manifest, so
-                    // identical per-file digests; only the signature envelope differs) is not a conflict.
-                    return Ok(InstallOutcome {
-                        kind: InstallKind::Skipped,
-                        state: existing,
-                        events: Vec::new(),
-                        skip_reason: Some("bundled package is a re-signed copy of the installed version".into()),
-                    });
                 } else {
                     return Err(PkgError::new(
                         "version_conflict",

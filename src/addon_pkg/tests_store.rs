@@ -321,9 +321,10 @@ fn seeding_a_re_signed_copy_of_the_installed_version_is_skipped_not_a_conflict()
     let seed = InstallOptions { seed: true, source: "seed", ..opts(&tiers) };
     let out = store.install(&raw(&resigned), &trust, &seed).unwrap();
     assert_eq!(out.kind, InstallKind::Skipped);
-    // Different contents under the same version still conflict, seed or not.
+    // Seeding already skips any version at or below the installed one (so the re-signed rc.2 seed packages are
+    // safe on rc.1 servers); a direct upload of different contents under the same version still conflicts.
     let mut other_files = files();
     other_files.insert("web/index.html".into(), b"different".to_vec());
     let other = crate::addon_pkg::builder::build_signed_package(template("acme.air", "1.0.0"), &other_files, &key, signed_at()).unwrap();
-    assert_eq!(store.install(&raw(&other), &trust, &seed).unwrap_err().error.code, "version_conflict");
+    assert_eq!(install(&store, &trust, &other).unwrap_err().error.code, "version_conflict");
 }
