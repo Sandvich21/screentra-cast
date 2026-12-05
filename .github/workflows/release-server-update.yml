@@ -154,4 +154,5 @@ jobs:
             "$RUNNER_TEMP/screentra-cast-player-client-bundle.tar.gz.sig" \
             "$RUNNER_TEMP/screentra-cast-player-client-bundle.tar.gz.sha256" \
             "$RUNNER_TEMP/screentra-cast-client-update.pub" \
+            static/install/screentra-cast-server-install.sh \
             --clobber

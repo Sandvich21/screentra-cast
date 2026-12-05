@@ -65,8 +65,12 @@ Use a fresh Debian 13 amd64 server, or an Ubuntu Server amd64 system with
 PostgreSQL database, dedicated `board` service account, server-local TLS
 certificates, and `screentra-cast-server.service`.
 
-The release installer verifies the SHA-256 checksums for the server binary,
-static archive, and installer bundle before installing them.
+The release installer downloads the signed server update bundle, verifies its
+manifest signature against the pinned server-update key (provisioned at
+`/etc/screentra-cast/server-update-signing.pub`), checks the SHA-256 of the
+binary, static files, add-on helpers and first-party add-on packages, and
+installs them. Older releases that publish `SHA256SUMS` assets still work. If
+an install fails part-way, fix the cause and rerun the same command.
 
 ```bash
 # Stable, validated release. Use a release candidate or RELEASE=nightly only for testing.
@@ -79,7 +83,7 @@ chmod 0755 /tmp/screentra-cast-server-install.sh
 
 sudo env \
   SCREENTRA_CAST_RELEASE_BASE_URL="$BASE" \
-  SCREENTRA_CAST_SERVER_HOST=<server-ip-or-dns> \
+  SCREENTRA_CAST_TARGET_HOST=<server-ip-or-dns> \
   SCREENTRA_CAST_LOCAL_HOSTNAME=<server-ip-or-dns> \
   bash /tmp/screentra-cast-server-install.sh
 ```
