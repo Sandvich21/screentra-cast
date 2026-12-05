@@ -97,7 +97,12 @@
         async function init() {
             const params = window.ScreentraWeatherClassicParams || new URLSearchParams('');
             const requestedFont = params.get('font_family');
-            if (requestedFont && requestedFont.length <= 200 && !/[<>]|javascript:/i.test(requestedFont)) document.documentElement.style.fontFamily = requestedFont;
+            if (requestedFont && requestedFont.length <= 200 && !/[<>]|javascript:/i.test(requestedFont)) {
+                // style.css declares font-family on both html and body, so the body rule wins over an
+                // inherited html value; apply the requested font to both.
+                document.documentElement.style.fontFamily = requestedFont;
+                if (document.body) document.body.style.fontFamily = requestedFont;
+            }
             state.lat = parseFloat(params.get('lat'));
             state.lon = parseFloat(params.get('lon'));
             state.template = params.get('template') || '3day';
