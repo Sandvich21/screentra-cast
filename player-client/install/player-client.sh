@@ -1290,7 +1290,12 @@ def main() -> int:
                 ok = r.status == 200
                 detail = f"status {r.status}"
         except Exception as e:
-            ok, detail = False, str(e)
+            # /api/clients needs an admin session: a 401/403 answer still proves the server is up and TLS verified.
+            code = getattr(e, "code", None)
+            if code in (401, 403):
+                ok, detail = True, f"status {code} (auth required; server answered)"
+            else:
+                ok, detail = False, str(e)
         add("server reachable", ok, f"{server} ({detail})")
     else:
         add("server url configured", False, "RIPLEY_SERVER_URL not set (will be sourced from install args or server file)", required=False)
