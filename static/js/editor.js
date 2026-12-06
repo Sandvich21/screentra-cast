@@ -95,6 +95,10 @@ const Editor = {
     } catch (e) {}
 
     this.bind();
+    if (!this._keyboardShortcutsBound) {
+      this._keyboardShortcutsBound = true;
+      document.addEventListener('keydown', e => this.handleKeyboardShortcut(e));
+    }
 
     // Snap & Grid options — runs after bind() so Editor._tplSnapGrid is initialized
     (() => {
@@ -379,6 +383,44 @@ const Editor = {
     document.addEventListener('change', e => {
       if (e.target && e.target.id === 'interactive-widget-mode') this.renderPalette();
     });
+  },
+
+  handleKeyboardShortcut(e) {
+    const canvas = this.el.canvas;
+    if (!canvas || canvas.offsetParent === null || !canvas.getClientRects().length) return;
+    const target = e.target;
+    if (target?.isContentEditable || target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+    if ([...document.querySelectorAll('dialog[open], .modal-overlay, .account-popup-overlay')].some(overlay => !overlay.hidden && (overlay.offsetParent !== null || getComputedStyle(overlay).display !== 'none'))) return;
+    const command = e.ctrlKey || e.metaKey;
+    if (command && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      this.saveCurrent({ silent: false }).catch(error => alert(error.message));
+      return;
+    }
+    if (command && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      this.duplicateSelectedWidget();
+      return;
+    }
+    if (e.key === 'Delete') {
+      if (this.selectedWidgetId) this.deleteSelectedWidget();
+      return;
+    }
+    const directions = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    const direction = directions[e.key];
+    if (!direction || !this.selectedWidgetId || command || e.altKey) return;
+    const widget = this.currentLayout?.widgets?.find(item => item.id === this.selectedWidgetId);
+    const rect = this.el.canvas?.getBoundingClientRect();
+    if (!widget || !rect?.width || !rect?.height) return;
+    e.preventDefault();
+    const step = e.shiftKey ? 10 : 1;
+    const nx = Math.max(0, Math.min(100 - widget.w, widget.x + direction[0] * step / rect.width * 100));
+    const ny = Math.max(0, Math.min(100 - widget.h, widget.y + direction[1] * step / rect.height * 100));
+    widget.x = nx;
+    widget.y = ny;
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
   },
 
   refresh() {
