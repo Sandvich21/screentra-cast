@@ -1,8 +1,16 @@
 /* ── Editor Body Layout ── */
+#page-editor.active {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    box-sizing: border-box;
+}
 .editor-body {
     display: flex;
     gap: 1rem;
-    height: calc(100vh - 140px);
+    flex: 1 1 auto;
+    min-height: 0;
+    height: auto;
 }
 
 /* ── Widget Palette ── */

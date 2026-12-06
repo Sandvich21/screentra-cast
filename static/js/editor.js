@@ -95,6 +95,10 @@ const Editor = {
     } catch (e) {}
 
     this.bind();
+    if (!this._keyboardShortcutsBound) {
+      this._keyboardShortcutsBound = true;
+      document.addEventListener('keydown', e => this.handleKeyboardShortcut(e));
+    }
 
     // Snap & Grid options — runs after bind() so Editor._tplSnapGrid is initialized
     (() => {
@@ -248,20 +252,9 @@ const Editor = {
                 const displaySel = document.getElementById('assign-display');
                 const assignDo = document.getElementById('assign-do');
                 const displayHint = document.getElementById('assign-display-hint');
-                if (clientSel && !clientSel.dataset.loaded) {
-                    clientSel.dataset.loaded = '1';
-                    ;(async () => {
-                        try {
-                            const clients = await API.getClients();
-                            const online = clients.filter(c => c.status === 'online');
-                            clientSel.replaceChildren(new Option('— Select a device —', ''));
-                            for (const client of online) {
-                                const option = new Option(`${client.name || client.id} (${client.status})`, client.id);
-                                clientSel.appendChild(option);
-                            }
-                            if (online.length === 0) clientSel.replaceChildren(new Option('No online devices', ''));
-                        } catch(e) { clientSel.innerHTML = '<option value="">Failed to load</option>'; }
-                    })();
+                if (clientSel) {
+                    if (!clientSel.dataset.handlersBound) {
+                        clientSel.dataset.handlersBound = '1';
                     clientSel.onchange = async () => {
                         displaySel.disabled = true;
                         displaySel.innerHTML = '<option value="">— Select a display —</option>';
@@ -276,7 +269,7 @@ const Editor = {
                             displays.forEach((d, i) => {
                                 const active = d.status === 'active' || d.status === 'online' || d.assigned_layout_id;
                                 const label = d.label || d.name || `Display ${i}`;
-                                const option = new Option(`${active ? '●' : '●'} ${label} — ${d.status || 'unknown'}`, String(i));
+                                const option = new Option(`${active ? '●' : '●'} ${label} — ${d.status || 'unknown'}`, String(d.display_index == null ? i : d.display_index));
                                 option.dataset.active = String(!!active);
                                 displaySel.appendChild(option);
                             });
@@ -285,6 +278,27 @@ const Editor = {
                         } catch(e) { if (hint) { hint.textContent = 'Failed to load'; hint.style.color = '#f85149'; } }
                     };
                     displaySel.onchange = () => { if (assignDo) assignDo.disabled = !displaySel.value; };
+                    }
+                    const selectedClientId = clientSel.value;
+                    ;(async () => {
+                        try {
+                            const clients = await API.getClients();
+                            clientSel.replaceChildren(new Option('— Select a device —', ''));
+                            for (const client of clients) {
+                                const option = new Option(`${client.name || client.id} (${client.status || 'unknown'})`, client.id);
+                                clientSel.appendChild(option);
+                            }
+                            if (clients.length === 0) clientSel.replaceChildren(new Option('No devices', ''));
+                            if (selectedClientId && clients.some(client => String(client.id) === selectedClientId)) {
+                                clientSel.value = selectedClientId;
+                            } else {
+                                displaySel.replaceChildren(new Option('— Select a display —', ''));
+                                displaySel.disabled = true;
+                                if (assignDo) assignDo.disabled = true;
+                                if (displayHint) displayHint.textContent = 'Choose a device first';
+                            }
+                        } catch(e) { clientSel.innerHTML = '<option value="">Failed to load</option>'; }
+                    })();
                 }
             }
         };
@@ -379,6 +393,44 @@ const Editor = {
     document.addEventListener('change', e => {
       if (e.target && e.target.id === 'interactive-widget-mode') this.renderPalette();
     });
+  },
+
+  handleKeyboardShortcut(e) {
+    const canvas = this.el.canvas;
+    if (!canvas || canvas.offsetParent === null || !canvas.getClientRects().length) return;
+    const target = e.target;
+    if (target?.isContentEditable || target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+    if ([...document.querySelectorAll('dialog[open], .modal-overlay, .account-popup-overlay')].some(overlay => !overlay.hidden && (overlay.offsetParent !== null || getComputedStyle(overlay).display !== 'none'))) return;
+    const command = e.ctrlKey || e.metaKey;
+    if (command && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      this.saveCurrent({ silent: false }).catch(error => alert(error.message));
+      return;
+    }
+    if (command && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      this.duplicateSelectedWidget();
+      return;
+    }
+    if (e.key === 'Delete') {
+      if (this.selectedWidgetId) this.deleteSelectedWidget();
+      return;
+    }
+    const directions = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    const direction = directions[e.key];
+    if (!direction || !this.selectedWidgetId || command || e.altKey) return;
+    const widget = this.currentLayout?.widgets?.find(item => item.id === this.selectedWidgetId);
+    const rect = this.el.canvas?.getBoundingClientRect();
+    if (!widget || !rect?.width || !rect?.height) return;
+    e.preventDefault();
+    const step = e.shiftKey ? 10 : 1;
+    const nx = Math.max(0, Math.min(100 - widget.w, widget.x + direction[0] * step / rect.width * 100));
+    const ny = Math.max(0, Math.min(100 - widget.h, widget.y + direction[1] * step / rect.height * 100));
+    widget.x = nx;
+    widget.y = ny;
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
   },
 
   refresh() {
@@ -2165,6 +2217,7 @@ const Editor = {
     if (mode === 'widget') {
       if (!this.selectedWidget) {
         E.props.insertAdjacentHTML('beforeend', '<p class="props-empty" style="margin-top:10px;">Click a widget on the canvas to edit its properties.</p>');
+        this.renderLayoutCanvasProperties();
         return;
       }
       this.renderLayoutWidgetProps(this.selectedWidget);
@@ -3538,7 +3591,11 @@ const Editor = {
     });
     this._savePromise = operation.catch(() => {});
     try {
-      return await operation;
+      const saved = await operation;
+      if (!silent && !this._publishBusy && this.el.publishStatus) {
+        this.el.publishStatus.textContent = 'Saved, not on screens yet';
+      }
+      return saved;
     } catch (e) {
       if (!silent) throw e;
       console.warn(e);
