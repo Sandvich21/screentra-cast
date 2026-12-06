@@ -7048,7 +7048,7 @@ log "Starting sway..."
 sudo -u "$BOARD_USER" env \
     HOME="$BOARD_HOME" PATH="$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
     env -u WAYLAND_DISPLAY \
-    WLR_BACKENDS="${WLR_BACKENDS:-drm}" \
+    WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}" \
     WLR_RENDERER="${WLR_RENDERER:-gles2}" \
     sway -d -c "$SWAY_CONFIG" \
     >> "$LOG" 2>&1 &

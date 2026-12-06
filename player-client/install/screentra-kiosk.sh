@@ -137,8 +137,14 @@ fi
 {
     printf 'seat * {\n    hide_cursor 3000\n}\n'
     printf 'output * {\n    transform %s\n}\n' "$SWAY_TRANSFORM"
+    TOUCH_MAPPED=0
     while IFS='|' read -r idx connector port; do
         [ -n "$idx" ] || continue
+        if [ "$TOUCH_MAPPED" -eq 0 ]; then
+            # type:touch includes the SiS HID Touch Controller 1111:2073.
+            printf 'input type:touch map_to_output %s\n' "$connector"
+            TOUCH_MAPPED=1
+        fi
         printf 'for_window [app_id="screentra-cast-display-%s"] move container to output %s\n' "$idx" "$connector"
         printf 'for_window [title="^Screentra Cast Display %s"] move container to output %s\n' "$idx" "$connector"
         printf 'for_window [app_id="screentra-cast-display-%s"] fullscreen enable\n' "$idx"
@@ -238,7 +244,7 @@ log "Starting sway..."
 sudo -u "$BOARD_USER" env \
     HOME="$BOARD_HOME" PATH="$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
     env -u WAYLAND_DISPLAY \
-    WLR_BACKENDS="${WLR_BACKENDS:-drm}" \
+    WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}" \
     "${SWAY_RENDERER_ENV[@]}" \
     sway -d -c "$SWAY_CONFIG_DIR/config" \
     >> "$LOG" 2>&1 &
