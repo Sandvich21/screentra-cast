@@ -1,8 +1,50 @@
-# E-signature forms add-on (phase 1)
+# E-signature forms add-on
 
-Add-on id `screentra.esign`, version 0.1.0. People fill in and sign forms on a
+Add-on id `screentra.esign`, version 0.2.0. People fill in and sign forms on a
 touch kiosk or in the admin console. The server checks every calculation, writes
 a flattened PDF, seals it, and keeps an append-only history.
+
+## Turning it on
+
+The add-on ships in `addon-packages/screentra-esign/manifest.json` and is installed **disabled**.
+Turn it on in **System › Add-ons**. While it is on:
+
+* the **E-Signatures** page appears in the sidebar (the manifest declares it under `admin_pages`; only host pages on an allowlist can be declared)
+* `/api/esign/*` and `/esign-kiosk.html` answer
+
+While it is off, those routes return 404 and the sidebar item is hidden.
+Layout submissions bound to a form get 503, so displays keep them in their offline spool and retry. No data is deleted.
+
+## Form builder (Forms tab)
+
+* Create, edit, duplicate, archive and restore forms. The weekly timesheet and purchase requisition are editable starting points.
+* Field types: text, long text, number, whole number, date, time, email, choice, checkbox, hyperlink, formula and signature (where the signature block goes; one per form).
+* Tables with typed columns, row limits, subtotals by group and row checks. Totals and form checks use the same formula language.
+* Formula editor:
+  * Insert-field picker lists only the names the server accepts at that position: fields above, columns to the left, `table.column` in totals.
+  * Syntax and reference errors show live.
+  * Shows the value calculated from the fill preview.
+* Required fields, signer role label, and signer groups (who may sign; set a person's groups on the Signers tab).
+* Live fill preview, and a PDF preview rendered by the server (`POST /templates/preview` returns a short-lived `/preview/<random>.pdf`).
+* Saving makes a new version (`esign_template_versions`). Signed documents and open drafts stay on the version they started with. A Versions panel shows the signed revisions per version.
+* A JSON view to copy a form between servers.
+* **Make a layout** creates an interactive layout already mapped to the form.
+
+## Interactive layouts → forms
+
+In the layout editor, **Data capture › Send submissions to › An e-sign form**:
+
+* **Each submission** either creates a new form, or adds a row to the person's open form for the week, day or month. Weeks run Monday to Sunday.
+  The form's period field gets the first or last day of the period.
+* **Who is submitting:** employee code and PIN widgets, the person signed in at the kiosk linked to that display (Kiosks › Edit › Next to display), or anyone.
+* **Signature:** signed later (the entry becomes a draft), or not required (sealed right away, or finalized by an admin for row-per-entry forms).
+* Map each widget to a form field (`f.<field>`), a column of the added row (`r.<column>`), or `$code` / `$pin`.
+  The PIN box is masked on the display and never stored. Publishing checks the mapping: unknown fields and unmapped required fields block publish.
+
+Players send entries through the normal interactive-data submit endpoint, with the display's client UUID as an idempotency key, so offline replays are counted once.
+The server validates and recalculates every entry against the pinned form version.
+Drafts are listed under **E-Signatures › Drafts**: open, sign here, finalize (no signature), or discard. People sign their own drafts at a kiosk under **My forms to sign**.
+Signing checks the draft version, so rows that arrive while someone is signing are never lost silently.
 
 ## What's in phase 1
 
@@ -59,7 +101,7 @@ a flattened PDF, seals it, and keeps an append-only history.
 
 ## Admin UI
 
-**E-Signatures** in the sidebar, admin only. Tabs: Documents, Timesheets, Fill & sign, Signers, Kiosks, Verify a PDF, Forms, Audit log.
+**E-Signatures** in the sidebar (only while the add-on is on), admin only. Tabs: Documents, Drafts, Timesheets, Fill & sign, Forms, Signers, Kiosks, Verify a PDF, Audit log.
 
 ## API
 
@@ -69,11 +111,16 @@ All routes are under `/api/esign`. Admin routes need the admin role. Capability 
 |---|---|---|
 | GET | `/status` | version, seal key fingerprint, libraries, counts |
 | GET/POST | `/templates` | list / create a form |
-| GET/PUT | `/templates/{id}` | read / new version |
+| GET/PUT | `/templates/{id}` | read / new version (`archived` to archive or restore) |
+| POST | `/templates/preview` | PDF preview of an unsaved definition, returns a 10-minute URL |
+| POST | `/templates/{id}/duplicate` | copy as a new form |
+| GET | `/templates/{id}/versions` | versions and signed revisions per version |
+| POST | `/templates/{id}/layout` | create an interactive layout mapped to the form |
+| GET/POST | `/drafts`, `/drafts/{id}`, `/drafts/{id}/finalize`, `/drafts/{id}/discard` | layout drafts |
 | GET/POST | `/signers` | list / add a person (code, name, PIN, optional card UID) |
 | PATCH | `/signers/{id}` | rename, new PIN, card, deactivate, unlock |
 | GET/POST | `/kiosks` | list / create (returns the link once) |
-| DELETE | `/kiosks/{id}` | revoke |
+| PUT/DELETE | `/kiosks/{id}` | edit (name, idle, forms, linked display) / revoke |
 | POST | `/identify`, `/logout` | console signer session (`X-Esign-Session`) |
 | POST | `/compute` | dry-run calculations |
 | GET/POST | `/documents` | list (kind, signer, from, to) / sign a new document |
@@ -87,13 +134,13 @@ All routes are under `/api/esign`. Admin routes need the admin role. Capability 
 | GET | `/audit` | audit log (document, signer, limit) |
 
 Kiosk routes (`/api/esign/kiosk/...`) authenticate with the `X-Esign-Kiosk` key and, once someone has signed in, with `X-Esign-Session`:
-`config`, `identify`, `ping`, `logout`, `compute`, `documents` (GET own / POST sign), `documents/{id}`, `documents/{id}/revisions`.
+`config`, `identify`, `ping`, `logout`, `compute`, `documents` (GET own / POST sign, with `draft_id` and `draft_version` to sign a draft), `documents/{id}`, `documents/{id}/revisions`, `drafts`, `drafts/{id}`.
 
 ## Storage
 
 Tables: `esign_templates`, `esign_template_versions`, `esign_signers`, `esign_kiosks`, `esign_sessions`,
-`esign_documents`, `esign_revisions`, `esign_keys`, `esign_audit`.
-The Postgres migration is `migrations/postgres/0010_esign.sql`; SQLite uses the same SQL with INTEGER.
+`esign_documents`, `esign_revisions`, `esign_keys`, `esign_audit`, `esign_drafts`, `esign_layout_entries`.
+The Postgres migrations are `migrations/postgres/0010_esign.sql` and `0011_esign_drafts.sql`; SQLite uses the same SQL with INTEGER.
 The add-on doesn't touch the other tables.
 
 ## Libraries and licenses
@@ -119,6 +166,8 @@ The PDF writer, the expression evaluator and the signature pad were written for 
 * Rust (`src/esign/tests.rs`, 24 tests) covers the evaluator, both templates, rule checks, link validation, PDF structure and determinism, the seal, the key file, the signature, PIN and card rules, and append-only code.
   It also covers full HTTP flows on SQLite: kiosk sign, wrong totals refused, verify and tamper, correction, lockout, idle timeout, revoked kiosk, CSV safety, console signing, and template versions.
   The middleware test `esign_routes_are_admin_only_except_the_kiosk` is also new.
+* Add-on, builder and layout tests: gating (routes 404 when off, data kept, manifest page allowlist), builder rules, duplicate/versions/archive/preview, weekly drafts from layout rows with replay idempotency and kiosk signing (including a stale draft version), anonymous no-signature entries sealed once, kiosk identity, groups, finalize/discard, and publish-time mapping checks.
+* JS (`tests/esign-builder.integration.js`) checks the builder's key and formula rules.
 * JS (`tests/esign-expr.integration.js`) checks that the browser evaluator matches the server on `tests/fixtures/esign-parity.json`, which a Rust test generates (rerun with `ESIGN_UPDATE_FIXTURE=1` after changing the templates or the evaluator).
 
 ## Known gaps and next phases
@@ -128,6 +177,10 @@ The PDF writer, the expression evaluator and the signature pad were written for 
   So product links in the admin document view show the URL but aren't clickable there. They are clickable in the sealed PDF and present in the CSV.
   The add-on doesn't override that guard.
 * Records aren't mirrored into interactive-data tables. Use the CSV export or the API.
+* One signer role per form (no countersigning yet).
+* The PIN typed on a display sits in that display's offline spool until it is sent (never stored on the server).
+* "Person signed in at the kiosk" needs a kiosk linked to the display, and uses the kiosk session active when the entry was collected.
+* Anonymous drafts that need a signature can be signed only in the admin console, not from a kiosk's "My forms to sign".
 * Phase 2, emailed signing links: the session origin `link:<id>` is reserved. Phase 3, uploading arbitrary PDFs to sign, isn't started.
 * There's no approval workflow (for example, a supervisor countersigning) yet.
 * Seal keys can't be rotated from the UI. To rotate one, replace the key file; old keys stay in `esign_keys`.
