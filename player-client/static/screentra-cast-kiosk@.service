@@ -2,6 +2,7 @@
 Description=Screentra Cast Kiosk Display %i
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -20,6 +21,9 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 ExecStart=/usr/local/bin/screentra-kiosk.sh
 Restart=always
 RestartSec=5
+# RestartSteps and RestartMaxDelaySec require systemd 254 or newer.
+RestartSteps=6
+RestartMaxDelaySec=300
 # Actor-triggered kiosk refreshes terminate this wrapper with SIGTERM. Treat
 # that controlled handoff as a successful stop rather than a crash.
 SuccessExitStatus=143 SIGTERM

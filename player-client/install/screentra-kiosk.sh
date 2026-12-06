@@ -115,8 +115,8 @@ for attempt in $(seq 1 20); do
     fi
 done
 if [ -z "$DISPLAY_SPEC" ]; then
-    log "ERROR: no active display mapping; refusing to start an empty compositor"
-    exit 1
+    log "ERROR: no active display mapping; refusing to start an empty compositor (exit 75; systemd will retry with backoff)"
+    exit 75
 fi
 log "Active displays: $(printf '%s' "$DISPLAY_SPEC" | tr '\n' ' ')"
 

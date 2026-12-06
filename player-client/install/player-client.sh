@@ -267,6 +267,7 @@ install_screentra_cast_service() {
 Description=Screentra Cast Kiosk Display %i
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -285,6 +286,9 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 ExecStart=/usr/local/bin/screentra-kiosk.sh
 Restart=always
 RestartSec=5
+# RestartSteps and RestartMaxDelaySec require systemd 254 or newer.
+RestartSteps=6
+RestartMaxDelaySec=300
 Environment=HOME=/home/board
 # The launcher selects the GLES2 workaround only for AMD amdgpu hardware.
 # Other devices use wlroots' default renderer unless explicitly overridden.
