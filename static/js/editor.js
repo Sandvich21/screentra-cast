@@ -3723,6 +3723,7 @@ const Editor = {
     // finish after a newer one and overwrite the latest draft.
     const snapshot = JSON.parse(JSON.stringify(layout));
     const saveSeq = this._saveSeq = (this._saveSeq || 0) + 1;
+    const sentKey = this._historySnapshot(snapshot);
     const operation = this._savePromise.then(async () => {
       const saved = await API.saveLayout(snapshot);
       this._normalizeLayout(saved);
@@ -3730,6 +3731,9 @@ const Editor = {
       if (saveSeq !== this._saveSeq) return saved;
       const idx = this.layouts.findIndex(l => l.id === saved.id);
       if (idx >= 0) this.layouts[idx] = saved;
+      // The server's copy can differ cosmetically (f32 rounding, defaults); it is the same history step.
+      const historyEntry = this._history?.[saved.id];
+      if (historyEntry && historyEntry.base === sentKey) historyEntry.base = this._historySnapshot(saved);
       if (this.selectedWidgetId && saved.widgets) {
         const live = saved.widgets.find(x => x.id === this.selectedWidgetId);
         if (live) this.selectedWidget = live;
