@@ -1094,6 +1094,10 @@ const Editor = {
     } else {
       E.canvas.classList.remove('interactive-grid-visible');
     }
+    this._bindCanvasZoom();
+    if ((this._canvasZoom || 'fit') === 'fit') this.setCanvasZoom('fit');
+    // Installed fonts (e.g. Lobster) must be loaded in the editor document for the canvas to look like the player.
+    if (typeof this._fetchInstalledFonts === 'function' && !this._installedFontsPromise) this._fetchInstalledFonts().catch?.(() => {});
     E.canvas.innerHTML = widgets.slice().sort((a, b) => a.z - b.z).map(w => this.renderLayoutWidget(w)).join('');
     this._fitTrafficTemplateText();
     this.bindLayoutWidgetNodes();
@@ -1767,8 +1771,14 @@ const Editor = {
     const p = w.props || {};
     // Normal (display) widgets
     if (w.type === 'text') {
+      // Rendered like player.js: centred flex box, player default size 24, align, shadow and outline.
       const fontFamily = this.esc(p.font_family || p.fontFamily || 'sans-serif');
-      return `<div style="font-size:${this.editorFontCss(p.font_size || p.fontSize || 16)};color:${this.esc(p.color || '#fff')};font-family:${fontFamily};padding:4px;">${this.esc(window.LayoutModel ? window.LayoutModel.textOf(p) : (p.content ?? p.text ?? ''))}</div>`;
+      const align = ['left', 'center', 'right', 'justify'].includes(String(p.align || '').toLowerCase()) ? String(p.align).toLowerCase() : 'center';
+      const justify = align === 'left' ? 'flex-start' : align === 'right' ? 'flex-end' : 'center';
+      const cssColor = value => /^#[0-9a-fA-F]{3,8}$/.test(String(value || '')) ? String(value) : '#000000';
+      const shadow = p.text_shadow_enabled ? `text-shadow:${Number(p.text_shadow_x ?? 2) || 0}px ${Number(p.text_shadow_y ?? 2) || 0}px ${Number(p.text_shadow_blur ?? 4) || 0}px ${cssColor(p.text_shadow_color)};` : '';
+      const outline = p.text_outline_enabled ? `-webkit-text-stroke:${Number(p.text_outline_width ?? 1) || 0}px ${cssColor(p.text_outline_color)};` : '';
+      return `<div class="editor-text-preview" style="width:100%;height:100%;display:flex;align-items:center;justify-content:${justify};overflow:hidden;font-size:${this.editorFontCss(p.font_size || p.fontSize || 24)};color:${this.esc(p.color || '#fff')};font-family:${fontFamily};text-align:${align};${shadow}${outline}">${this.esc(window.LayoutModel ? window.LayoutModel.textOf(p) : (p.content ?? p.text ?? ''))}</div>`;
     }
     if (w.type === 'image') {
       const fit = ['cover', 'contain', 'fill', 'none', 'scale-down'].includes(p.fit) ? p.fit : 'cover';
@@ -1789,7 +1799,7 @@ const Editor = {
     if (w.type === 'clock') {
       const fontFamily = this.esc(p.font_family || p.fontFamily || 'sans-serif');
       const color = this.esc(p.color || '#ffffff');
-      return `<div data-editor-clock-id="${this.esc(w.id)}" style="font-size:${this.editorFontCss(Math.max(6, Math.min(400, Number(p.font_size) || 36)))};font-weight:bold;color:${color};font-family:${fontFamily};text-align:center;line-height:1;">${this.esc(this._formatEditorClock(p.format, p.show_seconds))}</div>`;
+      return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;"><div data-editor-clock-id="${this.esc(w.id)}" style="white-space:nowrap;font-size:${this.editorFontCss(Math.max(6, Math.min(400, Number(p.font_size) || 36)))};font-weight:bold;color:${color};font-family:${fontFamily};text-align:center;line-height:1;">${this.esc(this._formatEditorClock(p.format, p.show_seconds))}</div></div>`;
     }
     if (w.type === 'date') {
       const fontFamily = this.esc(p.font_family || p.fontFamily || 'sans-serif');
@@ -3751,6 +3761,84 @@ const Editor = {
   },
 
 
+
+  // ── Zoom / pan ───────────────────────────────────────────────────────────
+  // Zoom changes the canvas element's CSS width (never a transform), so pointer maths (percent of the canvas rect)
+  // and the cqw-based font sizes stay exact at every zoom level. 'fit' = the stylesheet's responsive size.
+  _outputWidth() { return this.currentLayout?.canvas_orientation === 'portrait' ? 1080 : 1920; },
+
+  setCanvasZoom(mode) {
+    const canvas = this.el.canvas;
+    const viewport = document.getElementById('interactive-canvas-viewport');
+    if (!canvas) return;
+    const current = this._canvasZoom || 'fit';
+    if (current === 'fit' && mode !== 'fit') this._fitCanvasWidth = canvas.getBoundingClientRect().width || 960;
+    const fitWidth = this._fitCanvasWidth || 960;
+    const currentWidth = current === 'fit' ? fitWidth : canvas.getBoundingClientRect().width;
+    let width = null;
+    if (mode === 'in') width = currentWidth * 1.25;
+    else if (mode === 'out') width = currentWidth / 1.25;
+    else if (mode === 'actual') width = this._outputWidth();
+    else if (typeof mode === 'number') width = mode;
+    if (width != null) width = Math.max(240, Math.min(this._outputWidth() * 2, width));
+    if (width == null || (mode === 'out' && width <= fitWidth)) {
+      this._canvasZoom = 'fit';
+      canvas.style.width = '';
+      viewport?.classList.remove('zoomed');
+    } else {
+      this._canvasZoom = width;
+      viewport?.classList.add('zoomed');
+      canvas.style.width = Math.round(width) + 'px';
+    }
+    const label = document.getElementById('canvas-zoom-label');
+    if (label) {
+      const real = canvas.getBoundingClientRect().width / this._outputWidth();
+      label.textContent = this._canvasZoom === 'fit' ? `Fit · ${Math.round(real * 100)}%` : `${Math.round(real * 100)}%`;
+      label.title = 'Share of the real output size (100% = 1:1)';
+    }
+    this._fitTrafficTemplateText?.();
+  },
+
+  _bindCanvasZoom() {
+    if (this._canvasZoomBound) return;
+    const viewport = document.getElementById('interactive-canvas-viewport');
+    const bar = document.getElementById('canvas-zoom-bar');
+    if (!viewport || !bar) return;
+    this._canvasZoomBound = true;
+    bar.querySelectorAll('[data-zoom]').forEach(button => button.addEventListener('click', () => this.setCanvasZoom(button.dataset.zoom)));
+    viewport.addEventListener('wheel', e => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      this.setCanvasZoom(e.deltaY < 0 ? 'in' : 'out');
+    }, { passive: false });
+    // Pan: hold Space and drag, or drag with the middle mouse button.
+    let pan = null;
+    document.addEventListener('keydown', e => {
+      if (e.code !== 'Space' || e.repeat || e.target?.closest?.('input, textarea, select, button, [contenteditable="true"]')) return;
+      if (!this.el.canvas || this.el.canvas.offsetParent === null || !viewport.classList.contains('zoomed')) return;
+      this._spacePan = true;
+      viewport.classList.add('pan-ready');
+      e.preventDefault();
+    });
+    document.addEventListener('keyup', e => { if (e.code === 'Space') { this._spacePan = false; viewport.classList.remove('pan-ready'); } });
+    viewport.addEventListener('pointerdown', e => {
+      if (!(e.button === 1 || (e.button === 0 && this._spacePan))) return;
+      e.preventDefault();
+      e.stopPropagation();
+      pan = { x: e.clientX, y: e.clientY, left: viewport.scrollLeft, top: viewport.scrollTop, id: e.pointerId };
+      viewport.classList.add('panning');
+      viewport.setPointerCapture(e.pointerId);
+    }, true);
+    viewport.addEventListener('pointermove', e => {
+      if (!pan || e.pointerId !== pan.id) return;
+      viewport.scrollLeft = pan.left - (e.clientX - pan.x);
+      viewport.scrollTop = pan.top - (e.clientY - pan.y);
+    });
+    const end = e => { if (pan && e.pointerId === pan.id) { pan = null; viewport.classList.remove('panning'); } };
+    viewport.addEventListener('pointerup', end);
+    viewport.addEventListener('pointercancel', end);
+    window.addEventListener('resize', () => { if ((this._canvasZoom || 'fit') === 'fit') this.setCanvasZoom('fit'); });
+  },
 
   // ── Multi-select, align, distribute ─────────────────────────────────────
   _selectionIds() {

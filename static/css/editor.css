@@ -910,3 +910,20 @@
   .layout-slideshow-picker-footer > div { width: 100%; }
   .layout-slideshow-picker-footer button { flex: 1; }
 }
+
+/* ── Canvas zoom / pan (0.1.13) ── */
+.canvas-viewport {
+    flex: 1;
+    width: 100%;
+    min-height: 0;
+    display: flex;
+    overflow: auto;
+}
+.canvas-viewport > .canvas { margin: auto; flex: 0 0 auto; }
+.canvas-viewport.zoomed > .canvas { max-width: none; max-height: none; }
+.canvas-viewport.panning, .canvas-viewport.pan-ready { cursor: grab; }
+.canvas-viewport.panning { cursor: grabbing; user-select: none; }
+.canvas-footer { display: flex; align-items: center; justify-content: space-between; gap: .75rem; width: 100%; margin-top: .4rem; }
+.canvas-zoom-bar { display: flex; align-items: center; gap: .25rem; }
+.canvas-zoom-bar .btn { padding: .15rem .5rem; font-size: .75rem; }
+.canvas-zoom-label { min-width: 3.4rem; text-align: center; font-size: .75rem; color: var(--text-muted); }

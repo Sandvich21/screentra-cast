@@ -208,10 +208,21 @@
 
                     <!-- Canvas -->
                     <div id="interactive-canvas-wrapper" class="canvas-wrapper">
-                        <div id="interactive-canvas" class="canvas" tabindex="0">
-                            <div class="canvas-empty">Select or create a layout to begin</div>
+                        <div id="interactive-canvas-viewport" class="canvas-viewport">
+                            <div id="interactive-canvas" class="canvas" tabindex="0">
+                                <div class="canvas-empty">Select or create a layout to begin</div>
+                            </div>
                         </div>
-                        <div id="interactive-canvas-info" class="canvas-info"></div>
+                        <div class="canvas-footer">
+                            <div id="interactive-canvas-info" class="canvas-info"></div>
+                            <div id="canvas-zoom-bar" class="canvas-zoom-bar" role="toolbar" aria-label="Canvas zoom">
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="out" title="Zoom out (Ctrl+wheel)">−</button>
+                                <span id="canvas-zoom-label" class="canvas-zoom-label">Fit</span>
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="in" title="Zoom in (Ctrl+wheel)">+</button>
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="fit" title="Fit the canvas to the window">Fit</button>
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="actual" title="Show the canvas at the real output size (1920×1080 / 1080×1920 CSS px), as the player draws it">1:1 output</button>
+                            </div>
+                        </div>
                     </div>
 
                     <!-- Properties Panel -->
