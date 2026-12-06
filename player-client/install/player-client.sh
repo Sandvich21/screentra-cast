@@ -317,23 +317,57 @@ EOF_UNIT
     fi
     # Copy kiosk script from install dir (bundled by build-installer.py as static file)
     run_privileged install -m 0755 "$INSTALL_DIR/screentra-kiosk.sh" /usr/local/bin/screentra-kiosk.sh
+    # Rotate by size, not by day: `size` rotates as soon as a log passes 50M whenever logrotate runs, and the hourly
+    # timer below makes that check happen every hour (the distro's logrotate timer only runs daily). copytruncate
+    # because the kiosk children keep the file open through >> redirects; `create` is ignored with copytruncate, so
+    # it is not listed (the log keeps its 0640 root mode).
     run_privileged tee /etc/logrotate.d/screentra-cast-kiosk >/dev/null <<'EOF_LOGROTATE'
 /var/log/screentra-cast/*.log {
-    daily
+    size 50M
     rotate 7
-    maxsize 50M
+    maxage 14
     missingok
     notifempty
     compress
     delaycompress
     copytruncate
-    create 0640 root root
 }
 EOF_LOGROTATE
     run_privileged chmod 0644 /etc/logrotate.d/screentra-cast-kiosk
+    local logrotate_bin
+    logrotate_bin="$(command -v logrotate 2>/dev/null || true)"
+    if [ -n "$logrotate_bin" ]; then
+        run_privileged tee /etc/systemd/system/screentra-cast-logrotate.service >/dev/null <<EOF_LOGROTATE_SERVICE
+[Unit]
+Description=Rotate Screentra Cast kiosk logs by size
+
+[Service]
+Type=oneshot
+ExecStart=$logrotate_bin /etc/logrotate.d/screentra-cast-kiosk
+EOF_LOGROTATE_SERVICE
+        run_privileged tee /etc/systemd/system/screentra-cast-logrotate.timer >/dev/null <<'EOF_LOGROTATE_TIMER'
+[Unit]
+Description=Hourly size check for Screentra Cast kiosk logs
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF_LOGROTATE_TIMER
+        run_privileged chmod 0644 /etc/systemd/system/screentra-cast-logrotate.service /etc/systemd/system/screentra-cast-logrotate.timer
+    else
+        echo "WARNING: logrotate is not installed; /var/log/screentra-cast/kiosk.log will not be rotated."
+    fi
     # Install and enable the systemd unit
     run_privileged install -m 0644 "$unit_src" /etc/systemd/system/screentra-cast-kiosk@.service
     run_privileged systemctl daemon-reload
+    if [ -n "$logrotate_bin" ]; then
+        run_privileged systemctl enable --now screentra-cast-logrotate.timer >/dev/null 2>&1 \
+            || echo "WARNING: could not enable screentra-cast-logrotate.timer; kiosk.log rotation falls back to the distro's daily logrotate."
+    fi
     if ! run_privileged systemctl enable --now screentra-cast-kiosk@0.service; then
         echo "WARNING: could not start screentra-cast-kiosk@0.service from this session; it remains enabled for the next physical seat login."
     fi

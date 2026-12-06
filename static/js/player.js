@@ -1373,9 +1373,6 @@ function interactiveThankYou(root, capture) {
   setTimeout(function(){ if (overlay.parentNode) overlay.remove(); }, seconds * 1000);
 }
 
-var playerDisplayIndex = null;
-// Include the known display index in interactive data submissions.
-// Returns {ok:true} on save, {ok:false, message, errors} otherwise.
 // Mirrors the server's validate_record (src/interactive_data.rs) for the rules a kiosk form can break, so a record
 // that will be spooled offline is checked before the visitor walks away.  The server stays authoritative online.
 function interactiveValidateLocally(capture, values) {
@@ -1420,6 +1417,9 @@ function interactiveValidateLocally(capture, values) {
   return errors;
 }
 
+var playerDisplayIndex = null;
+// Include the known display index in interactive data submissions.
+// Returns {ok:true} on save, {ok:false, message, errors} otherwise.
 async function submitInteractiveRecord(clientId, layout, widgets, root) {
   var capture = layout.data_capture;
   var collected = interactiveCollectValues(layout, widgets, root);

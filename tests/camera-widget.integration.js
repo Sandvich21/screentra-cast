@@ -43,8 +43,9 @@ assert.doesNotMatch(playerSource, /previewCameraAuthToken|startAuthenticatedCame
 assert.doesNotMatch(previewSource, /initCameraStreamWidgets|camera-stream\.mjpeg/);
 assert.match(middlewareSource, /"\/camera-stream\.mjpeg"/);
 assert.match(editorApiSource, /\/api\/layouts\/\$\{id\}\/edit/);
-assert.match(cachedRendererSource, /function cachedLayoutPercent\(value\)/);
-assert.match(cachedRendererSource, /cachedLayoutPercent\(Number\(w\.x\)\|\|0\)/);
+// The dead cachedLayoutPercent helper is gone; styleFor applies the shared geometry rule itself.
+assert.doesNotMatch(cachedRendererSource, /cachedLayoutPercent/);
+assert.match(cachedRendererSource, /percentMode=!\[rx,ry,rw,rh\]\.every\(/);
 assert.match(cachedRendererSource, /def _camera_public_layout\(layout: dict\)/);
 assert.match(cachedRendererSource, /props\.pop\('stream_url', None\)/);
 

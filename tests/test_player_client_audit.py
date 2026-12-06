@@ -189,6 +189,19 @@ class PlayerClientAuditTests(unittest.TestCase):
         self.assertIn("screentra-capability-refresh", source)
         self.assertIn("window.location.replace(PLAYER_RENDERER_URL)", source)
 
+    def test_kiosk_log_rotates_by_size_on_an_hourly_timer(self):
+        source = (ROOT / 'player-client/install/player-client.sh').read_text()
+        start = source.index("<<'EOF_LOGROTATE'")
+        conf = source[start:source.index('\nEOF_LOGROTATE\n', start)]
+        self.assertIn('size 50M', conf)
+        self.assertIn('copytruncate', conf)
+        # `create` is ignored with copytruncate, and `daily` + maxsize only checked once a day.
+        self.assertNotIn('create ', conf)
+        self.assertNotIn('daily', conf)
+        self.assertIn('OnCalendar=hourly', source)
+        self.assertIn('systemctl enable --now screentra-cast-logrotate.timer', source)
+        self.assertIn('ExecStart=$logrotate_bin /etc/logrotate.d/screentra-cast-kiosk', source)
+
     def test_kiosk_unit_marks_actor_refresh_as_successful(self):
         source = (ROOT / 'player-client/static/screentra-cast-kiosk@.service').read_text()
         self.assertIn('SuccessExitStatus=143 SIGTERM', source)
