@@ -252,20 +252,9 @@ const Editor = {
                 const displaySel = document.getElementById('assign-display');
                 const assignDo = document.getElementById('assign-do');
                 const displayHint = document.getElementById('assign-display-hint');
-                if (clientSel && !clientSel.dataset.loaded) {
-                    clientSel.dataset.loaded = '1';
-                    ;(async () => {
-                        try {
-                            const clients = await API.getClients();
-                            const online = clients.filter(c => c.status === 'online');
-                            clientSel.replaceChildren(new Option('— Select a device —', ''));
-                            for (const client of online) {
-                                const option = new Option(`${client.name || client.id} (${client.status})`, client.id);
-                                clientSel.appendChild(option);
-                            }
-                            if (online.length === 0) clientSel.replaceChildren(new Option('No online devices', ''));
-                        } catch(e) { clientSel.innerHTML = '<option value="">Failed to load</option>'; }
-                    })();
+                if (clientSel) {
+                    if (!clientSel.dataset.handlersBound) {
+                        clientSel.dataset.handlersBound = '1';
                     clientSel.onchange = async () => {
                         displaySel.disabled = true;
                         displaySel.innerHTML = '<option value="">— Select a display —</option>';
@@ -280,7 +269,7 @@ const Editor = {
                             displays.forEach((d, i) => {
                                 const active = d.status === 'active' || d.status === 'online' || d.assigned_layout_id;
                                 const label = d.label || d.name || `Display ${i}`;
-                                const option = new Option(`${active ? '●' : '●'} ${label} — ${d.status || 'unknown'}`, String(i));
+                                const option = new Option(`${active ? '●' : '●'} ${label} — ${d.status || 'unknown'}`, String(d.display_index == null ? i : d.display_index));
                                 option.dataset.active = String(!!active);
                                 displaySel.appendChild(option);
                             });
@@ -289,6 +278,27 @@ const Editor = {
                         } catch(e) { if (hint) { hint.textContent = 'Failed to load'; hint.style.color = '#f85149'; } }
                     };
                     displaySel.onchange = () => { if (assignDo) assignDo.disabled = !displaySel.value; };
+                    }
+                    const selectedClientId = clientSel.value;
+                    ;(async () => {
+                        try {
+                            const clients = await API.getClients();
+                            clientSel.replaceChildren(new Option('— Select a device —', ''));
+                            for (const client of clients) {
+                                const option = new Option(`${client.name || client.id} (${client.status || 'unknown'})`, client.id);
+                                clientSel.appendChild(option);
+                            }
+                            if (clients.length === 0) clientSel.replaceChildren(new Option('No devices', ''));
+                            if (selectedClientId && clients.some(client => String(client.id) === selectedClientId)) {
+                                clientSel.value = selectedClientId;
+                            } else {
+                                displaySel.replaceChildren(new Option('— Select a display —', ''));
+                                displaySel.disabled = true;
+                                if (assignDo) assignDo.disabled = true;
+                                if (displayHint) displayHint.textContent = 'Choose a device first';
+                            }
+                        } catch(e) { clientSel.innerHTML = '<option value="">Failed to load</option>'; }
+                    })();
                 }
             }
         };
