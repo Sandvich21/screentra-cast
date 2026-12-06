@@ -183,7 +183,8 @@ class PlayerClientAuditTests(unittest.TestCase):
 
     def test_player_refreshes_expired_capability_through_local_renderer(self):
         source = (ROOT / 'static/js/player.js').read_text()
-        self.assertIn("const PLAYER_RENDERER_URL = PLAYER_HASH_PARAMS.get('renderer_url')", source)
+        # The renderer URL comes from the boot block (capability POSTed to /player.html), the fragment for older renderers.
+        self.assertIn("const PLAYER_RENDERER_URL = String(PLAYER_BOOT.renderer_url || PLAYER_HASH_PARAMS.get('renderer_url')", source)
         self.assertIn("response.status === 401", source)
         self.assertIn("screentra-capability-refresh", source)
         self.assertIn("window.location.replace(PLAYER_RENDERER_URL)", source)

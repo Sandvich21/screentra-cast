@@ -1851,6 +1851,13 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             crate::middleware::require_auth,
         ))
         .layer(axum::Extension(auth.clone()))
+        // Live player boot: GET is the static page; POST carries the player capability in the form body so it
+        // never appears in the page URL (see player_boot.rs).  Open like the static page.
+        .route(
+            "/player.html",
+            axum::routing::post(crate::player_boot::player_boot_handler)
+                .fallback_service(tower_http::services::ServeFile::new(crate::player_boot::PLAYER_HTML_PATH)),
+        )
         .route("/uploads", get(serve_upload))
         .route("/uploads/{*path}", get(serve_upload))
         // Content-addressed, verified widget files (Phase 2a).  Open like static assets

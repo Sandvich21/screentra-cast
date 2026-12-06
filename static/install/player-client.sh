@@ -4482,6 +4482,7 @@ import json
 import mimetypes
 import os
 import sys
+import urllib.error
 import urllib.parse
 import urllib.request
 import socket
@@ -5709,8 +5710,12 @@ PLAYER_HTML = r'''<!doctype html>
 </style>
 </head>
 <body><div id="player"><div class="fallback"><div><strong>Waiting for assigned layout</strong><span>Heartbeat will cache a layout when assigned.</span></div></div></div>
+<script src="/assets/runtime/player-embed.js"></script>
 <script>
 const cachedServerUrl=__SCREENTRA_SERVER_URL__;
+const cachedClientId=(typeof __SCREENTRA_CLIENT_ID__!=='undefined'?__SCREENTRA_CLIENT_ID__:'');
+const CACHED_INTERACTIVE_TYPES={button:1,dropdown:1,radio:1,checkbox:1,'checkbox-list':1,textbox:1,keyboard:1};
+function cachedRuntime(){const r=typeof window!=='undefined'?window.RipleyPreviewRenderer:null;return r&&typeof r.buildWidgetHTML==='function'?r:null;}
 let currentHash='';
 async function readTextBounded(response,maximum){const reader=response.body&&response.body.getReader?response.body.getReader():null;if(!reader)throw new Error('response body is unavailable');const decoder=new TextDecoder();let total=0,text='';try{while(true){const part=await reader.read();if(part.done){text+=decoder.decode();return text;}const value=part.value||new Uint8Array();total+=value.byteLength;if(total>maximum){try{await reader.cancel();}catch(_e){}throw new Error('response exceeds its size limit');}text+=decoder.decode(value,{stream:true});}}finally{reader.releaseLock();}}
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
@@ -5749,12 +5754,13 @@ function cachedDateText(d,fmt){const months=['January','February','March','April
 function cachedWeatherUpdatedNote(d){const meta=(d&&d.weather_meta)||{},off=d&&d.offline_cache;if(!(off&&off.cached)&&!meta.stale)return '';const at=new Date((off&&off.saved_at)||meta.last_updated||meta.fetched_at||'');const when=Number.isNaN(at.getTime())?'':at.toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});return `<div style="opacity:.65;font-size:.7em;margin-top:.6em;">Offline · last updated ${esc(when)}</div>`;}
 function cachedOfflineNote(d){const off=d&&d.offline_cache;if(!(off&&off.cached))return '';const at=new Date(off.saved_at||'');const when=Number.isNaN(at.getTime())?'':at.toLocaleString([], {month:'short',day:'numeric',hour:'numeric',minute:'2-digit'});return `<div style="opacity:.65;font-size:.75em;margin-top:.6em;">Offline · last updated ${esc(when)}</div>`;}
 function cachedClassicWeather(p){const d=p._weather_data,color=p.color||'#fff',ff=cachedFontFamily(p);if(!d||!d.daily){return `<div style="width:100%;height:100%;display:grid;place-items:center;color:${color};font-family:${ff};font-size:4rem;">${esc(p.location||'Weather')}</div>`;}const tpl=String(p.template||'3day'),n=tpl==='today'?1:(tpl==='5day'?6:(tpl==='7day'?7:4)),times=(d.daily.time||[]).slice(0,n),now=weatherFor(p,0),dayName=(t,i)=>{if(i===0)return 'Today';const dt=new Date(String(t)+'T12:00:00');return Number.isNaN(dt.getTime())?'':dt.toLocaleDateString([], {weekday:'short'});};const rows=times.map((t,i)=>{const w=weatherFor(p,i);return `<div style="display:flex;align-items:center;justify-content:space-between;background:rgba(255,255,255,.05);border-radius:.3em;padding:.5em .6em;"><span style="flex:1">${esc(dayName(t,i))}</span><span style="flex:1;text-align:center">${esc(w.icon)}</span><span style="flex:1;text-align:right"><strong>${esc(w.high)}${esc(w.unit)}</strong> <span style="opacity:.6">${esc(w.low)}${esc(w.unit)}</span></span></div>`;}).join('');return `<div style="width:100%;height:100%;box-sizing:border-box;padding:.4em;color:${color};font-family:${ff};font-size:2.6vh;display:flex;flex-direction:column;gap:.5em;"><div style="display:flex;justify-content:space-between;align-items:baseline;"><strong>${esc(p.location||'')}</strong><strong style="font-size:1.6em">${esc(now.current)}${esc(now.unit)}</strong></div>${rows}${cachedWeatherUpdatedNote(d)}</div>`;}
-function cachedClockFormat(p){const raw=String(p.format||''),secs=p.show_seconds===true||p.show_seconds==='true';if(raw==='12h')return secs?'h:mm:ss A':'h:mm A';if(raw==='24h'||!raw)return secs?'HH:mm:ss':'HH:mm';return /^[HhmsA: ]{1,16}$/.test(raw)?raw:'HH:mm';}
+function cachedClockFormat(p){const raw=String((p&&p.format)||''),secs=!!(p&&(p.show_seconds===true||p.show_seconds==='true'));if(raw==='HH:mm'||raw==='HH:mm:ss'||raw==='hh:mm A'||raw==='hh:mm:ss A')return raw;if(raw==='12h')return secs?'hh:mm:ss A':'hh:mm A';return secs?'HH:mm:ss':'HH:mm';}
 function cachedClockText(d,fmt){const h24=d.getHours(),h12=h24%12||12,minutes=String(d.getMinutes()).padStart(2,'0'),seconds=String(d.getSeconds()).padStart(2,'0'),ampm=h24>=12?'PM':'AM';return String(fmt||'HH:mm').replace(/HH|hh|ss|H|h|mm|m|s|A/g,m=>({HH:String(h24).padStart(2,'0'),hh:String(h12).padStart(2,'0'),ss:seconds,H:String(h24),h:String(h12),mm:minutes,m:String(d.getMinutes()),s:String(d.getSeconds()),A:ampm}[m]));}
 function cachedFontFamily(p){const raw=String((p&& (p.font_family||p.fontFamily))||'').toLowerCase();if(raw.includes('berkshire swash'))return "'Berkshire Swash',sans-serif";if(raw.includes('butcherman'))return "'Butcherman',sans-serif";if(raw.includes('creepster'))return "'Creepster',sans-serif";if(raw.includes('nosifer'))return "'Nosifer',sans-serif";if(raw.includes('festive'))return "'Festive',sans-serif";if(raw.includes('pinyon script'))return "'Pinyon Script',sans-serif";if(raw.includes('mountains of christmas'))return "'Mountains of Christmas',sans-serif";const synced=(window.__SYNCED_FONT_FAMILIES||[]).find(f=>raw.split(',')[0].replace(/['"]/g,'').trim()===String(f).toLowerCase());if(synced)return "'"+synced+"',system-ui,sans-serif";return "system-ui,-apple-system,'Segoe UI',sans-serif";}
 function cachedCornerRadiusCss(p){const base=Number(p&&p.radius!=null?p.radius:0)||0,get=k=>Number(p&&p[k]!=null?p[k]:base)||0;return get('radius_tl')+'px '+get('radius_tr')+'px '+get('radius_br')+'px '+get('radius_bl')+'px';}
 function cachedCornerRadiusClipCss(p){return `inset(0 round ${cachedCornerRadiusCss(p)})`; }
-function cachedResponsiveFontSize(value){const size=Math.max(1,Number(value)||1);return `clamp(6px,calc(${size/960*100}cqw),${size*4}px)`;}
+function cachedDesignWidth(){const d=typeof document!=='undefined'&&document.documentElement&&document.documentElement.dataset;return d&&d.ripleyOrientation==='portrait'?540:960;}
+function cachedResponsiveFontSize(value){const size=Math.max(1,Number(value)||1);return `clamp(6px,calc(${size/cachedDesignWidth()*100}cqw),${size*4}px)`;}
 function countdownFontSize(p){return Math.max(8,Math.min(160,Number(p.font_size||p.fontSize||48)||48));}
 function countdownText(node,now){const get=(name)=>node.getAttribute?node.getAttribute(name):(node.dataset||{})[name.slice(5).split('-').map((part,i)=>i?part[0].toUpperCase()+part.slice(1):part).join('')]||'',mode=get('data-countdown-mode')||'date',unit=get('data-countdown-duration-unit')||'minutes',value=Math.max(1,Number(get('data-countdown-duration-value'))||1),started=Number(get('data-countdown-started-at'))||now,target=mode==='duration'?started+value*({seconds:1000,minutes:60000,hours:3600000,days:86400000}[unit]||60000):new Date(get('data-countdown-target-date')||'').getTime(),diff=Math.max(0,target-now),expiry=get('data-countdown-expiry-text')||'Time\u2019s up!';if(!Number.isFinite(target)||target<=0)return get('data-countdown-invalid-text')||'Choose a date and time';if(diff<=0)return expiry;const d=Math.floor(diff/86400000),h=Math.floor(diff%86400000/3600000),m=Math.floor(diff%3600000/60000),s=Math.floor(diff%60000/1000);return d?d+'d '+h+'h':h?h+'h '+m+'m':m?m+'m '+s+'s':s+'s';}
 function tickCountdowns(){const now=Date.now();document.querySelectorAll('[data-countdown-widget]').forEach(node=>{const value=node.querySelector('.countdown-value');if(value)value.textContent=countdownText(node,now);});}
@@ -5768,7 +5774,7 @@ function videoWaitAfterHasDelay(value){return parseVideoWaitAfter(value).max>0;}
 function shuffleCachedImagePlaylist(list){const a=list.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1)),t=a[i];a[i]=a[j];a[j]=t;}return a;}
 function initCachedImageWidgets(widgets){const nodes=document.querySelectorAll('[data-image-widget-id]');nodes.forEach(node=>{const id=node.getAttribute('data-image-widget-id'),widget=(widgets||[]).find(item=>String(item.id)===String(id)),p=widget&&props(widget),list=p&&Array.isArray(p.playlist)&&p.playlist.length?p.playlist:(p&&p.url?[{url:p.url}]:[]);if(list.length<2)return;let ordered=p.shuffle?shuffleCachedImagePlaylist(list):list.slice(),index=0,timer=null,stopped=false;node.__imageStop&&node.__imageStop();const show=()=>{const item=ordered[index];if(item&&item.url)node.src=cachedAssetUrl(String(item.url));};const schedule=()=>{if(stopped)return;const item=ordered[index],seconds=Math.max(1,Math.min(3600,Number(item&&item.duration)||Number(p.slide_duration)||10));timer=setTimeout(advance,seconds*1000);};const advance=()=>{index++;if(index>=ordered.length){if(p.loop===false){stopped=true;return;}ordered=p.shuffle?shuffleCachedImagePlaylist(list):list.slice();index=0;}show();schedule();};show();schedule();node.__imageStop=()=>{stopped=true;if(timer)clearTimeout(timer);timer=null;};});}
 function initCachedVideoWidgets(widgets){const nodes=document.querySelectorAll('[data-video-widget-id]');nodes.forEach(node=>{const id=node.getAttribute('data-video-widget-id'),widget=(widgets||[]).find(item=>String(item.id)===String(id)),p=widget&&props(widget),list=p&&Array.isArray(p.playlist)?p.playlist:[];if(!list.length)return;let index=0,waitTimer=null;const advance=()=>{const current=list[index]||{},wait=videoWaitAfterSeconds(current.wait_after);const go=()=>{waitTimer=null;index=(index+1)%list.length;node.src=cachedAssetUrl(String(list[index].url||''));if(typeof node.load==='function')node.load();const result=typeof node.play==='function'?node.play():null;if(result&&typeof result.catch==='function')result.catch(()=>{});};if(wait>0)waitTimer=setTimeout(go,Math.round(wait*1000));else go();};node.src=cachedAssetUrl(String(list[0].url||''));node.loop=list.length===1&&p.loop!==false&&!videoWaitAfterHasDelay(list[0]&&list[0].wait_after);node.onended=list.length>1||(list.length===1&&p.loop!==false&&videoWaitAfterHasDelay(list[0]&&list[0].wait_after))?advance:null;node.onerror=list.length>1?advance:null;});}
-async function renderWidget(w){const t=normWidgetType(w),p=Object.assign({_widget_type:t},props(w));if(t==='weather')await loadWeather(p);else if(t==='calendar')await loadCalendar(p,w._layout_id||'',w.id);else if(t==='traffic')await loadTraffic(p,w.id);let inner='';
+async function renderWidget(w){const t=normWidgetType(w),p=Object.assign({_widget_type:t},props(w));if(CACHED_INTERACTIVE_TYPES[t]){const rt=cachedRuntime();if(rt)return rt.buildWidgetHTML(Object.assign({},w,{widget_type:t}));}if(t==='sound'||t==='music')return `<div class="widget" data-cached-audio-widget-id="${esc(w.id||'')}" style="display:none" aria-hidden="true"></div>`;if(t==='weather')await loadWeather(p);else if(t==='calendar')await loadCalendar(p,w._layout_id||'',w.id);else if(t==='traffic')await loadTraffic(p,w.id);let inner='';
  if((t==='weather'||t==='calendar'||t==='traffic')&&Array.isArray(p.template_elements)&&p.template_elements.length) inner=templateHtml(Object.assign({},w,{props:p}));
  else if(t==='text') inner=`<div style="width:100%;height:100%;display:flex;align-items:${p.valign||'center'};justify-content:${p.align==='left'?'flex-start':p.align==='right'?'flex-end':'center'};color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};font-size:${cachedResponsiveFontSize(Number(p.font_size||p.fontSize||24))};text-align:${p.align||'center'};">${esc(p.content||p.text||'Text')}</div>`;
  else if(t==='countdown') { const target=p.countdown_mode==='duration' ? Date.now() + Math.max(1,Number(p.duration_value||1))*({seconds:1000,minutes:60000,hours:3600000,days:86400000}[p.duration_unit||'minutes']||60000) : new Date(p.targetDate||'').getTime(); const diff=Math.max(0,target-Date.now()); const d=Math.floor(diff/86400000),h=Math.floor(diff%86400000/3600000),m=Math.floor(diff%3600000/60000),s=Math.floor(diff%60000/1000); const text=Number.isFinite(target)&&target>0?(d?d+'d '+h+'h':h?h+'h '+m+'m':m?m+'m '+s+'s':s+'s'):(p.expiry_text||'Choose a date and time'); inner=`<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};text-align:center;overflow:hidden;"><div style="font-size:${cachedResponsiveFontSize(countdownFontSize(p))};font-weight:800;line-height:1;white-space:nowrap;">${esc(text)}</div></div>`; }
@@ -5787,10 +5793,20 @@ async function renderWidget(w){const t=normWidgetType(w),p=Object.assign({_widge
  if(t==='countdown'){const mode=p.countdown_mode==='duration'?'duration':'date',started=Date.now(),durationValue=Math.max(1,Number(p.duration_value||1)),durationUnit=p.duration_unit||'minutes',target=p.targetDate||'',fake={getAttribute:(name)=>({'data-countdown-mode':mode,'data-countdown-duration-value':durationValue,'data-countdown-duration-unit':durationUnit,'data-countdown-started-at':started,'data-countdown-target-date':target,'data-countdown-expiry-text':p.expiry_text||'Time\u2019s up!','data-countdown-invalid-text':'Choose a date and time'}[name]||'')},text=countdownText(fake,started);inner=`<div data-countdown-widget data-countdown-mode="${esc(mode)}" data-countdown-duration-value="${durationValue}" data-countdown-duration-unit="${esc(durationUnit)}" data-countdown-started-at="${started}" data-countdown-target-date="${esc(target)}" data-countdown-expiry-text="${esc(p.expiry_text||'Time\u2019s up!')}" style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:${p.color||'#fff'};font-family:${cachedFontFamily(p)};text-align:center;overflow:hidden;"><div class="countdown-value" style="font-size:${cachedResponsiveFontSize(countdownFontSize(p))};font-weight:800;line-height:1;white-space:nowrap;">${esc(text)}</div></div>`;}
  const outputWidget=w;
  return `<div class="widget" style="${styleFor(outputWidget)}">${inner}</div>`;}
+const cachedAudio={};
+function cachedAudioHash(w){const p=props(w),pl=Array.isArray(p.playlist)?p.playlist.map(t=>(t&&t.name)+':'+(t&&t.url)).join('|'):'';return [p.priority||10,p.volume!==undefined?p.volume:0.7,p.shuffle?'1':'0',p.replay===false?'0':'1',p.trigger_mode||'auto',pl].join(';');}
+function cachedShuffle(list){const a=list.slice();for(let i=a.length-1;i>0;i--){const j=Math.floor(Math.random()*(i+1));[a[i],a[j]]=[a[j],a[i]];}return a;}
+function cachedPlayTrack(st){if(!st.playlist.length)return;const track=st.playlist[st.index]||{};st.audio.src=cachedAssetUrl(track.url||'');const pr=st.audio.play();if(pr&&pr.catch)pr.catch(()=>{});}
+function initCachedAudioWidgets(widgets){const seen={};(widgets||[]).forEach(w=>{const t=normWidgetType(w);if(t!=='sound'&&t!=='music')return;const p=props(w),list=Array.isArray(p.playlist)?p.playlist.filter(x=>x&&x.url):[];if(!list.length||!w.id)return;seen[w.id]=1;const hash=cachedAudioHash(w),old=cachedAudio[w.id];if(old&&old.hash===hash)return;if(old){try{old.audio.pause();old.audio.removeAttribute('src');}catch(_e){}}const audio=new Audio();audio.preload='auto';audio.loop=false;audio.volume=Math.max(0,Math.min(1,p.volume!==undefined?Number(p.volume):0.7));const st={audio,hash,props:p,original:list.slice(),playlist:p.shuffle?cachedShuffle(list):list.slice(),index:0};audio.addEventListener('ended',()=>{st.index++;if(st.index>=st.playlist.length){if(p.replay===false){audio.pause();return;}if(p.shuffle)st.playlist=cachedShuffle(st.original);st.index=0;}cachedPlayTrack(st);});audio.addEventListener('error',()=>{st.index++;if(st.index<st.playlist.length)cachedPlayTrack(st);});cachedAudio[w.id]=st;if(p.trigger_mode!=='button')cachedPlayTrack(st);});Object.keys(cachedAudio).forEach(id=>{if(!seen[id]){try{cachedAudio[id].audio.pause();cachedAudio[id].audio.removeAttribute('src');}catch(_e){}delete cachedAudio[id];}});}
+function playCachedSound(id){const st=cachedAudio[id];if(!st)return;st.index=0;if(st.props&&st.props.shuffle)st.playlist=cachedShuffle(st.original);cachedPlayTrack(st);}
+function cachedFormBusy(){const a=typeof document!=='undefined'?document.activeElement:null;if(a&&a.closest&&a.closest('[data-interactive-widget-id]'))return true;return Array.from(document.querySelectorAll('[data-interactive-value="value"]')).some(i=>i.value);}
+function wireCachedInteractive(layout){const rt=cachedRuntime(),root=document.getElementById('player');if(!rt||!root||!(layout&&(layout.interactive||layout.data_capture)))return;const widgets=(layout.widgets||[]).map(w=>Object.assign({},w,{widget_type:normWidgetType(w)}));if(rt.bindInteractiveKeyboardRuntime)rt.bindInteractiveKeyboardRuntime(root);if(rt.bindInteractiveIdleReset)rt.bindInteractiveIdleReset(root,layout);root.querySelectorAll('.interactive-live-button').forEach(btn=>{btn.onclick=async()=>{const action=btn.dataset.interactiveAction;if(action==='play_sound'){playCachedSound(btn.dataset.interactiveSoundId);return;}if(action!=='submit_page'||btn.disabled||typeof rt.runInteractiveSubmit!=='function')return;const old=btn.textContent;btn.disabled=true;btn.textContent='Sending…';try{await rt.runInteractiveSubmit(cachedClientId,layout,widgets,root);}finally{btn.disabled=false;btn.textContent=old;}};});}
+let cachedThanksShown=false;
+function showCachedThanks(layout){if(cachedThanksShown||typeof location==='undefined')return;cachedThanksShown=true;let q;try{q=new URLSearchParams(location.search);}catch(_e){return;}if(q.get('thanks')===null)return;try{history.replaceState(null,'',location.pathname);}catch(_e){}const rt=cachedRuntime(),root=document.getElementById('player');if(q.get('thanks')==='1'&&rt&&rt.interactiveThankYou&&root&&layout&&layout.data_capture)rt.interactiveThankYou(root,layout.data_capture);}
 function tickClocks(){const now=new Date();document.querySelectorAll('[data-clock]').forEach(e=>e.textContent=cachedClockText(now,e.getAttribute('data-clock-format')||'HH:mm'));document.querySelectorAll('[data-date]').forEach(e=>e.textContent=cachedDateText(now,e.getAttribute('data-date-format')||'dddd, MMMM D'));tickCountdowns();}
 function applyOrientation(value){const v=String(value||'normal');document.body.dataset.orientation=['normal','flipped','rotated_left','rotated_right'].includes(v)?v:'normal';}
-async function loadLayout(){try{const r=await fetch('/assigned-layout.json?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw new Error('no assigned layout');const txt=await readTextBounded(r,4*1024*1024);try{const c=await fetch('/api/client-config.json?ts='+Date.now(),{cache:'no-store'});if(c.ok)applyOrientation(JSON.parse(await readTextBounded(c,256*1024)).orientation);}catch(_e){}if(txt===currentHash)return;currentHash=txt;const layout=JSON.parse(txt);const layoutId=String(layout.id||layout.layout_id||'');const ws=(layout.widgets||[]).map(w=>Object.assign({_layout_id:layoutId},w)).slice().sort((a,b)=>(a.z||0)-(b.z||0));const rendered=await Promise.all(ws.map(renderWidget));document.getElementById('player').innerHTML=rendered.join('')||'<div class="fallback"><div><strong>Empty Layout</strong></div></div>';tickClocks();initCachedImageWidgets(ws);initCachedVideoWidgets(ws);initCachedCameraWidgets(ws);}catch(e){if(!currentHash)document.getElementById('player').innerHTML='<div class="fallback"><div><strong>Waiting for cached assigned layout</strong><span>'+esc(e.message)+'</span></div></div>';}}
-setInterval(tickClocks,1000);setInterval(loadLayout,5000);setInterval(()=>{fetch('/api/live-available',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(j=>{if(j&&j.available===true)window.location.replace('/');}).catch(()=>{});},30000);setInterval(()=>{currentHash='';loadLayout().catch(()=>{});},15*60*1000);loadLayout();
+async function loadLayout(){try{const r=await fetch('/assigned-layout.json?ts='+Date.now(),{cache:'no-store'});if(!r.ok)throw new Error('no assigned layout');const txt=await readTextBounded(r,4*1024*1024);try{const c=await fetch('/api/client-config.json?ts='+Date.now(),{cache:'no-store'});if(c.ok)applyOrientation(JSON.parse(await readTextBounded(c,256*1024)).orientation);}catch(_e){}if(txt===currentHash)return;currentHash=txt;const layout=JSON.parse(txt);const layoutId=String(layout.id||layout.layout_id||'');document.documentElement.dataset.ripleyOrientation=layout.canvas_orientation==='portrait'?'portrait':'landscape';const ws=(layout.widgets||[]).map(w=>Object.assign({_layout_id:layoutId},w)).slice().sort((a,b)=>(a.z||0)-(b.z||0));const rendered=await Promise.all(ws.map(renderWidget));document.getElementById('player').innerHTML=rendered.join('')||'<div class="fallback"><div><strong>Empty Layout</strong></div></div>';tickClocks();initCachedImageWidgets(ws);initCachedVideoWidgets(ws);initCachedCameraWidgets(ws);initCachedAudioWidgets(ws);wireCachedInteractive(layout);showCachedThanks(layout);}catch(e){if(!currentHash)document.getElementById('player').innerHTML='<div class="fallback"><div><strong>Waiting for cached assigned layout</strong><span>'+esc(e.message)+'</span></div></div>';}}
+setInterval(tickClocks,1000);setInterval(loadLayout,5000);setInterval(()=>{fetch('/api/live-available',{cache:'no-store'}).then(r=>r.ok?r.json():null).then(j=>{if(j&&j.available===true)window.location.replace('/');}).catch(()=>{});},30000);setInterval(()=>{if(cachedFormBusy())return;currentHash='';loadLayout().catch(()=>{});},15*60*1000);loadLayout();
 
 // === Cursor auto-hide (3.5s default, configurable via /api/cursor-config.json) ===
 let __cursorIdle = Date.now();
@@ -6030,6 +6046,588 @@ def _live_player_redirect_html(server_url: str, display_index: int, connector: s
         f'<div>Connecting to live player…</div>'
         f'<script>window.location.replace({json.dumps(target)});</script>'
         '</div></body></html>'
+    )
+
+
+# === Offline interactive forms (0.1.14) =====================================
+# A form submitted while the server is unreachable is kept in a durable on-disk spool (the user's home directory on
+# the root filesystem, never the Chromium tmpfs profile) and sent once the server answers again.  Each record keeps
+# the client-chosen UUID (the server treats a replay as a duplicate) and the layout revision + schema version it was
+# collected under.
+
+OFFLINE_SPOOL_MAX_RECORDS = 5000
+OFFLINE_SPOOL_MAX_AGE_SECONDS = 14 * 24 * 3600
+OFFLINE_SPOOL_FLUSH_INTERVAL_SECONDS = 20
+OFFLINE_SUBMIT_TIMEOUT_SECONDS = 6.0
+MAX_OFFLINE_RECORD_BYTES = 128 * 1024
+OFFLINE_PERMANENT_REJECT_STATUSES = (400, 404, 409, 410, 413, 422)
+
+
+def _offline_spool_dir() -> Path:
+    override = os.environ.get('RIPLEY_OFFLINE_SPOOL_DIR', '').strip()
+    return Path(override) if override else Path.home() / '.local/share/screentra-client/offline-spool'
+
+
+class OfflineSpool:
+    """Durable, filesystem-backed queue of form records (one JSON file per record, oldest first)."""
+    REJECTED_MAX = 500
+    MAX_RECORD_BYTES = MAX_OFFLINE_RECORD_BYTES
+    _UUID_RE = __import__('re').compile(r"[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}\Z")
+    _NAME_RE = __import__('re').compile(r"^(\d{13})-([0-9a-f-]{36})-\d+\.json$")
+
+    def __init__(self, root, max_records=OFFLINE_SPOOL_MAX_RECORDS, max_age_seconds=OFFLINE_SPOOL_MAX_AGE_SECONDS, clock=time.time):
+        self.root = Path(root)
+        self.records_dir = self.root / 'records'
+        self.rejected_dir = self.root / 'rejected'
+        self.max_records = max_records
+        self.max_age_seconds = max_age_seconds
+        self.clock = clock
+        self._last_ms = -1
+        self._sequence = 0
+        self._lock = threading.Lock()
+
+    def _ensure_dirs(self):
+        for directory in (self.root, self.records_dir, self.rejected_dir):
+            directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            os.chmod(directory, 0o700)
+
+    @staticmethod
+    def _json_bytes(value):
+        return json.dumps(value, ensure_ascii=False, separators=(',', ':')).encode('utf-8')
+
+    @staticmethod
+    def _atomic_write(directory, target, data):
+        fd, name = tempfile.mkstemp(prefix='.tmp-', dir=directory)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(data)
+                stream.flush()
+                os.fchmod(stream.fileno(), 0o600)
+                os.fsync(stream.fileno())
+            os.replace(name, target)
+            dfd = os.open(directory, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        finally:
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass
+
+    def _files(self):
+        if not self.records_dir.is_dir():
+            return []
+        return sorted(p for p in self.records_dir.glob('*.json') if p.is_file())
+
+    def _queued_time(self, path, envelope=None):
+        match = self._NAME_RE.match(path.name)
+        if match:
+            return int(match.group(1)) / 1000.0
+        try:
+            envelope = envelope if envelope is not None else json.loads(path.read_text(encoding='utf-8'))
+            return float(envelope['queued_at'])
+        except Exception:
+            return 0.0
+
+    def _has_id(self, rid):
+        return any(self.records_dir.glob(f'*-{rid}-*.json')) if self.records_dir.is_dir() else False
+
+    def enqueue(self, record):
+        if not isinstance(record, dict) or not isinstance(record.get('id'), str) or not self._UUID_RE.fullmatch(record['id']):
+            raise ValueError('record id must be a UUID string')
+        payload = self._json_bytes(record)
+        if len(payload) > self.MAX_RECORD_BYTES:
+            raise ValueError('record exceeds 128 KiB')
+        rid = record['id'].lower()
+        with self._lock:
+            self._ensure_dirs()
+            if self._has_id(rid):
+                return {'status': 'duplicate', 'id': record['id'], 'pending': self.count()}
+            now = float(self.clock())
+            ms = max(int(now * 1000), self._last_ms + 1)
+            self._last_ms = ms
+            self._sequence += 1
+            target = self.records_dir / f'{ms:013d}-{rid}-{self._sequence:08d}.json'
+            self._atomic_write(self.records_dir, target, self._json_bytes({'record': record, 'queued_at': now, 'attempts': 0}))
+            dropped = self.prune()
+            return {'status': 'queued', 'id': record['id'], 'pending': self.count(), 'dropped': dropped}
+
+    def _read_dropped(self):
+        try:
+            return max(0, int(json.loads((self.root / 'stats.json').read_text(encoding='utf-8')).get('dropped_total', 0)))
+        except Exception:
+            return 0
+
+    def prune(self):
+        self._ensure_dirs()
+        cutoff = float(self.clock()) - self.max_age_seconds
+        keep, dropped = [], 0
+        for path in self._files():
+            if self._queued_time(path) < cutoff:
+                try:
+                    path.unlink()
+                    dropped += 1
+                except FileNotFoundError:
+                    pass
+            else:
+                keep.append(path)
+        for path in keep[:max(0, len(keep) - self.max_records)]:
+            try:
+                path.unlink()
+                dropped += 1
+            except FileNotFoundError:
+                pass
+        if dropped:
+            self._atomic_write(self.root, self.root / 'stats.json', self._json_bytes({'dropped_total': self._read_dropped() + dropped}))
+        return dropped
+
+    def pending(self, limit=None):
+        result = []
+        for path in self._files():
+            try:
+                env = json.loads(path.read_text(encoding='utf-8'))
+                if not isinstance(env, dict) or not isinstance(env.get('record'), dict) or not isinstance(env['record'].get('id'), str):
+                    raise ValueError('missing record id')
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError, TypeError):
+                self._ensure_dirs()
+                try:
+                    os.replace(path, self.rejected_dir / (path.name + '.corrupt'))
+                except FileNotFoundError:
+                    pass
+                continue
+            result.append((path, env))
+            if limit is not None and len(result) >= max(0, limit):
+                break
+        return result
+
+    def count(self):
+        return len(self._files())
+
+    def remove(self, path):
+        try:
+            Path(path).unlink()
+        except FileNotFoundError:
+            pass
+
+    def reject(self, path, status, body):
+        self._ensure_dirs()
+        path = Path(path)
+        try:
+            env = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            env = {}
+        if isinstance(body, str):
+            body = body[:2000]
+        env['rejected_status'] = status
+        env['rejected_body'] = body
+        env['rejected_at'] = float(self.clock())
+        self._atomic_write(self.rejected_dir, self.rejected_dir / path.name, self._json_bytes(env))
+        self.remove(path)
+        rejected = sorted(p for p in self.rejected_dir.iterdir() if p.is_file())
+        for old in rejected[:max(0, len(rejected) - self.REJECTED_MAX)]:
+            try:
+                old.unlink()
+            except FileNotFoundError:
+                pass
+
+    def stats(self):
+        files = self._files()
+        times = [self._queued_time(p) for p in files]
+        rejected = sum(1 for p in self.rejected_dir.iterdir() if p.is_file()) if self.rejected_dir.is_dir() else 0
+        return {'pending': len(files), 'oldest_queued_at': min(times) if times else None, 'rejected': rejected,
+                'dropped_total': self._read_dropped(), 'max_records': self.max_records, 'max_age_seconds': self.max_age_seconds}
+
+    def flush(self, send, max_batch=200):
+        """send(record) -> (status or None, body).  Stops at the first transient failure; never raises for send()."""
+        if not self._files():
+            return {'sent': 0, 'duplicates': 0, 'rejected': 0, 'deferred': 0, 'remaining': 0, 'stopped_reason': None}
+        self._ensure_dirs()
+        import fcntl as _fcntl
+        with open(self.root / '.flush.lock', 'a+b') as lock:
+            try:
+                _fcntl.flock(lock.fileno(), _fcntl.LOCK_EX | _fcntl.LOCK_NB)
+            except BlockingIOError:
+                return {'sent': 0, 'duplicates': 0, 'rejected': 0, 'deferred': 0, 'remaining': self.count(), 'stopped_reason': 'locked'}
+            sent = duplicates = rejected = deferred = 0
+            reason = None
+            for path, env in self.pending(max_batch):
+                try:
+                    status, body = send(env['record'])
+                except Exception:
+                    status, body = None, None
+                if status in (200, 201):
+                    self.remove(path)
+                    sent += 1
+                    if isinstance(body, dict) and body.get('status') == 'duplicate':
+                        duplicates += 1
+                elif status in OFFLINE_PERMANENT_REJECT_STATUSES:
+                    self.reject(path, status, body)
+                    rejected += 1
+                else:
+                    deferred, reason = 1, ('network_error' if status is None else f'http_{status}')
+                    break
+            return {'sent': sent, 'duplicates': duplicates, 'rejected': rejected, 'deferred': deferred,
+                    'remaining': self.count(), 'stopped_reason': reason}
+
+
+def _offline_spool() -> OfflineSpool:
+    spool = getattr(_offline_spool, '_instance', None)
+    root = _offline_spool_dir()
+    if spool is None or spool.root != root:
+        spool = OfflineSpool(root)
+        _offline_spool._instance = spool
+    return spool
+
+
+def _server_tls_context(server_url: str):
+    """TLS context pinned to the Screentra Cast CA (None for loopback http). Raises when https has no CA."""
+    parsed = urllib.parse.urlparse(server_url)
+    if parsed.scheme == 'http':
+        if parsed.hostname not in ('127.0.0.1', 'localhost', '::1'):
+            raise ValueError('non-loopback server URLs must use HTTPS')
+        return None
+    if parsed.scheme != 'https' or not parsed.hostname:
+        raise ValueError('invalid server URL')
+    for cafile in (os.environ.get('RIPLEY_CA_CERT', ''), str(Path.home() / '.local/share/screentra-client/screentra-cast-signage-ca.crt')):
+        if cafile and Path(cafile).is_file():
+            return ssl.create_default_context(cafile=cafile)
+    raise ValueError('Screentra Cast CA certificate is unavailable')
+
+
+def _cached_display_layout(cache_dir: Path, display_index: int) -> dict:
+    target = cache_dir / f'assigned-layout-display-{display_index}.json'
+    if display_index == 0 and not target.exists():
+        target = cache_dir / 'assigned-layout.json'
+    layout = _read_json_file(target, {}) if target.exists() else {}
+    return layout if isinstance(layout, dict) else {}
+
+
+def _active_layout_revision(cache_dir: Path, display_index: int, layout_id: str):
+    """The published revision the heartbeat cached for this display, when it is for this layout."""
+    try:
+        display = _read_json_file(cache_dir / f'display-{display_index}.json', {})
+        value = display.get('active_layout_revision')
+        if display.get('active_layout_id') not in (None, '', layout_id):
+            return None
+        return int(value) if value is not None and int(value) >= 0 else None
+    except Exception:
+        return None
+
+
+def _layout_with_capture_pin(layout: dict, cache_dir: Path, display_index: int) -> dict:
+    """Give the cached layout's data_capture the revision pin the live player gets from the server."""
+    capture = layout.get('data_capture') if isinstance(layout, dict) else None
+    if isinstance(capture, dict) and capture.get('layout_revision') is None:
+        revision = _active_layout_revision(cache_dir, display_index, str(layout.get('id') or ''))
+        if revision is not None:
+            layout = dict(layout, data_capture=dict(capture, layout_revision=revision))
+    return layout
+
+
+def _normalize_offline_record(payload, client_id: str, display_index: int, cache_dir: Path) -> dict:
+    """Validate a submitted record and pin client, display, layout revision and schema version."""
+    if not isinstance(payload, dict):
+        raise ValueError('record must be an object')
+    rid = payload.get('id')
+    if not isinstance(rid, str) or not OfflineSpool._UUID_RE.fullmatch(rid):
+        raise ValueError('id must be a UUID')
+    layout_id = payload.get('layout_id')
+    if not isinstance(layout_id, str) or not 1 <= len(layout_id) <= 128 or any(ord(c) < 32 for c in layout_id):
+        raise ValueError('invalid layout_id')
+    values = payload.get('values')
+    if not isinstance(values, dict) or len(values) > 500:
+        raise ValueError('values must be an object')
+    record = {'id': rid, 'client_id': client_id or str(payload.get('client_id') or ''), 'display_index': display_index,
+              'layout_id': layout_id, 'values': values}
+    layout = _cached_display_layout(cache_dir, display_index)
+    capture = layout.get('data_capture') if str(layout.get('id') or '') == layout_id and isinstance(layout.get('data_capture'), dict) else {}
+    revision = payload.get('layout_revision')
+    if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
+        revision = capture.get('layout_revision') if isinstance(capture.get('layout_revision'), int) else (
+            _active_layout_revision(cache_dir, display_index, layout_id) if capture else None)
+    if revision is not None:
+        record['layout_revision'] = revision
+    schema = payload.get('schema_version')
+    if not isinstance(schema, int) or isinstance(schema, bool):
+        schema = capture.get('schema_version') if isinstance(capture.get('schema_version'), int) else None
+    if schema is not None:
+        record['schema_version'] = schema
+    collected = payload.get('collected_at')
+    record['collected_at'] = collected if isinstance(collected, str) and len(collected) <= 64 else _iso_now()
+    if payload.get('consent') is True:
+        record['consent'] = True
+    session = payload.get('session_id')
+    if isinstance(session, str) and len(session) <= 64:
+        record['session_id'] = session
+    if len(OfflineSpool._json_bytes(record)) > MAX_OFFLINE_RECORD_BYTES:
+        raise ValueError('record too large')
+    return record
+
+
+class _CapabilityCache:
+    """Short-lived player capabilities per display index for the spool flush (a fresh one per flush pass)."""
+    def __init__(self):
+        self._tokens = {}
+        self._lock = threading.Lock()
+
+    def get(self, server_url, client_id, display_index, cache_dir, fresh=False):
+        with self._lock:
+            entry = self._tokens.get(display_index)
+            if entry and not fresh and time.monotonic() - entry[1] < 600:
+                return entry[0]
+        token = _fetch_player_capability(server_url, client_id, display_index, cache_dir)
+        with self._lock:
+            if token:
+                self._tokens[display_index] = (token, time.monotonic())
+            else:
+                self._tokens.pop(display_index, None)
+        return token
+
+    def forget(self, display_index):
+        with self._lock:
+            self._tokens.pop(display_index, None)
+
+
+_SPOOL_CAPABILITIES = _CapabilityCache()
+
+
+def _post_record(server_url: str, record: dict, capability: str, timeout: float):
+    """POST one record; returns (status or None for a network failure, parsed body)."""
+    try:
+        ctx = _server_tls_context(server_url)
+        req = urllib.request.Request(server_url.rstrip('/') + '/api/data/submit', data=json.dumps(record).encode('utf-8'), method='POST',
+                                     headers={'Content-Type': 'application/json', 'X-SCREENTRA-PLAYER-CAPABILITY': capability})
+        kw = {'timeout': timeout}
+        if ctx is not None:
+            kw['context'] = ctx
+        with urllib.request.urlopen(req, **kw) as response:
+            raw = response.read(64 * 1024 + 1)
+            status = response.status
+    except urllib.error.HTTPError as exc:
+        try:
+            raw = exc.read(64 * 1024 + 1)
+        except Exception:
+            raw = b''
+        status = exc.code
+    except Exception:
+        return None, None
+    try:
+        body = json.loads(raw[:64 * 1024].decode('utf-8')) if raw else {}
+    except Exception:
+        body = raw[:2000].decode('utf-8', 'replace')
+    return status, body
+
+
+def _send_record(server_url: str, client_id: str, record: dict, cache_dir: Path, timeout: float = OFFLINE_SUBMIT_TIMEOUT_SECONDS, fresh: bool = False):
+    """Send a record with a player capability for its display; on 401 fetch a fresh capability once."""
+    index = record.get('display_index') if isinstance(record.get('display_index'), int) else 0
+    capability = _SPOOL_CAPABILITIES.get(server_url, client_id, index, cache_dir, fresh=fresh)
+    if not capability:
+        return None, {'error': 'player capability unavailable'}
+    status, body = _post_record(server_url, record, capability, timeout)
+    if status == 401:
+        _SPOOL_CAPABILITIES.forget(index)
+        capability = _SPOOL_CAPABILITIES.get(server_url, client_id, index, cache_dir, fresh=True)
+        if capability:
+            status, body = _post_record(server_url, record, capability, timeout)
+    return status, body
+
+
+def _accept_offline_record(payload, cache_dir: Path, display_index: int):
+    """Handle a form record from a page on this player.  Returns (http status, response body)."""
+    client_id = _client_id_from_env() or _client_id_from_cache() or ''
+    record = _normalize_offline_record(payload, client_id, display_index, cache_dir)
+    spool = _offline_spool()
+    server = _live_player_url()
+    # Online with nothing older waiting: submit straight away so validation errors reach the form.
+    if server and client_id and spool.count() == 0 and _server_reachable(server, LIVE_PROBE_TIMEOUT_SECS):
+        status, body = _send_record(server, client_id, record, cache_dir, fresh=False)
+        if status in (200, 201):
+            return 200, body if isinstance(body, dict) else {'status': 'saved', 'id': record['id']}
+        if status in OFFLINE_PERMANENT_REJECT_STATUSES:
+            return status, body if isinstance(body, dict) else {'error': str(body or 'rejected')}
+    result = spool.enqueue(record)
+    _offline_flush_wakeup.set()
+    print(f"offline spool: {result['status']} record {record['id']} (pending {result.get('pending')})", flush=True)
+    return 200, {'status': 'queued', 'id': record['id'], 'pending': result.get('pending'), 'offline': True}
+
+
+_offline_flush_wakeup = threading.Event()
+
+
+def _offline_flush_once(cache_dir: Path) -> dict | None:
+    spool = _offline_spool()
+    if spool.count() == 0:
+        return None
+    server = _live_player_url()
+    client_id = _client_id_from_env() or _client_id_from_cache() or ''
+    if not server or not client_id or not _server_reachable(server, LIVE_PROBE_TIMEOUT_SECS):
+        return {'stopped_reason': 'offline', 'remaining': spool.count()}
+    fresh_indexes = set()
+
+    def send(record):
+        index = record.get('display_index') if isinstance(record.get('display_index'), int) else 0
+        fresh = index not in fresh_indexes
+        fresh_indexes.add(index)
+        return _send_record(server, client_id, record, cache_dir, fresh=fresh)
+
+    result = spool.flush(send)
+    if result.get('sent') or result.get('rejected'):
+        print(f"offline spool flush: {json.dumps(result, sort_keys=True)}", flush=True)
+    return result
+
+
+def _offline_flush_loop(cache_dir: Path) -> None:
+    time.sleep(5)
+    while True:
+        try:
+            result = _offline_flush_once(cache_dir)
+            # A full batch went through: continue at once with the next batch.
+            if result and result.get('sent', 0) + result.get('rejected', 0) >= 200 and result.get('remaining'):
+                continue
+        except Exception as exc:
+            print(f'offline spool flush failed: {_bound_text(str(exc), MAX_ERROR_BYTES)}', flush=True)
+        _offline_flush_wakeup.wait(OFFLINE_SPOOL_FLUSH_INTERVAL_SECONDS)
+        _offline_flush_wakeup.clear()
+
+
+OFFLINE_HANDOFF_HTML = r'''<!doctype html><html><head><meta charset="utf-8"><title>Saving…</title>
+<style>html,body{margin:0;height:100%;background:#000;color:#94a3b8;font-family:system-ui,sans-serif}.wrap{display:grid;place-items:center;height:100%}</style>
+</head><body><div class="wrap">Saving…</div><script>
+(async function(){
+  var raw=null;
+  try{raw=new URLSearchParams(location.hash.slice(1)).get('record');}catch(_e){}
+  try{history.replaceState(null,'','/offline-handoff');}catch(_e){}
+  var ok=false;
+  if(raw){for(var i=0;i<3&&!ok;i++){try{var r=await fetch('/api/offline/handoff',{method:'POST',headers:{'Content-Type':'application/json'},body:raw,cache:'no-store'});ok=r.ok;}catch(_e){}if(!ok)await new Promise(function(res){setTimeout(res,400);});}}
+  location.replace('/cached?thanks='+(ok?'1':'0'));
+})();
+</script></body></html>'''
+
+
+# === Cached copy of the server's player runtime =============================
+# The cached page renders interactive widgets with the server's own player.js (embed mode), so offline forms look
+# and validate exactly like the live ones.  The file is refreshed while the server is reachable.
+
+PLAYER_RUNTIME_REFRESH_SECONDS = 15 * 60
+MAX_PLAYER_RUNTIME_BYTES = 4 * 1024 * 1024
+PLAYER_RUNTIME_MARKERS = ('function buildWidgetHTML', 'SCREENTRA_PLAYER_EMBED', 'function runInteractiveSubmit')
+
+
+def _player_runtime_path(cache_dir: Path) -> Path:
+    return cache_dir / 'runtime' / 'player.js'
+
+
+def _refresh_player_runtime(cache_dir: Path, server_url: str | None = None) -> bool:
+    server_url = server_url or _live_player_url()
+    if not server_url:
+        return False
+    try:
+        ctx = _server_tls_context(server_url)
+        kw = {'timeout': 10}
+        if ctx is not None:
+            kw['context'] = ctx
+        with urllib.request.urlopen(urllib.request.Request(server_url.rstrip('/') + '/js/player.js', method='GET'), **kw) as response:
+            raw = response.read(MAX_PLAYER_RUNTIME_BYTES + 1)
+        if len(raw) > MAX_PLAYER_RUNTIME_BYTES:
+            return False
+        text = raw.decode('utf-8')
+        if not all(marker in text for marker in PLAYER_RUNTIME_MARKERS):
+            return False
+        target = _player_runtime_path(cache_dir)
+        target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            if target.read_bytes() == raw:
+                return True
+        except FileNotFoundError:
+            pass
+        _atomic_write_bytes(target, raw)
+        return True
+    except Exception:
+        return False
+
+
+def _atomic_write_bytes(target: Path, data: bytes) -> None:
+    fd, name = tempfile.mkstemp(prefix='.tmp-', dir=target.parent)
+    try:
+        with os.fdopen(fd, 'wb') as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.chmod(name, 0o644)
+        os.replace(name, target)
+    finally:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+
+
+def _player_runtime_embed_js(cache_dir: Path) -> str | None:
+    """The cached runtime wrapped in its own function scope so it cannot clash with the cached page's globals."""
+    try:
+        text = _read_real_file(_player_runtime_path(cache_dir), MAX_PLAYER_RUNTIME_BYTES).decode('utf-8')
+    except Exception:
+        return None
+    if not all(marker in text for marker in PLAYER_RUNTIME_MARKERS):
+        return None
+    return 'window.SCREENTRA_PLAYER_EMBED=true;\n(function(){\n' + text + '\n})();\n'
+
+
+def _player_runtime_loop(cache_dir: Path) -> None:
+    time.sleep(3)
+    while True:
+        server = _live_player_url()
+        if server and _server_reachable(server, LIVE_PROBE_TIMEOUT_SECS):
+            _refresh_player_runtime(cache_dir, server)
+        time.sleep(PLAYER_RUNTIME_REFRESH_SECONDS)
+
+
+# === Capability hand-over without the URL ===================================
+_BOOT_POST_SUPPORT = {}
+BOOT_POST_MARKER = 'name="screentra-player-boot" content="post"'
+
+
+def _server_supports_boot_post(server_url: str) -> bool:
+    """True when the server's /player.html accepts the capability as a POSTed form field (cached 10 minutes)."""
+    cached = _BOOT_POST_SUPPORT.get(server_url)
+    if cached and time.monotonic() - cached[1] < 600:
+        return cached[0]
+    supported = False
+    try:
+        ctx = _server_tls_context(server_url)
+        kw = {'timeout': max(LIVE_PROBE_TIMEOUT_SECS, 2.0)}
+        if ctx is not None:
+            kw['context'] = ctx
+        with urllib.request.urlopen(urllib.request.Request(server_url.rstrip('/') + '/player.html', method='GET'), **kw) as response:
+            supported = BOOT_POST_MARKER in response.read(64 * 1024).decode('utf-8', 'replace')
+    except Exception:
+        supported = False
+    _BOOT_POST_SUPPORT[server_url] = (supported, time.monotonic())
+    return supported
+
+
+def _live_player_boot_post_html(server_url: str, connector: str, client_id: str | None, capability: str, renderer_url: str | None) -> str:
+    """Auto-submitting form: the capability travels in the POST body and the server puts it in the page itself."""
+    from html import escape as _h
+    action = f'{server_url.rstrip("/")}/player.html?display={urllib.parse.quote(connector)}'
+    if client_id:
+        action += f'&client_id={urllib.parse.quote(client_id, safe="")}'
+    fields = f'<input type="hidden" name="player_capability" value="{_h(capability, quote=True)}">'
+    if renderer_url:
+        fields += f'<input type="hidden" name="renderer_url" value="{_h(renderer_url, quote=True)}">'
+    return (
+        '<!doctype html><html><head><meta charset="utf-8"><meta name="referrer" content="no-referrer">'
+        '<title>Screentra Cast Live Player</title>'
+        '<style>html,body{margin:0;height:100%;background:#000;color:#94a3b8;font-family:system-ui,sans-serif;}'
+        '.wrap{display:grid;place-items:center;height:100%}</style></head><body><div class="wrap">'
+        f'<form id="boot" method="post" action="{_h(action, quote=True)}">{fields}</form>'
+        '<div>Connecting to live player…</div></div>'
+        '<script>document.getElementById("boot").submit();</script></body></html>'
     )
 
 
@@ -6432,6 +7030,17 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_text(400, json.dumps({'error': str(exc)}), 'application/json')
         if _mutation_requires_auth(path) and not _session_user(self.headers.get('Cookie', '')):
             return self.send_text(401, json.dumps({'error': 'auth required', **_auth_source()}), 'application/json')
+        if path in ('/api/data/submit', '/api/offline/handoff'):
+            # Form records from the cached page or handed over by the live page while the server was unreachable.
+            try:
+                payload = json.loads(body) if body and body.strip() else None
+                status, response = _accept_offline_record(payload, self.cache_dir, int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0')))
+            except ValueError as exc:
+                return self.send_text(400, json.dumps({'error': _bound_text(str(exc), MAX_ERROR_BYTES)}), 'application/json')
+            except OSError as exc:
+                print(f'offline spool write failed: {_bound_text(str(exc), MAX_ERROR_BYTES)}', flush=True)
+                return self.send_text(507, json.dumps({'error': 'This device could not store the form. Please try again.'}), 'application/json')
+            return self.send_text(status, json.dumps(response), 'application/json')
         if path == '/api/admin/auth/login':
             try:
                 payload = _parse_request_json(body) if body and body.strip() else {}
@@ -6581,6 +7190,15 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cache-Control', 'no-store')
         self.end_headers()
         self.wfile.write(data)
+    def _cached_player_html(self) -> str:
+        display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
+        html = PLAYER_HTML.replace('<title>Screentra Cast Cached Player</title>', f'<title>Screentra Cast Display {display_index}</title>')
+        html = html.replace('__SCREENTRA_SERVER_URL__', json.dumps(_live_player_url() or ''))
+        html = html.replace('__SCREENTRA_CLIENT_ID__', json.dumps(_client_id_from_env() or _client_id_from_cache() or '').replace('<', '\\u003c'))
+        synced = _synced_fonts(self.cache_dir)
+        html = html.replace('</head>', '<style id="synced-fonts">' + _synced_font_css(self.cache_dir) + '</style><script>window.__SYNCED_FONT_FAMILIES=' + json.dumps(sorted({f['family'] for f in synced})).replace('<', '\\u003c') + ';</script></head>', 1)
+        return html
+
     def do_GET(self):
         path = unquote(self.path.split('?',1)[0])
         if not LOCAL_ADMIN_ENABLED and (path == '/login' or path == '/login.html' or path == '/admin.html' or path.startswith('/api/admin')):
@@ -6653,6 +7271,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_text(200, json.dumps(data), 'application/json')
             except Exception:
                 return self.send_text(404, json.dumps({'error': 'no config yet'}), 'application/json')
+        if path == '/offline-handoff':
+            return self.send_text(200, OFFLINE_HANDOFF_HTML, 'text/html; charset=utf-8')
+        if path == '/api/offline/status':
+            return self.send_text(200, json.dumps(_offline_spool().stats()), 'application/json')
+        if path == '/assets/runtime/player-embed.js':
+            embed = _player_runtime_embed_js(self.cache_dir)
+            if embed is None:
+                return self.send_text(404, '/* no cached player runtime */', 'application/javascript; charset=utf-8')
+            return self.send_text(200, embed, 'application/javascript; charset=utf-8')
+        if path == '/cached':
+            return self.send_text(200, self._cached_player_html(), 'text/html; charset=utf-8')
         if path in ('/', '/player.html'):
             display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
             layout_target = Handler.cache_dir / f'assigned-layout-display-{display_index}.json'
@@ -6692,16 +7321,14 @@ class Handler(BaseHTTPRequestHandler):
                     client_id = _client_id_from_env() or _client_id_from_cache()
                     capability = _fetch_player_capability(live_url, client_id, display_index, self.cache_dir) if client_id else None
                     if capability:
-                        return self.send_text(200, _live_player_redirect_html(live_url, display_index, connector, client_id, capability, f'http://127.0.0.1:{self.server.server_port}/'), 'text/html; charset=utf-8')
+                        renderer_url = f'http://127.0.0.1:{self.server.server_port}/'
+                        if _server_supports_boot_post(live_url):
+                            return self.send_text(200, _live_player_boot_post_html(live_url, connector, client_id, capability, renderer_url), 'text/html; charset=utf-8')
+                        return self.send_text(200, _live_player_redirect_html(live_url, display_index, connector, client_id, capability, renderer_url), 'text/html; charset=utf-8')
 
             # No live server reachable (offline mode). Render the offline
             # cached layout from the renderer script's PLAYER_HTML constant.
-            display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
-            html = PLAYER_HTML.replace('<title>Screentra Cast Cached Player</title>', f'<title>Screentra Cast Display {display_index}</title>')
-            html = html.replace('__SCREENTRA_SERVER_URL__', json.dumps(_live_player_url() or ''))
-            synced = _synced_fonts(self.cache_dir)
-            html = html.replace('</head>', '<style id="synced-fonts">' + _synced_font_css(self.cache_dir) + '</style><script>window.__SYNCED_FONT_FAMILIES=' + json.dumps(sorted({f['family'] for f in synced})).replace('<', '\\u003c') + ';</script></head>', 1)
-            return self.send_text(200, html, 'text/html; charset=utf-8')
+            return self.send_text(200, self._cached_player_html(), 'text/html; charset=utf-8')
         if path == '/admin.html':
             return self.send_text(200, ADMIN_HTML, 'text/html; charset=utf-8')
         if path == '/api/admin/status':
@@ -6823,7 +7450,8 @@ class Handler(BaseHTTPRequestHandler):
                 target = self.cache_dir / 'assigned-layout.json'
             if not target.exists():
                 return self.send_text(404, '{}', 'application/json')
-            return self.send_text(200, json.dumps(_camera_public_layout(_read_json_file(target, {}))), 'application/json')
+            layout = _layout_with_capture_pin(_read_json_file(target, {}), self.cache_dir, display_index)
+            return self.send_text(200, json.dumps(_camera_public_layout(layout)), 'application/json')
         if path == '/client-config.json':
             target = self.cache_dir / path.lstrip('/')
             if not target.exists():
@@ -6867,6 +7495,8 @@ def main():
     _ensure_real_directory(Handler.cache_dir, create=True)
     print(f'Screentra Cast cached player renderer listening on http://{args.host}:{args.port}/ using {Handler.cache_dir}', flush=True)
     threading.Thread(target=_live_data_warm_loop, args=(Handler.cache_dir,), daemon=True, name='live-data-warm').start()
+    threading.Thread(target=_offline_flush_loop, args=(Handler.cache_dir,), daemon=True, name='offline-spool-flush').start()
+    threading.Thread(target=_player_runtime_loop, args=(Handler.cache_dir,), daemon=True, name='player-runtime').start()
     ThreadingHTTPServer((args.host,args.port), Handler).serve_forever()
 if __name__=='__main__': main()
 
