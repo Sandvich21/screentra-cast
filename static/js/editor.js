@@ -358,7 +358,9 @@ const Editor = {
     E.canvas.onclick = e => {
       if (e.target === E.canvas) {
         this.selectedWidgetId = null;
+        this.selectedWidgetIds = [];
         this.selectedWidget = null;
+        this._syncSelectionClasses();
         this.renderProps();
       }
     };
@@ -429,18 +431,37 @@ const Editor = {
       if (this.selectedWidgetId) this.deleteSelectedWidget();
       return;
     }
+    if (command && key === 'a' && this.currentLayout?.widgets?.length) {
+      e.preventDefault();
+      this.selectedWidgetIds = this.currentLayout.widgets.map(w => w.id);
+      this.selectedWidgetId = this.selectedWidgetIds[this.selectedWidgetIds.length - 1];
+      this.selectedWidget = this.currentLayout.widgets.find(w => w.id === this.selectedWidgetId) || null;
+      this.paneMode = 'widget';
+      this.renderCanvas();
+      this.renderProps();
+      return;
+    }
+    if (e.key === 'Escape' && this.selectedWidgetId && !document.querySelector('.interactive-context-menu')) {
+      this.selectedWidgetId = null;
+      this.selectedWidgetIds = [];
+      this.selectedWidget = null;
+      this.renderCanvas();
+      this.renderProps();
+      return;
+    }
     const directions = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
     const direction = directions[e.key];
     if (!direction || !this.selectedWidgetId || command || e.altKey) return;
-    const widget = this.currentLayout?.widgets?.find(item => item.id === this.selectedWidgetId);
+    const selected = this._selectionIds().map(id => this.currentLayout?.widgets?.find(item => item.id === id)).filter(Boolean);
     const rect = this.el.canvas?.getBoundingClientRect();
-    if (!widget || !rect?.width || !rect?.height) return;
+    if (!selected.length || !rect?.width || !rect?.height) return;
     e.preventDefault();
     const step = e.shiftKey ? 10 : 1;
-    const nx = Math.max(0, Math.min(100 - widget.w, widget.x + direction[0] * step / rect.width * 100));
-    const ny = Math.max(0, Math.min(100 - widget.h, widget.y + direction[1] * step / rect.height * 100));
-    widget.x = nx;
-    widget.y = ny;
+    let ddx = direction[0] * step / rect.width * 100;
+    let ddy = direction[1] * step / rect.height * 100;
+    ddx = Math.max(-Math.min(...selected.map(w => w.x)), Math.min(100 - Math.max(...selected.map(w => w.x + w.w)), ddx));
+    ddy = Math.max(-Math.min(...selected.map(w => w.y)), Math.min(100 - Math.max(...selected.map(w => w.y + w.h)), ddy));
+    for (const widget of selected) { widget.x += ddx; widget.y += ddy; }
     this.saveCurrent();
     this.renderCanvas();
     this.renderProps();
@@ -1212,7 +1233,8 @@ const Editor = {
   },
 
   renderLayoutWidget(w) {
-    const sel = w.id === this.selectedWidgetId ? 'selected' : '';
+    const selectedIds = this._selectionIds();
+    const sel = selectedIds.includes(w.id) ? (selectedIds.length > 1 ? (w.id === this.selectedWidgetId ? 'selected multi-selected primary-selected' : 'selected multi-selected') : 'selected') : '';
     const label = w.props?._addon_label || (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
     const rotation = Math.max(-180, Math.min(180, Number.isFinite(Number(w.props?.rotation)) ? Number(w.props.rotation) : 0));
     const x = Math.max(0, Math.min(100, Number(w.x) || 0));
@@ -1938,10 +1960,28 @@ const Editor = {
       node.onpointerdown = e => {
         if (e.button !== 0) return;
         e.stopPropagation();
+        // Shift/Ctrl/Cmd+click adds or removes a widget from the selection; a plain click on a widget that is
+        // already part of a multi-selection keeps the group so it can be dragged together.
+        const additive = e.shiftKey || e.ctrlKey || e.metaKey;
+        let ids = this._selectionIds();
+        if (additive && ids.includes(id) && ids.length > 1) {
+          ids = ids.filter(x => x !== id);
+          this.selectedWidgetIds = ids;
+          this.selectedWidgetId = ids[ids.length - 1];
+          this.selectedWidget = this.currentLayout?.widgets?.find(x => x.id === this.selectedWidgetId) || null;
+          this._syncSelectionClasses();
+          this.renderProps();
+          return;
+        }
+        this._pendingCollapse = (!additive && ids.length > 1 && ids.includes(id)) ? id : null;
+        if (additive) ids = [...ids.filter(x => x !== id), id];
+        else if (!ids.includes(id)) ids = [id];
+        this.selectedWidgetIds = ids;
         this.selectedWidgetId = id;
         const w = this.currentLayout?.widgets?.find(x => x.id === id);
         this.selectedWidget = w || null;
         this.paneMode = 'widget';
+        this._syncSelectionClasses();
         const rect = E.canvas.getBoundingClientRect();
         this.dragState = null;
         this.resizeState = null;
@@ -1976,7 +2016,10 @@ const Editor = {
             rect,
           };
         } else {
-          this.dragState = { id, startX: e.clientX, startY: e.clientY, x: w?.x || 0, y: w?.y || 0, rect };
+          const group = ids.length > 1
+            ? ids.map(gid => this.currentLayout?.widgets?.find(x => x.id === gid)).filter(Boolean).map(g => ({ id: g.id, x: Number(g.x) || 0, y: Number(g.y) || 0, w: Number(g.w) || 0, h: Number(g.h) || 0 }))
+            : null;
+          this.dragState = { id, startX: e.clientX, startY: e.clientY, x: w?.x || 0, y: w?.y || 0, rect, group };
         }
         node.setPointerCapture(e.pointerId);
         this.renderProps();
@@ -1994,6 +2037,7 @@ const Editor = {
           while (rotation < -180) rotation += 360;
           w.props = w.props || {};
           w.props.rotation = Math.max(-180, Math.min(180, rotation));
+          this.rotationState.moved = true;
           node.style.transform = `rotate(${w.props.rotation}deg)`;
           const input = this.el.props?.querySelector('[data-prop="rotation"]');
           if (input) input.value = String(Math.round(w.props.rotation));
@@ -2001,9 +2045,27 @@ const Editor = {
         }
         const s = this.dragState?.id === id ? this.dragState : this.resizeState?.id === id ? this.resizeState : null;
         if (!s) return;
-        const dx = ((e.clientX - s.startX) / s.rect.width) * 100;
-        const dy = ((e.clientY - s.startY) / s.rect.height) * 100;
+        let dx = ((e.clientX - s.startX) / s.rect.width) * 100;
+        let dy = ((e.clientY - s.startY) / s.rect.height) * 100;
+        if (!s.moved && Math.abs(e.clientX - s.startX) < 2 && Math.abs(e.clientY - s.startY) < 2) return;
+        s.moved = true;
         const snap = this._tplSnapGrid || { enabled: true, visible: true, size: 10, snap_size: 10 };
+        if (this.dragState?.id === id && s.group) {
+          // Group drag: move every selected widget by the same offset, kept inside the canvas as a block.
+          const minX = Math.min(...s.group.map(g => g.x)), minY = Math.min(...s.group.map(g => g.y));
+          const maxX = Math.max(...s.group.map(g => g.x + g.w)), maxY = Math.max(...s.group.map(g => g.y + g.h));
+          dx = Math.max(-minX, Math.min(100 - maxX, dx));
+          dy = Math.max(-minY, Math.min(100 - maxY, dy));
+          for (const g of s.group) {
+            const gw = this.currentLayout?.widgets?.find(x => x.id === g.id);
+            if (!gw) continue;
+            gw.x = g.x + dx;
+            gw.y = g.y + dy;
+            const gnode = this._widgetNode(g.id);
+            if (gnode) { gnode.style.left = gw.x + '%'; gnode.style.top = gw.y + '%'; }
+          }
+          return;
+        }
         if (this.dragState?.id === id) {
           let nx = Math.max(0, Math.min(100 - w.w, s.x + dx));
           let ny = Math.max(0, Math.min(100 - w.h, s.y + dy));
@@ -2079,11 +2141,21 @@ const Editor = {
         node.style.height = w.h + '%';
       };
       node.onpointerup = () => {
+        const changed = !!(this.dragState?.moved || this.resizeState?.moved || this.rotationState?.moved);
         this.dragState = null;
         this.resizeState = null;
         this.rotationState = null;
-        this.saveCurrent();
-        this.renderCanvas();
+        // A plain click selects; only a real move/resize/rotate is saved (and becomes an undo step).
+        if (changed) {
+          this.saveCurrent();
+          this.renderCanvas();
+        } else if (this._pendingCollapse === id) {
+          // A plain click (no drag) on one widget of a group selects just that widget.
+          this.selectedWidgetIds = [id];
+          this._syncSelectionClasses();
+        }
+        this._pendingCollapse = null;
+        this.renderProps();
       };
       node.oncontextmenu = e => {
         e.preventDefault();
@@ -2239,6 +2311,11 @@ const Editor = {
         // Rotation / set settings live in the Slideshow pane (own ids and handlers); link to it from here.
         E.props.insertAdjacentHTML('beforeend', '<div class="prop-group" style="margin-top:10px;"><button type="button" class="btn btn-secondary btn-sm" data-open-rotation style="width:100%;">🔁 Rotation &amp; set settings…</button></div>');
         E.props.querySelector('[data-open-rotation]')?.addEventListener('click', () => { this.paneMode = 'slideshow'; this.renderProps(); });
+        return;
+      }
+      const multi = this._selectionIds();
+      if (multi.length > 1) {
+        this.renderMultiSelectionProps(multi);
         return;
       }
       this.renderLayoutWidgetProps(this.selectedWidget);
@@ -3675,6 +3752,93 @@ const Editor = {
 
 
 
+  // ── Multi-select, align, distribute ─────────────────────────────────────
+  _selectionIds() {
+    if (!this.selectedWidgetId) return [];
+    const ids = Array.isArray(this.selectedWidgetIds) ? this.selectedWidgetIds : [];
+    return ids.includes(this.selectedWidgetId) ? ids.slice() : [this.selectedWidgetId];
+  },
+
+  _widgetNode(id) {
+    return this.el.canvas?.querySelector(`.interactive-widget[data-id="${CSS.escape(String(id))}"]`) || null;
+  },
+
+  _syncSelectionClasses() {
+    const ids = this._selectionIds();
+    this.el.canvas?.querySelectorAll('.interactive-widget[data-type="layout"]').forEach(node => {
+      const on = ids.includes(node.dataset.id);
+      node.classList.toggle('selected', on);
+      node.classList.toggle('multi-selected', on && ids.length > 1);
+      node.classList.toggle('primary-selected', on && ids.length > 1 && node.dataset.id === this.selectedWidgetId);
+    });
+  },
+
+  /** Align the selection: to its own bounding box, or to the canvas when one widget is selected. */
+  alignSelection(mode) {
+    const widgets = this._selectionIds().map(id => this.currentLayout?.widgets?.find(w => w.id === id)).filter(Boolean);
+    if (!widgets.length) return;
+    const box = widgets.length > 1
+      ? { x0: Math.min(...widgets.map(w => w.x)), y0: Math.min(...widgets.map(w => w.y)), x1: Math.max(...widgets.map(w => w.x + w.w)), y1: Math.max(...widgets.map(w => w.y + w.h)) }
+      : { x0: 0, y0: 0, x1: 100, y1: 100 };
+    for (const w of widgets) {
+      if (mode === 'left') w.x = box.x0;
+      else if (mode === 'right') w.x = box.x1 - w.w;
+      else if (mode === 'hcenter') w.x = (box.x0 + box.x1) / 2 - w.w / 2;
+      else if (mode === 'top') w.y = box.y0;
+      else if (mode === 'bottom') w.y = box.y1 - w.h;
+      else if (mode === 'vmiddle') w.y = (box.y0 + box.y1) / 2 - w.h / 2;
+      w.x = Math.max(0, Math.min(100 - w.w, w.x));
+      w.y = Math.max(0, Math.min(100 - w.h, w.y));
+    }
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
+  },
+
+  /** Equal gaps between three or more selected widgets, horizontally or vertically. */
+  distributeSelection(axis) {
+    const widgets = this._selectionIds().map(id => this.currentLayout?.widgets?.find(w => w.id === id)).filter(Boolean);
+    if (widgets.length < 3) return;
+    const pos = axis === 'v' ? 'y' : 'x', size = axis === 'v' ? 'h' : 'w';
+    const sorted = widgets.slice().sort((a, b) => a[pos] - b[pos]);
+    const start = sorted[0][pos];
+    const end = Math.max(...sorted.map(w => w[pos] + w[size]));
+    const total = sorted.reduce((sum, w) => sum + w[size], 0);
+    const gap = (end - start - total) / (sorted.length - 1);
+    let cursor = start;
+    for (const w of sorted) { w[pos] = cursor; cursor += w[size] + gap; }
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
+  },
+
+  renderMultiSelectionProps(ids) {
+    const E = this.el;
+    const btn = (action, label, title) => `<button type="button" class="btn btn-secondary btn-sm" data-multi-action="${action}" title="${title}" style="padding:.3rem .45rem;min-width:2.1rem;">${label}</button>`;
+    E.props.insertAdjacentHTML('beforeend', `
+      <div class="multi-select-panel" style="margin-top:10px;display:flex;flex-direction:column;gap:.6rem;">
+        <div style="font-weight:600;">${ids.length} widgets selected</div>
+        <small style="color:var(--text-muted,#888);">Shift/Ctrl+click adds or removes widgets. Drag any of them to move the group; arrow keys nudge.</small>
+        <div class="prop-group"><label>Align</label><div style="display:flex;flex-wrap:wrap;gap:.3rem;">
+          ${btn('align:left', '⇤', 'Align left edges')}${btn('align:hcenter', '↔', 'Align horizontal centers')}${btn('align:right', '⇥', 'Align right edges')}
+          ${btn('align:top', '⤒', 'Align top edges')}${btn('align:vmiddle', '↕', 'Align vertical middles')}${btn('align:bottom', '⤓', 'Align bottom edges')}
+        </div></div>
+        <div class="prop-group"><label>Distribute</label><div style="display:flex;gap:.3rem;">
+          ${btn('distribute:h', '⋯ Horizontally', 'Equal horizontal gaps (3+ widgets)')}${btn('distribute:v', '⋮ Vertically', 'Equal vertical gaps (3+ widgets)')}
+        </div></div>
+        <div style="display:flex;gap:.3rem;">${btn('delete', '🗑 Delete selected', 'Delete the selected widgets (Ctrl+Z to undo)')}</div>
+      </div>`);
+    E.props.querySelectorAll('[data-multi-action]').forEach(button => {
+      const [action, arg] = button.dataset.multiAction.split(':');
+      if (action === 'distribute' && ids.length < 3) button.disabled = true;
+      button.onclick = () => {
+        if (action === 'align') this.alignSelection(arg);
+        else if (action === 'distribute') this.distributeSelection(arg);
+        else if (action === 'delete') this.deleteSelectedWidget();
+      };
+    });
+  },
+
   // ── Undo / redo ──────────────────────────────────────────────────────────
   // Per-layout snapshot history. `base` is the last recorded state; an edit pushes the previous base onto `undo`.
   // Edits less than HISTORY_COALESCE_MS apart (typing in a field, holding an arrow key) form one step.
@@ -3779,11 +3943,13 @@ const Editor = {
     if (!this.selectedWidgetId) return;
     const layout = this.currentLayout;
     if (!layout) return;
-    layout.widgets = (layout.widgets || []).filter(w => w.id !== this.selectedWidgetId);
+    const doomed = new Set(this._selectionIds());
+    layout.widgets = (layout.widgets || []).filter(w => !doomed.has(w.id));
+    this.selectedWidgetIds = [];
     this.selectedWidgetId = null;
     this.selectedWidget = null;
     this.saveCurrent();
-    if (this.el.publishStatus) this.el.publishStatus.textContent = 'Widget deleted — Ctrl+Z to undo';
+    if (this.el.publishStatus) this.el.publishStatus.textContent = `${doomed.size > 1 ? doomed.size + ' widgets' : 'Widget'} deleted — Ctrl+Z to undo`;
     this.renderCanvas();
     this.renderProps();
   },

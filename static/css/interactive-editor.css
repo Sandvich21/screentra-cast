@@ -110,3 +110,10 @@
   font-size:.72rem;
   line-height:1.25;
 }
+
+/* Multi-select (0.1.13): the group shows a dashed outline; resize/rotate handles stay on single selection only. */
+.interactive-widget.multi-selected { border:2px dashed #a78bfa; }
+.interactive-widget.multi-selected.primary-selected { border-style:solid; }
+.interactive-widget.multi-selected .resize-handle,
+.interactive-widget.multi-selected .rotation-handle,
+.interactive-widget.multi-selected .interactive-widget-label-arrow { opacity:0 !important; pointer-events:none !important; }
