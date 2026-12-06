@@ -889,7 +889,8 @@ def _ram_usage() -> dict:
         return {'error': _bound_text(str(e), MAX_ERROR_BYTES)}
 
 def _gpu_usage() -> dict:
-    helper = Path.home() / '.local/share/screentra-client/ripley-gpu-health.py'
+    helper_dir = Path.home() / '.local/share/screentra-client'
+    helper = next((p for p in (helper_dir / 'screentra-gpu-health.py', helper_dir / 'ripley-gpu-health.py') if p.exists()), helper_dir / 'screentra-gpu-health.py')
     if helper.exists():
         try:
             r = _sp.run([sys.executable, str(helper)], stdout=_sp.PIPE, stderr=_sp.PIPE, text=True, timeout=4, check=False)
