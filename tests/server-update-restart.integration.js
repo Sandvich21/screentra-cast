@@ -29,6 +29,8 @@ assert(applyFlow.includes('waitForServerRestart('), 'apply must wait for the ser
 assert(!/setTimeout\(\(\) => window\.location\.reload\(\), 4000\)/.test(applyFlow), 'no blind 4s reload after apply');
 const rollbackFlow = app.slice(app.indexOf('githubRollbackBtn.onclick'), app.indexOf('githubAuto.dataset.wired'));
 assert(rollbackFlow.includes('waitForServerRestart('), 'rollback must wait for the server to come back');
+assert(app.includes('githubRollbackBtn.disabled = !u.rollback_available'), 'Revert is enabled only when a backup pair exists');
+assert(app.includes('Rollback available:'), 'status text names the retained previous version');
 
 const start = app.indexOf('async function waitForServerRestart');
 const end = app.indexOf('\n}\n', start) + 3;
@@ -58,8 +60,8 @@ async function run(sequence, opts) {
 }
 
 (async () => {
-  const oldServer = { release_tag: 'v0.1.13-rc.2', git_commit: 'aaa', uptime_seconds: 5000 };
-  const newServer = { release_tag: 'v0.1.13-rc.3', git_commit: 'bbb', uptime_seconds: 3 };
+  const oldServer = { release_tag: 'v0.1.13-rc.2', git_commit: 'aaa', process_uptime_seconds: 5000, uptime_seconds: 90000 };
+  const newServer = { release_tag: 'v0.1.13-rc.3', git_commit: 'bbb', process_uptime_seconds: 3, uptime_seconds: 90005 };
 
   // restart seen as downtime, then the new process answers
   let r = await run([oldServer, oldServer, 'down', 'down', newServer], { expectedTag: 'v0.1.13-rc.3', expectedCommit: 'bbb' });
@@ -75,6 +77,20 @@ async function run(sequence, opts) {
   r = await run([oldServer, oldServer, oldServer, 'down', newServer], { expectedTag: 'v0.1.13-rc.3', expectedCommit: 'bbb' });
   assert.strictEqual(r.result.ok, true);
   assert.strictEqual(r.result.running.git_commit, 'bbb');
+
+  // process uptime dropping is enough even when the machine uptime (and tag) stay the same
+  r = await run([
+    { release_tag: 'v0.1.13-rc.4', git_commit: 'ccc', process_uptime_seconds: 80, uptime_seconds: 90000 },
+    { release_tag: 'v0.1.13-rc.4', git_commit: 'ccc', process_uptime_seconds: 2, uptime_seconds: 90008 },
+  ], {});
+  assert.strictEqual(r.result.ok, true);
+
+  // a pre-rc.4 server that only reports machine uptime still works if that value drops
+  r = await run([
+    { release_tag: 'v0.1.13-rc.2', git_commit: 'aaa', uptime_seconds: 5000 },
+    { release_tag: 'v0.1.13-rc.3', git_commit: 'bbb', uptime_seconds: 3 },
+  ], { expectedTag: 'v0.1.13-rc.3', expectedCommit: 'bbb' });
+  assert.strictEqual(r.result.ok, true);
 
   // never comes back: gives up with ok=false instead of looping forever
   let now = 0;

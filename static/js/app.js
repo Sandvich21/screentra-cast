@@ -66,8 +66,13 @@ async function waitForServerRestart(setStatus, opts = {}) {
         const tag = running.release_tag || '';
         const commit = running.git_commit || '';
         const changed = (expectedTag && tag === expectedTag) || (expectedCommit && commit === expectedCommit);
-        const restarted = before && typeof running.uptime_seconds === 'number' && typeof before.uptime_seconds === 'number'
-            && running.uptime_seconds < before.uptime_seconds;
+        const processUptime = (v) => (v && typeof v.process_uptime_seconds === 'number') ? v.process_uptime_seconds : null;
+        const restarted = before && (
+            (processUptime(running) !== null && processUptime(before) !== null && processUptime(running) < processUptime(before))
+            // Older servers only report machine uptime, which does not reset on a service restart.
+            || (processUptime(running) === null && typeof running.uptime_seconds === 'number' && typeof before.uptime_seconds === 'number'
+                && running.uptime_seconds < before.uptime_seconds)
+        );
         if (sawDown || restarted || (changed && (!before || tag !== before.release_tag || commit !== before.git_commit))) {
             return { ok: true, running };
         }
@@ -1762,12 +1767,16 @@ const App = {
             set('vi-version', v.release_tag ? v.release_tag.replace(/^v/, '') : (v.version || '—'));
             set('vi-build-time', v.build_time || '—');
             set('vi-git-commit', v.git_commit || '—');
-            // Format uptime
-            const up = v.uptime_seconds || 0;
-            const days = Math.floor(up / 86400);
-            const hours = Math.floor((up % 86400) / 3600);
-            const mins = Math.floor((up % 3600) / 60);
-            set('vi-uptime', `${days}d ${hours}h ${mins}m`);
+            const fmtUp = (secs) => {
+                const up = Math.max(0, Number(secs) || 0);
+                const days = Math.floor(up / 86400);
+                const hours = Math.floor((up % 86400) / 3600);
+                const mins = Math.floor((up % 3600) / 60);
+                return `${days}d ${hours}h ${mins}m`;
+            };
+            const processUp = (typeof v.process_uptime_seconds === 'number') ? v.process_uptime_seconds : v.uptime_seconds;
+            set('vi-uptime', fmtUp(processUp));
+            set('vi-machine-uptime', fmtUp(v.uptime_seconds));
             set('vi-install-dir', v.install_dir || '—');
             set('vi-db-path', v.database_path || '—');
         } catch (e) {
@@ -1795,6 +1804,7 @@ const App = {
                     u.latest_name ? `Release: ${u.latest_name}` : '',
                     u.asset_name ? `Artifact: ${u.asset_name}` : '',
                     u.checked_at ? `Last checked: ${u.checked_at}` : '',
+                    u.rollback_available ? `Rollback available: ${u.previous_version || 'previous version'}` : 'No retained previous version to revert to',
                     u.latest_notes ? `\n${u.latest_notes}` : '',
                 ].filter(Boolean);
                 githubDetails.textContent = lines.join('\n');

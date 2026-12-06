@@ -5284,6 +5284,7 @@ async fn get_version() -> Result<AxumJson<crate::version::VersionInfo>, (StatusC
         build_time: BUILD_TIME.to_string(),
         git_commit: GIT_COMMIT.to_string(),
         uptime_seconds: crate::version::uptime_seconds(),
+        process_uptime_seconds: crate::version::process_uptime_seconds(),
         binary_path: exe.to_string_lossy().to_string(),
         install_dir: install_dir.to_string_lossy().to_string(),
         database_path: db_path.to_string_lossy().to_string(),
