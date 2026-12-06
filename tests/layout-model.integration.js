@@ -28,4 +28,40 @@ assert.strictEqual(M.textOf({ content: 'new', text: 'old' }), 'new');
 const t = { type: 'text', x: 10, y: 10, w: 20, h: 10, props: { content: 'new', text: 'old' } };
 M.normalizeWidget(t);
 assert.deepStrictEqual(t.props, { content: 'new' });
+
+const singleImport = M.prepareImport({ name: 'Single', widgets: [] }, []);
+assert.strictEqual(singleImport.length, 1);
+assert.strictEqual(singleImport[0].id, '');
+assert.strictEqual(singleImport[0].folder_id, null);
+
+const namedImports = M.prepareImport({ layouts: [
+  { name: 'Existing', widgets: [] },
+  { name: 'EXISTING', widgets: [] },
+] }, ['existing']);
+assert.deepStrictEqual(namedImports.map(item => item.name), [
+  'Existing (imported)', 'EXISTING (imported 2)',
+]);
+
+const duplicateIds = M.prepareImport({ widgets: [
+  { id: 'same', type: 'text' },
+  { id: 'same', type: 'text' },
+] }, []);
+assert.notStrictEqual(duplicateIds[0].widgets[0].id, duplicateIds[0].widgets[1].id);
+
+const normalizedImport = M.prepareImport({ widgets: [
+  { id: 'fraction', type: 'weather', x: 0.5, y: 0.25, w: 0.4, h: 0.3 },
+  { id: 'copy', type: 'text', x: 0.1, y: 0.2, w: 0.5, h: 0.6, props: { text: 'Imported' } },
+] }, []);
+assert.deepStrictEqual(
+  [normalizedImport[0].widgets[0].x, normalizedImport[0].widgets[0].y,
+    normalizedImport[0].widgets[0].w, normalizedImport[0].widgets[0].h],
+  [50, 25, 40, 30],
+);
+assert.deepStrictEqual(normalizedImport[0].widgets[1].props, { content: 'Imported' });
+
+assert.throws(() => M.prepareImport({ foo: 1 }, []), Error);
+assert.throws(() => M.prepareImport([], []), Error);
+assert.throws(() => M.prepareImport(Array.from({ length: 51 }, () => ({ widgets: [] })), []), Error);
+assert.throws(() => M.prepareImport({ widgets: [{ id: 'missing-type' }] }, []), Error);
+
 console.log('layout-model: ok');
