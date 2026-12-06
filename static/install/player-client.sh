@@ -619,9 +619,12 @@ def main() -> int:
     artifact_url = urllib.parse.urljoin(server + '/', str(manifest.get('artifact_url', '')))
     signature_url = urllib.parse.urljoin(server + '/', str(manifest.get('signature_url', '')))
     expected_path: str = '/install/player-client.sh'
-    if not same_origin(server, str(manifest.get("artifact_url"))) or urllib.parse.urlparse(artifact_url).path != expected_path:
+    # The server answers with root-relative paths ("/install/player-client.sh"); check the joined URL, which stays
+    # foreign when the answer names another host (urljoin keeps an absolute URL as is). Checking the raw value rejected
+    # every legitimate answer, so the normal client update path never worked (0.1.13).
+    if not same_origin(server, artifact_url) or urllib.parse.urlparse(artifact_url).path != expected_path:
         raise RuntimeError('update artifact origin or path is invalid')
-    if not same_origin(server, str(manifest.get('signature_url', ''))) or urllib.parse.urlparse(signature_url).path != EXPECTED_SIGNATURE_PATH:
+    if not same_origin(server, signature_url) or urllib.parse.urlparse(signature_url).path != EXPECTED_SIGNATURE_PATH:
         raise RuntimeError('update signature origin or path is invalid')
     expected_sha = str(manifest.get('sha256', '')).lower()
     if len(expected_sha) != 64 or any(c not in '0123456789abcdef' for c in expected_sha):
