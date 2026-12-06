@@ -3590,7 +3590,11 @@ const Editor = {
     });
     this._savePromise = operation.catch(() => {});
     try {
-      return await operation;
+      const saved = await operation;
+      if (!silent && !this._publishBusy && this.el.publishStatus) {
+        this.el.publishStatus.textContent = 'Saved, not on screens yet';
+      }
+      return saved;
     } catch (e) {
       if (!silent) throw e;
       console.warn(e);
