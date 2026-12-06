@@ -98,6 +98,8 @@ const Editor = {
     if (!this._keyboardShortcutsBound) {
       this._keyboardShortcutsBound = true;
       document.addEventListener('keydown', e => this.handleKeyboardShortcut(e));
+      document.getElementById('btn-editor-undo')?.addEventListener('click', () => this.undo());
+      document.getElementById('btn-editor-redo')?.addEventListener('click', () => this.redo());
     }
 
     // Snap & Grid options — runs after bind() so Editor._tplSnapGrid is initialized
@@ -402,6 +404,17 @@ const Editor = {
     if (target?.isContentEditable || target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
     if ([...document.querySelectorAll('dialog[open], .modal-overlay, .account-popup-overlay')].some(overlay => !overlay.hidden && (overlay.offsetParent !== null || getComputedStyle(overlay).display !== 'none'))) return;
     const command = e.ctrlKey || e.metaKey;
+    const key = String(e.key || '').toLowerCase();
+    if (command && !e.altKey && ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey))) {
+      e.preventDefault();
+      this.redo();
+      return;
+    }
+    if (command && !e.altKey && key === 'z') {
+      e.preventDefault();
+      this.undo();
+      return;
+    }
     if (command && e.key.toLowerCase() === 's') {
       e.preventDefault();
       this.saveCurrent({ silent: false }).catch(error => alert(error.message));
@@ -680,6 +693,7 @@ const Editor = {
 
   switchToLayout(id) {
     this.currentLayoutId = id;
+    this._historyBaseline(this.currentLayout);
     this.selectedWidgetId = null;
     this.selectedWidget = null;
     this.renderSidebar();
@@ -701,6 +715,7 @@ const Editor = {
       if (index < 0) return;
       this.layouts[index] = this._normalizeLayout(fullLayout);
       this._layoutLoadReadyId = id;
+      this._historyBaseline(this.layouts[index]);
       this.renderSidebar();
       this.renderCanvas();
       this.renderProps();
@@ -3553,6 +3568,9 @@ const Editor = {
 
   async saveCurrent(options = {}) {
     const silent = options.silent !== false;
+    // Every edit path (drag, resize, props, delete, nudge, duplicate…) ends in saveCurrent, so the undo history is
+    // recorded here, before the autosave: an autosaved slip stays one Ctrl+Z away.
+    if (!options.skipHistory) this._recordHistory();
     const pendingLayoutLoad = this._layoutLoadPromise;
     if (pendingLayoutLoad && this._layoutLoadId === this.currentLayoutId) {
       try {
@@ -3580,9 +3598,12 @@ const Editor = {
     // Queue writes so a fast drag/input sequence cannot let an older request
     // finish after a newer one and overwrite the latest draft.
     const snapshot = JSON.parse(JSON.stringify(layout));
+    const saveSeq = this._saveSeq = (this._saveSeq || 0) + 1;
     const operation = this._savePromise.then(async () => {
       const saved = await API.saveLayout(snapshot);
       this._normalizeLayout(saved);
+      // A newer queued save (another edit, an undo) owns the in-memory layout; only the latest answer replaces it.
+      if (saveSeq !== this._saveSeq) return saved;
       const idx = this.layouts.findIndex(l => l.id === saved.id);
       if (idx >= 0) this.layouts[idx] = saved;
       if (this.selectedWidgetId && saved.widgets) {
@@ -3651,6 +3672,105 @@ const Editor = {
 
 
 
+  // ── Undo / redo ──────────────────────────────────────────────────────────
+  // Per-layout snapshot history. `base` is the last recorded state; an edit pushes the previous base onto `undo`.
+  // Edits less than HISTORY_COALESCE_MS apart (typing in a field, holding an arrow key) form one step.
+  _historySnapshot(layout) {
+    if (!layout) return null;
+    const stable = value => {
+      if (Array.isArray(value)) return value.map(stable);
+      if (value && typeof value === 'object') {
+        const out = {};
+        for (const key of Object.keys(value).sort()) if (value[key] !== undefined) out[key] = stable(value[key]);
+        return out;
+      }
+      return value;
+    };
+    const { updated_at, created_at, ...rest } = layout;
+    return JSON.stringify(stable(rest));
+  },
+
+  _historyEntry(id) {
+    this._history = this._history || {};
+    if (!id) return null;
+    if (!this._history[id]) this._history[id] = { undo: [], redo: [], base: null, at: 0 };
+    return this._history[id];
+  },
+
+  _historyBaseline(layout) {
+    const entry = this._historyEntry(layout?.id);
+    if (!entry) return;
+    entry.base = this._historySnapshot(layout);
+    entry.at = 0;
+    this._updateHistoryButtons();
+  },
+
+  _recordHistory() {
+    const layout = this.currentLayout;
+    const entry = this._historyEntry(layout?.id);
+    if (!entry) return;
+    const current = this._historySnapshot(layout);
+    if (entry.base == null) { entry.base = current; this._updateHistoryButtons(); return; }
+    if (current === entry.base) return;
+    const now = Date.now();
+    if (!(entry.undo.length && now - entry.at < 600)) {
+      entry.undo.push(entry.base);
+      if (entry.undo.length > 100) entry.undo.shift();
+    }
+    entry.redo = [];
+    entry.base = current;
+    entry.at = now;
+    this._updateHistoryButtons();
+  },
+
+  _applyHistorySnapshot(snapshot) {
+    const layout = this.currentLayout;
+    if (!layout || !snapshot) return;
+    const restored = { ...JSON.parse(snapshot), id: layout.id, created_at: layout.created_at, updated_at: layout.updated_at };
+    const index = this.layouts.findIndex(l => l.id === layout.id);
+    if (index >= 0) this.layouts[index] = restored;
+    const ids = new Set((restored.widgets || []).map(w => w.id));
+    this.selectedWidgetIds = (this.selectedWidgetIds || []).filter(id => ids.has(id));
+    if (this.selectedWidgetId && !ids.has(this.selectedWidgetId)) this.selectedWidgetId = null;
+    this.selectedWidget = this.selectedWidgetId ? restored.widgets.find(w => w.id === this.selectedWidgetId) : null;
+    this.renderCanvas();
+    this.renderProps();
+    this.updateInfo();
+    this.saveCurrent({ skipHistory: true }).catch(error => console.warn(error));
+  },
+
+  undo() {
+    this._recordHistory();
+    const entry = this._historyEntry(this.currentLayoutId);
+    if (!entry || !entry.undo.length) return false;
+    entry.redo.push(entry.base);
+    entry.base = entry.undo.pop();
+    entry.at = 0;
+    this._applyHistorySnapshot(entry.base);
+    this._updateHistoryButtons();
+    return true;
+  },
+
+  redo() {
+    this._recordHistory();
+    const entry = this._historyEntry(this.currentLayoutId);
+    if (!entry || !entry.redo.length) return false;
+    entry.undo.push(entry.base);
+    entry.base = entry.redo.pop();
+    entry.at = 0;
+    this._applyHistorySnapshot(entry.base);
+    this._updateHistoryButtons();
+    return true;
+  },
+
+  _updateHistoryButtons() {
+    const entry = this._history?.[this.currentLayoutId];
+    const undo = document.getElementById('btn-editor-undo');
+    const redo = document.getElementById('btn-editor-redo');
+    if (undo) undo.disabled = !entry?.undo?.length;
+    if (redo) redo.disabled = !entry?.redo?.length;
+  },
+
   deleteSelectedWidget() {
     // Immediate delete (no confirm) per the editor toolbar buttons.
     if (!this.selectedWidgetId) return;
@@ -3660,6 +3780,7 @@ const Editor = {
     this.selectedWidgetId = null;
     this.selectedWidget = null;
     this.saveCurrent();
+    if (this.el.publishStatus) this.el.publishStatus.textContent = 'Widget deleted — Ctrl+Z to undo';
     this.renderCanvas();
     this.renderProps();
   },
