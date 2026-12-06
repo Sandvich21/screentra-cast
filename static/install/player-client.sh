@@ -266,7 +266,7 @@ is_ssh_session() {
 INTERVAL="${RIPLEY_HEARTBEAT_INTERVAL:-30}"
 ROLE="${RIPLEY_CLIENT_ROLE:-player}"
 CLIENT_NAME="${RIPLEY_CLIENT_NAME:-$(hostname)}"
-VERSION="${RIPLEY_CLIENT_VERSION:-0.1.13-rc.4}"
+VERSION="${RIPLEY_CLIENT_VERSION:-0.1.13}"
 CLIENT_VERSION="$VERSION"
 SOURCE_TARBALL_DIR="${RIPLEY_CLIENT_SOURCE_DIR:-/home/ripley/screentra-client-client}"
 # Short git hash or "dev" if .git is missing. Used in no-layout.html footer.
@@ -278,8 +278,8 @@ mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$SYSTEMD_USER_DIR"
 # default. This prevents '13 (trixie)' or '0.1.0; rm -rf /' from
 # corrupting the unit file's ExecStart line.
 if printf '%s' "$VERSION" | grep -qE '[^A-Za-z0-9._-]'; then
-    echo "WARN: VERSION value '$VERSION' contains unsafe characters; defaulting to 0.1.13-rc.4"
-    VERSION="0.1.13-rc.4"
+    echo "WARN: VERSION value '$VERSION' contains unsafe characters; defaulting to 0.1.13"
+    VERSION="0.1.13"
 fi
 printf "%s\n" "$VERSION" > "$INSTALL_DIR/VERSION"
 if [ -z "$SERVER_URL" ] && [ -f "$INSTALL_DIR/server" ]; then
@@ -3157,7 +3157,7 @@ def main():
     ap.add_argument('--client-id', default=os.environ.get('RIPLEY_CLIENT_ID'))
     ap.add_argument('--name', default=os.environ.get('RIPLEY_CLIENT_NAME'))
     ap.add_argument('--role', default=os.environ.get('RIPLEY_CLIENT_ROLE', 'player'))
-    ap.add_argument('--version', default=os.environ.get('RIPLEY_CLIENT_VERSION', '0.1.13-rc.4'))  # release default: 0.1.13-rc.4
+    ap.add_argument('--version', default=os.environ.get('RIPLEY_CLIENT_VERSION', '0.1.13'))  # release default: 0.1.13
     ap.add_argument('--active-layout-id', default=os.environ.get('RIPLEY_ACTIVE_LAYOUT_ID'))
     ap.add_argument('--cache-dir', default=os.environ.get('RIPLEY_CLIENT_CACHE_DIR', os.path.expanduser('~/.local/share/screentra-client/cache')))
     ap.add_argument('--max-displays', type=int, default=int(os.environ.get('RIPLEY_MAX_DISPLAYS', '4')))
