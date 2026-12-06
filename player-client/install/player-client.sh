@@ -88,7 +88,7 @@ is_ssh_session() {
 INTERVAL="${RIPLEY_HEARTBEAT_INTERVAL:-30}"
 ROLE="${RIPLEY_CLIENT_ROLE:-player}"
 CLIENT_NAME="${RIPLEY_CLIENT_NAME:-$(hostname)}"
-VERSION="${RIPLEY_CLIENT_VERSION:-0.1.0}"
+VERSION="${RIPLEY_CLIENT_VERSION:-__SCREENTRA_RELEASE_VERSION__}"
 CLIENT_VERSION="$VERSION"
 SOURCE_TARBALL_DIR="${RIPLEY_CLIENT_SOURCE_DIR:-/home/ripley/screentra-client-client}"
 # Short git hash or "dev" if .git is missing. Used in no-layout.html footer.
@@ -100,8 +100,8 @@ mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$SYSTEMD_USER_DIR"
 # default. This prevents '13 (trixie)' or '0.1.0; rm -rf /' from
 # corrupting the unit file's ExecStart line.
 if printf '%s' "$VERSION" | grep -qE '[^A-Za-z0-9._-]'; then
-    echo "WARN: VERSION value '$VERSION' contains unsafe characters; defaulting to 0.1.0"
-    VERSION="0.1.0"
+    echo "WARN: VERSION value '$VERSION' contains unsafe characters; defaulting to __SCREENTRA_RELEASE_VERSION__"
+    VERSION="__SCREENTRA_RELEASE_VERSION__"
 fi
 printf "%s\n" "$VERSION" > "$INSTALL_DIR/VERSION"
 if [ -z "$SERVER_URL" ] && [ -f "$INSTALL_DIR/server" ]; then

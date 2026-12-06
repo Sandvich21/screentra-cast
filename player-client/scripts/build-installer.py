@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import base64
+import re
 import sys
 
 # Map: heredoc marker -> source file path (relative to the player-client tree)
@@ -31,6 +32,16 @@ TEMPLATE = PLAYER_ROOT / "install/player-client.sh"
 OUTPUT  = PLAYER_ROOT / "static/install/player-client.sh"
 MAX_SOURCE_FILE_BYTES = 8 * 1024 * 1024
 MAX_TEMPLATE_BYTES = 16 * 1024 * 1024
+RELEASE_VERSION_TOKEN = "__SCREENTRA_RELEASE_VERSION__"
+
+
+def release_version() -> str:
+    cargo_toml = PLAYER_ROOT.parent / "Cargo.toml"
+    text = read_bounded_text(cargo_toml, MAX_SOURCE_FILE_BYTES)
+    match = re.search(r"(?ms)^\[package\]\s.*?^version\s*=\s*\"([^\"]+)\"", text)
+    if not match:
+        raise ValueError(f"[package] version not found in {cargo_toml}")
+    return match.group(1)
 
 
 def read_bounded_text(path: Path, maximum: int) -> str:
@@ -104,6 +115,14 @@ def render_installer() -> str:
     except (OSError, ValueError) as error:
         print(f"ERROR: offline font bundle: {error}")
         raise
+    version = release_version()
+    template = template.replace(RELEASE_VERSION_TOKEN, version)
+    template = template.replace(
+        "ap.add_argument('--version', default=os.environ.get('RIPLEY_CLIENT_VERSION', 'unknown'))",
+        f"ap.add_argument('--version', default=os.environ.get('RIPLEY_CLIENT_VERSION', '{version}'))",
+    )
+    if RELEASE_VERSION_TOKEN in template:
+        raise ValueError("release version placeholder remains in rendered installer")
     return template
 
 
