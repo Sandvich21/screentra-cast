@@ -458,6 +458,10 @@ declare -A env_lines
 
 if [ -f "$ENV_FILE" ]; then
     while IFS='=' read -r k v; do
+        # The file is written with printf %q (backslash-escaped); undo one level of escaping here, otherwise every
+        # upgrade doubles the backslashes in values with spaces (the PostgreSQL URL) and the server cannot start.
+        # (sed, not eval: this file belongs to the unprivileged service user.)
+        v=$(printf '%s' "$v" | sed 's/\\\(.\)/\1/g')
         [ -n "$k" ] && env_lines["$k"]="$v"
     done < "$ENV_FILE"
 fi
