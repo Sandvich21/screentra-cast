@@ -606,6 +606,8 @@ pub fn validate_record(fields: &[FieldSpec], values: &Map<String, Value>) -> Res
         match validate_value(field, &raw) {
             Ok(Value::Null) if field.required => errors.push(FieldError { key: field.key.clone(), label: field.label.clone(), message: "Required".into() }),
             Ok(Value::Null) => {}
+            // A required yes/no field is a consent or confirmation box: it must be ticked.
+            Ok(Value::Bool(false)) if field.required && field.field_type == "bool" => errors.push(FieldError { key: field.key.clone(), label: field.label.clone(), message: "Must be checked".into() }),
             Ok(v) => {
                 clean.insert(field.key.clone(), v);
             }
@@ -1786,10 +1788,11 @@ pub fn form_layout_for(table: &TableRow, fields: &[FieldSpec], layout_id: &str, 
     let mut widgets: Vec<Value> = Vec::new();
     widgets.push(json!({"id": Uuid::new_v4().to_string(), "widget_type": "text", "x": 5.0, "y": 3.0, "w": 90.0, "h": 9.0, "z": 1,
         "props": {"content": table.name, "font_size": 40, "color": "#ffffff", "align": "center"}}));
-    let columns = if visible.len() > 5 { 2 } else { 1 };
+    // Fields and Submit stay in the top two thirds so the on-screen keyboard (bottom third) never covers them.
+    let columns = if visible.len() > 4 { 2 } else { 1 };
     let col_w = if columns == 2 { 42.0 } else { 60.0 };
     let rows_per_col = visible.len().div_ceil(columns).max(1);
-    let row_h = (58.0 / rows_per_col as f64).clamp(8.0, 14.0);
+    let row_h = (44.0 / rows_per_col as f64 - 1.0).clamp(7.0, 14.0);
     for (index, f) in visible.iter().enumerate() {
         let col = index / rows_per_col;
         let row = index % rows_per_col;
@@ -1809,10 +1812,10 @@ pub fn form_layout_for(table: &TableRow, fields: &[FieldSpec], layout_id: &str, 
         widgets.push(json!({"id": Uuid::new_v4().to_string(), "widget_type": widget_type, "x": x, "y": y, "w": col_w, "h": h, "z": 2, "props": props}));
     }
     let bottom = 14.0 + rows_per_col as f64 * (row_h + 1.0);
-    widgets.push(json!({"id": Uuid::new_v4().to_string(), "widget_type": "button", "x": 38.0, "y": (bottom + 1.0).min(76.0), "w": 24.0, "h": 9.0, "z": 3,
+    widgets.push(json!({"id": Uuid::new_v4().to_string(), "widget_type": "button", "x": 38.0, "y": (bottom + 1.0).min(59.0), "w": 24.0, "h": 8.0, "z": 3,
         "props": {"label": "Submit", "action": "submit_page", "style": "primary", "targetPageId": ""}}));
     if visible.iter().any(|f| matches!(f.field_type.as_str(), "text" | "long_text" | "email" | "phone" | "integer" | "number" | "date" | "datetime")) {
-        widgets.push(json!({"id": Uuid::new_v4().to_string(), "widget_type": "keyboard", "x": 10.0, "y": 70.0, "w": 80.0, "h": 29.0, "z": 5,
+        widgets.push(json!({"id": Uuid::new_v4().to_string(), "widget_type": "keyboard", "x": 10.0, "y": 69.0, "w": 80.0, "h": 30.0, "z": 5,
             "props": {"label": "Keyboard", "mode": "full", "visibility": "on_focus"}}));
     }
     let at = now();

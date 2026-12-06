@@ -558,3 +558,68 @@ async fn publish_pin_and_atomic_submit_round_trip() {
     assert!(csv.contains("Bob"));
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn generated_form_keeps_fields_and_submit_clear_of_keyboard() {
+    let table = TableRow {
+        id: "t".into(),
+        slug: "t".into(),
+        name: "Visitors".into(),
+        description: None,
+        schema_version: 1,
+        retention_days: None,
+        pii_level: "none".into(),
+        consent_text: None,
+        consent_version: 0,
+        source: "test".into(),
+        template_id: None,
+        archived_at: None,
+        created_at: String::new(),
+        updated_at: String::new(),
+        created_by: None,
+    };
+    for count in 1..=10 {
+        let fields: Vec<FieldSpec> = (0..count)
+            .map(|i| field(&format!("f{i}"), "text"))
+            .collect();
+        let layout = form_layout_for(&table, &fields, "l", "Form");
+        let widgets = layout["widgets"].as_array().unwrap();
+        let kbd = widgets
+            .iter()
+            .find(|w| w["widget_type"] == "keyboard")
+            .unwrap();
+        let kbd_top = kbd["y"].as_f64().unwrap();
+        for w in widgets.iter().filter(|w| w["widget_type"] != "keyboard") {
+            let bottom = w["y"].as_f64().unwrap() + w["h"].as_f64().unwrap();
+            assert!(
+                bottom <= kbd_top,
+                "{count} fields: {} ends at {bottom}, keyboard starts at {kbd_top}",
+                w["widget_type"]
+            );
+        }
+    }
+}
+
+#[test]
+fn required_bool_must_be_checked() {
+    let mut agree = field("agree", "bool");
+    agree.required = true;
+    let fields = vec![agree];
+    let mut v = serde_json::Map::new();
+    v.insert("agree".into(), json!(false));
+    let errs = validate_record(&fields, &v).unwrap_err();
+    assert_eq!(errs[0].message, "Must be checked");
+    v.insert("agree".into(), json!(true));
+    assert_eq!(
+        validate_record(&fields, &v).unwrap().0["agree"],
+        json!(true)
+    );
+    let mut optional = field("news", "bool");
+    optional.required = false;
+    let mut v = serde_json::Map::new();
+    v.insert("news".into(), json!(false));
+    assert_eq!(
+        validate_record(&[optional], &v).unwrap().0["news"],
+        json!(false)
+    );
+}
