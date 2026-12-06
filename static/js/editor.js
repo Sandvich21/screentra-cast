@@ -2217,6 +2217,7 @@ const Editor = {
     if (mode === 'widget') {
       if (!this.selectedWidget) {
         E.props.insertAdjacentHTML('beforeend', '<p class="props-empty" style="margin-top:10px;">Click a widget on the canvas to edit its properties.</p>');
+        this.renderLayoutCanvasProperties();
         return;
       }
       this.renderLayoutWidgetProps(this.selectedWidget);
