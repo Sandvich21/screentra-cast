@@ -62,6 +62,15 @@ def _bound_text(value: str | None, maximum: int) -> str:
     return encoded[:maximum].decode('utf-8', errors='ignore')
 
 
+def _geometry_is_fraction(x, y, w, h) -> bool:
+    """Fractions iff all values are finite and in [0,1]; 1 is included and negative, missing or >1 means percent.
+
+    A 1%×1% top-left widget is indistinguishable from a full-canvas fraction (accepted because editor minimum size
+    exceeds 1%); all-zero is fractional, though callers keep their positive-size rescale guard.
+    """
+    return all(math.isfinite(value) and 0 <= value <= 1 for value in (x, y, w, h))
+
+
 def _read_bounded_path(path: Path, maximum: int) -> str:
     with path.open('rb') as handle:
         return handle.read(maximum).decode('utf-8', errors='replace')
@@ -1250,7 +1259,7 @@ function youtubeId(u){const s=String(u||'');let m=s.match(/[?&]v=([^&]+)/); if(m
 function youtubeEmbedUrl(u,p){const id=youtubeId(u); const params=new URLSearchParams({autoplay:'1',mute:(p.mute||p.muted)?'1':'0',loop:'1',playsinline:'1',rel:'0'}); if(id) params.set('playlist',id); return id ? ('https://www.youtube.com/embed/'+encodeURIComponent(id)+'?'+params.toString()) : String(u||'');}
 function cachedLayoutPercent(value){value=Number(value)||0;return Math.abs(value)>1?value/100:value;}
 function cachedOpacity(value){const n=Number(value);return (Number.isFinite(n)?Math.max(0,Math.min(100,n))/100:1);}
-function styleFor(w){const rx=Number(w.x)||0,ry=Number(w.y)||0,rw=Number(w.w??w.width)||0.1,rh=Number(w.h??w.height)||0.1,percentMode=[rx,ry,rw,rh].some(v=>Math.abs(v)>1),x=percentMode?rx/100:rx,y=percentMode?ry/100:ry,ww=percentMode?rw/100:rw,hh=percentMode?rh/100:rh,z=Number(w.z)||1;return `left:${x*100}%;top:${y*100}%;width:${ww*100}%;height:${hh*100}%;z-index:${z};`;}
+function styleFor(w){const rx=Number(w.x)||0,ry=Number(w.y)||0,rw=Number(w.w??w.width)||0.1,rh=Number(w.h??w.height)||0.1,/* shared geometry rule: fractions iff all finite values are in [0,1] */percentMode=![rx,ry,rw,rh].every(v=>Number.isFinite(v)&&v>=0&&v<=1),x=percentMode?rx/100:rx,y=percentMode?ry/100:ry,ww=percentMode?rw/100:rw,hh=percentMode?rh/100:rh,z=Number(w.z)||1;return `left:${x*100}%;top:${y*100}%;width:${ww*100}%;height:${hh*100}%;z-index:${z};`;}
 function wmoIcon(code){const m={'0':'☀️','1':'🌤️','2':'⛅','3':'☁️','45':'🌫️','48':'🌫️','51':'🌦️','53':'🌦️','55':'🌦️','61':'🌧️','63':'🌧️','65':'🌧️','71':'❄️','73':'❄️','75':'❄️','80':'🌦️','81':'🌧️','82':'🌧️','95':'⛈️','96':'⛈️','99':'⛈️'};return m[String(code)]||'🌤️';}
 function wmoIconHtml(code,p,staticOnly=false){const key=String(code),custom=p&&p.custom_icons&&p.custom_icons[key];if(custom)return `<img src="${esc(custom)}" style="width:100%;height:100%;object-fit:contain;">`;const slugs={'0':'clear-day','1':'mostly-clear-day','2':'partly-cloudy-day','3':'overcast-day','45':'fog-day','48':'overcast-day-fog','51':'drizzle','53':'drizzle','55':'extreme-drizzle','61':'rain','63':'rain','65':'extreme-rain','71':'snow','73':'snow','75':'extreme-snow','80':'partly-cloudy-day-rain','81':'overcast-day-rain','82':'extreme-day-rain','95':'thunderstorms-day','96':'thunderstorms-day-hail','99':'extreme-thunderstorms-day','0_night':'clear-night','1_night':'mostly-clear-night','2_night':'partly-cloudy-night','3_night':'overcast-night','45_night':'fog-night','48_night':'overcast-night-fog','80_night':'partly-cloudy-night-rain','81_night':'overcast-night-rain','82_night':'extreme-night-rain','95_night':'thunderstorms-night','96_night':'thunderstorms-night-hail','99_night':'extreme-thunderstorms-night-hail'},slug=slugs[key]||'partly-cloudy-day',prefix=staticOnly?'/assets/weather/meteocons/fill-static/':'/assets/weather/meteocons/fill/';return `<img class="ripley-weather-icon" src="${prefix}${slug}.svg?v=20261030100000-weather-animation-budget" alt="Weather" loading="eager" decoding="async" style="display:block;width:100%;height:100%;object-fit:contain;">`;}
 function weatherAlertMarkup(slug,label){return '<img class="ripley-weather-alert-icon" src="/assets/weather/meteocons/fill-static/'+slug+'.svg" alt="'+esc(label)+'" loading="eager" decoding="async" style="display:block;width:100%;height:100%;object-fit:contain;">';}

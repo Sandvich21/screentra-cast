@@ -899,6 +899,11 @@ var ripleyAddonSlots = (function() {
   return { props: props, slotHTML: slotHTML, mountAll: mountAll };
 })();
 
+// Fractions iff all four finite values are in [0,1]; a tiny top-left 1%×1% is indistinguishable and accepted, 1 counts, any >1 or negative/missing/non-finite means percent. All-zero is fractional (callers retain the size guard).
+function ripleyGeometryIsFraction(x, y, w, h) {
+  return [x, y, w, h].every(function(v) { return Number.isFinite(v) && v >= 0 && v <= 1; });
+}
+
 function buildWidgetHTML(w) {
   // Layout editor responses historically used `type`/`embed`, while the
   // server/player contract uses `widget_type`/`webpage`. Normalize both forms
@@ -916,7 +921,7 @@ function buildWidgetHTML(w) {
   }
   var x = Number(w.x) || 0, y = Number(w.y) || 0, width = Number(w.w) || 0, height = Number(w.h) || 0;
   // API layout payloads use percentages; tolerate fractional cached payloads too.
-  if (Math.abs(x) > 1 || Math.abs(y) > 1 || Math.abs(width) > 1 || Math.abs(height) > 1) {
+  if (!ripleyGeometryIsFraction(x, y, width, height)) {
     x /= 100; y /= 100; width /= 100; height /= 100;
   }
   var rotation = Number(p.rotation);

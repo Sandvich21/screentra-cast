@@ -9,7 +9,16 @@
 (function (root) {
   'use strict';
   const CLOCK_FORMATS = ['HH:mm', 'HH:mm:ss', 'hh:mm A', 'hh:mm:ss A'];
-  const isFraction = v => Number.isFinite(v) && v >= 0 && v <= 1;
+  /**
+   * Fractions iff all four finite values are in [0,1]. A 1%×1% top-left widget is indistinguishable from a full-canvas
+   * fraction and reads as fractions; accepted because editor minimum size is larger than 1%. Exactly 1 is fractional;
+   * any value above 1 makes all geometry percent; negatives, missing and non-finite values are percent. All-zero geometry is
+   * fractional here, but callers retain their existing positive-size rescale guard. Mirrors src/layout_normalize.rs
+   * geometry_is_fraction, player.js ripleyGeometryIsFraction, and renderer _geometry_is_fraction/styleFor.
+   */
+  function isFractionGeometry(x, y, w, h) {
+    return [x, y, w, h].every(v => Number.isFinite(v) && v >= 0 && v <= 1);
+  }
   const truthy = v => v === true || v === 1 || (typeof v === 'string' && ['true', '1', 'yes', 'on'].includes(v.trim().toLowerCase()));
 
   function clockFormat(format, showSeconds) {
@@ -23,7 +32,7 @@
 
   function usesFractions(w) {
     const x = Number(w.x), y = Number(w.y), ww = Number(w.w), h = Number(w.h);
-    return isFraction(x) && isFraction(y) && isFraction(ww) && isFraction(h) && (ww > 0 || h > 0);
+    return isFractionGeometry(x, y, ww, h) && (ww > 0 || h > 0);
   }
 
   /** Normalize one widget in place; returns true when something changed. */
@@ -252,7 +261,7 @@
     return Number.isFinite(percent) ? `${percent}%` : 'Zoom';
   }
 
-  const api = { CLOCK_FORMATS, clockFormat, usesFractions, normalizeWidget, normalizeLayout, textOf, formatClock, prepareImport, clampPosition, snapPosition, designWidth, outputWidth, clampZoomWidth, parseSavedZoom, zoomPercent, FIT_MARGIN, fitCanvasSize, ZOOM_STEPS, stepZoomPercent, widthForPercent, zoomControlLabel };
+  const api = { CLOCK_FORMATS, clockFormat, isFractionGeometry, usesFractions, normalizeWidget, normalizeLayout, textOf, formatClock, prepareImport, clampPosition, snapPosition, designWidth, outputWidth, clampZoomWidth, parseSavedZoom, zoomPercent, FIT_MARGIN, fitCanvasSize, ZOOM_STEPS, stepZoomPercent, widthForPercent, zoomControlLabel };
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.LayoutModel = api;
 })(typeof window !== 'undefined' ? window : globalThis);
