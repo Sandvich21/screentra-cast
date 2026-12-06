@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- Settings: remove the leftover **update test** collapsible on the System page. The Version Manager (check, update, revert) is unchanged.
+
 ## [v0.1.13] — 2026-12-06
 
 First stable release since [v0.1.8](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.8). Ships the code tested as `v0.1.13-rc.4`.
