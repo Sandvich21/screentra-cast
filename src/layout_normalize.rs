@@ -14,13 +14,17 @@ use crate::models::{Layout, Widget, WidgetType};
 
 pub const CLOCK_FORMATS: [&str; 4] = ["HH:mm", "HH:mm:ss", "hh:mm A", "hh:mm:ss A"];
 
-fn is_fraction(v: f32) -> bool {
-    v.is_finite() && (0.0..=1.0).contains(&v)
+/// Fractions iff all four finite values are in [0,1]. A 1%×1% top-left widget is indistinguishable from a full-canvas
+/// fraction (accepted because the editor minimum size is larger than 1%); exactly 1 counts. Any value above 1 makes
+/// all geometry percent; negatives and non-finite values are percent. All-zero is fractional, but normalize_widget
+/// retains its positive-size rescale guard. Mirrors the JS layout model, player and cached renderer rules.
+pub fn geometry_is_fraction(x: f32, y: f32, w: f32, h: f32) -> bool {
+    [x, y, w, h].iter().all(|v| v.is_finite() && (0.0..=1.0).contains(v))
 }
 
 /// True when the widget's geometry is in the legacy 0–1 form.
 pub fn widget_uses_fractions(w: &Widget) -> bool {
-    is_fraction(w.x) && is_fraction(w.y) && is_fraction(w.w) && is_fraction(w.h)
+    geometry_is_fraction(w.x, w.y, w.w, w.h)
 }
 
 fn truthy(value: Option<&serde_json::Value>) -> bool {
@@ -136,10 +140,19 @@ mod tests {
         assert!(!normalize_layout(&mut layout), "second pass must be a no-op");
     }
 
-    /// What player.js `buildWidgetHTML` does with a widget's geometry, in percent: 0-1 values unless any of
-    /// x/y/w/h is above 1, in which case all four are already percent.
+    /// Apply the shared geometry rule and return the resulting percent geometry.
     fn player_percent(x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
-        if [x, y, w, h].iter().any(|v| v.abs() > 1.0) { [x, y, w, h] } else { [x * 100.0, y * 100.0, w * 100.0, h * 100.0] }
+        if geometry_is_fraction(x, y, w, h) { [x * 100.0, y * 100.0, w * 100.0, h * 100.0] } else { [x, y, w, h] }
+    }
+
+    #[test]
+    fn shared_geometry_fraction_cases() {
+        let cases: Vec<(f32, f32, f32, f32, bool)> = serde_json::from_str(include_str!("../tests/fixtures/geometry_fraction_cases.json")).unwrap();
+        for (x, y, w, h, expected) in cases {
+            assert_eq!(geometry_is_fraction(x, y, w, h), expected, "{x}, {y}, {w}, {h}");
+        }
+        assert!(!geometry_is_fraction(f32::NAN, 0.0, 0.5, 0.5));
+        assert!(!geometry_is_fraction(0.0, f32::INFINITY, 0.5, 0.5));
     }
 
     /// The RC test layout as published (revision 3, the layout test-client2 displayed): every widget in 0-1 fractions.

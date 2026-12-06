@@ -15,6 +15,25 @@ spec.loader.exec_module(renderer)
 
 
 class PlayerRendererFileTests(unittest.TestCase):
+    def test_shared_geometry_fraction_cases(self):
+        cases = json.loads((ROOT / 'tests/fixtures/geometry_fraction_cases.json').read_text(encoding='utf-8'))
+        for x, y, w, h, expected in cases:
+            with self.subTest(geometry=(x, y, w, h)):
+                self.assertEqual(renderer._geometry_is_fraction(x, y, w, h), expected)
+        self.assertFalse(renderer._geometry_is_fraction(float('nan'), 0, 0.5, 0.5))
+        self.assertFalse(renderer._geometry_is_fraction(float('inf'), 0, 0.5, 0.5))
+
+    def test_gpu_usage_uses_current_helper_and_supports_legacy_name(self):
+        for helper_name in ('screentra-gpu-health.py', 'ripley-gpu-health.py'):
+            with self.subTest(helper_name=helper_name), tempfile.TemporaryDirectory() as temp:
+                helper_dir = Path(temp) / '.local/share/screentra-client'
+                helper_dir.mkdir(parents=True)
+                (helper_dir / helper_name).write_text(
+                    'print(\'{"percent": 12.5, "device": "card0"}\')\n', encoding='utf-8'
+                )
+                with mock.patch.object(renderer.Path, 'home', return_value=Path(temp)):
+                    self.assertEqual(renderer._gpu_usage()['percent'], 12.5)
+
     def test_json_reader_rejects_symlinked_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

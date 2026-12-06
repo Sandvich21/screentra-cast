@@ -917,6 +917,11 @@ var ripleyAddonSlots = (function() {
   return { props: props, slotHTML: slotHTML, mountAll: mountAll };
 })();
 
+// Fractions iff all four finite values are in [0,1]; a tiny top-left 1%×1% is indistinguishable and accepted, 1 counts, any >1 or negative/missing/non-finite means percent. All-zero is fractional (callers retain the size guard).
+function ripleyGeometryIsFraction(x, y, w, h) {
+  return [x, y, w, h].every(function(v) { return Number.isFinite(v) && v >= 0 && v <= 1; });
+}
+
 function buildWidgetHTML(w) {
   // Layout editor responses historically used `type`/`embed`, while the
   // server/player contract uses `widget_type`/`webpage`. Normalize both forms
@@ -934,7 +939,7 @@ function buildWidgetHTML(w) {
   }
   var x = Number(w.x) || 0, y = Number(w.y) || 0, width = Number(w.w) || 0, height = Number(w.h) || 0;
   // API layout payloads use percentages; tolerate fractional cached payloads too.
-  if (Math.abs(x) > 1 || Math.abs(y) > 1 || Math.abs(width) > 1 || Math.abs(height) > 1) {
+  if (!ripleyGeometryIsFraction(x, y, width, height)) {
     x /= 100; y /= 100; width /= 100; height /= 100;
   }
   var rotation = Number(p.rotation);
@@ -1368,6 +1373,8 @@ function interactiveThankYou(root, capture) {
   setTimeout(function(){ if (overlay.parentNode) overlay.remove(); }, seconds * 1000);
 }
 
+var playerDisplayIndex = null;
+// Include the known display index in interactive data submissions.
 // Returns {ok:true} on save, {ok:false, message, errors} otherwise.
 // Mirrors the server's validate_record (src/interactive_data.rs) for the rules a kiosk form can break, so a record
 // that will be spooled offline is checked before the visitor walks away.  The server stays authoritative online.
@@ -1420,6 +1427,7 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
   var body = {
     id: root.__interactiveSubmitId,
     client_id: clientId || PLAYER_CLIENT_ID || 'unknown',
+    display_index: playerDisplayIndex != null ? playerDisplayIndex : undefined,
     layout_id: layout.id,
     layout_revision: capture.layout_revision != null ? capture.layout_revision : undefined,
     values: collected.values,
@@ -1897,6 +1905,8 @@ async function init() {
     return;
   }
 
+  if (myDisplay.display_index != null && myDisplay.display_index !== '' && Number.isInteger(Number(myDisplay.display_index))) playerDisplayIndex = Number(myDisplay.display_index);
+
   lg('Using display: ' + myDisplay.connector);
   var player = document.getElementById('player');
   player.innerHTML = '';
@@ -1927,6 +1937,7 @@ async function init() {
       // the already-running player page to rebuild its layer instead of
       // treating the display as unchanged forever.
       var index = Number(selected.display_index);
+      if (selected.display_index != null && selected.display_index !== '' && Number.isInteger(index)) playerDisplayIndex = index;
       if (Number.isFinite(index)) {
         try {
           var cr = await playerFetch('/api/clients/' + encodeURIComponent(clientId) + '/displays/' + index + '/config', {cache:'no-store'});

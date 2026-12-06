@@ -1,5 +1,24 @@
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
 const M = require('../static/js/layout-model.js');
+
+const root = path.join(__dirname, '..');
+const geometryCases = JSON.parse(fs.readFileSync(path.join(__dirname, 'fixtures/geometry_fraction_cases.json'), 'utf8'));
+for (const [x, y, w, h, expected] of geometryCases) assert.strictEqual(M.isFractionGeometry(x, y, w, h), expected);
+assert.strictEqual(M.isFractionGeometry(NaN, 0, 0.5, 0.5), false);
+assert.strictEqual(M.isFractionGeometry(Infinity, 0, 0.5, 0.5), false);
+assert.strictEqual(M.isFractionGeometry(undefined, 0, 0.5, 0.5), false);
+const playerSource = fs.readFileSync(path.join(root, 'static/js/player.js'), 'utf8');
+const fractionFunction = playerSource.match(/function ripleyGeometryIsFraction\(x, y, w, h\) \{[\s\S]*?\n\}/);
+assert.ok(fractionFunction, 'player geometry helper is present');
+const playerContext = { Number };
+vm.runInNewContext(`${fractionFunction[0]}; this.check = ripleyGeometryIsFraction;`, playerContext);
+for (const [x, y, w, h, expected] of geometryCases) assert.strictEqual(playerContext.check(x, y, w, h), expected);
+for (const value of [NaN, Infinity, undefined]) assert.strictEqual(playerContext.check(value, 0, 0.5, 0.5), false);
+const rendererSource = fs.readFileSync(path.join(root, 'player-client/scripts/screentra-player-renderer.py'), 'utf8');
+assert.ok(rendererSource.includes('percentMode=![rx,ry,rw,rh].every(v=>Number.isFinite(v)&&v>=0&&v<=1)'));
 
 // Mixed layout like the RC test layout: fractions and percent side by side.
 const layout = { widgets: [
@@ -69,8 +88,8 @@ const fresh = M.prepareImport({ widgets: [{ id: 'keep-me', type: 'text' }] }, []
 assert.notStrictEqual(fresh[0].widgets[0].id, 'keep-me');
 assert.ok(/^w-/.test(fresh[0].widgets[0].id));
 
-// Parity with player.js buildWidgetHTML: 0-1 unless any of x/y/w/h > 1 (then percent as-is).
-const playerPercent = w => [w.x, w.y, w.w, w.h].some(v => Math.abs(v) > 1) ? [w.x, w.y, w.w, w.h] : [w.x, w.y, w.w, w.h].map(v => v * 100);
+// Parity with the player's shared geometry rule.
+const playerPercent = w => playerContext.check(w.x, w.y, w.w, w.h) ? [w.x, w.y, w.w, w.h].map(v => v * 100) : [w.x, w.y, w.w, w.h];
 const publishedRc = [ // RC test revision 3, as displayed on test-client2
   ['clock', [0.66, 0.03, 0.31, 0.14]], ['text', [0.03, 0.03, 0.6, 0.14]],
   ['traffic', [0.52, 0.22, 0.45, 0.7]], ['weather', [0.03, 0.22, 0.45, 0.7]],

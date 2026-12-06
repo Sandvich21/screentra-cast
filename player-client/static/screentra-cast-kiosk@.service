@@ -2,6 +2,7 @@
 Description=Screentra Cast Kiosk Display %i
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -20,10 +21,13 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 ExecStart=/usr/local/bin/screentra-kiosk.sh
 Restart=always
 RestartSec=5
+# RestartSteps and RestartMaxDelaySec require systemd 254 or newer.
+RestartSteps=6
+RestartMaxDelaySec=300
 # Actor-triggered kiosk refreshes terminate this wrapper with SIGTERM. Treat
 # that controlled handoff as a successful stop rather than a crash.
 SuccessExitStatus=143 SIGTERM
-Environment=HOME=/home/board
+Environment=HOME=__SCREENTRA_BOARD_HOME__
 # The launcher selects the GLES2 workaround only for AMD amdgpu hardware.
 # Other devices use wlroots' default renderer unless explicitly overridden.
 Environment=SCREENTRA_DISPLAY_INDEX=%i
@@ -33,7 +37,7 @@ Environment=SCREENTRA_RENDERER_URL=http://127.0.0.1:3900/
 # server player so physical displays use the same fonts and sizing as Preview.
 # RTSP layouts remain on the local cached renderer path.
 Environment=SCREENTRA_LIVE_PLAYER_REDIRECT=1
-Environment=SCREENTRA_BOARD_USER=board
+Environment=SCREENTRA_BOARD_USER=__SCREENTRA_BOARD_USER__
 
 [Install]
 WantedBy=multi-user.target

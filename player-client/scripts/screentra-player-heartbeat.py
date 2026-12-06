@@ -1447,7 +1447,7 @@ def main():
     ap.add_argument('--client-id', default=os.environ.get('RIPLEY_CLIENT_ID'))
     ap.add_argument('--name', default=os.environ.get('RIPLEY_CLIENT_NAME'))
     ap.add_argument('--role', default=os.environ.get('RIPLEY_CLIENT_ROLE', 'player'))
-    ap.add_argument('--version', default=os.environ.get('RIPLEY_CLIENT_VERSION', '0.1.0'))
+    ap.add_argument('--version', default=os.environ.get('RIPLEY_CLIENT_VERSION', 'unknown'))  # release default: __SCREENTRA_RELEASE_VERSION__
     ap.add_argument('--active-layout-id', default=os.environ.get('RIPLEY_ACTIVE_LAYOUT_ID'))
     ap.add_argument('--cache-dir', default=os.environ.get('RIPLEY_CLIENT_CACHE_DIR', os.path.expanduser('~/.local/share/screentra-client/cache')))
     ap.add_argument('--max-displays', type=int, default=int(os.environ.get('RIPLEY_MAX_DISPLAYS', '4')))

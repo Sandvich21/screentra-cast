@@ -88,7 +88,7 @@ is_ssh_session() {
 INTERVAL="${RIPLEY_HEARTBEAT_INTERVAL:-30}"
 ROLE="${RIPLEY_CLIENT_ROLE:-player}"
 CLIENT_NAME="${RIPLEY_CLIENT_NAME:-$(hostname)}"
-VERSION="${RIPLEY_CLIENT_VERSION:-0.1.0}"
+VERSION="${RIPLEY_CLIENT_VERSION:-__SCREENTRA_RELEASE_VERSION__}"
 CLIENT_VERSION="$VERSION"
 SOURCE_TARBALL_DIR="${RIPLEY_CLIENT_SOURCE_DIR:-/home/ripley/screentra-client-client}"
 # Short git hash or "dev" if .git is missing. Used in no-layout.html footer.
@@ -100,8 +100,8 @@ mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$SYSTEMD_USER_DIR"
 # default. This prevents '13 (trixie)' or '0.1.0; rm -rf /' from
 # corrupting the unit file's ExecStart line.
 if printf '%s' "$VERSION" | grep -qE '[^A-Za-z0-9._-]'; then
-    echo "WARN: VERSION value '$VERSION' contains unsafe characters; defaulting to 0.1.0"
-    VERSION="0.1.0"
+    echo "WARN: VERSION value '$VERSION' contains unsafe characters; defaulting to __SCREENTRA_RELEASE_VERSION__"
+    VERSION="__SCREENTRA_RELEASE_VERSION__"
 fi
 printf "%s\n" "$VERSION" > "$INSTALL_DIR/VERSION"
 if [ -z "$SERVER_URL" ] && [ -f "$INSTALL_DIR/server" ]; then
@@ -267,6 +267,7 @@ install_screentra_cast_service() {
 Description=Screentra Cast Kiosk Display %i
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -285,19 +286,51 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 ExecStart=/usr/local/bin/screentra-kiosk.sh
 Restart=always
 RestartSec=5
-Environment=HOME=/home/board
+# RestartSteps and RestartMaxDelaySec require systemd 254 or newer.
+RestartSteps=6
+RestartMaxDelaySec=300
+Environment=HOME=__SCREENTRA_BOARD_HOME__
 # The launcher selects the GLES2 workaround only for AMD amdgpu hardware.
 # Other devices use wlroots' default renderer unless explicitly overridden.
 Environment=SCREENTRA_DISPLAY_INDEX=%i
 Environment=SCREENTRA_RENDER_BASE_PORT=3900
 Environment=SCREENTRA_RENDERER_URL=http://127.0.0.1:3900/
-Environment=SCREENTRA_BOARD_USER=board
+Environment=SCREENTRA_BOARD_USER=__SCREENTRA_BOARD_USER__
 
 [Install]
 WantedBy=multi-user.target
 EOF_UNIT
+    local board_user="${SCREENTRA_BOARD_USER:-board}"
+    if [[ ! "$board_user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        echo "ERROR: invalid SCREENTRA_BOARD_USER for kiosk unit: $board_user" >&2
+        return 1
+    fi
+    local board_home="$PLAYER_HOME"
+    if [[ ! "$board_home" =~ ^[A-Za-z0-9_./-]+$ ]]; then
+        echo "ERROR: invalid PLAYER_HOME for kiosk unit: $board_home" >&2
+        return 1
+    fi
+    run_privileged sed -i -e "s|__SCREENTRA_BOARD_HOME__|$board_home|g" -e "s|__SCREENTRA_BOARD_USER__|$board_user|g" "$unit_src"
+    if run_privileged grep -q '__SCREENTRA_BOARD_' "$unit_src"; then
+        echo "ERROR: kiosk unit contains unresolved board placeholders" >&2
+        return 1
+    fi
     # Copy kiosk script from install dir (bundled by build-installer.py as static file)
     run_privileged install -m 0755 "$INSTALL_DIR/screentra-kiosk.sh" /usr/local/bin/screentra-kiosk.sh
+    run_privileged tee /etc/logrotate.d/screentra-cast-kiosk >/dev/null <<'EOF_LOGROTATE'
+/var/log/screentra-cast/*.log {
+    daily
+    rotate 7
+    maxsize 50M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    create 0640 root root
+}
+EOF_LOGROTATE
+    run_privileged chmod 0644 /etc/logrotate.d/screentra-cast-kiosk
     # Install and enable the systemd unit
     run_privileged install -m 0644 "$unit_src" /etc/systemd/system/screentra-cast-kiosk@.service
     run_privileged systemctl daemon-reload
@@ -7048,7 +7081,7 @@ log "Starting sway..."
 sudo -u "$BOARD_USER" env \
     HOME="$BOARD_HOME" PATH="$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
     env -u WAYLAND_DISPLAY \
-    WLR_BACKENDS="${WLR_BACKENDS:-drm}" \
+    WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}" \
     WLR_RENDERER="${WLR_RENDERER:-gles2}" \
     sway -d -c "$SWAY_CONFIG" \
     >> "$LOG" 2>&1 &
