@@ -289,17 +289,32 @@ RestartSec=5
 # RestartSteps and RestartMaxDelaySec require systemd 254 or newer.
 RestartSteps=6
 RestartMaxDelaySec=300
-Environment=HOME=/home/board
+Environment=HOME=__SCREENTRA_BOARD_HOME__
 # The launcher selects the GLES2 workaround only for AMD amdgpu hardware.
 # Other devices use wlroots' default renderer unless explicitly overridden.
 Environment=SCREENTRA_DISPLAY_INDEX=%i
 Environment=SCREENTRA_RENDER_BASE_PORT=3900
 Environment=SCREENTRA_RENDERER_URL=http://127.0.0.1:3900/
-Environment=SCREENTRA_BOARD_USER=board
+Environment=SCREENTRA_BOARD_USER=__SCREENTRA_BOARD_USER__
 
 [Install]
 WantedBy=multi-user.target
 EOF_UNIT
+    local board_user="${SCREENTRA_BOARD_USER:-board}"
+    if [[ ! "$board_user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        echo "ERROR: invalid SCREENTRA_BOARD_USER for kiosk unit: $board_user" >&2
+        return 1
+    fi
+    local board_home="$PLAYER_HOME"
+    if [[ ! "$board_home" =~ ^[A-Za-z0-9_./-]+$ ]]; then
+        echo "ERROR: invalid PLAYER_HOME for kiosk unit: $board_home" >&2
+        return 1
+    fi
+    run_privileged sed -i -e "s|__SCREENTRA_BOARD_HOME__|$board_home|g" -e "s|__SCREENTRA_BOARD_USER__|$board_user|g" "$unit_src"
+    if run_privileged grep -q '__SCREENTRA_BOARD_' "$unit_src"; then
+        echo "ERROR: kiosk unit contains unresolved board placeholders" >&2
+        return 1
+    fi
     # Copy kiosk script from install dir (bundled by build-installer.py as static file)
     run_privileged install -m 0755 "$INSTALL_DIR/screentra-kiosk.sh" /usr/local/bin/screentra-kiosk.sh
     run_privileged tee /etc/logrotate.d/screentra-cast-kiosk >/dev/null <<'EOF_LOGROTATE'

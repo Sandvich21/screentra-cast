@@ -192,6 +192,24 @@ class PlayerClientAuditTests(unittest.TestCase):
         source = (ROOT / 'player-client/static/screentra-cast-kiosk@.service').read_text()
         self.assertIn('SuccessExitStatus=143 SIGTERM', source)
 
+    def test_kiosk_unit_uses_installer_board_user_placeholders(self):
+        unit = (ROOT / 'player-client/static/screentra-cast-kiosk@.service').read_text()
+        installer = (ROOT / 'player-client/install/player-client.sh').read_text()
+        self.assertNotIn('/home/board', unit)
+        self.assertNotIn('=board', unit)
+        self.assertIn('Environment=HOME=__SCREENTRA_BOARD_HOME__', unit)
+        self.assertIn('Environment=SCREENTRA_BOARD_USER=__SCREENTRA_BOARD_USER__', unit)
+        start = installer.index("<<'EOF_UNIT'\n")
+        end = installer.index('\nEOF_UNIT\n', start)
+        heredoc = installer[start:end]
+        self.assertIn('Environment=HOME=__SCREENTRA_BOARD_HOME__', heredoc)
+        self.assertIn('Environment=SCREENTRA_BOARD_USER=__SCREENTRA_BOARD_USER__', heredoc)
+        function_start = installer.index('install_screentra_cast_service() {')
+        function_end = installer.index('\n}\n', function_start)
+        function = installer[function_start:function_end]
+        self.assertIn('__SCREENTRA_BOARD_HOME__', function)
+        self.assertIn('=~ ^[a-z_][a-z0-9_-]*$', function)
+
     def test_system_actor_can_restart_kiosk_after_power_transition(self):
         source = (ROOT / 'player-client/install/player-client.sh').read_text()
         start = source.index('SYSTEM_ACTOR_UNIT=')
