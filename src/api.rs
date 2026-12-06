@@ -1824,7 +1824,45 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             metrics,
             crate::observability::request_layer,
         ))
+        .layer(axum::middleware::from_fn(restore_host_header))
         .with_state(runtime_state)
+}
+
+/// HTTP/2 carries the host in the `:authority` pseudo-header (the request URI), not in a `Host` header.  The CSRF
+/// check, login check and public URL code read `Host`, so over HTTPS (where browsers negotiate h2) every
+/// cookie-authenticated save/publish failed with "CSRF origin required".  Restore `Host` from the URI authority when
+/// it is missing; a client-sent `Host` is never replaced.
+async fn restore_host_header(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    add_missing_host_header(&mut req);
+    next.run(req).await
+}
+
+fn add_missing_host_header<B>(req: &mut axum::http::Request<B>) {
+    if req.headers().contains_key(axum::http::header::HOST) {
+        return;
+    }
+    let authority = req.uri().authority().map(|a| a.as_str().to_string());
+    if let Some(value) = authority.and_then(|a| axum::http::HeaderValue::from_str(&a).ok()) {
+        req.headers_mut().insert(axum::http::header::HOST, value);
+    }
+}
+
+#[cfg(test)]
+mod host_header_tests {
+    use super::add_missing_host_header;
+
+    #[test]
+    fn http2_authority_becomes_host_and_existing_host_is_kept() {
+        let mut h2 = axum::http::Request::builder().uri("https://11.1.1.26:3000/api/layouts").body(()).unwrap();
+        add_missing_host_header(&mut h2);
+        assert_eq!(h2.headers()["host"], "11.1.1.26:3000");
+        let mut h1 = axum::http::Request::builder().uri("https://evil.example/x").header("host", "11.1.1.26:3000").body(()).unwrap();
+        add_missing_host_header(&mut h1);
+        assert_eq!(h1.headers()["host"], "11.1.1.26:3000");
+        let mut bare = axum::http::Request::builder().uri("/x").body(()).unwrap();
+        add_missing_host_header(&mut bare);
+        assert!(bare.headers().get("host").is_none());
+    }
 }
 
 // ── Layout handlers ──────────────────────────────────────────
