@@ -584,6 +584,8 @@ const Editor = {
       }
       return w;
     });
+    // One representation (percent geometry, props.content, explicit clock formats); see js/layout-model.js.
+    if (window.LayoutModel) window.LayoutModel.normalizeLayout(l);
     return l;
   },
 
@@ -1580,7 +1582,8 @@ const Editor = {
     return `<div class="editor-calendar-preview" data-calendar-preview-id="${this.esc(w.id)}"><div class="editor-calendar-title">📆 ${this.esc(source ? 'iCal Calendar' : 'US Holidays')}</div>${rows || '<div class="editor-calendar-empty">No upcoming events</div>'}${source ? `<small class="editor-calendar-status">Source configured: ${this.esc(source)}</small>` : '<small class="editor-calendar-status">Editor preview uses US holidays</small>'}</div>`;
   },
 
-  _formatEditorClock(format) {
+  _formatEditorClock(format, showSeconds) {
+    if (window.LayoutModel) return window.LayoutModel.formatClock(format, showSeconds);
     const now = new Date();
     const pad = value => String(value).padStart(2, '0');
     const h24 = now.getHours();
@@ -1638,7 +1641,7 @@ const Editor = {
     if (!this.el?.canvas) return;
     this.el.canvas.querySelectorAll('[data-editor-clock-id]').forEach(node => {
       const widget = (this.currentLayout?.widgets || []).find(item => item.id === node.dataset.editorClockId);
-      if (widget) node.textContent = this._formatEditorClock(widget.props?.format);
+      if (widget) node.textContent = this._formatEditorClock(widget.props?.format, widget.props?.show_seconds);
     });
     this.el.canvas.querySelectorAll('[data-editor-date-id]').forEach(node => {
       const widget = (this.currentLayout?.widgets || []).find(item => item.id === node.dataset.editorDateId);
@@ -1728,7 +1731,7 @@ const Editor = {
     // Normal (display) widgets
     if (w.type === 'text') {
       const fontFamily = this.esc(p.font_family || p.fontFamily || 'sans-serif');
-      return `<div style="font-size:${this.editorFontCss(p.font_size || p.fontSize || 16)};color:${this.esc(p.color || '#fff')};font-family:${fontFamily};padding:4px;">${this.esc(p.content || '')}</div>`;
+      return `<div style="font-size:${this.editorFontCss(p.font_size || p.fontSize || 16)};color:${this.esc(p.color || '#fff')};font-family:${fontFamily};padding:4px;">${this.esc(window.LayoutModel ? window.LayoutModel.textOf(p) : (p.content ?? p.text ?? ''))}</div>`;
     }
     if (w.type === 'image') {
       const fit = ['cover', 'contain', 'fill', 'none', 'scale-down'].includes(p.fit) ? p.fit : 'cover';
@@ -1749,7 +1752,7 @@ const Editor = {
     if (w.type === 'clock') {
       const fontFamily = this.esc(p.font_family || p.fontFamily || 'sans-serif');
       const color = this.esc(p.color || '#ffffff');
-      return `<div data-editor-clock-id="${this.esc(w.id)}" style="font-size:${this.editorFontCss(Math.max(6, Math.min(400, Number(p.font_size) || 36)))};font-weight:bold;color:${color};font-family:${fontFamily};text-align:center;line-height:1;">${this.esc(this._formatEditorClock(p.format))}</div>`;
+      return `<div data-editor-clock-id="${this.esc(w.id)}" style="font-size:${this.editorFontCss(Math.max(6, Math.min(400, Number(p.font_size) || 36)))};font-weight:bold;color:${color};font-family:${fontFamily};text-align:center;line-height:1;">${this.esc(this._formatEditorClock(p.format, p.show_seconds))}</div>`;
     }
     if (w.type === 'date') {
       const fontFamily = this.esc(p.font_family || p.fontFamily || 'sans-serif');
@@ -2644,7 +2647,7 @@ const Editor = {
     let defaultsHtml = '';
     if (w.type === 'text') {
       defaultsHtml = `
-        <div class="prop-group"><label>Content</label><textarea data-prop="content" rows="2" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(p.content || '')}</textarea></div>
+        <div class="prop-group"><label>Content</label><textarea data-prop="content" rows="2" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(window.LayoutModel ? window.LayoutModel.textOf(p) : (p.content ?? p.text ?? ''))}</textarea></div>
         <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#ffffff')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
         <div class="prop-group"><label>Font Size</label><input type="number" data-prop="font_size" value="${this.esc(String(p.font_size || 24))}" min="6" max="400" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Font Family</label><div style="display:flex;gap:6px;"><select data-prop="font_family" class="font-family-select select" data-select-id="${this.esc(w.id)}" style="flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="sans-serif" selected>Loading…</option></select><input data-prop="font_family_custom" value="${this.esc(p.font_family || p.fontFamily || '')}" placeholder="CSS font-family, e.g. Arial, Helvetica, sans-serif" class="text-input font-family-custom-input" style="${'display:none;'}flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><button type="button" data-action="browse-font" class="text-input" style="padding:6px 10px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg-elev,#21262d);color:var(--text,#e6edf3);cursor:pointer;">Browse…</button></div></div>

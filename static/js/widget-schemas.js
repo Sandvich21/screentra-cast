@@ -36,7 +36,7 @@ window.WIDGET_SCHEMAS = {
       { id: 'layout',  label: 'Layout',  icon: '📐' },
     ],
     fields: [
-      { key: 'text', label: 'Text', type: 'text', section: 'content', default: 'Hello, world!', required: true, hint: 'Shown on screen' },
+      { key: 'content', aliases: ['text'], label: 'Text', type: 'text', section: 'content', default: 'Hello, world!', required: true, hint: 'Shown on screen' },
       { key: 'bold', label: 'Bold', type: 'boolean', section: 'content', default: false, help: 'Render in bold weight' },
       { key: 'font_family', label: 'Font Family', type: 'string', section: 'font', placeholder: '-apple-system, sans-serif', hint: 'CSS font-family', browse: 'fonts' },
       { key: 'font_size', label: 'Font Size', type: 'number', section: 'font', default: 24, min: 6, max: 200, step: 1, hint: 'px' },
@@ -95,8 +95,11 @@ window.WIDGET_SCHEMAS = {
       { key: 'font_weight', label: 'Font Weight', type: 'select', section: 'font', default: 700,
         options: [{value: 300, label: 'Light'}, {value: 400, label: 'Normal'}, {value: 500, label: 'Medium'}, {value: 700, label: 'Bold'}, {value: 900, label: 'Black'}] },
       { key: 'color', label: 'Text Color', type: 'color', section: 'font', default: '#ffffff' },
-      { key: 'format', label: 'Time Format', type: 'radio', section: 'format', default: '24h',
-        options: [{value: '24h', label: '24-hour (14:30)'}, {value: '12h', label: '12-hour (2:30 PM)'}] },
+      { key: 'format', label: 'Time Format', type: 'radio', section: 'format', default: 'HH:mm',
+        // Same four formats as the layout editor; older presets stored 12h/24h (+ show_seconds).
+        readValue: (value, props) => (window.LayoutModel ? window.LayoutModel.clockFormat(value, props && props.show_seconds) : value),
+        options: [{value: 'HH:mm', label: '24-hour (14:30)'}, {value: 'HH:mm:ss', label: '24-hour with seconds (14:30:05)'},
+                  {value: 'hh:mm A', label: '12-hour (02:30 PM)'}, {value: 'hh:mm:ss A', label: '12-hour with seconds (02:30:05 PM)'}] },
     ],
   },
 
