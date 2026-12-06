@@ -1244,40 +1244,203 @@ function bindInteractiveKeyboardRuntime(root) {
   });
 }
 
+// ── Interactive data capture (v2) ────────────────────────────────────────
+// A layout published with a data table carries `data_capture` (table, schema
+// version, fields, thank-you, idle reset). One submit = one atomic request
+// with a client UUID that is kept for retries, so a retry can never create a
+// second record. Layouts without it use the legacy per-widget endpoint.
+var INTERACTIVE_VALUE_TYPES = {textbox:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1};
+
+function interactiveUuid() {
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+  var b = new Uint8Array(16);
+  if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(b); else for (var i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  var h = Array.prototype.map.call(b, function(x){ return ('0' + x.toString(16)).slice(-2); }).join('');
+  return h.slice(0,8) + '-' + h.slice(8,12) + '-' + h.slice(12,16) + '-' + h.slice(16,20) + '-' + h.slice(20);
+}
+
+function interactiveFallbackKey(w) {
+  var p = w.props || {};
+  var raw = String(p.dataField || p.label || ('w_' + w.id)).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  if (!/^[a-z]/.test(raw)) raw = 'w_' + raw;
+  return raw.slice(0, 63) || ('w_' + String(w.id).toLowerCase().replace(/[^a-z0-9]/g, '_')).slice(0, 63);
+}
+
+function interactiveFieldForWidget(capture, w) {
+  var fid = (w.props || {}).data_field_id;
+  if (!capture || !fid) return null;
+  return (capture.fields || []).find(function(f){ return f.id === fid; }) || null;
+}
+
+function interactiveCollectValues(layout, widgets, root) {
+  var capture = layout.data_capture, values = {}, byKey = {};
+  widgets.forEach(function(w){
+    if (!INTERACTIVE_VALUE_TYPES[w.widget_type]) return;
+    var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(w.id) + '"]');
+    if (!node) return;
+    var field = interactiveFieldForWidget(capture, w);
+    var key = field ? field.key : interactiveFallbackKey(w);
+    var value = interactiveWidgetValue(w, node);
+    if (typeof value === 'string') value = value.trim();
+    values[key] = value;
+    byKey[key] = node;
+  });
+  return {values: values, nodes: byKey};
+}
+
+function interactiveClearErrors(root) {
+  root.querySelectorAll('.interactive-field-error').forEach(function(n){ n.remove(); });
+  root.querySelectorAll('[data-interactive-invalid]').forEach(function(n){ n.removeAttribute('data-interactive-invalid'); n.style.outline = ''; });
+  var banner = root.querySelector('.interactive-submit-banner');
+  if (banner) banner.remove();
+}
+
+function interactiveShowErrors(root, nodes, errors) {
+  (errors || []).forEach(function(err){
+    var node = nodes[err.key];
+    if (!node) return;
+    node.setAttribute('data-interactive-invalid', '1');
+    node.style.outline = '3px solid #ef4444';
+    var tip = document.createElement('div');
+    tip.className = 'interactive-field-error';
+    tip.textContent = err.message || 'Please check this field';
+    tip.style.cssText = 'position:absolute;right:4px;bottom:4px;max-width:calc(100% - 8px);overflow:hidden;text-overflow:ellipsis;z-index:50;background:#ef4444;color:#fff;font:600 clamp(11px,1.2vw,16px) system-ui,sans-serif;padding:3px 8px;border-radius:6px;white-space:nowrap;pointer-events:none;';
+    node.appendChild(tip);
+  });
+}
+
+function interactiveBanner(root, text) {
+  var banner = document.createElement('div');
+  banner.className = 'interactive-submit-banner';
+  banner.setAttribute('role', 'alert');
+  banner.textContent = text;
+  banner.style.cssText = 'position:absolute;left:50%;bottom:4%;transform:translateX(-50%);z-index:60;background:rgba(127,29,29,.95);color:#fff;font:700 clamp(13px,1.6vw,22px) system-ui,sans-serif;padding:.6em 1.2em;border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.35);';
+  root.appendChild(banner);
+  setTimeout(function(){ if (banner.parentNode) banner.remove(); }, 6000);
+}
+
+function interactiveResetForm(root) {
+  interactiveClearErrors(root);
+  root.querySelectorAll('[data-interactive-value="value"]').forEach(function(i){ i.value = ''; });
+  root.querySelectorAll('select[data-interactive-value="selected"]').forEach(function(s){ s.selectedIndex = 0; });
+  root.querySelectorAll('input[data-interactive-value="selected"]').forEach(function(r){ r.checked = false; });
+  root.querySelectorAll('[data-interactive-value="checked"]').forEach(function(c){ c.checked = false; });
+  root.querySelectorAll('[data-interactive-list="checkedValues"]').forEach(function(c){ c.checked = false; });
+  root.querySelectorAll('[data-interactive-keyboard][data-keyboard-visibility="on_focus"]').forEach(function(k){ k.style.visibility = 'hidden'; k.style.pointerEvents = 'none'; k.style.opacity = '0'; });
+  if (document.activeElement && root.contains(document.activeElement)) { try { document.activeElement.blur(); } catch (_e) {} }
+  root.__interactiveSubmitId = null;
+}
+
+function interactiveThankYou(root, capture) {
+  var message = (capture && capture.thank_you_message) || 'Thank you!';
+  var seconds = Math.max(1, Math.min(60, Number(capture && capture.thank_you_seconds) || 4));
+  var overlay = document.createElement('div');
+  overlay.className = 'interactive-thank-you';
+  overlay.setAttribute('role', 'status');
+  overlay.style.cssText = 'position:absolute;inset:0;z-index:70;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:.5em;background:rgba(15,23,42,.92);color:#fff;font:800 clamp(24px,4.5vw,72px) system-ui,sans-serif;text-align:center;padding:5%;box-sizing:border-box;';
+  var check = document.createElement('div');
+  check.textContent = '✓';
+  check.style.cssText = 'font-size:1.6em;color:#4ade80;line-height:1;';
+  var text = document.createElement('div');
+  text.textContent = message;
+  overlay.appendChild(check); overlay.appendChild(text);
+  overlay.addEventListener('click', function(){ if (overlay.parentNode) overlay.remove(); });
+  root.appendChild(overlay);
+  setTimeout(function(){ if (overlay.parentNode) overlay.remove(); }, seconds * 1000);
+}
+
+// Returns {ok:true} on save, {ok:false, message, errors} otherwise.
+async function submitInteractiveRecord(clientId, layout, widgets, root) {
+  var capture = layout.data_capture;
+  var collected = interactiveCollectValues(layout, widgets, root);
+  if (!root.__interactiveSubmitId) root.__interactiveSubmitId = interactiveUuid();
+  var body = {
+    id: root.__interactiveSubmitId,
+    client_id: clientId || PLAYER_CLIENT_ID || 'unknown',
+    layout_id: layout.id,
+    layout_revision: capture.layout_revision != null ? capture.layout_revision : undefined,
+    values: collected.values,
+    collected_at: new Date().toISOString(),
+    consent: capture.consent_text ? true : undefined,
+  };
+  var res;
+  try {
+    res = await playerFetch('/api/data/submit', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  } catch (e) {
+    return {ok:false, retry:true, message:'Could not reach the server. Please try again.'};
+  }
+  var data = {};
+  try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (_e) {}
+  if (res.ok) return {ok:true, data:data};
+  if (res.status === 422 || res.status === 409) {
+    interactiveShowErrors(root, collected.nodes, data.errors);
+    // A rejected record was not stored: the next attempt is a new record.
+    root.__interactiveSubmitId = null;
+    return {ok:false, message: data.error || 'Please check the highlighted fields'};
+  }
+  return {ok:false, retry:true, message: (res.status >= 500 ? 'The server could not save this right now. Please try again.' : (data.error || 'This form cannot be submitted right now.'))};
+}
+
 async function postInteractivePageSubmissions(clientId, layout, widgets, root) {
-  // Kept name for backward compat; this is now "submit the values of the
-  // interactive widgets on a layout". The backend still stores them in the
-  // interactive_submissions table.
-  var interactive = {textbox:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1};
+  // Legacy path (layouts without a data table): one row per widget, all
+  // sharing one link id so the server can group them back into one form.
   var baseAt = new Date().toISOString();
-  // Send one submission per widget. Widgets that share a `link_id`
-  // (a non-empty Data Handling "Linking Number") are grouped server-side
-  // via the `interactive_submissions.link_id` column — the schema has a NOT-NULL
-  // `widget_id` and `widget_type`, so client-side aggregation would 422.
+  var linkId = interactiveUuid();
   for (var i=0;i<widgets.length;i++) {
     var w = widgets[i];
-    if (!interactive[w.widget_type]) continue;
+    if (!INTERACTIVE_VALUE_TYPES[w.widget_type]) continue;
     var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(w.id) + '"]');
+    if (!node) continue;
     var props = w.props || {};
     var payload = {
       client_id: clientId || undefined,
-      // New: send layout_id + layout_name. Kept: interactive_layout_id + interactive_layout_name
-      
       layout_id: layout.id,
       layout_name: layout.name,
-      interactive_layout_id: layout.id,
-      interactive_layout_name: layout.name,
       widget_id: w.id,
       widget_type: w.widget_type,
       widget_label: props.label || w.widget_type,
       field: props.dataField || props.label || w.id,
-      link_id: props.dataLinking || undefined,
+      link_id: props.dataLinking || linkId,
       payload: interactiveWidgetValue(w, node),
       collected_at: baseAt,
     };
     var res = await playerFetch('/api/interactive/submit', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
     if (!res.ok) throw new Error(await readPlayerTextBounded(res));
   }
+}
+
+// One entry point for submit buttons and countdown "submit page".
+async function runInteractiveSubmit(clientId, layout, widgets, root) {
+  interactiveClearErrors(root);
+  if (layout && layout.data_capture && layout.data_capture.table_id) {
+    var result = await submitInteractiveRecord(clientId, layout, widgets, root);
+    if (result.ok) { interactiveThankYou(root, layout.data_capture); interactiveResetForm(root); }
+    else interactiveBanner(root, result.message);
+    return result;
+  }
+  try {
+    await postInteractivePageSubmissions(clientId, layout, widgets, root);
+    interactiveThankYou(root, null);
+    interactiveResetForm(root);
+    return {ok:true};
+  } catch (e) {
+    lg('Interactive submit failed: ' + (e && e.message ? e.message : e));
+    interactiveBanner(root, 'Could not send. Please try again.');
+    return {ok:false};
+  }
+}
+
+// Clears a half-filled form after the configured idle time.
+function bindInteractiveIdleReset(root, layout) {
+  if (root.__interactiveIdleCleanup) root.__interactiveIdleCleanup();
+  var seconds = Number(layout && layout.data_capture && layout.data_capture.idle_seconds) || 0;
+  if (!(seconds > 0)) return;
+  var timer = null;
+  function arm() { clearTimeout(timer); timer = setTimeout(function(){ if (root.isConnected) interactiveResetForm(root); }, seconds * 1000); }
+  var events = ['input', 'change', 'pointerdown', 'keydown'];
+  events.forEach(function(ev){ root.addEventListener(ev, arm, true); });
+  root.__interactiveIdleCleanup = function(){ clearTimeout(timer); events.forEach(function(ev){ root.removeEventListener(ev, arm, true); }); };
 }
 
 
@@ -1311,8 +1474,7 @@ async function startCountdownRuntime(root, currentLayout, clientId, layoutCache,
     node.dataset.countdownExpired = '1';
     var action = node.dataset.countdownAction || 'none';
     if (action === 'submit_page') {
-      try { await postInteractivePageSubmissions(clientId, currentLayout, currentLayout.widgets || [], root); }
-      catch (e) { lg('Countdown submit failed: ' + (e && e.message ? e.message : e)); }
+      await runInteractiveSubmit(clientId, currentLayout, currentLayout.widgets || [], root);
       return;
     }
     if (action !== 'page_switch') return;
@@ -1714,9 +1876,10 @@ async function init() {
   // button click handlers (using the cached layouts) and form submission
   // for the interactive_submissions endpoint.
   async function wireInteractiveRuntime(root, currentLayout, clientId) {
-    if (!currentLayout || !currentLayout.interactive) return;
+    if (!currentLayout || !(currentLayout.interactive || currentLayout.data_capture)) return;
     var widgets = currentLayout.widgets || [];
     bindInteractiveKeyboardRuntime(root);
+    bindInteractiveIdleReset(root, currentLayout);
 
     // Buttons: switch to a target layout, or submit the form.
     root.querySelectorAll('.interactive-live-button').forEach(function(btn){
@@ -1726,15 +1889,10 @@ async function init() {
           return;
         }
         if (btn.dataset.interactiveAction === 'submit_page') {
-          var old = btn.textContent; btn.disabled = true; btn.textContent = 'Submitting…';
-          try {
-            await postInteractivePageSubmissions(clientId, currentLayout, widgets, root);
-            btn.textContent = 'Submitted';
-            setTimeout(function(){ btn.disabled = false; btn.textContent = old; }, 1000);
-          } catch (e) {
-            btn.disabled = false; btn.textContent = old;
-            alert('Interactive submit failed: ' + (e && e.message ? e.message : e));
-          }
+          if (btn.disabled) return;
+          var old = btn.textContent; btn.disabled = true; btn.textContent = 'Sending…';
+          try { await runInteractiveSubmit(clientId, currentLayout, widgets, root); }
+          finally { btn.disabled = false; btn.textContent = old; }
           return;
         }
         var targetId = btn.dataset.interactiveTargetPage;

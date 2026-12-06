@@ -104,6 +104,10 @@ pub struct Layout {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+    /// Data-capture pin (table id, schema version, field specs) embedded at
+    /// publish time so every revision snapshot records what it collects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_capture: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

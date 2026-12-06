@@ -13,6 +13,7 @@ mod fonts;
 mod layout_normalize;
 #[cfg(test)]
 mod golden;
+mod interactive_data;
 mod github_update;
 mod middleware;
 mod models;
@@ -555,7 +556,7 @@ async fn main() {
     if std::env::args().any(|arg| arg == "--postgres-table-smoke") {
         match crate::postgres::PostgresStore::connect().await {
             Ok(store) => match store.table_admin_round_trip_probe().await {
-                Ok(()) => println!("PostgreSQL table-administration repository probe passed"),
+                Ok(()) => println!("PostgreSQL interactive data table probe passed"),
                 Err(error) => {
                     eprintln!("{error}");
                     std::process::exit(1);

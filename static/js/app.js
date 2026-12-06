@@ -339,7 +339,7 @@ const App = {
                 if (page === 'schedules') this.loadSchedulesPage();
                 if (page === 'widget-templates') this.loadWidgetTemplatesPage();
                 if (page === 'system') this.loadSystemPage();
-                if (page === 'interactive-data') this.loadInteractiveDataPage();
+                if (page === 'interactive-data' && window.DataTables) window.DataTables.load();
                 
             };
         });

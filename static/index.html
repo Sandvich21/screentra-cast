@@ -6,6 +6,7 @@
     <link rel="stylesheet" href="/css/main.css?v=20261030-live-preview">
     <link rel="stylesheet" href="/css/editor.css?v=20261206h-zoom-control">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261002240000">
+    <link rel="stylesheet" href="/css/data-tables.css?v=20261206-ix2">
 
 <style id="ripley-link-guard-style">
 .was-link,.ripley-was-link{display:inline-flex;align-items:center;gap:.45em;border:1px dashed rgba(125,211,252,.65);background:rgba(14,116,144,.16);color:#bae6fd;border-radius:999px;padding:.14em .55em;text-decoration:none;cursor:default;}
@@ -96,7 +97,7 @@
                 </li>
 
                 <li class="nav-link" data-page="interactive-data">
-                    <span class="nav-icon">📥</span><span class="nav-text">Data Collection</span>
+                    <span class="nav-icon">🗂</span><span class="nav-text">Data Tables</span>
                 </li>
                 <li class="nav-link" data-page="widget-templates">
                     <span class="nav-icon">🎨</span><span class="nav-text">Widget Templates</span>
@@ -527,95 +528,7 @@
 
             <!-- ── Interactive Data Collection ── -->
             <div id="page-interactive-data" class="page">
-                <div class="toolbar">
-                    <div class="toolbar-left">
-                        <h2 style="margin:0;">📥 Interactive Data Collection</h2>
-                        <span id="interactive-data-subtitle" class="nav-text" style="color:var(--text-dim,#94a3b8); font-size:.85rem;">Submissions from interactive widgets (textbox, radio, dropdown, etc.)</span>
-                    </div>
-                    <div class="toolbar-right">
-                        <button id="btn-interactive-data-refresh" class="btn btn-secondary">↻ Refresh</button>
-                        <button id="btn-interactive-data-export" class="btn btn-primary">⬇ Export CSV</button>
-                        <button id="btn-interactive-data-sync" class="btn btn-accent">☁ Sync to Google</button>
-                    </div>
-                </div>
-
-                <div id="interactive-data-google-banner" class="interactive-data-banner" style="display:none;">
-                    <strong>⚠ Google Workspace not configured.</strong>
-                    <span>Submissions are stored locally and can be exported as CSV.</span>
-                    <a href="#" id="interactive-data-open-google-settings">Configure in System settings →</a>
-                </div>
-
-                <div class="interactive-data-stats-row">
-                    <div class="interactive-data-stat" data-status="total">
-                        <span class="interactive-data-stat-num" id="interactive-data-stat-total">—</span>
-                        <span class="interactive-data-stat-label">Total</span>
-                    </div>
-                    <div class="interactive-data-stat pending" data-status="pending">
-                        <span class="interactive-data-stat-num" id="interactive-data-stat-pending">—</span>
-                        <span class="interactive-data-stat-label">Pending Sync</span>
-                    </div>
-                    <div class="interactive-data-stat success" data-status="success">
-                        <span class="interactive-data-stat-num" id="interactive-data-stat-success">—</span>
-                        <span class="interactive-data-stat-label">Synced to Google</span>
-                    </div>
-                    <div class="interactive-data-stat failed" data-status="failed">
-                        <span class="interactive-data-stat-num" id="interactive-data-stat-failed">—</span>
-                        <span class="interactive-data-stat-label">Failed / Skipped</span>
-                    </div>
-                </div>
-
-                <div class="interactive-data-filters">
-                    <label>Client
-                        <select id="interactive-data-filter-client" class="select">
-                            <option value="">All clients</option>
-                        </select>
-                    </label>
-                    <label>Layout
-                        <select id="interactive-data-filter-page" class="select">
-                            <option value="">All pages</option>
-                        </select>
-                    </label>
-                    <label>Sync Status
-                        <select id="interactive-data-filter-status" class="select">
-                            <option value="">All</option>
-                            <option value="pending">Pending</option>
-                            <option value="success">Synced</option>
-                            <option value="failed">Failed</option>
-                            <option value="skipped">Skipped</option>
-                        </select>
-                    </label>
-                    <button id="btn-interactive-data-apply-filters" class="btn btn-secondary btn-sm">Apply Filters</button>
-                    <button id="btn-interactive-data-clear-filters" class="btn btn-ghost btn-sm">Clear</button>
-                </div>
-
-                <div class="interactive-data-bulk-actions" id="interactive-data-bulk-actions" style="display:none;">
-                    <span><span id="interactive-data-selected-count">0</span> selected</span>
-                    <div class="interactive-data-bulk-actions-spacer"></div>
-                    <button id="btn-interactive-data-sync-selected" class="btn btn-accent btn-sm">☁ Sync Selected to Google</button>
-                    <button id="btn-interactive-data-delete-selected" class="btn btn-danger btn-sm">🗑 Delete Selected</button>
-                    <button id="btn-interactive-data-export-selected" class="btn btn-secondary btn-sm">⇩ Export Selected (CSV)</button>
-                </div>
-
-                <div id="interactive-data-table-wrap" class="interactive-data-table-wrap">
-                    <table class="interactive-data-table">
-                        <thead>
-                            <tr>
-                                <th><input type="checkbox" id="interactive-data-select-all"></th>
-                                <th>Collected At</th>
-                                <th>Client</th>
-                                <th>Page</th>
-                                <th>Widget</th>
-                                <th>Value</th>
-                                <th>Sync Status</th>
-                                <th>Synced At</th>
-                                <th>Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody id="interactive-data-tbody">
-                            <tr><td colspan="9" class="interactive-data-empty">Loading…</td></tr>
-                        </tbody>
-                    </table>
-                </div>
+                <div id="data-tables-root"></div>
             </div>
 
             <!-- ── System Page ── -->
@@ -1234,6 +1147,7 @@
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
     <script src="/js/layout-model.js?v=20261206h-zoom-control"></script>
     <script src="/js/editor.js?v=20261206h-zoom-control"></script>
+    <script src="/js/editor-data.js?v=20261206-ix2"></script>
     <script src="/js/widget-schemas.js?v=1789404930"></script>
     <script src="/js/widget-template-editor.js?v=1789404930"></script>
     <!-- Layout Picker Modal for Layout Sets -->
@@ -1252,6 +1166,7 @@
         </div>
     </div>
 
+<script defer src="/js/data-tables.js?v=20261206-ix2"></script>
 <script defer src="/js/app.js?v=20261206h-zoom-control"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>
