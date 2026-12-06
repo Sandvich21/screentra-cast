@@ -1355,6 +1355,8 @@ function interactiveThankYou(root, capture) {
   setTimeout(function(){ if (overlay.parentNode) overlay.remove(); }, seconds * 1000);
 }
 
+var playerDisplayIndex = null;
+// Include the known display index in interactive data submissions.
 // Returns {ok:true} on save, {ok:false, message, errors} otherwise.
 async function submitInteractiveRecord(clientId, layout, widgets, root) {
   var capture = layout.data_capture;
@@ -1363,6 +1365,7 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
   var body = {
     id: root.__interactiveSubmitId,
     client_id: clientId || PLAYER_CLIENT_ID || 'unknown',
+    display_index: playerDisplayIndex != null ? playerDisplayIndex : undefined,
     layout_id: layout.id,
     layout_revision: capture.layout_revision != null ? capture.layout_revision : undefined,
     values: collected.values,
@@ -1806,6 +1809,8 @@ async function init() {
     return;
   }
 
+  if (myDisplay.display_index != null && myDisplay.display_index !== '' && Number.isInteger(Number(myDisplay.display_index))) playerDisplayIndex = Number(myDisplay.display_index);
+
   lg('Using display: ' + myDisplay.connector);
   var player = document.getElementById('player');
   player.innerHTML = '';
@@ -1836,6 +1841,7 @@ async function init() {
       // the already-running player page to rebuild its layer instead of
       // treating the display as unchanged forever.
       var index = Number(selected.display_index);
+      if (selected.display_index != null && selected.display_index !== '' && Number.isInteger(index)) playerDisplayIndex = index;
       if (Number.isFinite(index)) {
         try {
           var cr = await playerFetch('/api/clients/' + encodeURIComponent(clientId) + '/displays/' + index + '/config', {cache:'no-store'});
