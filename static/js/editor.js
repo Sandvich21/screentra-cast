@@ -3833,26 +3833,65 @@ const Editor = {
     });
   },
 
+  _measureFitSize() {
+    const viewport = this._canvasViewport();
+    if (!viewport || !this._canvasIsMeasurable()) return null;
+    const Model = window.LayoutModel;
+    const margin = Model && Model.FIT_MARGIN != null ? Model.FIT_MARGIN : 8;
+    if (Model && typeof Model.fitCanvasSize === 'function') {
+      return Model.fitCanvasSize(viewport.clientWidth, viewport.clientHeight, this._zoomOrientation(), margin);
+    }
+    const boxW = viewport.clientWidth - margin * 2, boxH = viewport.clientHeight - margin * 2;
+    if (boxW < 160 || boxH < 90) return null;
+    const ratio = this._zoomOrientation() === 'portrait' ? 9 / 16 : 16 / 9;
+    const width = Math.floor(Math.min(boxW, boxH * ratio));
+    return width >= 160 ? { width, height: width / ratio } : null;
+  },
+
+  _applyFitSize() {
+    const canvas = this.el?.canvas;
+    const viewport = this._canvasViewport();
+    if (!canvas || !viewport) return;
+    viewport.classList.remove('zoomed');
+    viewport.classList.add('fitting');
+    if (!this._canvasIsMeasurable()) {
+      canvas.style.width = '';
+      this._updateZoomLabel();
+      return;
+    }
+    const size = this._measureFitSize();
+    if (!size) {
+      canvas.style.width = '';
+      this._updateZoomLabel();
+      return;
+    }
+    canvas.style.width = size.width + 'px';
+    this._fitCanvasWidth = size.width;
+    // Subpixel / outline overflow: shrink 1px at a time rather than show a scrollbar.
+    for (let i = 0; i < 8 && (viewport.scrollWidth > viewport.clientWidth || viewport.scrollHeight > viewport.clientHeight); i++) {
+      const next = Math.max(160, size.width - (i + 1));
+      canvas.style.width = next + 'px';
+      this._fitCanvasWidth = next;
+    }
+  },
+
   setCanvasZoom(mode) {
     const canvas = this.el?.canvas;
     const viewport = this._canvasViewport();
     if (!canvas) return;
     const Model = window.LayoutModel;
     const current = this._canvasZoom || 'fit';
-    // Remember the last good Fit width for in/out, never 0/NaN.
-    if (current === 'fit' && mode !== 'fit') {
-      const measured = canvas.getBoundingClientRect().width;
-      this._fitCanvasWidth = (Model ? Model.clampZoomWidth(measured, this._zoomOrientation()) : (measured >= 160 ? measured : null)) || this._fitCanvasWidth || this._designWidth();
-    }
-    const fitWidth = this._fitCanvasWidth || this._designWidth();
     const measuredCurrent = canvas.getBoundingClientRect().width;
-    const currentWidth = current === 'fit'
-      ? fitWidth
-      : ((Model ? Model.clampZoomWidth(measuredCurrent, this._zoomOrientation()) : null) || fitWidth);
+    const currentWidth = (Model ? Model.clampZoomWidth(measuredCurrent, this._zoomOrientation()) : null)
+      || this._fitCanvasWidth
+      || this._designWidth();
     let next = mode;
     if (mode === 'in' || mode === 'out') {
+      // Fit is the largest no-scroll size (often above 100%), not a floor: zooming out from 100%
+      // must get smaller, not jump up to Fit. Snapping to Fit only when the step lands on it.
       const scaled = currentWidth * (mode === 'in' ? 1.25 : 0.8);
-      next = (mode === 'out' && scaled <= fitWidth * 1.02) ? 'fit' : scaled;
+      const fitWidth = this._measureFitSize()?.width;
+      next = (fitWidth && Math.abs(scaled - fitWidth) / fitWidth < 0.02) ? 'fit' : scaled;
     }
     if (next === '100' || next === '100%') next = 'design';
     if (typeof next === 'number' || (typeof next === 'string' && next !== 'fit' && next !== 'design' && next !== 'actual')) {
@@ -3864,23 +3903,20 @@ const Editor = {
 
     this._canvasZoom = next;
     if (next === 'fit') {
-      canvas.style.width = '';
-      viewport?.classList.remove('zoomed');
       this._writeSavedZoom('fit');
-      // Don't paint "Fit · 0%" when the editor is still hidden or unsized; retry once it has a box.
-      if (!this._canvasIsMeasurable()) {
-        this._updateZoomLabel();
-        return; // ResizeObserver and onEditorShown retry once the section is visible; do not loop rAF while hidden.
-      }
+      this._applyFitSize();
     } else if (next === 'design') {
+      viewport?.classList.remove('fitting');
       viewport?.classList.add('zoomed');
       canvas.style.width = this._designWidth() + 'px';
       this._writeSavedZoom('design');
     } else if (next === 'actual') {
+      viewport?.classList.remove('fitting');
       viewport?.classList.add('zoomed');
       canvas.style.width = this._outputWidth() + 'px';
       this._writeSavedZoom('actual');
     } else {
+      viewport?.classList.remove('fitting');
       viewport?.classList.add('zoomed');
       canvas.style.width = Math.round(next) + 'px';
       this._writeSavedZoom(next);

@@ -204,7 +204,28 @@
     return Math.round(w / d * 100);
   }
 
-  const api = { CLOCK_FORMATS, clockFormat, usesFractions, normalizeWidget, normalizeLayout, textOf, formatClock, prepareImport, clampPosition, snapPosition, designWidth, outputWidth, clampZoomWidth, parseSavedZoom, zoomPercent };
+  /** Inset on each side so the canvas outline and subpixels do not create a scrollbar. */
+  const FIT_MARGIN = 8;
+
+  /**
+   * Largest canvas size (CSS px) that fits in availW×availH at the layout aspect ratio, with a margin.
+   * Not capped at the design size (960/540): Fit may be 100%+ when the window is large.
+   * Returns null when the area is too small to measure.
+   */
+  function fitCanvasSize(availW, availH, orientation, margin) {
+    const inset = Number.isFinite(Number(margin)) ? Math.max(0, Number(margin)) : FIT_MARGIN;
+    const boxW = Math.max(0, Number(availW) || 0) - inset * 2;
+    const boxH = Math.max(0, Number(availH) || 0) - inset * 2;
+    if (boxW < 160 || boxH < 90) return null;
+    const ratio = orientation === 'portrait' ? 9 / 16 : 16 / 9;
+    let width = Math.floor(Math.min(boxW, boxH * ratio));
+    while (width > 160 && width / ratio > boxH) width -= 1;
+    const height = width / ratio;
+    if (width < 160 || height < 90) return null;
+    return { width, height };
+  }
+
+  const api = { CLOCK_FORMATS, clockFormat, usesFractions, normalizeWidget, normalizeLayout, textOf, formatClock, prepareImport, clampPosition, snapPosition, designWidth, outputWidth, clampZoomWidth, parseSavedZoom, zoomPercent, FIT_MARGIN, fitCanvasSize };
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.LayoutModel = api;
 })(typeof window !== 'undefined' ? window : globalThis);

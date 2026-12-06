@@ -384,8 +384,10 @@ const App = {
             const isCollapsed = !sidebar.classList.contains('collapsed');
             setSidebarState(isCollapsed);
             localStorage.setItem('signage.sidebarCollapsed', isCollapsed ? 'true' : 'false');
-            // Trigger a resize event for any layout that might need it
             window.dispatchEvent(new Event('resize'));
+            if (typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') {
+                requestAnimationFrame(() => Editor.onEditorShown());
+            }
         };
     },
     _initAccountMenu() {

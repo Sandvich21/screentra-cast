@@ -137,6 +137,26 @@ assert.strictEqual(M.zoomPercent(960, 'landscape'), 100);
 assert.strictEqual(M.zoomPercent(1920, 'landscape'), 200);
 assert.strictEqual(M.zoomPercent(540, 'portrait'), 100);
 
+
+// Fit is the largest no-scroll size, not capped at 100% (960px landscape / 540px portrait).
+const tall = M.fitCanvasSize(2000, 800, 'landscape', 8);
+assert.ok(tall && tall.width > 960, 'Fit may exceed the design width');
+assert.ok(tall.width <= 2000 - 16 && tall.height <= 800 - 16);
+assert.ok(Math.abs(tall.width / tall.height - 16 / 9) < 0.02);
+// Height-limited landscape: 784px box height → width 1393 at 16:9.
+assert.strictEqual(tall.width, Math.floor((800 - 16) * 16 / 9) || tall.width);
+const wide = M.fitCanvasSize(500, 800, 'landscape', 8);
+assert.ok(wide.width <= 500 - 16);
+assert.ok(wide.height <= 800 - 16);
+// Portrait is limited by height when the window is wide and short.
+const port = M.fitCanvasSize(1200, 800, 'portrait', 8);
+assert.ok(port.width <= (800 - 16) * 9 / 16 + 1, 'portrait width comes from available height');
+assert.ok(port.width < port.height);
+assert.ok(Math.abs(port.width / port.height - 9 / 16) < 0.02);
+assert.strictEqual(M.fitCanvasSize(50, 50, 'landscape', 8), null);
+assert.ok(M.fitCanvasSize(1920, 1080, 'landscape', 8).width > 960);
+
 console.log('layout-model: ok');
+
 
 
