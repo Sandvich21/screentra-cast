@@ -9,7 +9,6 @@ use crate::models::{
 };
 use crate::schedule::ScheduleEntry;
 use crate::system::get_system_status;
-use crate::traffic::{TrafficProvider, TrafficQuery};
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Extension, FromRef, Multipart, Path, Query, State},
@@ -161,97 +160,6 @@ impl RuntimeState {
 
     pub(crate) fn auth_repository(&self) -> crate::auth::AuthRepository {
         self.auth_repository.clone()
-    }
-
-    pub(crate) fn trusted_service_database_handler(
-        &self,
-        addon_id: &str,
-        activation_instance: &str,
-    ) -> Result<Arc<dyn crate::trusted_service_gateway::GatewayOperationHandler>, String> {
-        let contract = crate::trusted_service_database::TrustedServiceDatabaseContract::core_storage_api(
-            addon_id,
-            activation_instance,
-        );
-        match &self.addon_storage_repository {
-            AddonStorageRepository::Sqlite(db) => {
-                let gateway = crate::trusted_service_database::TrustedServiceSqliteGateway::new(
-                    db.clone(),
-                    contract,
-                )
-                .map_err(|error| error.to_string())?;
-                let audit = crate::trusted_service_database::SqliteDatabaseAuditSink::new(db.clone());
-                Ok(Arc::new(
-                    crate::trusted_service_database::SqliteDatabaseOperationHandler::new(
-                        gateway, audit,
-                    ),
-                ))
-            }
-            AddonStorageRepository::Postgres(store) => {
-                let gateway = crate::trusted_service_database::TrustedServicePostgresGateway::new(
-                    store.clone(),
-                    contract,
-                )
-                .map_err(|error| error.to_string())?;
-                let audit = crate::trusted_service_database::PostgresDatabaseAuditSink::new(store.clone());
-                Ok(Arc::new(
-                    crate::trusted_service_database::PostgresDatabaseOperationHandler::new(
-                        gateway, audit,
-                    ),
-                ))
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn trusted_service_gateway(
-        &self,
-        addon_id: &str,
-        activation_instance: &str,
-        peer_policy: crate::trusted_service_gateway::GatewayPeerPolicy,
-    ) -> Result<(
-        crate::trusted_service_gateway::TrustedServiceUnixGateway,
-        Arc<dyn crate::trusted_service_gateway::GatewayOperationHandler>,
-    ), String> {
-        let handler = self.trusted_service_database_handler(addon_id, activation_instance)?;
-        let contract = crate::trusted_service_database::TrustedServiceDatabaseContract::core_storage_api(
-            addon_id,
-            activation_instance,
-        );
-        let binding = crate::trusted_service_gateway::GatewayActivationBinding::new(contract);
-        let gateway = crate::trusted_service_gateway::TrustedServiceUnixGateway::new(
-            binding,
-            peer_policy,
-        )?;
-        Ok((gateway, handler))
-    }
-
-    #[cfg(unix)]
-    pub(crate) fn trusted_service_gateway_with_credential_lease(
-        &self,
-        addon_id: &str,
-        activation_instance: &str,
-        ledger: Arc<Mutex<crate::trusted_service_credentials::CredentialLeaseLedger>>,
-        lease_id: String,
-        peer_policy: crate::trusted_service_gateway::GatewayPeerPolicy,
-    ) -> Result<
-        (
-            crate::trusted_service_gateway::TrustedServiceUnixGateway,
-            Arc<dyn crate::trusted_service_gateway::GatewayOperationHandler>,
-        ),
-        String,
-    > {
-        let handler = self.trusted_service_database_handler(addon_id, activation_instance)?;
-        let contract = crate::trusted_service_database::TrustedServiceDatabaseContract::core_storage_api(
-            addon_id,
-            activation_instance,
-        );
-        let binding = crate::trusted_service_gateway::GatewayActivationBinding::new(contract)
-            .with_credential_lease(ledger, lease_id)?;
-        let gateway = crate::trusted_service_gateway::TrustedServiceUnixGateway::new(
-            binding,
-            peer_policy,
-        )?;
-        Ok((gateway, handler))
     }
 
     pub fn sqlite(db: AppState) -> Self {
@@ -815,7 +723,7 @@ impl ClientRepository {
         }
     }
 
-    async fn save_layout(&self, layout: &Layout) -> Result<(), String> {
+    pub(crate) async fn save_layout(&self, layout: &Layout) -> Result<(), String> {
         match self {
             Self::Sqlite(db) => db.save_layout(layout),
             Self::Postgres(db) => db.save_layout(layout).await,
@@ -1293,9 +1201,53 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/api/layouts/{id}/render", get(render_layout))
         .route("/api/layouts/{id}/player", get(get_player_layout))
         .route("/api/layouts/{id}/edit", get(get_edit_layout))
-        .route("/camera-stream.mjpeg", get(camera_stream_mjpeg))
+        // Phase 6 (0.1.12): the legacy in-core camera stream is gone; camera widgets use screentra.camera.
+        .route("/camera-stream.mjpeg", get(legacy_route_gone))
         .route("/api/layouts/{id}/publish", post(publish_layout))
         .route("/api/layouts/{id}/revisions", get(list_layout_revisions))
+        .route("/api/layouts/{id}/revision-history", get(crate::interactive_data::revision_list_handler))
+        .route("/api/layouts/{id}/revisions/{revision}", get(crate::interactive_data::revision_get_handler))
+        .route("/api/layouts/{id}/revisions/{revision}/diff", get(crate::interactive_data::revision_diff_handler))
+        .route("/api/layouts/{id}/revisions/{revision}/restore-draft", post(crate::interactive_data::restore_draft_handler))
+        .route("/api/layouts/{id}/rollback", post(rollback_layout))
+        .route(
+            "/api/layouts/{id}/data-binding",
+            get(crate::interactive_data::get_binding_handler).put(crate::interactive_data::put_binding_handler),
+        )
+        .route("/api/data/tables", get(crate::interactive_data::list_tables_handler).post(crate::interactive_data::create_table_handler))
+        .route("/api/data/templates", get(crate::interactive_data::templates_handler))
+        .route("/api/data/tables/from-layout", post(crate::interactive_data::from_layout_handler))
+        .route("/api/data/legacy/sync", post(crate::interactive_data::legacy_sync_handler))
+        .route(
+            "/api/data/tables/{id}",
+            get(crate::interactive_data::get_table_handler)
+                .patch(crate::interactive_data::patch_table_handler)
+                .delete(crate::interactive_data::archive_table_handler),
+        )
+        .route("/api/data/tables/{id}/restore", post(crate::interactive_data::restore_table_handler))
+        .route("/api/data/tables/{id}/fields", post(crate::interactive_data::add_field_handler))
+        .route("/api/data/tables/{id}/fields/{field}", axum::routing::patch(crate::interactive_data::patch_field_handler))
+        .route("/api/data/tables/{id}/fields/{field}/hide", post(crate::interactive_data::hide_field_handler))
+        .route("/api/data/tables/{id}/fields/{field}/restore", post(crate::interactive_data::restore_field_handler))
+        .route("/api/data/tables/{id}/fields/{field}/convert-preview", post(crate::interactive_data::convert_preview_handler))
+        .route("/api/data/tables/{id}/fields/{field}/convert", post(crate::interactive_data::convert_handler))
+        .route("/api/data/tables/{id}/versions", get(crate::interactive_data::versions_handler))
+        .route("/api/data/tables/{id}/versions/{version}/diff", get(crate::interactive_data::version_diff_handler))
+        .route("/api/data/tables/{id}/history", get(crate::interactive_data::history_handler))
+        .route("/api/data/tables/{id}/used-by", get(crate::interactive_data::used_by_handler))
+        .route(
+            "/api/data/tables/{id}/records",
+            get(crate::interactive_data::records_handler).delete(crate::interactive_data::delete_records_handler),
+        )
+        .route("/api/data/tables/{id}/unmatched", get(crate::interactive_data::unmatched_handler))
+        .route("/api/data/tables/{id}/unmatched/promote", post(crate::interactive_data::promote_handler))
+        .route("/api/data/tables/{id}/export.csv", get(crate::interactive_data::export_handler))
+        .route("/api/data/tables/{id}/form-layout", post(crate::interactive_data::form_layout_handler))
+        .route(
+            "/api/data/submit",
+            post(crate::interactive_data::submit_handler)
+                .layer(DefaultBodyLimit::max(crate::interactive_data::MAX_SUBMIT_BODY_BYTES)),
+        )
         .route("/api/layouts/{id}/propagation", get(layout_propagation_status))
         .route(
             "/api/layouts/{id}",
@@ -1343,6 +1295,48 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             post(revoke_addon_execution_target),
         )
         .route("/api/addons/widget-types", get(list_addon_widget_types))
+        // v2 add-on packages (Phase 1). `_v2` cannot be an add-on id, so these
+        // routes never shadow the v1 `/api/addons/{id}/...` routes.
+        .route("/api/addons/_v2", get(addon_v2::list_v2))
+        .route("/api/addons/_v2/trust", get(addon_v2::trust_v2))
+        .route(
+            "/api/addons/_v2/package",
+            post(addon_v2::upload_v2).layer(DefaultBodyLimit::max(addon_v2::UPLOAD_BODY_LIMIT)),
+        )
+        .route("/api/addons/_v2/{id}/enable", post(addon_v2::enable_v2))
+        .route("/api/addons/_v2/_services", get(addon_v2::services_status_v2))
+        .route("/api/addons/_v2/_cameras", get(addon_camera::cameras_list_v2))
+        .route("/api/addons/_v2/_cameras/{camera}", put(addon_camera::camera_put_v2).delete(addon_camera::camera_delete_v2))
+        .route("/api/addons/_v2/{id}/disable", post(addon_v2::disable_v2))
+        .route("/api/addons/_v2/{id}/rollback", post(addon_v2::rollback_v2))
+        .route(
+            "/api/addons/_v2/{id}/approvals/{kind}",
+            post(addon_v2::grant_approval_v2).delete(addon_v2::revoke_approval_v2),
+        )
+        .route("/api/addons/_v2/{id}", delete(addon_v2::remove_v2))
+        // Sandboxed widget runtime (Phase 2a): descriptor for the host shell.  Answers 404
+        // unless SCREENTRA_CAST_ADDON_WIDGETS is set.
+        .route(
+            "/api/addons/{addon_id}/widget",
+            get(crate::addon_runtime::http::descriptor_handler),
+        )
+        // Phase 3: public provider channels of first-party add-ons; the gateway refuses anything else with 404.
+        .route(
+            "/api/addons/{addon_id}/public",
+            get(crate::addon_runtime::http::public_descriptor_handler),
+        )
+        .route(
+            "/api/addons/{addon_id}/public/{channel}",
+            get(crate::addon_runtime::http::public_data_handler),
+        )
+        // Phase 6: a public channel answering an image (the traffic map) as raw bytes for `<img>`.
+        .route(
+            "/api/addons/{addon_id}/public/{channel}/image",
+            get(crate::addon_runtime::http::public_image_handler),
+        )
+        // Phase 5: the constrained media channel of the camera add-on (auth + camera.view grant in the handler).
+        .route("/api/addons/{addon_id}/media/{camera}", get(addon_camera::media_handler))
+        .route("/api/addons/{addon_id}/media/{camera}/ticket", get(addon_camera::media_ticket_handler))
         .route(
             "/api/addons/package",
             post(upload_addon_package)
@@ -1353,9 +1347,13 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/addons/package/{id}/rollback",
             post(rollback_signed_client_package_handler),
         )
+        // Trusted server services were never executable (EXECUTION_ENABLED was
+        // always false) and their staging/runtime code was removed in Phase 0 of
+        // the add-on revamp.  The routes remain for two releases and answer
+        // with a clear "not available" instead of 404.
         .route(
             "/api/addons/trusted-service/stage",
-            post(stage_trusted_service_manifest).layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+            post(trusted_service_unavailable),
         )
         .route(
             "/api/addons/trusted-service/staged",
@@ -1363,11 +1361,11 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         .route(
             "/api/addons/trusted-service/staged/{id}",
-            delete(remove_trusted_service_stage),
+            delete(trusted_service_unavailable),
         )
         .route(
             "/api/addons/trusted-service/staged/{id}/approve",
-            post(approve_trusted_service),
+            post(trusted_service_unavailable),
         )
         .route(
             "/api/addons/trusted-service/runtime",
@@ -1375,7 +1373,13 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         .route(
             "/api/addons/trusted-service/runtime/{id}/disable",
-            post(disable_trusted_service),
+            post(trusted_service_unavailable),
+        )
+        // Generic add-on data endpoint scaffold (add-on revamp, Phase 0.4).  No
+        // channel is registered yet, so every request is answered 404.
+        .route(
+            "/api/addons/{addon_id}/data/{channel}",
+            get(get_addon_data_channel),
         )
         .route(
             "/api/addons/{addon_id}/storage/{storage_key}",
@@ -1530,10 +1534,11 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             post(player_log).layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/ics-proxy", get(ics_proxy))
-        .route("/api/weather/lookup", get(weather_location_lookup))
-        .route("/api/weather/forecast", get(weather_forecast))
-        .route("/api/traffic/events", get(traffic_events))
-        .route("/api/traffic/map.png", get(traffic_map_image))
+        // Phase 6 (0.1.12): the weather/traffic compatibility routes were removed; 410 names the add-on route.
+        .route("/api/weather/lookup", get(legacy_route_gone))
+        .route("/api/weather/forecast", get(legacy_route_gone))
+        .route("/api/traffic/events", get(legacy_route_gone))
+        .route("/api/traffic/map.png", get(legacy_route_gone))
         .route("/api/news/headlines", get(get_news_headlines))
         .route("/api/news/refresh", post(post_news_refresh))
         .route(
@@ -1846,8 +1851,21 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             crate::middleware::require_auth,
         ))
         .layer(axum::Extension(auth.clone()))
+        // Live player boot: GET is the static page; POST carries the player capability in the form body so it
+        // never appears in the page URL (see player_boot.rs).  Open like the static page.
+        .route(
+            "/player.html",
+            axum::routing::post(crate::player_boot::player_boot_handler)
+                .fallback_service(tower_http::services::ServeFile::new(crate::player_boot::PLAYER_HTML_PATH)),
+        )
         .route("/uploads", get(serve_upload))
         .route("/uploads/{*path}", get(serve_upload))
+        // Content-addressed, verified widget files (Phase 2a).  Open like static assets
+        // (a null-origin iframe carries no credentials); 404 unless the runtime is enabled.
+        .route(
+            "/addon-assets/{id}/{digest}/{*path}",
+            get(crate::addon_runtime::http::asset_handler),
+        )
         .fallback_service(
             tower_http::services::ServeDir::new("static").append_index_html_on_directories(true),
         )
@@ -1856,7 +1874,45 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             metrics,
             crate::observability::request_layer,
         ))
+        .layer(axum::middleware::from_fn(restore_host_header))
         .with_state(runtime_state)
+}
+
+/// HTTP/2 carries the host in the `:authority` pseudo-header (the request URI), not in a `Host` header.  The CSRF
+/// check, login check and public URL code read `Host`, so over HTTPS (where browsers negotiate h2) every
+/// cookie-authenticated save/publish failed with "CSRF origin required".  Restore `Host` from the URI authority when
+/// it is missing; a client-sent `Host` is never replaced.
+async fn restore_host_header(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    add_missing_host_header(&mut req);
+    next.run(req).await
+}
+
+fn add_missing_host_header<B>(req: &mut axum::http::Request<B>) {
+    if req.headers().contains_key(axum::http::header::HOST) {
+        return;
+    }
+    let authority = req.uri().authority().map(|a| a.as_str().to_string());
+    if let Some(value) = authority.and_then(|a| axum::http::HeaderValue::from_str(&a).ok()) {
+        req.headers_mut().insert(axum::http::header::HOST, value);
+    }
+}
+
+#[cfg(test)]
+mod host_header_tests {
+    use super::add_missing_host_header;
+
+    #[test]
+    fn http2_authority_becomes_host_and_existing_host_is_kept() {
+        let mut h2 = axum::http::Request::builder().uri("https://11.1.1.26:3000/api/layouts").body(()).unwrap();
+        add_missing_host_header(&mut h2);
+        assert_eq!(h2.headers()["host"], "11.1.1.26:3000");
+        let mut h1 = axum::http::Request::builder().uri("https://evil.example/x").header("host", "11.1.1.26:3000").body(()).unwrap();
+        add_missing_host_header(&mut h1);
+        assert_eq!(h1.headers()["host"], "11.1.1.26:3000");
+        let mut bare = axum::http::Request::builder().uri("/x").body(()).unwrap();
+        add_missing_host_header(&mut bare);
+        assert!(bare.headers().get("host").is_none());
+    }
 }
 
 // ── Layout handlers ──────────────────────────────────────────
@@ -1953,7 +2009,6 @@ async fn list_layouts(
         .map_err(|_| internal_server_error())?
         .into_iter()
         .map(|mut layout| {
-            redact_camera_stream_sources(&mut layout);
             redact_calendar_sources(&mut layout);
             layout
         })
@@ -1971,7 +2026,6 @@ async fn get_layout(
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
-    redact_camera_stream_sources(&mut layout);
     redact_calendar_sources(&mut layout);
     Ok(AxumJson(layout))
 }
@@ -1994,6 +2048,7 @@ const MAX_LAYOUT_ITEMS: usize = 256;
 const MAX_WIDGET_PROPS_BYTES: usize = 256 * 1024;
 
 fn validate_layout_payload(layout: &Layout) -> Result<(), (StatusCode, String)> {
+    reject_legacy_camera_urls(layout)?;
     if layout.id.trim().is_empty()
         || layout.id.len() > 256
         || layout.name.trim().is_empty()
@@ -2050,12 +2105,16 @@ async fn create_layout(
         layout.created_at = now.clone();
     }
     layout.updated_at = now;
+    crate::layout_normalize::normalize_layout(&mut layout);
     validate_layout_payload(&layout)?;
 
     repository
         .save_layout(&layout)
         .await
         .map_err(|_| internal_server_error())?;
+    if let Err(error) = crate::interactive_data::sync_layout_bindings(&repository, &layout).await {
+        log::warn!("could not index data field bindings for layout {}: {error}", layout.id);
+    }
     // If the layout contains any News widgets, make sure their feed URLs
     // are registered in the news_feeds cache so the next maintenance pass
     // starts fetching them. Errors here are non-fatal: the maintenance
@@ -2081,7 +2140,6 @@ async fn update_layout(
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
     layout.id = id;
-    preserve_camera_stream_sources(&existing, &mut layout);
     preserve_calendar_sources(&existing, &mut layout);
     if layout.page_type.is_empty() {
         layout.page_type = "single".to_string();
@@ -2093,11 +2151,15 @@ async fn update_layout(
         layout.duration = 15;
     }
     layout.updated_at = Utc::now().to_rfc3339();
+    crate::layout_normalize::normalize_layout(&mut layout);
     validate_layout_payload(&layout)?;
     repository
         .save_layout(&layout)
         .await
         .map_err(|_| internal_server_error())?;
+    if let Err(error) = crate::interactive_data::sync_layout_bindings(&repository, &layout).await {
+        log::warn!("could not index data field bindings for layout {}: {error}", layout.id);
+    }
     for (_, url) in crate::news::collect_news_feed_urls(&[layout.clone()]) {
         if let Err(e) = repository.ensure_news_feed_registered(&url).await {
             log::warn!("could not register news feed {url}: {e}");
@@ -2118,22 +2180,96 @@ async fn list_layout_revisions(
     Ok(AxumJson(revisions))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct PublishLayoutPayload {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+fn publish_note(body: &[u8]) -> Result<Option<String>, (StatusCode, String)> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let payload: PublishLayoutPayload = serde_json::from_slice(body)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid publish request".to_string()))?;
+    let note = payload.note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    if note.as_ref().is_some_and(|n| n.len() > 500 || n.chars().any(|c| c.is_control())) {
+        return Err((StatusCode::BAD_REQUEST, "Publish note must be 1-500 printable characters".to_string()));
+    }
+    Ok(note)
+}
+
 async fn publish_layout(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    body: axum::body::Bytes,
+) -> Result<Response, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
+    let note = publish_note(&body)?;
     let layout = repository
         .get_layout(&id)
         .await
         .map_err(|_| internal_server_error())?;
-    let Some(layout) = layout else {
+    let Some(mut layout) = layout else {
         return Err((StatusCode::NOT_FOUND, "Layout not found".to_string()));
     };
+    let warnings = match crate::interactive_data::attach_data_capture(&repository, &mut layout).await {
+        Ok(warnings) => warnings,
+        Err(error) => return Ok(error.into_response()),
+    };
+    let by = principal.map(|Extension(p)| p.username);
+    let mut result = publish_snapshot(&repository, &id, &layout, by.as_deref(), note.as_deref(), None).await?;
+    result["warnings"] = serde_json::json!(warnings);
+    Ok(AxumJson(result).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct RollbackPayload {
+    revision: i64,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// Roll the live layout back by publishing an old snapshot again as a new
+/// revision (history is never rewritten). The snapshot keeps its data pin.
+async fn rollback_layout(
+    State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
+    Path(id): Path<String>,
+    AxumJson(payload): AxumJson<RollbackPayload>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_optional_layout_id(Some(&id))?;
+    let (revision, snapshot) = crate::interactive_data::revision_snapshot(&repository, &id, Some(payload.revision))
+        .await
+        .map_err(|_| internal_server_error())?
+        .ok_or((StatusCode::NOT_FOUND, "Revision not found".to_string()))?;
+    let layout: Layout = serde_json::from_value(snapshot).map_err(|_| internal_server_error())?;
+    let note = payload
+        .note
+        .map(|n| n.trim().chars().take(500).collect::<String>())
+        .filter(|n| !n.is_empty() && !n.chars().any(|c| c.is_control()))
+        .unwrap_or_else(|| format!("Rolled back to revision {revision}"));
+    let by = principal.map(|Extension(p)| p.username);
+    let result = publish_snapshot(&repository, &id, &layout, by.as_deref(), Some(&note), Some(revision)).await?;
+    Ok(AxumJson(result))
+}
+
+async fn publish_snapshot(
+    repository: &ClientRepository,
+    id: &str,
+    layout: &Layout,
+    published_by: Option<&str>,
+    note: Option<&str>,
+    restored_from: Option<i64>,
+) -> Result<serde_json::Value, (StatusCode, String)> {
     let revision = repository
-        .publish_layout_revision(&layout, None)
+        .publish_layout_revision(layout, published_by)
         .await
         .map_err(|_| internal_server_error())?;
+    if let Err(error) = crate::interactive_data::stamp_revision(repository, layout, revision.revision, note, restored_from).await {
+        log::warn!("could not stamp layout revision {} of {}: {error}", revision.revision, id);
+    }
     let epoch = repository
         .bump_refresh_epoch()
         .await
@@ -2158,13 +2294,13 @@ async fn publish_layout(
             .list_client_displays(client_id)
             .await
             .map_err(|_| internal_server_error())?;
-        let assigned = client_layout_id.as_deref() == Some(id.as_str())
+        let assigned = client_layout_id.as_deref() == Some(id)
             || displays
                 .iter()
-                .any(|display| display.assigned_layout_id.as_deref() == Some(id.as_str()));
+                .any(|display| display.assigned_layout_id.as_deref() == Some(id));
         if assigned {
             queue_repository_command(
-                &repository,
+                repository,
                 client_id,
                 "reload_layout",
                 Some(&reload_payload),
@@ -2175,14 +2311,16 @@ async fn publish_layout(
             reload_queued += 1;
         }
     }
-    log::info!("layout published layout_id={} revision={} refresh_epoch={} reload_queued={}", id, revision.revision, epoch, reload_queued);
-    Ok(AxumJson(serde_json::json!({
+    log::info!("layout published layout_id={} revision={} refresh_epoch={} reload_queued={} restored_from={:?}", id, revision.revision, epoch, reload_queued, restored_from);
+    Ok(serde_json::json!({
         "layout_id": id,
         "revision": revision.revision,
         "refresh_epoch": epoch,
         "reload_queued": reload_queued,
         "published_at": revision.created_at,
-    })))
+        "restored_from": restored_from,
+        "data_capture": layout.data_capture.as_ref().map(|c| serde_json::json!({"table_id": c.get("table_id"), "schema_version": c.get("schema_version")})),
+    }))
 }
 
 async fn delete_layout(
@@ -2334,22 +2472,6 @@ fn addon_error_response(error: AddonError) -> (StatusCode, String) {
     }
 }
 
-fn trusted_service_runtime_error_response(
-    error: crate::trusted_service_runtime::RuntimeError,
-) -> (StatusCode, String) {
-    use crate::trusted_service_runtime::RuntimeError;
-    match error {
-        RuntimeError::Invalid(message) => (StatusCode::BAD_REQUEST, message),
-        RuntimeError::Conflict(message) => (StatusCode::CONFLICT, message),
-        RuntimeError::Blocked(message) => (StatusCode::CONFLICT, message),
-        RuntimeError::NotFound => (StatusCode::NOT_FOUND, error.to_string()),
-        RuntimeError::Io(message) => {
-            log::error!("Trusted service runtime storage failure: {message}");
-            internal_server_error()
-        }
-    }
-}
-
 fn require_addon_storage_admin(
     principal: &crate::middleware::AuthenticatedPrincipal,
 ) -> Result<(), (StatusCode, String)> {
@@ -2388,6 +2510,45 @@ async fn audit_trusted_service_stage_event(
             log::error!("trusted service audit persistence failed: {error}");
             "trusted service audit persistence failed".to_string()
         })
+}
+
+/// Best-effort audit for add-on state changes that already happened: a failed
+/// audit write is logged but never turns a completed action into an error.
+async fn audit_addon_event(
+    state: &RuntimeState,
+    principal: &crate::middleware::AuthenticatedPrincipal,
+    event_type: &str,
+    target: &str,
+    outcome: &str,
+    detail: &str,
+) {
+    if let Err(error) =
+        audit_trusted_service_stage_event(state, principal, event_type, target, outcome, Some(detail)).await
+    {
+        log::error!("addon audit persistence failed for {event_type}: {error}");
+    }
+}
+
+async fn get_addon_data_channel(
+    Path((addon_id, channel)): Path<(String, String)>,
+    axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+) -> Result<axum::response::Response, (StatusCode, String)> {
+    // Add-on widget runtime (Phase 2a); `None` unless SCREENTRA_CAST_ADDON_WIDGETS is set.
+    if let Some(response) =
+        crate::addon_runtime::http::data_response(&addon_id, &channel, raw_query.as_deref()).await
+    {
+        return Ok(response);
+    }
+    crate::addons::validate_addon_storage_namespace(&addon_id)
+        .and(crate::addons::validate_addon_storage_key(&channel))
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    match crate::widget_registry::find_data_channel(&addon_id, &channel) {
+        // No provider is wired up yet; the registry is empty.
+        Some(_) | None => Err((
+            StatusCode::NOT_FOUND,
+            "Addon data channel not found".to_string(),
+        )),
+    }
 }
 
 async fn get_addon_storage(
@@ -2707,297 +2868,46 @@ async fn list_addon_widget_types() -> Result<AxumJson<Vec<AddonWidgetRegistratio
         .map_err(addon_error_response)
 }
 
+const TRUSTED_SERVICE_UNAVAILABLE: &str = "Trusted server services are not available: add-on execution was never enabled and the staging/runtime code was removed (add-on revamp, Phase 0). Existing staged data is left untouched.";
+
+/// Compatibility shim: always an empty list (nothing can be staged any more).
 async fn list_trusted_service_stages(
     Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
-) -> Result<AxumJson<Vec<crate::addons::TrustedServiceStage>>, (StatusCode, String)> {
+) -> Result<AxumJson<Vec<serde_json::Value>>, (StatusCode, String)> {
     require_addon_storage_admin(&principal)?;
-    crate::addons::list_trusted_service_stages()
-        .map(AxumJson)
-        .map_err(addon_error_response)
+    Ok(AxumJson(Vec::new()))
 }
 
+/// Compatibility shim: always an empty list (there is no runtime registry).
 async fn list_trusted_service_runtime(
     Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
-) -> Result<AxumJson<Vec<crate::trusted_service_runtime::TrustedServiceRuntimeRecord>>, (StatusCode, String)> {
+) -> Result<AxumJson<Vec<serde_json::Value>>, (StatusCode, String)> {
     require_addon_storage_admin(&principal)?;
-    crate::trusted_service_runtime::list()
-        .map(AxumJson)
-        .map_err(trusted_service_runtime_error_response)
+    Ok(AxumJson(Vec::new()))
 }
 
-async fn approve_trusted_service(
-    State(state): State<RuntimeState>,
+/// Compatibility shim for the removed stage/approve/disable/remove routes.
+async fn trusted_service_unavailable(
     Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
-    Path(id): Path<String>,
-) -> Result<AxumJson<crate::trusted_service_runtime::TrustedServiceRuntimeRecord>, (StatusCode, String)> {
-    require_addon_storage_admin(&principal)?;
-    let record = crate::trusted_service_runtime::approve(&id, &principal.username)
-        .map_err(trusted_service_runtime_error_response)?;
-    audit_trusted_service_stage_event(
-        &state,
-        &principal,
-        "trusted_service_approval",
-        &id,
-        "success",
-        None,
-    )
-    .await
-    .map_err(|error| {
-        log::error!("trusted service audit persistence failed: {error}");
-        internal_server_error()
-    })?;
-    Ok(AxumJson(record))
-}
-
-async fn disable_trusted_service(
-    State(state): State<RuntimeState>,
-    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
-    Path(id): Path<String>,
-) -> Result<AxumJson<crate::trusted_service_runtime::TrustedServiceRuntimeRecord>, (StatusCode, String)> {
-    require_addon_storage_admin(&principal)?;
-    let record = crate::trusted_service_runtime::disable(&id)
-        .map_err(trusted_service_runtime_error_response)?;
-    audit_trusted_service_stage_event(
-        &state,
-        &principal,
-        "trusted_service_disable",
-        &id,
-        "success",
-        None,
-    )
-    .await
-    .map_err(|error| {
-        log::error!("trusted service audit persistence failed: {error}");
-        internal_server_error()
-    })?;
-    Ok(AxumJson(record))
-}
-
-async fn remove_trusted_service_stage(
-    State(state): State<RuntimeState>,
-    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
-    Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     require_addon_storage_admin(&principal)?;
-    crate::trusted_service_runtime::remove(&id)
-        .map_err(trusted_service_runtime_error_response)?;
-    crate::addons::remove_trusted_service_stage(&id).map_err(addon_error_response)?;
-    audit_trusted_service_stage_event(
-        &state,
-        &principal,
-        "trusted_service_stage_remove",
-        &id,
-        "success",
-        None,
-    )
-    .await
-    .map_err(|error| {
-        log::error!("trusted service audit persistence failed: {error}");
-        internal_server_error()
-    })?;
-    Ok(StatusCode::NO_CONTENT)
-}
-
-fn reject_symlinked_trusted_service_upload_ancestors(path: &StdPath) -> std::io::Result<()> {
-    let mut current = path;
-    loop {
-        match fs::symlink_metadata(current) {
-            Ok(metadata) if metadata.file_type().is_symlink() => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    "upload path contains a symlinked ancestor",
-                ));
-            }
-            Ok(_) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let Some(parent) = current.parent() else {
-            return Ok(());
-        };
-        current = parent;
-    }
-}
-
-fn create_private_trusted_service_upload_dir(path: &StdPath) -> std::io::Result<()> {
-    reject_symlinked_trusted_service_upload_ancestors(path)?;
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "upload parent is missing")
-    })?;
-    let parent_metadata = fs::symlink_metadata(parent)?;
-    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "upload parent is not a real directory",
-        ));
-    }
-    let mut directory_builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory_builder.mode(0o700);
-    }
-    directory_builder.create(path)?;
-    let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        let _ = fs::remove_dir(path);
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "upload staging path is not a real directory",
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mut permissions = metadata.permissions();
-        permissions.set_mode(0o700);
-        if let Err(error) = fs::set_permissions(path, permissions) {
-            let _ = fs::remove_dir(path);
-            return Err(error);
-        }
-    }
-    Ok(())
-}
-
-fn create_private_trusted_service_upload_file(path: &StdPath) -> std::io::Result<fs::File> {
-    reject_symlinked_trusted_service_upload_ancestors(path)?;
-    let parent = path.parent().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "upload parent is missing")
-    })?;
-    let parent_metadata = fs::symlink_metadata(parent)?;
-    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "upload parent is not a real directory",
-        ));
-    }
-    let mut file_options = fs::OpenOptions::new();
-    file_options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        file_options.mode(0o600);
-    }
-    let file = file_options.open(path)?;
-    #[cfg(unix)]
-    {
-        let metadata = fs::symlink_metadata(path)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            let _ = fs::remove_file(path);
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "upload target is not a regular file",
-            ));
-        }
-    }
-    Ok(file)
-}
-
-async fn stage_trusted_service_manifest(
-    State(state): State<RuntimeState>,
-    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
-    mut multipart: Multipart,
-) -> Result<(StatusCode, AxumJson<crate::addons::TrustedServiceStage>), (StatusCode, String)> {
-    require_addon_storage_admin(&principal)?;
-    let temp_dir = std::env::temp_dir().join(format!("screentra-trusted-service-{}", Uuid::new_v4()));
-    create_private_trusted_service_upload_dir(&temp_dir)
-        .map_err(|_| internal_server_error())?;
-    let manifest_path = temp_dir.join("manifest.json");
-    let signature_path = temp_dir.join("manifest.sig");
-    let image_signature_path = temp_dir.join("image.sig");
-    let mut seen_manifest = false;
-    let mut seen_signature = false;
-    let mut seen_image_signature = false;
-    let mut result = Ok(());
-    while let Some(mut field) = multipart
-        .next_field()
-        .await
-        .map_err(|_| (StatusCode::BAD_REQUEST, "Unable to read trusted service upload".to_string()))?
-    {
-        let Some(name) = field.name() else {
-            result = Err((StatusCode::BAD_REQUEST, "Trusted service upload fields must be named".to_string()));
-            break;
-        };
-        let (path, seen, limit) = match name {
-            "manifest" => (&manifest_path, &mut seen_manifest, 1024 * 1024),
-            "signature" => (&signature_path, &mut seen_signature, 64 * 1024),
-            "image_signature" => (&image_signature_path, &mut seen_image_signature, 64 * 1024),
-            _ => {
-                result = Err((StatusCode::BAD_REQUEST, "Unknown trusted service upload field".to_string()));
-                break;
-            }
-        };
-        if *seen {
-            result = Err((StatusCode::BAD_REQUEST, "Trusted service upload field repeated".to_string()));
-            break;
-        }
-        *seen = true;
-        let mut file = create_private_trusted_service_upload_file(path)
-            .map_err(|_| internal_server_error())?;
-        let mut total = 0usize;
-        while let Some(chunk) = field
-            .chunk()
-            .await
-            .map_err(|_| (StatusCode::BAD_REQUEST, "Unable to read trusted service upload".to_string()))?
-        {
-            total = total.saturating_add(chunk.len());
-            if total > limit {
-                result = Err((StatusCode::BAD_REQUEST, "Trusted service upload field is too large".to_string()));
-                break;
-            }
-            file.write_all(&chunk).map_err(|_| internal_server_error())?;
-        }
-        if result.is_err() {
-            break;
-        }
-        file.flush().map_err(|_| internal_server_error())?;
-    }
-    if result.is_ok() && (!seen_manifest || !seen_signature || !seen_image_signature) {
-        result = Err((
-            StatusCode::BAD_REQUEST,
-            "Trusted service upload requires manifest, signature, and image_signature fields".to_string(),
-        ));
-    }
-    let staged = if result.is_ok() {
-        crate::addons::stage_trusted_service_manifest(
-            &manifest_path,
-            &signature_path,
-            &image_signature_path,
-        )
-            .map_err(addon_error_response)
-            .map(Some)
-    } else {
-        Ok(None)
-    };
-    let _ = fs::remove_dir_all(&temp_dir);
-    result?;
-    let stage = staged?.ok_or_else(internal_server_error)?;
-    audit_trusted_service_stage_event(
-        &state,
-        &principal,
-        "trusted_service_stage_create",
-        &stage.manifest.id,
-        "success",
-        None,
-    )
-    .await
-    .map_err(|error| {
-        log::error!("trusted service audit persistence failed: {error}");
-        internal_server_error()
-    })?;
-    Ok((StatusCode::CREATED, AxumJson(stage)))
+    Err((StatusCode::GONE, TRUSTED_SERVICE_UNAVAILABLE.to_string()))
 }
 
 async fn upload_addon_package(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     multipart: Multipart,
 ) -> Result<(StatusCode, AxumJson<AddonRecord>), (StatusCode, String)> {
-    upload_addon_package_with_mode(multipart, false).await
+    upload_addon_package_with_mode(&state, &principal, multipart, false).await
 }
 
 async fn update_addon_package(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     multipart: Multipart,
 ) -> Result<(StatusCode, AxumJson<AddonRecord>), (StatusCode, String)> {
-    upload_addon_package_with_mode(multipart, true).await
+    upload_addon_package_with_mode(&state, &principal, multipart, true).await
 }
 
 async fn rollback_addon_handler(
@@ -3081,6 +2991,8 @@ async fn rollback_signed_client_package_handler(
 }
 
 async fn upload_addon_package_with_mode(
+    state: &RuntimeState,
+    principal: &crate::middleware::AuthenticatedPrincipal,
     mut multipart: Multipart,
     update: bool,
 ) -> Result<(StatusCode, AxumJson<AddonRecord>), (StatusCode, String)> {
@@ -3134,27 +3046,54 @@ async fn upload_addon_package_with_mode(
         crate::addons::install_signed_client_package(&package_path)
     };
     let _ = fs::remove_file(&package_path);
-    result
-        .map(|record| {
+    let event_type = if update { "addon.update" } else { "addon.install" };
+    match result {
+        Ok(record) => {
+            let detail = format!("kind=signed_client_package version={}", record.manifest.version);
+            audit_addon_event(state, principal, event_type, &record.manifest.id, "success", &detail).await;
             let status = if update {
                 StatusCode::OK
             } else {
                 StatusCode::CREATED
             };
-            (status, AxumJson(record))
-        })
-        .map_err(addon_error_response)
+            Ok((status, AxumJson(record)))
+        }
+        Err(error) => {
+            audit_addon_event(
+                state,
+                principal,
+                event_type,
+                "unknown",
+                "failure",
+                "kind=signed_client_package rejected",
+            )
+            .await;
+            Err(addon_error_response(error))
+        }
+    }
 }
 
 async fn install_addon(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     Json(manifest): Json<AddonManifest>,
 ) -> Result<(StatusCode, AxumJson<AddonRecord>), (StatusCode, String)> {
-    crate::addons::install(manifest)
-        .map(|record| (StatusCode::CREATED, AxumJson(record)))
-        .map_err(addon_error_response)
+    let (id, version) = (manifest.id.clone(), manifest.version.clone());
+    match crate::addons::install(manifest) {
+        Ok(record) => {
+            audit_addon_event(&state, &principal, "addon.install", &id, "success", &format!("kind=declarative version={version}")).await;
+            Ok((StatusCode::CREATED, AxumJson(record)))
+        }
+        Err(error) => {
+            audit_addon_event(&state, &principal, "addon.install", &id, "failure", "kind=declarative rejected").await;
+            Err(addon_error_response(error))
+        }
+    }
 }
 
 async fn update_addon(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     Path(id): Path<String>,
     Json(manifest): Json<AddonManifest>,
 ) -> Result<AxumJson<AddonRecord>, (StatusCode, String)> {
@@ -3164,45 +3103,74 @@ async fn update_addon(
             "Addon path ID must match manifest ID".to_string(),
         ));
     }
-    crate::addons::update(manifest)
-        .map(AxumJson)
-        .map_err(addon_error_response)
+    let version = manifest.version.clone();
+    match crate::addons::update(manifest) {
+        Ok(record) => {
+            audit_addon_event(&state, &principal, "addon.update", &id, "success", &format!("kind=declarative version={version}")).await;
+            Ok(AxumJson(record))
+        }
+        Err(error) => {
+            audit_addon_event(&state, &principal, "addon.update", &id, "failure", "kind=declarative rejected").await;
+            Err(addon_error_response(error))
+        }
+    }
+}
+
+async fn set_addon_enabled_audited(
+    state: &RuntimeState,
+    principal: &crate::middleware::AuthenticatedPrincipal,
+    id: &str,
+    enabled: bool,
+) -> Result<AxumJson<AddonRecord>, (StatusCode, String)> {
+    let event_type = if enabled { "addon.enable" } else { "addon.disable" };
+    match crate::addons::set_enabled(id, enabled) {
+        Ok(record) => {
+            audit_addon_event(state, principal, event_type, id, "success", &format!("version={}", record.manifest.version)).await;
+            Ok(AxumJson(record))
+        }
+        Err(error) => {
+            audit_addon_event(state, principal, event_type, id, "failure", "rejected").await;
+            Err(addon_error_response(error))
+        }
+    }
 }
 
 async fn enable_addon(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<AddonRecord>, (StatusCode, String)> {
-    crate::addons::set_enabled(&id, true)
-        .map(AxumJson)
-        .map_err(addon_error_response)
+    set_addon_enabled_audited(&state, &principal, &id, true).await
 }
 
 async fn disable_addon(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<AddonRecord>, (StatusCode, String)> {
-    crate::addons::set_enabled(&id, false)
-        .map(AxumJson)
-        .map_err(addon_error_response)
+    set_addon_enabled_audited(&state, &principal, &id, false).await
 }
 
 async fn delete_addon(
     State(storage): State<AddonStorageRepository>,
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let deleted_storage = storage.delete_namespace(&id).await.map_err(|error| {
         log::error!("addon storage cleanup failed before addon removal: {error}");
         internal_server_error()
     })?;
-    crate::trusted_service_runtime::remove(&id).map_err(|error| {
-        log::error!("trusted service runtime cleanup failed before addon removal: {error}");
+    crate::addons::remove_legacy_trusted_service_data(&id).map_err(|error| {
+        log::error!("legacy trusted service data cleanup failed before addon removal: {error}");
         internal_server_error()
     })?;
-    crate::addons::remove_trusted_service_stage(&id).map_err(|error| {
-        log::error!("trusted service staging cleanup failed before addon removal: {error}");
-        internal_server_error()
-    })?;
-    crate::addons::remove(&id).map_err(addon_error_response)?;
+    if let Err(error) = crate::addons::remove(&id) {
+        audit_addon_event(&state, &principal, "addon.remove", &id, "failure", "rejected").await;
+        return Err(addon_error_response(error));
+    }
     log::info!("removed addon id={} storage_rows={deleted_storage}", id);
+    audit_addon_event(&state, &principal, "addon.remove", &id, "success", &format!("storage_rows={deleted_storage}")).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3287,7 +3255,7 @@ async fn player_log(AxumJson(body): AxumJson<serde_json::Value>) -> AxumJson<ser
 
 // ── ICS Proxy ───────────────────────────────────────────────
 
-fn disallowed_proxy_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn disallowed_proxy_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let o = v4.octets();
@@ -3353,833 +3321,6 @@ fn validate_proxy_url(url: &str) -> Result<(String, u16, std::net::IpAddr), Stri
     Ok((host_lower, port, addrs[0]))
 }
 
-#[derive(Serialize)]
-struct WeatherLocationLookupResponse {
-    results: Vec<serde_json::Value>,
-}
-
-async fn weather_location_lookup(
-    axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
-) -> Result<AxumJson<WeatherLocationLookupResponse>, (StatusCode, String)> {
-    let query = params
-        .get("q")
-        .or_else(|| params.get("name"))
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .ok_or((StatusCode::BAD_REQUEST, "Missing q parameter".to_string()))?;
-
-    if query.len() > 100 {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Location query is too long".to_string(),
-        ));
-    }
-
-    let count = params
-        .get("count")
-        .and_then(|s| s.parse::<u8>().ok())
-        .unwrap_or(5)
-        .clamp(1, 10);
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .connect_timeout(Duration::from_secs(4))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("RipleySignage/1.0")
-        .build()
-        .map_err(|_| internal_server_error())?;
-
-    let mut candidates = vec![query.to_string()];
-    if !query.contains(',') {
-        let parts: Vec<&str> = query.split_whitespace().collect();
-        if parts.len() > 1 {
-            let place = parts[..parts.len() - 1].join(" ");
-            let region = parts[parts.len() - 1];
-            if !place.is_empty() && !region.is_empty() {
-                candidates.push(format!("{}, {}", place, region));
-            }
-        }
-    }
-
-    let mut last_error: Option<String> = None;
-    for candidate in candidates {
-        let count_str = count.to_string();
-        let res = client
-            .get("https://nominatim.openstreetmap.org/search")
-            .query(&[
-                ("q", candidate.as_str()),
-                ("limit", count_str.as_str()),
-                ("format", "jsonv2"),
-                ("addressdetails", "1"),
-            ])
-            .send()
-            .await
-            .map_err(|_| (StatusCode::BAD_GATEWAY, "Location lookup failed".to_string()))?;
-
-        let status = res.status();
-        if !status.is_success() {
-            last_error = Some("unavailable".to_string());
-            continue;
-        }
-
-        let body: serde_json::Value = read_response_json_limited(
-            res,
-            1024 * 1024,
-            "Invalid lookup response",
-        )
-        .await
-        .map_err(|_| (StatusCode::BAD_GATEWAY, "Location lookup response invalid".to_string()))?;
-        let results = body
-            .as_array()
-            .cloned()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|item| {
-                let address = item.get("address").cloned().unwrap_or_default();
-                serde_json::json!({
-                    "name": item.get("name").or_else(|| item.get("display_name")).and_then(|v| v.as_str()).unwrap_or(candidate.as_str()),
-                    "latitude": item.get("lat").and_then(|v| v.as_str()).and_then(|v| v.parse::<f64>().ok()),
-                    "longitude": item.get("lon").and_then(|v| v.as_str()).and_then(|v| v.parse::<f64>().ok()),
-                    "country": address.get("country").and_then(|v| v.as_str()).unwrap_or(""),
-                    "admin1": address.get("state").and_then(|v| v.as_str()).unwrap_or(""),
-                    "timezone": ""
-                })
-            })
-            .collect::<Vec<_>>();
-        if !results.is_empty() {
-            return Ok(AxumJson(WeatherLocationLookupResponse { results }));
-        }
-    }
-
-    if last_error.is_some() {
-        return Err((StatusCode::BAD_GATEWAY, "Location lookup unavailable".to_string()));
-    }
-
-    Ok(AxumJson(WeatherLocationLookupResponse { results: vec![] }))
-}
-
-fn weather_code_from_nws(text: &str) -> i32 {
-    // NWS uses phrases such as "Patchy Fog then Partly Sunny" for a
-    // daytime period.  The old first-match parser reported fog for the
-    // entire day.  For a daily icon, the final/prevailing clause is the
-    // useful one; hourly data below provides the more exact day/night code.
-    let t = text.to_ascii_lowercase();
-    let prevailing = t.rsplit(" then ").next().unwrap_or(&t).trim();
-    if prevailing.contains("thunder") { return 95; }
-    if prevailing.contains("snow") || prevailing.contains("flurr") { return 71; }
-    if prevailing.contains("sleet") || prevailing.contains("freezing") { return 66; }
-    if prevailing.contains("drizzle") { return 53; }
-    if prevailing.contains("rain") || prevailing.contains("shower") { return 63; }
-    if prevailing.contains("fog") { return 45; }
-    if prevailing.contains("partly") { return 2; }
-    if prevailing.contains("mostly sunny") { return 1; }
-    if prevailing.contains("sunny") || prevailing.contains("clear") { return 0; }
-    if prevailing.contains("cloud") || prevailing.contains("overcast") { return 3; }
-    0
-}
-
-fn nws_wind_speed(text: &str) -> f64 {
-    text.split(|c: char| !c.is_ascii_digit() && c != '.')
-        .filter_map(|part| part.parse::<f64>().ok())
-        .fold(0.0, f64::max)
-}
-
-fn nws_period_date(period: &serde_json::Value) -> Option<&str> {
-    period.get("startTime").and_then(|v| v.as_str()).and_then(|s| s.get(0..10))
-}
-
-fn nws_daily_precipitation_probability(
-    forecast_periods: &[serde_json::Value],
-    hourly_periods: &[serde_json::Value],
-    date: &str,
-) -> f64 {
-    forecast_periods
-        .iter()
-        .chain(hourly_periods.iter())
-        .filter(|period| nws_period_date(period) == Some(date))
-        .filter_map(|period| period.pointer("/probabilityOfPrecipitation/value").and_then(|v| v.as_f64()))
-        .fold(0.0, f64::max)
-}
-
-fn nws_hourly_min_temperature_for_date(hourly_periods: &[serde_json::Value], date: &str) -> Option<f64> {
-    hourly_periods
-        .iter()
-        .filter(|period| nws_period_date(period) == Some(date))
-        .filter_map(|period| period.get("temperature").and_then(|v| v.as_f64()))
-        .min_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal))
-}
-
-fn nws_alerts_for_date(features: &[serde_json::Value], date: &str) -> Vec<String> {
-    let mut alerts = Vec::new();
-    for feature in features {
-        let Some(properties) = feature.get("properties") else { continue };
-        let Some(event) = properties.get("event").and_then(|v| v.as_str()).filter(|event| !event.trim().is_empty()) else { continue };
-        let start_date = properties.get("onset").or_else(|| properties.get("effective"))
-            .and_then(|v| v.as_str()).and_then(|value| value.get(0..10));
-        let end_date = properties.get("ends").or_else(|| properties.get("expires"))
-            .and_then(|v| v.as_str()).and_then(|value| value.get(0..10));
-        let overlaps = match (start_date, end_date) {
-            (Some(start), Some(end)) => start <= date && date <= end,
-            (Some(start), None) => start == date,
-            (None, Some(end)) => date <= end,
-            (None, None) => false,
-        };
-        if overlaps && !alerts.iter().any(|existing| existing == event) {
-            alerts.push(event.to_string());
-        }
-    }
-    alerts
-}
-
-fn nws_period_hour(period: &serde_json::Value) -> Option<i32> {
-    period.get("startTime")
-        .and_then(|v| v.as_str())
-        .and_then(|s| s.get(11..13))
-        .and_then(|h| h.parse::<i32>().ok())
-}
-
-fn nws_morning_transition_for_date(
-    periods: &[serde_json::Value],
-    date: &str,
-    day_code: i32,
-) -> Option<(i32, String)> {
-    let morning: Vec<&serde_json::Value> = periods.iter()
-        .filter(|p| p.get("isDaytime").and_then(|v| v.as_bool()) == Some(true))
-        .filter(|p| nws_period_date(p) == Some(date))
-        .filter(|p| nws_period_hour(p).map(|hour| (5..12).contains(&hour)).unwrap_or(false))
-        .collect();
-    let first = morning.first().copied()?;
-    let morning_code = weather_code_from_nws(first.get("shortForecast").and_then(|v| v.as_str()).unwrap_or(""));
-    if morning_code == day_code {
-        return None;
-    }
-    let until = morning.iter().skip(1)
-        .find(|p| weather_code_from_nws(p.get("shortForecast").and_then(|v| v.as_str()).unwrap_or("")) != morning_code)
-        .and_then(|p| p.get("startTime").and_then(|v| v.as_str()))?;
-    Some((morning_code, until.to_string()))
-}
-
-fn nws_hourly_code_for_date(
-    periods: &[serde_json::Value],
-    date: &str,
-    daytime: bool,
-    target_hour: i32,
-) -> Option<i32> {
-    periods.iter()
-        .filter(|p| p.get("isDaytime").and_then(|v| v.as_bool()) == Some(daytime))
-        .filter(|p| nws_period_date(p) == Some(date))
-        .filter_map(|p| Some((p, nws_period_hour(p)?)))
-        .min_by_key(|(_, hour)| (hour - target_hour).abs())
-        .map(|(p, _)| weather_code_from_nws(p.get("shortForecast").and_then(|v| v.as_str()).unwrap_or("")))
-}
-
-const WEATHER_CACHE_TTL: Duration = Duration::from_secs(300);
-
-#[derive(Clone)]
-struct WeatherCacheEntry {
-    value: serde_json::Value,
-    stored_at: Instant,
-}
-
-static WEATHER_CACHE: OnceLock<Mutex<HashMap<String, WeatherCacheEntry>>> = OnceLock::new();
-
-fn weather_cache() -> &'static Mutex<HashMap<String, WeatherCacheEntry>> {
-    WEATHER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn weather_cache_key(lat: f64, lon: f64) -> String {
-    format!("{lat:.5},{lon:.5}")
-}
-
-fn mark_weather_stale(mut value: serde_json::Value, reason: &str) -> serde_json::Value {
-    if let Some(object) = value.as_object_mut() {
-        if let Some(meta) = object.get_mut("weather_meta").and_then(|v| v.as_object_mut()) {
-            meta.insert("stale".to_string(), serde_json::Value::Bool(true));
-            meta.insert("stale_reason".to_string(), serde_json::Value::String(reason.to_string()));
-        }
-    }
-    value
-}
-
-fn cache_weather_value(key: &str, value: serde_json::Value) {
-    if let Ok(mut cache) = weather_cache().lock() {
-        cache.insert(key.to_string(), WeatherCacheEntry { value, stored_at: Instant::now() });
-        if cache.len() > 256 {
-            cache.retain(|_, entry| entry.stored_at.elapsed() < WEATHER_CACHE_TTL * 12);
-        }
-    }
-}
-
-fn cached_weather_value(key: &str) -> Option<WeatherCacheEntry> {
-    weather_cache().lock().ok()?.get(key).cloned()
-}
-
-fn weather_response_with_meta(mut value: serde_json::Value, fetched_at: &str) -> serde_json::Value {
-    if let Some(object) = value.as_object_mut() {
-        object.insert("weather_meta".to_string(), serde_json::json!({
-            "fetched_at": fetched_at,
-            "stale": false
-        }));
-    }
-    value
-}
-
-fn curl_json(url: &str) -> Option<serde_json::Value> {
-    const MAX_WEATHER_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-    let parsed = url::Url::parse(url).ok()?;
-    if parsed.scheme() != "https"
-        || parsed.host_str() != Some("api.weather.gov")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || url.len() > 2048
-        || url.chars().any(|character| character.is_control())
-    {
-        return None;
-    }
-    let mut command = Command::new("curl");
-    command.args([
-        "-fsS",
-        "--max-time",
-        "12",
-        "-A",
-        "Screentra Cast/1.0 weather contact: admin@screentra-cast.local",
-        url,
-    ]);
-    let (status, bytes) = bounded_command_output(
-        command,
-        MAX_WEATHER_RESPONSE_BYTES,
-        Duration::from_secs(15),
-    )
-    .ok()?;
-    if !status.success() {
-        return None;
-    }
-    serde_json::from_slice(&bytes).ok()
-}
-
-async fn weather_forecast(
-    axum::extract::Query(params): axum::extract::Query<HashMap<String, String>>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
-    let lat = params.get("lat").and_then(|v| v.parse::<f64>().ok())
-        .ok_or((StatusCode::BAD_REQUEST, "Missing or invalid lat".to_string()))?;
-    let lon = params.get("lon").and_then(|v| v.parse::<f64>().ok())
-        .ok_or((StatusCode::BAD_REQUEST, "Missing or invalid lon".to_string()))?;
-    if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
-        return Err((StatusCode::BAD_REQUEST, "Coordinates out of range".to_string()));
-    }
-    let cache_key = weather_cache_key(lat, lon);
-    let cached = cached_weather_value(&cache_key);
-    if let Some(entry) = cached.as_ref().filter(|entry| entry.stored_at.elapsed() < WEATHER_CACHE_TTL) {
-        return Ok(AxumJson(entry.value.clone()));
-    }
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(12))
-        .connect_timeout(Duration::from_secs(5)).local_address(Some("0.0.0.0".parse().unwrap())).redirect(reqwest::redirect::Policy::none())
-        .user_agent("Screentra Cast/1.0 weather contact: admin@screentra-cast.local").build()
-        .map_err(|_| internal_server_error())?;
-
-    // NWS is authoritative for U.S. points. The points response supplies the
-    // correct forecast office/grid URL; never construct that URL ourselves.
-    let points_url = format!("https://api.weather.gov/points/{:.4},{:.4}", lat, lon);
-    if let Some(points) = curl_json(&points_url) {
-        if let Some(url) = points.pointer("/properties/forecast").and_then(|v| v.as_str()) {
-            if let Some(body) = curl_json(url) {
-                let periods = body.pointer("/properties/periods").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-                let hourly_periods = points.pointer("/properties/forecastHourly")
-                    .and_then(|v| v.as_str())
-                    .and_then(curl_json)
-                    .and_then(|v| v.pointer("/properties/periods").and_then(|p| p.as_array().cloned()))
-                    .unwrap_or_default();
-                let active_alerts = curl_json(&format!("https://api.weather.gov/alerts/active?point={:.4},{:.4}", lat, lon))
-                    .and_then(|v| v.get("features").and_then(|features| features.as_array().cloned()))
-                    .unwrap_or_default();
-                let mut dates = Vec::new();
-                let mut highs = Vec::new();
-                let mut lows = Vec::new();
-                let mut rain = Vec::new();
-                let mut codes = Vec::new();
-                let mut day_codes = Vec::new();
-                let mut night_codes = Vec::new();
-                let mut morning_codes: Vec<Option<i32>> = Vec::new();
-                let mut morning_untils: Vec<Option<String>> = Vec::new();
-                let mut winds = Vec::new();
-                let mut alerts: Vec<Vec<String>> = Vec::new();
-                for p in periods.iter().filter(|p| p.get("isDaytime").and_then(|v| v.as_bool()).unwrap_or(false)).take(7) {
-                    let date = p.get("startTime").and_then(|v| v.as_str()).and_then(|s| s.get(0..10)).unwrap_or("").to_string();
-                    dates.push(date.clone());
-                    highs.push(p.get("temperature").and_then(|v| v.as_f64()).unwrap_or(0.0));
-                    let summary_code = weather_code_from_nws(p.get("shortForecast").and_then(|v| v.as_str()).unwrap_or(""));
-                    // Prefer the hourly condition nearest midday. This prevents
-                    // a short morning-only condition such as "Patchy Fog"
-                    // from becoming the icon for the whole daytime forecast.
-                    let day_code = nws_hourly_code_for_date(&hourly_periods, &date, true, 12).unwrap_or(summary_code);
-                    let morning = nws_morning_transition_for_date(&hourly_periods, &date, day_code);
-                    let night_summary = periods.iter()
-                        .find(|n| !n.get("isDaytime").and_then(|v| v.as_bool()).unwrap_or(true) && nws_period_date(n) == Some(date.as_str()))
-                        .map(|n| weather_code_from_nws(n.get("shortForecast").and_then(|v| v.as_str()).unwrap_or("")))
-                        .unwrap_or(summary_code);
-                    let night_code = nws_hourly_code_for_date(&hourly_periods, &date, false, 22).unwrap_or(night_summary);
-                    codes.push(day_code);
-                    day_codes.push(day_code);
-                    night_codes.push(night_code);
-                    morning_codes.push(morning.as_ref().map(|(code, _)| *code));
-                    morning_untils.push(morning.map(|(_, until)| until));
-                    rain.push(nws_daily_precipitation_probability(&periods, &hourly_periods, &date));
-                    winds.push(nws_wind_speed(p.get("windSpeed").and_then(|v| v.as_str()).unwrap_or("")));
-                    alerts.push(nws_alerts_for_date(&active_alerts, &date));
-                    let low = periods.iter()
-                        .find(|n| !n.get("isDaytime").and_then(|v| v.as_bool()).unwrap_or(true) && nws_period_date(n) == Some(date.as_str()))
-                        .and_then(|n| n.get("temperature"))
-                        .and_then(|v| v.as_f64())
-                        .or_else(|| nws_hourly_min_temperature_for_date(&hourly_periods, &date))
-                        .unwrap_or_else(|| highs.last().copied().unwrap_or(0.0));
-                    lows.push(low);
-                }
-                if !dates.is_empty() {
-                    let now = Utc::now();
-                    // The NWS 12-hour forecast period temperature is the
-                    // period's high/low, not the temperature right now. Use
-                    // the hourly forecast for the live current reading and
-                    // only fall back to the broader period if hourly data is
-                    // unavailable.
-                    let current = hourly_periods.iter().find(|p| {
-                        let start = p.get("startTime").and_then(|v| v.as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-                        let end = p.get("endTime").and_then(|v| v.as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-                        match (start, end) {
-                            (Some(start), Some(end)) => now >= start.with_timezone(&Utc) && now < end.with_timezone(&Utc),
-                            _ => false,
-                        }
-                    }).or_else(|| periods.iter().find(|p| {
-                        let start = p.get("startTime").and_then(|v| v.as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-                        let end = p.get("endTime").and_then(|v| v.as_str()).and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok());
-                        match (start, end) {
-                            (Some(start), Some(end)) => now >= start.with_timezone(&Utc) && now < end.with_timezone(&Utc),
-                            _ => false,
-                        }
-                    })).or_else(|| periods.iter().find(|p| p.get("isDaytime").and_then(|v| v.as_bool()) == Some(true)));
-                    let current_temp = current.and_then(|p| p.get("temperature")).and_then(|v| v.as_f64()).unwrap_or(highs[0]);
-                    let current_code = current.map(|p| weather_code_from_nws(p.get("shortForecast").and_then(|v| v.as_str()).unwrap_or(""))).unwrap_or(codes[0]);
-                    let current_wind = current.map(|p| nws_wind_speed(p.get("windSpeed").and_then(|v| v.as_str()).unwrap_or(""))).unwrap_or(winds[0]);
-                    let current_is_daytime = current.and_then(|p| p.get("isDaytime")).and_then(|v| v.as_bool()).unwrap_or(true);
-                    let fetched_at = Utc::now().to_rfc3339();
-                    let response = weather_response_with_meta(serde_json::json!({
-                        "source":"noaa_nws",
-                        "timezone": points.pointer("/properties/timeZone").and_then(|v| v.as_str()).unwrap_or("America/New_York"),
-                        "daily": {
-                            "time": dates,
-                            "temperature_2m_max": highs,
-                            "temperature_2m_min": lows,
-                            "precipitation_probability_max": rain,
-                            "weather_code": codes,
-                            "weather_code_day": day_codes,
-                            "weather_code_night": night_codes,
-                            "weather_code_morning": morning_codes,
-                            "weather_morning_until": morning_untils,
-                            "wind_speed": winds,
-                            "weather_alerts": alerts
-                        },
-                        "current_weather": {
-                            "temperature": current_temp,
-                            "weathercode": current_code,
-                            "windspeed": current_wind,
-                            "is_daytime": current_is_daytime
-                        }
-                    }), &fetched_at);
-                    cache_weather_value(&cache_key, response.clone());
-                    return Ok(AxumJson(response));
-                }
-            }
-        }
-    }
-
-    if let Some(entry) = cached {
-        return Ok(AxumJson(mark_weather_stale(entry.value, "NOAA/NWS provider unavailable; showing cached weather")));
-    }
-    Err((StatusCode::BAD_GATEWAY, "NOAA/NWS weather provider unavailable".to_string()))
-}
-
-
-async fn traffic_map_image(
-    Query(params): Query<HashMap<String, String>>,
-) -> Result<Response, (StatusCode, String)> {
-    let lat = params
-        .get("lat")
-        .and_then(|value| value.parse::<f64>().ok())
-        .ok_or((StatusCode::BAD_REQUEST, "Missing or invalid lat".to_string()))?;
-    let lon = params
-        .get("lon")
-        .and_then(|value| value.parse::<f64>().ok())
-        .ok_or((StatusCode::BAD_REQUEST, "Missing or invalid lon".to_string()))?;
-    if !lat.is_finite()
-        || !lon.is_finite()
-        || !(-90.0..=90.0).contains(&lat)
-        || !(-180.0..=180.0).contains(&lon)
-    {
-        return Err((StatusCode::BAD_REQUEST, "Coordinates out of range".to_string()));
-    }
-    let api_key = std::env::var("GOOGLE_MAPS_STATIC_API_KEY").unwrap_or_default();
-    if api_key.trim().is_empty() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Google Static Maps is not configured; set server-side GOOGLE_MAPS_STATIC_API_KEY"
-                .to_string(),
-        ));
-    }
-
-    let category = params
-        .get("category")
-        .map(|value| value.to_ascii_lowercase())
-        .unwrap_or_else(|| "other".to_string());
-    let (marker_color, marker_label) = match category.as_str() {
-        "crash" => ("red", "C"),
-        "closure" => ("orange", "R"),
-        "delay" => ("yellow", "D"),
-        _ => ("blue", "T"),
-    };
-    let coordinate = format!("{lat:.6},{lon:.6}");
-    let marker = format!("color:{marker_color}|label:{marker_label}|{coordinate}");
-    let mut map_url = url::Url::parse("https://maps.googleapis.com/maps/api/staticmap")
-        .map_err(|_| internal_server_error())?;
-    {
-        let mut query = map_url.query_pairs_mut();
-        query
-            .append_pair("center", &coordinate)
-            .append_pair("zoom", "14")
-            .append_pair("size", "640x360")
-            .append_pair("scale", "2")
-            .append_pair("maptype", "roadmap")
-            .append_pair("markers", &marker)
-            .append_pair("key", api_key.trim());
-    }
-
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Screentra Cast/1.0 traffic map snippet")
-        .build()
-        .map_err(|_| internal_server_error())?;
-    let upstream = client
-        .get(map_url)
-        .send()
-        .await
-        .map_err(|_| (StatusCode::BAD_GATEWAY, "Traffic map provider unavailable".to_string()))?;
-    if !upstream.status().is_success() {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            "Traffic map provider unavailable".to_string(),
-        ));
-    }
-    let content_type = upstream
-        .headers()
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if !content_type.starts_with("image/") {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            "Google Static Maps returned a non-image response".to_string(),
-        ));
-    }
-    if upstream
-        .content_length()
-        .is_some_and(|length| length > 8 * 1024 * 1024)
-    {
-        return Err((
-            StatusCode::BAD_GATEWAY,
-            "Traffic map image exceeded the server response limit".to_string(),
-        ));
-    }
-    let mut stream = upstream.bytes_stream();
-    let mut body = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|_| {
-            (StatusCode::BAD_GATEWAY, "Traffic map image read failed".to_string())
-        })?;
-        if body.len().saturating_add(chunk.len()) > 8 * 1024 * 1024 {
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                "Traffic map image exceeded the server response limit".to_string(),
-            ));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    let content_type = axum::http::HeaderValue::from_str(&content_type).map_err(|_| {
-        (
-            StatusCode::BAD_GATEWAY,
-            "Traffic map provider returned invalid content".to_string(),
-        )
-    })?;
-    let mut headers = HeaderMap::new();
-    headers.insert(axum::http::header::CONTENT_TYPE, content_type);
-    headers.insert(
-        axum::http::header::CACHE_CONTROL,
-        axum::http::HeaderValue::from_static("no-store, max-age=0"),
-    );
-    headers.insert(
-        axum::http::header::X_CONTENT_TYPE_OPTIONS,
-        axum::http::HeaderValue::from_static("nosniff"),
-    );
-    Ok((headers, body).into_response())
-}
-
-async fn traffic_events(
-    Query(params): Query<HashMap<String, String>>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
-    let lat = params.get("lat").and_then(|v| v.parse::<f64>().ok())
-        .ok_or((StatusCode::BAD_REQUEST, "Missing or invalid lat".to_string()))?;
-    let lon = params.get("lon").and_then(|v| v.parse::<f64>().ok())
-        .ok_or((StatusCode::BAD_REQUEST, "Missing or invalid lon".to_string()))?;
-    let radius_miles = params.get("radius_miles").and_then(|v| v.parse::<f64>().ok()).unwrap_or(25.0).clamp(1.0, 100.0);
-    if !lat.is_finite() || !lon.is_finite() || !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
-        return Err((StatusCode::BAD_REQUEST, "Coordinates out of range".to_string()));
-    }
-    let query = TrafficQuery { lat, lon, radius_miles };
-    let username = std::env::var("PENNDOT_RCRS_USERNAME").ok();
-    let password = std::env::var("PENNDOT_RCRS_PASSWORD").ok();
-    let new_york_api_key = std::env::var("TRAFFIC_511NY_API_KEY").ok();
-    let provider = TrafficProvider::select(&query, username.as_deref(), password.as_deref());
-    if provider == TrafficProvider::NewYork511
-        && new_york_api_key.as_deref().unwrap_or_default().trim().is_empty()
-    {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": false,
-            "available": false,
-            "delayed_or_incomplete": true,
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": [],
-            "message": "New York 511 provider requires server-side TRAFFIC_511NY_API_KEY"
-        })));
-    }
-    if !provider.is_available() {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": false,
-            "available": false,
-            "delayed_or_incomplete": false,
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": [],
-            "message": "No traffic provider is available for this location"
-        })));
-    }
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(12))
-        .connect_timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent("Screentra Cast/1.0 traffic widget")
-        .build()
-        .map_err(|_| internal_server_error())?;
-    let events = provider
-        .fetch(
-            &client,
-            &query,
-            username.as_deref(),
-            password.as_deref(),
-            new_york_api_key.as_deref(),
-        )
-        .await
-        .map_err(|error| {
-            log::warn!("traffic provider {} failed: {}", provider.source(), error);
-            (StatusCode::BAD_GATEWAY, "Traffic provider unavailable".to_string())
-        })?;
-    if provider == TrafficProvider::Public511Pa {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": "Public 511PA map feed; coverage may be incomplete or delayed"
-        })));
-    }
-    if provider == TrafficProvider::MarylandChart {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": "Maryland CHART public feed; coverage may be incomplete or delayed"
-        })));
-    }
-    if provider == TrafficProvider::NewYork511 {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "available": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": "New York 511 feed; coverage may be incomplete or delayed"
-        })));
-    }
-    if provider == TrafficProvider::Manitoba511 {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "available": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": "Manitoba 511 public ArcGIS feed; coverage may be incomplete or delayed"
-        })));
-    }
-    if provider == TrafficProvider::Saskatchewan511 {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "available": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": "Saskatchewan 511 public feed; coverage may be incomplete or delayed"
-        })));
-    }
-    if provider.is_ibi511() {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "available": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": "Public provincial 511 feed; coverage may be incomplete or delayed"
-        })));
-    }
-    if provider == TrafficProvider::TennesseeWazeSmartway {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "available": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": "Tennessee Smartway public ArcGIS feed; coverage may be incomplete or delayed"
-        })));
-    }
-    if provider == TrafficProvider::NorthwestTerritoriesDrivenwt {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "available": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": "DriveNWT public feed; coverage may be incomplete or delayed"
-        })));
-    }
-    if provider == TrafficProvider::AlabamaAlgoTraffic
-        || provider == TrafficProvider::ArkansasIdrive
-        || provider == TrafficProvider::Nebraska511
-        || provider == TrafficProvider::WestVirginia511 {
-        let message = match provider {
-            TrafficProvider::ArkansasIdrive =>
-                "IDrive Arkansas public closure feed; coverage may be incomplete or delayed",
-            TrafficProvider::Nebraska511 =>
-                "Nebraska 511 public ArcGIS feed; coverage may be incomplete or delayed",
-            TrafficProvider::WestVirginia511 =>
-                "WV511 public KML feed; coverage may be incomplete or delayed",
-            _ => "ALGO Traffic public feed; coverage may be incomplete or delayed",
-        };
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "available": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": message
-        })));
-    }
-    if provider == TrafficProvider::ConnecticutCtroads {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "available": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": "Connecticut CTroads public feed; coverage may be incomplete or delayed"
-        })));
-    }
-    if matches!(
-        provider,
-        TrafficProvider::MontanaIteris511
-            | TrafficProvider::SouthDakotaIteris511
-            | TrafficProvider::SouthCarolinaIteris511
-    ) {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "available": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": "Public state 511 GeoJSON feed; coverage may be incomplete or delayed"
-        })));
-    }
-    if provider == TrafficProvider::Wzdx {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "available": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": "Public WZDx work-zone feed; coverage may be incomplete or delayed"
-        })));
-    }
-    if provider == TrafficProvider::Open511BritishColumbia {
-        return Ok(AxumJson(serde_json::json!({
-            "source": provider.source(),
-            "configured": true,
-            "available": true,
-            "delayed_or_incomplete": provider.delayed_or_incomplete(),
-            "fetched_at": Utc::now().to_rfc3339(),
-            "center": {"lat": query.lat, "lon": query.lon},
-            "radius_miles": query.radius_miles,
-            "events": events,
-            "message": "BC Open511 feed; coverage may be incomplete or delayed"
-        })));
-    }
-    Ok(AxumJson(serde_json::json!({
-        "source": provider.source(),
-        "configured": true,
-        "fetched_at": Utc::now().to_rfc3339(),
-        "center": {"lat": query.lat, "lon": query.lon},
-        "radius_miles": query.radius_miles,
-        "events": events
-    })))
-}
 
 #[derive(Debug, Deserialize)]
 struct IcsProxyQuery {
@@ -6138,10 +5279,12 @@ async fn get_version() -> Result<AxumJson<crate::version::VersionInfo>, (StatusC
 
     Ok(AxumJson(VersionInfo {
         version: VERSION.to_string(),
+        release_tag: crate::version::release_tag().to_string(),
         pkg_name: PKG_NAME.to_string(),
         build_time: BUILD_TIME.to_string(),
         git_commit: GIT_COMMIT.to_string(),
         uptime_seconds: crate::version::uptime_seconds(),
+        process_uptime_seconds: crate::version::process_uptime_seconds(),
         binary_path: exe.to_string_lossy().to_string(),
         install_dir: install_dir.to_string_lossy().to_string(),
         database_path: db_path.to_string_lossy().to_string(),
@@ -7970,6 +7113,9 @@ async fn get_client_update_check(
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     require_client_command_token(&repository, &id, &headers).await?;
     let current = query.current_sha256.as_deref().unwrap_or("");
+    let client_version = query.current_version.as_deref().filter(|value| {
+        value.len() <= 64 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+    });
     if !current.is_empty()
         && (current.len() != 64
             || !current
@@ -8006,8 +7152,9 @@ async fn get_client_update_check(
     let digest = format!("{:x}", hasher.finalize());
     Ok(AxumJson(serde_json::json!({
         "client_id": id,
-        "update_required": current != digest,
+        "update_required": client_update_required(current, &digest, client_version, crate::version::release_tag()),
         "version": crate::version::VERSION,
+        "release_tag": crate::version::release_tag(),
         "sha256": digest,
         "artifact_url": "/install/player-client.sh",
         "signature_url": "/install/player-client.sh.sig",
@@ -8114,6 +7261,21 @@ pub(crate) struct CommandRecord {
 #[derive(Debug, Deserialize)]
 struct ClientUpdateCheckQuery {
     current_sha256: Option<String>,
+    /// The client's installed release (`0.1.13-rc.3`), sent by 0.1.13-rc.3+ updaters.
+    current_version: Option<String>,
+}
+
+/// Does a client need the installer this server serves?  The digest is the exact test (any difference means a
+/// different build), but a client that already runs a *newer* release than the server's must not be walked back
+/// by a server that is behind it; the comparison is full SemVer, so `0.1.13-rc.2 < 0.1.13-rc.3 < 0.1.13`.
+fn client_update_required(current_sha256: &str, served_sha256: &str, client_version: Option<&str>, server_release: &str) -> bool {
+    if current_sha256 == served_sha256 {
+        return false;
+    }
+    !matches!(
+        client_version.and_then(|client| crate::version::is_newer_release_than(client, server_release)),
+        Some(true)
+    )
 }
 
 const CLIENT_COMMAND_TTL_SECS: i64 = 180;
@@ -8577,6 +7739,18 @@ pub(crate) fn validate_client_identifier(client_id: &str) -> Result<(), (StatusC
         return Err((StatusCode::BAD_REQUEST, "invalid client identifier".to_string()));
     }
     Ok(())
+}
+
+/// Enrolled-client credential (or admin session) check used by the data
+/// submit endpoint when no browser-player capability is present.
+pub(crate) async fn require_client_or_admin_for_data(
+    repository: &ClientRepository,
+    auth: &crate::auth::AuthState,
+    client_id: &str,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, String)> {
+    validate_client_identifier(client_id)?;
+    require_client_or_admin(repository, auth, client_id, headers).await
 }
 
 pub(crate) async fn require_client_or_admin(
@@ -9820,22 +8994,6 @@ struct LayoutRender {
     canvas_orientation: String,
 }
 
-fn redact_camera_stream_sources(layout: &mut Layout) {
-    for widget in &mut layout.widgets {
-        let is_rtsp_addon = widget.widget_type == crate::models::WidgetType::Camera
-            && widget
-                .props
-                .get("_addon_type")
-                .and_then(serde_json::Value::as_str)
-                == Some("rtsp-stream");
-        if is_rtsp_addon {
-            if let Some(props) = widget.props.as_object_mut() {
-                props.remove("stream_url");
-            }
-        }
-    }
-}
-
 fn calendar_source_url(layout: &Layout, widget_id: &str) -> Option<String> {
     let widget = layout
         .widgets
@@ -9881,49 +9039,6 @@ fn redact_calendar_sources(layout: &mut Layout) {
             );
         } else {
             props.remove("_calendar_source_configured");
-        }
-    }
-}
-
-/// Keep protected RTSP credentials from being destroyed by a redacted layout
-/// round-trip. Public layout reads intentionally omit `stream_url`; an older
-/// editor or a non-editor write may therefore send the same widget back
-/// without that property. A missing URL is not an explicit disconnect action,
-/// so preserve the authoritative value on updates.
-fn preserve_camera_stream_sources(existing: &Layout, incoming: &mut Layout) {
-    for old_widget in &existing.widgets {
-        let is_rtsp = old_widget.widget_type == crate::models::WidgetType::Camera
-            && old_widget
-                .props
-                .get("_addon_type")
-                .and_then(serde_json::Value::as_str)
-                == Some("rtsp-stream");
-        let Some(stream_url) = old_widget
-            .props
-            .get("stream_url")
-            .and_then(serde_json::Value::as_str)
-            .filter(|url| !url.trim().is_empty())
-        else {
-            continue;
-        };
-        if !is_rtsp {
-            continue;
-        }
-        let Some(new_widget) = incoming.widgets.iter_mut().find(|widget| widget.id == old_widget.id) else {
-            continue;
-        };
-        if new_widget.widget_type != crate::models::WidgetType::Camera {
-            continue;
-        }
-        let Some(props) = new_widget.props.as_object_mut() else {
-            continue;
-        };
-        let missing = props
-            .get("stream_url")
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(|url| url.trim().is_empty());
-        if missing {
-            props.insert("stream_url".to_string(), serde_json::Value::String(stream_url.to_string()));
         }
     }
 }
@@ -9987,197 +9102,90 @@ async fn get_player_layout(
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
-    redact_camera_stream_sources(&mut layout);
     redact_calendar_sources(&mut layout);
+    // Players render the layout row; the data-capture pin (table, schema
+    // version, fields) comes from the latest published revision so every
+    // submit names the revision it was collected under.
+    layout.data_capture = None;
+    match crate::interactive_data::revision_snapshot(&repository, &id, None).await {
+        Ok(Some((revision, snapshot))) => {
+            if let Some(mut capture) = snapshot.get("data_capture").cloned().filter(|c| c.is_object()) {
+                capture["layout_revision"] = serde_json::json!(revision);
+                layout.data_capture = Some(capture);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => log::warn!("could not read published data pin for layout {id}: {error}"),
+    }
     Ok(AxumJson(layout))
 }
 
-#[derive(Debug, Deserialize)]
-struct CameraStreamQuery {
-    layout_id: String,
-    widget_id: String,
-    client_id: Option<String>,
-    player_capability: Option<String>,
-}
-
-const MAX_CONCURRENT_CAMERA_STREAMS: usize = 8;
-static CAMERA_STREAM_LIMITER: OnceLock<Arc<Semaphore>> = OnceLock::new();
-
-fn camera_stream_limiter() -> Arc<Semaphore> {
-    CAMERA_STREAM_LIMITER
-        .get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_CAMERA_STREAMS)))
-        .clone()
-}
-
-fn camera_stream_layout_is_assigned(
-    assigned_layout_id: Option<&str>,
-    requested_layout_id: &str,
-) -> bool {
-    assigned_layout_id == Some(requested_layout_id)
-}
-
-fn camera_stream_options(props: &serde_json::Value) -> (u32, u32, bool) {
-    let object = props.as_object();
-    let bounded_u32 = |key: &str, default: u32, minimum: u32, maximum: u32| {
-        object
-            .and_then(|values| values.get(key))
-            .and_then(serde_json::Value::as_u64)
-            .map(|value| (value as u32).clamp(minimum, maximum))
-            .unwrap_or(default)
-    };
-    let output_fps = bounded_u32("output_fps", 5, 1, 30);
-    let output_width = bounded_u32("output_width", 960, 320, 1920);
-    let interpolate = object
-        .and_then(|values| values.get("frame_interpolation"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false)
-        && output_fps > 1;
-    (output_fps, output_width, interpolate)
-}
-
-async fn camera_stream_mjpeg(
-    State(repository): State<ClientRepository>,
-    Extension(auth): Extension<crate::auth::AuthState>,
-    headers: HeaderMap,
-    Query(query): Query<CameraStreamQuery>,
-) -> Result<Response, (StatusCode, String)> {
-    validate_optional_layout_id(Some(&query.layout_id))?;
-    if query.widget_id.trim().is_empty() || query.widget_id.len() > 128 {
-        return Err((StatusCode::BAD_REQUEST, "invalid camera widget identifier".to_string()));
+/// Phase 6 (0.1.12): converts legacy camera widgets once, before the server listens.  Public layout reads no longer
+/// redact `stream_url`, so a failure here stops the start instead of serving layouts that may still hold one.
+pub(crate) async fn migrate_legacy_layouts(repository: &ClientRepository) {
+    if let Err(error) = addon_camera::migrate_legacy_camera_widgets(repository).await {
+        eprintln!("FATAL: legacy camera widget migration failed: {error}");
+        std::process::exit(1);
     }
+    match migrate_layout_representation(repository).await {
+        Ok(0) => {}
+        Ok(n) => log::info!("layout normalization: {n} layout(s) converted to percent geometry / canonical text and clock props"),
+        Err(error) => log::warn!("layout normalization skipped: {error}"),
+    }
+}
 
-    let authorized = match (query.client_id.as_deref(), query.player_capability.as_deref()) {
-        (Some(client_id), Some(capability)) => {
-            match auth.player_capability_display_index(capability, client_id) {
-                Some(display_index)
-                    if auth.verify_player_capability(capability, client_id, Some(display_index)) =>
-                {
-                    let (assigned_layout_id, _) = repository
-                        .get_display_config(client_id, display_index)
-                        .await
-                        .map_err(|_| internal_server_error())?;
-                    camera_stream_layout_is_assigned(
-                        assigned_layout_id.as_deref(),
-                        &query.layout_id,
-                    )
-                }
-                _ => false,
-            }
+/// 0.1.13: rewrites stored layouts with mixed fraction/percent geometry, `props.text` text widgets or `12h`/`24h`
+/// clocks into the one representation (see `layout_normalize`).  Idempotent; returns how many layouts changed.
+pub(crate) async fn migrate_layout_representation(repository: &ClientRepository) -> Result<usize, String> {
+    let mut changed = 0;
+    for mut layout in repository.list_layouts().await? {
+        if crate::layout_normalize::normalize_layout(&mut layout) {
+            repository.save_layout(&layout).await?;
+            changed += 1;
         }
-        _ => match crate::auth::extract_token(&headers) {
-            Some(token) => auth.token_payload(&token).await.is_some(),
-            None => false,
-        },
-    };
-    if !authorized {
+    }
+    Ok(changed)
+}
+
+/// Phase 6 (0.1.12): routes removed together with the weather/traffic/camera compatibility shims.  `410 Gone`
+/// names the add-on route that replaced each one (old players and bookmarks get a clear answer, not the SPA).
+async fn legacy_route_gone(uri: axum::http::Uri) -> (StatusCode, AxumJson<serde_json::Value>) {
+    let path = uri.path().to_string();
+    let replacement = legacy_route_replacement(&path);
+    (
+        StatusCode::GONE,
+        AxumJson(serde_json::json!({
+            "error": "gone",
+            "message": format!("{path} was removed in 0.1.12; use {replacement}"),
+            "replacement": replacement,
+        })),
+    )
+}
+
+fn legacy_route_replacement(path: &str) -> &'static str {
+    match path {
+        "/api/weather/forecast" => "/api/addons/screentra.weather/public/forecast",
+        "/api/weather/lookup" => "/api/addons/screentra.weather/public/lookup",
+        "/api/traffic/events" => "/api/addons/screentra.traffic/public/events",
+        "/api/traffic/map.png" => "/api/addons/screentra.traffic/public/map/image",
+        _ => "the screentra.camera add-on (/api/addons/screentra.camera/media/{camera})",
+    }
+}
+
+/// Phase 6: camera URLs and credentials are no longer stored in layouts.  A camera widget that still carries a
+/// `stream_url` (an old editor or API client) is refused instead of silently storing a plaintext credential.
+fn reject_legacy_camera_urls(layout: &Layout) -> Result<(), (StatusCode, String)> {
+    let legacy = layout.widgets.iter().any(|w| {
+        w.widget_type == WidgetType::Camera
+            && w.props.get("stream_url").and_then(serde_json::Value::as_str).is_some_and(|u| !u.trim().is_empty())
+    });
+    if legacy {
         return Err((
-            StatusCode::UNAUTHORIZED,
-            "camera stream authorization required".to_string(),
+            StatusCode::BAD_REQUEST,
+            "Camera widgets no longer take a stream_url: add the camera in the Camera add-on (screentra.camera) and select it".to_string(),
         ));
     }
-
-    let stream_permit = camera_stream_limiter().try_acquire_owned().map_err(|_| {
-        (
-            StatusCode::TOO_MANY_REQUESTS,
-            "camera stream capacity exhausted".to_string(),
-        )
-    })?;
-
-    let layout = repository
-        .get_layout(&query.layout_id)
-        .await
-        .map_err(|_| internal_server_error())?
-        .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
-    let widget = layout
-        .widgets
-        .iter()
-        .find(|widget| widget.id == query.widget_id)
-        .ok_or((StatusCode::NOT_FOUND, "Camera widget not found".to_string()))?;
-    let is_rtsp_addon = widget.widget_type == crate::models::WidgetType::Camera
-        && widget
-            .props
-            .get("_addon_type")
-            .and_then(serde_json::Value::as_str)
-            == Some("rtsp-stream");
-    if !is_rtsp_addon {
-        return Err((StatusCode::BAD_REQUEST, "Widget is not an RTSP camera".to_string()));
-    }
-    let stream_url = widget
-        .props
-        .get("stream_url")
-        .and_then(serde_json::Value::as_str)
-        .filter(|url| {
-            url.len() <= 4096
-                && (url.to_ascii_lowercase().starts_with("rtsp://")
-                    || url.to_ascii_lowercase().starts_with("rtsps://"))
-        })
-        .ok_or((StatusCode::BAD_REQUEST, "Camera stream URL is not configured".to_string()))?;
-
-    let (output_fps, output_width, interpolate) = camera_stream_options(&widget.props);
-    let video_filter = if interpolate {
-        let source_fps = ((output_fps + 1) / 2).max(1);
-        format!(
-            "fps={source_fps},scale={output_width}:-2:force_original_aspect_ratio=decrease,minterpolate=fps={output_fps}:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,format=yuv420p"
-        )
-    } else {
-        format!("fps={output_fps},scale={output_width}:-2:force_original_aspect_ratio=decrease")
-    };
-    let ffmpeg_binary = std::env::var("SCREENTRA_FFMPEG_BIN").unwrap_or_else(|_| "ffmpeg".to_string());
-    let mut command = tokio::process::Command::new(ffmpeg_binary);
-    command
-        .kill_on_drop(true)
-        .args([
-            "-nostdin",
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-fflags",
-            "nobuffer",
-            "-flags",
-            "low_delay",
-            "-analyzeduration",
-            "1000000",
-            "-probesize",
-            "1000000",
-            "-rtsp_transport",
-            "tcp",
-            "-timeout",
-            "10000000",
-            "-i",
-        ])
-        .arg(stream_url)
-        .args(["-an", "-vf"])
-        .arg(video_filter)
-        .args([
-            "-q:v",
-            "8",
-            "-fps_mode",
-            "vfr",
-            "-f",
-            "mpjpeg",
-            "pipe:1",
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = command
-        .spawn()
-        .map_err(|_| (StatusCode::SERVICE_UNAVAILABLE, "FFmpeg is unavailable".to_string()))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or((StatusCode::SERVICE_UNAVAILABLE, "FFmpeg output unavailable".to_string()))?;
-    let stream = tokio_util::io::ReaderStream::new(stdout).map(move |chunk| {
-        let _stream_permit = &stream_permit;
-        let _child = &child;
-        chunk
-    });
-    let body = Body::from_stream(stream);
-    Response::builder()
-        .header("content-type", "multipart/x-mixed-replace; boundary=ffserver")
-        .header("cache-control", "no-store, no-cache, must-revalidate, max-age=0")
-        .header("x-content-type-options", "nosniff")
-        .body(body)
-        .map_err(|_| internal_server_error())
+    Ok(())
 }
 
 async fn render_layout(
@@ -10191,7 +9199,6 @@ async fn render_layout(
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, format!("Layout {} not found", id)))?;
     let mut public_layout = layout;
-    redact_camera_stream_sources(&mut public_layout);
     redact_calendar_sources(&mut public_layout);
     let widgets_json = serde_json::to_value(&public_layout.widgets)
         .map_err(|_| internal_server_error())?;
@@ -10871,10 +9878,31 @@ fn reverse_name(ip: &str) -> Option<String> {
     }
 }
 
+mod addon_v2;
+mod addon_camera;
+
+#[cfg(test)]
+mod characterization;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::models::{Widget, WidgetType};
+
+    #[test]
+    fn client_update_check_compares_full_semver_and_never_downgrades() {
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        // Same digest: current.  Different digest: update, unless the client is already newer than the server.
+        assert!(!client_update_required(&new, &new, None, "v0.1.13-rc.3"));
+        assert!(client_update_required(&old, &new, None, "v0.1.13-rc.3"));
+        assert!(client_update_required(&old, &new, Some("0.1.13-rc.2"), "v0.1.13-rc.3"));
+        assert!(client_update_required(&old, &new, Some("0.1.13-rc.3"), "v0.1.13-rc.3"));
+        assert!(!client_update_required(&old, &new, Some("0.1.13"), "v0.1.13-rc.3"), "final outranks its rc");
+        assert!(!client_update_required(&old, &new, Some("0.1.14-rc.1"), "v0.1.13-rc.3"));
+        assert!(client_update_required(&old, &new, Some("garbage"), "v0.1.13-rc.3"));
+        assert!(client_update_required("", &new, None, "v0.1.13-rc.3"));
+    }
+
 
     #[test]
     fn public_calendar_proxy_resolves_only_a_calendar_widget_source() {
@@ -10901,6 +9929,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
+            data_capture: None,
         };
 
         assert_eq!(
@@ -10941,6 +9970,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
+            data_capture: None,
         };
         let mut redacted = existing.clone();
         redact_calendar_sources(&mut redacted);
@@ -10951,19 +9981,6 @@ mod tests {
         cleared.widgets[0].props["ical_url"] = serde_json::Value::String(String::new());
         preserve_calendar_sources(&existing, &mut cleared);
         assert_eq!(calendar_source_url(&cleared, "calendar-1"), None);
-    }
-
-    #[test]
-    fn camera_stream_rejects_unassigned_layouts() {
-        assert!(camera_stream_layout_is_assigned(
-            Some("layout-1"),
-            "layout-1"
-        ));
-        assert!(!camera_stream_layout_is_assigned(
-            Some("layout-1"),
-            "layout-2"
-        ));
-        assert!(!camera_stream_layout_is_assigned(None, "layout-1"));
     }
 
     #[test]
@@ -11032,6 +10049,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
+            data_capture: None,
         };
         assert!(validate_layout_payload(&valid).is_ok());
         let mut oversized = valid;
@@ -11299,13 +10317,6 @@ mod tests {
         assert!(validate_bulk_command_client_ids(&oversized).is_err());
     }
 
-    #[test]
-    fn weather_curl_rejects_untrusted_urls() {
-        assert!(curl_json("http://api.weather.gov/points/1,2").is_none());
-        assert!(curl_json("https://example.com/weather").is_none());
-        assert!(curl_json("https://user:password@api.weather.gov/weather").is_none());
-        assert!(curl_json("https://api.weather.gov/{}\n").is_none());
-    }
     #[test]
     fn bounded_file_reader_rejects_oversized_files() {
         let path = std::env::temp_dir().join(format!("screentra-api-bound-{}", Uuid::new_v4()));
@@ -11624,96 +10635,6 @@ mod tests {
     }
 
     #[test]
-    fn trusted_service_upload_files_are_exclusive_and_private() {
-        let root = std::env::temp_dir().join(format!("screentra-upload-{}", Uuid::new_v4()));
-        create_private_trusted_service_upload_dir(&root)
-            .expect("create private upload test directory");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::symlink_metadata(&root)
-                    .expect("inspect upload directory")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-        }
-        let path = root.join("manifest.json");
-        let file = create_private_trusted_service_upload_file(&path)
-            .expect("create private upload file");
-        drop(file);
-        assert!(matches!(
-            create_private_trusted_service_upload_file(&path),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists
-        ));
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::symlink_metadata(&path)
-                    .expect("inspect upload file")
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o600
-            );
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn trusted_service_upload_rejects_symlinked_ancestors() {
-        use std::os::unix::fs::symlink;
-
-        let root = std::env::temp_dir().join(format!("screentra-upload-path-{}", Uuid::new_v4()));
-        let real_dir = root.join("real");
-        let linked_dir = root.join("linked");
-        fs::create_dir_all(&real_dir).unwrap();
-        symlink(&real_dir, &linked_dir).unwrap();
-
-        let error = create_private_trusted_service_upload_file(&linked_dir.join("payload"))
-            .unwrap_err();
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-        assert!(error.to_string().contains("symlinked ancestor"));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn weather_alerts_are_assigned_to_each_overlapping_forecast_day() {
-        let alerts = vec![
-            serde_json::json!({"properties":{"event":"Snow Squall Warning","onset":"2026-10-08T12:00:00-04:00","ends":"2026-10-09T01:00:00-04:00"}}),
-            serde_json::json!({"properties":{"event":"Tornado Warning","onset":"2026-10-09T10:00:00-04:00","ends":"2026-10-09T11:00:00-04:00"}}),
-            serde_json::json!({"properties":{"event":"Snow Squall Warning","onset":"2026-10-08T12:00:00-04:00","ends":"2026-10-09T01:00:00-04:00"}}),
-        ];
-        assert_eq!(nws_alerts_for_date(&alerts, "2026-10-08"), vec!["Snow Squall Warning"]);
-        assert_eq!(nws_alerts_for_date(&alerts, "2026-10-09"), vec!["Snow Squall Warning", "Tornado Warning"]);
-        assert!(nws_alerts_for_date(&alerts, "2026-10-10").is_empty());
-    }
-    #[test]
-    fn weather_daily_precipitation_uses_full_day_maximum() {
-        let forecast = vec![
-            serde_json::json!({"startTime":"2026-10-08T06:00:00-04:00","probabilityOfPrecipitation":{"value":20}}),
-            serde_json::json!({"startTime":"2026-10-08T18:00:00-04:00","probabilityOfPrecipitation":{"value":45}}),
-        ];
-        let hourly = vec![
-            serde_json::json!({"startTime":"2026-10-08T13:00:00-04:00","temperature":65,"probabilityOfPrecipitation":{"value":70}}),
-        ];
-        assert_eq!(nws_daily_precipitation_probability(&forecast, &hourly, "2026-10-08"), 70.0);
-    }
-
-    #[test]
-    fn weather_low_fallback_uses_hourly_minimum_when_night_period_is_missing() {
-        let hourly = vec![
-            serde_json::json!({"startTime":"2026-10-08T01:00:00-04:00","temperature":44}),
-            serde_json::json!({"startTime":"2026-10-08T05:00:00-04:00","temperature":41}),
-            serde_json::json!({"startTime":"2026-10-08T13:00:00-04:00","temperature":65}),
-        ];
-        assert_eq!(nws_hourly_min_temperature_for_date(&hourly, "2026-10-08"), Some(41.0));
-    }
-    #[test]
     fn repository_backend_requires_an_explicit_value() {
         assert_eq!(
             repository_backend_from_value(Some("postgres")),
@@ -11922,131 +10843,33 @@ mod tests {
         let _ = std::fs::remove_file(db_path);
     }
 
-    #[cfg(unix)]
     #[tokio::test]
-    async fn trusted_service_boundary_selection_is_gate_first_and_socket_free() {
-        let db_path = std::env::temp_dir().join(format!("screentra-trusted-boundary-{}.db", Uuid::new_v4()));
-        let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open test database"));
-        let state = RuntimeState::sqlite(db);
-        let peer_policy = crate::trusted_service_gateway::GatewayPeerPolicy::new(1000, 1000, 42)
-            .expect("peer policy should validate");
-        let (gateway, handler) = state
-            .trusted_service_gateway("example.service", "activation-1", peer_policy)
-            .expect("controlled trusted-service boundary should be constructible");
-        let error = gateway
-            .run(handler)
-            .await
-            .expect_err("disabled boundary must not bind a socket");
-        assert!(error.contains("disabled"));
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn trusted_service_database_handler_factory_binds_identity_and_audits_sqlite() {
-        let db_path = std::env::temp_dir().join(format!("screentra-trusted-handler-{}.db", Uuid::new_v4()));
-        let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open test database"));
-        let state = RuntimeState::sqlite(db);
-        let handler = state
-            .trusted_service_database_handler("example.service", "activation-1")
-            .expect("SQLite trusted-service handler should be constructible");
-        let request = crate::trusted_service_database::DatabaseRequest {
-            addon_id: "example.service".to_string(),
-            activation_instance: "activation-1".to_string(),
-            operation: crate::trusted_service_database::DatabaseOperation::Put {
-                key: "health".to_string(),
-                value_json: "{\"ok\":true}".to_string(),
-            },
-        };
-        let response = crate::trusted_service_gateway::GatewayOperationHandler::handle(
-            &*handler,
-            request,
-        )
-        .await
-        .expect("trusted-service handler should write through the controlled boundary");
-        assert_eq!(
-            response,
-            crate::trusted_service_database::DatabaseResponse::Written
-        );
-        let events = state
-            .client_repository()
-            .list_audit_events(10)
-            .await
-            .expect("database boundary audit events should be readable");
-        assert_eq!(events.len(), 2);
-        assert!(events.iter().all(|event| event.event_type == "trusted_service_database"));
-        let outcomes: Vec<_> = events.iter().map(|event| event.outcome.as_str()).collect();
-        assert!(outcomes.contains(&"accepted"));
-        assert!(outcomes.contains(&"succeeded"));
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn trusted_service_stage_removal_is_audited() {
-        let _guard = crate::PROCESS_ENV_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap();
-        let db_path = std::env::temp_dir().join(format!("screentra-trusted-stage-audit-{}.db", Uuid::new_v4()));
-        let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open test database"));
-        let state = RuntimeState::sqlite(db);
-        let admin = crate::middleware::AuthenticatedPrincipal {
-            username: "stage-admin".to_string(),
-            role: "admin".to_string(),
-        };
-        let root = std::env::temp_dir().join(format!("screentra-trusted-stage-root-{}", Uuid::new_v4()));
-        let old_data_root = std::env::var("SIGNAGE_DATA_DIR").ok();
-        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &root); }
-        let stage_id = format!("missing.{}", Uuid::new_v4().simple());
-
-        let removed = remove_trusted_service_stage(
-            State(state.clone()),
-            Extension(admin.clone()),
-            Path(stage_id.clone()),
-        )
-        .await
-        .expect("admin should be allowed to remove a staged service");
-        assert_eq!(removed, StatusCode::NO_CONTENT);
-
-        let events = state
-            .client_repository()
-            .list_audit_events(10)
-            .await
-            .expect("audit listing should succeed");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].event_type, "trusted_service_stage_remove");
-        assert_eq!(events[0].target.as_deref(), Some(stage_id.as_str()));
-        assert_eq!(events[0].outcome, "success");
-        if let Some(value) = old_data_root {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
-        } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
-        }
-        let _ = std::fs::remove_dir_all(root);
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[tokio::test]
-    async fn trusted_service_stage_handlers_require_admin() {
-        let db_path = std::env::temp_dir().join(format!("screentra-trusted-stage-auth-{}.db", Uuid::new_v4()));
-        let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open test database"));
-        let state = RuntimeState::sqlite(db);
+    async fn trusted_service_compat_shims_are_admin_only_and_report_unavailable() {
         let viewer = crate::middleware::AuthenticatedPrincipal {
             username: "stage-viewer".to_string(),
             role: "viewer".to_string(),
         };
-        let listed = list_trusted_service_stages(Extension(viewer.clone()))
-            .await
-            .expect_err("viewer must not list trusted service stages");
-        assert_eq!(listed.0, StatusCode::FORBIDDEN);
-        let removed = remove_trusted_service_stage(
-            State(state),
-            Extension(viewer),
-            Path("example.weather".to_string()),
-        )
-        .await
-        .expect_err("viewer must not remove trusted service stages");
-        assert_eq!(removed.0, StatusCode::FORBIDDEN);
-        let _ = std::fs::remove_file(db_path);
+        let admin = crate::middleware::AuthenticatedPrincipal {
+            username: "stage-admin".to_string(),
+            role: "admin".to_string(),
+        };
+        assert_eq!(
+            list_trusted_service_stages(Extension(viewer.clone())).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            list_trusted_service_runtime(Extension(viewer.clone())).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            trusted_service_unavailable(Extension(viewer)).await.unwrap_err().0,
+            StatusCode::FORBIDDEN
+        );
+        assert!(list_trusted_service_stages(Extension(admin.clone())).await.unwrap().0.is_empty());
+        assert!(list_trusted_service_runtime(Extension(admin.clone())).await.unwrap().0.is_empty());
+        let (status, message) = trusted_service_unavailable(Extension(admin)).await.unwrap_err();
+        assert_eq!(status, StatusCode::GONE);
+        assert!(message.contains("not available"));
     }
 
     #[test]
@@ -12075,26 +10898,6 @@ mod tests {
         assert!(!client_auth_token_matches(&hash_a, &token_b));
         assert!(!client_auth_token_matches(&hash_b, &token_a));
         assert!(!client_auth_token_matches(&hash_a, "invalid"));
-    }
-
-    #[test]
-    fn nws_daily_code_uses_the_prevailing_clause() {
-        assert_eq!(weather_code_from_nws("Patchy Fog then Partly Sunny"), 2);
-        assert_eq!(weather_code_from_nws("Mostly Cloudy then Mostly Sunny"), 1);
-        assert_eq!(weather_code_from_nws("Fog"), 45);
-    }
-
-    #[test]
-    fn nws_hourly_code_uses_midday_for_day_icon() {
-        let periods = vec![
-            serde_json::json!({"startTime":"2026-09-29T06:00:00-04:00","isDaytime":true,"shortForecast":"Patchy Fog"}),
-            serde_json::json!({"startTime":"2026-09-29T08:00:00-04:00","isDaytime":true,"shortForecast":"Partly Sunny"}),
-            serde_json::json!({"startTime":"2026-09-29T12:00:00-04:00","isDaytime":true,"shortForecast":"Partly Sunny"}),
-            serde_json::json!({"startTime":"2026-09-29T22:00:00-04:00","isDaytime":false,"shortForecast":"Partly Cloudy"}),
-        ];
-        assert_eq!(nws_hourly_code_for_date(&periods, "2026-09-29", true, 12), Some(2));
-        assert_eq!(nws_hourly_code_for_date(&periods, "2026-09-29", false, 22), Some(2));
-        assert_eq!(nws_morning_transition_for_date(&periods, "2026-09-29", 2), Some((45, "2026-09-29T08:00:00-04:00".to_string())));
     }
 
     #[test]
@@ -12533,8 +11336,11 @@ fn interactive_validate_payload_textbox_dropdown_radio_caps_string() {
     assert!(validate_payload("radio", &serde_json::json!("one")).is_ok());
     // Wrong type
     assert!(validate_payload("textbox", &serde_json::json!(1)).is_err());
-    // Too long
-    let big = "a".repeat(257);
+    // Multi-line answers longer than the old 256-byte cap are kept...
+    let long = "a".repeat(1_000);
+    assert!(validate_payload("textbox", &serde_json::json!(long)).is_ok());
+    // ...up to 4 KiB.
+    let big = "a".repeat(4 * 1024 + 1);
     assert!(validate_payload("textbox", &serde_json::json!(big)).is_err());
 }
 
@@ -12807,6 +11613,7 @@ mod signed_client_package_http_tests {
             .list_audit_events(10)
             .await
             .expect("read rollback audit row");
+        let events: Vec<_> = events.into_iter().filter(|e| e.event_type.ends_with("rollback")).collect();
         assert_eq!(events.len(), 1);
         let event = &events[0];
         assert_eq!(event.actor.as_deref(), Some("test-user"));
@@ -12920,6 +11727,7 @@ mod signed_client_package_http_tests {
             .list_audit_events(10)
             .await
             .expect("read signed rollback failure audit row");
+        let events: Vec<_> = events.into_iter().filter(|e| e.event_type.ends_with("rollback")).collect();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].event_type, "signed_client_package_rollback");
         assert_eq!(events[0].outcome, "failure");
@@ -12934,6 +11742,7 @@ mod signed_client_package_http_tests {
             .list_audit_events(10)
             .await
             .expect("read missing signed rollback failure audit row");
+        let events: Vec<_> = events.into_iter().filter(|e| e.event_type.ends_with("rollback")).collect();
         assert_eq!(events.len(), 2);
         assert_eq!(events[1].event_type, "signed_client_package_rollback");
         assert_eq!(events[1].outcome, "failure");
@@ -13044,6 +11853,7 @@ mod signed_client_package_http_tests {
             .list_audit_events(10)
             .await
             .expect("read addon rollback audit row");
+        let events: Vec<_> = events.into_iter().filter(|e| e.event_type.ends_with("rollback")).collect();
         if let Some(value) = old_data_dir {
             unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
         } else {
@@ -13113,6 +11923,7 @@ mod signed_client_package_http_tests {
             .list_audit_events(10)
             .await
             .expect("read addon rollback failure audit row");
+        let events: Vec<_> = events.into_iter().filter(|e| e.event_type.ends_with("rollback")).collect();
         let current = crate::addons::list()
             .expect("list addon after rejected rollback")
             .into_iter()
@@ -13143,10 +11954,7 @@ mod signed_client_package_http_tests {
         let (fixture, private_key) = setup_fixture();
         let old_payload = b"window.ScreentraAddon = { version: '0.1.0' };\\n";
         let new_payload = b"window.ScreentraAddon = { version: '0.2.0' };\\n";
-        let app = Router::new().route(
-            "/api/addons/package",
-            post(upload_addon_package).put(update_addon_package),
-        );
+        let app = rollback_app("admin");
 
         let install = package(&fixture.root, &private_key, "example.weather", "0.1.0", old_payload, old_payload);
         let (status, body) = send(&app, "POST", &install).await;
@@ -13478,7 +12286,15 @@ mod audit_validation_tests {
         let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open storage database"));
         db.set_addon_storage(&addon_id, "settings", "{\"enabled\":true}", "2026-10-15T00:00:00Z")
             .expect("seed addon storage");
-        let removed = delete_addon(State(AddonStorageRepository::Sqlite(db.clone())), Path(addon_id.clone()))
+        let removed = delete_addon(
+            State(AddonStorageRepository::Sqlite(db.clone())),
+            State(RuntimeState::sqlite(db.clone())),
+            Extension(crate::middleware::AuthenticatedPrincipal {
+                username: "test-user".to_string(),
+                role: "admin".to_string(),
+            }),
+            Path(addon_id.clone()),
+        )
             .await
             .expect("addon removal should succeed");
         assert_eq!(removed, StatusCode::NO_CONTENT);
@@ -13510,7 +12326,7 @@ struct RateLimitLayerState {
 /// - /api/files/*: 60 requests / 60 seconds / IP
 /// - client registration/polling traffic: 120 requests / 60 seconds / IP
 /// - authenticated client-control mutations: 30 requests / 60 seconds / IP
-/// - /api/interactive/submit: 60 requests / 60 seconds / IP
+/// - /api/interactive/submit, /api/data/submit: 60 requests / 60 seconds / IP each
 /// - /api/ics-proxy: 30 requests / 300 seconds / IP
 async fn rate_limit_files_layer(
     State(layer_state): State<RateLimitLayerState>,
@@ -13532,8 +12348,8 @@ async fn rate_limit_files_layer(
         ("clients", crate::rate_limit::POLICY_REGISTER)
     } else if path == "/api/interactive/submit" {
         ("interactive_submit", crate::rate_limit::POLICY_INTERACTIVE_SUBMIT)
-    } else if path == "/api/traffic/events" || path == "/api/traffic/map.png" {
-        ("traffic", crate::rate_limit::POLICY_TRAFFIC)
+    } else if path == "/api/data/submit" {
+        ("data_submit", crate::rate_limit::POLICY_INTERACTIVE_SUBMIT)
     } else if path == "/api/ics-proxy" {
         ("ics_proxy", crate::rate_limit::POLICY_ICS_PROXY)
     } else {
@@ -13583,13 +12399,17 @@ async fn rate_limit_files_layer(
 /// unsafe-inline for styles because the editor sets inline styles
 /// for widget positioning. Tighten further with a nonce-based approach if
 /// needed.
-const CSP_HEADER: &str = "default-src 'self'; script-src 'self' https://www.youtube.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://api.weather.gov https://nominatim.openstreetmap.org https://www.youtube.com; frame-src 'self' https:; frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'";
+const CSP_HEADER: &str = "default-src 'self'; script-src 'self' https://www.youtube.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; img-src 'self' data: blob:; font-src 'self' data: https://fonts.gstatic.com; connect-src 'self' https://www.youtube.com; frame-src 'self' https:; frame-ancestors 'self'; object-src 'none'; base-uri 'self'; form-action 'self'";
 
 async fn csp_layer(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let mut resp = next.run(req).await;
     let value = axum::http::HeaderValue::from_static(CSP_HEADER);
-    resp.headers_mut()
-        .insert(axum::http::header::CONTENT_SECURITY_POLICY, value);
+    // A handler that sets its own, stricter policy (sandboxed add-on widget assets)
+    // keeps it.  No existing handler sets one, so built-in behavior is unchanged.
+    if !resp.headers().contains_key(axum::http::header::CONTENT_SECURITY_POLICY) {
+        resp.headers_mut()
+            .insert(axum::http::header::CONTENT_SECURITY_POLICY, value);
+    }
     resp.headers_mut().insert(
         axum::http::header::X_FRAME_OPTIONS,
         axum::http::HeaderValue::from_static("SAMEORIGIN"),
@@ -13878,8 +12698,18 @@ struct InteractiveSubmissionPayload {
     #[serde(default)]
     client_id: Option<String>,
     client_address: Option<String>,
+    #[serde(alias = "layout_id")]
     interactive_layout_id: Option<String>,
+    #[serde(alias = "layout_name")]
     interactive_layout_name: Option<String>,
+    /// Field name the editor gave the widget (was silently dropped before).
+    #[serde(default, alias = "field_key")]
+    field: Option<String>,
+    /// Groups every widget of one form submit together.
+    #[serde(default)]
+    link_id: Option<String>,
+    #[serde(default)]
+    display_index: Option<i64>,
     widget_id: String,
     widget_type: String,
     widget_label: Option<String>,
@@ -13907,7 +12737,8 @@ const MAX_CLIENT_ID_LEN: usize = 64;
 /// Per-payload size caps (bytes). See `interactive-submission-contract` skill.
 const MAX_PAYLOAD_BYTES_BUTTON: usize = 4 * 1024;
 const MAX_PAYLOAD_BYTES_CHECKBOX_LIST: usize = 8 * 1024;
-const MAX_PAYLOAD_BYTES_SMALL: usize = 256;
+/// Text answers (textbox may be multi-line) — was 256, which cut real answers.
+const MAX_PAYLOAD_BYTES_SMALL: usize = 4 * 1024;
 const MAX_CHECKBOX_LIST_ITEMS: usize = 64;
 const MAX_CHECKBOX_LIST_ITEM_LEN: usize = 128;
 
@@ -14079,6 +12910,7 @@ const MAX_CLIENT_ADDRESS_LEN: usize = 128;
 
 async fn post_interactive_submission_handler(
     State(repository): State<ClientRepository>,
+    Extension(auth): Extension<crate::auth::AuthState>,
     headers: axum::http::HeaderMap,
     AxumJson(payload): AxumJson<InteractiveSubmissionPayload>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
@@ -14148,6 +12980,39 @@ async fn post_interactive_submission_handler(
         .transpose()?;
     let collected_at = validate_collected_at(payload.collected_at.as_deref())
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // A browser player that holds a capability proves its client id; a bad
+    // token is refused. Old players without one still work unless enforcement
+    // is switched on (SIGNAGE_LEGACY_SUBMIT_REQUIRE_CAPABILITY=1).
+    match headers
+        .get("x-screentra-player-capability")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(token) => {
+            if !auth.verify_player_capability(token, &client_id, payload.display_index) {
+                return Err((StatusCode::UNAUTHORIZED, "invalid player capability".to_string()));
+            }
+        }
+        None if crate::interactive_data::legacy_submit_requires_capability() => {
+            if require_client_or_admin(&repository, &auth, &client_id, &headers).await.is_err() {
+                return Err((StatusCode::UNAUTHORIZED, "player capability required".to_string()));
+            }
+        }
+        None => {}
+    }
+    let field_key = payload
+        .field
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_field(s, MAX_WIDGET_LABEL_LEN).map_err(|e| (StatusCode::BAD_REQUEST, e)))
+        .transpose()?;
+    let link_id = payload
+        .link_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_field(s, MAX_WIDGET_ID_LEN).map_err(|e| (StatusCode::BAD_REQUEST, e)))
+        .transpose()?;
 
     // Re-serialize the payload through validation; we never trust the client's
     // raw JSON (whitespace normalization + shape enforcement).
@@ -14168,6 +13033,11 @@ async fn post_interactive_submission_handler(
         )
         .await
         .map_err(|_| internal_server_error())?;
+    if field_key.is_some() || link_id.is_some() {
+        if let Err(error) = crate::interactive_data::set_legacy_field_meta(&repository, id, field_key.as_deref(), link_id.as_deref()).await {
+            log::warn!("could not store field name for interactive submission {id}: {error}");
+        }
+    }
     Ok(AxumJson(serde_json::json!({
         "id": id,
         "status": "received",
@@ -14323,14 +13193,9 @@ async fn export_interactive_submissions_csv_handler(
     Ok((headers, csv.into_bytes()))
 }
 
+/// Formula-safe CSV cell (a cell starting with = + - @ is prefixed with ').
 fn csv_escape(s: &str) -> String {
-    let needs_quotes = s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r');
-    let escaped = s.replace('"', "\"\"");
-    if needs_quotes {
-        format!("\"{}\"", escaped)
-    } else {
-        escaped
-    }
+    crate::interactive_data::csv_cell(s)
 }
 
 #[derive(serde::Deserialize)]
@@ -14424,11 +13289,17 @@ async fn sync_interactive_submissions_to_google_handler(
         match payload.action.as_str() {
             "sync_pending_for_layout" => {
                 if let Some(layout_id) = payload.layout_id.as_deref() {
-                    let rows = repository
-                        .list_interactive_submissions(5000, None, Some(layout_id), Some("pending"))
-                        .await
-                        .map_err(|_| internal_server_error())?;
-                    rows.iter().filter_map(|v| v["id"].as_i64()).collect()
+                    // 'skipped' rows (Google was not configured then) are retried too.
+                    let mut ids = Vec::new();
+                    for status in ["pending", "skipped"] {
+                        let rows = repository
+                            .list_interactive_submissions(5000, None, Some(layout_id), Some(status))
+                            .await
+                            .map_err(|_| internal_server_error())?;
+                        ids.extend(rows.iter().filter_map(|v| v["id"].as_i64()));
+                    }
+                    ids.truncate(5000);
+                    ids
                 } else {
                     return Err((
                         StatusCode::BAD_REQUEST,
@@ -14438,11 +13309,16 @@ async fn sync_interactive_submissions_to_google_handler(
             }
             _ => {
                 // sync_all_pending
-                let rows = repository
-                    .list_interactive_submissions(5000, None, None, Some("pending"))
-                    .await
-                    .map_err(|_| internal_server_error())?;
-                rows.iter().filter_map(|v| v["id"].as_i64()).collect()
+                let mut ids = Vec::new();
+                for status in ["pending", "skipped"] {
+                    let rows = repository
+                        .list_interactive_submissions(5000, None, None, Some(status))
+                        .await
+                        .map_err(|_| internal_server_error())?;
+                    ids.extend(rows.iter().filter_map(|v| v["id"].as_i64()));
+                }
+                ids.truncate(5000);
+                ids
             }
         }
     };
@@ -14528,194 +13404,6 @@ async fn sync_interactive_submissions_to_google_handler(
             })))
         }
     }
-}
-
-// ── Table Management ──────────────────────────────────────────────────────────
-
-#[derive(serde::Deserialize)]
-struct CreateTablePayload {
-    name: String,
-    columns: Vec<ColumnDef>,
-}
-
-#[derive(serde::Deserialize)]
-struct ColumnDef {
-    name: String,
-    col_type: String,
-}
-
-#[derive(serde::Deserialize)]
-struct DeleteRowsPayload {
-    ids: Vec<i64>,
-}
-
-#[derive(serde::Serialize)]
-struct TableInfo {
-    name: String,
-}
-
-#[derive(serde::Serialize)]
-struct ColumnMeta {
-    name: String,
-    col_type: String,
-    notnull: bool,
-    dflt_value: Option<String>,
-    pk: bool,
-}
-
-#[derive(serde::Serialize)]
-struct TableRows {
-    columns: Vec<ColumnMeta>,
-    rows: Vec<Vec<serde_json::Value>>,
-    total: i64,
-    limit: i64,
-    offset: i64,
-}
-
-async fn list_tables_handler(
-    State(state): State<RuntimeState>,
-) -> Result<AxumJson<Vec<TableInfo>>, (StatusCode, String)> {
-    let db = state.legacy_db.clone().ok_or((
-        StatusCode::NOT_IMPLEMENTED,
-        "Table inspection is only supported for SQLite installations".to_string(),
-    ))?;
-    let names = db
-        .list_table_names()
-        .map_err(|_| internal_server_error())?;
-    Ok(AxumJson(
-        names.into_iter().map(|name| TableInfo { name }).collect(),
-    ))
-}
-
-
-struct TableQueryParams {
-    limit: Option<u32>,
-    offset: Option<u32>,
-}
-
-async fn query_table_handler(
-    State(state): State<RuntimeState>,
-    axum::extract::Path(table): axum::extract::Path<String>,
-    Query(params): Query<TableQueryParams>,
-) -> Result<AxumJson<TableRows>, (StatusCode, String)> {
-    let db = state.legacy_db.clone().ok_or((
-        StatusCode::NOT_IMPLEMENTED,
-        "Table inspection is only supported for SQLite installations".to_string(),
-    ))?;
-    let limit = params.limit.unwrap_or(100).min(500);
-    let offset = params.offset.unwrap_or(0);
-
-    let safe_table = table.replace('-', "_");
-    if !safe_table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return Err((StatusCode::BAD_REQUEST, "Invalid table name".into()));
-    }
-
-    let result = db
-        .query_table_rows(&safe_table, limit, offset)
-        .map_err(|_| internal_server_error())?;
-
-    let columns = result
-        .columns
-        .into_iter()
-        .map(|column| ColumnMeta {
-            name: column.name,
-            col_type: column.col_type,
-            notnull: column.notnull,
-            dflt_value: column.dflt_value,
-            pk: column.pk,
-        })
-        .collect();
-
-    Ok(AxumJson(TableRows {
-        columns,
-        rows: result.rows,
-        total: result.total,
-        limit: limit as i64,
-        offset: offset as i64,
-    }))
-}
-
-async fn delete_table_rows_handler(
-    State(state): State<RuntimeState>,
-    axum::extract::Path(table): axum::extract::Path<String>,
-    AxumJson(payload): AxumJson<DeleteRowsPayload>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
-    let db = state.legacy_db.clone().ok_or((
-        StatusCode::NOT_IMPLEMENTED,
-        "Table inspection is only supported for SQLite installations".to_string(),
-    ))?;
-    let safe_table = table.replace('-', "_");
-    if !safe_table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return Err((StatusCode::BAD_REQUEST, "Invalid table name".into()));
-    }
-
-    let protected = ["users", "backups", "sessions", "client_heartbeats", "client_commands"];
-    if protected.contains(&safe_table.as_str()) {
-        return Err((StatusCode::FORBIDDEN, "Cannot delete from protected table".into()));
-    }
-
-    if payload.ids.is_empty() {
-        return Ok(AxumJson(serde_json::json!({"deleted": 0})));
-    }
-    validate_mutation_id_count(&payload.ids, "too many table row ids")?;
-
-    let deleted = db
-        .delete_table_rows(&safe_table, &payload.ids)
-        .map_err(|_| internal_server_error())?;
-
-    Ok(AxumJson(serde_json::json!({"deleted": deleted})))
-}
-
-async fn export_table_csv_handler(
-    State(state): State<RuntimeState>,
-    axum::extract::Path(table): axum::extract::Path<String>,
-) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
-    let db = state.legacy_db.clone().ok_or((
-        StatusCode::NOT_IMPLEMENTED,
-        "Table inspection is unavailable on PostgreSQL-backed servers".to_string(),
-    ))?;
-    let safe_table = table.replace('-', "_");
-    if !safe_table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return Err((StatusCode::BAD_REQUEST, "Invalid table name".into()));
-    }
-
-    let export = db
-        .export_table_rows(&safe_table)
-        .map_err(|_| internal_server_error())?;
-    let mut csv = String::new();
-    csv.push_str(
-        &export
-            .columns
-            .iter()
-            .map(|column| csv_escape(column))
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    csv.push('\n');
-    for row in export.rows {
-        let values = row
-            .into_iter()
-            .map(|value| {
-                let text = match value {
-                    serde_json::Value::Null => String::new(),
-                    serde_json::Value::String(value) => value,
-                    value => value.to_string(),
-                };
-                csv_escape(&text)
-            })
-            .collect::<Vec<_>>();
-        csv.push_str(&values.join(","));
-        csv.push('\n');
-    }
-    let csv_data = csv;
-
-    let filename = format!("{}.csv", safe_table);
-    Ok(axum::response::Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "text/csv; charset=utf-8")
-        .header("Content-Disposition", format!("attachment; filename=\"{}\");", filename))
-        .body(axum::body::Body::from(csv_data))
-        .unwrap())
 }
 
 async fn push_submissions_to_google_sheets(

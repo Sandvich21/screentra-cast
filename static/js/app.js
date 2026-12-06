@@ -42,6 +42,45 @@ async function readAppJsonBounded(response, maximumBytes = MAX_APP_RESPONSE_BYTE
     return JSON.parse(await readAppTextBounded(response, maximumBytes));
 }
 
+
+// After the server accepted an update or rollback it exits and systemd starts the new binary a few seconds later.
+// Poll /api/version until the new process answers, instead of reloading blindly into a connection error.
+async function waitForServerRestart(setStatus, opts = {}) {
+    const timeoutMs = opts.timeoutMs || 180000;
+    const expectedTag = opts.expectedTag || '';
+    const expectedCommit = opts.expectedCommit && opts.expectedCommit !== 'unknown' ? opts.expectedCommit : '';
+    const started = Date.now();
+    let sawDown = false;
+    let before = null;
+    try { before = await API.getVersion(); } catch (e) { sawDown = true; }
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    while (Date.now() - started < timeoutMs) {
+        await sleep(1500);
+        let running = null;
+        try { running = await API.getVersion(); } catch (e) { running = null; }
+        if (!running) {
+            sawDown = true;
+            setStatus('Server is restarting… reconnecting (' + Math.round((Date.now() - started) / 1000) + 's)');
+            continue;
+        }
+        const tag = running.release_tag || '';
+        const commit = running.git_commit || '';
+        const changed = (expectedTag && tag === expectedTag) || (expectedCommit && commit === expectedCommit);
+        const processUptime = (v) => (v && typeof v.process_uptime_seconds === 'number') ? v.process_uptime_seconds : null;
+        const restarted = before && (
+            (processUptime(running) !== null && processUptime(before) !== null && processUptime(running) < processUptime(before))
+            // Older servers only report machine uptime, which does not reset on a service restart.
+            || (processUptime(running) === null && typeof running.uptime_seconds === 'number' && typeof before.uptime_seconds === 'number'
+                && running.uptime_seconds < before.uptime_seconds)
+        );
+        if (sawDown || restarted || (changed && (!before || tag !== before.release_tag || commit !== before.git_commit))) {
+            return { ok: true, running };
+        }
+        setStatus('Update applied. Waiting for the server to restart…');
+    }
+    return { ok: false };
+}
+
 (function bootstrapAuth(){
     let pendingReauth = null;
     let reauthOriginalText = null;
@@ -148,7 +187,9 @@ async function readAppJsonBounded(response, maximumBytes = MAX_APP_RESPONSE_BYTE
                 const activePage = document.querySelector('.page.active')?.id;
                 if (activePage === 'page-displays' && typeof App !== 'undefined' && App.loadConnectedClientsPage) await App.loadConnectedClientsPage();
                 if (activePage === 'page-system' && typeof App !== 'undefined' && App.loadSystemPage) await App.loadSystemPage();
+                if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.resetZoomToFit === 'function') Editor.resetZoomToFit();
                 if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.refresh === 'function') await Editor.refresh();
+                if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') Editor.onEditorShown();
             } catch (err) {
                 errEl.textContent = err.message || 'login failed';
                 errEl.hidden = false;
@@ -329,13 +370,15 @@ const App = {
                 document.getElementById(`page-${page}`).classList.add('active');
 
                 if (page === 'editor') {
+                    if (typeof Editor !== 'undefined' && typeof Editor.resetZoomToFit === 'function') Editor.resetZoomToFit();
                     if (typeof Editor !== 'undefined' && typeof Editor.refresh === 'function') Editor.refresh();
+                    if (typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') Editor.onEditorShown();
                 }
                 if (page === 'displays') this.loadConnectedClientsPage ? this.loadConnectedClientsPage() : this.loadDisplaysPage();
                 if (page === 'schedules') this.loadSchedulesPage();
                 if (page === 'widget-templates') this.loadWidgetTemplatesPage();
                 if (page === 'system') this.loadSystemPage();
-                if (page === 'interactive-data') this.loadInteractiveDataPage();
+                if (page === 'interactive-data' && window.DataTables) window.DataTables.load();
                 
             };
         });
@@ -382,8 +425,10 @@ const App = {
             const isCollapsed = !sidebar.classList.contains('collapsed');
             setSidebarState(isCollapsed);
             localStorage.setItem('signage.sidebarCollapsed', isCollapsed ? 'true' : 'false');
-            // Trigger a resize event for any layout that might need it
             window.dispatchEvent(new Event('resize'));
+            if (typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') {
+                requestAnimationFrame(() => Editor.onEditorShown());
+            }
         };
     },
     _initAccountMenu() {
@@ -1719,15 +1764,19 @@ const App = {
         try {
             const v = await API.getVersion();
             const set = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
-            set('vi-version', v.version || '—');
+            set('vi-version', v.release_tag ? v.release_tag.replace(/^v/, '') : (v.version || '—'));
             set('vi-build-time', v.build_time || '—');
             set('vi-git-commit', v.git_commit || '—');
-            // Format uptime
-            const up = v.uptime_seconds || 0;
-            const days = Math.floor(up / 86400);
-            const hours = Math.floor((up % 86400) / 3600);
-            const mins = Math.floor((up % 3600) / 60);
-            set('vi-uptime', `${days}d ${hours}h ${mins}m`);
+            const fmtUp = (secs) => {
+                const up = Math.max(0, Number(secs) || 0);
+                const days = Math.floor(up / 86400);
+                const hours = Math.floor((up % 86400) / 3600);
+                const mins = Math.floor((up % 3600) / 60);
+                return `${days}d ${hours}h ${mins}m`;
+            };
+            const processUp = (typeof v.process_uptime_seconds === 'number') ? v.process_uptime_seconds : v.uptime_seconds;
+            set('vi-uptime', fmtUp(processUp));
+            set('vi-machine-uptime', fmtUp(v.uptime_seconds));
             set('vi-install-dir', v.install_dir || '—');
             set('vi-db-path', v.database_path || '—');
         } catch (e) {
@@ -1750,11 +1799,12 @@ const App = {
             const state = u.state || 'unknown';
             if (githubDetails) {
                 const lines = [
-                    `Current: ${u.current_version || 'unknown'}${u.current_commit && u.current_commit !== 'unknown' ? ' (' + u.current_commit + ')' : ''}`,
+                    `Current: ${(u.current_tag ? u.current_tag.replace(/^v/, '') : u.current_version) || 'unknown'}${u.current_commit && u.current_commit !== 'unknown' ? ' (' + u.current_commit + ')' : ''}`,
                     `Latest ${u.release_channel === 'rc' ? 'RC / pre-release' : 'stable'}: ${latest}`,
                     u.latest_name ? `Release: ${u.latest_name}` : '',
                     u.asset_name ? `Artifact: ${u.asset_name}` : '',
                     u.checked_at ? `Last checked: ${u.checked_at}` : '',
+                    u.rollback_available ? `Rollback available: ${u.previous_version || 'previous version'}` : 'No retained previous version to revert to',
                     u.latest_notes ? `\n${u.latest_notes}` : '',
                 ].filter(Boolean);
                 githubDetails.textContent = lines.join('\n');
@@ -1789,9 +1839,17 @@ const App = {
                 try {
                     const result = await API.applyGithubUpdate();
                     const commit = result.manifest && result.manifest.git_commit ? result.manifest.git_commit : 'unknown';
+                    const expectedTag = result.manifest && result.manifest.release_tag ? result.manifest.release_tag : '';
                     try { localStorage.setItem('ripley-pending-update-commit', commit); } catch (e) {}
-                    if (githubStatus) githubStatus.textContent = '✓ Update applied. Service restarting…';
-                    setTimeout(() => window.location.reload(), 4000);
+                    const say = (text) => { if (githubStatus) githubStatus.textContent = text; };
+                    say('✓ Update applied. The server is restarting…');
+                    const back = await waitForServerRestart(say, { expectedTag, expectedCommit: commit });
+                    if (back.ok) {
+                        say('✓ Server is back on ' + (back.running.release_tag || back.running.version) + '. Reloading…');
+                        setTimeout(() => window.location.reload(), 800);
+                    } else {
+                        say('Update applied, but the server has not answered yet. Reload this page in a minute.');
+                    }
                 } catch (e) {
                     if (githubStatus) githubStatus.textContent = '✕ ' + e.message;
                     await loadGithubUpdate();
@@ -1806,8 +1864,15 @@ const App = {
                 if (githubStatus) githubStatus.textContent = 'Restoring the previous version…';
                 try {
                     await API.rollbackGithubUpdate();
-                    if (githubStatus) githubStatus.textContent = '✓ Previous version restored. Service restarting…';
-                    setTimeout(() => window.location.reload(), 4000);
+                    const say = (text) => { if (githubStatus) githubStatus.textContent = text; };
+                    say('✓ Previous version restored. The server is restarting…');
+                    const back = await waitForServerRestart(say, {});
+                    if (back.ok) {
+                        say('✓ Server is back on ' + (back.running.release_tag || back.running.version) + '. Reloading…');
+                        setTimeout(() => window.location.reload(), 800);
+                    } else {
+                        say('Previous version restored, but the server has not answered yet. Reload this page in a minute.');
+                    }
                 } catch (e) {
                     if (githubStatus) githubStatus.textContent = '✕ ' + e.message;
                     await loadGithubUpdate();
@@ -4664,23 +4729,32 @@ ${targetSection}
         // This is the same format that player.html uses, so the preview shows exactly what the user will see.
         const params = new URLSearchParams();
         switch (widgetType) {
-            case 'weather':
-                params.set('lat', props.lat || 0);
-                params.set('lon', props.lon || 0);
-                params.set('template', props.template || '3day');
-                params.set('color', props.color || '#ffffff');
-                params.set('accent', props.accent || props.accent_color || '#4a90d9');
-                params.set('location', props.location || props.weather_location || '');
+            case 'weather': {
+                // Phase 6: the weather add-on's own frame through the generic preview host (was /weather.html).
+                const weatherProps = {
+                    _widget_type: 'weather',
+                    lat: Number(props.lat) || 0,
+                    lon: Number(props.lon) || 0,
+                    template: props.template || '3day',
+                    color: props.color || '#ffffff',
+                    accent: props.accent || props.accent_color || '#4a90d9',
+                    location: props.location || props.weather_location || '',
+                    weather_morning_icon: 'off',
+                };
                 // Pass custom icons so the preview uses them
                 if (this.currentTemplateAssets) {
                     const iconAssets = this.currentTemplateAssets.filter(a => a.kind === 'weather_icon' && a.url);
                     if (iconAssets.length) {
                         const iconMap = {};
                         iconAssets.forEach(a => { iconMap[a.key] = a.url; });
-                        params.set('icons', JSON.stringify(iconMap));
+                        weatherProps.custom_icons = iconMap;
                     }
                 }
-                return '/weather.html?' + params.toString();
+                params.set('addon', 'screentra.weather');
+                params.set('widget', 'forecast');
+                params.set('props', JSON.stringify(weatherProps));
+                return '/addon-preview.html?' + params.toString();
+            }
             case 'calendar':
                 params.set('template', props.template || 'list');
                 params.set('color', props.color || '#ffffff');

@@ -9,7 +9,6 @@ use rusqlite::{params, Connection, OptionalExtension};
 use std::{sync::Mutex, time::Duration};
 
 const MAX_TABLE_ROWS: u32 = 10_000;
-const MAX_TABLE_COLUMNS: usize = 1_024;
 const MAX_INTERACTIVE_SUBMISSIONS: i64 = 10_000;
 const MAX_CLIENT_HEARTBEATS: i64 = 1_000;
 
@@ -126,28 +125,6 @@ fn rebuild_schedules_layout_id_nullable(conn: &Connection) -> Result<(), Box<dyn
 
 pub struct Database {
     conn: Mutex<Connection>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TableColumnRecord {
-    pub name: String,
-    pub col_type: String,
-    pub notnull: bool,
-    pub dflt_value: Option<String>,
-    pub pk: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct TableQueryResult {
-    pub columns: Vec<TableColumnRecord>,
-    pub rows: Vec<Vec<serde_json::Value>>,
-    pub total: i64,
-}
-
-#[derive(Debug, Clone)]
-pub struct TableExportResult {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<serde_json::Value>>,
 }
 
 #[derive(Debug, Clone)]
@@ -1163,139 +1140,6 @@ impl Database {
         tx.commit().map_err(|e| e.to_string())
     }
 
-    pub fn list_table_names(&self) -> Result<Vec<String>, String> {
-        let conn = self.conn()?;
-        let mut stmt = conn
-            .prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 4096")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map([], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
-    }
-
-    pub fn query_table_rows(
-        &self,
-        table: &str,
-        limit: u32,
-        offset: u32,
-    ) -> Result<TableQueryResult, String> {
-        let limit = limit.min(MAX_TABLE_ROWS);
-        if !table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid table name".into());
-        }
-        let conn = self.conn()?;
-        let mut col_stmt = conn
-            .prepare(&format!(
-                "SELECT * FROM pragma_table_info('{table}') LIMIT {MAX_TABLE_COLUMNS}"
-            ))
-            .map_err(|e| e.to_string())?;
-        let columns = col_stmt
-            .query_map([], |row| {
-                Ok(TableColumnRecord {
-                    name: row.get(1)?,
-                    col_type: row.get(2)?,
-                    notnull: row.get::<_, i32>(3).unwrap_or(0) != 0,
-                    dflt_value: row.get::<_, Option<String>>(4).unwrap_or(None),
-                    pk: row.get::<_, i32>(5).unwrap_or(0) != 0,
-                })
-            })
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|e| e.to_string())?;
-        let total = conn
-            .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| row.get(0))
-            .unwrap_or(0);
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT rowid,* FROM {table} ORDER BY rowid DESC LIMIT {limit} OFFSET {offset}"
-            ))
-            .map_err(|e| e.to_string())?;
-        let mut query_rows = stmt.query([]).map_err(|e| e.to_string())?;
-        let mut rows = Vec::new();
-        while let Some(row) = query_rows.next().map_err(|e| e.to_string())? {
-            let mut values = Vec::new();
-            for index in 0..columns.len() {
-                let value: rusqlite::types::Value = row.get(index).map_err(|e| e.to_string())?;
-                values.push(match value {
-                    rusqlite::types::Value::Null => serde_json::Value::Null,
-                    rusqlite::types::Value::Integer(value) => serde_json::json!(value),
-                    rusqlite::types::Value::Real(value) => serde_json::json!(value),
-                    rusqlite::types::Value::Text(value) => serde_json::json!(value),
-                    rusqlite::types::Value::Blob(value) => {
-                        serde_json::json!(base64::encode(value))
-                    }
-                });
-            }
-            rows.push(values);
-        }
-        Ok(TableQueryResult {
-            columns,
-            rows,
-            total,
-        })
-    }
-
-    pub fn delete_table_rows(&self, table: &str, ids: &[i64]) -> Result<usize, String> {
-        if !table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid table name".into());
-        }
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        if ids.len() > MAX_TABLE_ROWS as usize {
-            return Err("too many table row ids".into());
-        }
-        let placeholders = std::iter::repeat_n("?", ids.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let query = format!("DELETE FROM {table} WHERE rowid IN ({placeholders})");
-        let conn = self.conn()?;
-        conn.execute(&query, rusqlite::params_from_iter(ids.iter()))
-            .map_err(|e| e.to_string())
-    }
-
-    pub fn export_table_rows(&self, table: &str) -> Result<TableExportResult, String> {
-        if !table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-            return Err("Invalid table name".into());
-        }
-        let conn = self.conn()?;
-        let mut col_stmt = conn
-            .prepare(&format!(
-                "SELECT * FROM pragma_table_info('{table}') LIMIT {MAX_TABLE_COLUMNS}"
-            ))
-            .map_err(|e| e.to_string())?;
-        let columns = col_stmt
-            .query_map([], |row| row.get(1))
-            .map_err(|e| e.to_string())?
-            .collect::<Result<Vec<String>, _>>()
-            .map_err(|e| e.to_string())?;
-        let mut stmt = conn
-            .prepare(&format!(
-                "SELECT rowid,* FROM {table} ORDER BY rowid DESC LIMIT {MAX_TABLE_ROWS}"
-            ))
-            .map_err(|e| e.to_string())?;
-        let mut query_rows = stmt.query([]).map_err(|e| e.to_string())?;
-        let mut rows = Vec::new();
-        while let Some(row) = query_rows.next().map_err(|e| e.to_string())? {
-            let mut values = Vec::new();
-            for index in 0..columns.len() {
-                let value: rusqlite::types::Value = row.get(index).map_err(|e| e.to_string())?;
-                values.push(match value {
-                    rusqlite::types::Value::Null => serde_json::Value::Null,
-                    rusqlite::types::Value::Integer(value) => serde_json::json!(value),
-                    rusqlite::types::Value::Real(value) => serde_json::json!(value),
-                    rusqlite::types::Value::Text(value) => serde_json::json!(value),
-                    rusqlite::types::Value::Blob(value) => {
-                        serde_json::json!(base64::encode(value))
-                    }
-                });
-            }
-            rows.push(values);
-        }
-        Ok(TableExportResult { columns, rows })
-    }
-
     pub fn set_virtual_client_layout(
         &self,
         client_id: &str,
@@ -2026,9 +1870,80 @@ CREATE INDEX IF NOT EXISTS idx_scene_display_layouts_scene ON scene_display_layo
         // old table only get created if the old table was missing.
         let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_interactive_submissions_client ON interactive_submissions(client_id)", []);
         let _ = conn.execute("CREATE INDEX IF NOT EXISTS idx_interactive_submissions_layout ON interactive_submissions(interactive_layout_id)", []);
-        Ok(Self {
+        let db = Self {
             conn: Mutex::new(conn),
-        })
+        };
+        crate::interactive_data::ensure_sqlite_schema(&db)?;
+        Ok(db)
+    }
+
+    // ── Interactive data primitives (metadata + JSON records) ─────────────
+    // The data-table module issues the same SQL on SQLite and PostgreSQL
+    // (`?N` placeholders, TEXT/INTEGER columns) through these three calls.
+
+    pub(crate) fn data_batch(&self, sql: &str) -> Result<(), String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        conn.execute_batch(sql).map_err(|e| e.to_string())
+    }
+
+    pub(crate) fn data_query(
+        &self,
+        sql: &str,
+        params: &[crate::interactive_data::DVal],
+    ) -> Result<Vec<Vec<crate::interactive_data::DVal>>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let columns = stmt.column_count();
+        let values: Vec<rusqlite::types::Value> = params.iter().map(crate::interactive_data::DVal::to_sqlite).collect();
+        let mut rows = stmt
+            .query(rusqlite::params_from_iter(values.iter()))
+            .map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+            let mut record = Vec::with_capacity(columns);
+            for index in 0..columns {
+                let value = row.get_ref(index).map_err(|e| e.to_string())?;
+                record.push(crate::interactive_data::DVal::from_sqlite(value));
+            }
+            out.push(record);
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn data_exec(
+        &self,
+        sql: &str,
+        params: &[crate::interactive_data::DVal],
+    ) -> Result<u64, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let values: Vec<rusqlite::types::Value> = params.iter().map(crate::interactive_data::DVal::to_sqlite).collect();
+        conn.execute(sql, rusqlite::params_from_iter(values.iter()))
+            .map(|n| n as u64)
+            .map_err(|e| e.to_string())
+    }
+
+    /// Run statements atomically. A statement marked `expect_rows` that
+    /// changes no row rolls the whole transaction back.
+    pub(crate) fn data_tx(
+        &self,
+        statements: &[crate::interactive_data::DStmt],
+    ) -> Result<Vec<u64>, crate::interactive_data::TxError> {
+        use crate::interactive_data::TxError;
+        let mut conn = self.conn.lock().map_err(|e| TxError::Other(e.to_string()))?;
+        let tx = conn.transaction().map_err(|e| TxError::Other(e.to_string()))?;
+        let mut counts = Vec::with_capacity(statements.len());
+        for (index, statement) in statements.iter().enumerate() {
+            let values: Vec<rusqlite::types::Value> = statement.params.iter().map(crate::interactive_data::DVal::to_sqlite).collect();
+            let changed = tx
+                .execute(&statement.sql, rusqlite::params_from_iter(values.iter()))
+                .map_err(|e| TxError::Other(e.to_string()))? as u64;
+            if statement.expect_rows && changed == 0 {
+                return Err(TxError::Expectation(index));
+            }
+            counts.push(changed);
+        }
+        tx.commit().map_err(|e| TxError::Other(e.to_string()))?;
+        Ok(counts)
     }
 
     // ── Layout CRUD ──────────────────────────────────────────
@@ -2145,6 +2060,7 @@ CREATE INDEX IF NOT EXISTS idx_scene_display_layouts_scene ON scene_display_layo
                         .unwrap_or_default(),
                     created_at: row.get(10)?,
                     updated_at: row.get(11)?,
+                    data_capture: None,
                     widgets: vec![],
                 })
             })
@@ -2181,6 +2097,7 @@ CREATE INDEX IF NOT EXISTS idx_scene_display_layouts_scene ON scene_display_layo
                         .unwrap_or_default(),
                     created_at: row.get(10)?,
                     updated_at: row.get(11)?,
+                    data_capture: None,
                     widgets: vec![],
                 })
             })
@@ -2381,31 +2298,7 @@ CREATE INDEX IF NOT EXISTS idx_scene_display_layouts_scene ON scene_display_layo
     /// and `checkboxlist` (what serde writes after stripping the
     /// hyphen under `rename_all = "lowercase"`) are both accepted.
     pub fn widget_type_from_db_str(s: &str) -> WidgetType {
-        match s {
-            "text" => WidgetType::Text,
-            "image" => WidgetType::Image,
-            "video" => WidgetType::Video,
-            "clock" => WidgetType::Clock,
-            "countdown" => WidgetType::Countdown,
-            "webpage" => WidgetType::Webpage,
-            "rectangle" => WidgetType::Rectangle,
-            "datetime" => WidgetType::DateTime,
-            "calendar" => WidgetType::Calendar,
-            "weather" => WidgetType::Weather,
-            "camera" => WidgetType::Camera,
-            "traffic" => WidgetType::Traffic,
-            "music" => WidgetType::Music,
-            "sound" => WidgetType::Sound,
-            "news" => WidgetType::News,
-            "button" => WidgetType::Button,
-            "dropdown" => WidgetType::Dropdown,
-            "checkbox" => WidgetType::Checkbox,
-            "checkbox-list" | "checkboxlist" => WidgetType::CheckboxList,
-            "radio" => WidgetType::Radio,
-            "textbox" => WidgetType::Textbox,
-            "keyboard" => WidgetType::Keyboard,
-            _ => WidgetType::Text,
-        }
+        crate::widget_registry::widget_type_from_wire(s)
     }
 
     fn get_widgets_for_layout(
@@ -5008,91 +4901,6 @@ mod tests {
     }
 
     #[test]
-    fn table_metadata_column_listing_is_bounded() {
-        let path = unique_temp_path("table-column-bound");
-        let db = Database::open(&path).expect("open db");
-        {
-            let conn = db.conn.lock().unwrap();
-            let columns = (0..1_025)
-                .map(|index| format!("c{index} INTEGER"))
-                .collect::<Vec<_>>()
-                .join(", ");
-            conn.execute_batch(&format!("CREATE TABLE wide_table ({columns});"))
-                .expect("create wide table");
-        }
-        let result = db
-            .query_table_rows("wide_table", 1, 0)
-            .expect("query wide table");
-        assert_eq!(result.columns.len(), 1_024);
-        let export = db.export_table_rows("wide_table").expect("export wide table");
-        assert_eq!(export.columns.len(), 1_024);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn table_query_repository_preserves_metadata_and_values() {
-        let path = unique_temp_path("table-query");
-        let db = Database::open(&path).expect("open db");
-        {
-            let conn = db.conn.lock().unwrap();
-            conn.execute_batch(
-                "CREATE TABLE table_test (id INTEGER PRIMARY KEY, name TEXT NOT NULL, payload BLOB);",
-            )
-            .expect("create table");
-            conn.execute(
-                "INSERT INTO table_test (name, payload) VALUES (?1, ?2)",
-                rusqlite::params!["Comma, value", vec![0_u8, 255_u8]],
-            )
-            .expect("insert row");
-        }
-
-        let result = db
-            .query_table_rows("table_test", 100, 0)
-            .expect("query table");
-        assert_eq!(result.total, 1);
-        assert_eq!(
-            result
-                .columns
-                .iter()
-                .map(|column| column.name.as_str())
-                .collect::<Vec<_>>(),
-            vec!["id", "name", "payload"]
-        );
-        assert_eq!(result.columns[1].col_type, "TEXT");
-        assert!(result.columns[1].notnull);
-        assert_eq!(result.rows.len(), 1);
-        assert_eq!(result.rows[0][1], serde_json::json!(1));
-        assert_eq!(result.rows[0][2], serde_json::json!("Comma, value"));
-        assert_eq!(result.rows[0][0], serde_json::json!(1));
-        let export = db.export_table_rows("table_test").expect("export table");
-        assert_eq!(export.columns, vec!["id", "name", "payload"]);
-        assert_eq!(export.rows.len(), 1);
-        assert_eq!(export.rows[0][2], serde_json::json!("Comma, value"));
-        assert!(db.query_table_rows("bad-name", 100, 0).is_err());
-        assert_eq!(db.delete_table_rows("table_test", &[1, 999]), Ok(1));
-        assert_eq!(db.delete_table_rows("table_test", &[]), Ok(0));
-        assert_eq!(db.query_table_rows("table_test", 100, 0).unwrap().total, 0);
-        assert!(db.delete_table_rows("bad-name", &[1]).is_err());
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn delete_table_rows_rejects_oversized_id_lists() {
-        let path = unique_temp_path("delete-table-row-bound");
-        let db = Database::open(&path).expect("open db");
-        db.conn()
-            .expect("connection")
-            .execute("CREATE TABLE table_test (id INTEGER PRIMARY KEY)", [])
-            .expect("create table");
-        let ids = vec![1_i64; 10_001];
-        let error = db
-            .delete_table_rows("table_test", &ids)
-            .expect_err("oversized table deletion should fail");
-        assert!(error.contains("too many table row ids"));
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
     fn bulk_client_assignment_rejects_oversized_id_lists() {
         let path = unique_temp_path("bulk-client-assignment-bound");
         let db = Database::open(&path).expect("open db");
@@ -5316,6 +5124,7 @@ mod tests {
             items: vec![],
             created_at: "2026-10-01T00:00:00Z".into(),
             updated_at: "2026-10-01T00:00:00Z".into(),
+            data_capture: None,
         };
         let snapshot = serde_json::to_string(&layout).expect("encode snapshot");
         {
@@ -5595,28 +5404,6 @@ mod tests {
 
         let presets = db.list_widget_presets(None).expect("list widget presets");
         assert_eq!(presets.len(), 4_096);
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
-    fn export_table_rows_is_bounded() {
-        let path = unique_temp_path("table-export-bound");
-        let db = Database::open(&path).expect("open db");
-        {
-            let conn = db.conn.lock().expect("lock db");
-            let tx = conn.unchecked_transaction().expect("begin transaction");
-            for index in 0..10_001 {
-                tx.execute(
-                    "INSERT INTO refresh_state (id, epoch) VALUES (?1, ?2)",
-                    rusqlite::params![index + 100, index],
-                )
-                .expect("insert refresh state row");
-            }
-            tx.commit().expect("commit refresh state rows");
-        }
-
-        let export = db.export_table_rows("refresh_state").expect("export rows");
-        assert_eq!(export.rows.len(), 10_000);
         std::fs::remove_file(&path).ok();
     }
 

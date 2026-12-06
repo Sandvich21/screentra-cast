@@ -771,6 +771,7 @@ mod tests {
             shuffle: false, items: vec![], canvas_orientation: "landscape".into(), folder_id: None,
             created_at: "2026-09-13T00:00:00Z".into(),
             updated_at: "2026-09-13T00:00:00Z".into(),
+            data_capture: None,
         };
         // News widget with a feed URL: should be included.
         layout.widgets.push(Widget {

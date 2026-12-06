@@ -4,8 +4,9 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Digital Signage — Layout Editor</title>
     <link rel="stylesheet" href="/css/main.css?v=20261030-live-preview">
-    <link rel="stylesheet" href="/css/editor.css?v=20261030-video-wait-after">
+    <link rel="stylesheet" href="/css/editor.css?v=20261206h-zoom-control">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261002240000">
+    <link rel="stylesheet" href="/css/data-tables.css?v=20261206-ix2">
 
 <style id="ripley-link-guard-style">
 .was-link,.ripley-was-link{display:inline-flex;align-items:center;gap:.45em;border:1px dashed rgba(125,211,252,.65);background:rgba(14,116,144,.16);color:#bae6fd;border-radius:999px;padding:.14em .55em;text-decoration:none;cursor:default;}
@@ -96,7 +97,7 @@
                 </li>
 
                 <li class="nav-link" data-page="interactive-data">
-                    <span class="nav-icon">📥</span><span class="nav-text">Data Collection</span>
+                    <span class="nav-icon">🗂</span><span class="nav-text">Data Tables</span>
                 </li>
                 <li class="nav-link" data-page="widget-templates">
                     <span class="nav-icon">🎨</span><span class="nav-text">Widget Templates</span>
@@ -130,11 +131,17 @@
                             <div id="layout-browser-panel" style="display:none;position:absolute;top:100%;left:0;z-index:10000;width:360px;max-height:520px;overflow:hidden;background:var(--bg-card);border:1px solid var(--border);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.45);margin-top:4px;">
                                 <div style="padding:.6rem;border-bottom:1px solid var(--border);display:flex;gap:.4rem;">
                                     <input id="layout-browser-search" class="text-input" type="search" placeholder="Search layouts..." style="flex:1;min-width:0;padding:.4rem .5rem;">
+                                    <select id="layout-browser-sort" class="select" title="Sort layouts" aria-label="Sort layouts" style="width:auto;padding:.3rem;font-size:.75rem;">
+                                        <option value="updated">Recent</option>
+                                        <option value="name">A–Z</option>
+                                    </select>
                                     <button id="layout-browser-new-folder" class="btn btn-secondary" type="button" title="New folder" style="padding:.35rem .5rem;">📁+</button>
                                 </div>
                                 <div id="layout-browser-breadcrumb" style="padding:.45rem .65rem;font-size:.75rem;color:var(--text-muted);border-bottom:1px solid var(--border);">Layouts</div>
                                 <div id="layout-browser-list" style="overflow:auto;max-height:400px;padding:.35rem;"></div>
-                                <div style="padding:.45rem .6rem;border-top:1px solid var(--border);display:flex;justify-content:flex-end;">
+                                <div style="padding:.45rem .6rem;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:.4rem;">
+                                    <button id="layout-browser-import" class="btn btn-secondary btn-sm" type="button" title="Import layouts from an Export JSON / Export All file">⇪ Import JSON</button>
+                                    <input id="layout-browser-import-file" type="file" accept="application/json,.json" hidden>
                                     <button id="layout-browser-new" class="btn btn-primary btn-sm" type="button">+ New Layout</button>
                                 </div>
                             </div>
@@ -142,6 +149,8 @@
                         <select id="layout-select" class="select" style="display:none;" aria-hidden="true">
                             <option value="">— Select Layout —</option>
                         </select>
+                        <button id="btn-editor-undo" class="btn btn-secondary" type="button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled style="padding:.3rem .6rem;">↶</button>
+                        <button id="btn-editor-redo" class="btn btn-secondary" type="button" title="Redo (Ctrl+Shift+Z / Ctrl+Y)" aria-label="Redo" disabled style="padding:.3rem .6rem;">↷</button>
                         <button id="btn-editor-save" class="btn btn-success">Save</button>
                         <button id="btn-editor-delete" class="btn btn-danger">Delete</button>
                         <button id="btn-editor-publish" class="btn btn-primary" disabled title="Save the current layout and tell players to refresh">Publish</button>
@@ -206,10 +215,31 @@
 
                     <!-- Canvas -->
                     <div id="interactive-canvas-wrapper" class="canvas-wrapper">
-                        <div id="interactive-canvas" class="canvas" tabindex="0">
-                            <div class="canvas-empty">Select or create a layout to begin</div>
+                        <div id="interactive-canvas-viewport" class="canvas-viewport">
+                            <div id="interactive-canvas" class="canvas" tabindex="0">
+                                <div class="canvas-empty">Select or create a layout to begin</div>
+                            </div>
                         </div>
-                        <div id="interactive-canvas-info" class="canvas-info"></div>
+                        <div class="canvas-footer">
+                            <div id="interactive-canvas-info" class="canvas-info"></div>
+                            <div id="canvas-zoom-bar" class="canvas-zoom-bar" role="toolbar" aria-label="Canvas zoom">
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="out" title="Zoom out (Ctrl+− or Ctrl+wheel)">−</button>
+                                <div class="canvas-zoom-menu">
+                                    <button type="button" id="canvas-zoom-toggle" class="btn btn-secondary btn-sm canvas-zoom-toggle" aria-haspopup="listbox" aria-expanded="false" aria-controls="canvas-zoom-dropdown" title="Zoom level (percent of the design size)">Fit</button>
+                                    <div id="canvas-zoom-dropdown" class="canvas-zoom-dropdown" role="listbox" hidden>
+                                        <button type="button" role="option" data-zoom="fit" title="Largest size that fits in the window without scrolling">Fit</button>
+                                        <button type="button" role="option" data-zoom="50">50%</button>
+                                        <button type="button" role="option" data-zoom="75">75%</button>
+                                        <button type="button" role="option" data-zoom="100" title="100% of the design size (960×540)">100%</button>
+                                        <button type="button" role="option" data-zoom="150">150%</button>
+                                        <button type="button" role="option" data-zoom="200">200%</button>
+                                        <button type="button" role="option" data-zoom="actual" title="Real player size, 1920×1080">1:1 output</button>
+                                    </div>
+                                </div>
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="in" title="Zoom in (Ctrl+= or Ctrl+wheel)">+</button>
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="fit" title="Fit the canvas in the window without scrolling">Fit</button>
+                            </div>
+                        </div>
                     </div>
 
                     <!-- Properties Panel -->
@@ -498,95 +528,7 @@
 
             <!-- ── Interactive Data Collection ── -->
             <div id="page-interactive-data" class="page">
-                <div class="toolbar">
-                    <div class="toolbar-left">
-                        <h2 style="margin:0;">📥 Interactive Data Collection</h2>
-                        <span id="interactive-data-subtitle" class="nav-text" style="color:var(--text-dim,#94a3b8); font-size:.85rem;">Submissions from interactive widgets (textbox, radio, dropdown, etc.)</span>
-                    </div>
-                    <div class="toolbar-right">
-                        <button id="btn-interactive-data-refresh" class="btn btn-secondary">↻ Refresh</button>
-                        <button id="btn-interactive-data-export" class="btn btn-primary">⬇ Export CSV</button>
-                        <button id="btn-interactive-data-sync" class="btn btn-accent">☁ Sync to Google</button>
-                    </div>
-                </div>
-
-                <div id="interactive-data-google-banner" class="interactive-data-banner" style="display:none;">
-                    <strong>⚠ Google Workspace not configured.</strong>
-                    <span>Submissions are stored locally and can be exported as CSV.</span>
-                    <a href="#" id="interactive-data-open-google-settings">Configure in System settings →</a>
-                </div>
-
-                <div class="interactive-data-stats-row">
-                    <div class="interactive-data-stat" data-status="total">
-                        <span class="interactive-data-stat-num" id="interactive-data-stat-total">—</span>
-                        <span class="interactive-data-stat-label">Total</span>
-                    </div>
-                    <div class="interactive-data-stat pending" data-status="pending">
-                        <span class="interactive-data-stat-num" id="interactive-data-stat-pending">—</span>
-                        <span class="interactive-data-stat-label">Pending Sync</span>
-                    </div>
-                    <div class="interactive-data-stat success" data-status="success">
-                        <span class="interactive-data-stat-num" id="interactive-data-stat-success">—</span>
-                        <span class="interactive-data-stat-label">Synced to Google</span>
-                    </div>
-                    <div class="interactive-data-stat failed" data-status="failed">
-                        <span class="interactive-data-stat-num" id="interactive-data-stat-failed">—</span>
-                        <span class="interactive-data-stat-label">Failed / Skipped</span>
-                    </div>
-                </div>
-
-                <div class="interactive-data-filters">
-                    <label>Client
-                        <select id="interactive-data-filter-client" class="select">
-                            <option value="">All clients</option>
-                        </select>
-                    </label>
-                    <label>Layout
-                        <select id="interactive-data-filter-page" class="select">
-                            <option value="">All pages</option>
-                        </select>
-                    </label>
-                    <label>Sync Status
-                        <select id="interactive-data-filter-status" class="select">
-                            <option value="">All</option>
-                            <option value="pending">Pending</option>
-                            <option value="success">Synced</option>
-                            <option value="failed">Failed</option>
-                            <option value="skipped">Skipped</option>
-                        </select>
-                    </label>
-                    <button id="btn-interactive-data-apply-filters" class="btn btn-secondary btn-sm">Apply Filters</button>
-                    <button id="btn-interactive-data-clear-filters" class="btn btn-ghost btn-sm">Clear</button>
-                </div>
-
-                <div class="interactive-data-bulk-actions" id="interactive-data-bulk-actions" style="display:none;">
-                    <span><span id="interactive-data-selected-count">0</span> selected</span>
-                    <div class="interactive-data-bulk-actions-spacer"></div>
-                    <button id="btn-interactive-data-sync-selected" class="btn btn-accent btn-sm">☁ Sync Selected to Google</button>
-                    <button id="btn-interactive-data-delete-selected" class="btn btn-danger btn-sm">🗑 Delete Selected</button>
-                    <button id="btn-interactive-data-export-selected" class="btn btn-secondary btn-sm">⇩ Export Selected (CSV)</button>
-                </div>
-
-                <div id="interactive-data-table-wrap" class="interactive-data-table-wrap">
-                    <table class="interactive-data-table">
-                        <thead>
-                            <tr>
-                                <th><input type="checkbox" id="interactive-data-select-all"></th>
-                                <th>Collected At</th>
-                                <th>Client</th>
-                                <th>Page</th>
-                                <th>Widget</th>
-                                <th>Value</th>
-                                <th>Sync Status</th>
-                                <th>Synced At</th>
-                                <th>Actions</th>
-                            </tr>
-                        </thead>
-                        <tbody id="interactive-data-tbody">
-                            <tr><td colspan="9" class="interactive-data-empty">Loading…</td></tr>
-                        </tbody>
-                    </table>
-                </div>
+                <div id="data-tables-root"></div>
             </div>
 
             <!-- ── System Page ── -->
@@ -1141,7 +1083,8 @@
                                 <div><div style="font-size:0.75rem; color:var(--text-dim,#888);">Version</div><div id="vi-version" style="font-weight:600;">—</div></div>
                                 <div><div style="font-size:0.75rem; color:var(--text-dim,#888);">Build Time</div><div id="vi-build-time" style="font-weight:600;">—</div></div>
                                 <div><div style="font-size:0.75rem; color:var(--text-dim,#888);">Git Commit</div><div id="vi-git-commit" style="font-weight:600; font-family:monospace;">—</div></div>
-                                <div><div style="font-size:0.75rem; color:var(--text-dim,#888);">Uptime</div><div id="vi-uptime" style="font-weight:600;">—</div></div>
+                                <div><div style="font-size:0.75rem; color:var(--text-dim,#888);">Process uptime</div><div id="vi-uptime" style="font-weight:600;">—</div></div>
+                                <div><div style="font-size:0.75rem; color:var(--text-dim,#888);">Machine uptime</div><div id="vi-machine-uptime" style="font-weight:600;">—</div></div>
                                 <div><div style="font-size:0.75rem; color:var(--text-dim,#888);">Install Dir</div><div id="vi-install-dir" style="font-weight:600; font-family:monospace; font-size:0.85rem; word-break:break-all;">—</div></div>
                                 <div><div style="font-size:0.75rem; color:var(--text-dim,#888);">Database</div><div id="vi-db-path" style="font-weight:600; font-family:monospace; font-size:0.85rem; word-break:break-all;">—</div></div>
                             </div>
@@ -1203,7 +1146,9 @@
     <script src="/js/filebrowser.js?v=1789404930"></script>
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
-    <script src="/js/editor.js?v=20261104213000-calendar-editor-count"></script>
+    <script src="/js/layout-model.js?v=20261206h-zoom-control"></script>
+    <script src="/js/editor.js?v=20261206h-zoom-control"></script>
+    <script src="/js/editor-data.js?v=20261206-ix2"></script>
     <script src="/js/widget-schemas.js?v=1789404930"></script>
     <script src="/js/widget-template-editor.js?v=1789404930"></script>
     <!-- Layout Picker Modal for Layout Sets -->
@@ -1222,7 +1167,8 @@
         </div>
     </div>
 
-<script defer src="/js/app.js?v=20261105020000-client-version-update"></script>
+<script defer src="/js/data-tables.js?v=20261206-ix2"></script>
+<script defer src="/js/app.js?v=20261206-rc4-rollback"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>
 </body>

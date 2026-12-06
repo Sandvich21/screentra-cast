@@ -1,0 +1,25 @@
+[package]
+name = "screentra-weather-provider"
+version = "0.0.0"
+edition = "2021"
+publish = false
+description = "WASM provider of the first-party Screentra weather add-on (NOAA/NWS forecast + OpenStreetMap Nominatim lookup)."
+
+# Built on its own (own lockfile); never part of the server build.
+[workspace]
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = { version = "1", default-features = false, features = ["std"] }
+serde = { version = "1", default-features = false, features = ["std", "derive"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+debug = false

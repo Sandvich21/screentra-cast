@@ -1,0 +1,1090 @@
+{
+  "schema_version": 2,
+  "id": "screentra.traffic",
+  "name": "Traffic",
+  "version": "0.1.13",
+  "description": "First-party traffic add-on (Phase 4): the 23 public and keyed traffic feeds the core used to fetch, as a sandboxed WASM provider, plus the traffic widget frame and the Google Static Maps snippet. Bundled with and pinned to the core release.",
+  "publisher": {
+    "name": "Screentra Cast"
+  },
+  "compat": {
+    "min_server_version": "0.1.12",
+    "max_server_version": "0.1.14",
+    "host_api": "1"
+  },
+  "components": [
+    {
+      "type": "provider",
+      "id": "feeds",
+      "entry": "wasm/traffic.wasm",
+      "limits": {
+        "fuel": 2000000000,
+        "memory_mb": 256,
+        "fetches": 32,
+        "timeout_s": 120,
+        "output_kb": 1024
+      }
+    },
+    {
+      "type": "widget",
+      "id": "events",
+      "entry": "web/index.html"
+    }
+  ],
+  "capabilities": [
+    {
+      "kind": "network_egress",
+      "channels": [
+        {
+          "name": "pa511_icons",
+          "url": "https://www.511pa.com/map/mapIcons/{layer}",
+          "params": {
+            "layer": {
+              "type": "enum",
+              "values": [
+                "MajorRouteIncident",
+                "OtherRouteIncident",
+                "MajorRouteClosure",
+                "OtherRouteClosure",
+                "ActiveRoadwork",
+                "TurnpikeActiveRoadwork",
+                "TurnpikeIncidents",
+                "TurnpikeClosures",
+                "SpecialEvents"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "pa511_tooltip",
+          "url": "https://www.511pa.com/tooltip/{layer}/{id}?lang=en",
+          "params": {
+            "layer": {
+              "type": "enum",
+              "values": [
+                "MajorRouteIncident",
+                "OtherRouteIncident",
+                "MajorRouteClosure",
+                "OtherRouteClosure",
+                "ActiveRoadwork",
+                "TurnpikeActiveRoadwork",
+                "TurnpikeIncidents",
+                "TurnpikeClosures",
+                "SpecialEvents"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "max_len": 64
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 60,
+          "min_interval_s": 0,
+          "max_bytes": 262144,
+          "redirects": "none"
+        },
+        {
+          "name": "penndot_rcrs",
+          "url": "https://eventsdata.dot.pa.gov/liveEvents",
+          "secret": {
+            "slot": "penndot_rcrs",
+            "as": "basic"
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "md_chart",
+          "url": "https://chart.maryland.gov/DataFeeds/GetIncidentJson",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "ny511",
+          "url": "https://511ny.org/api/getevents?format=json",
+          "secret": {
+            "slot": "ny511_api_key",
+            "as": "query:key"
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "mb511",
+          "url": "https://services.arcgis.com/wjcPoefzjpzCgffS/ArcGIS/rest/services/Manitoba_511/FeatureServer/{layer}/query?where=1=1&outFields=*&returnGeometry=true&f=json",
+          "params": {
+            "layer": {
+              "type": "enum",
+              "values": [
+                "1",
+                "2"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "sk511_list",
+          "url": "https://prod-sk.ibi511.com/List/GetData/traffic",
+          "method": "POST",
+          "body": {
+            "draw": 1,
+            "start": 0,
+            "length": 1000,
+            "search": {
+              "value": "",
+              "regex": false
+            },
+            "order": [
+              {
+                "column": 1,
+                "dir": "asc"
+              }
+            ],
+            "columns": []
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "sk511_icons",
+          "url": "https://prod-sk.ibi511.com/map/mapIcons/{layer}",
+          "params": {
+            "layer": {
+              "type": "enum",
+              "values": [
+                "Incidents",
+                "Closures",
+                "Construction"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "nb511_list",
+          "url": "https://prod-nb.ibi511.com/List/GetData/traffic",
+          "method": "POST",
+          "body": {
+            "draw": 1,
+            "start": 0,
+            "length": 1000,
+            "search": {
+              "value": "",
+              "regex": false
+            },
+            "order": [
+              {
+                "column": 1,
+                "dir": "asc"
+              }
+            ],
+            "columns": []
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "nb511_icons",
+          "url": "https://prod-nb.ibi511.com/map/mapIcons/{layer}",
+          "params": {
+            "layer": {
+              "type": "enum",
+              "values": [
+                "Incidents",
+                "Closures",
+                "Construction"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "ns511_list",
+          "url": "https://511.novascotia.ca/List/GetData/traffic",
+          "method": "POST",
+          "body": {
+            "draw": 1,
+            "start": 0,
+            "length": 1000,
+            "search": {
+              "value": "",
+              "regex": false
+            },
+            "order": [
+              {
+                "column": 1,
+                "dir": "asc"
+              }
+            ],
+            "columns": []
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "ns511_icons",
+          "url": "https://511.novascotia.ca/map/mapIcons/{layer}",
+          "params": {
+            "layer": {
+              "type": "enum",
+              "values": [
+                "Incidents",
+                "Closures",
+                "Construction"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "nl511_list",
+          "url": "https://511nl.ca/List/GetData/traffic",
+          "method": "POST",
+          "body": {
+            "draw": 1,
+            "start": 0,
+            "length": 1000,
+            "search": {
+              "value": "",
+              "regex": false
+            },
+            "order": [
+              {
+                "column": 1,
+                "dir": "asc"
+              }
+            ],
+            "columns": []
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "nl511_icons",
+          "url": "https://511nl.ca/map/mapIcons/{layer}",
+          "params": {
+            "layer": {
+              "type": "enum",
+              "values": [
+                "Incidents",
+                "Closures",
+                "Construction"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "pe511_list",
+          "url": "https://511.gov.pe.ca/List/GetData/traffic",
+          "method": "POST",
+          "body": {
+            "draw": 1,
+            "start": 0,
+            "length": 1000,
+            "search": {
+              "value": "",
+              "regex": false
+            },
+            "order": [
+              {
+                "column": 1,
+                "dir": "asc"
+              }
+            ],
+            "columns": []
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "pe511_icons",
+          "url": "https://511.gov.pe.ca/map/mapIcons/{layer}",
+          "params": {
+            "layer": {
+              "type": "enum",
+              "values": [
+                "Incidents",
+                "Closures",
+                "Construction"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "yt511_list",
+          "url": "https://prod-yt.ibi511.com/List/GetData/traffic",
+          "method": "POST",
+          "body": {
+            "draw": 1,
+            "start": 0,
+            "length": 1000,
+            "search": {
+              "value": "",
+              "regex": false
+            },
+            "order": [
+              {
+                "column": 1,
+                "dir": "asc"
+              }
+            ],
+            "columns": []
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "yt511_icons",
+          "url": "https://prod-yt.ibi511.com/map/mapIcons/{layer}",
+          "params": {
+            "layer": {
+              "type": "enum",
+              "values": [
+                "Incidents",
+                "Closures",
+                "Construction"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "nwt_path",
+          "url": "https://drivenwt.ca/Home/GetJsonDataPath?installationIndex=0",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "nwt_data",
+          "url": "https://drivenwt.ca/Dynamic/{file}",
+          "params": {
+            "file": {
+              "type": "string",
+              "max_len": 160
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "tn_waze",
+          "url": "https://spatial.tdot.tn.gov/arcgis/rest/services/WAZE/Waze_Smartway/MapServer/0/query?where=1=1&outFields=*&returnGeometry=true&resultRecordCount=2000&f=json",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "mt_iteris",
+          "url": "https://mt.cdn.iteris-atis.com/geojson/icons/metadata/{file}",
+          "params": {
+            "file": {
+              "type": "enum",
+              "values": [
+                "icons.construction.geojson",
+                "icons.restrictions.geojson",
+                "icons.events.geojson"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "sd_iteris",
+          "url": "https://sd.cdn.iteris-atis.com/geojson/icons/metadata/{file}",
+          "params": {
+            "file": {
+              "type": "enum",
+              "values": [
+                "icons.road-work.geojson",
+                "icons.restriction.geojson",
+                "icons.incidents-accidents.geojson"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "sc_iteris",
+          "url": "https://sc.cdn.iteris-atis.com/geojson/icons/metadata/{file}",
+          "params": {
+            "file": {
+              "type": "enum",
+              "values": [
+                "icons.construction.geojson",
+                "icons.incident.geojson"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "al_algo",
+          "url": "https://api.algotraffic.com/v3.0/TrafficEvents?type={type}",
+          "params": {
+            "type": {
+              "type": "enum",
+              "values": [
+                "Crash",
+                "RoadCondition",
+                "Roadwork"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "ar_idrive",
+          "url": "https://layers.idrivearkansas.com/closures_points.geojson",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "ne511",
+          "url": "https://services.arcgis.com/8lRhdTsQyJpO52F1/arcgis/rest/services/CARS511_NE_Events_View/FeatureServer/0/query?where=1=1&outFields=*&returnGeometry=true&outSR=4326&f=json",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wv511",
+          "url": "https://wv511.org/wsvc/gmap.asmx/buildEventsKMLc?nocache=1",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "ct_list",
+          "url": "https://ctroads.org/List/GetData/traffic?query={query}&lang=en-US",
+          "params": {
+            "query": {
+              "type": "string",
+              "max_len": 512
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "ct_icons",
+          "url": "https://ctroads.org/map/mapIcons/{layer}",
+          "params": {
+            "layer": {
+              "type": "enum",
+              "values": [
+                "Closures",
+                "Construction",
+                "Incidents",
+                "TransitIncidents"
+              ]
+            }
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "bc_open511",
+          "url": "https://api.open511.gov.bc.ca/events",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_nj",
+          "url": "https://smartworkzones.njit.edu/nj/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_de",
+          "url": "https://wzdx.e-dot.com/del_dot_feed_wzdx_v4.1.geojson",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_ab",
+          "url": "https://511.alberta.ca/api/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_ut",
+          "url": "https://udottraffic.utah.gov/wzdx/udot/v40/data",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_ia",
+          "url": "https://iowa-atms.cloud-q-free.com/api/rest/dataprism/wzdx/wzdxfeed",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_wi",
+          "url": "https://511wi.gov/api/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_mn",
+          "url": "https://mn.carsprogram.org/carsapi_v1/api/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_ky",
+          "url": "https://storage.googleapis.com/kytc-its-2020-openrecords/public/feeds/WZDx/kytc_wzdx_v4.1.geojson",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_id",
+          "url": "https://511.idaho.gov/api/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_in",
+          "url": "https://in.carsprogram.org/carsapi_v1/api/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_nc",
+          "url": "https://www.drivenc.gov/api/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_wa",
+          "url": "https://wzdx.wsdot.wa.gov/api/v4/WorkZoneFeed",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_ms",
+          "url": "https://api.mdottraffic.com/prod/v3/data/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_nd",
+          "url": "https://travelfiles.dot.nd.gov/geojson_nc/wzdx_geojson.json",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_az",
+          "url": "https://wzdxapi.aztech.org/construction",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_mo",
+          "url": "https://traveler.modot.org/timconfig/feed/desktop/mo_wzdx.json",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_ks",
+          "url": "https://kscars.kandrive.gov/carsapi_v1/api/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_on",
+          "url": "https://511on.ca/api/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_atx",
+          "url": "https://data.austintexas.gov/api/views/d9mm-cjw9/files/c5948bed-8e0a-4757-aee6-76f99589638b?filename=wzdx_atx.geojson",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_ak",
+          "url": "https://511.alaska.gov/api/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_fl",
+          "url": "https://fl511.com/api/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_ga",
+          "url": "https://511ga.org/api/wzdx",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_la",
+          "url": "https://wzdx.e-dot.com/la_dot_d_feed_wzdx_v4.1.geojson",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_hi",
+          "url": "https://ai.blyncsy.io/wzdx/hidot/feed",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_nne",
+          "url": "https://api.dx.ne-compass.com/wzdx-latest/",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "wzdx_qc",
+          "url": "https://quebec.gewi.com/wzdx/pull",
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        },
+        {
+          "name": "google_static_map",
+          "url": "https://maps.googleapis.com/maps/api/staticmap?center={center}&zoom=14&size=640x360&scale=2&maptype=roadmap&markers={markers}",
+          "params": {
+            "center": {
+              "type": "string",
+              "max_len": 64
+            },
+            "markers": {
+              "type": "string",
+              "max_len": 128
+            }
+          },
+          "secret": {
+            "slot": "google_maps_static_api_key",
+            "as": "query:key"
+          },
+          "deliver": "raw",
+          "content_types": [
+            "*/*"
+          ],
+          "cache_s": 1,
+          "min_interval_s": 0,
+          "max_bytes": 4194304,
+          "redirects": "none"
+        }
+      ]
+    },
+    {
+      "kind": "widget_provide",
+      "channels": [
+        {
+          "name": "events",
+          "component": "feeds",
+          "public": true,
+          "cache_s": 30,
+          "min_interval_s": 0,
+          "params": {
+            "lat": {
+              "type": "string",
+              "max_len": 40
+            },
+            "lon": {
+              "type": "string",
+              "max_len": 40
+            },
+            "radius_miles": {
+              "type": "string",
+              "max_len": 40,
+              "required": false
+            }
+          }
+        },
+        {
+          "name": "map",
+          "component": "feeds",
+          "public": true,
+          "cache_s": 300,
+          "min_interval_s": 0,
+          "params": {
+            "lat": {
+              "type": "string",
+              "max_len": 40
+            },
+            "lon": {
+              "type": "string",
+              "max_len": 40
+            },
+            "category": {
+              "type": "string",
+              "max_len": 40,
+              "required": false
+            }
+          }
+        }
+      ]
+    },
+    {
+      "kind": "events_publish",
+      "channels": [
+        {
+          "name": "events_latest",
+          "allow": [
+            "screentra.calendar"
+          ],
+          "min_interval_s": 0,
+          "max_bytes": 32768
+        }
+      ]
+    }
+  ]
+}

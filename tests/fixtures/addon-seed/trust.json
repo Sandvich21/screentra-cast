@@ -1,0 +1,16 @@
+{
+  "format": "screentra-trust-1",
+  "keys": [
+    {
+      "id": "ed25519:4597b8c4cfb3407c",
+      "label": "fixture first-party key (tests only)",
+      "tier": "first_party",
+      "public_key": "YzRNGXpm5SlxDNi2VfrAbQbBGOajNwyBbYuhFA1XmVc=",
+      "allowed_id_prefixes": [
+        "screentra"
+      ],
+      "can_sign_revocations": true,
+      "legacy": false
+    }
+  ]
+}

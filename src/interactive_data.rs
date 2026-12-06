@@ -1,0 +1,2454 @@
+//! Admin-defined data tables for interactive layouts.
+//!
+//! A table is metadata (`data_tables`, `data_fields`, `data_table_versions`)
+//! and every submission is one JSON record in `data_records`, keyed by the
+//! immutable field keys. No SQL is ever built from user input: identifiers are
+//! fixed in this file and every value is a bound parameter. The same SQL runs
+//! on SQLite and PostgreSQL (`?N` placeholders, TEXT and BIGINT columns).
+//!
+//! Versioning: every schema change writes a full field list to
+//! `data_table_versions`. Publishing a layout pins the bound table's schema
+//! version into the revision snapshot (`data_capture`), and each record stores
+//! the layout revision it came from plus the schema version taken from that
+//! pin, never from the client.
+
+use crate::api::ClientRepository;
+use axum::{
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
+    Extension, Json,
+};
+use chrono::Utc;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use uuid::Uuid;
+
+// ── Defaults for the open questions (change here) ────────────────────────────
+/// Q4: the client IP is not stored on new records.
+pub const STORE_CLIENT_ADDRESS: bool = false;
+/// Q3: no retention limit unless a table sets one (purge job is "Next").
+pub const DEFAULT_RETENTION_DAYS: Option<i64> = None;
+/// Q6: only published revisions write data (drafts and previews never do).
+pub const REQUIRE_PUBLISHED_REVISION: bool = true;
+/// Q2: records are read-only for admins (soft delete only, audited).
+pub const RECORDS_EDITABLE: bool = false;
+/// Legacy `/api/interactive/submit` stays open for old players (Q10: enforcement
+/// can be switched on with SIGNAGE_LEGACY_SUBMIT_REQUIRE_CAPABILITY=1).
+pub fn legacy_submit_requires_capability() -> bool {
+    std::env::var("SIGNAGE_LEGACY_SUBMIT_REQUIRE_CAPABILITY").map(|v| v == "1").unwrap_or(false)
+}
+
+pub const FIELD_TYPES: &[&str] = &[
+    "text", "long_text", "integer", "number", "bool", "date", "datetime", "email", "phone", "select", "multiselect",
+];
+const MAX_FIELDS: usize = 200;
+const MAX_LABEL_LEN: usize = 120;
+const MAX_TEXT_LEN: usize = 500;
+const MAX_LONG_TEXT_LEN: usize = 4000;
+const MAX_OPTIONS: usize = 100;
+const MAX_OPTION_LEN: usize = 120;
+const MAX_EXTRAS: usize = 64;
+const MAX_EXTRA_VALUE_BYTES: usize = 4096;
+pub const MAX_SUBMIT_BODY_BYTES: usize = 64 * 1024;
+const MAX_PAGE: i64 = 500;
+const MAX_EXPORT_ROWS: i64 = 100_000;
+const LEGACY_BATCH: i64 = 2000;
+const LEGACY_SETTLE_SECONDS: i64 = 60;
+
+// ── Storage primitives ──────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DVal {
+    Int(Option<i64>),
+    Text(Option<String>),
+}
+
+impl DVal {
+    pub fn t(value: impl Into<String>) -> Self { Self::Text(Some(value.into())) }
+    pub fn ot(value: Option<&str>) -> Self { Self::Text(value.map(str::to_string)) }
+    pub fn i(value: i64) -> Self { Self::Int(Some(value)) }
+    pub fn oi(value: Option<i64>) -> Self { Self::Int(value) }
+
+    pub fn int(&self) -> Option<i64> {
+        match self {
+            Self::Int(v) => *v,
+            Self::Text(Some(s)) => s.parse().ok(),
+            Self::Text(None) => None,
+        }
+    }
+    pub fn text(&self) -> Option<String> {
+        match self {
+            Self::Text(v) => v.clone(),
+            Self::Int(v) => v.map(|n| n.to_string()),
+        }
+    }
+    pub fn s(&self) -> String { self.text().unwrap_or_default() }
+
+    pub fn to_sqlite(&self) -> rusqlite::types::Value {
+        use rusqlite::types::Value as V;
+        match self {
+            Self::Int(Some(n)) => V::Integer(*n),
+            Self::Text(Some(s)) => V::Text(s.clone()),
+            _ => V::Null,
+        }
+    }
+    pub fn from_sqlite(value: rusqlite::types::ValueRef<'_>) -> Self {
+        use rusqlite::types::ValueRef as R;
+        match value {
+            R::Null => Self::Text(None),
+            R::Integer(n) => Self::Int(Some(n)),
+            R::Real(f) => Self::Text(Some(f.to_string())),
+            R::Text(t) => Self::Text(Some(String::from_utf8_lossy(t).into_owned())),
+            R::Blob(b) => Self::Text(Some(String::from_utf8_lossy(b).into_owned())),
+        }
+    }
+    pub fn to_postgres(&self) -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> {
+        match self {
+            Self::Int(v) => Box::new(*v),
+            Self::Text(v) => Box::new(v.clone()),
+        }
+    }
+    pub fn row_from_postgres(row: &tokio_postgres::Row) -> Vec<Self> {
+        use tokio_postgres::types::Type;
+        row.columns()
+            .iter()
+            .enumerate()
+            .map(|(index, column)| match *column.type_() {
+                Type::INT8 => Self::Int(row.try_get::<_, Option<i64>>(index).ok().flatten()),
+                Type::INT4 => Self::Int(row.try_get::<_, Option<i32>>(index).ok().flatten().map(i64::from)),
+                Type::INT2 => Self::Int(row.try_get::<_, Option<i16>>(index).ok().flatten().map(i64::from)),
+                _ => Self::Text(row.try_get::<_, Option<String>>(index).ok().flatten()),
+            })
+            .collect()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DStmt {
+    pub sql: String,
+    pub params: Vec<DVal>,
+    pub expect_rows: bool,
+}
+
+fn st(sql: &str, params: Vec<DVal>) -> DStmt { DStmt { sql: sql.to_string(), params, expect_rows: false } }
+fn st_expect(sql: &str, params: Vec<DVal>) -> DStmt { DStmt { sql: sql.to_string(), params, expect_rows: true } }
+
+#[derive(Debug)]
+pub enum TxError {
+    Expectation(usize),
+    Other(String),
+}
+
+/// `?1` → `$1`. SQL in this module never contains `?` inside literals.
+pub fn to_postgres_placeholders(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let bytes: Vec<char> = sql.chars().collect();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == '?' && i + 1 < bytes.len() && bytes[i + 1].is_ascii_digit() {
+            out.push('$');
+        } else {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    out
+}
+
+const SCHEMA_SQL: &str = include_str!("../migrations/postgres/0009_interactive_data.sql");
+
+fn shared_schema_sql() -> String {
+    let shared = SCHEMA_SQL.split("-- @postgres-only").next().unwrap_or(SCHEMA_SQL);
+    shared.replace("BIGINT", "INTEGER")
+}
+
+pub fn ensure_sqlite_schema(db: &crate::db::Database) -> Result<(), String> {
+    db.data_batch(&shared_schema_sql())?;
+    for (table, column, ty) in [
+        ("layout_revisions", "note", "TEXT"),
+        ("layout_revisions", "restored_from", "INTEGER"),
+        ("layout_revisions", "data_table_id", "TEXT"),
+        ("layout_revisions", "data_schema_version", "INTEGER"),
+        ("interactive_submissions", "field_key", "TEXT"),
+        ("interactive_submissions", "link_id", "TEXT"),
+    ] {
+        let exists = db
+            .data_query(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), &[DVal::t(column)])?
+            .first()
+            .and_then(|row| row.first())
+            .and_then(DVal::int)
+            .unwrap_or(0)
+            > 0;
+        if !exists {
+            db.data_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn q(repo: &ClientRepository, sql: &str, params: &[DVal]) -> Result<Vec<Vec<DVal>>, String> {
+    match repo {
+        ClientRepository::Sqlite(db) => db.data_query(sql, params),
+        ClientRepository::Postgres(store) => store.data_query(sql, params).await,
+    }
+}
+pub(crate) async fn x(repo: &ClientRepository, sql: &str, params: &[DVal]) -> Result<u64, String> {
+    match repo {
+        ClientRepository::Sqlite(db) => db.data_exec(sql, params),
+        ClientRepository::Postgres(store) => store.data_exec(sql, params).await,
+    }
+}
+pub(crate) async fn tx(repo: &ClientRepository, statements: &[DStmt]) -> Result<Vec<u64>, TxError> {
+    match repo {
+        ClientRepository::Sqlite(db) => db.data_tx(statements),
+        ClientRepository::Postgres(store) => store.data_tx(statements).await,
+    }
+}
+
+// ── Model ────────────────────────────────────────────────────────────────────
+
+fn empty_object() -> Value { json!({}) }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct FieldSpec {
+    pub id: String,
+    pub key: String,
+    pub label: String,
+    #[serde(rename = "type")]
+    pub field_type: String,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub unique: bool,
+    #[serde(default)]
+    pub default: Option<Value>,
+    #[serde(default = "empty_object")]
+    pub config: Value,
+    #[serde(default)]
+    pub pii: bool,
+    #[serde(default)]
+    pub position: i64,
+    #[serde(default)]
+    pub added_in_version: i64,
+    #[serde(default)]
+    pub hidden_in_version: Option<i64>,
+}
+
+impl FieldSpec {
+    pub fn visible(&self) -> bool { self.hidden_in_version.is_none() }
+    fn options(&self) -> Vec<String> {
+        self.config
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+            .unwrap_or_default()
+    }
+    fn max_len(&self) -> usize {
+        let hard = if self.field_type == "long_text" { MAX_LONG_TEXT_LEN } else { MAX_TEXT_LEN };
+        self.config.get("max_len").and_then(Value::as_u64).map(|n| (n as usize).min(hard)).unwrap_or(hard)
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct TableRow {
+    pub id: String,
+    pub slug: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub schema_version: i64,
+    pub retention_days: Option<i64>,
+    pub pii_level: String,
+    pub consent_text: Option<String>,
+    pub consent_version: i64,
+    pub source: String,
+    pub template_id: Option<String>,
+    pub archived_at: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    pub created_by: Option<String>,
+}
+
+const TABLE_COLUMNS: &str = "id, slug, name, description, schema_version, retention_days, pii_level, consent_text, consent_version, source, template_id, archived_at, created_at, updated_at, created_by";
+const FIELD_COLUMNS: &str = "id, field_key, label, field_type, required, is_unique, default_json, config_json, pii, position, added_in_version, hidden_in_version";
+const RECORD_COLUMNS: &str = "id, table_id, schema_version, layout_id, layout_revision, values_json, extras_json, client_id, client_address, session_id, consent_version, collected_at, received_at, source, verified, legacy_ids, deleted_at";
+
+fn table_from_row(r: &[DVal]) -> TableRow {
+    TableRow {
+        id: r[0].s(),
+        slug: r[1].s(),
+        name: r[2].s(),
+        description: r[3].text(),
+        schema_version: r[4].int().unwrap_or(1),
+        retention_days: r[5].int(),
+        pii_level: r[6].s(),
+        consent_text: r[7].text(),
+        consent_version: r[8].int().unwrap_or(0),
+        source: r[9].s(),
+        template_id: r[10].text(),
+        archived_at: r[11].text(),
+        created_at: r[12].s(),
+        updated_at: r[13].s(),
+        created_by: r[14].text(),
+    }
+}
+
+fn field_from_row(r: &[DVal]) -> FieldSpec {
+    FieldSpec {
+        id: r[0].s(),
+        key: r[1].s(),
+        label: r[2].s(),
+        field_type: r[3].s(),
+        required: r[4].int().unwrap_or(0) != 0,
+        unique: r[5].int().unwrap_or(0) != 0,
+        default: r[6].text().and_then(|s| serde_json::from_str(&s).ok()),
+        config: r[7].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(empty_object),
+        pii: r[8].int().unwrap_or(0) != 0,
+        position: r[9].int().unwrap_or(0),
+        added_in_version: r[10].int().unwrap_or(1),
+        hidden_in_version: r[11].int(),
+    }
+}
+
+fn record_from_row(r: &[DVal]) -> Value {
+    let values: Value = r[5].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(empty_object);
+    let extras: Value = r[6].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(empty_object);
+    json!({
+        "id": r[0].s(),
+        "table_id": r[1].s(),
+        "schema_version": r[2].int(),
+        "layout_id": r[3].text(),
+        "layout_revision": r[4].int(),
+        "values": values,
+        "extras": extras,
+        "client_id": r[7].text(),
+        "client_address": r[8].text(),
+        "session_id": r[9].text(),
+        "consent_version": r[10].int(),
+        "collected_at": r[11].s(),
+        "received_at": r[12].s(),
+        "source": r[13].s(),
+        "verified": r[14].int().unwrap_or(0) != 0,
+        "legacy_ids": r[15].text(),
+        "deleted_at": r[16].text(),
+    })
+}
+
+// ── Pure logic: keys, validation, inference, conversion, diff, CSV ──────────
+
+/// Storage keys: ^[a-z][a-z0-9_]{0,62}$
+pub fn valid_key(key: &str) -> bool {
+    let mut chars = key.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+        && key.len() <= 63
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+pub fn sanitize_key(label: &str) -> String {
+    let mut out = String::new();
+    let mut last_us = false;
+    for c in label.trim().chars().flat_map(char::to_lowercase) {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+            last_us = false;
+        } else if !last_us && !out.is_empty() {
+            out.push('_');
+            last_us = true;
+        }
+    }
+    let mut out = out.trim_end_matches('_').to_string();
+    if out.is_empty() || !out.starts_with(|c: char| c.is_ascii_lowercase()) {
+        out = format!("f_{out}");
+    }
+    out.truncate(56);
+    out.trim_end_matches('_').to_string()
+}
+
+pub fn unique_key(base: &str, taken: &[String]) -> String {
+    let base = if valid_key(base) { base.to_string() } else { sanitize_key(base) };
+    if !taken.iter().any(|k| k == &base) {
+        return base;
+    }
+    (2..10_000).map(|n| format!("{base}_{n}")).find(|k| !taken.iter().any(|t| t == k)).unwrap_or_else(|| format!("f_{}", Uuid::new_v4().simple()))
+}
+
+fn clean_label(label: &str) -> Result<String, String> {
+    let label = label.trim();
+    if label.is_empty() || label.len() > MAX_LABEL_LEN || label.chars().any(char::is_control) {
+        return Err(format!("Field label must be 1-{MAX_LABEL_LEN} printable characters"));
+    }
+    Ok(label.to_string())
+}
+
+/// Normalise a field definition coming from the admin UI.
+pub fn clean_field_config(field_type: &str, config: &Value) -> Result<Value, String> {
+    if !FIELD_TYPES.contains(&field_type) {
+        return Err(format!("Unknown field type '{field_type}'"));
+    }
+    let mut out = Map::new();
+    if let Some(obj) = config.as_object() {
+        if matches!(field_type, "select" | "multiselect") {
+            let mut options: Vec<String> = Vec::new();
+            for item in obj.get("options").and_then(Value::as_array).cloned().unwrap_or_default() {
+                let Some(s) = item.as_str() else { continue };
+                let s = s.trim();
+                if s.is_empty() || s.len() > MAX_OPTION_LEN || s.chars().any(char::is_control) || options.iter().any(|o| o == s) {
+                    continue;
+                }
+                options.push(s.to_string());
+            }
+            if options.len() > MAX_OPTIONS {
+                return Err(format!("At most {MAX_OPTIONS} options"));
+            }
+            out.insert("options".into(), json!(options));
+        }
+        for key in ["min", "max"] {
+            if matches!(field_type, "integer" | "number") {
+                if let Some(n) = obj.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()) {
+                    out.insert(key.into(), json!(n));
+                }
+            }
+        }
+        if matches!(field_type, "text" | "long_text") {
+            if let Some(n) = obj.get("max_len").and_then(Value::as_u64) {
+                let hard = if field_type == "long_text" { MAX_LONG_TEXT_LEN } else { MAX_TEXT_LEN } as u64;
+                out.insert("max_len".into(), json!(n.clamp(1, hard)));
+            }
+        }
+    }
+    Ok(Value::Object(out))
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq)]
+pub struct FieldError {
+    pub key: String,
+    pub label: String,
+    pub message: String,
+}
+
+fn is_blank(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(a) => a.is_empty(),
+        _ => false,
+    }
+}
+
+fn as_text(value: &Value) -> Option<String> {
+    match value {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Validate and normalise one value. `Ok(Value::Null)` means "empty".
+pub fn validate_value(field: &FieldSpec, value: &Value) -> Result<Value, String> {
+    if is_blank(value) {
+        return Ok(Value::Null);
+    }
+    match field.field_type.as_str() {
+        "text" | "long_text" => {
+            let s = as_text(value).ok_or("Expected text")?;
+            let s = if field.field_type == "text" { s.trim().to_string() } else { s.trim_end().to_string() };
+            let allow_newlines = field.field_type == "long_text";
+            if s.chars().any(|c| c.is_control() && !(allow_newlines && (c == '\n' || c == '\t' || c == '\r'))) {
+                return Err("Contains control characters".into());
+            }
+            if s.chars().count() > field.max_len() {
+                return Err(format!("At most {} characters", field.max_len()));
+            }
+            Ok(json!(s))
+        }
+        "integer" => {
+            let n = match value {
+                Value::Number(n) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && f.abs() < 9.0e15).map(|f| f as i64)),
+                Value::String(s) => s.trim().parse::<i64>().ok(),
+                _ => None,
+            }
+            .ok_or("Expected a whole number")?;
+            check_range(field, n as f64)?;
+            Ok(json!(n))
+        }
+        "number" => {
+            let n = match value {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            }
+            .filter(|f| f.is_finite())
+            .ok_or("Expected a number")?;
+            check_range(field, n)?;
+            Ok(json!(n))
+        }
+        "bool" => match value {
+            Value::Bool(b) => Ok(json!(b)),
+            Value::Number(n) if n.as_i64() == Some(0) || n.as_i64() == Some(1) => Ok(json!(n.as_i64() == Some(1))),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "true" | "yes" | "y" | "1" | "on" | "checked" => Ok(json!(true)),
+                "false" | "no" | "n" | "0" | "off" => Ok(json!(false)),
+                _ => Err("Expected yes or no".into()),
+            },
+            _ => Err("Expected yes or no".into()),
+        },
+        "date" => {
+            let s = as_text(value).ok_or("Expected a date")?;
+            let s = s.trim();
+            let d = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d")
+                .or_else(|_| chrono::DateTime::parse_from_rfc3339(s).map(|d| d.date_naive()))
+                .map_err(|_| "Expected a date (YYYY-MM-DD)".to_string())?;
+            Ok(json!(d.format("%Y-%m-%d").to_string()))
+        }
+        "datetime" => {
+            let s = as_text(value).ok_or("Expected a date and time")?;
+            let d = chrono::DateTime::parse_from_rfc3339(s.trim()).map_err(|_| "Expected a date and time".to_string())?;
+            Ok(json!(d.with_timezone(&Utc).to_rfc3339()))
+        }
+        "email" => {
+            let s = as_text(value).ok_or("Expected an email address")?.trim().to_string();
+            let ok = s.len() <= 254
+                && !s.chars().any(|c| c.is_whitespace() || c.is_control())
+                && s.matches('@').count() == 1
+                && {
+                    let (local, domain) = s.split_once('@').unwrap_or(("", ""));
+                    !local.is_empty() && domain.contains('.') && !domain.starts_with('.') && !domain.ends_with('.')
+                };
+            if !ok {
+                return Err("Expected an email address".into());
+            }
+            Ok(json!(s))
+        }
+        "phone" => {
+            let s = as_text(value).ok_or("Expected a phone number")?.trim().to_string();
+            let digits = s.chars().filter(char::is_ascii_digit).count();
+            if !(5..=20).contains(&digits) || !s.chars().all(|c| c.is_ascii_digit() || " +-().".contains(c)) {
+                return Err("Expected a phone number".into());
+            }
+            Ok(json!(s))
+        }
+        "select" => {
+            let s = as_text(value).ok_or("Expected one option")?.trim().to_string();
+            let options = field.options();
+            if !options.is_empty() && !options.iter().any(|o| o == &s) {
+                return Err("Not one of the options".into());
+            }
+            if s.len() > MAX_OPTION_LEN * 4 || s.chars().any(char::is_control) {
+                return Err("Option is too long".into());
+            }
+            Ok(json!(s))
+        }
+        "multiselect" => {
+            let items: Vec<String> = match value {
+                Value::Array(a) => a.iter().map(|v| as_text(v).ok_or("Expected a list of options")).collect::<Result<_, _>>()?,
+                Value::String(s) => s.split(['\n', ';']).map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect(),
+                _ => return Err("Expected a list of options".into()),
+            };
+            let options = field.options();
+            let mut out: Vec<String> = Vec::new();
+            for item in items {
+                let item = item.trim().to_string();
+                if item.is_empty() || out.contains(&item) {
+                    continue;
+                }
+                if !options.is_empty() && !options.contains(&item) {
+                    return Err(format!("'{item}' is not one of the options"));
+                }
+                if item.len() > MAX_OPTION_LEN * 4 || item.chars().any(char::is_control) {
+                    return Err("Option is too long".into());
+                }
+                out.push(item);
+            }
+            if out.len() > MAX_OPTIONS {
+                return Err("Too many options selected".into());
+            }
+            if out.is_empty() {
+                return Ok(Value::Null);
+            }
+            Ok(json!(out))
+        }
+        other => Err(format!("Unknown field type {other}")),
+    }
+}
+
+fn check_range(field: &FieldSpec, n: f64) -> Result<(), String> {
+    if let Some(min) = field.config.get("min").and_then(Value::as_f64) {
+        if n < min {
+            return Err(format!("Must be at least {min}"));
+        }
+    }
+    if let Some(max) = field.config.get("max").and_then(Value::as_f64) {
+        if n > max {
+            return Err(format!("Must be at most {max}"));
+        }
+    }
+    Ok(())
+}
+
+fn clean_extra_key(key: &str) -> Option<String> {
+    let key = key.trim();
+    if key.is_empty() || key.len() > 64 || key.chars().any(char::is_control) {
+        return None;
+    }
+    Some(key.to_string())
+}
+
+/// Validate a submitted record against the fields of a schema version.
+/// Returns the clean values (by field key) and the unmatched extras.
+pub fn validate_record(fields: &[FieldSpec], values: &Map<String, Value>) -> Result<(Map<String, Value>, Map<String, Value>), Vec<FieldError>> {
+    let mut clean = Map::new();
+    let mut errors = Vec::new();
+    for field in fields.iter().filter(|f| f.visible()) {
+        let raw = values.get(&field.key).cloned().unwrap_or(Value::Null);
+        let raw = if is_blank(&raw) { field.default.clone().unwrap_or(Value::Null) } else { raw };
+        match validate_value(field, &raw) {
+            Ok(Value::Null) if field.required => errors.push(FieldError { key: field.key.clone(), label: field.label.clone(), message: "Required".into() }),
+            Ok(Value::Null) => {}
+            // A required yes/no field is a consent or confirmation box: it must be ticked.
+            Ok(Value::Bool(false)) if field.required && field.field_type == "bool" => errors.push(FieldError { key: field.key.clone(), label: field.label.clone(), message: "Must be checked".into() }),
+            Ok(v) => {
+                clean.insert(field.key.clone(), v);
+            }
+            Err(message) => errors.push(FieldError { key: field.key.clone(), label: field.label.clone(), message }),
+        }
+    }
+    let mut extras = Map::new();
+    for (key, value) in values {
+        if fields.iter().any(|f| f.visible() && &f.key == key) || is_blank(value) {
+            continue;
+        }
+        let Some(key) = clean_extra_key(key) else { continue };
+        if extras.len() >= MAX_EXTRAS {
+            break;
+        }
+        let size = serde_json::to_string(value).map(|s| s.len()).unwrap_or(usize::MAX);
+        if size > MAX_EXTRA_VALUE_BYTES {
+            errors.push(FieldError { key: key.clone(), label: key.clone(), message: "Value is too large".into() });
+            continue;
+        }
+        extras.insert(key, value.clone());
+    }
+    if errors.is_empty() { Ok((clean, extras)) } else { Err(errors) }
+}
+
+/// Infer a field type from sample values (for "New data" and legacy fields).
+pub fn infer_type(samples: &[Value]) -> (String, Value) {
+    let present: Vec<&Value> = samples.iter().filter(|v| !is_blank(v)).collect();
+    if present.is_empty() {
+        return ("text".into(), json!({}));
+    }
+    let all = |pred: &dyn Fn(&Value) -> bool| present.iter().all(|v| pred(v));
+    let probe = |t: &str| FieldSpec { id: String::new(), key: String::new(), label: String::new(), field_type: t.into(), required: false, unique: false, default: None, config: json!({}), pii: false, position: 0, added_in_version: 1, hidden_in_version: None };
+    if all(&|v| v.is_boolean()) {
+        return ("bool".into(), json!({}));
+    }
+    if all(&|v| v.is_array()) {
+        let mut options: Vec<String> = Vec::new();
+        for v in &present {
+            for item in v.as_array().into_iter().flatten().filter_map(as_text) {
+                if !options.contains(&item) && options.len() < MAX_OPTIONS {
+                    options.push(item);
+                }
+            }
+        }
+        return ("multiselect".into(), json!({ "options": options }));
+    }
+    for t in ["integer", "number", "date", "datetime", "email"] {
+        if all(&|v| validate_value(&probe(t), v).is_ok() && !v.is_boolean()) {
+            if t == "date" && !all(&|v| v.as_str().is_some_and(|s| s.trim().len() == 10)) {
+                continue;
+            }
+            return (t.into(), json!({}));
+        }
+    }
+    if all(&|v| v.as_str().is_some_and(|s| s.chars().filter(char::is_ascii_digit).count() >= 7) && validate_value(&probe("phone"), v).is_ok()) {
+        return ("phone".into(), json!({}));
+    }
+    let texts: Vec<String> = present.iter().filter_map(|v| as_text(v)).collect();
+    if texts.iter().any(|s| s.contains('\n') || s.chars().count() > 200) {
+        return ("long_text".into(), json!({}));
+    }
+    let mut distinct: Vec<String> = Vec::new();
+    for s in &texts {
+        if !distinct.contains(s) {
+            distinct.push(s.clone());
+        }
+    }
+    if distinct.len() <= 12 && texts.len() >= distinct.len() * 2 && distinct.iter().all(|s| s.len() <= MAX_OPTION_LEN) {
+        return ("select".into(), json!({ "options": distinct }));
+    }
+    ("text".into(), json!({}))
+}
+
+/// Convert a stored value to a new field type (used by the type-change preview).
+pub fn convert_value(value: &Value, target: &FieldSpec) -> Result<Value, String> {
+    if is_blank(value) {
+        return Ok(Value::Null);
+    }
+    let coerced = match (target.field_type.as_str(), value) {
+        ("text" | "long_text", Value::Array(items)) => json!(items.iter().filter_map(as_text).collect::<Vec<_>>().join("; ")),
+        ("text" | "long_text", Value::Bool(b)) => json!(if *b { "Yes" } else { "No" }),
+        ("multiselect", Value::String(s)) => json!(s.split(['\n', ';', ',']).map(str::trim).filter(|p| !p.is_empty()).collect::<Vec<_>>()),
+        _ => value.clone(),
+    };
+    validate_value(target, &coerced)
+}
+
+/// Field-level diff between two schema versions.
+pub fn diff_fields(old: &[FieldSpec], new: &[FieldSpec]) -> Vec<Value> {
+    let mut changes = Vec::new();
+    for field in new {
+        match old.iter().find(|f| f.id == field.id) {
+            None => changes.push(json!({"op": "add", "field_id": field.id, "key": field.key, "label": field.label, "type": field.field_type})),
+            Some(prev) => {
+                if prev.visible() && !field.visible() {
+                    changes.push(json!({"op": "hide", "field_id": field.id, "label": field.label}));
+                }
+                if !prev.visible() && field.visible() {
+                    changes.push(json!({"op": "restore", "field_id": field.id, "label": field.label}));
+                }
+                if prev.label != field.label {
+                    changes.push(json!({"op": "rename", "field_id": field.id, "from": prev.label, "to": field.label}));
+                }
+                let mut settings = Vec::new();
+                if prev.required != field.required { settings.push("required"); }
+                if prev.unique != field.unique { settings.push("unique"); }
+                if prev.pii != field.pii { settings.push("pii"); }
+                if prev.default != field.default { settings.push("default"); }
+                if prev.config != field.config { settings.push("validation"); }
+                if prev.position != field.position { settings.push("position"); }
+                if !settings.is_empty() {
+                    changes.push(json!({"op": "config", "field_id": field.id, "label": field.label, "settings": settings}));
+                }
+            }
+        }
+    }
+    for field in old {
+        if !new.iter().any(|f| f.id == field.id) {
+            changes.push(json!({"op": "remove", "field_id": field.id, "label": field.label}));
+        }
+    }
+    changes
+}
+
+/// CSV cell that a spreadsheet will not run as a formula.
+pub fn csv_cell(raw: &str) -> String {
+    let guarded = if raw.starts_with(['=', '+', '-', '@', '\t', '\r']) { format!("'{raw}") } else { raw.to_string() };
+    if guarded.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", guarded.replace('"', "\"\""))
+    } else {
+        guarded
+    }
+}
+
+/// Display text of a stored value for CSV export.
+pub fn value_to_cell(value: Option<&Value>) -> String {
+    match value {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::Number(n)) => n.to_string(),
+        Some(Value::Bool(b)) => (if *b { "Yes" } else { "No" }).to_string(),
+        Some(Value::String(s)) => csv_cell(s),
+        Some(Value::Array(items)) => csv_cell(&items.iter().filter_map(as_text).collect::<Vec<_>>().join("; ")),
+        Some(other) => csv_cell(&other.to_string()),
+    }
+}
+
+fn unique_hash(value: &Value) -> String {
+    let text = match value {
+        Value::String(s) => s.trim().to_lowercase(),
+        other => other.to_string(),
+    };
+    let digest = Sha256::digest(text.as_bytes());
+    digest.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn valid_record_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok() && id.len() == 36
+}
+
+// ── Templates ───────────────────────────────────────────────────────────────
+
+pub fn templates() -> Value {
+    json!([
+        {"id": "visitor-sign-in", "name": "Visitor sign-in", "description": "Front-desk visitor log with host and consent.", "pii_level": "personal", "fields": [
+            {"label": "Full name", "type": "text", "required": true, "pii": true},
+            {"label": "Company", "type": "text"},
+            {"label": "Email", "type": "email", "pii": true},
+            {"label": "Phone", "type": "phone", "pii": true},
+            {"label": "Visiting", "type": "text", "required": true},
+            {"label": "Purpose", "type": "select", "config": {"options": ["Meeting", "Delivery", "Interview", "Maintenance", "Other"]}},
+            {"label": "I agree to the visitor policy", "type": "bool", "required": true}
+        ]},
+        {"id": "contact", "name": "Contact request", "description": "Collect a name, contact details and a message.", "pii_level": "personal", "fields": [
+            {"label": "Name", "type": "text", "required": true, "pii": true},
+            {"label": "Email", "type": "email", "required": true, "pii": true},
+            {"label": "Phone", "type": "phone", "pii": true},
+            {"label": "Topic", "type": "select", "config": {"options": ["Sales", "Support", "Partnership", "Other"]}},
+            {"label": "Message", "type": "long_text", "required": true},
+            {"label": "OK to contact me", "type": "bool"}
+        ]},
+        {"id": "survey", "name": "Quick survey", "description": "Satisfaction rating, highlights and comments.", "pii_level": "none", "fields": [
+            {"label": "How satisfied are you?", "type": "select", "required": true, "config": {"options": ["Very satisfied", "Satisfied", "Neutral", "Dissatisfied", "Very dissatisfied"]}},
+            {"label": "What did you like?", "type": "multiselect", "config": {"options": ["Staff", "Speed", "Price", "Quality", "Location"]}},
+            {"label": "Would you recommend us?", "type": "bool"},
+            {"label": "Comments", "type": "long_text"}
+        ]},
+        {"id": "event-check-in", "name": "Event check-in", "description": "Attendee check-in with ticket number and session.", "pii_level": "personal", "fields": [
+            {"label": "Ticket number", "type": "text", "required": true, "unique": true},
+            {"label": "Attendee name", "type": "text", "required": true, "pii": true},
+            {"label": "Email", "type": "email", "pii": true},
+            {"label": "Session", "type": "select", "config": {"options": ["Morning", "Afternoon", "Evening"]}},
+            {"label": "Guests", "type": "integer", "config": {"min": 0, "max": 10}}
+        ]}
+    ])
+}
+
+// ── Repository operations ───────────────────────────────────────────────────
+
+fn now() -> String { Utc::now().to_rfc3339() }
+
+pub(crate) async fn load_table(repo: &ClientRepository, id: &str) -> Result<Option<TableRow>, String> {
+    let rows = q(repo, &format!("SELECT {TABLE_COLUMNS} FROM data_tables WHERE id = ?1"), &[DVal::t(id)]).await?;
+    Ok(rows.first().map(|r| table_from_row(r)))
+}
+
+pub(crate) async fn load_fields(repo: &ClientRepository, table_id: &str) -> Result<Vec<FieldSpec>, String> {
+    let rows = q(repo, &format!("SELECT {FIELD_COLUMNS} FROM data_fields WHERE table_id = ?1 ORDER BY position, field_key"), &[DVal::t(table_id)]).await?;
+    Ok(rows.iter().map(|r| field_from_row(r)).collect())
+}
+
+pub(crate) async fn version_fields(repo: &ClientRepository, table_id: &str, version: i64) -> Result<Option<Vec<FieldSpec>>, String> {
+    let rows = q(repo, "SELECT fields_json FROM data_table_versions WHERE table_id = ?1 AND version = ?2", &[DVal::t(table_id), DVal::i(version)]).await?;
+    Ok(rows.first().and_then(|r| r[0].text()).and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+fn audit_stmt(actor: Option<&str>, action: &str, table_id: Option<&str>, target: Option<&str>, detail: &Value) -> DStmt {
+    st(
+        "INSERT INTO data_audit (id, at, actor, action, table_id, target, detail_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        vec![DVal::t(Uuid::new_v4().to_string()), DVal::t(now()), DVal::ot(actor), DVal::t(action), DVal::ot(table_id), DVal::ot(target), DVal::t(detail.to_string())],
+    )
+}
+
+fn field_insert_stmt(table_id: &str, f: &FieldSpec) -> DStmt {
+    st(
+        "INSERT INTO data_fields (id, table_id, field_key, label, field_type, required, is_unique, default_json, config_json, pii, position, added_in_version, hidden_in_version) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+        vec![
+            DVal::t(&f.id), DVal::t(table_id), DVal::t(&f.key), DVal::t(&f.label), DVal::t(&f.field_type),
+            DVal::i(f.required as i64), DVal::i(f.unique as i64), DVal::ot(f.default.as_ref().map(|d| d.to_string()).as_deref()),
+            DVal::t(f.config.to_string()), DVal::i(f.pii as i64), DVal::i(f.position), DVal::i(f.added_in_version), DVal::oi(f.hidden_in_version),
+        ],
+    )
+}
+
+/// A field definition submitted by the admin UI or a template.
+#[derive(Clone, Debug, Deserialize, Default)]
+pub struct FieldInput {
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default, rename = "type")]
+    pub field_type: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub required: Option<bool>,
+    #[serde(default)]
+    pub unique: Option<bool>,
+    #[serde(default)]
+    pub default: Option<Value>,
+    #[serde(default)]
+    pub config: Option<Value>,
+    #[serde(default)]
+    pub pii: Option<bool>,
+    #[serde(default)]
+    pub position: Option<i64>,
+}
+
+pub fn build_field(input: &FieldInput, taken: &[String], version: i64, position: i64) -> Result<FieldSpec, String> {
+    let label = clean_label(input.label.as_deref().unwrap_or(""))?;
+    let field_type = input.field_type.clone().unwrap_or_else(|| "text".into());
+    let config = clean_field_config(&field_type, input.config.as_ref().unwrap_or(&json!({})))?;
+    let key = unique_key(&input.key.clone().map(|k| sanitize_key(&k)).unwrap_or_else(|| sanitize_key(&label)), taken);
+    let mut field = FieldSpec {
+        id: Uuid::new_v4().to_string(),
+        key,
+        label,
+        field_type,
+        required: input.required.unwrap_or(false),
+        unique: input.unique.unwrap_or(false),
+        default: None,
+        config,
+        pii: input.pii.unwrap_or(false),
+        position,
+        added_in_version: version,
+        hidden_in_version: None,
+    };
+    if let Some(default) = input.default.as_ref().filter(|d| !is_blank(d)) {
+        field.default = Some(validate_value(&field, default).map_err(|e| format!("Default for '{}': {e}", field.label))?);
+    }
+    Ok(field)
+}
+
+#[derive(Debug)]
+pub enum OpError {
+    NotFound(String),
+    Invalid(String),
+    Conflict(String),
+    Internal(String),
+}
+
+impl std::fmt::Display for OpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            OpError::NotFound(m) | OpError::Invalid(m) | OpError::Conflict(m) | OpError::Internal(m) => f.write_str(m),
+        }
+    }
+}
+
+impl From<String> for OpError {
+    fn from(value: String) -> Self { OpError::Internal(value) }
+}
+
+impl IntoResponse for OpError {
+    fn into_response(self) -> Response {
+        let (code, msg) = match self {
+            OpError::NotFound(m) => (StatusCode::NOT_FOUND, m),
+            OpError::Invalid(m) => (StatusCode::BAD_REQUEST, m),
+            OpError::Conflict(m) => (StatusCode::CONFLICT, m),
+            OpError::Internal(m) => {
+                log::error!("interactive data: {m}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
+            }
+        };
+        (code, Json(json!({ "error": msg }))).into_response()
+    }
+}
+
+fn tx_err(error: TxError, what: &str) -> OpError {
+    match error {
+        TxError::Expectation(_) => OpError::Conflict(format!("{what} changed meanwhile; reload and try again")),
+        TxError::Other(m) => OpError::Internal(m),
+    }
+}
+
+async fn slug_for(repo: &ClientRepository, name: &str) -> Result<String, String> {
+    let base = sanitize_key(name).replace('_', "-");
+    let rows = q(repo, "SELECT slug FROM data_tables", &[]).await?;
+    let taken: Vec<String> = rows.iter().map(|r| r[0].s()).collect();
+    Ok(unique_key(&base.replace('-', "_"), &taken.iter().map(|s| s.replace('-', "_")).collect::<Vec<_>>()).replace('_', "-"))
+}
+
+pub(crate) struct NewTable<'a> {
+    pub name: &'a str,
+    pub description: Option<&'a str>,
+    pub fields: Vec<FieldInput>,
+    pub source: &'a str,
+    pub template_id: Option<&'a str>,
+    pub pii_level: Option<&'a str>,
+    pub slug: Option<String>,
+    pub id: Option<String>,
+}
+
+pub(crate) async fn create_table(repo: &ClientRepository, spec: NewTable<'_>, actor: Option<&str>) -> Result<(TableRow, Vec<FieldSpec>), OpError> {
+    let name = spec.name.trim();
+    if name.is_empty() || name.len() > 120 || name.chars().any(char::is_control) {
+        return Err(OpError::Invalid("Table name must be 1-120 printable characters".into()));
+    }
+    if spec.fields.len() > MAX_FIELDS {
+        return Err(OpError::Invalid(format!("At most {MAX_FIELDS} fields")));
+    }
+    let mut fields: Vec<FieldSpec> = Vec::new();
+    for (index, input) in spec.fields.iter().enumerate() {
+        let taken: Vec<String> = fields.iter().map(|f| f.key.clone()).collect();
+        fields.push(build_field(input, &taken, 1, index as i64).map_err(OpError::Invalid)?);
+    }
+    let id = spec.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+    let slug = match spec.slug.clone() {
+        Some(s) => s,
+        None => slug_for(repo, name).await?,
+    };
+    let at = now();
+    let pii_level = spec.pii_level.unwrap_or(if fields.iter().any(|f| f.pii) { "personal" } else { "none" });
+    let mut statements = vec![st(
+        "INSERT INTO data_tables (id, slug, name, description, schema_version, retention_days, pii_level, consent_text, consent_version, source, template_id, addon_id, archived_at, created_at, updated_at, created_by) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, NULL, 0, ?7, ?8, NULL, NULL, ?9, ?9, ?10)",
+        vec![DVal::t(&id), DVal::t(&slug), DVal::t(name), DVal::ot(spec.description), DVal::oi(DEFAULT_RETENTION_DAYS), DVal::t(pii_level), DVal::t(spec.source), DVal::ot(spec.template_id), DVal::t(&at), DVal::ot(actor)],
+    )];
+    for f in &fields {
+        statements.push(field_insert_stmt(&id, f));
+    }
+    let changes: Vec<Value> = fields.iter().map(|f| json!({"op": "add", "field_id": f.id, "key": f.key, "label": f.label, "type": f.field_type})).collect();
+    statements.push(st(
+        "INSERT INTO data_table_versions (table_id, version, fields_json, change_json, created_at, created_by) VALUES (?1, 1, ?2, ?3, ?4, ?5)",
+        vec![DVal::t(&id), DVal::t(serde_json::to_string(&fields).unwrap_or_default()), DVal::t(json!(changes).to_string()), DVal::t(&at), DVal::ot(actor)],
+    ));
+    statements.push(audit_stmt(actor, "table.create", Some(&id), Some(name), &json!({"source": spec.source, "template": spec.template_id, "fields": fields.len()})));
+    tx(repo, &statements).await.map_err(|e| tx_err(e, "Table"))?;
+    let table = load_table(repo, &id).await?.ok_or_else(|| OpError::Internal("table vanished".into()))?;
+    Ok((table, fields))
+}
+
+/// Write a new schema version (full field list) atomically, guarded by the
+/// version the caller read (optimistic lock).
+pub(crate) async fn commit_schema(repo: &ClientRepository, table: &TableRow, old: &[FieldSpec], new_fields: Vec<FieldSpec>, action: &str, actor: Option<&str>, extra: Vec<DStmt>) -> Result<i64, OpError> {
+    let changes = diff_fields(old, &new_fields);
+    if changes.is_empty() && extra.is_empty() {
+        return Ok(table.schema_version);
+    }
+    let version = table.schema_version + 1;
+    let at = now();
+    let mut statements = vec![st_expect(
+        "UPDATE data_tables SET schema_version = ?1, updated_at = ?2 WHERE id = ?3 AND schema_version = ?4",
+        vec![DVal::i(version), DVal::t(&at), DVal::t(&table.id), DVal::i(table.schema_version)],
+    )];
+    statements.push(st("DELETE FROM data_fields WHERE table_id = ?1", vec![DVal::t(&table.id)]));
+    for f in &new_fields {
+        statements.push(field_insert_stmt(&table.id, f));
+    }
+    statements.push(st(
+        "INSERT INTO data_table_versions (table_id, version, fields_json, change_json, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        vec![DVal::t(&table.id), DVal::i(version), DVal::t(serde_json::to_string(&new_fields).unwrap_or_default()), DVal::t(json!(changes).to_string()), DVal::t(&at), DVal::ot(actor)],
+    ));
+    statements.extend(extra);
+    statements.push(audit_stmt(actor, action, Some(&table.id), None, &json!({"version": version, "changes": changes})));
+    tx(repo, &statements).await.map_err(|e| tx_err(e, "Table schema"))?;
+    Ok(version)
+}
+
+// ── Layout binding, publish pin, used-by ────────────────────────────────────
+
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct LayoutBinding {
+    #[serde(default)]
+    pub table_id: Option<String>,
+    #[serde(default)]
+    pub thank_you_message: Option<String>,
+    #[serde(default)]
+    pub thank_you_seconds: Option<i64>,
+    #[serde(default)]
+    pub idle_seconds: Option<i64>,
+    #[serde(default)]
+    pub consent_text: Option<String>,
+}
+
+impl LayoutBinding {
+    fn clean(mut self) -> Result<Self, String> {
+        for text in [&mut self.thank_you_message, &mut self.consent_text] {
+            if let Some(t) = text.as_ref() {
+                let t = t.trim().to_string();
+                if t.len() > 500 || t.chars().any(|c| c.is_control() && c != '\n') {
+                    return Err("Message is too long or contains control characters".into());
+                }
+                *text = if t.is_empty() { None } else { Some(t) };
+            }
+        }
+        self.thank_you_seconds = self.thank_you_seconds.map(|s| s.clamp(1, 60));
+        self.idle_seconds = self.idle_seconds.map(|s| s.clamp(0, 3600));
+        Ok(self)
+    }
+}
+
+pub(crate) async fn get_binding(repo: &ClientRepository, layout_id: &str) -> Result<Option<LayoutBinding>, String> {
+    let rows = q(repo, "SELECT binding_json FROM layout_data_bindings WHERE layout_id = ?1", &[DVal::t(layout_id)]).await?;
+    Ok(rows.first().and_then(|r| r[0].text()).and_then(|s| serde_json::from_str(&s).ok()))
+}
+
+pub(crate) async fn set_binding(repo: &ClientRepository, layout_id: &str, binding: &LayoutBinding) -> Result<(), String> {
+    let json = serde_json::to_string(binding).map_err(|e| e.to_string())?;
+    tx(repo, &[
+        st("DELETE FROM layout_data_bindings WHERE layout_id = ?1", vec![DVal::t(layout_id)]),
+        st("INSERT INTO layout_data_bindings (layout_id, binding_json, updated_at) VALUES (?1, ?2, ?3)", vec![DVal::t(layout_id), DVal::t(json), DVal::t(now())]),
+    ])
+    .await
+    .map_err(|e| match e { TxError::Other(m) => m, TxError::Expectation(_) => "binding conflict".into() })?;
+    Ok(())
+}
+
+fn widget_field_id(widget: &crate::models::Widget) -> Option<String> {
+    widget.props.get("data_field_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
+}
+
+fn widget_type_name(widget: &crate::models::Widget) -> String {
+    serde_json::to_value(&widget.widget_type).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+const FORM_WIDGETS: &[&str] = &["textbox", "dropdown", "radio", "checkbox", "checkbox-list"];
+
+/// Rebuild the used-by index for one layout. Called after every layout save.
+pub(crate) async fn sync_layout_bindings(repo: &ClientRepository, layout: &crate::models::Layout) -> Result<(), String> {
+    let binding = get_binding(repo, &layout.id).await?;
+    let mut statements = vec![st("DELETE FROM layout_field_bindings WHERE layout_id = ?1", vec![DVal::t(&layout.id)])];
+    if let Some(table_id) = binding.and_then(|b| b.table_id) {
+        for widget in &layout.widgets {
+            if let Some(field_id) = widget_field_id(widget) {
+                statements.push(st(
+                    "INSERT INTO layout_field_bindings (layout_id, widget_id, table_id, field_id) VALUES (?1, ?2, ?3, ?4)",
+                    vec![DVal::t(&layout.id), DVal::t(&widget.id), DVal::t(&table_id), DVal::t(field_id)],
+                ));
+            }
+        }
+    }
+    tx(repo, &statements).await.map_err(|e| match e { TxError::Other(m) => m, TxError::Expectation(_) => "binding index conflict".into() })?;
+    Ok(())
+}
+
+/// Problems that block publishing, plus warnings shown in the editor.
+pub(crate) async fn binding_report(repo: &ClientRepository, layout: &crate::models::Layout) -> Result<(Vec<String>, Vec<String>, Option<(TableRow, Vec<FieldSpec>, LayoutBinding)>), String> {
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let form_widgets: Vec<&crate::models::Widget> = layout.widgets.iter().filter(|w| FORM_WIDGETS.contains(&widget_type_name(w).as_str())).collect();
+    if !form_widgets.is_empty() && !layout.interactive {
+        warnings.push("This layout has form widgets but is not marked interactive; they will be inert on players.".into());
+    }
+    let Some(binding) = get_binding(repo, &layout.id).await? else { return Ok((errors, warnings, None)) };
+    let Some(table_id) = binding.table_id.clone() else { return Ok((errors, warnings, None)) };
+    let Some(table) = load_table(repo, &table_id).await? else {
+        errors.push("The bound data table no longer exists.".into());
+        return Ok((errors, warnings, None));
+    };
+    if table.archived_at.is_some() {
+        errors.push(format!("The bound table '{}' is archived.", table.name));
+    }
+    let fields = load_fields(repo, &table_id).await?;
+    let mut seen: Vec<String> = Vec::new();
+    for widget in &form_widgets {
+        let label = widget.props.get("label").and_then(Value::as_str).unwrap_or(&widget.id).to_string();
+        match widget_field_id(widget) {
+            None => warnings.push(format!("'{label}' is not bound to a field; its value will arrive under New data.")),
+            Some(fid) => match fields.iter().find(|f| f.id == fid) {
+                None => errors.push(format!("'{label}' is bound to a field that no longer exists.")),
+                Some(f) if !f.visible() => errors.push(format!("'{label}' is bound to the hidden field '{}'. Restore it or bind another field.", f.label)),
+                Some(_) => {
+                    if seen.contains(&fid) {
+                        warnings.push(format!("'{label}' shares its field with another widget."));
+                    }
+                    seen.push(fid);
+                }
+            },
+        }
+    }
+    for f in fields.iter().filter(|f| f.visible() && f.required && f.default.is_none()) {
+        if !seen.contains(&f.id) {
+            errors.push(format!("Required field '{}' has no widget on this layout, so no submission could pass.", f.label));
+        }
+    }
+    if !layout.widgets.iter().any(|w| widget_type_name(w) == "button" && w.props.get("action").and_then(Value::as_str) == Some("submit_page"))
+        && !layout.widgets.iter().any(|w| widget_type_name(w) == "countdown" && w.props.get("expiry_action").and_then(Value::as_str) == Some("submit_page"))
+    {
+        warnings.push("No Submit button on this layout.".into());
+    }
+    Ok((errors, warnings, Some((table, fields, binding))))
+}
+
+/// Embed the pinned schema into a layout about to be published.
+pub(crate) async fn attach_data_capture(repo: &ClientRepository, layout: &mut crate::models::Layout) -> Result<Vec<String>, OpError> {
+    layout.data_capture = None;
+    let (errors, warnings, bound) = binding_report(repo, layout).await?;
+    if !errors.is_empty() {
+        return Err(OpError::Conflict(errors.join(" ")));
+    }
+    if let Some((table, fields, binding)) = bound {
+        layout.interactive = true;
+        let visible: Vec<Value> = fields
+            .iter()
+            .filter(|f| f.visible())
+            .map(|f| json!({"id": f.id, "key": f.key, "label": f.label, "type": f.field_type, "required": f.required, "config": f.config, "default": f.default}))
+            .collect();
+        layout.data_capture = Some(json!({
+            "table_id": table.id,
+            "table_name": table.name,
+            "schema_version": table.schema_version,
+            "fields": visible,
+            "thank_you_message": binding.thank_you_message.unwrap_or_else(|| "Thank you!".into()),
+            "thank_you_seconds": binding.thank_you_seconds.unwrap_or(4),
+            "idle_seconds": binding.idle_seconds.unwrap_or(0),
+            "consent_text": binding.consent_text,
+            "consent_version": table.consent_version,
+        }));
+    }
+    Ok(warnings)
+}
+
+pub(crate) async fn stamp_revision(repo: &ClientRepository, layout: &crate::models::Layout, revision: i64, note: Option<&str>, restored_from: Option<i64>) -> Result<(), String> {
+    let (table_id, version) = layout
+        .data_capture
+        .as_ref()
+        .map(|c| (c.get("table_id").and_then(Value::as_str).map(str::to_string), c.get("schema_version").and_then(Value::as_i64)))
+        .unwrap_or((None, None));
+    x(
+        repo,
+        "UPDATE layout_revisions SET note = ?1, restored_from = ?2, data_table_id = ?3, data_schema_version = ?4 WHERE layout_id = ?5 AND revision = ?6",
+        &[DVal::ot(note), DVal::oi(restored_from), DVal::ot(table_id.as_deref()), DVal::oi(version), DVal::t(&layout.id), DVal::i(revision)],
+    )
+    .await
+    .map(|_| ())
+}
+
+pub(crate) async fn revision_snapshot(repo: &ClientRepository, layout_id: &str, revision: Option<i64>) -> Result<Option<(i64, Value)>, String> {
+    let rows = match revision {
+        Some(r) => q(repo, "SELECT revision, snapshot FROM layout_revisions WHERE layout_id = ?1 AND revision = ?2", &[DVal::t(layout_id), DVal::i(r)]).await?,
+        None => q(repo, "SELECT revision, snapshot FROM layout_revisions WHERE layout_id = ?1 ORDER BY revision DESC LIMIT 1", &[DVal::t(layout_id)]).await?,
+    };
+    Ok(rows.first().and_then(|r| Some((r[0].int()?, serde_json::from_str(&r[1].text()?).ok()?))))
+}
+
+pub(crate) async fn revision_meta(repo: &ClientRepository, layout_id: &str) -> Result<Vec<Value>, String> {
+    let rows = q(repo, "SELECT revision, created_at, published_by, note, restored_from, data_table_id, data_schema_version FROM layout_revisions WHERE layout_id = ?1 ORDER BY revision DESC LIMIT 500", &[DVal::t(layout_id)]).await?;
+    Ok(rows
+        .iter()
+        .map(|r| json!({"revision": r[0].int(), "created_at": r[1].text(), "published_by": r[2].text(), "note": r[3].text(), "restored_from": r[4].int(), "data_table_id": r[5].text(), "data_schema_version": r[6].int()}))
+        .collect())
+}
+
+/// Widget-level diff between two layout snapshots.
+pub fn diff_layouts(old: &Value, new: &Value) -> Value {
+    let widgets = |v: &Value| -> Vec<Value> { v.get("widgets").and_then(Value::as_array).cloned().unwrap_or_default() };
+    let (a, b) = (widgets(old), widgets(new));
+    let id = |w: &Value| w.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+    let label = |w: &Value| {
+        let t = w.get("widget_type").or_else(|| w.get("type")).and_then(Value::as_str).unwrap_or("widget").to_string();
+        w.get("props").and_then(|p| p.get("label").or_else(|| p.get("content"))).and_then(Value::as_str).map(|l| format!("{t} '{l}'")).unwrap_or(t)
+    };
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut changed = Vec::new();
+    for w in &b {
+        match a.iter().find(|o| id(o) == id(w)) {
+            None => added.push(json!({"id": id(w), "label": label(w)})),
+            Some(o) => {
+                let mut what = Vec::new();
+                for k in ["x", "y", "w", "h"] {
+                    let (p, n) = (o.get(k).and_then(Value::as_f64).unwrap_or(0.0), w.get(k).and_then(Value::as_f64).unwrap_or(0.0));
+                    if (p - n).abs() > 0.05 && !what.contains(&"position") {
+                        what.push("position");
+                    }
+                }
+                if o.get("z") != w.get("z") { what.push("layer"); }
+                let (po, pn) = (o.get("props").cloned().unwrap_or(Value::Null), w.get("props").cloned().unwrap_or(Value::Null));
+                if po.get("data_field_id") != pn.get("data_field_id") { what.push("field binding"); }
+                let strip = |p: &Value| { let mut p = p.clone(); if let Some(m) = p.as_object_mut() { m.remove("data_field_id"); } p };
+                if strip(&po) != strip(&pn) { what.push("properties"); }
+                if !what.is_empty() {
+                    changed.push(json!({"id": id(w), "label": label(w), "changes": what}));
+                }
+            }
+        }
+    }
+    for o in &a {
+        if !b.iter().any(|w| id(w) == id(o)) {
+            removed.push(json!({"id": id(o), "label": label(o)}));
+        }
+    }
+    let pin = |v: &Value| v.get("data_capture").map(|c| json!({"table_id": c.get("table_id"), "schema_version": c.get("schema_version")})).unwrap_or(Value::Null);
+    let mut settings = Vec::new();
+    for k in ["name", "interactive", "canvas_orientation", "page_type"] {
+        if old.get(k) != new.get(k) {
+            settings.push(k);
+        }
+    }
+    json!({"added": added, "removed": removed, "changed": changed, "settings": settings, "data_pin": {"from": pin(old), "to": pin(new)}})
+}
+
+// ── Legacy migration (interactive_submissions → Legacy tables) ──────────────
+
+async fn meta_get(repo: &ClientRepository, key: &str) -> Result<Option<String>, String> {
+    Ok(q(repo, "SELECT meta_value FROM data_meta WHERE meta_key = ?1", &[DVal::t(key)]).await?.first().and_then(|r| r[0].text()))
+}
+
+fn meta_set_stmts(key: &str, value: &str) -> Vec<DStmt> {
+    vec![
+        st("DELETE FROM data_meta WHERE meta_key = ?1", vec![DVal::t(key)]),
+        st("INSERT INTO data_meta (meta_key, meta_value) VALUES (?1, ?2)", vec![DVal::t(key), DVal::t(value)]),
+    ]
+}
+
+#[derive(Clone, Debug)]
+pub struct LegacyRow {
+    pub id: i64,
+    pub client_id: String,
+    pub client_address: Option<String>,
+    pub layout_id: Option<String>,
+    pub layout_name: Option<String>,
+    pub widget_id: String,
+    pub widget_type: String,
+    pub widget_label: Option<String>,
+    pub field_key: Option<String>,
+    pub link_id: Option<String>,
+    pub payload: Value,
+    pub collected_at: String,
+    pub received_at: String,
+}
+
+/// One logical submission = rows with equal (client, layout, link_id) when the
+/// player sent a link id, else equal (client, layout, collected_at): the old
+/// player stamped every widget of one form with the same time.
+pub fn group_legacy(rows: &[LegacyRow]) -> Vec<Vec<LegacyRow>> {
+    fn group_key(r: &LegacyRow) -> (&String, &Option<String>, &str) {
+        (&r.client_id, &r.layout_id, r.link_id.as_deref().unwrap_or(&r.collected_at))
+    }
+    let mut groups: Vec<Vec<LegacyRow>> = Vec::new();
+    for row in rows {
+        let key = group_key(row);
+        match groups.iter_mut().find(|g| group_key(&g[0]) == key) {
+            Some(g) => g.push(row.clone()),
+            None => groups.push(vec![row.clone()]),
+        }
+    }
+    groups
+}
+
+pub fn legacy_field_key(row: &LegacyRow) -> String {
+    match row.field_key.as_deref().map(sanitize_key) {
+        Some(k) if valid_key(&k) => k,
+        _ => {
+            let k = sanitize_key(&format!("w_{}", row.widget_id));
+            if valid_key(&k) { k } else { "w_unknown".into() }
+        }
+    }
+}
+
+fn legacy_field_type(widget_type: &str) -> &'static str {
+    match widget_type {
+        "checkbox" => "bool",
+        "checkbox-list" => "multiselect",
+        "dropdown" | "radio" | "textbox" => "text",
+        _ => "long_text",
+    }
+}
+
+fn legacy_value(row: &LegacyRow) -> Value {
+    match (&row.payload, row.widget_type.as_str()) {
+        (Value::Object(_), _) => json!(row.payload.to_string()),
+        (v, _) => v.clone(),
+    }
+}
+
+/// Store the field name / link id the player sent on a legacy row.
+pub(crate) async fn set_legacy_field_meta(repo: &ClientRepository, id: i64, field_key: Option<&str>, link_id: Option<&str>) -> Result<(), OpError> {
+    x(
+        repo,
+        "UPDATE interactive_submissions SET field_key = ?1, link_id = ?2 WHERE id = ?3",
+        &[DVal::Text(field_key.map(str::to_string)), DVal::Text(link_id.map(str::to_string)), DVal::i(id)],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Copy new rows from `interactive_submissions` into per-layout Legacy tables.
+/// Idempotent (record ids derive from the first legacy id; a watermark skips
+/// rows already copied). The old table is never modified.
+pub(crate) async fn sync_legacy(repo: &ClientRepository) -> Result<Value, OpError> {
+    let mut copied_rows = 0usize;
+    let mut created_records = 0usize;
+    loop {
+        let watermark: i64 = meta_get(repo, "legacy_watermark").await?.and_then(|v| v.parse().ok()).unwrap_or(0);
+        let settle = (Utc::now() - chrono::Duration::seconds(LEGACY_SETTLE_SECONDS)).to_rfc3339();
+        let rows = q(
+            repo,
+            "SELECT id, client_id, client_address, interactive_layout_id, interactive_layout_name, widget_id, widget_type, widget_label, field_key, payload_json, collected_at, received_at, link_id FROM interactive_submissions WHERE id > ?1 AND received_at < ?2 ORDER BY id LIMIT ?3",
+            &[DVal::i(watermark), DVal::t(&settle), DVal::i(LEGACY_BATCH)],
+        )
+        .await?;
+        if rows.is_empty() {
+            break;
+        }
+        let full = rows.len() as i64 == LEGACY_BATCH;
+        let mut legacy: Vec<LegacyRow> = rows
+            .iter()
+            .map(|r| LegacyRow {
+                id: r[0].int().unwrap_or(0),
+                client_id: r[1].s(),
+                client_address: r[2].text(),
+                layout_id: r[3].text().filter(|s| !s.is_empty()),
+                layout_name: r[4].text(),
+                widget_id: r[5].s(),
+                widget_type: r[6].s(),
+                widget_label: r[7].text(),
+                field_key: r[8].text(),
+                payload: r[9].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null),
+                collected_at: r[10].s(),
+                received_at: r[11].s(),
+                link_id: r[12].text().filter(|s| !s.is_empty()),
+            })
+            .collect();
+        if full {
+            // Keep the last form together with its rows in the next batch.
+            let last = legacy.last().map(|r| r.collected_at.clone()).unwrap_or_default();
+            let trimmed: Vec<LegacyRow> = legacy.iter().filter(|r| r.collected_at != last).cloned().collect();
+            if !trimmed.is_empty() {
+                legacy = trimmed;
+            }
+        }
+        let max_id = legacy.iter().map(|r| r.id).max().unwrap_or(watermark);
+        let groups = group_legacy(&legacy);
+        let mut layouts: Vec<Option<String>> = Vec::new();
+        for g in &groups {
+            if !layouts.contains(&g[0].layout_id) {
+                layouts.push(g[0].layout_id.clone());
+            }
+        }
+        let mut statements: Vec<DStmt> = Vec::new();
+        for layout_id in layouts {
+            let layout_groups: Vec<&Vec<LegacyRow>> = groups.iter().filter(|g| g[0].layout_id == layout_id).collect();
+            let slug = format!("legacy-{}", sanitize_key(layout_id.as_deref().unwrap_or("unassigned")).replace('_', "-"));
+            let existing = q(repo, "SELECT id FROM data_tables WHERE slug = ?1", &[DVal::t(&slug)]).await?;
+            let table_id = match existing.first() {
+                Some(r) => r[0].s(),
+                None => {
+                    let name = layout_groups.iter().rev().flat_map(|g| g.iter()).find_map(|r| r.layout_name.clone()).unwrap_or_else(|| layout_id.clone().unwrap_or_else(|| "unassigned".into()));
+                    let (table, _) = create_table(
+                        repo,
+                        NewTable { name: &format!("Legacy: {}", name.chars().take(100).collect::<String>()), description: Some("Imported from the old interactive submissions."), fields: vec![], source: "legacy", template_id: None, pii_level: Some("unknown"), slug: Some(slug.clone()), id: None },
+                        Some("system"),
+                    )
+                    .await?;
+                    table.id
+                }
+            };
+            // Add any new widget keys as fields (one schema version per sync).
+            let table = load_table(repo, &table_id).await?.ok_or_else(|| OpError::Internal("legacy table missing".into()))?;
+            let old_fields = load_fields(repo, &table_id).await?;
+            let mut fields = old_fields.clone();
+            for row in layout_groups.iter().flat_map(|g| g.iter()) {
+                let key = legacy_field_key(row);
+                if !fields.iter().any(|f| f.key == key) {
+                    let label = row.widget_label.clone().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| key.clone());
+                    fields.push(FieldSpec {
+                        id: Uuid::new_v4().to_string(),
+                        key,
+                        label: label.chars().take(MAX_LABEL_LEN).collect(),
+                        field_type: legacy_field_type(&row.widget_type).into(),
+                        required: false,
+                        unique: false,
+                        default: None,
+                        config: json!({}),
+                        pii: false,
+                        position: fields.len() as i64,
+                        added_in_version: table.schema_version + 1,
+                        hidden_in_version: None,
+                    });
+                }
+            }
+            let version = if fields.len() != old_fields.len() {
+                commit_schema(repo, &table, &old_fields, fields.clone(), "legacy.fields", Some("system"), vec![]).await?
+            } else {
+                table.schema_version
+            };
+            for g in layout_groups {
+                let mut values = Map::new();
+                for row in g.iter() {
+                    values.insert(legacy_field_key(row), legacy_value(row));
+                }
+                let first = &g[0];
+                let ids: Vec<String> = g.iter().map(|r| r.id.to_string()).collect();
+                statements.push(st(
+                    &format!("INSERT INTO data_records ({RECORD_COLUMNS}) VALUES (?1, ?2, ?3, ?4, NULL, ?5, NULL, ?6, ?7, NULL, NULL, ?8, ?9, 'legacy', 0, ?10, NULL) ON CONFLICT (id) DO NOTHING"),
+                    vec![
+                        DVal::t(format!("legacy-{}", g.iter().map(|r| r.id).min().unwrap_or(0))),
+                        DVal::t(&table_id),
+                        DVal::i(version),
+                        DVal::ot(first.layout_id.as_deref()),
+                        DVal::t(Value::Object(values).to_string()),
+                        DVal::t(&first.client_id),
+                        DVal::ot(first.client_address.as_deref()),
+                        DVal::t(&first.collected_at),
+                        DVal::t(&first.received_at),
+                        DVal::t(ids.join(",")),
+                    ],
+                ));
+                created_records += 1;
+            }
+        }
+        copied_rows += legacy.len();
+        statements.extend(meta_set_stmts("legacy_watermark", &max_id.to_string()));
+        statements.extend(meta_set_stmts("legacy_synced_at", &now()));
+        tx(repo, &statements).await.map_err(|e| tx_err(e, "Legacy import"))?;
+        if !full {
+            break;
+        }
+    }
+    Ok(json!({"rows": copied_rows, "records": created_records}))
+}
+
+// ── Submit (player) ─────────────────────────────────────────────────────────
+
+#[derive(Debug, Deserialize)]
+pub struct SubmitPayload {
+    pub id: String,
+    pub client_id: String,
+    #[serde(default)]
+    pub display_index: Option<i64>,
+    pub layout_id: String,
+    #[serde(default)]
+    pub layout_revision: Option<i64>,
+    #[serde(default)]
+    pub values: Map<String, Value>,
+    #[serde(default)]
+    pub collected_at: Option<String>,
+    #[serde(default)]
+    pub consent: Option<bool>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+pub(crate) enum SubmitOutcome {
+    Saved(Value),
+    Duplicate(Value),
+}
+
+pub(crate) async fn submit_record(repo: &ClientRepository, p: SubmitPayload, verified: bool, client_address: Option<&str>) -> Result<SubmitOutcome, Response> {
+    let bad = |code: StatusCode, msg: &str| (code, Json(json!({"error": msg}))).into_response();
+    if !valid_record_id(&p.id) {
+        return Err(bad(StatusCode::BAD_REQUEST, "id must be a UUID"));
+    }
+    if p.layout_id.is_empty() || p.layout_id.len() > 128 || p.layout_id.chars().any(char::is_control) {
+        return Err(bad(StatusCode::BAD_REQUEST, "invalid layout_id"));
+    }
+    let Some((revision, snapshot)) = revision_snapshot(repo, &p.layout_id, p.layout_revision).await.map_err(|e| OpError::Internal(e).into_response())? else {
+        return Err(bad(if REQUIRE_PUBLISHED_REVISION { StatusCode::CONFLICT } else { StatusCode::NOT_FOUND }, "This layout revision is not published"));
+    };
+    let Some(capture) = snapshot.get("data_capture").filter(|c| c.is_object()) else {
+        return Err(bad(StatusCode::CONFLICT, "This layout revision does not collect data"));
+    };
+    let table_id = capture.get("table_id").and_then(Value::as_str).unwrap_or("").to_string();
+    let version = capture.get("schema_version").and_then(Value::as_i64).unwrap_or(0);
+    let table = load_table(repo, &table_id).await.map_err(|e| OpError::Internal(e).into_response())?;
+    let Some(table) = table.filter(|t| t.archived_at.is_none()) else {
+        return Err(bad(StatusCode::CONFLICT, "The data table for this layout is not available"));
+    };
+    let fields = version_fields(repo, &table_id, version).await.map_err(|e| OpError::Internal(e).into_response())?.unwrap_or_default();
+    // Duplicate (idempotent replay)?
+    let existing = q(repo, "SELECT table_id FROM data_records WHERE id = ?1", &[DVal::t(&p.id)]).await.map_err(|e| OpError::Internal(e).into_response())?;
+    if let Some(row) = existing.first() {
+        if row[0].s() != table_id {
+            return Err(bad(StatusCode::CONFLICT, "id already used"));
+        }
+        return Ok(SubmitOutcome::Duplicate(json!({"status": "duplicate", "id": p.id, "table_id": table_id})));
+    }
+    let (values, extras) = match validate_record(&fields, &p.values) {
+        Ok(v) => v,
+        Err(errors) => return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": "Please check the highlighted fields", "errors": errors}))).into_response()),
+    };
+    let collected_at = p
+        .collected_at
+        .as_deref()
+        .filter(|s| s.len() <= 64)
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&Utc).to_rfc3339())
+        .unwrap_or_else(now);
+    let consent_version = if p.consent == Some(true) { Some(table.consent_version) } else { None };
+    let session = p.session_id.as_deref().filter(|s| s.len() <= 64 && !s.chars().any(char::is_control));
+    let mut statements = vec![st_expect(
+        &format!("INSERT INTO data_records ({RECORD_COLUMNS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, 'player', ?14, NULL, NULL) ON CONFLICT (id) DO NOTHING"),
+        vec![
+            DVal::t(&p.id), DVal::t(&table_id), DVal::i(version), DVal::t(&p.layout_id), DVal::i(revision),
+            DVal::t(Value::Object(values.clone()).to_string()),
+            DVal::ot(if extras.is_empty() { None } else { Some(Value::Object(extras.clone()).to_string()) }.as_deref()),
+            DVal::t(&p.client_id), DVal::ot(if STORE_CLIENT_ADDRESS { client_address } else { None }), DVal::ot(session),
+            DVal::oi(consent_version), DVal::t(&collected_at), DVal::t(now()), DVal::i(verified as i64),
+        ],
+    )];
+    let mut unique_fields: Vec<&FieldSpec> = Vec::new();
+    for f in fields.iter().filter(|f| f.unique && f.visible()) {
+        if let Some(v) = values.get(&f.key) {
+            unique_fields.push(f);
+            statements.push(st_expect(
+                "INSERT INTO data_unique_keys (table_id, field_id, value_hash, record_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (table_id, field_id, value_hash) DO NOTHING",
+                vec![DVal::t(&table_id), DVal::t(&f.id), DVal::t(unique_hash(v)), DVal::t(&p.id)],
+            ));
+        }
+    }
+    match tx(repo, &statements).await {
+        Ok(_) => Ok(SubmitOutcome::Saved(json!({"status": "saved", "id": p.id, "table_id": table_id, "schema_version": version, "layout_revision": revision}))),
+        Err(TxError::Expectation(0)) => Ok(SubmitOutcome::Duplicate(json!({"status": "duplicate", "id": p.id, "table_id": table_id}))),
+        Err(TxError::Expectation(index)) => {
+            let f = unique_fields.get(index - 1);
+            let errors = f.map(|f| vec![FieldError { key: f.key.clone(), label: f.label.clone(), message: "Already submitted".into() }]).unwrap_or_default();
+            Err((StatusCode::CONFLICT, Json(json!({"error": "This value was already submitted", "errors": errors}))).into_response())
+        }
+        Err(TxError::Other(m)) => Err(OpError::Internal(m).into_response()),
+    }
+}
+
+// ── Queries for the admin UI ────────────────────────────────────────────────
+
+pub(crate) async fn used_by(repo: &ClientRepository, table_id: &str) -> Result<Vec<Value>, String> {
+    let rows = q(repo, "SELECT b.layout_id, b.widget_id, b.field_id, l.name FROM layout_field_bindings b LEFT JOIN layouts l ON l.id = b.layout_id WHERE b.table_id = ?1 ORDER BY l.name", &[DVal::t(table_id)]).await?;
+    let bound = q(repo, "SELECT layout_id, binding_json FROM layout_data_bindings", &[]).await?;
+    let mut out: Vec<Value> = rows.iter().map(|r| json!({"layout_id": r[0].s(), "widget_id": r[1].s(), "field_id": r[2].s(), "layout_name": r[3].text()})).collect();
+    for r in bound {
+        let b: LayoutBinding = r[1].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        if b.table_id.as_deref() == Some(table_id) && !out.iter().any(|v| v["layout_id"] == json!(r[0].s())) {
+            let name = q(repo, "SELECT name FROM layouts WHERE id = ?1", &[DVal::t(r[0].s())]).await?.first().and_then(|n| n[0].text());
+            out.push(json!({"layout_id": r[0].s(), "widget_id": null, "field_id": null, "layout_name": name}));
+        }
+    }
+    Ok(out)
+}
+
+pub(crate) async fn count_records(repo: &ClientRepository) -> Result<Vec<(String, i64)>, String> {
+    let rows = q(repo, "SELECT table_id, COUNT(*) FROM data_records WHERE deleted_at IS NULL GROUP BY table_id", &[]).await?;
+    Ok(rows.iter().map(|r| (r[0].s(), r[1].int().unwrap_or(0))).collect())
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub struct RecordQuery {
+    #[serde(default)]
+    pub limit: Option<i64>,
+    #[serde(default)]
+    pub before: Option<String>,
+    #[serde(default)]
+    pub layout_id: Option<String>,
+    #[serde(default)]
+    pub client_id: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+    #[serde(default)]
+    pub include_deleted: Option<bool>,
+    #[serde(default)]
+    pub include_hidden: Option<bool>,
+}
+
+fn bounded_filter(value: Option<&String>) -> Result<Option<String>, OpError> {
+    match value.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(s) if s.len() <= 200 && !s.chars().any(char::is_control) => Ok(Some(s.to_string())),
+        Some(_) => Err(OpError::Invalid("invalid filter".into())),
+    }
+}
+
+/// Records newest first; cursor = "received_at|id" of the last row.
+pub(crate) async fn list_records(repo: &ClientRepository, table_id: &str, query: &RecordQuery, limit: i64) -> Result<Vec<Value>, OpError> {
+    let mut sql = format!("SELECT {RECORD_COLUMNS} FROM data_records WHERE table_id = ?1");
+    let mut params = vec![DVal::t(table_id)];
+    if !query.include_deleted.unwrap_or(false) {
+        sql.push_str(" AND deleted_at IS NULL");
+    }
+    if let Some(cursor) = bounded_filter(query.before.as_ref())? {
+        let (at, id) = cursor.split_once('|').ok_or_else(|| OpError::Invalid("invalid cursor".into()))?;
+        params.push(DVal::t(at));
+        params.push(DVal::t(id));
+        sql.push_str(&format!(" AND (received_at < ?{} OR (received_at = ?{} AND id < ?{}))", params.len() - 1, params.len() - 1, params.len()));
+    }
+    if let Some(layout) = bounded_filter(query.layout_id.as_ref())? {
+        params.push(DVal::t(layout));
+        sql.push_str(&format!(" AND layout_id = ?{}", params.len()));
+    }
+    if let Some(client) = bounded_filter(query.client_id.as_ref())? {
+        params.push(DVal::t(client));
+        sql.push_str(&format!(" AND client_id = ?{}", params.len()));
+    }
+    if let Some(text) = bounded_filter(query.q.as_ref())? {
+        params.push(DVal::t(format!("%{}%", text.to_lowercase().replace(['%', '_'], ""))));
+        sql.push_str(&format!(" AND (LOWER(values_json) LIKE ?{0} OR LOWER(COALESCE(extras_json, '')) LIKE ?{0})", params.len()));
+    }
+    params.push(DVal::i(limit));
+    sql.push_str(&format!(" ORDER BY received_at DESC, id DESC LIMIT ?{}", params.len()));
+    let rows = q(repo, &sql, &params).await?;
+    Ok(rows.iter().map(|r| record_from_row(r)).collect())
+}
+
+pub(crate) fn mask_pii(record: &mut Value, fields: &[FieldSpec]) {
+    if let Some(values) = record.get_mut("values").and_then(Value::as_object_mut) {
+        for f in fields.iter().filter(|f| f.pii) {
+            if let Some(v) = values.get_mut(&f.key) {
+                if !v.is_null() {
+                    *v = json!("•••");
+                }
+            }
+        }
+    }
+    if let Some(m) = record.as_object_mut() {
+        m.insert("client_address".into(), Value::Null);
+    }
+}
+
+pub(crate) async fn unmatched(repo: &ClientRepository, table_id: &str) -> Result<Vec<Value>, String> {
+    let rows = q(repo, "SELECT extras_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL AND extras_json IS NOT NULL ORDER BY received_at DESC LIMIT 5000", &[DVal::t(table_id)]).await?;
+    let mut keys: Vec<(String, Vec<Value>, usize)> = Vec::new();
+    for r in rows {
+        let Some(extras) = r[0].text().and_then(|s| serde_json::from_str::<Map<String, Value>>(&s).ok()) else { continue };
+        for (k, v) in extras {
+            match keys.iter_mut().find(|e| e.0 == k) {
+                Some(entry) => {
+                    entry.2 += 1;
+                    if entry.1.len() < 200 { entry.1.push(v); }
+                }
+                None => keys.push((k, vec![v], 1)),
+            }
+        }
+    }
+    Ok(keys
+        .into_iter()
+        .map(|(key, samples, count)| {
+            let (ty, config) = infer_type(&samples);
+            let shown: Vec<Value> = samples.iter().take(5).cloned().collect();
+            json!({"key": key, "count": count, "samples": shown, "inferred_type": ty, "config": config, "suggested_label": key.replace('_', " ")})
+        })
+        .collect())
+}
+
+/// Move values for `extra_key` out of extras into `field` (backfill).
+pub(crate) async fn backfill_statements(repo: &ClientRepository, table_id: &str, extra_key: &str, field: &FieldSpec) -> Result<(Vec<DStmt>, usize, usize), String> {
+    let rows = q(repo, "SELECT id, values_json, extras_json FROM data_records WHERE table_id = ?1 AND extras_json IS NOT NULL", &[DVal::t(table_id)]).await?;
+    let mut statements = Vec::new();
+    let (mut moved, mut kept) = (0, 0);
+    for r in rows {
+        let Some(mut extras) = r[2].text().and_then(|s| serde_json::from_str::<Map<String, Value>>(&s).ok()) else { continue };
+        let Some(raw) = extras.get(extra_key).cloned() else { continue };
+        let mut values = r[1].text().and_then(|s| serde_json::from_str::<Map<String, Value>>(&s).ok()).unwrap_or_default();
+        match convert_value(&raw, field) {
+            Ok(v) => {
+                if !v.is_null() {
+                    values.insert(field.key.clone(), v);
+                }
+                extras.remove(extra_key);
+                moved += 1;
+            }
+            Err(_) => {
+                kept += 1;
+                continue;
+            }
+        }
+        statements.push(st(
+            "UPDATE data_records SET values_json = ?1, extras_json = ?2 WHERE id = ?3",
+            vec![DVal::t(Value::Object(values).to_string()), DVal::ot(if extras.is_empty() { None } else { Some(Value::Object(extras).to_string()) }.as_deref()), DVal::t(r[0].s())],
+        ));
+    }
+    Ok((statements, moved, kept))
+}
+
+pub(crate) async fn field_values(repo: &ClientRepository, table_id: &str, key: &str) -> Result<Vec<(String, Value, Map<String, Value>)>, String> {
+    let rows = q(repo, "SELECT id, values_json FROM data_records WHERE table_id = ?1", &[DVal::t(table_id)]).await?;
+    Ok(rows
+        .iter()
+        .filter_map(|r| {
+            let values = r[1].text().and_then(|s| serde_json::from_str::<Map<String, Value>>(&s).ok())?;
+            let v = values.get(key).cloned()?;
+            Some((r[0].s(), v, values))
+        })
+        .collect())
+}
+
+pub(crate) async fn export_csv(repo: &ClientRepository, table: &TableRow, fields: &[FieldSpec], include_hidden: bool, mask: bool) -> Result<String, OpError> {
+    let columns: Vec<&FieldSpec> = fields.iter().filter(|f| include_hidden || f.visible()).collect();
+    let mut out = String::new();
+    let mut header: Vec<String> = vec!["record_id".into(), "received_at".into(), "collected_at".into()];
+    header.extend(columns.iter().map(|f| csv_cell(&if f.visible() { f.label.clone() } else { format!("{} (hidden)", f.label) })));
+    header.extend(["layout_id", "layout_revision", "schema_version", "client_id", "source", "new_data"].map(String::from));
+    out.push_str(&header.join(","));
+    out.push('\n');
+    let mut cursor: Option<String> = None;
+    let mut written = 0i64;
+    loop {
+        let page = list_records(repo, &table.id, &RecordQuery { before: cursor.clone(), ..Default::default() }, MAX_PAGE).await?;
+        if page.is_empty() {
+            break;
+        }
+        for record in &page {
+            let mut record = record.clone();
+            if mask {
+                mask_pii(&mut record, fields);
+            }
+            let values = record.get("values").cloned().unwrap_or_default();
+            let mut cells: Vec<String> = vec![
+                csv_cell(record["id"].as_str().unwrap_or("")),
+                csv_cell(record["received_at"].as_str().unwrap_or("")),
+                csv_cell(record["collected_at"].as_str().unwrap_or("")),
+            ];
+            cells.extend(columns.iter().map(|f| value_to_cell(values.get(&f.key))));
+            let extras = record.get("extras").filter(|e| e.as_object().is_some_and(|m| !m.is_empty())).map(Value::to_string).unwrap_or_default();
+            cells.extend([
+                csv_cell(record["layout_id"].as_str().unwrap_or("")),
+                record["layout_revision"].as_i64().map(|n| n.to_string()).unwrap_or_default(),
+                record["schema_version"].as_i64().map(|n| n.to_string()).unwrap_or_default(),
+                csv_cell(record["client_id"].as_str().unwrap_or("")),
+                csv_cell(record["source"].as_str().unwrap_or("")),
+                csv_cell(&extras),
+            ]);
+            out.push_str(&cells.join(","));
+            out.push('\n');
+            written += 1;
+            if written >= MAX_EXPORT_ROWS {
+                return Ok(out);
+            }
+        }
+        let last = page.last().unwrap();
+        cursor = Some(format!("{}|{}", last["received_at"].as_str().unwrap_or(""), last["id"].as_str().unwrap_or("")));
+        if (page.len() as i64) < MAX_PAGE {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// Build a ready form layout bound to the table.
+pub fn form_layout_for(table: &TableRow, fields: &[FieldSpec], layout_id: &str, name: &str) -> Value {
+    let visible: Vec<&FieldSpec> = fields.iter().filter(|f| f.visible()).collect();
+    let mut widgets: Vec<Value> = Vec::new();
+    widgets.push(json!({"id": Uuid::new_v4().to_string(), "widget_type": "text", "x": 5.0, "y": 3.0, "w": 90.0, "h": 9.0, "z": 1,
+        "props": {"content": table.name, "font_size": 40, "color": "#ffffff", "align": "center"}}));
+    // Fields and Submit stay in the top two thirds so the on-screen keyboard (bottom third) never covers them.
+    let columns = if visible.len() > 4 { 2 } else { 1 };
+    let col_w = if columns == 2 { 42.0 } else { 60.0 };
+    let rows_per_col = visible.len().div_ceil(columns).max(1);
+    let row_h = (44.0 / rows_per_col as f64 - 1.0).clamp(7.0, 14.0);
+    for (index, f) in visible.iter().enumerate() {
+        let col = index / rows_per_col;
+        let row = index % rows_per_col;
+        let x = if columns == 2 { 5.0 + col as f64 * 47.0 } else { 20.0 };
+        let y = 14.0 + row as f64 * (row_h + 1.0);
+        let options = f.options();
+        let (widget_type, mut props) = match f.field_type.as_str() {
+            "bool" => ("checkbox", json!({"label": f.label, "checked": false})),
+            "select" if options.len() <= 4 => ("radio", json!({"label": f.label, "options": options, "selected": ""})),
+            "select" => ("dropdown", json!({"label": f.label, "options": options})),
+            "multiselect" => ("checkbox-list", json!({"label": f.label, "options": options})),
+            "long_text" => ("textbox", json!({"label": f.label, "placeholder": "", "value": "", "multiline": true})),
+            _ => ("textbox", json!({"label": f.label, "placeholder": "", "value": ""})),
+        };
+        props["data_field_id"] = json!(f.id);
+        let h = if matches!(widget_type, "radio" | "checkbox-list") { (row_h * 1.0).max(10.0) } else { row_h };
+        widgets.push(json!({"id": Uuid::new_v4().to_string(), "widget_type": widget_type, "x": x, "y": y, "w": col_w, "h": h, "z": 2, "props": props}));
+    }
+    let bottom = 14.0 + rows_per_col as f64 * (row_h + 1.0);
+    widgets.push(json!({"id": Uuid::new_v4().to_string(), "widget_type": "button", "x": 38.0, "y": (bottom + 1.0).min(59.0), "w": 24.0, "h": 8.0, "z": 3,
+        "props": {"label": "Submit", "action": "submit_page", "style": "primary", "targetPageId": ""}}));
+    if visible.iter().any(|f| matches!(f.field_type.as_str(), "text" | "long_text" | "email" | "phone" | "integer" | "number" | "date" | "datetime")) {
+        widgets.push(json!({"id": Uuid::new_v4().to_string(), "widget_type": "keyboard", "x": 10.0, "y": 69.0, "w": 80.0, "h": 30.0, "z": 5,
+            "props": {"label": "Keyboard", "mode": "full", "visibility": "on_focus"}}));
+    }
+    let at = now();
+    json!({"id": layout_id, "name": name, "widgets": widgets, "interactive": true, "canvas_orientation": "landscape", "folder_id": null,
+        "page_type": "single", "timing_mode": "global", "duration": 15, "shuffle": false, "items": [], "created_at": at, "updated_at": at})
+}
+
+// ── HTTP handlers ───────────────────────────────────────────────────────────
+
+type Principal = Extension<crate::middleware::AuthenticatedPrincipal>;
+
+fn can(principal: &crate::middleware::AuthenticatedPrincipal, capability: &str) -> bool {
+    crate::middleware::role_has_capability(&principal.role, capability)
+}
+
+async fn table_or_404(repo: &ClientRepository, id: &str) -> Result<TableRow, OpError> {
+    if id.is_empty() || id.len() > 64 || id.chars().any(char::is_control) {
+        return Err(OpError::NotFound("Table not found".into()));
+    }
+    load_table(repo, id).await?.ok_or_else(|| OpError::NotFound("Table not found".into()))
+}
+
+pub(crate) async fn list_tables_handler(State(repo): State<ClientRepository>) -> Result<Json<Value>, OpError> {
+    if let Err(e) = sync_legacy(&repo).await {
+        log::warn!("legacy interactive submission import failed: {e:?}");
+    }
+    let rows = q(&repo, &format!("SELECT {TABLE_COLUMNS} FROM data_tables ORDER BY archived_at IS NOT NULL, updated_at DESC LIMIT 1000"), &[]).await?;
+    let counts = count_records(&repo).await?;
+    let tables: Vec<Value> = rows
+        .iter()
+        .map(|r| {
+            let t = table_from_row(r);
+            let count = counts.iter().find(|c| c.0 == t.id).map(|c| c.1).unwrap_or(0);
+            let mut v = serde_json::to_value(&t).unwrap_or_default();
+            v["record_count"] = json!(count);
+            v
+        })
+        .collect();
+    Ok(Json(json!({"tables": tables, "field_types": FIELD_TYPES})))
+}
+
+pub(crate) async fn templates_handler() -> Json<Value> { Json(templates()) }
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct CreateTablePayload {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    fields: Vec<FieldInput>,
+    #[serde(default)]
+    template: Option<String>,
+}
+
+pub(crate) async fn create_table_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Json(p): Json<CreateTablePayload>) -> Result<Json<Value>, OpError> {
+    let (name, description, fields, source, template_id, pii) = match p.template.as_deref() {
+        Some(tid) => {
+            let all = templates();
+            let t = all.as_array().and_then(|a| a.iter().find(|t| t["id"] == json!(tid))).cloned().ok_or_else(|| OpError::Invalid("Unknown template".into()))?;
+            let fields: Vec<FieldInput> = serde_json::from_value(t["fields"].clone()).map_err(|e| OpError::Internal(e.to_string()))?;
+            (p.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| t["name"].as_str().unwrap_or("Table").to_string()), p.description.clone().or_else(|| t["description"].as_str().map(str::to_string)), fields, "template", Some(tid.to_string()), t["pii_level"].as_str().map(str::to_string))
+        }
+        None => (p.name.clone().unwrap_or_default(), p.description.clone(), p.fields.clone(), "admin", None, None),
+    };
+    let (table, fields) = create_table(&repo, NewTable { name: &name, description: description.as_deref(), fields, source, template_id: template_id.as_deref(), pii_level: pii.as_deref(), slug: None, id: None }, Some(&principal.username)).await?;
+    Ok(Json(json!({"table": table, "fields": fields})))
+}
+
+pub(crate) async fn get_table_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
+    let table = table_or_404(&repo, &id).await?;
+    let fields = load_fields(&repo, &id).await?;
+    let used = used_by(&repo, &id).await?;
+    let count = count_records(&repo).await?.into_iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or(0);
+    let unmatched = unmatched(&repo, &id).await?;
+    Ok(Json(json!({"table": table, "fields": fields, "used_by": used, "record_count": count, "unmatched": unmatched, "records_editable": RECORDS_EDITABLE})))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PatchTablePayload {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    retention_days: Option<Option<i64>>,
+    #[serde(default)]
+    pii_level: Option<String>,
+    #[serde(default)]
+    consent_text: Option<String>,
+}
+
+pub(crate) async fn patch_table_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(p): Json<PatchTablePayload>) -> Result<Json<Value>, OpError> {
+    let table = table_or_404(&repo, &id).await?;
+    let name = p.name.as_deref().map(str::trim).unwrap_or(&table.name).to_string();
+    if name.is_empty() || name.len() > 120 || name.chars().any(char::is_control) {
+        return Err(OpError::Invalid("Table name must be 1-120 printable characters".into()));
+    }
+    let description = p.description.clone().or(table.description.clone()).filter(|d| !d.trim().is_empty());
+    if description.as_ref().is_some_and(|d| d.len() > 1000) {
+        return Err(OpError::Invalid("Description is too long".into()));
+    }
+    let retention = match p.retention_days { Some(v) => v.map(|d| d.clamp(1, 36500)), None => table.retention_days };
+    let pii = p.pii_level.clone().unwrap_or(table.pii_level.clone());
+    if !["none", "personal", "sensitive", "unknown"].contains(&pii.as_str()) {
+        return Err(OpError::Invalid("Unknown privacy level".into()));
+    }
+    let consent_changed = p.consent_text.is_some() && p.consent_text != table.consent_text;
+    let consent = if p.consent_text.is_some() { p.consent_text.clone().filter(|c| !c.trim().is_empty()) } else { table.consent_text.clone() };
+    let consent_version = if consent_changed { table.consent_version + 1 } else { table.consent_version };
+    tx(&repo, &[
+        st("UPDATE data_tables SET name = ?1, description = ?2, retention_days = ?3, pii_level = ?4, consent_text = ?5, consent_version = ?6, updated_at = ?7 WHERE id = ?8",
+            vec![DVal::t(&name), DVal::ot(description.as_deref()), DVal::oi(retention), DVal::t(&pii), DVal::ot(consent.as_deref()), DVal::i(consent_version), DVal::t(now()), DVal::t(&id)]),
+        audit_stmt(Some(&principal.username), "table.settings", Some(&id), Some(&name), &json!({"from": {"name": table.name, "retention_days": table.retention_days, "pii_level": table.pii_level}, "to": {"name": name, "retention_days": retention, "pii_level": pii, "consent_changed": consent_changed}})),
+    ]).await.map_err(|e| tx_err(e, "Table"))?;
+    Ok(Json(json!({"table": load_table(&repo, &id).await?})))
+}
+
+pub(crate) async fn archive_table_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
+    let table = table_or_404(&repo, &id).await?;
+    let used = used_by(&repo, &id).await?;
+    tx(&repo, &[
+        st("UPDATE data_tables SET archived_at = ?1, updated_at = ?1 WHERE id = ?2", vec![DVal::t(now()), DVal::t(&id)]),
+        audit_stmt(Some(&principal.username), "table.archive", Some(&id), Some(&table.name), &json!({"used_by": used.len()})),
+    ]).await.map_err(|e| tx_err(e, "Table"))?;
+    Ok(Json(json!({"archived": true, "used_by": used})))
+}
+
+pub(crate) async fn restore_table_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
+    let table = table_or_404(&repo, &id).await?;
+    tx(&repo, &[
+        st("UPDATE data_tables SET archived_at = NULL, updated_at = ?1 WHERE id = ?2", vec![DVal::t(now()), DVal::t(&id)]),
+        audit_stmt(Some(&principal.username), "table.restore", Some(&id), Some(&table.name), &json!({})),
+    ]).await.map_err(|e| tx_err(e, "Table"))?;
+    Ok(Json(json!({"archived": false})))
+}
+
+pub(crate) async fn add_field_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(input): Json<FieldInput>) -> Result<Json<Value>, OpError> {
+    let table = table_or_404(&repo, &id).await?;
+    let old = load_fields(&repo, &id).await?;
+    if old.len() >= MAX_FIELDS {
+        return Err(OpError::Invalid(format!("At most {MAX_FIELDS} fields")));
+    }
+    let taken: Vec<String> = old.iter().map(|f| f.key.clone()).collect();
+    let position = input.position.unwrap_or(old.iter().map(|f| f.position).max().unwrap_or(-1) + 1);
+    let field = build_field(&input, &taken, table.schema_version + 1, position).map_err(OpError::Invalid)?;
+    let mut new_fields = old.clone();
+    new_fields.push(field.clone());
+    let version = commit_schema(&repo, &table, &old, new_fields, "field.add", Some(&principal.username), vec![]).await?;
+    Ok(Json(json!({"field": field, "schema_version": version})))
+}
+
+pub(crate) async fn patch_field_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path((id, fid)): Path<(String, String)>, Json(input): Json<FieldInput>) -> Result<Json<Value>, OpError> {
+    let table = table_or_404(&repo, &id).await?;
+    let old = load_fields(&repo, &id).await?;
+    let mut new_fields = old.clone();
+    let field = new_fields.iter_mut().find(|f| f.id == fid).ok_or_else(|| OpError::NotFound("Field not found".into()))?;
+    if input.field_type.as_deref().is_some_and(|t| t != field.field_type) {
+        return Err(OpError::Invalid("Use Change type to convert a field".into()));
+    }
+    if let Some(label) = input.label.as_deref() {
+        field.label = clean_label(label).map_err(OpError::Invalid)?; // rename = label only
+    }
+    if let Some(v) = input.required { field.required = v; }
+    if let Some(v) = input.unique {
+        if v && !field.unique {
+            let values = field_values(&repo, &id, &field.key).await?;
+            let mut hashes: Vec<String> = values.iter().filter(|(_, v, _)| !v.is_null()).map(|(_, v, _)| unique_hash(v)).collect();
+            hashes.sort();
+            let before = hashes.len();
+            hashes.dedup();
+            if hashes.len() != before {
+                return Err(OpError::Conflict("Existing records already repeat values in this field".into()));
+            }
+        }
+        field.unique = v;
+    }
+    if let Some(v) = input.pii { field.pii = v; }
+    if let Some(p) = input.position { field.position = p; }
+    if let Some(config) = input.config.as_ref() {
+        field.config = clean_field_config(&field.field_type, config).map_err(OpError::Invalid)?;
+    }
+    if let Some(default) = input.default.as_ref() {
+        field.default = if is_blank(default) { None } else { Some(validate_value(field, default).map_err(OpError::Invalid)?) };
+    }
+    let field = field.clone();
+    let mut extra = Vec::new();
+    if field.unique && !old.iter().find(|f| f.id == fid).is_some_and(|f| f.unique) {
+        for (record_id, v, _) in field_values(&repo, &id, &field.key).await? {
+            if !v.is_null() {
+                extra.push(st("INSERT INTO data_unique_keys (table_id, field_id, value_hash, record_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (table_id, field_id, value_hash) DO NOTHING", vec![DVal::t(&id), DVal::t(&fid), DVal::t(unique_hash(&v)), DVal::t(record_id)]));
+            }
+        }
+    }
+    if !field.unique {
+        extra.push(st("DELETE FROM data_unique_keys WHERE table_id = ?1 AND field_id = ?2", vec![DVal::t(&id), DVal::t(&fid)]));
+    }
+    let version = commit_schema(&repo, &table, &old, new_fields, "field.update", Some(&principal.username), extra).await?;
+    Ok(Json(json!({"field": field, "schema_version": version})))
+}
+
+async fn set_hidden(repo: &ClientRepository, principal: &crate::middleware::AuthenticatedPrincipal, id: &str, fid: &str, hide: bool) -> Result<Json<Value>, OpError> {
+    let table = table_or_404(repo, id).await?;
+    let old = load_fields(repo, id).await?;
+    let mut new_fields = old.clone();
+    let field = new_fields.iter_mut().find(|f| f.id == fid).ok_or_else(|| OpError::NotFound("Field not found".into()))?;
+    field.hidden_in_version = if hide { Some(table.schema_version + 1) } else { None };
+    let label = field.label.clone();
+    let version = commit_schema(repo, &table, &old, new_fields, if hide { "field.hide" } else { "field.restore" }, Some(&principal.username), vec![]).await?;
+    let used: Vec<Value> = used_by(repo, id).await?.into_iter().filter(|u| u["field_id"] == json!(fid)).collect();
+    Ok(Json(json!({"field_id": fid, "label": label, "hidden": hide, "schema_version": version, "used_by": used})))
+}
+
+pub(crate) async fn hide_field_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path((id, fid)): Path<(String, String)>) -> Result<Json<Value>, OpError> {
+    set_hidden(&repo, &principal, &id, &fid, true).await
+}
+pub(crate) async fn restore_field_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path((id, fid)): Path<(String, String)>) -> Result<Json<Value>, OpError> {
+    set_hidden(&repo, &principal, &id, &fid, false).await
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct ConvertPayload {
+    #[serde(rename = "type")]
+    field_type: String,
+    #[serde(default)]
+    config: Option<Value>,
+}
+
+async fn conversion(repo: &ClientRepository, id: &str, fid: &str, p: &ConvertPayload) -> Result<(TableRow, Vec<FieldSpec>, FieldSpec, FieldSpec, Vec<(String, Value, Map<String, Value>)>, Value), OpError> {
+    let table = table_or_404(repo, id).await?;
+    let fields = load_fields(repo, id).await?;
+    let source = fields.iter().find(|f| f.id == fid).cloned().ok_or_else(|| OpError::NotFound("Field not found".into()))?;
+    if source.field_type == p.field_type {
+        return Err(OpError::Invalid("The field already has this type".into()));
+    }
+    let taken: Vec<String> = fields.iter().map(|f| f.key.clone()).collect();
+    let target = FieldSpec {
+        id: Uuid::new_v4().to_string(),
+        key: unique_key(&format!("{}_{}", source.key, p.field_type), &taken),
+        label: source.label.clone(),
+        field_type: p.field_type.clone(),
+        required: false,
+        unique: false,
+        default: None,
+        config: clean_field_config(&p.field_type, p.config.as_ref().unwrap_or(&source.config)).map_err(OpError::Invalid)?,
+        pii: source.pii,
+        position: source.position,
+        added_in_version: table.schema_version + 1,
+        hidden_in_version: None,
+    };
+    let values = field_values(repo, id, &source.key).await?;
+    let (mut ok, mut failed, mut empty) = (0, 0, 0);
+    let mut samples = Vec::new();
+    for (_, v, _) in &values {
+        match convert_value(v, &target) {
+            Ok(Value::Null) => empty += 1,
+            Ok(c) => {
+                ok += 1;
+                if samples.len() < 8 { samples.push(json!({"from": v, "to": c})); }
+            }
+            Err(e) => {
+                failed += 1;
+                if samples.iter().filter(|s| s.get("error").is_some()).count() < 5 { samples.push(json!({"from": v, "error": e})); }
+            }
+        }
+    }
+    let preview = json!({"from_type": source.field_type, "to_type": target.field_type, "total": values.len(), "converted": ok, "failed": failed, "empty": empty, "samples": samples,
+        "note": "Converting adds a new field with the new type, copies converted values into it and hides the old field. Values that do not convert stay in the hidden old field, so nothing is lost."});
+    Ok((table, fields, source, target, values, preview))
+}
+
+pub(crate) async fn convert_preview_handler(State(repo): State<ClientRepository>, Path((id, fid)): Path<(String, String)>, Json(p): Json<ConvertPayload>) -> Result<Json<Value>, OpError> {
+    let (_, _, _, _, _, preview) = conversion(&repo, &id, &fid, &p).await?;
+    Ok(Json(preview))
+}
+
+pub(crate) async fn convert_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path((id, fid)): Path<(String, String)>, Json(p): Json<ConvertPayload>) -> Result<Json<Value>, OpError> {
+    let (table, old, source, target, values, preview) = conversion(&repo, &id, &fid, &p).await?;
+    let mut new_fields = old.clone();
+    for f in new_fields.iter_mut() {
+        if f.id == source.id {
+            f.hidden_in_version = Some(table.schema_version + 1);
+        }
+    }
+    new_fields.push(target.clone());
+    let mut extra = Vec::new();
+    for (record_id, v, mut map) in values {
+        if let Ok(c) = convert_value(&v, &target) {
+            if !c.is_null() {
+                map.insert(target.key.clone(), c);
+                extra.push(st("UPDATE data_records SET values_json = ?1 WHERE id = ?2", vec![DVal::t(Value::Object(map).to_string()), DVal::t(record_id)]));
+            }
+        }
+    }
+    // Widgets bound to the old field follow the conversion.
+    extra.push(st("UPDATE layout_field_bindings SET field_id = ?1 WHERE table_id = ?2 AND field_id = ?3", vec![DVal::t(&target.id), DVal::t(&id), DVal::t(&source.id)]));
+    let version = commit_schema(&repo, &table, &old, new_fields, "field.convert", Some(&principal.username), extra).await?;
+    rebind_layout_widgets(&repo, &id, &source.id, &target.id).await?;
+    Ok(Json(json!({"field": target, "hidden_field_id": source.id, "schema_version": version, "preview": preview})))
+}
+
+/// Point widgets in layout drafts that used `from` at `to` (draft only; live
+/// revisions keep their pin until the next publish).
+async fn rebind_layout_widgets(repo: &ClientRepository, table_id: &str, from: &str, to: &str) -> Result<(), String> {
+    let rows = q(repo, "SELECT DISTINCT layout_id FROM layout_field_bindings WHERE table_id = ?1 AND field_id = ?2", &[DVal::t(table_id), DVal::t(to)]).await?;
+    for r in rows {
+        let Some(mut layout) = repo.get_layout(&r[0].s()).await? else { continue };
+        let mut changed = false;
+        for w in layout.widgets.iter_mut() {
+            if w.props.get("data_field_id").and_then(Value::as_str) == Some(from) {
+                w.props["data_field_id"] = json!(to);
+                changed = true;
+            }
+        }
+        if changed {
+            layout.updated_at = now();
+            repo.save_layout(&layout).await?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn versions_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
+    table_or_404(&repo, &id).await?;
+    let rows = q(&repo, "SELECT version, change_json, created_at, created_by FROM data_table_versions WHERE table_id = ?1 ORDER BY version DESC LIMIT 500", &[DVal::t(&id)]).await?;
+    let versions: Vec<Value> = rows.iter().map(|r| json!({"version": r[0].int(), "changes": r[1].text().and_then(|s| serde_json::from_str::<Value>(&s).ok()), "created_at": r[2].text(), "created_by": r[3].text()})).collect();
+    Ok(Json(json!({"versions": versions})))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DiffQuery {
+    #[serde(default)]
+    from: Option<i64>,
+}
+
+pub(crate) async fn version_diff_handler(State(repo): State<ClientRepository>, Path((id, version)): Path<(String, i64)>, Query(dq): Query<DiffQuery>) -> Result<Json<Value>, OpError> {
+    table_or_404(&repo, &id).await?;
+    let from = dq.from.unwrap_or(version - 1);
+    let new = version_fields(&repo, &id, version).await?.ok_or_else(|| OpError::NotFound("Version not found".into()))?;
+    let old = if from >= 1 { version_fields(&repo, &id, from).await?.unwrap_or_default() } else { vec![] };
+    Ok(Json(json!({"from": from, "to": version, "changes": diff_fields(&old, &new), "fields": new})))
+}
+
+pub(crate) async fn history_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
+    table_or_404(&repo, &id).await?;
+    let rows = q(&repo, "SELECT at, actor, action, target, detail_json FROM data_audit WHERE table_id = ?1 ORDER BY at DESC LIMIT 500", &[DVal::t(&id)]).await?;
+    let entries: Vec<Value> = rows.iter().map(|r| json!({"at": r[0].text(), "actor": r[1].text(), "action": r[2].text(), "target": r[3].text(), "detail": r[4].text().and_then(|s| serde_json::from_str::<Value>(&s).ok())})).collect();
+    Ok(Json(json!({"history": entries})))
+}
+
+pub(crate) async fn used_by_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
+    table_or_404(&repo, &id).await?;
+    Ok(Json(json!({"used_by": used_by(&repo, &id).await?})))
+}
+
+pub(crate) async fn records_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Query(query): Query<RecordQuery>) -> Result<Json<Value>, OpError> {
+    table_or_404(&repo, &id).await?;
+    let limit = query.limit.unwrap_or(100).clamp(1, MAX_PAGE);
+    let fields = load_fields(&repo, &id).await?;
+    let mut records = list_records(&repo, &id, &query, limit).await?;
+    let masked = !can(&principal, "data_pii_view");
+    if masked {
+        for r in records.iter_mut() {
+            mask_pii(r, &fields);
+        }
+    }
+    let next = (records.len() as i64 == limit).then(|| records.last().map(|r| format!("{}|{}", r["received_at"].as_str().unwrap_or(""), r["id"].as_str().unwrap_or("")))).flatten();
+    if masked && fields.iter().any(|f| f.pii) {
+        let _ = tx(&repo, &[audit_stmt(Some(&principal.username), "records.view_masked", Some(&id), None, &json!({"count": records.len()}))]).await;
+    } else if fields.iter().any(|f| f.pii) {
+        let _ = tx(&repo, &[audit_stmt(Some(&principal.username), "records.view_pii", Some(&id), None, &json!({"count": records.len()}))]).await;
+    }
+    Ok(Json(json!({"records": records, "next": next, "pii_masked": masked})))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DeleteRecordsPayload {
+    ids: Vec<String>,
+}
+
+pub(crate) async fn delete_records_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(p): Json<DeleteRecordsPayload>) -> Result<Json<Value>, OpError> {
+    table_or_404(&repo, &id).await?;
+    if p.ids.is_empty() || p.ids.len() > 1000 || p.ids.iter().any(|r| r.is_empty() || r.len() > 64) {
+        return Err(OpError::Invalid("Send 1-1000 record ids".into()));
+    }
+    let at = now();
+    let mut statements = Vec::new();
+    for rid in &p.ids {
+        statements.push(st("UPDATE data_records SET deleted_at = ?1 WHERE id = ?2 AND table_id = ?3 AND deleted_at IS NULL", vec![DVal::t(&at), DVal::t(rid), DVal::t(&id)]));
+        statements.push(st("DELETE FROM data_unique_keys WHERE record_id = ?1", vec![DVal::t(rid)]));
+    }
+    statements.push(audit_stmt(Some(&principal.username), "records.delete", Some(&id), None, &json!({"ids": p.ids})));
+    let counts = tx(&repo, &statements).await.map_err(|e| tx_err(e, "Records"))?;
+    let deleted: u64 = counts.iter().step_by(2).take(p.ids.len()).sum();
+    Ok(Json(json!({"deleted": deleted})))
+}
+
+pub(crate) async fn unmatched_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
+    table_or_404(&repo, &id).await?;
+    Ok(Json(json!({"unmatched": unmatched(&repo, &id).await?})))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PromotePayload {
+    key: String,
+    #[serde(default)]
+    label: Option<String>,
+    #[serde(default, rename = "type")]
+    field_type: Option<String>,
+    #[serde(default)]
+    config: Option<Value>,
+}
+
+pub(crate) async fn promote_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(p): Json<PromotePayload>) -> Result<Json<Value>, OpError> {
+    let table = table_or_404(&repo, &id).await?;
+    let found = unmatched(&repo, &id).await?.into_iter().find(|u| u["key"] == json!(p.key)).ok_or_else(|| OpError::NotFound("No unmatched data under that key".into()))?;
+    let old = load_fields(&repo, &id).await?;
+    let taken: Vec<String> = old.iter().map(|f| f.key.clone()).collect();
+    let field_type = p.field_type.clone().unwrap_or_else(|| found["inferred_type"].as_str().unwrap_or("text").to_string());
+    let input = FieldInput {
+        label: Some(p.label.clone().filter(|l| !l.trim().is_empty()).unwrap_or_else(|| found["suggested_label"].as_str().unwrap_or(&p.key).to_string())),
+        field_type: Some(field_type),
+        key: Some(p.key.clone()),
+        config: Some(p.config.clone().unwrap_or_else(|| found["config"].clone())),
+        ..Default::default()
+    };
+    let field = build_field(&input, &taken, table.schema_version + 1, old.iter().map(|f| f.position).max().unwrap_or(-1) + 1).map_err(OpError::Invalid)?;
+    let (extra, moved, kept) = backfill_statements(&repo, &id, &p.key, &field).await?;
+    let mut new_fields = old.clone();
+    new_fields.push(field.clone());
+    let version = commit_schema(&repo, &table, &old, new_fields, "unmatched.promote", Some(&principal.username), extra).await?;
+    Ok(Json(json!({"field": field, "schema_version": version, "moved": moved, "kept_unmatched": kept})))
+}
+
+pub(crate) async fn export_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Query(query): Query<RecordQuery>) -> Result<Response, OpError> {
+    let table = table_or_404(&repo, &id).await?;
+    let fields = load_fields(&repo, &id).await?;
+    let mask = !can(&principal, "data_pii_view");
+    let csv = export_csv(&repo, &table, &fields, query.include_hidden.unwrap_or(false), mask).await?;
+    let _ = tx(&repo, &[audit_stmt(Some(&principal.username), "records.export", Some(&id), Some(&table.name), &json!({"bytes": csv.len(), "pii_masked": mask}))]).await;
+    let filename = format!("{}-{}.csv", table.slug, Utc::now().format("%Y%m%d-%H%M%S"));
+    Ok((
+        [
+            (axum::http::header::CONTENT_TYPE, "text/csv; charset=utf-8".to_string()),
+            (axum::http::header::CONTENT_DISPOSITION, format!("attachment; filename=\"{filename}\"")),
+        ],
+        format!("\u{feff}{csv}"),
+    )
+        .into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct FromLayoutPayload {
+    layout_id: String,
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    widget_ids: Option<Vec<String>>,
+}
+
+fn field_input_for_widget(widget: &crate::models::Widget) -> Option<FieldInput> {
+    let t = widget_type_name(widget);
+    if !FORM_WIDGETS.contains(&t.as_str()) {
+        return None;
+    }
+    let label = widget.props.get("label").and_then(Value::as_str).filter(|l| !l.trim().is_empty()).unwrap_or(&t).to_string();
+    let options: Vec<Value> = widget.props.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
+    let (field_type, config) = match t.as_str() {
+        "checkbox" => ("bool", json!({})),
+        "checkbox-list" => ("multiselect", json!({"options": options})),
+        "dropdown" | "radio" => ("select", json!({"options": options})),
+        _ if widget.props.get("multiline").and_then(Value::as_bool) == Some(true) => ("long_text", json!({})),
+        _ => ("text", json!({})),
+    };
+    Some(FieldInput { label: Some(label.chars().take(MAX_LABEL_LEN).collect()), field_type: Some(field_type.into()), config: Some(config), ..Default::default() })
+}
+
+pub(crate) async fn from_layout_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Json(p): Json<FromLayoutPayload>) -> Result<Json<Value>, OpError> {
+    let mut layout = repo.get_layout(&p.layout_id).await?.ok_or_else(|| OpError::NotFound("Layout not found".into()))?;
+    let mut picked: Vec<(String, FieldInput)> = Vec::new();
+    for w in &layout.widgets {
+        if p.widget_ids.as_ref().is_some_and(|ids| !ids.contains(&w.id)) || widget_field_id(w).is_some() {
+            continue;
+        }
+        if let Some(input) = field_input_for_widget(w) {
+            picked.push((w.id.clone(), input));
+        }
+    }
+    if picked.is_empty() {
+        return Err(OpError::Invalid("This layout has no unbound form widgets".into()));
+    }
+    let name = p.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("{} data", layout.name));
+    let (table, fields) = create_table(&repo, NewTable { name: &name, description: Some("Created from a form layout."), fields: picked.iter().map(|(_, f)| f.clone()).collect(), source: "layout", template_id: None, pii_level: None, slug: None, id: None }, Some(&principal.username)).await?;
+    for ((widget_id, _), field) in picked.iter().zip(fields.iter()) {
+        if let Some(w) = layout.widgets.iter_mut().find(|w| &w.id == widget_id) {
+            w.props["data_field_id"] = json!(field.id);
+        }
+    }
+    layout.interactive = true;
+    layout.updated_at = now();
+    repo.save_layout(&layout).await?;
+    let mut binding = get_binding(&repo, &layout.id).await?.unwrap_or_default();
+    binding.table_id = Some(table.id.clone());
+    set_binding(&repo, &layout.id, &binding).await?;
+    sync_layout_bindings(&repo, &layout).await?;
+    Ok(Json(json!({"table": table, "fields": fields, "layout": layout, "binding": binding})))
+}
+
+#[derive(Debug, Deserialize, Default)]
+pub(crate) struct FormLayoutPayload {
+    #[serde(default)]
+    name: Option<String>,
+}
+
+pub(crate) async fn form_layout_handler(State(repo): State<ClientRepository>, Path(id): Path<String>, Json(p): Json<FormLayoutPayload>) -> Result<Json<Value>, OpError> {
+    let table = table_or_404(&repo, &id).await?;
+    let fields = load_fields(&repo, &id).await?;
+    let layout_id = Uuid::new_v4().to_string();
+    let name = p.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("{} form", table.name));
+    let mut layout: crate::models::Layout = serde_json::from_value(form_layout_for(&table, &fields, &layout_id, &name)).map_err(|e| OpError::Internal(e.to_string()))?;
+    crate::layout_normalize::normalize_layout(&mut layout);
+    repo.save_layout(&layout).await?;
+    let binding = LayoutBinding { table_id: Some(table.id.clone()), thank_you_message: Some("Thank you!".into()), thank_you_seconds: Some(4), idle_seconds: Some(60), consent_text: None };
+    set_binding(&repo, &layout.id, &binding).await?;
+    sync_layout_bindings(&repo, &layout).await?;
+    Ok(Json(json!({"layout": layout, "binding": binding})))
+}
+
+pub(crate) async fn legacy_sync_handler(State(repo): State<ClientRepository>) -> Result<Json<Value>, OpError> {
+    Ok(Json(sync_legacy(&repo).await?))
+}
+
+pub(crate) async fn get_binding_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
+    let layout = repo.get_layout(&id).await?.ok_or_else(|| OpError::NotFound("Layout not found".into()))?;
+    let binding = get_binding(&repo, &id).await?;
+    let (errors, warnings, bound) = binding_report(&repo, &layout).await?;
+    let fields = bound.as_ref().map(|(_, f, _)| f.clone()).unwrap_or_default();
+    let table = bound.map(|(t, _, _)| t);
+    Ok(Json(json!({"binding": binding, "table": table, "fields": fields, "errors": errors, "warnings": warnings})))
+}
+
+pub(crate) async fn put_binding_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(binding): Json<LayoutBinding>) -> Result<Json<Value>, OpError> {
+    let layout = repo.get_layout(&id).await?.ok_or_else(|| OpError::NotFound("Layout not found".into()))?;
+    let binding = binding.clean().map_err(OpError::Invalid)?;
+    if let Some(tid) = binding.table_id.as_deref() {
+        table_or_404(&repo, tid).await?;
+    }
+    set_binding(&repo, &id, &binding).await?;
+    sync_layout_bindings(&repo, &layout).await?;
+    let _ = tx(&repo, &[audit_stmt(Some(&principal.username), "layout.binding", binding.table_id.as_deref(), Some(&id), &json!({"layout": layout.name}))]).await;
+    get_binding_handler(State(repo), Path(id)).await
+}
+
+pub(crate) async fn submit_handler(
+    State(repo): State<ClientRepository>,
+    Extension(auth): Extension<crate::auth::AuthState>,
+    headers: HeaderMap,
+    Json(p): Json<SubmitPayload>,
+) -> Response {
+    let unauthorized = |msg: &str| (StatusCode::UNAUTHORIZED, Json(json!({"error": msg}))).into_response();
+    if p.client_id.is_empty() || p.client_id.len() > 128 || p.client_id.chars().any(char::is_control) {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "invalid client_id"}))).into_response();
+    }
+    let capability = headers.get("X-SCREENTRA-PLAYER-CAPABILITY").and_then(|v| v.to_str().ok());
+    let verified = match capability {
+        Some(token) => {
+            if !auth.verify_player_capability(token, &p.client_id, p.display_index) {
+                return unauthorized("invalid player capability");
+            }
+            true
+        }
+        None => {
+            if crate::api::require_client_or_admin_for_data(&repo, &auth, &p.client_id, &headers).await.is_err() {
+                return unauthorized("player capability required");
+            }
+            true
+        }
+    };
+    let address = crate::auth::client_ip(&headers);
+    match submit_record(&repo, p, verified, Some(&address)).await {
+        Ok(SubmitOutcome::Saved(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(SubmitOutcome::Duplicate(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Err(response) => response,
+    }
+}
+
+// ── Layout revision endpoints ───────────────────────────────────────────────
+
+pub(crate) async fn revision_list_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
+    Ok(Json(json!({"revisions": revision_meta(&repo, &id).await?})))
+}
+
+pub(crate) async fn revision_get_handler(State(repo): State<ClientRepository>, Path((id, rev)): Path<(String, i64)>) -> Result<Json<Value>, OpError> {
+    let (revision, snapshot) = revision_snapshot(&repo, &id, Some(rev)).await?.ok_or_else(|| OpError::NotFound("Revision not found".into()))?;
+    Ok(Json(json!({"revision": revision, "snapshot": snapshot})))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct RevisionDiffQuery {
+    #[serde(default)]
+    against: Option<String>,
+}
+
+pub(crate) async fn revision_diff_handler(State(repo): State<ClientRepository>, Path((id, rev)): Path<(String, i64)>, Query(dq): Query<RevisionDiffQuery>) -> Result<Json<Value>, OpError> {
+    let (_, snapshot) = revision_snapshot(&repo, &id, Some(rev)).await?.ok_or_else(|| OpError::NotFound("Revision not found".into()))?;
+    let (label, other) = match dq.against.as_deref().unwrap_or("draft") {
+        "draft" => ("draft".to_string(), serde_json::to_value(repo.get_layout(&id).await?.ok_or_else(|| OpError::NotFound("Layout not found".into()))?).unwrap_or_default()),
+        n => {
+            let n: i64 = n.parse().map_err(|_| OpError::Invalid("against must be 'draft' or a revision number".into()))?;
+            (format!("revision {n}"), revision_snapshot(&repo, &id, Some(n)).await?.ok_or_else(|| OpError::NotFound("Revision not found".into()))?.1)
+        }
+    };
+    Ok(Json(json!({"from": format!("revision {rev}"), "to": label, "diff": diff_layouts(&snapshot, &other)})))
+}
+
+pub(crate) async fn restore_draft_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path((id, rev)): Path<(String, i64)>) -> Result<Json<Value>, OpError> {
+    let (_, snapshot) = revision_snapshot(&repo, &id, Some(rev)).await?.ok_or_else(|| OpError::NotFound("Revision not found".into()))?;
+    let mut layout: crate::models::Layout = serde_json::from_value(snapshot).map_err(|e| OpError::Internal(e.to_string()))?;
+    let table_id = layout.data_capture.as_ref().and_then(|c| c.get("table_id")).and_then(Value::as_str).map(str::to_string);
+    layout.data_capture = None;
+    layout.id = id.clone();
+    layout.updated_at = now();
+    crate::layout_normalize::normalize_layout(&mut layout);
+    repo.save_layout(&layout).await?;
+    if let Some(tid) = table_id {
+        let mut binding = get_binding(&repo, &id).await?.unwrap_or_default();
+        binding.table_id = Some(tid);
+        set_binding(&repo, &id, &binding).await?;
+    }
+    sync_layout_bindings(&repo, &layout).await?;
+    let _ = tx(&repo, &[audit_stmt(Some(&principal.username), "layout.restore_draft", None, Some(&id), &json!({"revision": rev}))]).await;
+    Ok(Json(json!({"layout": layout, "restored_from": rev})))
+}
+
+#[cfg(test)]
+mod tests;

@@ -34,6 +34,16 @@ SERVER_URL="$RELEASE_BASE_URL/$RELEASE_BINARY_NAME"
 STATIC_URL="$RELEASE_BASE_URL/screentra-cast-static.tar.gz"
 INSTALLERS_URL="$RELEASE_BASE_URL/screentra-cast-installers.tar.gz"
 CHECKSUMS_URL="$RELEASE_BASE_URL/SHA256SUMS"
+UPDATE_BUNDLE_URL="$RELEASE_BASE_URL/screentra-cast-server-update.tar.gz"
+# Fresh-install steps (database, TLS, schema) stay pending until the schema step succeeds, so a rerun after a
+# failure repeats them (they are idempotent) instead of treating the half-installed server as an upgrade.
+FRESH_MARKER="$BOARD_INSTALL_DIR/.fresh-install-pending"
+UPDATE_PUBKEY_DIR="/etc/screentra-cast"
+UPDATE_PUBKEY_FILE="$UPDATE_PUBKEY_DIR/server-update-signing.pub"
+# Pinned server-update signing key (same as static/install/screentra-cast-server-update.pub in the release).
+PINNED_SERVER_UPDATE_PUBKEY='-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEA7jmRx4qkRZz/wtAx7w7/ObCEf513ihzAqFxz1Pv4vBU=
+-----END PUBLIC KEY-----'
 
 log() { printf '[screentra-cast-installer] %s\n' "$*"; }
 
@@ -53,12 +63,128 @@ _dl() {
 }
 
 verify_release_asset() {
-    local asset=$1
-    (cd "$TMP" && sha256sum -c "$CHECKSUMS_FILE" --ignore-missing 2>/dev/null) | grep -Fqx "$asset: OK" || {
+    # Capture the whole sha256sum output first: piping it into `grep -q` let grep exit early, and with
+    # pipefail the resulting SIGPIPE on sha256sum failed the check on reruns with stale files in $TMP.
+    local asset=$1 results
+    results="$(cd "$TMP" && sha256sum -c "$CHECKSUMS_FILE" --ignore-missing 2>/dev/null || true)"
+    printf '%s\n' "$results" | grep -Fx "$asset: OK" >/dev/null || {
         log "FATAL: SHA-256 verification failed for $asset"
         exit 1
     }
     log "SHA-256 verified: $asset"
+}
+
+provision_update_pubkey() {
+    mkdir -p "$UPDATE_PUBKEY_DIR"
+    chmod 0755 "$UPDATE_PUBKEY_DIR"
+    if [ -s "$UPDATE_PUBKEY_FILE" ] && ! cmp -s <(printf '%s\n' "$PINNED_SERVER_UPDATE_PUBKEY") "$UPDATE_PUBKEY_FILE"; then
+        log "Keeping the existing $UPDATE_PUBKEY_FILE (differs from the installer's pinned key)."
+    else
+        printf '%s\n' "$PINNED_SERVER_UPDATE_PUBKEY" > "$UPDATE_PUBKEY_FILE"
+        chmod 0644 "$UPDATE_PUBKEY_FILE"
+        log "Server update signing key provisioned: $UPDATE_PUBKEY_FILE"
+    fi
+}
+
+# Install binary, static files, add-on helpers and add-on seed from the signed server update bundle (the asset
+# the release workflow publishes).  The manifest signature is checked against the pinned key, then every
+# component against the SHA-256 the signed manifest records.
+install_from_update_bundle() {
+    local bundle="$TMP/screentra-cast-server-update.tar.gz" extract="$TMP/update-bundle"
+    command -v openssl >/dev/null 2>&1 || { log "FATAL: openssl is required to verify the update bundle."; exit 1; }
+    rm -rf "$extract"
+    mkdir -p "$extract"
+    python3 - "$bundle" "$extract" <<'PY'
+import pathlib, sys, tarfile
+archive, target = map(pathlib.Path, sys.argv[1:])
+with tarfile.open(archive, 'r:gz') as tf:
+    members = tf.getmembers()
+    for m in members:
+        p = pathlib.PurePosixPath(m.name)
+        if p.is_absolute() or '..' in p.parts or not (m.isfile() or m.isdir()):
+            raise SystemExit(f'unsafe update bundle member: {m.name}')
+    for m in members:
+        out = target.joinpath(*pathlib.PurePosixPath(m.name).parts)
+        if m.isdir():
+            out.mkdir(parents=True, exist_ok=True); continue
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with tf.extractfile(m) as src, out.open('wb') as dst:
+            dst.write(src.read())
+        out.chmod(m.mode & 0o777)
+PY
+    local root
+    root="$(find "$extract" -mindepth 1 -maxdepth 1 -type d -print -quit)"
+    [ -n "$root" ] && [ -f "$root/manifest.json" ] && [ -f "$root/manifest.sig" ] || { log "FATAL: update bundle has no manifest."; exit 1; }
+    openssl pkeyutl -verify -rawin -pubin -inkey "$UPDATE_PUBKEY_FILE" \
+        -sigfile "$root/manifest.sig" -in "$root/manifest.json" >/dev/null 2>&1 || {
+        log "FATAL: update bundle manifest signature does not verify against $UPDATE_PUBKEY_FILE"
+        exit 1
+    }
+    log "Update bundle manifest signature verified."
+    python3 - "$root" <<'PY'
+import hashlib, json, os, sys
+root = sys.argv[1]
+m = json.load(open(os.path.join(root, 'manifest.json')))
+def fsha(p):
+    h = hashlib.sha256()
+    with open(p, 'rb') as f:
+        for b in iter(lambda: f.read(65536), b''): h.update(b)
+    return h.hexdigest()
+def dsha(d):  # same canonical form as the server's sha256_of_directory
+    files = []
+    for dp, dns, fns in os.walk(d):
+        for fn in fns:
+            a = os.path.join(dp, fn)
+            if os.path.isfile(a) and not os.path.islink(a):
+                files.append((os.path.relpath(a, d).replace(os.sep, '/'), a))
+    files.sort(key=lambda x: x[0].encode())
+    h = hashlib.sha256()
+    for rel, a in files:
+        h.update(rel.encode()); h.update(b'\0')
+        with open(a, 'rb') as f: h.update(f.read())
+        h.update(b'\0')
+    return h.hexdigest()
+def need(cond, msg):
+    if not cond: raise SystemExit('FATAL: ' + msg)
+need(fsha(os.path.join(root, 'signage')) == m['binary_sha256'], 'binary SHA-256 mismatch')
+need(dsha(os.path.join(root, 'static')) == m['static_sha256'], 'static SHA-256 mismatch')
+if m.get('has_addon_seed'):
+    need(dsha(os.path.join(root, 'addon-seed')) == m.get('addon_seed_sha256'), 'add-on seed SHA-256 mismatch')
+allowed = {'screentra-addon-host', 'screentra-addon-launch'}
+for name, want in (m.get('helpers') or {}).items():
+    need(name in allowed, 'unknown helper ' + name)
+    need(fsha(os.path.join(root, 'helpers', name)) == want, 'helper SHA-256 mismatch: ' + name)
+print('verified', m.get('version'))
+PY
+    log "Update bundle contents verified against the signed manifest."
+    install -o "$BOARD_USER" -g "$BOARD_USER" -m 0755 "$root/signage" "$BIN.new"
+    mv -f "$BIN.new" "$BIN"
+    log "Binary installed: $BIN"
+    local h
+    for h in screentra-addon-host screentra-addon-launch; do
+        if [ -f "$root/helpers/$h" ]; then
+            install -o "$BOARD_USER" -g "$BOARD_USER" -m 0755 "$root/helpers/$h" "$BOARD_INSTALL_DIR/$h.new"
+            mv -f "$BOARD_INSTALL_DIR/$h.new" "$BOARD_INSTALL_DIR/$h"
+            log "Add-on helper installed: $BOARD_INSTALL_DIR/$h"
+        fi
+    done
+    if [ ! -f "$root/helpers/screentra-addon-host" ]; then
+        log "WARNING: this release has no add-on provider helper; weather/traffic data will not refresh."
+    fi
+    if [ -d "$root/addon-seed" ]; then
+        rm -rf "$BOARD_INSTALL_DIR/addon-seed.next"
+        cp -a "$root/addon-seed" "$BOARD_INSTALL_DIR/addon-seed.next"
+        rm -rf "$BOARD_INSTALL_DIR/addon-seed"
+        mv "$BOARD_INSTALL_DIR/addon-seed.next" "$BOARD_INSTALL_DIR/addon-seed"
+        chown -R "$BOARD_USER:$BOARD_USER" "$BOARD_INSTALL_DIR/addon-seed"
+        log "First-party add-on packages installed: $BOARD_INSTALL_DIR/addon-seed"
+    fi
+    mkdir -p "$BOARD_INSTALL_DIR/static"
+    cp -a "$root/static/." "$BOARD_INSTALL_DIR/static/"
+    chown -R "$BOARD_USER:$BOARD_USER" "$BOARD_INSTALL_DIR/static/"
+    [ -d "$BOARD_INSTALL_DIR/static/js" ] || { log "FATAL: update bundle did not produce static/js/."; exit 1; }
+    rm -rf "$extract"
+    log "Static files installed OK."
 }
 
 # ── PostgreSQL provisioning ───────────────────────────────────────────────────
@@ -227,11 +353,14 @@ fi
 ensure_ffmpeg
 ensure_share_tools
 
-if [ ! -f "$ENV_FILE" ]; then
+if [ ! -f "$ENV_FILE" ] || [ -f "$FRESH_MARKER" ]; then
     FRESH_INSTALL="true"
-    log "Fresh install detected; PostgreSQL will be provisioned."
+    mkdir -p "$BOARD_INSTALL_DIR"
+    : > "$FRESH_MARKER"
+    log "Fresh install detected (or a previous fresh install did not finish); PostgreSQL will be provisioned."
     provision_postgresql
 fi
+provision_update_pubkey
 
 
 # ── Create directories ────────────────────────────────────────────────────────
@@ -246,26 +375,35 @@ chown -R "$BOARD_USER:$BOARD_USER" "$BOARD_HOME"
 log "Directories created."
 
 # ── Download release assets ────────────────────────────────────────────────────
-log "Downloading release checksums..."
 mkdir -p "$TMP"
-CHECKSUMS_FILE="$TMP/SHA256SUMS"
-_dl "$CHECKSUMS_URL" "$CHECKSUMS_FILE"
-_dl "$SERVER_URL" "$TMP/$RELEASE_BINARY_NAME"
-verify_release_asset "$RELEASE_BINARY_NAME"
-mv "$TMP/$RELEASE_BINARY_NAME" "$BIN"
-chown "$BOARD_USER:$BOARD_USER" "$BIN"
-chmod +x "$BIN"
-log "Binary installed: $BIN"
+rm -f "$TMP/screentra-cast-server-update.tar.gz" "$TMP/SHA256SUMS"
+RELEASE_FORMAT="update-bundle"
+if _dl "$UPDATE_BUNDLE_URL" "$TMP/screentra-cast-server-update.tar.gz" 2>/dev/null; then
+    log "Installing from the signed server update bundle."
+    install_from_update_bundle
+else
+    RELEASE_FORMAT="legacy"
+    log "No signed update bundle in this release; using the legacy SHA256SUMS assets."
+    log "Downloading release checksums..."
+    mkdir -p "$TMP"
+    CHECKSUMS_FILE="$TMP/SHA256SUMS"
+    _dl "$CHECKSUMS_URL" "$CHECKSUMS_FILE"
+    _dl "$SERVER_URL" "$TMP/$RELEASE_BINARY_NAME"
+    verify_release_asset "$RELEASE_BINARY_NAME"
+    mv "$TMP/$RELEASE_BINARY_NAME" "$BIN"
+    chown "$BOARD_USER:$BOARD_USER" "$BIN"
+    chmod +x "$BIN"
+    log "Binary installed: $BIN"
 
-_dl "$STATIC_URL" "$TMP/screentra-cast-static.tar.gz"
-verify_release_asset "screentra-cast-static.tar.gz"
+    _dl "$STATIC_URL" "$TMP/screentra-cast-static.tar.gz"
+    verify_release_asset "screentra-cast-static.tar.gz"
 
-# Extract regular files only after validating every archive member.
-log "Extracting static files..."
-STAGING_DIR="$TMP/static-staging"
-rm -rf "$STAGING_DIR"
-mkdir -p "$STAGING_DIR" "$BOARD_INSTALL_DIR/static"
-python3 - "$TMP/screentra-cast-static.tar.gz" "$STAGING_DIR" <<'PY'
+    # Extract regular files only after validating every archive member.
+    log "Extracting static files..."
+    STAGING_DIR="$TMP/static-staging"
+    rm -rf "$STAGING_DIR"
+    mkdir -p "$STAGING_DIR" "$BOARD_INSTALL_DIR/static"
+    python3 - "$TMP/screentra-cast-static.tar.gz" "$STAGING_DIR" <<'PY'
 import pathlib, sys, tarfile
 archive, target = map(pathlib.Path, sys.argv[1:])
 with tarfile.open(archive, 'r:gz') as tf:
@@ -281,11 +419,12 @@ with tarfile.open(archive, 'r:gz') as tf:
             dst.write(src.read())
         out.chmod(m.mode & 0o777)
 PY
-cp -a "$STAGING_DIR/." "$BOARD_INSTALL_DIR/static/"
-rm -rf "$STAGING_DIR"
-chown -R "$BOARD_USER:$BOARD_USER" "$BOARD_INSTALL_DIR/static/"
-[ -d "$BOARD_INSTALL_DIR/static/js" ] || { log "FATAL: static extraction did not produce js/."; exit 1; }
-log "Static files extracted OK."
+    cp -a "$STAGING_DIR/." "$BOARD_INSTALL_DIR/static/"
+    rm -rf "$STAGING_DIR"
+    chown -R "$BOARD_USER:$BOARD_USER" "$BOARD_INSTALL_DIR/static/"
+    [ -d "$BOARD_INSTALL_DIR/static/js" ] || { log "FATAL: static extraction did not produce js/."; exit 1; }
+    log "Static files extracted OK."
+fi
 
 # Install the root-only share helper separately from the board service user.
 SHARE_HELPER_SOURCE="$BOARD_INSTALL_DIR/static/install/screentra-share-helper.py"
@@ -303,13 +442,15 @@ if [ "$FRESH_INSTALL" = "true" ]; then
     provision_local_tls
 fi
 
-# Make the signed installer archive available to clients.
+# Make the signed installer archive available to clients (update bundles already carry it in static/install).
 mkdir -p "$BOARD_INSTALL_DIR/static/install"
-_dl "$INSTALLERS_URL" "$TMP/screentra-cast-installers.tar.gz"
-verify_release_asset "screentra-cast-installers.tar.gz"
-cp "$TMP/screentra-cast-installers.tar.gz" "$BOARD_INSTALL_DIR/static/install/"
-chown "$BOARD_USER:$BOARD_USER" "$BOARD_INSTALL_DIR/static/install/screentra-cast-installers.tar.gz"
-log "Client installers tarball saved to static/install/."
+if [ "$RELEASE_FORMAT" = "legacy" ]; then
+    _dl "$INSTALLERS_URL" "$TMP/screentra-cast-installers.tar.gz"
+    verify_release_asset "screentra-cast-installers.tar.gz"
+    cp "$TMP/screentra-cast-installers.tar.gz" "$BOARD_INSTALL_DIR/static/install/"
+    chown "$BOARD_USER:$BOARD_USER" "$BOARD_INSTALL_DIR/static/install/screentra-cast-installers.tar.gz"
+    log "Client installers tarball saved to static/install/."
+fi
 
 # ── Write env file ────────────────────────────────────────────────────────────
 log "Writing env file..."
@@ -317,6 +458,10 @@ declare -A env_lines
 
 if [ -f "$ENV_FILE" ]; then
     while IFS='=' read -r k v; do
+        # The file is written with printf %q (backslash-escaped); undo one level of escaping here, otherwise every
+        # upgrade doubles the backslashes in values with spaces (the PostgreSQL URL) and the server cannot start.
+        # (sed, not eval: this file belongs to the unprivileged service user.)
+        v=$(printf '%s' "$v" | sed 's/\\\(.\)/\1/g')
         [ -n "$k" ] && env_lines["$k"]="$v"
     done < "$ENV_FILE"
 fi
@@ -373,6 +518,7 @@ if [ "$FRESH_INSTALL" = "true" ]; then
     runuser -u "$BOARD_USER" -- env SIGNAGE_DATABASE_URL="$POSTGRES_URL" "$BIN" --postgres-schema
     runuser -u "$BOARD_USER" -- env PGHOST=/var/run/postgresql PGDATABASE="$POSTGRES_DB" PGUSER="$BOARD_USER" psql -Atqc "SELECT 1" >/dev/null
     log "PostgreSQL schema and peer authentication verified."
+    rm -f "$FRESH_MARKER"
 fi
 
 # ── Write systemd system service ──────────────────────────────────────────────
@@ -391,6 +537,12 @@ ExecStart=/home/board/server/screentra-cast-server
 WorkingDirectory=/home/board/server
 Restart=on-failure
 RestartSec=5s
+# In-app updates restart the server by exiting with status 75 after the new binary is in place (the unit is hardened
+# with NoNewPrivileges, so the server cannot run `sudo systemctl restart`).  Restart on that status whatever
+# Restart= says, and do not report it as a failure.  Servers installed before 0.1.13-rc.3 (Restart=on-failure
+# without these two lines) restart on it too, because it is a non-zero exit.
+RestartForceExitStatus=75
+SuccessExitStatus=75
 StandardOutput=journal
 StandardError=journal
 NoNewPrivileges=yes
@@ -414,15 +566,18 @@ log "Service file written."
 log "Starting service..."
 systemctl daemon-reload
 systemctl enable screentra-cast-server.service
-systemctl start screentra-cast-server.service
+# restart, not start: on an upgrade the old binary may still be running and would otherwise keep serving.
+systemctl restart screentra-cast-server.service
 
 # ── Wait for server ──────────────────────────────────────────────────────────
 log "Waiting for server to start..."
 port="${BOARD_LISTEN_ADDR#*:}"
 startup_timeout="${SCREENTRA_CAST_STARTUP_TIMEOUT:-90}"
 for i in $(seq 1 "$startup_timeout"); do
-    if curl --fail --silent --show-error --cacert "$CERT_DIR/screentra-cast-local-ca.crt" \
-        "https://127.0.0.1:$port/api/version" > /dev/null 2>&1; then
+    # /api/setup/status is public; any HTTP answer (including 401 from an auth-protected route) means it is up.
+    code="$(curl --silent --output /dev/null --write-out '%{http_code}' --cacert "$CERT_DIR/screentra-cast-local-ca.crt" \
+        "https://127.0.0.1:$port/api/setup/status" 2>/dev/null || true)"
+    if [ "$code" = "200" ] || [ "$code" = "401" ] || [ "$code" = "403" ]; then
         log "Server is up on HTTPS port $port."
         break
     fi

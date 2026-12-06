@@ -6,13 +6,13 @@ pub struct Widget {
     pub id: String,
     #[serde(alias = "type")]
     pub widget_type: WidgetType,
-    /// X position as percentage of display width (0.0 - 1.0)
+    /// X position as percent of display width (0 - 100; legacy 0 - 1 values are normalized on save/start)
     pub x: f32,
-    /// Y position as percentage of display height (0.0 - 1.0)
+    /// Y position as percent of display height (0 - 100; legacy 0 - 1 values are normalized on save/start)
     pub y: f32,
-    /// Width as percentage of display width (0.0 - 1.0)
+    /// Width as percent of display width (0 - 100; legacy 0 - 1 values are normalized on save/start)
     pub w: f32,
-    /// Height as percentage of display height (0.0 - 1.0)
+    /// Height as percent of display height (0 - 100; legacy 0 - 1 values are normalized on save/start)
     pub h: f32,
     /// Z-index for layering (higher = on top)
     pub z: i32,
@@ -104,6 +104,10 @@ pub struct Layout {
     pub created_at: String,
     #[serde(default)]
     pub updated_at: String,
+    /// Data-capture pin (table id, schema version, field specs) embedded at
+    /// publish time so every revision snapshot records what it collects.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_capture: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

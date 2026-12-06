@@ -77,6 +77,9 @@ pub struct UpdateStatus {
     pub release_channel: String,
     pub state: String,
     pub current_version: String,
+    /// Exact installed release tag (`v0.1.13-rc.3`); `current_version` is the bare Cargo version.
+    #[serde(default)]
+    pub current_tag: String,
     pub current_commit: String,
     pub checked_at: Option<String>,
     pub latest_tag: Option<String>,
@@ -195,16 +198,30 @@ pub fn read_status() -> UpdateStatus {
         .to_string();
     status.rollback_available = version::rollback_available();
     status.previous_version = version::previous_version();
-    if status.current_version.is_empty() {
-        status.current_version = version::VERSION.to_string();
-    }
-    if status.current_commit.is_empty() {
-        status.current_commit = version::GIT_COMMIT.to_string();
-    }
+    // What is installed is a fact about this binary, not about the last check: a status written by the previous
+    // binary (before an update restarted us) must not keep describing it.
+    status.current_version = version::VERSION.to_string();
+    status.current_tag = version::release_tag().to_string();
+    status.current_commit = version::GIT_COMMIT.to_string();
     if status.state.is_empty() {
         status.state = "unknown".to_string();
     }
+    reconcile_state(&mut status);
     status
+}
+
+/// A persisted "available"/"applying" is only true while the offered release is newer than what is installed.
+/// After an update restarted the server into that release, nothing is available any more.
+fn reconcile_state(status: &mut UpdateStatus) {
+    if status.state != "available" && status.state != "applying" {
+        return;
+    }
+    let offered = status.latest_tag.as_deref().unwrap_or("");
+    if version::SemVer::parse(offered).is_some() && !version::is_newer_than_installed(offered) {
+        status.state = "current".to_string();
+        status.error = None;
+        status.blocked_release_tag = None;
+    }
 }
 
 fn write_status(status: &UpdateStatus) -> Result<(), String> {
@@ -214,6 +231,7 @@ fn write_status(status: &UpdateStatus) -> Result<(), String> {
 fn error_status(message: impl Into<String>) -> UpdateStatus {
     let mut status = read_status();
     status.current_version = version::VERSION.to_string();
+    status.current_tag = version::release_tag().to_string();
     status.current_commit = version::GIT_COMMIT.to_string();
     status.checked_at = Some(Utc::now().to_rfc3339());
     status.state = "error".to_string();
@@ -225,22 +243,8 @@ fn normalized_version(value: &str) -> &str {
     value.trim().trim_start_matches(['v', 'V'])
 }
 
-fn semver_tuple(value: &str) -> Option<(u64, u64, u64)> {
-    let value = normalized_version(value).split(['-', '+']).next()?;
-    let mut parts = value.split('.');
-    Some((
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-        parts.next()?.parse().ok()?,
-    ))
-}
-
 fn is_newer_release(tag: &str) -> bool {
-    let current = version::VERSION;
-    match (semver_tuple(tag), semver_tuple(current)) {
-        (Some(latest), Some(current)) => latest > current,
-        _ => normalized_version(tag) != normalized_version(current),
-    }
+    version::is_newer_than_installed(tag)
 }
 
 fn truncate_notes(body: Option<String>) -> Option<String> {
@@ -273,16 +277,11 @@ fn selected_release_channel() -> &'static str {
     validated_release_channel(&read_settings().release_channel).unwrap_or("stable")
 }
 
-fn release_is_applicable(tag: &str, channel: &str) -> bool {
-    match channel {
-        "rc" => match (semver_tuple(tag), semver_tuple(version::VERSION)) {
-            (Some(candidate), Some(current)) => {
-                candidate > current || (candidate == current && normalized_version(tag) != normalized_version(version::VERSION))
-            }
-            _ => normalized_version(tag) != normalized_version(version::VERSION),
-        },
-        _ => is_newer_release(tag),
-    }
+/// Both channels offer a release only when its full SemVer (pre-release part included) is newer than the installed
+/// release tag: `0.1.13-rc.2 < 0.1.13-rc.3 < 0.1.13`.  The channel decides which releases are fetched (see
+/// `fetch_release_for_channel`), not how they compare.
+fn release_is_applicable(tag: &str, _channel: &str) -> bool {
+    is_newer_release(tag)
 }
 
 async fn fetch_release_for_channel(channel: &str) -> Result<(GithubRelease, GithubAsset), String> {
@@ -304,14 +303,21 @@ async fn fetch_release_for_channel(channel: &str) -> Result<(GithubRelease, Gith
     } else {
         vec![read_release_json(response).await?]
     };
-    let release = releases.into_iter()
-        .filter(|release| !release.draft && (channel == "rc" && release.prerelease || channel != "rc" && !release.prerelease))
-        .find(|release| release.assets.iter().any(|asset| asset.name == configured_asset))
-        .ok_or_else(|| if channel == "rc" {
-            format!("GitHub has no published RC/pre-release containing required asset {configured_asset}")
-        } else {
-            format!("GitHub has no published stable release containing required asset {configured_asset}")
-        })?;
+    let eligible = releases.into_iter()
+        .filter(|release| !release.draft && (channel == "rc" || !release.prerelease))
+        .filter(|release| release.assets.iter().any(|asset| asset.name == configured_asset));
+    // The RC channel follows the newest release of either kind, so a final 0.1.13 supersedes 0.1.13-rc.N; the list
+    // is in creation order, which is not version order.
+    let release = if channel == "rc" {
+        eligible.max_by_key(|release| version::SemVer::parse(&release.tag_name))
+    } else {
+        eligible.into_iter().next()
+    }
+    .ok_or_else(|| if channel == "rc" {
+        format!("GitHub has no published release containing required asset {configured_asset}")
+    } else {
+        format!("GitHub has no published stable release containing required asset {configured_asset}")
+    })?;
     let asset = release.assets.iter().find(|asset| asset.name == configured_asset)
         .cloned().ok_or_else(|| "selected GitHub release asset disappeared".to_string())?;
     Ok((release, asset))
@@ -326,6 +332,7 @@ fn release_status(release: &GithubRelease, asset: &GithubAsset) -> UpdateStatus 
     status.auto_update = read_settings().auto_update;
     status.release_channel = selected_release_channel().to_string();
     status.current_version = version::VERSION.to_string();
+    status.current_tag = version::release_tag().to_string();
     status.current_commit = version::GIT_COMMIT.to_string();
     status.checked_at = Some(Utc::now().to_rfc3339());
     status.latest_tag = Some(release.tag_name.clone());
@@ -472,8 +479,16 @@ pub fn mark_applying(result: &UpdateResult) -> Result<(), String> {
     let mut status = read_status();
     status.state = "applying".to_string();
     status.error = None;
-    status.latest_tag = Some(format!("v{}", result.manifest.version));
-    status.latest_version = Some(result.manifest.version.clone());
+    // Keep the tag of the release that was offered; fall back to the manifest (its exact tag, else the bare version).
+    let manifest_tag = if result.manifest.release_tag.is_empty() {
+        format!("v{}", result.manifest.version)
+    } else {
+        result.manifest.release_tag.clone()
+    };
+    if status.latest_tag.is_none() {
+        status.latest_tag = Some(manifest_tag.clone());
+        status.latest_version = Some(normalized_version(&manifest_tag).to_string());
+    }
     status.blocked_release_tag = None;
     write_status(&status)
 }
@@ -559,8 +574,8 @@ pub async fn run_auto_update_loop(repository: ClientRepository) {
 mod tests {
     use crate::version;
     use super::{
-        is_newer_release, normalized_version, read_bounded_json, release_is_applicable,
-        validated_release_channel, MAX_PERSISTED_JSON_BYTES,
+        is_newer_release, normalized_version, read_bounded_json, reconcile_state, release_is_applicable,
+        validated_release_channel, UpdateStatus, MAX_PERSISTED_JSON_BYTES,
     };
     use std::fs;
     use uuid::Uuid;
@@ -589,9 +604,38 @@ mod tests {
     }
 
     #[test]
-    fn rc_same_version_is_accepted_when_current_is_stable() {
-        let candidate = format!("v{}-rc.1", version::VERSION);
-        assert!(release_is_applicable(&candidate, "rc"));
+    fn prerelease_ordering_decides_whether_a_release_is_offered() {
+        // Whatever is installed, the same tag is never offered again and every older tag is not.
+        let installed = version::release_tag();
+        assert!(!release_is_applicable(installed, "rc"));
+        assert!(!release_is_applicable(installed, "stable"));
+        let current = version::SemVer::parse(installed).expect("release-tag.txt is a semver tag");
+        let next_rc = format!("v{}.{}.{}-rc.99", current.major, current.minor, current.patch);
+        // rc.99 outranks every shipped rc of this version, and the final release outranks all of its rcs.
+        assert_eq!(release_is_applicable(&next_rc, "rc"), version::SemVer::parse(&next_rc).unwrap() > current);
+        let final_release = format!("v{}.{}.{}", current.major, current.minor, current.patch);
+        assert_eq!(release_is_applicable(&final_release, "rc"), current.is_prerelease());
+        assert!(release_is_applicable(&format!("v{}.{}.{}", current.major, current.minor, current.patch + 1), "stable"));
+        assert!(!release_is_applicable("not-a-version", "rc"));
+    }
+
+    #[test]
+    fn stale_applying_state_clears_once_the_release_is_installed() {
+        let tag = version::release_tag().to_string();
+        let mut applying = UpdateStatus {
+            state: "applying".into(),
+            latest_tag: Some(tag.clone()),
+            error: Some("update applied but restart failed".into()),
+            ..UpdateStatus::default()
+        };
+        reconcile_state(&mut applying);
+        assert_eq!((applying.state.as_str(), applying.error), ("current", None));
+        let mut newer = UpdateStatus { state: "available".into(), latest_tag: Some("v999.0.0-rc.1".into()), ..UpdateStatus::default() };
+        reconcile_state(&mut newer);
+        assert_eq!(newer.state, "available");
+        let mut failed = UpdateStatus { state: "error".into(), latest_tag: Some(tag), error: Some("x".into()), ..UpdateStatus::default() };
+        reconcile_state(&mut failed);
+        assert_eq!(failed.state, "error");
     }
 
     #[test]

@@ -333,7 +333,7 @@ impl std::fmt::Display for AddonError {
     }
 }
 
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     std::env::var("SIGNAGE_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/home/board/data"))
@@ -1212,7 +1212,6 @@ pub fn ensure_bundled_standard_addons() -> Result<Vec<AddonRecord>, AddonError> 
         include_str!("../addon-packages/weather-widget-standard-us-ca/manifest.json"),
         include_str!("../addon-packages/traffic-standard-us-ca/manifest.json"),
         include_str!("../addon-packages/magic-mirror-camera/manifest.json"),
-        include_str!("../addon-packages/camera-widget/manifest.json"),
     ];
     let root = checked_addon_storage_dir(true)?.ok_or_else(|| {
         AddonError::Io("Addon storage directory is unavailable".to_string())
@@ -1249,7 +1248,23 @@ pub fn ensure_bundled_standard_addons() -> Result<Vec<AddonRecord>, AddonError> 
     if !marker_exists {
         write_addon_file_atomic(&marker, b"seeded\n", "standard-addon-seed")?;
     }
+    remove_retired_bundled_addons(&existing)?;
     migrate_legacy_standard_renderer_fields()
+}
+
+/// Bundled declarative add-ons retired by a release.  Phase 6 (0.1.12): `camera-widget` (the `rtsp-stream` widget
+/// with a plaintext `stream_url`, served by the removed in-core ffmpeg relay); its widgets were converted to the
+/// `screentra.camera` add-on by the layout migration.
+const RETIRED_BUNDLED_ADDONS: &[&str] = &["camera-widget"];
+
+fn remove_retired_bundled_addons(existing: &[AddonRecord]) -> Result<(), AddonError> {
+    for id in RETIRED_BUNDLED_ADDONS {
+        if existing.iter().any(|addon| addon.manifest.id == *id) {
+            remove(id)?;
+            log::info!("removed the retired bundled add-on {id}");
+        }
+    }
+    Ok(())
 }
 
 /// Rewrite the two bundled declarative manifests through the canonical
@@ -1260,7 +1275,6 @@ fn migrate_legacy_standard_renderer_fields() -> Result<Vec<AddonRecord>, AddonEr
         "weather-widget-standard-us-ca",
         "traffic-standard-us-ca",
         "magic-mirror-camera",
-        "camera-widget",
     ];
     let Some(root) = checked_addon_storage_dir(false)? else {
         return Ok(Vec::new());
@@ -1964,168 +1978,40 @@ pub fn remove(id: &str) -> Result<(), AddonError> {
     remove_checked_addon_directory(&root, &root_metadata, &dir, &metadata)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct TrustedServiceStage {
-    pub manifest: AddonManifest,
-    pub state: String,
-    pub staged_at: String,
-}
+/// Directories written by the removed trusted-service staging/runtime code
+/// (older releases). Nothing reads them any more; this only lets "delete add-on"
+/// keep cleaning up its own leftovers.
+const LEGACY_TRUSTED_SERVICE_DIRECTORIES: [&str; 2] = ["trusted-services", "trusted-service-runtime"];
 
-const MAX_TRUSTED_SERVICE_STAGES: usize = 1_024;
-const MAX_TRUSTED_SERVICE_DIRECTORY_ENTRIES: usize = MAX_TRUSTED_SERVICE_STAGES;
-
-fn trusted_service_signing_public_key() -> PathBuf {
-    std::env::var("SCREENTRA_CAST_TRUSTED_SERVICE_SIGNING_PUBKEY")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/etc/screentra-cast/trusted-service-signing.pub"))
-}
-
-fn checked_trusted_service_storage_dir(create: bool) -> Result<Option<PathBuf>, AddonError> {
-    let Some(data_root) = checked_data_dir(create)? else {
-        return Ok(None);
-    };
-    let root = data_root.join("trusted-services");
-    match fs::symlink_metadata(&root) {
-        Ok(metadata) => {
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(AddonError::Invalid(
-                    "Invalid trusted service storage directory".to_string(),
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if metadata.permissions().mode() & 0o777 != 0o700 {
-                    return Err(AddonError::Invalid(
-                        "Trusted service storage directory permissions are insecure".to_string(),
-                    ));
-                }
-            }
-            Ok(Some(root))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
-            let mut directory_builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                directory_builder.mode(0o700);
-            }
-            directory_builder.create(&root).map_err(io_error)?;
-            let metadata = fs::symlink_metadata(&root).map_err(io_error)?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(AddonError::Invalid(
-                    "Invalid trusted service storage directory".to_string(),
-                ));
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if metadata.permissions().mode() & 0o777 != 0o700 {
-                    return Err(AddonError::Invalid(
-                        "Trusted service storage directory permissions are insecure".to_string(),
-                    ));
-                }
-            }
-            Ok(Some(root))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(io_error(error)),
-    }
-}
-
-fn trusted_service_dir(storage_root: &Path, id: &str) -> Result<PathBuf, AddonError> {
+pub fn remove_legacy_trusted_service_data(id: &str) -> Result<(), AddonError> {
     validate_id(id)?;
-    Ok(storage_root.join(id))
-}
-
-fn checked_trusted_service_dir(
-    create: bool,
-    id: &str,
-) -> Result<Option<PathBuf>, AddonError> {
-    let Some(root) = checked_trusted_service_storage_dir(create)? else {
-        return Ok(None);
+    let Some(data_root) = checked_data_dir(false)? else {
+        return Ok(());
     };
-    Ok(Some(trusted_service_dir(&root, id)?))
-}
-
-fn validate_trusted_service_file(
-    path: &Path,
-    maximum_bytes: u64,
-    description: &str,
-) -> Result<(), AddonError> {
-    reject_symlinked_path_ancestors(
-        path,
-        &format!("Trusted service {description} has a symlinked path ancestor"),
-    )?;
-    let metadata = fs::symlink_metadata(path).map_err(io_error)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(AddonError::Invalid(format!(
-            "Trusted service {description} is not a regular file"
-        )));
-    }
-    if metadata.len() > maximum_bytes {
-        return Err(AddonError::Invalid(format!(
-            "Trusted service {description} is too large"
-        )));
-    }
-    Ok(())
-}
-
-fn validate_private_trusted_service_directory(path: &Path) -> Result<(), AddonError> {
-    reject_symlinked_path_ancestors(path, "Trusted service stage has a symlinked path ancestor")?;
-    let metadata = fs::symlink_metadata(path).map_err(io_error)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(AddonError::Invalid(
-            "Invalid staged trusted service directory".to_string(),
-        ));
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o777 != 0o700 {
-            return Err(AddonError::Invalid(
-                "Trusted service stage directory permissions are insecure".to_string(),
-            ));
+    for name in LEGACY_TRUSTED_SERVICE_DIRECTORIES {
+        let root = data_root.join(name);
+        match fs::symlink_metadata(&root) {
+            Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {}
+            Ok(_) => {
+                return Err(AddonError::Invalid(
+                    "Invalid legacy trusted service directory".to_string(),
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(io_error(error)),
         }
-    }
-    Ok(())
-}
-
-fn validate_trusted_service_storage_root_identity(
-    root: &Path,
-    expected: &fs::Metadata,
-) -> Result<(), AddonError> {
-    validate_private_trusted_service_directory(root)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let current = fs::symlink_metadata(root).map_err(io_error)?;
-        if (current.dev(), current.ino()) != (expected.dev(), expected.ino()) {
-            return Err(AddonError::Invalid(
-                "Trusted service storage root changed".to_string(),
-            ));
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = expected;
-    Ok(())
-}
-
-fn validate_private_trusted_service_file(
-    path: &Path,
-    maximum_bytes: u64,
-    description: &str,
-) -> Result<(), AddonError> {
-    validate_trusted_service_file(path, maximum_bytes, description)?;
-    let metadata = fs::symlink_metadata(path).map_err(io_error)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.permissions().mode() & 0o777 != 0o600 || metadata.nlink() != 1 {
-            return Err(AddonError::Invalid(format!(
-                "Trusted service {description} permissions are insecure"
-            )));
+        let target = root.join(id);
+        match fs::symlink_metadata(&target) {
+            Ok(metadata) if !metadata.file_type().is_symlink() && metadata.is_dir() => {
+                fs::remove_dir_all(&target).map_err(io_error)?;
+            }
+            Ok(_) => {
+                return Err(AddonError::Invalid(
+                    "Invalid legacy trusted service directory entry".to_string(),
+                ))
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(io_error(error)),
         }
     }
     Ok(())
@@ -2163,506 +2049,7 @@ fn bounded_signature_command(
     }
 }
 
-fn verify_trusted_service_manifest_signature(
-    manifest_path: &Path,
-    signature_path: &Path,
-) -> Result<(), AddonError> {
-    let public_key = trusted_service_signing_public_key();
-    validate_trusted_service_file(&public_key, 64 * 1024, "manifest signing public key")?;
-    let mut command = Command::new(trusted_service_signature_verifier_executable());
-    command
-        .args(["pkeyutl", "-verify", "-rawin", "-pubin", "-inkey"])
-        .arg(&public_key)
-        .args(["-sigfile"])
-        .arg(signature_path)
-        .args(["-in"])
-        .arg(manifest_path);
-    let result = bounded_signature_command(command, std::time::Duration::from_secs(30))?;
-    if !result.success() {
-        return Err(AddonError::Invalid(
-            "Trusted service manifest signature verification failed".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn trusted_service_image_signing_public_key() -> PathBuf {
-    std::env::var("SCREENTRA_CAST_TRUSTED_SERVICE_IMAGE_SIGNING_PUBKEY")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/etc/screentra-cast/trusted-service-image-signing.pub"))
-}
-
-fn verify_trusted_service_image_signature(
-    image_digest: &str,
-    signature_path: &Path,
-) -> Result<(), AddonError> {
-    let public_key = trusted_service_image_signing_public_key();
-    validate_trusted_service_file(&public_key, 64 * 1024, "image signing public key")?;
-    let digest_path = std::env::temp_dir().join(format!("screentra-trusted-image-digest-{}", Uuid::new_v4()));
-    let result = (|| {
-        let mut digest_options = fs::OpenOptions::new();
-        digest_options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            digest_options.mode(0o600);
-        }
-        let mut digest_file = digest_options.open(&digest_path).map_err(io_error)?;
-        use std::io::Write;
-        digest_file
-            .write_all(image_digest.as_bytes())
-            .map_err(io_error)?;
-        let mut command = Command::new(trusted_service_signature_verifier_executable());
-        command
-            .args(["pkeyutl", "-verify", "-rawin", "-pubin", "-inkey"])
-            .arg(&public_key)
-            .args(["-sigfile"])
-            .arg(signature_path)
-            .args(["-in"])
-            .arg(&digest_path);
-        let status = bounded_signature_command(command, std::time::Duration::from_secs(30))?;
-        if !status.success() {
-            return Err(AddonError::Invalid(
-                "Trusted service image signature verification failed".to_string(),
-            ));
-        }
-        Ok(())
-    })();
-    let _ = fs::remove_file(&digest_path);
-    result
-}
-
-pub(crate) fn validate_trusted_service_manifest(manifest: &AddonManifest) -> Result<(), AddonError> {
-    if manifest.schema_version != 1 {
-        return Err(AddonError::Invalid(
-            "Unsupported addon manifest schema_version; expected 1".to_string(),
-        ));
-    }
-    validate_id(&manifest.id)?;
-    if manifest.name.trim().is_empty() || manifest.name.len() > MAX_NAME_LEN {
-        return Err(AddonError::Invalid(
-            "Addon name must be 1-80 characters".to_string(),
-        ));
-    }
-    if manifest.description.len() > MAX_DESCRIPTION_LEN {
-        return Err(AddonError::Invalid(
-            "Addon description must be at most 500 characters".to_string(),
-        ));
-    }
-    validate_token(&manifest.version, "Addon version")?;
-    if manifest.kind != "trusted_server_service" {
-        return Err(AddonError::Invalid(
-            "Trusted service manifest kind is invalid".to_string(),
-        ));
-    }
-    let service = manifest.trusted_service.as_ref().ok_or_else(|| {
-        AddonError::Invalid("trusted_server_service requires trusted_service metadata".to_string())
-    })?;
-    validate_trusted_service_spec(service)?;
-    if manifest.client_entrypoint.is_some()
-        || manifest.server_entrypoint.is_some()
-        || manifest.client_sha256.is_some()
-        || manifest.client_api_version.is_some()
-    {
-        return Err(AddonError::Invalid(
-            "Trusted service manifests cannot contain executable client/server entrypoints"
-                .to_string(),
-        ));
-    }
-    if !manifest.widget_types.is_empty() {
-        return Err(AddonError::Invalid(
-            "Trusted service manifests cannot declare renderer widgets".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn create_private_trusted_service_stage_dir(path: &Path) -> Result<(), AddonError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| AddonError::Invalid("Trusted service stage parent is missing".to_string()))?;
-    let parent_metadata = fs::symlink_metadata(parent).map_err(io_error)?;
-    if parent_metadata.file_type().is_symlink() || !parent_metadata.is_dir() {
-        return Err(AddonError::Invalid(
-            "Trusted service stage parent is not a real directory".to_string(),
-        ));
-    }
-    let mut directory_builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        directory_builder.mode(0o700);
-    }
-    directory_builder.create(path).map_err(io_error)?;
-    let metadata = fs::symlink_metadata(path).map_err(io_error)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        let _ = fs::remove_dir(path);
-        return Err(AddonError::Invalid(
-            "Trusted service stage is not a real directory".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn copy_private_trusted_service_file(source: &Path, target: &Path) -> Result<(), AddonError> {
-    let mut input = fs::File::open(source).map_err(io_error)?;
-    let mut output_options = fs::OpenOptions::new();
-    output_options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        output_options.mode(0o600);
-    }
-    let mut output = output_options
-        .open(target)
-        .map_err(io_error)?;
-    if let Err(error) = io::copy(&mut input, &mut output) {
-        let _ = fs::remove_file(target);
-        return Err(io_error(error));
-    }
-    output.flush().map_err(io_error)?;
-    let metadata = fs::symlink_metadata(target).map_err(io_error)?;
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        let _ = fs::remove_file(target);
-        return Err(AddonError::Invalid(
-            "Trusted service stage file is not regular".to_string(),
-        ));
-    }
-    Ok(())
-}
-
-fn write_private_trusted_service_file(path: &Path, bytes: &[u8]) -> Result<(), AddonError> {
-    let mut file_options = fs::OpenOptions::new();
-    file_options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        file_options.mode(0o600);
-    }
-    let mut file = file_options.open(path).map_err(io_error)?;
-    if let Err(error) = file.write_all(bytes).and_then(|_| file.flush()) {
-        let _ = fs::remove_file(path);
-        return Err(io_error(error));
-    }
-    Ok(())
-}
-
-fn rename_trusted_service_stage_noreplace(
-    source: &Path,
-    target: &Path,
-) -> Result<(), AddonError> {
-    #[cfg(target_os = "linux")]
-    {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
-        let source = CString::new(source.as_os_str().as_bytes()).map_err(|_| {
-            AddonError::Invalid("Trusted service stage path contains an invalid byte".to_string())
-        })?;
-        let target = CString::new(target.as_os_str().as_bytes()).map_err(|_| {
-            AddonError::Invalid("Trusted service target path contains an invalid byte".to_string())
-        })?;
-        let result = unsafe {
-            libc::renameat2(
-                libc::AT_FDCWD,
-                source.as_ptr(),
-                libc::AT_FDCWD,
-                target.as_ptr(),
-                libc::RENAME_NOREPLACE,
-            )
-        };
-        if result == 0 {
-            return Ok(());
-        }
-        let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::AlreadyExists {
-            return Err(AddonError::AlreadyInstalled);
-        }
-        return Err(io_error(error));
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let _ = (source, target);
-        Err(AddonError::Invalid(
-            "Trusted service staging requires atomic no-replace rename support".to_string(),
-        ))
-    }
-}
-
-pub fn stage_trusted_service_manifest(
-    manifest_path: &Path,
-    signature_path: &Path,
-    image_signature_path: &Path,
-) -> Result<TrustedServiceStage, AddonError> {
-    validate_trusted_service_file(manifest_path, 1024 * 1024, "manifest")?;
-    validate_trusted_service_file(signature_path, 64 * 1024, "manifest signature")?;
-    verify_trusted_service_manifest_signature(manifest_path, signature_path)?;
-    let manifest_bytes =
-        read_bounded_addon_file(manifest_path, 64 * 1024, "trusted service manifest")?;
-    let manifest: AddonManifest = serde_json::from_slice(&manifest_bytes).map_err(io_error)?;
-    validate_trusted_service_manifest(&manifest)?;
-    validate_trusted_service_file(image_signature_path, 64 * 1024, "image signature")?;
-    let image_digest = manifest
-        .trusted_service
-        .as_ref()
-        .ok_or_else(|| AddonError::Invalid("Trusted service metadata is missing".to_string()))?
-        .image_digest
-        .as_str();
-    verify_trusted_service_image_signature(image_digest, image_signature_path)?;
-
-    let root = checked_trusted_service_storage_dir(true)?
-        .ok_or_else(|| AddonError::Io("Trusted service storage directory is unavailable".to_string()))?;
-    let root_metadata = fs::symlink_metadata(&root).map_err(io_error)?;
-    validate_trusted_service_storage_root_identity(&root, &root_metadata)?;
-    let dir = trusted_service_dir(&root, &manifest.id)?;
-    match fs::symlink_metadata(&dir) {
-        Ok(_) => return Err(AddonError::AlreadyInstalled),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(io_error(error)),
-    }
-    let stage = root.join(format!(".stage-{}", Uuid::new_v4()));
-    #[cfg(unix)]
-    let mut stage_identity = None;
-    let result = (|| {
-        validate_trusted_service_storage_root_identity(&root, &root_metadata)?;
-        create_private_trusted_service_stage_dir(&stage)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let metadata = fs::symlink_metadata(&stage).map_err(io_error)?;
-            stage_identity = Some((metadata.dev(), metadata.ino()));
-        }
-        copy_private_trusted_service_file(manifest_path, &stage.join(MANIFEST_FILE))?;
-        copy_private_trusted_service_file(signature_path, &stage.join("manifest.sig"))?;
-        copy_private_trusted_service_file(image_signature_path, &stage.join("image.sig"))?;
-        let staged_at = chrono::Utc::now().to_rfc3339();
-        write_private_trusted_service_file(
-            &stage.join(STATE_FILE),
-            &serde_json::to_vec(&serde_json::json!({
-                "state": "staged",
-                "staged_at": &staged_at,
-            }))
-            .map_err(io_error)?,
-        )?;
-        let validated_stage = read_trusted_service_stage(&stage)?;
-        validate_trusted_service_storage_root_identity(&root, &root_metadata)?;
-        rename_trusted_service_stage_noreplace(&stage, &dir)?;
-        Ok(validated_stage)
-    })();
-    if result.is_err() {
-        #[cfg(unix)]
-        if let Some(identity) = stage_identity {
-            use std::os::unix::fs::MetadataExt;
-            let owned = fs::symlink_metadata(&stage)
-                .map(|metadata| {
-                    !metadata.file_type().is_symlink()
-                        && metadata.is_dir()
-                        && (metadata.dev(), metadata.ino()) == identity
-                })
-                .unwrap_or(false);
-            if owned {
-                let _ = fs::remove_dir_all(&stage);
-            }
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = fs::remove_dir_all(&stage);
-        }
-    }
-    result
-}
-
-fn read_trusted_service_stage(dir: &Path) -> Result<TrustedServiceStage, AddonError> {
-    validate_private_trusted_service_directory(dir)?;
-    let manifest_path = dir.join(MANIFEST_FILE);
-    let signature_path = dir.join("manifest.sig");
-    let image_signature_path = dir.join("image.sig");
-    let state_path = dir.join(STATE_FILE);
-    validate_private_trusted_service_file(&manifest_path, 1024 * 1024, "manifest")?;
-    validate_private_trusted_service_file(&signature_path, 64 * 1024, "manifest signature")?;
-    validate_private_trusted_service_file(&image_signature_path, 64 * 1024, "image signature")?;
-    validate_private_trusted_service_file(&state_path, 64 * 1024, "state")?;
-    verify_trusted_service_manifest_signature(&manifest_path, &signature_path)?;
-    let manifest_bytes = read_bounded_addon_file(
-        &manifest_path,
-        64 * 1024,
-        "trusted service manifest",
-    )?;
-    let manifest: AddonManifest = serde_json::from_slice(&manifest_bytes).map_err(io_error)?;
-    validate_trusted_service_manifest(&manifest)?;
-    let image_digest = manifest
-        .trusted_service
-        .as_ref()
-        .ok_or_else(|| AddonError::Invalid("Trusted service metadata is missing".to_string()))?
-        .image_digest
-        .as_str();
-    verify_trusted_service_image_signature(image_digest, &image_signature_path)?;
-    let state_bytes =
-        read_bounded_addon_file(&state_path, 64 * 1024, "trusted service state")?;
-    let state: serde_json::Value = serde_json::from_slice(&state_bytes).map_err(io_error)?;
-    let state_name = state
-        .get("state")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| AddonError::Io("Staged trusted service state is invalid".to_string()))?;
-    let staged_at = state
-        .get("staged_at")
-        .and_then(serde_json::Value::as_str)
-        .filter(|value| {
-            !value.is_empty()
-                && value.len() <= 64
-                && chrono::DateTime::parse_from_rfc3339(value).is_ok()
-        })
-        .ok_or_else(|| AddonError::Io("Staged trusted service timestamp is invalid".to_string()))?;
-    if state_name != "staged" {
-        return Err(AddonError::Io(
-            "Staged trusted service state is invalid".to_string(),
-        ));
-    }
-    Ok(TrustedServiceStage {
-        manifest,
-        state: state_name.to_string(),
-        staged_at: staged_at.to_string(),
-    })
-}
-
-pub fn get_trusted_service_stage(id: &str) -> Result<TrustedServiceStage, AddonError> {
-    let dir = checked_trusted_service_dir(false, id)?.ok_or(AddonError::NotFound)?;
-    let metadata = fs::symlink_metadata(&dir).map_err(|error| {
-        if error.kind() == std::io::ErrorKind::NotFound {
-            AddonError::NotFound
-        } else {
-            io_error(error)
-        }
-    })?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(AddonError::Invalid(
-            "Invalid staged trusted service directory".to_string(),
-        ));
-    }
-    let stage = read_trusted_service_stage(&dir)?;
-    if stage.manifest.id != id {
-        return Err(AddonError::Invalid(
-            "Trusted service stage directory identity does not match manifest".to_string(),
-        ));
-    }
-    Ok(stage)
-}
-
-pub fn list_trusted_service_stages() -> Result<Vec<TrustedServiceStage>, AddonError> {
-    let Some(root) = checked_trusted_service_storage_dir(false)? else {
-        return Ok(Vec::new());
-    };
-    let mut stages = Vec::new();
-    let mut scanned_entries = 0usize;
-    for entry in fs::read_dir(&root).map_err(io_error)? {
-        scanned_entries = scanned_entries.saturating_add(1);
-        if scanned_entries > MAX_TRUSTED_SERVICE_DIRECTORY_ENTRIES {
-            return Err(AddonError::Invalid(
-                "Too many trusted service directory entries".to_string(),
-            ));
-        }
-        let entry = entry.map_err(io_error)?;
-        if stages.len() >= MAX_TRUSTED_SERVICE_STAGES {
-            return Err(AddonError::Invalid(
-                "Too many trusted service stages".to_string(),
-            ));
-        }
-        let name = entry.file_name().to_string_lossy().to_string();
-        let file_type = entry.file_type().map_err(io_error)?;
-        if file_type.is_symlink() {
-            return Err(AddonError::Invalid(
-                "Invalid staged trusted service directory".to_string(),
-            ));
-        }
-        if name.starts_with('.') {
-            continue;
-        }
-        if !file_type.is_dir() {
-            continue;
-        }
-        validate_id(&name).map_err(|_| {
-            AddonError::Invalid("Invalid staged trusted service directory".to_string())
-        })?;
-        let stage = read_trusted_service_stage(&entry.path())?;
-        if stage.manifest.id != name {
-            return Err(AddonError::Invalid(
-                "Trusted service stage directory identity does not match manifest".to_string(),
-            ));
-        }
-        stages.push(stage);
-    }
-    stages.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
-    Ok(stages)
-}
-
-pub fn remove_trusted_service_stage(id: &str) -> Result<(), AddonError> {
-    validate_id(id)?;
-    let Some(root) = checked_trusted_service_storage_dir(false)? else {
-        return Ok(());
-    };
-    #[cfg(unix)]
-    let root_identity = {
-        use std::os::unix::fs::MetadataExt;
-        let metadata = fs::symlink_metadata(&root).map_err(io_error)?;
-        (metadata.dev(), metadata.ino())
-    };
-    let dir = trusted_service_dir(&root, id)?;
-    let metadata = match fs::symlink_metadata(&dir) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(io_error(error)),
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err(AddonError::Invalid(
-            "Invalid staged trusted service directory".to_string(),
-        ));
-    }
-    #[cfg(unix)]
-    let original_identity = {
-        use std::os::unix::fs::MetadataExt;
-        (metadata.dev(), metadata.ino())
-    };
-    match read_trusted_service_stage(&dir) {
-        Ok(stage) if stage.manifest.id != id => {
-            return Err(AddonError::Invalid(
-                "Trusted service stage directory identity does not match manifest".to_string(),
-            ));
-        }
-        Ok(_) | Err(_) => {
-            // Explicit admin cleanup remains available for malformed staged
-            // metadata; the directory was already verified as non-symlink.
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let current = fs::symlink_metadata(&dir).map_err(io_error)?;
-        if current.file_type().is_symlink()
-            || !current.is_dir()
-            || (current.dev(), current.ino()) != original_identity
-        {
-            return Err(AddonError::Invalid(
-                "Trusted service stage identity changed before removal".to_string(),
-            ));
-        }
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let current_root = fs::symlink_metadata(&root).map_err(io_error)?;
-        if current_root.file_type().is_symlink()
-            || !current_root.is_dir()
-            || current_root.permissions().mode() & 0o777 != 0o700
-            || (current_root.dev(), current_root.ino()) != root_identity
-        {
-            return Err(AddonError::Invalid(
-                "Trusted service storage root changed before removal".to_string(),
-            ));
-        }
-    }
-    fs::remove_dir_all(dir).map_err(io_error)
-}
-
-fn addon_signing_public_key() -> PathBuf {
+pub(crate) fn addon_signing_public_key() -> PathBuf {
     std::env::var("SCREENTRA_CAST_ADDON_SIGNING_PUBKEY")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("/etc/screentra-cast/addon-signing.pub"))
@@ -3161,13 +2548,6 @@ mod tests {
     }
 
     #[test]
-    fn trusted_service_dir_is_derived_from_checked_storage_root() {
-        let root = PathBuf::from("/tmp/screentra-trusted-service-root");
-        let path = trusted_service_dir(&root, "trusted-addon").expect("valid addon id");
-        assert_eq!(path, root.join("trusted-addon"));
-    }
-
-    #[test]
     fn addon_metadata_reader_rejects_oversized_files() {
         let path = std::env::temp_dir().join(format!(
             "screentra-addon-metadata-limit-{}",
@@ -3400,18 +2780,6 @@ mod tests {
             "unexpected": true
         });
         assert!(serde_json::from_value::<AddonWidgetRegistration>(registration.take()).is_err());
-    }
-
-    #[test]
-    fn trusted_service_stage_wire_schema_rejects_unknown_fields() {
-        let stage = TrustedServiceStage {
-            manifest: manifest(),
-            state: "staged".to_string(),
-            staged_at: "2026-10-21T12:00:00Z".to_string(),
-        };
-        let mut stage_value = serde_json::to_value(stage).unwrap();
-        stage_value["unexpected"] = serde_json::Value::Bool(true);
-        assert!(serde_json::from_value::<TrustedServiceStage>(stage_value).is_err());
     }
 
     fn launch_profile() -> TrustedServiceLaunchProfile {
@@ -4432,14 +3800,6 @@ mod tests {
         validate_manifest(&camera).expect("bundled camera addon must validate");
         assert_eq!(camera.kind, "declarative");
         assert!(camera.data_contract.is_none());
-        let stream_camera: AddonManifest = serde_json::from_str(include_str!(
-            "../addon-packages/camera-widget/manifest.json"
-        ))
-        .expect("valid stream camera addon JSON");
-        validate_manifest(&stream_camera).expect("stream camera addon must validate");
-        assert_eq!(stream_camera.widget_types[0].id, "rtsp-stream");
-        assert_eq!(stream_camera.widget_types[0].host_renderer, "camera");
-        assert!(stream_camera.data_contract.is_none());
     }
 
     #[test]
@@ -4528,7 +3888,7 @@ mod tests {
 
         ensure_bundled_standard_addons().unwrap();
         let seeded = list().unwrap();
-        assert_eq!(seeded.len(), 4);
+        assert_eq!(seeded.len(), 3);
         let camera = seeded
             .iter()
             .find(|addon| addon.manifest.id == "magic-mirror-camera")
@@ -4582,7 +3942,7 @@ mod tests {
         let after_remove = ensure_bundled_standard_addons().unwrap();
         // Bundled standard addons are reconciled on every startup, so a
         // removed bundled addon is restored on the next reconciliation.
-        assert_eq!(after_remove.len(), 4);
+        assert_eq!(after_remove.len(), 3);
         assert!(after_remove
             .iter()
             .any(|addon| addon.manifest.id == "magic-mirror-camera"));
@@ -4769,400 +4129,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn trusted_service_root_symlink_is_rejected_before_creation() {
-        let _guard = crate::PROCESS_ENV_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap();
-        let root = std::env::temp_dir().join(format!("screentra-trusted-root-{}", Uuid::new_v4()));
-        let target =
-            std::env::temp_dir().join(format!("screentra-trusted-target-{}", Uuid::new_v4()));
-        fs::create_dir_all(&root).unwrap();
-        fs::create_dir_all(&target).unwrap();
-        symlink(&target, root.join("trusted-services")).unwrap();
-        let old_data_root = std::env::var_os("SIGNAGE_DATA_DIR");
-        unsafe {
-            std::env::set_var("SIGNAGE_DATA_DIR", &root);
-        }
-        let result = checked_trusted_service_storage_dir(true);
-        assert!(result.is_err());
-        assert!(target.read_dir().unwrap().next().is_none());
-        if let Some(value) = old_data_root {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
-        } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
-        }
-        let _ = fs::remove_dir_all(root);
-        let _ = fs::remove_dir_all(target);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn trusted_service_root_insecure_permissions_are_rejected() {
-        let _guard = crate::PROCESS_ENV_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap();
-        let root =
-            std::env::temp_dir().join(format!("screentra-trusted-permissions-{}", Uuid::new_v4()));
-        let storage = root.join("trusted-services");
-        fs::create_dir_all(&storage).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        fs::set_permissions(&storage, fs::Permissions::from_mode(0o755)).unwrap();
-        let old_data_root = std::env::var_os("SIGNAGE_DATA_DIR");
-        unsafe {
-            std::env::set_var("SIGNAGE_DATA_DIR", &root);
-        }
-        assert!(matches!(
-            checked_trusted_service_storage_dir(false),
-            Err(AddonError::Invalid(message)) if message.contains("permissions")
-        ));
-        if let Some(value) = old_data_root {
-            unsafe {
-                std::env::set_var("SIGNAGE_DATA_DIR", value);
-            }
-        } else {
-            unsafe {
-                std::env::remove_var("SIGNAGE_DATA_DIR");
-            }
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn trusted_service_stage_listing_bounds_directory_entries() {
-        let _guard = crate::PROCESS_ENV_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap();
-        let root = std::env::temp_dir().join(format!("screentra-stage-entry-limit-{}", Uuid::new_v4()));
-        let storage = root.join("trusted-services");
-        fs::create_dir_all(&storage).unwrap();
-        fs::set_permissions(&storage, fs::Permissions::from_mode(0o700)).unwrap();
-        for index in 0..=MAX_TRUSTED_SERVICE_STAGES {
-            fs::write(storage.join(format!("unrelated-{index}")), b"ignored").unwrap();
-        }
-        let old_data_root = std::env::var_os("SIGNAGE_DATA_DIR");
-        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &root); }
-        let result = list_trusted_service_stages();
-        assert!(matches!(
-            result,
-            Err(AddonError::Invalid(message)) if message.contains("Too many trusted service directory entries")
-        ));
-        if let Some(value) = old_data_root {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
-        } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn trusted_service_stage_symlink_is_rejected_during_listing() {
-        let _guard = crate::PROCESS_ENV_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap();
-        let root = std::env::temp_dir().join(format!("screentra-stage-root-{}", Uuid::new_v4()));
-        let target = std::env::temp_dir().join(format!("screentra-stage-target-{}", Uuid::new_v4()));
-        fs::create_dir_all(root.join("trusted-services")).unwrap();
-        fs::set_permissions(
-            root.join("trusted-services"),
-            fs::Permissions::from_mode(0o700),
-        )
-        .unwrap();
-        fs::create_dir_all(&target).unwrap();
-        symlink(&target, root.join("trusted-services/.stage-example.weather")).unwrap();
-        let old_data_root = std::env::var_os("SIGNAGE_DATA_DIR");
-        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &root); }
-        let result = list_trusted_service_stages();
-        assert!(result.is_err());
-        if let Some(value) = old_data_root {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
-        } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
-        }
-        let _ = fs::remove_dir_all(root);
-        let _ = fs::remove_dir_all(target);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn trusted_service_file_validation_rejects_symlinked_ancestors() {
-        let root = std::env::temp_dir().join(format!("screentra-trusted-file-path-{}", Uuid::new_v4()));
-        let real_dir = root.join("real");
-        let linked_dir = root.join("linked");
-        fs::create_dir_all(&real_dir).unwrap();
-        fs::write(real_dir.join("key.pub"), b"key").unwrap();
-        symlink(&real_dir, &linked_dir).unwrap();
-
-        let error = validate_trusted_service_file(&linked_dir.join("key.pub"), 1024, "test key")
-            .unwrap_err();
-        assert!(error.to_string().contains("symlinked path ancestor"));
-        fs::remove_dir_all(root).unwrap();
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn trusted_service_stage_rename_never_replaces_existing_target() {
-        let root = std::env::temp_dir().join(format!("screentra-noreplace-{}", Uuid::new_v4()));
-        let source = root.join("source");
-        let target = root.join("target");
-        fs::create_dir_all(&source).unwrap();
-        fs::create_dir_all(&target).unwrap();
-        fs::write(source.join("marker"), b"source").unwrap();
-        fs::write(target.join("marker"), b"target").unwrap();
-
-        let error = rename_trusted_service_stage_noreplace(&source, &target).unwrap_err();
-        assert!(matches!(error, AddonError::AlreadyInstalled));
-        assert_eq!(fs::read(target.join("marker")).unwrap(), b"target");
-        assert!(source.exists());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn signed_trusted_service_manifest_stages_without_activation() {
-        let _guard = crate::PROCESS_ENV_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "screentra-trusted-service-stage-test-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let manifest_path = root.join("manifest.json");
-        let signature_path = root.join("manifest.sig");
-        let image_signature_path = root.join("image.sig");
-        let private_key = root.join("trusted-service-signing.key");
-        let public_key = root.join("trusted-service-signing.pub");
-        let image_private_key = root.join("trusted-service-image-signing.key");
-        let image_public_key = root.join("trusted-service-image-signing.pub");
-        let image_digest_path = root.join("image-digest.txt");
-        fs::write(
-            &manifest_path,
-            serde_json::to_vec_pretty(&trusted_manifest()).unwrap(),
-        )
-        .unwrap();
-        assert!(Command::new(trusted_service_signature_verifier_executable())
-            .args(["genpkey", "-algorithm", "ED25519", "-out"])
-            .arg(&private_key)
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new(trusted_service_signature_verifier_executable())
-            .args(["pkey", "-in"])
-            .arg(&private_key)
-            .args(["-pubout", "-out"])
-            .arg(&public_key)
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new(trusted_service_signature_verifier_executable())
-            .args(["pkeyutl", "-sign", "-rawin", "-inkey"])
-            .arg(&private_key)
-            .args(["-in"])
-            .arg(&manifest_path)
-            .args(["-out"])
-            .arg(&signature_path)
-            .status()
-            .unwrap()
-            .success());
-        let image_digest = trusted_manifest()
-            .trusted_service
-            .as_ref()
-            .unwrap()
-            .image_digest
-            .clone();
-        fs::write(&image_digest_path, image_digest.as_bytes()).unwrap();
-        assert!(Command::new(trusted_service_signature_verifier_executable())
-            .args(["genpkey", "-algorithm", "ED25519", "-out"])
-            .arg(&image_private_key)
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new(trusted_service_signature_verifier_executable())
-            .args(["pkey", "-in"])
-            .arg(&image_private_key)
-            .args(["-pubout", "-out"])
-            .arg(&image_public_key)
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new(trusted_service_signature_verifier_executable())
-            .args(["pkeyutl", "-sign", "-rawin", "-inkey"])
-            .arg(&image_private_key)
-            .args(["-in"])
-            .arg(&image_digest_path)
-            .args(["-out"])
-            .arg(&image_signature_path)
-            .status()
-            .unwrap()
-            .success());
-        let old_data_root = std::env::var_os("SIGNAGE_DATA_DIR");
-        let old_public_key = std::env::var_os("SCREENTRA_CAST_TRUSTED_SERVICE_SIGNING_PUBKEY");
-        let old_image_public_key = std::env::var_os("SCREENTRA_CAST_TRUSTED_SERVICE_IMAGE_SIGNING_PUBKEY");
-        unsafe {
-            std::env::set_var("SIGNAGE_DATA_DIR", &root.join("data"));
-            std::env::set_var("SCREENTRA_CAST_TRUSTED_SERVICE_SIGNING_PUBKEY", &public_key);
-            std::env::set_var("SCREENTRA_CAST_TRUSTED_SERVICE_IMAGE_SIGNING_PUBKEY", &image_public_key);
-        }
-        let staged = stage_trusted_service_manifest(&manifest_path, &signature_path, &image_signature_path).unwrap();
-        assert_eq!(staged.state, "staged");
-        assert_eq!(staged.manifest.id, "example.weather");
-        let staged_dir = root.join("data/trusted-services/example.weather");
-        assert!(staged_dir.join("manifest.json").is_file());
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::symlink_metadata(root.join("data/trusted-services"))
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-        }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            assert_eq!(
-                fs::symlink_metadata(&staged_dir)
-                    .unwrap()
-                    .permissions()
-                    .mode()
-                    & 0o777,
-                0o700
-            );
-            for filename in ["manifest.json", "manifest.sig", "image.sig", "state.json"] {
-                assert_eq!(
-                    fs::symlink_metadata(staged_dir.join(filename))
-                        .unwrap()
-                        .permissions()
-                        .mode()
-                        & 0o777,
-                    0o600
-                );
-            }
-        }
-        assert!(staged_dir.join("manifest.sig").is_file());
-        assert!(staged_dir.join("image.sig").is_file());
-        assert!(!staged_dir.join("active").exists());
-        assert!(list().unwrap().is_empty());
-        let stages = list_trusted_service_stages().unwrap();
-        assert_eq!(stages.len(), 1);
-        assert_eq!(stages[0].manifest.id, "example.weather");
-        let mismatched_dir = root.join("data/trusted-services/example.other");
-        fs::rename(&staged_dir, &mismatched_dir).unwrap();
-        let error = list_trusted_service_stages().unwrap_err();
-        assert!(error.to_string().contains("directory identity"));
-        let error = get_trusted_service_stage("example.other").unwrap_err();
-        assert!(error.to_string().contains("directory identity"));
-        let error = remove_trusted_service_stage("example.other").unwrap_err();
-        assert!(error.to_string().contains("directory identity"));
-        fs::rename(&mismatched_dir, &staged_dir).unwrap();
-        let image_signature_bytes = fs::read(staged_dir.join("image.sig")).unwrap();
-        let manifest_bytes = fs::read(staged_dir.join("manifest.json")).unwrap();
-        fs::write(staged_dir.join("image.sig"), b"tampered").unwrap();
-        let error = list_trusted_service_stages().unwrap_err();
-        assert!(error.to_string().contains("image signature verification failed"));
-        fs::write(staged_dir.join("image.sig"), image_signature_bytes).unwrap();
-        fs::write(staged_dir.join("manifest.json"), b"tampered").unwrap();
-        let error = list_trusted_service_stages().unwrap_err();
-        assert!(error.to_string().contains("signature verification failed"));
-        fs::write(staged_dir.join("manifest.json"), manifest_bytes).unwrap();
-        remove_trusted_service_stage("example.weather").unwrap();
-        remove_trusted_service_stage("example.weather").unwrap();
-        assert!(list_trusted_service_stages().unwrap().is_empty());
-        assert!(!staged_dir.exists());
-        if let Some(value) = old_data_root {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
-        } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
-        }
-        if let Some(value) = old_public_key {
-            unsafe { std::env::set_var("SCREENTRA_CAST_TRUSTED_SERVICE_SIGNING_PUBKEY", value); }
-        } else {
-            unsafe { std::env::remove_var("SCREENTRA_CAST_TRUSTED_SERVICE_SIGNING_PUBKEY"); }
-        }
-        if let Some(value) = old_image_public_key {
-            unsafe { std::env::set_var("SCREENTRA_CAST_TRUSTED_SERVICE_IMAGE_SIGNING_PUBKEY", value); }
-        } else {
-            unsafe { std::env::remove_var("SCREENTRA_CAST_TRUSTED_SERVICE_IMAGE_SIGNING_PUBKEY"); }
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn trusted_service_persisted_files_reject_symlinks_and_oversize() {
-        let root = std::env::temp_dir().join(format!(
-            "screentra-trusted-service-file-bounds-{}",
-            Uuid::new_v4()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("artifact");
-        fs::write(&path, b"small").unwrap();
-        validate_trusted_service_file(&path, 64, "artifact").unwrap();
-        fs::write(&path, vec![0u8; 65]).unwrap();
-        assert!(validate_trusted_service_file(&path, 64, "artifact").is_err());
-
-        #[cfg(unix)]
-        {
-            let target = root.join("target");
-            fs::write(&target, b"small").unwrap();
-            fs::remove_file(&path).unwrap();
-            std::os::unix::fs::symlink(&target, &path).unwrap();
-            assert!(validate_trusted_service_file(&path, 64, "artifact").is_err());
-        }
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn trusted_service_private_metadata_rejects_permission_drift_and_hardlinks() {
-        use std::fs::hard_link;
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = std::env::temp_dir().join(format!(
-            "screentra-trusted-service-private-file-{}",
-            Uuid::new_v4()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("artifact");
-        let linked_path = root.join("linked-artifact");
-        fs::write(&path, b"small").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        validate_private_trusted_service_file(&path, 64, "artifact").unwrap();
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(validate_private_trusted_service_file(&path, 64, "artifact").is_err());
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
-        hard_link(&path, &linked_path).unwrap();
-        assert!(validate_private_trusted_service_file(&path, 64, "artifact").is_err());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn trusted_service_stage_directory_rejects_permission_drift() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = std::env::temp_dir().join(format!(
-            "screentra-trusted-service-private-dir-{}",
-            Uuid::new_v4()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        validate_private_trusted_service_directory(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
-        assert!(validate_private_trusted_service_directory(&root).is_err());
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn addon_storage_root_identity_rejects_replacement_before_staging() {
         use std::os::unix::fs::PermissionsExt;
 
@@ -5183,99 +4149,6 @@ mod tests {
         assert!(result.is_err());
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(displaced);
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn trusted_service_storage_root_identity_rejects_replacement_before_staging() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let root = std::env::temp_dir().join(format!(
-            "screentra-trusted-service-root-check-{}",
-            Uuid::new_v4()
-        ));
-        let displaced = root.with_extension("displaced");
-        fs::create_dir_all(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-        let expected = fs::symlink_metadata(&root).unwrap();
-        fs::rename(&root, &displaced).unwrap();
-        fs::create_dir_all(&root).unwrap();
-        fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
-
-        let result = validate_trusted_service_storage_root_identity(&root, &expected);
-
-        assert!(result.is_err());
-        let _ = fs::remove_dir_all(root);
-        let _ = fs::remove_dir_all(displaced);
-    }
-
-    #[test]
-    fn tampered_trusted_service_manifest_is_not_staged() {
-        let _guard = crate::PROCESS_ENV_TEST_LOCK
-            .get_or_init(|| Mutex::new(()))
-            .lock()
-            .unwrap();
-        let root = std::env::temp_dir().join(format!(
-            "screentra-trusted-service-tamper-test-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let manifest_path = root.join("manifest.json");
-        let signature_path = root.join("manifest.sig");
-        let image_signature_path = root.join("image.sig");
-        let private_key = root.join("trusted-service-signing.key");
-        let public_key = root.join("trusted-service-signing.pub");
-        fs::write(
-            &manifest_path,
-            serde_json::to_vec_pretty(&trusted_manifest()).unwrap(),
-        )
-        .unwrap();
-        assert!(Command::new(trusted_service_signature_verifier_executable())
-            .args(["genpkey", "-algorithm", "ED25519", "-out"])
-            .arg(&private_key)
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new(trusted_service_signature_verifier_executable())
-            .args(["pkey", "-in"])
-            .arg(&private_key)
-            .args(["-pubout", "-out"])
-            .arg(&public_key)
-            .status()
-            .unwrap()
-            .success());
-        assert!(Command::new(trusted_service_signature_verifier_executable())
-            .args(["pkeyutl", "-sign", "-rawin", "-inkey"])
-            .arg(&private_key)
-            .args(["-in"])
-            .arg(&manifest_path)
-            .args(["-out"])
-            .arg(&signature_path)
-            .status()
-            .unwrap()
-            .success());
-        fs::write(&manifest_path, b"tampered").unwrap();
-        let old_data_root = std::env::var_os("SIGNAGE_DATA_DIR");
-        let old_public_key = std::env::var_os("SCREENTRA_CAST_TRUSTED_SERVICE_SIGNING_PUBKEY");
-        unsafe {
-            std::env::set_var("SIGNAGE_DATA_DIR", &root.join("data"));
-            std::env::set_var("SCREENTRA_CAST_TRUSTED_SERVICE_SIGNING_PUBKEY", &public_key);
-        }
-        let error = stage_trusted_service_manifest(&manifest_path, &signature_path, &image_signature_path).unwrap_err();
-        assert!(error.to_string().contains("signature verification failed"));
-        assert!(!root.join("data/trusted-services").exists());
-        if let Some(value) = old_data_root {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
-        } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
-        }
-        if let Some(value) = old_public_key {
-            unsafe { std::env::set_var("SCREENTRA_CAST_TRUSTED_SERVICE_SIGNING_PUBKEY", value); }
-        } else {
-            unsafe { std::env::remove_var("SCREENTRA_CAST_TRUSTED_SERVICE_SIGNING_PUBKEY"); }
-        }
-        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -6339,11 +5212,11 @@ mod tests {
         }
 
         let first = ensure_bundled_standard_addons().unwrap();
-        assert_eq!(first.len(), 4);
+        assert_eq!(first.len(), 3);
         assert!(first.iter().all(|addon| addon.enabled));
         let second = ensure_bundled_standard_addons().unwrap();
-        assert_eq!(second.len(), 4);
-        assert_eq!(list().unwrap().len(), 4);
+        assert_eq!(second.len(), 3);
+        assert_eq!(list().unwrap().len(), 3);
         assert!(list()
             .unwrap()
             .iter()
@@ -6356,12 +5229,12 @@ mod tests {
             .unwrap()
             .iter()
             .any(|addon| addon.manifest.id == "magic-mirror-camera"));
-        assert!(list()
+        assert!(!list()
             .unwrap()
             .iter()
             .any(|addon| addon.manifest.id == "camera-widget"));
         let registrations = enabled_widget_registrations().unwrap();
-        assert_eq!(registrations.len(), 4);
+        assert_eq!(registrations.len(), 3);
         assert!(registrations
             .iter()
             .any(|registration| registration.id == "weather-standard"));
@@ -6371,14 +5244,22 @@ mod tests {
         assert!(registrations
             .iter()
             .any(|registration| registration.id == "camera"));
-        assert!(registrations
+        assert!(!registrations
             .iter()
             .any(|registration| registration.id == "rtsp-stream"));
+        // Phase 6: an install from an older release still has the retired `camera-widget` (rtsp-stream); the next
+        // startup removes it.
+        let retired: AddonManifest =
+            serde_json::from_str(include_str!("../tests/fixtures/retired-camera-widget-manifest.json")).unwrap();
+        install(retired).unwrap();
+        assert!(list().unwrap().iter().any(|addon| addon.manifest.id == "camera-widget"));
+        assert_eq!(ensure_bundled_standard_addons().unwrap().len(), 3);
+        assert!(!list().unwrap().iter().any(|addon| addon.manifest.id == "camera-widget"));
 
         let weather_dir = root.join("addons/weather-widget-standard-us-ca");
         fs::remove_dir_all(weather_dir).unwrap();
         let after_remove = ensure_bundled_standard_addons().unwrap();
-        assert_eq!(after_remove.len(), 4);
+        assert_eq!(after_remove.len(), 3);
         assert!(after_remove
             .iter()
             .any(|addon| addon.manifest.id == "weather-widget-standard-us-ca"));

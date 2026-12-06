@@ -1196,9 +1196,37 @@ fn configured_service_target_allowed(service: &str, kind: &str) -> bool {
 }
 
 async fn systemctl_action(action: &str, service: &str, kind: &str) -> Result<(), String> {
+    // Unit tests must never act on a real service: the test-only service-name
+    // override is not honored when it is outside the allow-list, so on a box with
+    // the real unit installed `sudo -n systemctl restart screentra-cast-server`
+    // would otherwise restart the production service.  Same result as the
+    // "systemctl failed" path the tests already expect.
+    #[cfg(test)]
+    {
+        let _ = (action, service, kind);
+        return Err("service action failed".to_string());
+    }
+    #[cfg(not(test))]
+    systemctl_action_real(action, service, kind).await
+}
+
+#[cfg(not(test))]
+async fn systemctl_action_real(action: &str, service: &str, kind: &str) -> Result<(), String> {
     if !configured_service_target_allowed(service, kind) {
         log::warn!("refusing systemctl action for unapproved service target: kind={kind}");
         return Err("service action denied".to_string());
+    }
+    if action == "restart" && kind != "user" {
+        // The hardened unit cannot sudo; this exits for systemd to restart when it is the supervised main process.
+        let service = service.to_string();
+        let kind = kind.to_string();
+        return tokio::task::spawn_blocking(move || crate::version::restart_service(&service, &kind))
+            .await
+            .map_err(|_| "service action failed".to_string())?
+            .map_err(|error| {
+                eprintln!("systemctl action failed: {error}");
+                "service action failed".to_string()
+            });
     }
     let mut cmd = if kind == "user" {
         let mut c = Command::new("systemctl");

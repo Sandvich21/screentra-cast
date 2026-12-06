@@ -1,0 +1,167 @@
+{
+  "empty_penndot": [],
+  "iteris": [
+    {
+      "category": "other",
+      "county": "",
+      "description": "Lane closed for construction.",
+      "detour": "",
+      "direction": "B",
+      "distance_miles": 0.0,
+      "event_type": "Road Work",
+      "id": "mt-1",
+      "lane_status": "",
+      "last_update": "2026-10-09T19:20:57+00:00",
+      "latitude": 45.7833,
+      "longitude": -108.5007,
+      "road": "US-87"
+    }
+  ],
+  "maryland": [
+    {
+      "category": "crash",
+      "county": "Baltimore City",
+      "description": "Crash blocking lanes",
+      "detour": "",
+      "direction": "North",
+      "distance_miles": 0.9,
+      "event_type": "Closure",
+      "id": "md-1",
+      "lane_status": "closed",
+      "last_update": "2026-10-09T19:05:35.435+00:00",
+      "latitude": 39.3,
+      "longitude": -76.6,
+      "road": "I-95 at Exit 50"
+    }
+  ],
+  "new_york": [
+    {
+      "category": "crash",
+      "county": "New York",
+      "description": "Crash blocking one lane",
+      "detour": "",
+      "direction": "North",
+      "distance_miles": 0.0,
+      "event_type": "Accident",
+      "id": "ny-1",
+      "lane_status": "One lane closed",
+      "last_update": "2026-10-09T15:00:00Z",
+      "latitude": 40.713,
+      "longitude": -74.0062,
+      "road": "I-87"
+    }
+  ],
+  "penndot": [
+    {
+      "category": "closure",
+      "county": "A",
+      "description": "Closed for bridge repair",
+      "detour": "Yes",
+      "direction": "North",
+      "distance_miles": 0.0,
+      "event_type": "Closure",
+      "id": "2",
+      "lane_status": "closed",
+      "last_update": "2026-10-09T12:00:00",
+      "latitude": 40.0,
+      "longitude": -75.0,
+      "road": "Near Road"
+    },
+    {
+      "category": "crash",
+      "county": "B",
+      "description": "Crash on shoulder",
+      "detour": "",
+      "direction": "",
+      "distance_miles": 0.3,
+      "event_type": "Accident",
+      "id": "3",
+      "lane_status": "open",
+      "last_update": "",
+      "latitude": 40.004,
+      "longitude": -75.004,
+      "road": "I-76"
+    }
+  ],
+  "penndot_wide": [
+    {
+      "category": "closure",
+      "county": "A",
+      "description": "Closed for bridge repair",
+      "detour": "Yes",
+      "direction": "North",
+      "distance_miles": 0.0,
+      "event_type": "Closure",
+      "id": "2",
+      "lane_status": "closed",
+      "last_update": "2026-10-09T12:00:00",
+      "latitude": 40.0,
+      "longitude": -75.0,
+      "road": "Near Road"
+    },
+    {
+      "category": "crash",
+      "county": "B",
+      "description": "Crash on shoulder",
+      "detour": "",
+      "direction": "",
+      "distance_miles": 0.3,
+      "event_type": "Accident",
+      "id": "3",
+      "lane_status": "open",
+      "last_update": "",
+      "latitude": 40.004,
+      "longitude": -75.004,
+      "road": "I-76"
+    },
+    {
+      "category": "delay",
+      "county": "",
+      "description": "",
+      "detour": "",
+      "direction": "",
+      "distance_miles": 69.1,
+      "event_type": "Delay",
+      "id": "1",
+      "lane_status": "",
+      "last_update": "",
+      "latitude": 41.0,
+      "longitude": -75.0,
+      "road": "Far Road"
+    }
+  ],
+  "tennessee_waze": [
+    {
+      "category": "crash",
+      "county": "Nashville, TN",
+      "description": "Crash on I-40",
+      "detour": "",
+      "direction": "",
+      "distance_miles": 0.0,
+      "event_type": "ACCIDENT: ACCIDENT_MINOR",
+      "id": "tn-1",
+      "lane_status": "",
+      "last_update": "2026-10-09T12:51:25+00:00",
+      "latitude": 36.1627,
+      "longitude": -86.7816,
+      "road": "I-40 E"
+    }
+  ],
+  "wzdx": [
+    {
+      "category": "closure",
+      "county": "",
+      "description": "Roadwork with lane restrictions",
+      "detour": "",
+      "direction": "eastbound",
+      "distance_miles": 0.0,
+      "event_type": "work-zone",
+      "id": "wz-1",
+      "lane_status": "some lanes closed",
+      "last_update": "2026-10-09T15:00:00Z",
+      "latitude": 40.7352,
+      "longitude": -74.1702,
+      "road": "I-280"
+    }
+  ]
+}

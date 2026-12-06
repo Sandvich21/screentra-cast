@@ -183,14 +183,54 @@ class PlayerClientAuditTests(unittest.TestCase):
 
     def test_player_refreshes_expired_capability_through_local_renderer(self):
         source = (ROOT / 'static/js/player.js').read_text()
-        self.assertIn("const PLAYER_RENDERER_URL = PLAYER_HASH_PARAMS.get('renderer_url')", source)
+        # The renderer URL comes from the boot block (capability POSTed to /player.html), the fragment for older renderers.
+        self.assertIn("const PLAYER_RENDERER_URL = String(PLAYER_BOOT.renderer_url || PLAYER_HASH_PARAMS.get('renderer_url')", source)
         self.assertIn("response.status === 401", source)
         self.assertIn("screentra-capability-refresh", source)
         self.assertIn("window.location.replace(PLAYER_RENDERER_URL)", source)
 
+    def test_kiosk_log_rotates_by_size_on_an_hourly_timer(self):
+        source = (ROOT / 'player-client/install/player-client.sh').read_text()
+        start = source.index("<<'EOF_LOGROTATE'")
+        conf = source[start:source.index('\nEOF_LOGROTATE\n', start)]
+        self.assertIn('size 50M', conf)
+        self.assertIn('copytruncate', conf)
+        # `create` is ignored with copytruncate, and `daily` + maxsize only checked once a day.
+        self.assertNotIn('create ', conf)
+        self.assertNotIn('daily', conf)
+        self.assertIn('OnCalendar=hourly', source)
+        self.assertIn('systemctl enable --now screentra-cast-logrotate.timer', source)
+        self.assertIn('ExecStart=$logrotate_bin /etc/logrotate.d/screentra-cast-kiosk', source)
+
     def test_kiosk_unit_marks_actor_refresh_as_successful(self):
         source = (ROOT / 'player-client/static/screentra-cast-kiosk@.service').read_text()
         self.assertIn('SuccessExitStatus=143 SIGTERM', source)
+
+    def test_kiosk_unit_uses_installer_board_user_placeholders(self):
+        unit = (ROOT / 'player-client/static/screentra-cast-kiosk@.service').read_text()
+        installer = (ROOT / 'player-client/install/player-client.sh').read_text()
+        self.assertNotIn('/home/board', unit)
+        self.assertNotIn('=board', unit)
+        self.assertIn('Environment=HOME=__SCREENTRA_BOARD_HOME__', unit)
+        self.assertIn('Environment=SCREENTRA_BOARD_USER=__SCREENTRA_BOARD_USER__', unit)
+        start = installer.index("<<'EOF_UNIT'\n")
+        end = installer.index('\nEOF_UNIT\n', start)
+        heredoc = installer[start:end]
+        self.assertIn('Environment=HOME=__SCREENTRA_BOARD_HOME__', heredoc)
+        self.assertIn('Environment=SCREENTRA_BOARD_USER=__SCREENTRA_BOARD_USER__', heredoc)
+        function_start = installer.index('install_screentra_cast_service() {')
+        function_end = installer.index('\n}\n', function_start)
+        function = installer[function_start:function_end]
+        self.assertIn('__SCREENTRA_BOARD_HOME__', function)
+        self.assertIn('=~ ^[a-z_][a-z0-9_-]*$', function)
+
+    def test_system_actor_can_restart_kiosk_after_power_transition(self):
+        source = (ROOT / 'player-client/install/player-client.sh').read_text()
+        start = source.index('SYSTEM_ACTOR_UNIT=')
+        end = source.index('\nEOF_SYSTEM_ACTOR\n', start)
+        block = source[start:end]
+        self.assertIn('NoNewPrivileges=no', block)
+        self.assertIn('sudo', (ROOT / 'player-client/scripts/screentra-player-actor.py').read_text())
 
     def test_layout_change_marker_is_written_before_kiosk_restart(self):
         source = (ROOT / 'player-client/scripts/screentra-player-heartbeat.py').read_text()
@@ -198,7 +238,7 @@ class PlayerClientAuditTests(unittest.TestCase):
         block = source[marker:source.index('        elif cfg and current_layout_id:', marker)]
         self.assertLess(
             block.index('_atomic_write_text_if_changed(prev_layout_path'),
-            block.index('subprocess.run'),
+            block.index('request_kiosk_restart('),
         )
         self.assertIn('_read_real_file(prev_layout_path, 4096)', source)
         self.assertIn("cached_previous = _read_json_file(Path(args.cache_dir) / 'client-config.json', {})", source)
@@ -281,11 +321,13 @@ class PlayerClientAuditTests(unittest.TestCase):
         self.assertNotIn('await r.json()', source)
         self.assertNotIn('await r.text()', source)
 
-    def test_weather_browser_reads_are_bounded(self):
-        source = (ROOT / 'static/js/weather.js').read_text()
-        self.assertIn('readWeatherJsonBounded', source)
-        self.assertIn('reader.cancel()', source)
+    def test_weather_frame_has_no_network_reads(self):
+        # Phase 3: the classic weather templates run in the screentra.weather add-on's sandboxed frame,
+        # which has no network at all; its data comes from the host shell.
+        source = (ROOT / 'addon-packages/screentra-weather/package/web/classic.js').read_text()
+        self.assertNotIn('fetch(`', source)
         self.assertNotIn('response.json()', source)
+        self.assertIn('ScreentraWidget.getData', source)
 
     def test_calendar_browser_reads_are_bounded(self):
         source = (ROOT / 'static/js/calendar.js').read_text()

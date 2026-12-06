@@ -2,20 +2,35 @@
 var rendered = {};
 const PLAYER_URL_PARAMS = new URLSearchParams(window.location.search);
 const PLAYER_HASH_PARAMS = new URLSearchParams(window.location.hash.slice(1));
-const PLAYER_CAPABILITY = PLAYER_HASH_PARAMS.get('player_capability') || PLAYER_URL_PARAMS.get('player_capability') || '';
-const PLAYER_RENDERER_URL = PLAYER_HASH_PARAMS.get('renderer_url') || '';
+// The local renderer POSTs the short-lived player capability to /player.html, which hands it over in an inert JSON
+// block (never in the address).  Older renderers still put it in the fragment; read that, then scrub it from the URL.
+const PLAYER_BOOT = (function() {
+  try {
+    var node = typeof document !== 'undefined' && document.getElementById ? document.getElementById('screentra-player-boot') : null;
+    var boot = node ? JSON.parse(node.textContent || '{}') : {};
+    return boot && typeof boot === 'object' ? boot : {};
+  } catch (_) { return {}; }
+})();
+const PLAYER_CAPABILITY = String(PLAYER_BOOT.player_capability || PLAYER_HASH_PARAMS.get('player_capability') || PLAYER_URL_PARAMS.get('player_capability') || '');
+const PLAYER_RENDERER_URL = String(PLAYER_BOOT.renderer_url || PLAYER_HASH_PARAMS.get('renderer_url') || '');
+(function scrubPlayerCapabilityFromUrl() {
+  if (!PLAYER_HASH_PARAMS.has('player_capability') && !PLAYER_URL_PARAMS.has('player_capability')) return;
+  try {
+    var query = new URLSearchParams(window.location.search);
+    query.delete('player_capability');
+    var qs = query.toString();
+    window.history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : ''));
+  } catch (_) {}
+})();
 const PLAYER_CLIENT_ID = PLAYER_URL_PARAMS.get('client_id') || '';
-function cameraStreamUrl(widgetId, layoutId) {
-  if (PLAYER_RENDERER_URL) {
-    return PLAYER_RENDERER_URL.replace(/\/?$/, '/') + 'camera-stream.mjpeg?widget_id=' + encodeURIComponent(String(widgetId || ''));
-  }
-  layoutId = layoutId || window.__ripleyCameraLayoutId || '';
-  if (!layoutId) return '';
-  var url = '/camera-stream.mjpeg?layout_id=' + encodeURIComponent(String(layoutId)) + '&widget_id=' + encodeURIComponent(String(widgetId || ''));
-  if (PLAYER_CLIENT_ID && PLAYER_CAPABILITY) {
-    url += '&client_id=' + encodeURIComponent(PLAYER_CLIENT_ID) + '&player_capability=' + encodeURIComponent(PLAYER_CAPABILITY);
-  }
-  return url;
+// The layout editor stores clock format as '12h'/'24h' plus show_seconds (widget-schemas.js); clock.js only
+// understands its four explicit patterns, so translate here (an unknown value used to fall back to 24h).
+function ripleyClockFormat(p) {
+  var raw = String((p && p.format) || '');
+  if (raw === 'HH:mm' || raw === 'HH:mm:ss' || raw === 'hh:mm A' || raw === 'hh:mm:ss A') return raw;
+  var secs = !!(p && (p.show_seconds === true || p.show_seconds === 'true'));
+  if (raw === '12h') return secs ? 'hh:mm:ss A' : 'hh:mm A';
+  return secs ? 'HH:mm:ss' : 'HH:mm';
 }
 function playerFetch(url, options) {
   options = options || {};
@@ -195,7 +210,10 @@ function formatDateLikeMoment(d, fmt) {
 // the same family+weight are no-ops.
 function injectInstalledFonts(fonts) {
   if (!Array.isArray(fonts) || !fonts.length) return;
-  var seen = {};
+  // Add-on frames (Phase 3) get the same list so their text uses the installed fonts.
+  if (typeof window !== 'undefined') window.__ripleyInstalledFonts = fonts.slice(0, 200);
+  var seen = (typeof window !== 'undefined' && window.__ripleyInjectedFontKeys) || {};
+  if (typeof window !== 'undefined') window.__ripleyInjectedFontKeys = seen;
   for (var i = 0; i < fonts.length; i++) {
     var f = fonts[i];
     if (!f || !f.family || !f.weight || !f.url) continue;
@@ -210,6 +228,35 @@ function injectInstalledFonts(fonts) {
     document.head.appendChild(style);
   }
 }
+// 0.1.13: add-on widget frames are sandboxed (null origin, CSP font-src 'self' data:), so they cannot load
+// /uploads/fonts/*.woff2 themselves.  The host page reads the installed fonts once and hands frames the ones
+// their props name as data: URLs (bounded), which the frame's existing @font-face injection uses unchanged.
+var ripleyAddonFontData = Object.create(null);
+var RIPLEY_ADDON_FONT_MAX_BYTES = 2 * 1024 * 1024;
+function ripleyPrepareAddonFonts(fonts) {
+  if (!Array.isArray(fonts) || typeof FileReader === 'undefined') return Promise.resolve();
+  return Promise.all(fonts.slice(0, 200).map(function(f) {
+    if (!f || !f.url || !f.family || ripleyAddonFontData[f.url] || !/^\/uploads\/fonts\/[A-Za-z0-9_-]+\.woff2$/.test(String(f.url))) return null;
+    if (Number(f.size_bytes) > RIPLEY_ADDON_FONT_MAX_BYTES) return null;
+    return window.fetch(f.url, { cache: 'force-cache' }).then(function(r) { return r.ok ? r.blob() : null; }).then(function(b) {
+      if (!b || b.size > RIPLEY_ADDON_FONT_MAX_BYTES) return;
+      return new Promise(function(resolve) {
+        var rd = new FileReader();
+        rd.onload = function() { if (typeof rd.result === 'string') ripleyAddonFontData[f.url] = rd.result.replace(/^data:[^;,]*/, 'data:font/woff2'); resolve(); };
+        rd.onerror = function() { resolve(); };
+        rd.readAsDataURL(b);
+      });
+    }).catch(function() {});
+  }));
+}
+function ripleyAddonFontsFor(p) {
+  var all = (typeof window !== 'undefined' && Array.isArray(window.__ripleyInstalledFonts)) ? window.__ripleyInstalledFonts : [];
+  var wanted = String((p && (p.font_family || p.fontFamily)) || '').toLowerCase();
+  if (!wanted) return [];
+  return all.filter(function(f) {
+    return f && f.family && wanted.indexOf(String(f.family).toLowerCase()) >= 0 && ripleyAddonFontData[f.url];
+  }).slice(0, 8).map(function(f) { return { family: f.family, weight: f.weight, url: ripleyAddonFontData[f.url] }; });
+}
 function ripleyShapeClipPath(mode) {
   var m = mode || 'rounded';
   if (m === 'triangle') return 'polygon(50% 0%, 0% 100%, 100% 100%)';
@@ -222,88 +269,6 @@ function ripleyShapeClipPath(mode) {
   if (m === 'minus') return 'polygon(0% 35%, 100% 35%, 100% 65%, 0% 65%)';
   if (m === 'x') return 'polygon(20% 0%, 50% 30%, 80% 0%, 100% 20%, 70% 50%, 100% 80%, 80% 100%, 50% 70%, 20% 100%, 0% 80%, 30% 50%, 0% 20%)';
   return '';
-}
-function ripleyWmoEmoji(code) {
-  var map = {'0':'☀️','1':'🌤️','2':'⛅','3':'☁️','45':'🌫️','48':'🌫️','51':'🌦️','53':'🌦️','55':'🌦️','61':'🌧️','63':'🌧️','65':'🌧️','71':'❄️','73':'❄️','75':'❄️','80':'🌦️','81':'🌧️','82':'🌧️','95':'⛈️','96':'⛈️','99':'⛈️'};
-  return map[String(code)] || '🌤️';
-}
-function ripleyWmoDescription(code) {
-  return ripleyWeatherIconDescription(code);
-}
-function ripleySampleWeatherData() {
-  return {
-    current_weather: { temperature: 22, weathercode: 2, windspeed: 8, winddirection: 180, is_daytime: true },
-    daily: {
-      weathercode: [2, 3, 61, 80, 95, 71, 1],
-      weather_code_day: [2, 3, 61, 80, 95, 71, 1],
-      weather_code_night: [3, 3, 63, 3, 95, 73, 3],
-      weather_code_morning: [45, null, null, null, null, null, null],
-      weather_morning_until: ['2026-09-29T08:00:00-04:00', null, null, null, null, null, null],
-      temperature_2m_max: [24, 22, 18, 19, 16, 5, 8],
-      temperature_2m_min: [15, 14, 12, 11, 10, -2, 0],
-      precipitation_probability_max: [20, 35, 70, 55, 85, 60, 10]
-    }
-  };
-}
-function ripleyConvertTemp(c, unit) {
-  if (c == null || Number.isNaN(Number(c))) return '';
-  var n = Number(c);
-  return Math.round(String(unit || 'F').toUpperCase() === 'F' ? (n * 9 / 5 + 32) : n);
-}
-function ripleyWeatherForOffset(widgetProps, offset) {
-  var data = widgetProps._weather_data || widgetProps.weather_data || ripleySampleWeatherData();
-  var daily = data.daily || {};
-  var idx = Math.max(0, Math.min(6, Number(offset) || 0));
-  var dayCodes = daily.weather_code_day || daily.weathercode_day || daily.weather_code || daily.weathercode;
-  var nightCodes = daily.weather_code_night || daily.weathercode_night || dayCodes;
-  var dayCode = dayCodes && dayCodes[idx] != null ? dayCodes[idx] : 2;
-  var nightCode = nightCodes && nightCodes[idx] != null ? nightCodes[idx] : dayCode;
-  var morningCodes = daily.weather_code_morning || daily.weathercode_morning || [];
-  var morningUntilSeries = daily.weather_morning_until || daily.morning_weather_until || [];
-  var morningCode = morningCodes[idx] != null ? morningCodes[idx] : null;
-  var morningUntil = morningUntilSeries[idx] || '';
-  var isNight = idx === 0 && data.current_weather && data.current_weather.is_daytime === false;
-  var code = idx === 0 && data.current_weather && data.current_weather.weathercode != null
-    ? data.current_weather.weathercode
-    : (isNight ? nightCode : dayCode);
-  var high = daily.temperature_2m_max && daily.temperature_2m_max[idx] != null ? daily.temperature_2m_max[idx] : (data.current_weather && data.current_weather.temperature);
-  var low = daily.temperature_2m_min && daily.temperature_2m_min[idx] != null ? daily.temperature_2m_min[idx] : high;
-  var precip = daily.precipitation_probability_max && daily.precipitation_probability_max[idx] != null ? daily.precipitation_probability_max[idx] : null;
-  var alertSeries = daily.weather_alerts || daily.weather_alert || [];
-  var alertValue = alertSeries[idx];
-  var alerts = Array.isArray(alertValue) ? alertValue.filter(Boolean).map(String) : (alertValue ? [String(alertValue)] : []);
-  var current = data.current_weather && data.current_weather.temperature != null ? data.current_weather.temperature : high;
-  var windSeries = daily.wind_speed || daily.windspeed || [];
-  var wind = windSeries[idx] != null ? windSeries[idx] : (data.current_weather && data.current_weather.windspeed != null ? data.current_weather.windspeed : null);
-  var windMetric = String(widgetProps.unit || (widgetProps.units === 'metric' ? 'C' : 'F')).toUpperCase() !== 'F';
-  function displayTemp(value) { if (value == null || Number.isNaN(Number(value))) return ''; var n = Number(value); var sourceF = data.source === 'noaa_nws'; var wantF = !windMetric; if (sourceF) return Math.round(wantF ? n : (n - 32) * 5 / 9); return ripleyConvertTemp(n, widgetProps.unit || 'F'); }
-  var morningUntilText = '';
-  if (morningUntil) {
-    var untilDate = new Date(morningUntil);
-    if (!Number.isNaN(untilDate.getTime())) {
-      try { morningUntilText = new Intl.DateTimeFormat(undefined, {hour: 'numeric', minute: '2-digit', timeZone: data.timezone || undefined}).format(untilDate); }
-      catch (_) { morningUntilText = untilDate.toLocaleTimeString(undefined, {hour: 'numeric', minute: '2-digit'}); }
-    }
-  }
-  var morningDesc = morningCode == null ? '' : ripleyWmoDescription(morningCode);
-  var morningSummary = morningDesc ? (morningUntilText ? morningDesc + ' until ' + morningUntilText : morningDesc) : '';
-  var weatherAvailable = data.source !== 'unavailable';
-  return { code: String(code), day_code: String(dayCode), night_code: String(nightCode), morning_code: morningCode == null ? '' : String(morningCode), morning_until: morningUntil, morning_until_text: morningUntilText ? 'until ' + morningUntilText : '', morning_desc: morningDesc, morning_summary: morningSummary, has_morning_transition: morningCode != null && String(morningCode) !== String(dayCode), is_night: !!isNight, weather_available: weatherAvailable, high: displayTemp(high), low: displayTemp(low), current: displayTemp(current), precip: precip == null ? '' : Math.round(Number(precip) || 0), alerts: alerts, alerts_text: alerts.join(' / '), desc: weatherAvailable ? ripleyWmoDescription(code) : '', wind: wind == null ? '' : Math.round((Number(wind) || 0) * (windMetric ? 1.60934 : 1)), windUnit: windMetric ? 'km/h' : 'mph' };
-}
-function ripleyWmoSvg(code, isNight) {
-  return ripleyWeatherIconSvg(code, isNight);
-}
-function ripleyWmoSplitHtml(morningCode, dayCode, untilText, icons) {
-  var morningKey = String(morningCode), dayKey = String(dayCode);
-  var leftUrl = icons[morningKey] || '';
-  var rightUrl = icons[dayKey] || '';
-  var left = leftUrl ? '<img src="' + ripleyTplEsc(leftUrl) + '" alt="' + ripleyTplEsc(ripleyWmoDescription(morningCode)) + '" style="width:100%;height:100%;object-fit:contain;">' : ripleyWmoSvg(morningCode, false);
-  var right = rightUrl ? '<img src="' + ripleyTplEsc(rightUrl) + '" alt="' + ripleyTplEsc(ripleyWmoDescription(dayCode)) + '" style="width:100%;height:100%;object-fit:contain;">' : ripleyWmoSvg(dayCode, false);
-  var label = untilText ? ' title="' + ripleyTplEsc(ripleyWmoDescription(morningCode) + ' ' + untilText + '; then ' + ripleyWmoDescription(dayCode)) + '"' : '';
-  return '<div class="ripley-weather-morning-split"' + label + ' style="display:flex;align-items:center;justify-content:center;width:100%;height:100%;gap:1%;">' +
-    '<div style="width:48%;height:100%;overflow:hidden;">' + left + '</div>' +
-    '<div aria-hidden="true" style="width:4%;font-size:18%;line-height:1;text-align:center;color:#64748b;">→</div>' +
-    '<div style="width:48%;height:100%;overflow:hidden;">' + right + '</div></div>';
 }
 function ripleyTrafficVariableText(widgetProps, key) {
   var events = Array.isArray(widgetProps && widgetProps._traffic_data && widgetProps._traffic_data.events)
@@ -334,7 +299,10 @@ function ripleyTrafficMapImageHtml(event) {
   if (!Number.isFinite(lat) || !Number.isFinite(lon) || lat < -90 || lat > 90 || lon < -180 || lon > 180) return ripleyTrafficMapPlaceholderHtml();
   var category = String(event.category || 'other');
   var label = [event.road || 'Traffic event', event.direction || '', event.description || ''].filter(Boolean).join(' · ');
-  var src = '/api/traffic/map.png?lat=' + encodeURIComponent(lat.toFixed(6)) + '&lon=' + encodeURIComponent(lon.toFixed(6)) + '&category=' + encodeURIComponent(category);
+  // Phase 6: the traffic add-on's raw image channel (was the core's /api/traffic/map.png); only the three styled
+  // categories travel, everything else is drawn as "other" by the provider.
+  var mapCategory = String(category).toLowerCase();
+  var src = '/api/addons/screentra.traffic/public/map/image?lat=' + encodeURIComponent(lat.toFixed(6)) + '&lon=' + encodeURIComponent(lon.toFixed(6)) + (['crash', 'closure', 'delay'].indexOf(mapCategory) >= 0 ? '&category=' + mapCategory : '');
   return '<span style="display:block;position:relative;width:100%;height:100%;overflow:hidden;background:#0f172a;">' +
     '<img data-ripley-fallback="1" src="' + ripleyTplEsc(src) + '" alt="' + ripleyTplEsc(label) + '" loading="eager" style="display:block;width:100%;height:100%;object-fit:cover;">' +
     '<span aria-hidden="true" style="display:none;align-items:center;justify-content:center;width:100%;height:100%;font-size:42%;background:linear-gradient(135deg,#243447,#0f172a);color:#f8fafc;">🗺️</span>' +
@@ -363,30 +331,10 @@ function ripleyTplSample(el, widgetProps) {
   var source = p.variable_source || (el.type === 'variable_icon' ? 'weather' : 'date');
   var key = p.variable_key || (el.type === 'variable_icon' ? 'weather_icon' : 'full_date');
   var weatherOffset = Math.max(0, Math.min(6, Number(p.day_offset ?? p.weather_day_offset) || 0));
-  var wx = ripleyWeatherForOffset(widgetProps || {}, weatherOffset);
-  var severeWeatherIcon = key === 'weather_icon' && p.weather_icon_alerts && weatherOffset === 0 && wx.alerts.length
-    ? ripleyWeatherAlertConditionIconSvg(wx.alerts)
-    : '';
-  if (severeWeatherIcon) return {html: severeWeatherIcon, empty: false};
-  if (key === 'weather-alert-code' && (el.type === 'variable_icon' || p.display_mode === 'weather_icon')) {
-    return {html: ripleyWeatherAlertColorCodeIconSvg(wx.alerts), empty: wx.alerts.length === 0};
-  }
-  if ((key === 'weather_alerts' || key === 'weather-alerts') && (el.type === 'variable_icon' || p.display_mode === 'weather_icon')) {
-    var alertConditionIcon = ripleyWeatherAlertConditionIconSvg(wx.alerts);
-    return {html: alertConditionIcon, empty: alertConditionIcon === ''};
-  }
-  if (source === 'weather' && (key === 'weather_icon' || el.type === 'variable_icon' || p.display_mode === 'weather_icon')) {
-    if (!wx.weather_available) return {html: '', empty: true};
-    var icons = (widgetProps && widgetProps.custom_icons) || {};
-    var autoNight = p.weather_auto_night !== false;
-    var night = autoNight && !!wx.is_night;
-    if (p.weather_icon_mode === 'morning_split' && !night && wx.has_morning_transition) {
-      return {html: ripleyWmoSplitHtml(wx.morning_code, wx.day_code, wx.morning_until_text, icons)};
-    }
-    var iconCode = weatherOffset === 0 ? wx.code : (night ? wx.night_code : wx.day_code);
-    var iconKey = String(iconCode) + (night ? '_night' : '');
-    var iconUrl = icons[iconKey] || icons[String(iconCode)] || '';
-    return {html: iconUrl ? '<img src="' + ripleyTplEsc(iconUrl) + '" style="max-width:100%;max-height:100%;object-fit:contain;">' : ripleyWmoSvg(iconCode, night)};
+  // Weather variables are rendered by the screentra.weather add-on's frame since Phase 3 (the player mounts
+  // that frame for weather widgets, so they never reach this engine); anywhere else they stay empty.
+  if (source === 'weather' || key === 'weather_icon' || key === 'weather-alert-code' || key === 'weather_alerts' || key === 'weather-alerts' || p.display_mode === 'weather_icon') {
+    return {text: '', empty: true};
   }
   if (source === 'date') {
     if (key === 'event') return {text: String(weatherOffset + 1)};
@@ -436,19 +384,6 @@ function ripleyTplSample(el, widgetProps) {
     if (key === 'traffic_event_category') return {text: trafficEvent.category || 'other', empty: false};
     if (key === 'traffic_event_distance') return {text: trafficEvent.distance_miles == null ? '' : Number(trafficEvent.distance_miles).toFixed(1) + ' mi', empty: trafficEvent.distance_miles == null};
     return {text: ripleyTrafficVariableText(widgetProps, 'traffic_summary'), empty: trafficCount === 0};
-  }
-  if (source === 'weather') {
-    var unit = String((widgetProps && (widgetProps.unit || (widgetProps.units === 'metric' ? 'C' : 'F'))) || 'F').toUpperCase() === 'F' ? '°F' : '°C';
-    if (key === 'current_temp') return {text: wx.current === '' ? '' : wx.current + unit, empty: wx.current === ''};
-    if (key === 'high_temp') return {text: wx.high === '' ? '' : 'High ' + wx.high + unit, empty: wx.high === ''};
-    if (key === 'low_temp') return {text: wx.low === '' ? '' : 'Low ' + wx.low + unit, empty: wx.low === ''};
-    if (key === 'weather_description') return {text: wx.desc, empty: wx.desc === ''};
-    if (key === 'weather_alerts' || key === 'weather-alerts' || key === 'weather-alert-code') return {text: wx.alerts_text, empty: wx.alerts.length === 0};
-    if (key === 'morning_weather_condition') return {text: wx.morning_desc, empty: wx.morning_desc === ''};
-    if (key === 'morning_weather_until') return {text: wx.morning_until_text, empty: wx.morning_until_text === ''};
-    if (key === 'morning_weather_summary' || key === 'morning_weather') return {text: wx.morning_summary, empty: wx.morning_summary === ''};
-    if (key === 'precip_chance') return {text: wx.precip === '' ? '' : wx.precip + '%', empty: wx.precip === ''};
-    if (key === 'wind_speed') return {text: wx.wind === '' ? '' : 'Wind ' + wx.wind + ' ' + wx.windUnit, empty: wx.wind === ''};
   }
   return {text: p.default_text || p.label || key};
 }
@@ -836,78 +771,7 @@ async function ripleyLoadCalendarData(widgetProps, layoutId, widgetId) {
   return widgetProps._calendar_events;
 }
 
-function ripleyUnavailableWeatherData() {
-  return {
-    source: 'unavailable',
-    weather_meta: {stale: true, stale_reason: 'Weather provider unavailable and no previous reading exists'},
-    current_weather: {temperature: null, weathercode: null, windspeed: null, is_daytime: true},
-    daily: {
-      weather_code_day: [null, null, null, null, null, null, null],
-      weather_code_night: [null, null, null, null, null, null, null],
-      weather_code_morning: [null, null, null, null, null, null, null],
-      weather_morning_until: [null, null, null, null, null, null, null],
-      temperature_2m_max: [null, null, null, null, null, null, null],
-      temperature_2m_min: [null, null, null, null, null, null, null],
-      precipitation_probability_max: [null, null, null, null, null, null, null],
-      wind_speed: [null, null, null, null, null, null, null]
-    }
-  };
-}
-
-async function ripleyLoadWeatherData(widgetProps) {
-  var lat = Number(widgetProps.lat || 0);
-  var lon = Number(widgetProps.lon || 0);
-  if (!lat || !lon) {
-    widgetProps._weather_data = ripleySampleWeatherData();
-    widgetProps._weather_data_source = 'sample';
-    return widgetProps._weather_data;
-  }
-  try {
-    var response = await playerFetch('/api/weather/forecast?lat=' + encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon), {cache: 'no-store'});
-    if (!response.ok) throw new Error('weather ' + response.status);
-    widgetProps._weather_data = await readPlayerJsonBounded(response);
-    widgetProps._weather_data_source = 'live';
-  } catch (e) {
-    console.warn('weather provider unavailable', e);
-    if (widgetProps._weather_data && widgetProps._weather_data_source !== 'sample' && widgetProps._weather_data_source !== 'unavailable') {
-      widgetProps._weather_data = JSON.parse(JSON.stringify(widgetProps._weather_data));
-      widgetProps._weather_data.weather_meta = Object.assign({}, widgetProps._weather_data.weather_meta, {
-        stale: true,
-        stale_reason: 'Weather provider unavailable; showing last successful reading'
-      });
-      widgetProps._weather_data_source = 'last_known_good';
-    } else {
-      widgetProps._weather_data = ripleyUnavailableWeatherData();
-      widgetProps._weather_data_source = 'unavailable';
-    }
-  }
-  return widgetProps._weather_data;
-}
-
-async function ripleyLoadTrafficData(widgetProps, widgetId) {
-  var lat = Number(widgetProps.lat || 0);
-  var lon = Number(widgetProps.lon || 0);
-  if (!lat || !lon) {
-    widgetProps._traffic_data = {configured: false, events: []};
-    widgetProps._traffic_data_source = 'unavailable';
-    return widgetProps._traffic_data;
-  }
-  try {
-    var url = '/api/traffic/events?lat=' + encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon) + '&radius_miles=' + encodeURIComponent(widgetProps.radius_miles || 25);
-    var response = await playerFetch(url, {cache: 'no-store'});
-    if (!response.ok) throw new Error('traffic ' + response.status);
-    widgetProps._traffic_data = await readPlayerJsonBounded(response);
-    if (typeof ripleyFilterTrafficEvents === 'function' && widgetProps._traffic_data.configured !== false && widgetProps._traffic_data.available !== false) {
-      widgetProps._traffic_data.events = ripleyFilterTrafficEvents(widgetProps._traffic_data.events, widgetProps, widgetId);
-    }
-    widgetProps._traffic_data_source = widgetProps._traffic_data.configured ? 'live' : 'unconfigured';
-  } catch (e) {
-    console.warn('traffic provider unavailable', e);
-    widgetProps._traffic_data = {configured: false, events: [], message: 'Traffic provider unavailable'};
-    widgetProps._traffic_data_source = 'unavailable';
-  }
-  return widgetProps._traffic_data;
-}
+// Phase 4: ripleyLoadTrafficData moved into the screentra.traffic add-on frame (addon-packages/screentra-traffic).
 
 async function ripleyHydrateTrafficTemplates(layout) {
   var widgets = layout && Array.isArray(layout.widgets) ? layout.widgets : [];
@@ -950,6 +814,114 @@ function injectInstalledFontsIntoIframes(root) {
   });
 }
 
+// Generic widget slot.  Add-ons register a renderer for a widget_type string
+// (optionally aliasing a legacy type name); buildWidgetHTML falls through to it
+// for any type it does not render itself.  Empty by default, so rendering of
+// the built-in widget types is unchanged.
+var ripleyWidgetRegistry = (function() {
+  var renderers = Object.create(null);
+  var aliases = Object.create(null);
+  function resolve(type) { return aliases[type] || type; }
+  return {
+    register: function(type, render) {
+      if (typeof type === 'string' && type && typeof render === 'function') renderers[type] = render;
+    },
+    alias: function(from, to) {
+      if (typeof from === 'string' && typeof to === 'string' && from && to) aliases[from] = to;
+    },
+    has: function(type) { return !!renderers[resolve(type)]; },
+    render: function(w, props) {
+      var fn = renderers[resolve(w.widget_type)];
+      if (!fn) return '';
+      try { var out = fn(w, props); return out == null ? '' : String(out); } catch (e) { return ''; }
+    }
+  };
+})();
+if (typeof window !== 'undefined') window.ScreentraWidgetRegistry = ripleyWidgetRegistry;
+
+// Phase 3: widgets that are first-party add-ons (weather) render as a slot that is filled with the add-on's
+// sandboxed frame through the host shell (static/js/addon-widget-host.js), from the add-on's *public*
+// descriptor and channels (players have no session).  A MutationObserver mounts slots wherever the player
+// or Layout Preview puts the rendered HTML, and unmounts frames whose slot left the document.
+var ripleyAddonSlots = (function() {
+  var slotProps = Object.create(null), seq = 0, mounted = [];
+  function props(p, type) {
+    var out = { _widget_type: type };
+    // Data the core used to attach (_weather*, _traffic_data*) is the frame's own business now.
+    Object.keys(p || {}).forEach(function(k) { if (k.indexOf('_weather') !== 0 && k.indexOf('_traffic_data') !== 0) out[k] = p[k]; });
+    var addonFonts = typeof ripleyAddonFontsFor === 'function' ? ripleyAddonFontsFor(p) : [];
+    if (addonFonts.length) out._fonts = addonFonts;
+    return out;
+  }
+  function slotHTML(addonId, componentId, p) {
+    seq += 1;
+    var key = 's' + seq;
+    slotProps[key] = p || {};
+    return '<div class="ripley-addon-slot" data-addon-slot="' + key + '" data-addon-id="' + ripleyTplEsc(addonId) + '" data-addon-component="' + ripleyTplEsc(componentId) + '" style="position:relative;width:100%;height:100%;"></div>';
+  }
+  function fetchJson(url) {
+    return window.fetch(url, { cache: 'no-store', credentials: 'omit' }).then(function(r) {
+      // Bounded like every other player read (descriptors and channel payloads are capped server-side too).
+      return readPlayerTextBounded(r, 1536 * 1024).then(function(text) {
+        var j = null;
+        try { j = JSON.parse(text); } catch (_) {}
+        return { status: r.status, json: j };
+      }, function() { return { status: r.status, json: null }; });
+    });
+  }
+  // Phase 5: camera media tickets.  The page holds the player capability; the frame only gets the ticket URL.
+  function mediaTicket(addonId, stream) {
+    if (!PLAYER_CLIENT_ID || !PLAYER_CAPABILITY) return Promise.resolve({ code: 'unavailable' });
+    var url = '/api/addons/' + encodeURIComponent(addonId) + '/media/' + encodeURIComponent(stream) + '/ticket?client_id=' + encodeURIComponent(PLAYER_CLIENT_ID);
+    return window.fetch(url, { cache: 'no-store', credentials: 'omit', headers: { 'X-SCREENTRA-PLAYER-CAPABILITY': PLAYER_CAPABILITY } }).then(function(r) {
+      if (r.status === 403) return { code: 'forbidden' };
+      if (r.status !== 200) return { code: 'unavailable' };
+      return readPlayerTextBounded(r, 4096).then(function(text) { try { return JSON.parse(text); } catch (_) { return { code: 'unavailable' }; } });
+    });
+  }
+  function sweep() {
+    mounted = mounted.filter(function(m) {
+      if (m.node.isConnected) return true;
+      delete slotProps[m.key];
+      try { if (m.handle) m.handle.destroy('removed'); } catch (_) {}
+      return false;
+    });
+  }
+  function mountAll(root) {
+    sweep();
+    var Host = typeof window !== 'undefined' ? window.ScreentraAddonWidgetHost : null;
+    if (!Host || !root || !root.querySelectorAll) return;
+    Array.prototype.forEach.call(root.querySelectorAll('[data-addon-slot]:not([data-addon-mounted])'), function(node) {
+      node.setAttribute('data-addon-mounted', '1');
+      var key = node.getAttribute('data-addon-slot');
+      var entry = { node: node, key: key, handle: null };
+      mounted.push(entry);
+      Host.mountPublicWidget(node, node.getAttribute('data-addon-id'), node.getAttribute('data-addon-component'),
+        { props: slotProps[key] || {}, size: { w: node.clientWidth, h: node.clientHeight } }, { fetchJson: fetchJson, mediaTicket: mediaTicket })
+        .then(function(handle) {
+          if (!node.isConnected) { handle.destroy('removed'); return; }
+          entry.handle = handle;
+        }, function(e) {
+          try { lg('add-on widget ' + node.getAttribute('data-addon-id') + ' unavailable: ' + (e && e.message ? e.message : e)); } catch (_) {}
+        });
+    });
+  }
+  if (typeof MutationObserver !== 'undefined' && typeof document !== 'undefined' && document.documentElement && document.documentElement.nodeType) {
+    var queued = false;
+    new MutationObserver(function() {
+      if (queued) return;
+      queued = true;
+      setTimeout(function() { queued = false; mountAll(document); }, 0);
+    }).observe(document.documentElement, { childList: true, subtree: true });
+  }
+  return { props: props, slotHTML: slotHTML, mountAll: mountAll };
+})();
+
+// Fractions iff all four finite values are in [0,1]; a tiny top-left 1%×1% is indistinguishable and accepted, 1 counts, any >1 or negative/missing/non-finite means percent. All-zero is fractional (callers retain the size guard).
+function ripleyGeometryIsFraction(x, y, w, h) {
+  return [x, y, w, h].every(function(v) { return Number.isFinite(v) && v >= 0 && v <= 1; });
+}
+
 function buildWidgetHTML(w) {
   // Layout editor responses historically used `type`/`embed`, while the
   // server/player contract uses `widget_type`/`webpage`. Normalize both forms
@@ -967,7 +939,7 @@ function buildWidgetHTML(w) {
   }
   var x = Number(w.x) || 0, y = Number(w.y) || 0, width = Number(w.w) || 0, height = Number(w.h) || 0;
   // API layout payloads use percentages; tolerate fractional cached payloads too.
-  if (Math.abs(x) > 1 || Math.abs(y) > 1 || Math.abs(width) > 1 || Math.abs(height) > 1) {
+  if (!ripleyGeometryIsFraction(x, y, width, height)) {
     x /= 100; y /= 100; width /= 100; height /= 100;
   }
   var rotation = Number(p.rotation);
@@ -995,6 +967,18 @@ function buildWidgetHTML(w) {
     } else if (w.widget_type === 'keyboard') {
       html += buildInteractiveKeyboardHTML(w);
     }
+  } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
+    // Phase 5: a camera of the screentra.camera add-on.
+    html += ripleyAddonSlots.slotHTML('screentra.camera', 'view', Object.assign(ripleyAddonSlots.props(p, 'camera'), { camera: p.addon_camera }));
+  } else if (w.widget_type === 'weather') {
+    // Phase 3: weather is the bundled first-party add-on screentra.weather.  Its sandboxed frame renders both
+    // presets (template_elements) and the classic templates and reads its own data channel.
+    html += ripleyAddonSlots.slotHTML('screentra.weather', 'forecast', ripleyAddonSlots.props(p, 'weather'));
+  } else if (w.widget_type === 'traffic') {
+    // Phase 4: traffic is the bundled first-party add-on screentra.traffic.  Its sandboxed frame renders presets
+    // (template_elements) and the default card, reads its own `events` channel and applies the closure rules
+    // with this display's tracking state (the widget id scopes it, as before).
+    html += ripleyAddonSlots.slotHTML('screentra.traffic', 'events', Object.assign(ripleyAddonSlots.props(p, 'traffic'), { _traffic_widget_id: String(w.id || '') }));
   } else if (Array.isArray(p.template_elements) && p.template_elements.length) {
     html += ripleyTemplateElementsHTML(Object.assign({ _widget_type: w.widget_type }, p));
   } else if (w.widget_type === 'video' && (Array.isArray(p.playlist) && p.playlist.length ? /(?:youtube\.com|youtu\.be)/i.test(String(p.playlist[0].url || '')) : /(?:youtube\.com|youtu\.be)/i.test(String(p.url || '')))) {
@@ -1066,7 +1050,7 @@ function buildWidgetHTML(w) {
     var clkBaseSize = Math.max(6, Math.min(400, Number(w.props && w.props.font_size) || 36));
     var clkFS = '&font_size=' + encodeURIComponent(ripleyScaledPixels(clkBaseSize));
     var clkVersion = '&v=20261009101500-clock-color-preview';
-    html += '<iframe src="/clock.html?format=' + encodeURIComponent((w.props && w.props.format) || 'HH:mm') + clkFS + clkFF + clkColorParam + clkVersion + '" style="width:100%;height:100%;border:none;background:transparent;" allowTransparency="true"></iframe>';
+    html += '<iframe src="/clock.html?format=' + encodeURIComponent(ripleyClockFormat(w.props || {})) + clkFS + clkFF + clkColorParam + clkVersion + '" style="width:100%;height:100%;border:none;background:transparent;" allowTransparency="true"></iframe>';
   } else if (w.widget_type === 'text') {
     var ffEsc = ripleyTplEsc(ripleyCssFontFamily(p.font_family || p.fontFamily || ''));
     var ffStyle = ffEsc ? 'font-family:' + ffEsc + ';' : '';
@@ -1132,15 +1116,12 @@ function buildWidgetHTML(w) {
       html += '<div data-image-widget-id="' + ripleyTplEsc(w.id) + '" aria-hidden="true" style="width:100%;height:100%;"></div>';
     }
   } else if (w.widget_type === 'camera') {
-    var cameraStreamWidget = w._addon_type === 'rtsp-stream' || p._addon_type === 'rtsp-stream';
-    if (cameraStreamWidget) {
-      var cameraStreamUrlValue = cameraStreamUrl(w.id, w._layout_id);
-      var streamFit = ['cover', 'contain', 'fill'].indexOf(p.fit) >= 0 ? p.fit : 'cover';
-      if (cameraStreamUrlValue) {
-        html += '<div style="width:100%;height:100%;position:relative;background:#020617;overflow:hidden;"><img data-camera-stream-widget-id="' + ripleyTplEsc(w.id) + '" data-camera-stream-reconnect="' + ripleyTplEsc(String(Math.max(1, Math.min(60, Number(p.reconnect_seconds) || 5)))) + '" src="' + ripleyTplEsc(cameraStreamUrlValue) + '" alt="" style="width:100%;height:100%;object-fit:' + streamFit + ';background:#020617;"><span data-camera-stream-status="' + ripleyTplEsc(w.id) + '" style="position:absolute;left:.5rem;bottom:.5rem;padding:.25rem .45rem;border-radius:.35rem;background:rgba(2,6,23,.8);color:#cbd5e1;font:600 12px system-ui,sans-serif;">Connecting to camera…</span></div>';
-      } else {
-        html += '<div data-camera-stream-widget-id="' + ripleyTplEsc(w.id) + '" style="width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.4rem;background:#020617;border:1px dashed #334155;color:#94a3b8;font:600 clamp(12px,2cqw,22px) system-ui,sans-serif;text-align:center;"><div>📹 rstp widget</div><small style="font-weight:400;">Available on a physical player with FFmpeg</small></div>';
-      }
+    // Phase 6 (0.1.12): the legacy rtsp-stream path is gone; the layout migration turned those widgets into
+    // screentra.camera cameras (props.addon_camera, rendered above) or marked them with addon_camera_error.
+    var cameraLegacyError = typeof p.addon_camera_error === 'string' && p.addon_camera_error ? p.addon_camera_error
+      : ((w._addon_type === 'rtsp-stream' || p._addon_type === 'rtsp-stream' || typeof p.stream_url === 'string') ? 'This camera must be set up again in the Camera add-on' : '');
+    if (cameraLegacyError) {
+      html += '<div data-camera-migration-error="' + ripleyTplEsc(w.id) + '" style="width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;padding:1em;text-align:center;background:#020617;border:1px dashed #334155;color:#94a3b8;font:600 clamp(12px,2cqmin,22px) system-ui,sans-serif;">' + ripleyTplEsc(cameraLegacyError) + '</div>';
     } else {
       var cameraCaptureEnabled = p.capture_enabled === true;
       var cameraFilter = ripleyCameraFilterName(p.filter);
@@ -1152,34 +1133,10 @@ function buildWidgetHTML(w) {
         html += '<div data-camera-widget-id="' + ripleyTplEsc(w.id) + '" data-camera-placeholder="' + ripleyTplEsc(w.id) + '" style="width:100%;height:100%;box-sizing:border-box;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:.4rem;background:#111827;border:1px dashed #64748b;color:#cbd5e1;font:600 clamp(12px,2cqw,22px) system-ui,sans-serif;text-align:center;"><div>📷 Camera preview</div><small style="color:#94a3b8;font-size:.7em;">capture disabled</small></div>';
       }
     }
-  } else if (w.widget_type === 'traffic') {
-    var trafficAllEvents = Array.isArray(p._traffic_data && p._traffic_data.events) ? p._traffic_data.events : [];
-    var trafficDefaultKey = p.traffic_variable || 'traffic_summary';
-    var trafficEvents = trafficDefaultKey === 'traffic_crashes_closures'
-      ? trafficAllEvents.filter(function(event){ return event.category === 'crash' || event.category === 'closure'; })
-      : trafficAllEvents;
-    var trafficLimit = Math.max(1, Math.min(10, Number(p.max_events) || 3));
-    var trafficDefaultValue = ripleyTrafficVariableText(p, trafficDefaultKey);
-    var trafficDefaultHtml = trafficEvents.length || p.hide_if_empty === false
-      ? '<div class="traffic-default-variable" style="font-size:1.15em;font-weight:700;margin-top:.35rem;">' + ripleyTplEsc(trafficDefaultValue) + '</div>'
-      : '';
-    var trafficRows = trafficEvents.slice(0, trafficLimit).map(function(event) {
-      return '<div style="padding:.35rem 0;border-bottom:1px solid rgba(148,163,184,.25);"><b>' + ripleyTplEsc(event.category || 'Event') + '</b> · ' + ripleyTplEsc(event.road || 'Road') + ' ' + ripleyTplEsc(event.direction || '') + '<br><small>' + ripleyTplEsc(event.description || '') + '</small></div>';
-    }).join('');
-    html += '<div style="width:100%;height:100%;box-sizing:border-box;overflow:hidden;padding:.6rem;color:#fff;background:rgba(30,41,59,.55);font-family:system-ui,sans-serif;"><div style="font-weight:700;">🚧 ' + ripleyTplEsc(p.area_label || 'Traffic') + '</div>' + trafficDefaultHtml + '<div style="font-size:.85em;margin-top:.4rem;">' + (trafficRows || (p.hide_if_empty !== false ? '' : '<div>No active traffic events</div>')) + '</div></div>';
   } else if (w.widget_type === 'calendar') {
     var calRef = p._calendar_source_configured === true ? 'layout_id=' + encodeURIComponent(w._layout_id || '') + '&widget_id=' + encodeURIComponent(w.id || '') + '&' : '';
     var calSrc = '/calendar.html?' + calRef + 'template=' + encodeURIComponent(p.template || 'list') + '&color=' + encodeURIComponent(p.color || '#ffffff') + '&accent=' + encodeURIComponent(p.accent_color || '#e94560') + '&maxevents=' + ripleyNumber(p.max_events, 5, 1, 50) + '&time_format=' + encodeURIComponent(p.time_format === '24' ? '24' : '12') + '&incweather=' + (p.include_weather === 'true' ? 'true' : 'false') + '&lat=' + ripleyNumber(p.lat, 0, -90, 90) + '&lon=' + ripleyNumber(p.lon, 0, -180, 180) + (p.font_family || p.fontFamily ? '&font_family=' + encodeURIComponent(p.font_family || p.fontFamily) : '');
     html += '<iframe src="' + calSrc + '" style="width:100%;height:100%;border:none;background:transparent;" allowTransparency="true"></iframe>';
-  } else if (w.widget_type === 'weather') {
-    var weatherLocation = p.weather_location || p.location || '';
-    var wSrc = '/weather.html?lat=' + ripleyNumber(p.lat, 0, -90, 90) + '&lon=' + ripleyNumber(p.lon, 0, -180, 180) + '&template=' + encodeURIComponent(p.template || '3day') + '&color=' + encodeURIComponent(p.color || '#ffffff') + '&accent=' + encodeURIComponent(p.accent || p.accent_color || '#4a90d9') + '&location=' + encodeURIComponent(weatherLocation) + '&unit=' + encodeURIComponent(p.unit || 'F') + '&morning_split=' + (p.weather_morning_icon === 'split' ? 'true' : 'false') + (p.font_family || p.fontFamily ? '&font_family=' + encodeURIComponent(p.font_family || p.fontFamily) : '');
-    if (p.bg_color) wSrc += '&bg_color=' + encodeURIComponent(p.bg_color);
-    if (p.bg_opacity !== undefined) wSrc += '&bg_opacity=' + encodeURIComponent(p.bg_opacity);
-    if (p.text_outline_color) wSrc += '&text_outline_color=' + encodeURIComponent(p.text_outline_color);
-    if (p.text_outline_width !== undefined) wSrc += '&text_outline_width=' + encodeURIComponent(p.text_outline_width);
-    if (p.custom_icons) wSrc += '&icons=' + encodeURIComponent(JSON.stringify(p.custom_icons));
-    html += '<iframe src="' + wSrc + '" style="width:100%;height:100%;border:none;background:transparent;" allowTransparency="true"></iframe>';
   } else if (w.widget_type === 'webpage') {
     if (p.web_type === 'google_slides' && p.url) {
       var embedUrl = p.url;
@@ -1194,6 +1151,10 @@ function buildWidgetHTML(w) {
     } else {
       html += '<iframe src="' + ripleyTplEsc(ripleySafeUrl(p.url)) + '" style="width:100%;height:100%;border:none;"></iframe>';
     }
+  } else if (ripleyWidgetRegistry.has(w.widget_type)) {
+    // Generic widget slot (add-on revamp Phase 0.4): add-on provided widget
+    // types render through the registry.  Nothing is registered yet.
+    html += ripleyWidgetRegistry.render(w, p);
   }
   html += '</div>';
   return html;
@@ -1306,40 +1267,284 @@ function bindInteractiveKeyboardRuntime(root) {
   });
 }
 
+// ── Interactive data capture (v2) ────────────────────────────────────────
+// A layout published with a data table carries `data_capture` (table, schema
+// version, fields, thank-you, idle reset). One submit = one atomic request
+// with a client UUID that is kept for retries, so a retry can never create a
+// second record. Layouts without it use the legacy per-widget endpoint.
+var INTERACTIVE_VALUE_TYPES = {textbox:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1};
+
+function interactiveUuid() {
+  if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
+  var b = new Uint8Array(16);
+  if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(b); else for (var i = 0; i < 16; i++) b[i] = Math.floor(Math.random() * 256);
+  b[6] = (b[6] & 0x0f) | 0x40; b[8] = (b[8] & 0x3f) | 0x80;
+  var h = Array.prototype.map.call(b, function(x){ return ('0' + x.toString(16)).slice(-2); }).join('');
+  return h.slice(0,8) + '-' + h.slice(8,12) + '-' + h.slice(12,16) + '-' + h.slice(16,20) + '-' + h.slice(20);
+}
+
+function interactiveFallbackKey(w) {
+  var p = w.props || {};
+  var raw = String(p.dataField || p.label || ('w_' + w.id)).toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  if (!/^[a-z]/.test(raw)) raw = 'w_' + raw;
+  return raw.slice(0, 63) || ('w_' + String(w.id).toLowerCase().replace(/[^a-z0-9]/g, '_')).slice(0, 63);
+}
+
+function interactiveFieldForWidget(capture, w) {
+  var fid = (w.props || {}).data_field_id;
+  if (!capture || !fid) return null;
+  return (capture.fields || []).find(function(f){ return f.id === fid; }) || null;
+}
+
+function interactiveCollectValues(layout, widgets, root) {
+  var capture = layout.data_capture, values = {}, byKey = {};
+  widgets.forEach(function(w){
+    if (!INTERACTIVE_VALUE_TYPES[w.widget_type]) return;
+    var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(w.id) + '"]');
+    if (!node) return;
+    var field = interactiveFieldForWidget(capture, w);
+    var key = field ? field.key : interactiveFallbackKey(w);
+    var value = interactiveWidgetValue(w, node);
+    if (typeof value === 'string') value = value.trim();
+    values[key] = value;
+    byKey[key] = node;
+  });
+  return {values: values, nodes: byKey};
+}
+
+function interactiveClearErrors(root) {
+  root.querySelectorAll('.interactive-field-error').forEach(function(n){ n.remove(); });
+  root.querySelectorAll('[data-interactive-invalid]').forEach(function(n){ n.removeAttribute('data-interactive-invalid'); n.style.outline = ''; });
+  var banner = root.querySelector('.interactive-submit-banner');
+  if (banner) banner.remove();
+}
+
+function interactiveShowErrors(root, nodes, errors) {
+  (errors || []).forEach(function(err){
+    var node = nodes[err.key];
+    if (!node) return;
+    node.setAttribute('data-interactive-invalid', '1');
+    node.style.outline = '3px solid #ef4444';
+    var tip = document.createElement('div');
+    tip.className = 'interactive-field-error';
+    tip.textContent = err.message || 'Please check this field';
+    tip.style.cssText = 'position:absolute;right:4px;bottom:4px;max-width:calc(100% - 8px);overflow:hidden;text-overflow:ellipsis;z-index:50;background:#ef4444;color:#fff;font:600 clamp(11px,1.2vw,16px) system-ui,sans-serif;padding:3px 8px;border-radius:6px;white-space:nowrap;pointer-events:none;';
+    node.appendChild(tip);
+  });
+}
+
+function interactiveBanner(root, text) {
+  var banner = document.createElement('div');
+  banner.className = 'interactive-submit-banner';
+  banner.setAttribute('role', 'alert');
+  banner.textContent = text;
+  banner.style.cssText = 'position:absolute;left:50%;bottom:4%;transform:translateX(-50%);z-index:60;background:rgba(127,29,29,.95);color:#fff;font:700 clamp(13px,1.6vw,22px) system-ui,sans-serif;padding:.6em 1.2em;border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.35);';
+  root.appendChild(banner);
+  setTimeout(function(){ if (banner.parentNode) banner.remove(); }, 6000);
+}
+
+function interactiveResetForm(root) {
+  interactiveClearErrors(root);
+  root.querySelectorAll('[data-interactive-value="value"]').forEach(function(i){ i.value = ''; });
+  root.querySelectorAll('select[data-interactive-value="selected"]').forEach(function(s){ s.selectedIndex = 0; });
+  root.querySelectorAll('input[data-interactive-value="selected"]').forEach(function(r){ r.checked = false; });
+  root.querySelectorAll('[data-interactive-value="checked"]').forEach(function(c){ c.checked = false; });
+  root.querySelectorAll('[data-interactive-list="checkedValues"]').forEach(function(c){ c.checked = false; });
+  root.querySelectorAll('[data-interactive-keyboard][data-keyboard-visibility="on_focus"]').forEach(function(k){ k.style.visibility = 'hidden'; k.style.pointerEvents = 'none'; k.style.opacity = '0'; });
+  if (document.activeElement && root.contains(document.activeElement)) { try { document.activeElement.blur(); } catch (_e) {} }
+  root.__interactiveSubmitId = null;
+}
+
+function interactiveThankYou(root, capture) {
+  var message = (capture && capture.thank_you_message) || 'Thank you!';
+  var seconds = Math.max(1, Math.min(60, Number(capture && capture.thank_you_seconds) || 4));
+  var overlay = document.createElement('div');
+  overlay.className = 'interactive-thank-you';
+  overlay.setAttribute('role', 'status');
+  overlay.style.cssText = 'position:absolute;inset:0;z-index:70;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:.5em;background:rgba(15,23,42,.92);color:#fff;font:800 clamp(24px,4.5vw,72px) system-ui,sans-serif;text-align:center;padding:5%;box-sizing:border-box;';
+  var check = document.createElement('div');
+  check.textContent = '✓';
+  check.style.cssText = 'font-size:1.6em;color:#4ade80;line-height:1;';
+  var text = document.createElement('div');
+  text.textContent = message;
+  overlay.appendChild(check); overlay.appendChild(text);
+  overlay.addEventListener('click', function(){ if (overlay.parentNode) overlay.remove(); });
+  root.appendChild(overlay);
+  setTimeout(function(){ if (overlay.parentNode) overlay.remove(); }, seconds * 1000);
+}
+
+// Mirrors the server's validate_record (src/interactive_data.rs) for the rules a kiosk form can break, so a record
+// that will be spooled offline is checked before the visitor walks away.  The server stays authoritative online.
+function interactiveValidateLocally(capture, values) {
+  var errors = [];
+  ((capture && capture.fields) || []).forEach(function(field) {
+    if (!field || !field.key || field.hidden || field.hidden_in_version != null) return;
+    var raw = values[field.key];
+    var blank = raw == null || (typeof raw === 'string' && raw.trim() === '') || (Array.isArray(raw) && raw.length === 0);
+    if (blank && field.default != null) { raw = field.default; blank = false; }
+    function err(message) { errors.push({key: field.key, label: field.label || field.key, message: message}); }
+    if (blank) { if (field.required) err('Required'); return; }
+    var cfg = field.config || {}, type = field.type || field.field_type || 'text', text = typeof raw === 'string' ? raw.trim() : raw;
+    function range(n) {
+      if (typeof cfg.min === 'number' && n < cfg.min) return err('Must be at least ' + cfg.min);
+      if (typeof cfg.max === 'number' && n > cfg.max) return err('Must be at most ' + cfg.max);
+    }
+    if (type === 'text' || type === 'long_text') {
+      var hard = type === 'long_text' ? 4000 : 500, max = Math.min(Number(cfg.max_len) || hard, hard);
+      var bad = type === 'long_text' ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/ : /[\u0000-\u001f\u007f]/;
+      if (bad.test(String(raw))) err('Contains control characters');
+      else if (Array.from(String(text)).length > max) err('At most ' + max + ' characters');
+    } else if (type === 'integer' || type === 'number') {
+      var n = Number(text);
+      if (String(text).trim() === '' || !isFinite(n) || (type === 'integer' && Math.floor(n) !== n)) err(type === 'integer' ? 'Expected a whole number' : 'Expected a number');
+      else range(n);
+    } else if (type === 'bool') {
+      var b = raw === true || raw === 1 || /^(true|yes|y|1|on|checked)$/i.test(String(raw).trim());
+      if (!b && field.required) err('Must be checked');
+    } else if (type === 'email') {
+      var at = String(text).split('@'), domain = at[1] || '';
+      if (String(text).length > 254 || /\s/.test(String(text)) || at.length !== 2 || !at[0] || domain.indexOf('.') < 0 || domain.charAt(0) === '.' || domain.charAt(domain.length - 1) === '.') err('Expected an email address');
+    } else if (type === 'phone') {
+      var digits = String(text).replace(/\D/g, '').length;
+      if (digits < 5 || digits > 20 || !/^[0-9 +\-().]+$/.test(String(text))) err('Expected a phone number');
+    } else if (type === 'select') {
+      var opts = Array.isArray(cfg.options) ? cfg.options.map(String) : [];
+      if (opts.length && opts.indexOf(String(text)) < 0) err('Not one of the options');
+    } else if (type === 'date') {
+      if (!/^\d{4}-\d{2}-\d{2}/.test(String(text))) err('Expected a date (YYYY-MM-DD)');
+    }
+  });
+  return errors;
+}
+
+var playerDisplayIndex = null;
+// Include the known display index in interactive data submissions.
+// Returns {ok:true} on save, {ok:false, message, errors} otherwise.
+async function submitInteractiveRecord(clientId, layout, widgets, root) {
+  var capture = layout.data_capture;
+  var collected = interactiveCollectValues(layout, widgets, root);
+  if (!root.__interactiveSubmitId) root.__interactiveSubmitId = interactiveUuid();
+  var body = {
+    id: root.__interactiveSubmitId,
+    client_id: clientId || PLAYER_CLIENT_ID || 'unknown',
+    display_index: playerDisplayIndex != null ? playerDisplayIndex : undefined,
+    layout_id: layout.id,
+    layout_revision: capture.layout_revision != null ? capture.layout_revision : undefined,
+    values: collected.values,
+    collected_at: new Date().toISOString(),
+    consent: capture.consent_text ? true : undefined,
+  };
+  if (capture.schema_version != null) body.schema_version = capture.schema_version;
+  // Offline (the cached renderer, or a hand-off to it) nobody else validates the record before it is spooled.
+  var localErrors = interactiveValidateLocally(capture, collected.values);
+  function rejectLocally() {
+    interactiveShowErrors(root, collected.nodes, localErrors);
+    root.__interactiveSubmitId = null;
+    return {ok:false, message:'Please check the highlighted fields'};
+  }
+  if (ripleyEmbedMode && localErrors.length) return rejectLocally();
+  var res;
+  try {
+    res = await playerFetch('/api/data/submit', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+  } catch (e) {
+    if (localErrors.length && PLAYER_RENDERER_URL) return rejectLocally();
+    if (interactiveOfflineHandoff(body)) return {ok:true, queued:true, handoff:true};
+    return {ok:false, retry:true, message:'Could not reach the server. Please try again.'};
+  }
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    if (localErrors.length && PLAYER_RENDERER_URL) return rejectLocally();
+    if (interactiveOfflineHandoff(body)) return {ok:true, queued:true, handoff:true};
+  }
+  var data = {};
+  try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (_e) {}
+  if (res.ok) return {ok:true, data:data, queued: data && data.status === 'queued'};
+  if (res.status === 422 || res.status === 409) {
+    interactiveShowErrors(root, collected.nodes, data.errors);
+    // A rejected record was not stored: the next attempt is a new record.
+    root.__interactiveSubmitId = null;
+    return {ok:false, message: data.error || 'Please check the highlighted fields'};
+  }
+  return {ok:false, retry:true, message: (res.status >= 500 ? 'The server could not save this right now. Please try again.' : (data.error || 'This form cannot be submitted right now.'))};
+}
+
+// The live page cannot keep a record durably (the browser profile is on tmpfs, and the public page may not call the
+// loopback renderer).  When the server is unreachable it hands the record to the local cached renderer by a top-level
+// navigation: the renderer page reads it from the fragment (never sent over the network), spools it on disk, shows the
+// thank-you and flushes the spool once the server is back.  Returns false when there is no local renderer.
+function interactiveOfflineHandoff(body) {
+  if (!PLAYER_RENDERER_URL || !body || !body.id) return false;
+  var target;
+  try {
+    target = new URL('offline-handoff', PLAYER_RENDERER_URL);
+    if (target.protocol !== 'http:' || ['127.0.0.1', 'localhost', '[::1]'].indexOf(target.hostname) < 0) return false;
+  } catch (_) { return false; }
+  var record = JSON.stringify(body);
+  if (record.length > 96 * 1024) return false;
+  lg('Server unreachable; handing form record ' + body.id + ' to the local renderer spool');
+  setTimeout(function() { window.location.replace(target.href + '#record=' + encodeURIComponent(record)); }, 0);
+  return true;
+}
+
 async function postInteractivePageSubmissions(clientId, layout, widgets, root) {
-  // Kept name for backward compat; this is now "submit the values of the
-  // interactive widgets on a layout". The backend still stores them in the
-  // interactive_submissions table.
-  var interactive = {textbox:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1};
+  // Legacy path (layouts without a data table): one row per widget, all
+  // sharing one link id so the server can group them back into one form.
   var baseAt = new Date().toISOString();
-  // Send one submission per widget. Widgets that share a `link_id`
-  // (a non-empty Data Handling "Linking Number") are grouped server-side
-  // via the `interactive_submissions.link_id` column — the schema has a NOT-NULL
-  // `widget_id` and `widget_type`, so client-side aggregation would 422.
+  var linkId = interactiveUuid();
   for (var i=0;i<widgets.length;i++) {
     var w = widgets[i];
-    if (!interactive[w.widget_type]) continue;
+    if (!INTERACTIVE_VALUE_TYPES[w.widget_type]) continue;
     var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(w.id) + '"]');
+    if (!node) continue;
     var props = w.props || {};
     var payload = {
       client_id: clientId || undefined,
-      // New: send layout_id + layout_name. Kept: interactive_layout_id + interactive_layout_name
-      
       layout_id: layout.id,
       layout_name: layout.name,
-      interactive_layout_id: layout.id,
-      interactive_layout_name: layout.name,
       widget_id: w.id,
       widget_type: w.widget_type,
       widget_label: props.label || w.widget_type,
       field: props.dataField || props.label || w.id,
-      link_id: props.dataLinking || undefined,
+      link_id: props.dataLinking || linkId,
       payload: interactiveWidgetValue(w, node),
       collected_at: baseAt,
     };
     var res = await playerFetch('/api/interactive/submit', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(payload)});
     if (!res.ok) throw new Error(await readPlayerTextBounded(res));
   }
+}
+
+// One entry point for submit buttons and countdown "submit page".
+async function runInteractiveSubmit(clientId, layout, widgets, root) {
+  interactiveClearErrors(root);
+  if (layout && layout.data_capture && layout.data_capture.table_id) {
+    var result = await submitInteractiveRecord(clientId, layout, widgets, root);
+    if (result.ok && result.handoff) { interactiveResetForm(root); return result; }
+    if (result.ok) { interactiveThankYou(root, layout.data_capture); interactiveResetForm(root); }
+    else interactiveBanner(root, result.message);
+    return result;
+  }
+  try {
+    await postInteractivePageSubmissions(clientId, layout, widgets, root);
+    interactiveThankYou(root, null);
+    interactiveResetForm(root);
+    return {ok:true};
+  } catch (e) {
+    lg('Interactive submit failed: ' + (e && e.message ? e.message : e));
+    interactiveBanner(root, 'Could not send. Please try again.');
+    return {ok:false};
+  }
+}
+
+// Clears a half-filled form after the configured idle time.
+function bindInteractiveIdleReset(root, layout) {
+  if (root.__interactiveIdleCleanup) root.__interactiveIdleCleanup();
+  var seconds = Number(layout && layout.data_capture && layout.data_capture.idle_seconds) || 0;
+  if (!(seconds > 0)) return;
+  var timer = null;
+  function arm() { clearTimeout(timer); timer = setTimeout(function(){ if (root.isConnected) interactiveResetForm(root); }, seconds * 1000); }
+  var events = ['input', 'change', 'pointerdown', 'keydown'];
+  events.forEach(function(ev){ root.addEventListener(ev, arm, true); });
+  root.__interactiveIdleCleanup = function(){ clearTimeout(timer); events.forEach(function(ev){ root.removeEventListener(ev, arm, true); }); };
 }
 
 
@@ -1373,8 +1578,7 @@ async function startCountdownRuntime(root, currentLayout, clientId, layoutCache,
     node.dataset.countdownExpired = '1';
     var action = node.dataset.countdownAction || 'none';
     if (action === 'submit_page') {
-      try { await postInteractivePageSubmissions(clientId, currentLayout, currentLayout.widgets || [], root); }
-      catch (e) { lg('Countdown submit failed: ' + (e && e.message ? e.message : e)); }
+      await runInteractiveSubmit(clientId, currentLayout, currentLayout.widgets || [], root);
       return;
     }
     if (action !== 'page_switch') return;
@@ -1385,13 +1589,11 @@ async function startCountdownRuntime(root, currentLayout, clientId, layoutCache,
     // fallback if the fresh request fails.
     var target = await fetchAndCacheLayout(targetId, true) || layoutCache[targetId];
     if (!target) { lg('Countdown target layout missing: ' + targetId); return; }
-    window.__ripleyCameraLayoutId = target.id || '';
     root.innerHTML = (target.widgets || []).slice().sort(function(a,b){ return a.z - b.z; }).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id})); }).join('');
     ripleyFitTrafficTemplateText(root);
     injectInstalledFontsIntoIframes(root);
     initVideoWidgets(target.widgets || [], root);
     initCameraWidgets(target.widgets || [], root);
-    initCameraStreamWidgets(target.widgets || [], root);
     initImageWidgets(target.widgets || [], root);
     cacheLayout(target);
     await startCountdownRuntime(root, target, clientId, layoutCache, fetchAndCacheLayout, cacheLayout, wireInteractiveRuntime);
@@ -1505,137 +1707,6 @@ function initCameraWidgets(widgets, root) {
       var status = root.querySelector ? root.querySelector('[data-camera-status="' + ripleyTplEsc(w.id) + '"]') : null;
       if (status) status.textContent = 'Camera unavailable';
     });
-  });
-}
-
-function previewCameraAuthToken() {
-  try {
-    var token = localStorage.getItem('signage.adminToken') || '';
-    return token ? (token.indexOf('Bearer ') === 0 ? token : 'Bearer ' + token) : '';
-  } catch (_) { return ''; }
-}
-function startAuthenticatedCameraPreview(node, status, retryMs) {
-  if (node.__cameraPreviewRetry) { clearTimeout(node.__cameraPreviewRetry); node.__cameraPreviewRetry = null; }
-  if (node.__cameraPreviewAbort) { try { node.__cameraPreviewAbort.abort(); } catch (_) {} }
-  var token = previewCameraAuthToken();
-  if (!token) {
-    if (status) status.textContent = 'Preview authentication required';
-    return;
-  }
-  var controller = new AbortController();
-  node.__cameraPreviewAbort = controller;
-  var responseUrl = node.getAttribute('data-camera-stream-url') || node.src;
-  fetch(responseUrl, { headers: { Authorization: token }, cache: 'no-store', signal: controller.signal }).then(function(response) {
-    if (!response.ok || !response.body) throw new Error('camera stream HTTP ' + response.status);
-    if (status) status.textContent = '';
-    var reader = response.body.getReader();
-    var buffer = new Uint8Array(0);
-    var previousUrl = '';
-    function append(part) {
-      var merged = new Uint8Array(buffer.length + part.length);
-      merged.set(buffer); merged.set(part, buffer.length); buffer = merged;
-    }
-    function consume() {
-      var soi = -1, eoi = -1;
-      for (var i = 0; i + 1 < buffer.length; i++) {
-        if (buffer[i] === 0xff && buffer[i + 1] === 0xd8) { soi = i; break; }
-      }
-      if (soi < 0) { if (buffer.length > 65536) buffer = buffer.slice(buffer.length - 2); return false; }
-      for (var j = soi + 2; j + 1 < buffer.length; j++) {
-        if (buffer[j] === 0xff && buffer[j + 1] === 0xd9) { eoi = j + 2; break; }
-      }
-      if (eoi < 0) { if (soi > 0) buffer = buffer.slice(soi); return false; }
-      var blob = new Blob([buffer.slice(soi, eoi)], { type: 'image/jpeg' });
-      var nextUrl = URL.createObjectURL(blob);
-      node.src = nextUrl;
-      if (previousUrl) URL.revokeObjectURL(previousUrl);
-      previousUrl = nextUrl;
-      buffer = buffer.slice(eoi);
-      return true;
-    }
-    function read() {
-      return reader.read().then(function(part) {
-        if (part.done) throw new Error('camera stream ended');
-        append(part.value || new Uint8Array());
-        while (consume()) {}
-        return read();
-      });
-    }
-    return read();
-  }).catch(function(error) {
-    if (controller.signal.aborted) return;
-    if (status) status.textContent = 'Camera unavailable; retrying…';
-    node.__cameraPreviewRetry = setTimeout(function() {
-      node.__cameraPreviewRetry = null;
-      startAuthenticatedCameraPreview(node, status, retryMs);
-    }, retryMs);
-  });
-}
-function initCameraStreamWidgets(widgets, root) {
-  root = root || document;
-  var nodes = root.querySelectorAll ? root.querySelectorAll('[data-camera-stream-widget-id]') : [];
-  (widgets || []).forEach(function(w) {
-    var p = w.props || {};
-    if (w.widget_type !== 'camera' || (typeof p.stream_url !== 'string' && p._addon_type !== 'rtsp-stream')) return;
-    var node = null;
-    for (var i = 0; i < nodes.length; i++) {
-      if (nodes[i].getAttribute('data-camera-stream-widget-id') === String(w.id) && nodes[i].tagName === 'IMG') { node = nodes[i]; break; }
-    }
-    if (!node || !node.src) return;
-    var status = root.querySelector ? root.querySelector('[data-camera-stream-status="' + ripleyTplEsc(w.id) + '"]') : null;
-    var retryMs = Math.max(1000, Math.min(60000, Number(node.getAttribute('data-camera-stream-reconnect')) * 1000 || 5000));
-    var stallLimit = 90000;
-    var retryTimer = null;
-    var reconnecting = false;
-    var baseUrl = cameraStreamUrl(w.id);
-    function reconnect() {
-      if (reconnecting || !baseUrl) return;
-      reconnecting = true;
-      if (retryTimer) { clearTimeout(retryTimer); retryTimer = null; }
-      node.removeAttribute('src');
-      node.src = 'about:blank';
-      setTimeout(function() {
-        node.src = baseUrl + '&retry=' + Date.now();
-        reconnecting = false;
-      }, 400);
-    }
-    if (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode) {
-      node.setAttribute('data-camera-stream-url', node.src);
-      node.onerror = null;
-      startAuthenticatedCameraPreview(node, status, retryMs);
-      return;
-    }
-    node.onerror = function() {
-      if (status) status.textContent = 'Camera unavailable; retrying…';
-      if (retryTimer || reconnecting) return;
-      retryTimer = setTimeout(function() { retryTimer = null; reconnect(); }, retryMs);
-    };
-    node.onload = function() { if (status) status.textContent = ''; };
-    var canvas = document.createElement('canvas');
-    canvas.width = 16;
-    canvas.height = 9;
-    var context = canvas.getContext('2d', {willReadFrequently: true});
-    if (!context) return;
-    var lastSignature = '';
-    var unchangedSince = Date.now();
-    node.__cameraWatchdog = setInterval(function() {
-      if (!node.isConnected) { clearInterval(node.__cameraWatchdog); return; }
-      if (!node.complete || !node.naturalWidth || reconnecting) return;
-      var signature = '';
-      try {
-        context.drawImage(node, 0, 0, 16, 9);
-        var pixels = context.getImageData(0, 0, 16, 9).data;
-        var sum = 0;
-        for (var j = 0; j < pixels.length; j += 16) sum = (sum + pixels[j] * 3 + pixels[j + 1] * 5 + pixels[j + 2] * 7) >>> 0;
-        signature = String(sum);
-      } catch (_) { return; }
-      if (signature !== lastSignature) {
-        lastSignature = signature;
-        unchangedSince = Date.now();
-      } else if (Date.now() - unchangedSince >= stallLimit) {
-        reconnect();
-      }
-    }, 5000);
   });
 }
 
@@ -1790,8 +1861,17 @@ async function init() {
     if (fontsResp.ok) {
       var fontsList = await readPlayerJsonBounded(fontsResp);
       injectInstalledFonts(fontsList);
+      await ripleyPrepareAddonFonts(fontsList);
     }
   } catch (_fe) { /* ignore — fonts are optional */ }
+  // 0.1.13: pick up fonts installed while the player runs (new families only; no reload needed).
+  setInterval(function() {
+    playerFetch('/api/fonts/installed').then(function(r) { return r.ok ? readPlayerJsonBounded(r) : null; }).then(function(list) {
+      if (!Array.isArray(list)) return;
+      injectInstalledFonts(list);
+      return ripleyPrepareAddonFonts(list);
+    }).catch(function() {});
+  }, 120000);
 
   // Prefer fetching THIS client's displays (DP-2/DP-4 etc. on the player box
   // rather than the server's own outputs). Fall back to /api/displays when
@@ -1825,6 +1905,8 @@ async function init() {
     return;
   }
 
+  if (myDisplay.display_index != null && myDisplay.display_index !== '' && Number.isInteger(Number(myDisplay.display_index))) playerDisplayIndex = Number(myDisplay.display_index);
+
   lg('Using display: ' + myDisplay.connector);
   var player = document.getElementById('player');
   player.innerHTML = '';
@@ -1855,6 +1937,7 @@ async function init() {
       // the already-running player page to rebuild its layer instead of
       // treating the display as unchanged forever.
       var index = Number(selected.display_index);
+      if (selected.display_index != null && selected.display_index !== '' && Number.isInteger(index)) playerDisplayIndex = index;
       if (Number.isFinite(index)) {
         try {
           var cr = await playerFetch('/api/clients/' + encodeURIComponent(clientId) + '/displays/' + index + '/config', {cache:'no-store'});
@@ -1900,9 +1983,10 @@ async function init() {
   // button click handlers (using the cached layouts) and form submission
   // for the interactive_submissions endpoint.
   async function wireInteractiveRuntime(root, currentLayout, clientId) {
-    if (!currentLayout || !currentLayout.interactive) return;
+    if (!currentLayout || !(currentLayout.interactive || currentLayout.data_capture)) return;
     var widgets = currentLayout.widgets || [];
     bindInteractiveKeyboardRuntime(root);
+    bindInteractiveIdleReset(root, currentLayout);
 
     // Buttons: switch to a target layout, or submit the form.
     root.querySelectorAll('.interactive-live-button').forEach(function(btn){
@@ -1912,15 +1996,10 @@ async function init() {
           return;
         }
         if (btn.dataset.interactiveAction === 'submit_page') {
-          var old = btn.textContent; btn.disabled = true; btn.textContent = 'Submitting…';
-          try {
-            await postInteractivePageSubmissions(clientId, currentLayout, widgets, root);
-            btn.textContent = 'Submitted';
-            setTimeout(function(){ btn.disabled = false; btn.textContent = old; }, 1000);
-          } catch (e) {
-            btn.disabled = false; btn.textContent = old;
-            alert('Interactive submit failed: ' + (e && e.message ? e.message : e));
-          }
+          if (btn.disabled) return;
+          var old = btn.textContent; btn.disabled = true; btn.textContent = 'Sending…';
+          try { await runInteractiveSubmit(clientId, currentLayout, widgets, root); }
+          finally { btn.disabled = false; btn.textContent = old; }
           return;
         }
         var targetId = btn.dataset.interactiveTargetPage;
@@ -1936,20 +2015,17 @@ async function init() {
         // slideshow; for interactive layouts we just render straight into the
         // single region (the slideshow is paused while interactive is up).
         var rg = root;
-        window.__ripleyCameraLayoutId = currentLayout.id || '';
         rg.innerHTML = widgetsFilter(currentLayout.widgets).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: currentLayout.id})); }).join('');
         ripleyFitTrafficTemplateText(rg);
         cacheLayout(currentLayout);
         var targetWidgets = widgetsFilter(target.widgets).sort(function(a,b){ return a.z - b.z; });
         // Defer the swap so any error above doesn't strand the user.
         setTimeout(function(){
-          window.__ripleyCameraLayoutId = target.id || '';
           rg.innerHTML = targetWidgets.map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id})); }).join('');
           ripleyFitTrafficTemplateText(rg);
           injectInstalledFontsIntoIframes(rg);
           initVideoWidgets(target.widgets || [], rg);
           initCameraWidgets(target.widgets || [], rg);
-          initCameraStreamWidgets(target.widgets || [], rg);
           initImageWidgets(target.widgets || [], rg);
           cacheLayout(target);
           wireInteractiveRuntime(rg, target, clientId);
@@ -1987,14 +2063,8 @@ async function init() {
       var ws = (ly.widgets || []).slice().sort(function(a,b){ return a.z - b.z; });
       for (var j = 0; j < ws.length; j++) {
         var wp = ws[j].props || {};
-        if (ws[j].widget_type === 'weather' && Array.isArray(wp.template_elements) && wp.template_elements.length) {
-          await ripleyLoadWeatherData(wp);
-        }
         if (ws[j].widget_type === 'calendar' && Array.isArray(wp.template_elements) && wp.template_elements.length) {
           await ripleyLoadCalendarData(wp, ly.id, ws[j].id);
-        }
-        if (ws[j].widget_type === 'traffic') {
-          await ripleyLoadTrafficData(wp, ws[j].id);
         }
         // Pre-fetch headlines for News widgets that don't use a template
         // (template-driven news widgets fetch inside the /news-template.html
@@ -2012,7 +2082,6 @@ async function init() {
         }
       }
       var html = '';
-      window.__ripleyCameraLayoutId = ly.id || '';
       for (var j = 0; j < ws.length; j++) { html += buildWidgetHTML(Object.assign({}, ws[j], {_layout_id: ly.id})); }
       layer.innerHTML = html;
       ripleyFitTrafficTemplateText(layer);
@@ -2020,7 +2089,6 @@ async function init() {
       initMusicWidgets(ws);
       initVideoWidgets(ws, layer);
       initCameraWidgets(ws, layer);
-      initCameraStreamWidgets(ws, layer);
       initImageWidgets(ws, layer);
       // Wire interactive runtime if this layer is the active one and the
       // layout is interactive (the slideshow engine for non-interactive
@@ -2100,15 +2168,14 @@ async function init() {
       if (dateNode) dateNode.textContent = formatDateLikeMoment(new Date(), (w.props || {}).format || 'dddd, MMMM D');
     });
     var widgets = layout.widgets.filter(function(w) {
-      return (w.widget_type === 'weather' || w.widget_type === 'calendar' || w.widget_type === 'traffic') &&
+      // Weather (Phase 3) and traffic (Phase 4) refresh inside their add-on frames.
+      return w.widget_type === 'calendar' &&
         w.props && Array.isArray(w.props.template_elements) && w.props.template_elements.length;
     });
     await Promise.all(widgets.map(async function(w) {
       var props = w.props || {};
       try {
-        if (w.widget_type === 'weather') await ripleyLoadWeatherData(props);
-        else if (w.widget_type === 'calendar') await ripleyLoadCalendarData(props);
-        else await ripleyLoadTrafficData(props, w.id);
+        await ripleyLoadCalendarData(props);
         // A layout change may have completed while the request was in flight.
         if (!layer.classList.contains('active')) return;
         var node = findWidgetNode(w);
@@ -2375,6 +2442,26 @@ async function init() {
 
   await renderLoop();
   setInterval(renderLoop, 10000);
+  // Offline-first (0.1.13): if the server stops answering for about a minute, hand the display back to the
+  // local cached renderer, which keeps showing the last layout, media, fonts and data from the client's own cache
+  // (and returns here by itself once the server is reachable again).  The current frame stays up meanwhile.
+  if (PLAYER_RENDERER_URL) {
+    var serverMisses = 0;
+    setInterval(function() {
+      var ctl = typeof AbortController === 'function' ? new AbortController() : null;
+      var timer = ctl ? setTimeout(function() { ctl.abort(); }, 8000) : null;
+      window.fetch('/api/system/liveness?ts=' + Date.now(), { cache: 'no-store', signal: ctl ? ctl.signal : undefined })
+        .then(function(r) { serverMisses = r.status >= 500 ? serverMisses + 1 : 0; })
+        .catch(function() { serverMisses++; })
+        .then(function() {
+          if (timer) clearTimeout(timer);
+          if (serverMisses >= 3) {
+            lg('Server unreachable for ~1 minute; switching to the local cached renderer');
+            window.location.replace(PLAYER_RENDERER_URL);
+          }
+        });
+    }, 20000);
+  }
   // Refresh only weather/calendar template contents. Do not clear the active
   // layer or rebuild the whole layout: a slow external feed must never turn
   // the physical display black.
@@ -2389,11 +2476,24 @@ async function init() {
 }
 
 const ripleyPreviewMode = window.location.pathname.endsWith('/preview.html') || new URLSearchParams(window.location.search).get('preview') === '1';
-if (ripleyPreviewMode) {
+// SCREENTRA_PLAYER_EMBED: the client's cached offline renderer loads this file (cached from the server) inside its
+// own page to render and run interactive forms exactly like the live player, without starting the live runtime.
+const ripleyEmbedMode = typeof window !== 'undefined' && window.SCREENTRA_PLAYER_EMBED === true;
+if (ripleyPreviewMode || ripleyEmbedMode) {
   window.RipleyPreviewRenderer = {
     buildWidgetHTML: buildWidgetHTML,
     bindInteractiveKeyboardRuntime: bindInteractiveKeyboardRuntime,
   };
+  if (ripleyEmbedMode) {
+    Object.assign(window.RipleyPreviewRenderer, {
+      embedVersion: 1,
+      runInteractiveSubmit: runInteractiveSubmit,
+      bindInteractiveIdleReset: bindInteractiveIdleReset,
+      interactiveResetForm: interactiveResetForm,
+      interactiveThankYou: interactiveThankYou,
+      setRenderOrientation: ripleySetRenderOrientation,
+    });
+  }
 } else {
   init();
 }

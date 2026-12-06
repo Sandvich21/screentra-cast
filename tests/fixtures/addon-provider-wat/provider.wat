@@ -1,0 +1,66 @@
+;; Test provider for the Screentra add-on host (ABI v1).  Hand-written; regenerate provider.wasm with
+;;   cargo run --manifest-path addon-host/Cargo.toml --example wat2wasm -- provider.wat provider.wasm
+;; Behaviour: logs once, reads the clock, fetches the declared channel `quote`, publishes {"seen":1} to the
+;; channel `latest`, and answers {"echo":<request>,"fetched":<fetch response>}.
+(module
+  (import "screentra_host_v1" "host_log" (func $log (param i32 i32 i32)))
+  (import "screentra_host_v1" "host_now" (func $now (result i64)))
+  (import "screentra_host_v1" "host_fetch" (func $fetch (param i32 i32) (result i64)))
+  (import "screentra_host_v1" "host_publish" (func $publish (param i32 i32) (result i64)))
+  (memory (export "memory") 2)
+  (data (i32.const 0) "{\"channel\":\"quote\",\"params\":{}}")
+  (data (i32.const 32) "{\"channel\":\"latest\",\"value\":{\"seen\":1}}")
+  (data (i32.const 72) "{\"echo\":")
+  (data (i32.const 80) ",\"fetched\":")
+  (data (i32.const 96) "}")
+  (data (i32.const 104) "provider ran")
+  (global $bump (mut i32) (i32.const 184))
+
+  (func (export "abi_version") (result i32) i32.const 1)
+  (func (export "reset") (global.set $bump (i32.const 184)))
+
+  (func $grow_to (param $end i32)
+    (local $have i32)
+    (local.set $have (i32.mul (memory.size) (i32.const 65536)))
+    (if (i32.gt_u (local.get $end) (local.get $have))
+      (then (drop (memory.grow (i32.add (i32.shr_u (i32.sub (local.get $end) (local.get $have)) (i32.const 16)) (i32.const 1)))))))
+
+  (func (export "alloc") (param $n i32) (result i32)
+    (local $p i32) (local $end i32)
+    (local.set $p (global.get $bump))
+    (local.set $end (i32.add (local.get $p) (i32.and (i32.add (local.get $n) (i32.const 7)) (i32.const -8))))
+    (call $grow_to (local.get $end))
+    (global.set $bump (local.get $end))
+    (local.get $p))
+
+  ;; copy src..src+len to dst, return dst+len
+  (func $append (param $dst i32) (param $src i32) (param $len i32) (result i32)
+    (memory.copy (local.get $dst) (local.get $src) (local.get $len))
+    (i32.add (local.get $dst) (local.get $len)))
+
+  (func (export "provide") (param $ptr i32) (param $len i32) (result i64)
+    (local $f i64) (local $fp i32) (local $fl i32) (local $out i32) (local $dst i32) (local $total i32)
+    (call $log (i32.const 1) (i32.const 104) (i32.const 12))
+    (drop (call $now))
+    (local.set $f (call $fetch (i32.const 0) (i32.const 31)))
+    (local.set $fp (i32.wrap_i64 (i64.shr_u (local.get $f) (i64.const 32))))
+    (local.set $fl (i32.wrap_i64 (local.get $f)))
+    (drop (call $publish (i32.const 32) (i32.const 39)))
+    (local.set $total (i32.add (i32.add (i32.add (i32.const 8) (local.get $len)) (i32.const 11)) (i32.add (local.get $fl) (i32.const 1))))
+    (local.set $out (call $alloc_local (local.get $total)))
+    (local.set $dst (local.get $out))
+    (local.set $dst (call $append (local.get $dst) (i32.const 72) (i32.const 8)))
+    (local.set $dst (call $append (local.get $dst) (local.get $ptr) (local.get $len)))
+    (local.set $dst (call $append (local.get $dst) (i32.const 80) (i32.const 11)))
+    (local.set $dst (call $append (local.get $dst) (local.get $fp) (local.get $fl)))
+    (local.set $dst (call $append (local.get $dst) (i32.const 96) (i32.const 1)))
+    (i64.or (i64.shl (i64.extend_i32_u (local.get $out)) (i64.const 32)) (i64.extend_i32_u (i32.sub (local.get $dst) (local.get $out)))))
+
+  (func $alloc_local (param $n i32) (result i32)
+    (local $p i32) (local $end i32)
+    (local.set $p (global.get $bump))
+    (local.set $end (i32.add (local.get $p) (i32.and (i32.add (local.get $n) (i32.const 7)) (i32.const -8))))
+    (call $grow_to (local.get $end))
+    (global.set $bump (local.get $end))
+    (local.get $p))
+)

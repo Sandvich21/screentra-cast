@@ -1,4 +1,7 @@
 mod api;
+mod addon_pkg;
+mod addon_pkg_host;
+mod addon_runtime;
 mod addons;
 mod addon_capabilities;
 mod auth;
@@ -7,24 +10,27 @@ mod db;
 mod display;
 mod discovery;
 mod fonts;
+mod layout_normalize;
+#[cfg(test)]
+mod golden;
+mod interactive_data;
 mod github_update;
 mod middleware;
 mod models;
 mod news;
 mod observability;
+mod player_boot;
 mod postgres;
 mod rate_limit;
 mod schedule;
 mod safe_archive;
 mod screenshot;
 mod system;
-mod traffic;
 mod trusted_service_credentials;
 mod trusted_service_database;
 mod trusted_service_gateway;
-mod trusted_service_oci;
-mod trusted_service_runtime;
 mod version;
+mod widget_registry;
 
 use crate::api::{
     configured_repository_backend, router, ClientRepository, RepositoryBackend, RuntimeState,
@@ -92,6 +98,7 @@ pub(crate) static PROCESS_ENV_TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()
 
 #[tokio::main]
 async fn main() {
+    crate::version::mark_process_start();
     // rustls 0.23+ requires a process-level crypto provider. We use ring.
     // Both reqwest (rustls-tls) and our direct axum-server dep share this
     // installation, so we set it once at startup.
@@ -551,7 +558,7 @@ async fn main() {
     if std::env::args().any(|arg| arg == "--postgres-table-smoke") {
         match crate::postgres::PostgresStore::connect().await {
             Ok(store) => match store.table_admin_round_trip_probe().await {
-                Ok(()) => println!("PostgreSQL table-administration repository probe passed"),
+                Ok(()) => println!("PostgreSQL interactive data table probe passed"),
                 Err(error) => {
                     eprintln!("{error}");
                     std::process::exit(1);
@@ -686,6 +693,13 @@ async fn main() {
         ),
         Err(error) => log::error!("Failed to install bundled standard addons: {error}"),
     }
+    // Offline seeding of first-party v2 packages; a no-op unless
+    // SCREENTRA_CAST_ADDON_SEED is switched off (on by default since Phase 3).
+    crate::addon_pkg_host::startup(&runtime_state).await;
+    // Phase 6: legacy `rtsp-stream` camera widgets become screentra.camera cameras (one-time, idempotent).
+    crate::api::migrate_legacy_layouts(&runtime_state.client_repository()).await;
+    // Starts the add-on runtime (on by default since Phase 3), its scheduler and, when opted in, the service supervisor.
+    crate::addon_runtime::http::init_background();
 
     let scheduler_repository = runtime_state.client_repository();
     tokio::spawn(async move {

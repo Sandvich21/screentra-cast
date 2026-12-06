@@ -16,6 +16,18 @@ jobs:
         with:
           ref: ${{ github.event.release.tag_name }}
 
+      - name: Require release-tag.txt to name this release
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          # The binary and the player installer are stamped from release-tag.txt, and the in-app update check
+          # compares it with the published tag; a stale file would make a fresh release look outdated forever.
+          test "$(tr -d '[:space:]' < release-tag.txt)" = "$RELEASE_TAG" || {
+            echo "release-tag.txt ($(cat release-tag.txt)) does not match the release tag $RELEASE_TAG" >&2
+            exit 1
+          }
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
@@ -43,6 +55,13 @@ jobs:
           SIGNAGE_BUILD_TIME: ${{ github.event.release.published_at }}
         run: cargo build --release
 
+      - name: Build add-on helpers
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --manifest-path addon-host/Cargo.toml
+          mkdir -p "$RUNNER_TEMP/addon-helpers"
+          cp addon-host/target/release/screentra-addon-host addon-host/target/release/screentra-addon-launch "$RUNNER_TEMP/addon-helpers/"
+
       - name: Provision signing key
         env:
           SERVER_UPDATE_SIGNING_KEY: ${{ secrets.SCREENTRA_CAST_SERVER_UPDATE_SIGNING_KEY }}
@@ -54,8 +73,44 @@ jobs:
           umask 077
           printf '%s\n' "$SERVER_UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/server-update-signing.key"
 
+      - name: Pack and sign first-party add-ons
+        env:
+          ADDON_SIGNING_KEY: ${{ secrets.SCREENTRA_CAST_ADDON_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$ADDON_SIGNING_KEY" || {
+            echo 'SCREENTRA_CAST_ADDON_SIGNING_KEY is not configured' >&2
+            exit 1
+          }
+          umask 077
+          printf '%s\n' "$ADDON_SIGNING_KEY" > "$RUNNER_TEMP/addon-signing.key"
+          bash tools/pack-first-party-addons.sh pack target/release/screentra-addon \
+            "$RUNNER_TEMP/addon-signing.key" "$RUNNER_TEMP/addon-seed"
+          rm -f "$RUNNER_TEMP/addon-signing.key"
+
+      - name: Regenerate and sign the served player installer
+        env:
+          CLIENT_UPDATE_SIGNING_KEY: ${{ secrets.SCREENTRA_CAST_CLIENT_UPDATE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          # The server bundle serves static/install/player-client.sh(.sig) to clients, which verify it against the
+          # pinned client-update key; regenerate it from the player sources and sign it so it never ships stale.
+          python3 player-client/scripts/build-installer.py
+          cp player-client/static/install/player-client.sh static/install/player-client.sh
+          umask 077
+          printf '%s\n' "$CLIENT_UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/client-installer-signing.key"
+          openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/client-installer-signing.key" \
+            -in static/install/player-client.sh -out static/install/player-client.sh.sig
+          openssl pkey -in "$RUNNER_TEMP/client-installer-signing.key" -pubout -out "$RUNNER_TEMP/client-installer-signing.pub"
+          openssl pkeyutl -verify -rawin -pubin -inkey "$RUNNER_TEMP/client-installer-signing.pub" \
+            -sigfile static/install/player-client.sh.sig -in static/install/player-client.sh
+          cp static/install/player-client.sh.sig player-client/static/install/player-client.sh.sig
+          rm -f "$RUNNER_TEMP/client-installer-signing.key"
+
       - name: Build and verify signed update bundle
         env:
+          SCREENTRA_CAST_ADDON_SEED_EXPORT_DIR: ${{ runner.temp }}/addon-seed
+          SCREENTRA_CAST_ADDON_HELPERS_EXPORT_DIR: ${{ runner.temp }}/addon-helpers
           SCREENTRA_CAST_UPDATE_SIGNING_KEY: ${{ runner.temp }}/server-update-signing.key
           SIGNAGE_GIT_COMMIT: ${{ github.sha }}
           SIGNAGE_BUILD_TIME: ${{ github.event.release.published_at }}
@@ -75,6 +130,14 @@ jobs:
           BUNDLE_ROOT=$(find "$RUNNER_TEMP/verify" -mindepth 1 -maxdepth 1 -type d -print -quit)
           openssl pkeyutl -verify -rawin -pubin -inkey "$RUNNER_TEMP/server-update-signing.pub" \
             -sigfile "$BUNDLE_ROOT/manifest.sig" -in "$BUNDLE_ROOT/manifest.json"
+          # The bundle must carry the three signed first-party add-ons, and they must verify against the built-in key.
+          test -d "$BUNDLE_ROOT/addon-seed"
+          python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m.get("has_addon_seed") is True and len(m.get("addon_seed_sha256", "")) == 64, "manifest does not record the add-on seed"' "$BUNDLE_ROOT/manifest.json"
+          bash tools/pack-first-party-addons.sh verify target/release/screentra-addon "$BUNDLE_ROOT/addon-seed"
+          # ...and the add-on helpers, recorded with their SHA256 in the signed manifest.
+          test -x "$BUNDLE_ROOT/helpers/screentra-addon-host"
+          test -x "$BUNDLE_ROOT/helpers/screentra-addon-launch"
+          python3 -c 'import json,sys,hashlib,os; m=json.load(open(sys.argv[1])); h=m.get("helpers") or {}; assert set(h)=={"screentra-addon-host","screentra-addon-launch"}, h; [ (_ for _ in ()).throw(SystemExit("helper sha mismatch: "+n)) for n,v in h.items() if hashlib.sha256(open(os.path.join(sys.argv[2],n),"rb").read()).hexdigest()!=v ]' "$BUNDLE_ROOT/manifest.json" "$BUNDLE_ROOT/helpers"
           sha256sum "$RUNNER_TEMP/screentra-cast-server-update.tar.gz"
 
       - name: Provision client signing key
@@ -122,4 +185,5 @@ jobs:
             "$RUNNER_TEMP/screentra-cast-player-client-bundle.tar.gz.sig" \
             "$RUNNER_TEMP/screentra-cast-player-client-bundle.tar.gz.sha256" \
             "$RUNNER_TEMP/screentra-cast-client-update.pub" \
+            static/install/screentra-cast-server-install.sh \
             --clobber

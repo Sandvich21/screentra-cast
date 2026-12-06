@@ -3,6 +3,7 @@
 
 from pathlib import Path
 import base64
+import re
 import sys
 
 # Map: heredoc marker -> source file path (relative to the player-client tree)
@@ -31,6 +32,24 @@ TEMPLATE = PLAYER_ROOT / "install/player-client.sh"
 OUTPUT  = PLAYER_ROOT / "static/install/player-client.sh"
 MAX_SOURCE_FILE_BYTES = 8 * 1024 * 1024
 MAX_TEMPLATE_BYTES = 16 * 1024 * 1024
+RELEASE_VERSION_TOKEN = "__SCREENTRA_RELEASE_VERSION__"
+
+
+def release_version() -> str:
+    """The release the client is stamped with: the tag in release-tag.txt without its `v` (0.1.13-rc.3), so an RC
+    bump needs no Cargo change.  Falls back to the Cargo package version when the tag file is absent."""
+    tag_file = PLAYER_ROOT.parent / "release-tag.txt"
+    if tag_file.is_file():
+        tag = read_bounded_text(tag_file, 256).strip()
+        if not re.fullmatch(r"v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", tag):
+            raise ValueError(f"release-tag.txt does not hold a version tag: {tag!r}")
+        return tag[1:] if tag.startswith("v") else tag
+    cargo_toml = PLAYER_ROOT.parent / "Cargo.toml"
+    text = read_bounded_text(cargo_toml, MAX_SOURCE_FILE_BYTES)
+    match = re.search(r"(?ms)^\[package\]\s.*?^version\s*=\s*\"([^\"]+)\"", text)
+    if not match:
+        raise ValueError(f"[package] version not found in {cargo_toml}")
+    return match.group(1)
 
 
 def read_bounded_text(path: Path, maximum: int) -> str:
@@ -62,6 +81,10 @@ def replace_offline_font_bundle(text: str) -> str:
         (PLAYER_ROOT / "static/assets/fonts/butcherman-400.woff2", "butcherman-400.woff2"),
         (PLAYER_ROOT / "static/assets/fonts/creepster-400.woff2", "creepster-400.woff2"),
         (PLAYER_ROOT / "static/assets/fonts/nosifer-400.woff2", "nosifer-400.woff2"),
+        (PLAYER_ROOT / "static/assets/fonts/festive-400.woff2", "festive-400.woff2"),
+        (PLAYER_ROOT / "static/assets/fonts/pinyon-script-400.woff2", "pinyon-script-400.woff2"),
+        (PLAYER_ROOT / "static/assets/fonts/mountains-of-christmas-400.woff2", "mountains-of-christmas-400.woff2"),
+        (PLAYER_ROOT / "static/assets/fonts/mountains-of-christmas-700.woff2", "mountains-of-christmas-700.woff2"),
     ]
     lines = [
         'FONT_ASSET_DIR="$INSTALL_DIR/cache/assets/fonts"',
@@ -100,6 +123,14 @@ def render_installer() -> str:
     except (OSError, ValueError) as error:
         print(f"ERROR: offline font bundle: {error}")
         raise
+    version = release_version()
+    template = template.replace(RELEASE_VERSION_TOKEN, version)
+    template = template.replace(
+        "ap.add_argument('--version', default=os.environ.get('RIPLEY_CLIENT_VERSION', 'unknown'))",
+        f"ap.add_argument('--version', default=os.environ.get('RIPLEY_CLIENT_VERSION', '{version}'))",
+    )
+    if RELEASE_VERSION_TOKEN in template:
+        raise ValueError("release version placeholder remains in rendered installer")
     return template
 
 

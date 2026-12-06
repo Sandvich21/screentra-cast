@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+import json
 import importlib.util
 import tempfile
 import unittest
@@ -14,6 +15,25 @@ spec.loader.exec_module(renderer)
 
 
 class PlayerRendererFileTests(unittest.TestCase):
+    def test_shared_geometry_fraction_cases(self):
+        cases = json.loads((ROOT / 'tests/fixtures/geometry_fraction_cases.json').read_text(encoding='utf-8'))
+        for x, y, w, h, expected in cases:
+            with self.subTest(geometry=(x, y, w, h)):
+                self.assertEqual(renderer._geometry_is_fraction(x, y, w, h), expected)
+        self.assertFalse(renderer._geometry_is_fraction(float('nan'), 0, 0.5, 0.5))
+        self.assertFalse(renderer._geometry_is_fraction(float('inf'), 0, 0.5, 0.5))
+
+    def test_gpu_usage_uses_current_helper_and_supports_legacy_name(self):
+        for helper_name in ('screentra-gpu-health.py', 'ripley-gpu-health.py'):
+            with self.subTest(helper_name=helper_name), tempfile.TemporaryDirectory() as temp:
+                helper_dir = Path(temp) / '.local/share/screentra-client'
+                helper_dir.mkdir(parents=True)
+                (helper_dir / helper_name).write_text(
+                    'print(\'{"percent": 12.5, "device": "card0"}\')\n', encoding='utf-8'
+                )
+                with mock.patch.object(renderer.Path, 'home', return_value=Path(temp)):
+                    self.assertEqual(renderer._gpu_usage()['percent'], 12.5)
+
     def test_json_reader_rejects_symlinked_files(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
@@ -145,6 +165,27 @@ class PlayerRendererFileTests(unittest.TestCase):
                 renderer._atomic_write_text(redirected / 'status.json', '{"safe":true}')
             self.assertFalse((outside / 'status.json').exists())
 
+    def test_legacy_data_routes_are_translated_to_the_add_on_channels(self):
+        # Phase 6 (0.1.12): the server's /api/weather/forecast and /api/traffic/events are gone (410); the cached
+        # renderer's proxy asks the add-ons' public channels and answers in the old shape.
+        self.assertEqual(renderer._legacy_channel_query('/api/weather/forecast', 'lat=35.12344&lon=-97.4321'), 'lat=35.1234&lon=-97.4321')
+        self.assertEqual(renderer._legacy_channel_query('/api/traffic/events', 'lat=40&lon=-74.006&radius_miles=500'), 'lat=40&lon=-74.006&radius_miles=100')
+        self.assertEqual(renderer._legacy_channel_query('/api/traffic/events', 'lat=40&lon=-74&radius_miles=x'), 'lat=40&lon=-74&radius_miles=25')
+        for bad in ('lat=91&lon=0', 'lat=nan&lon=0', 'lon=1', ''):
+            with self.assertRaises((ValueError, KeyError)):
+                renderer._legacy_channel_query('/api/weather/forecast', bad)
+        stale = json.dumps({'payload': {'daily': {}, 'weather_meta': {'source': 'noaa_nws'}}, 'stale': True, 'at': 'x'}).encode()
+        out = json.loads(renderer._unwrap_channel_answer('/api/addons/screentra.weather/public/forecast', stale))
+        self.assertEqual(out['weather_meta']['stale'], True)
+        self.assertEqual(out['weather_meta']['stale_reason'], renderer.WEATHER_STALE_REASON)
+        events = json.dumps({'payload': {'source': 'wzdx', 'events': []}, 'stale': False}).encode()
+        self.assertEqual(json.loads(renderer._unwrap_channel_answer('/api/addons/screentra.traffic/public/events', events)), {'source': 'wzdx', 'events': []})
+        self.assertEqual(renderer._unwrap_channel_answer('/x', b'not json'), b'not json')
+        source = MODULE_PATH.read_text()
+        self.assertNotIn('_serve_camera_stream', source)
+        self.assertNotIn('ffmpeg', source.lower().replace('ffmpeg relay is gone', ''))
+        self.assertNotIn('initCachedCameraStreamWidgets', source)
+
     def test_cached_template_matches_server_text_and_weather_alert_semantics(self):
         source = renderer.PLAYER_HTML
         self.assertIn("font-family:${cachedFontFamily(q)};", source)
@@ -155,8 +196,15 @@ class PlayerRendererFileTests(unittest.TestCase):
         self.assertIn("alerts:alerts", source)
         self.assertIn("@font-face{font-family:'Creepster'", source)
         self.assertIn("@font-face{font-family:'Nosifer'", source)
+        self.assertIn("@font-face{font-family:'Festive'", source)
+        self.assertIn("@font-face{font-family:'Pinyon Script'", source)
+        self.assertIn("@font-face{font-family:'Mountains of Christmas'", source)
+        self.assertIn("font-weight:700", source)
         self.assertIn("container-type:size", source)
         self.assertIn("raw.includes('creepster')", source)
+        self.assertIn("raw.includes('festive')", source)
+        self.assertIn("raw.includes('pinyon script')", source)
+        self.assertIn("raw.includes('mountains of christmas')", source)
         self.assertIn("return \"'Creepster',sans-serif\"", source)
         self.assertIn("t==='traffic'", source)
         self.assertIn("cachedTrafficRelevantEvents", source)
