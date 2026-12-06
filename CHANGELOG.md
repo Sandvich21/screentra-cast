@@ -4,6 +4,7 @@
 
 ### Removed
 
+- Settings: remove the leftover **update test** collapsible on the System page. The Version Manager (check, update, revert) is unchanged.
 - **SQLite backend.** PostgreSQL is the only supported database. The `rusqlite` dependency (and the bundled `libsqlite3-sys` it pulled in) is gone, along with the SQLite schema and its legacy migrations, the SQLite-only scheduler loop, the unused UDP discovery listener, the unused SQLite state-bundle export/import, and `POST /api/system/maintenance/vacuum` (SQLite VACUUM; it already answered 501 on PostgreSQL servers). `SIGNAGE_REPOSITORY_BACKEND` may be unset or `postgres`; `sqlite` now stops the server at start-up with a pointer to `tools/migrate_sqlite_to_postgres.py`, which stays as an offline import tool for old installs. The legacy `install-server.sh` developer installer no longer installs `sqlite3` and requires `SIGNAGE_DATABASE_URL`.
 
 ### Fixed
