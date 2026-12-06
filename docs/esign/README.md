@@ -124,6 +124,9 @@ The PDF writer, the expression evaluator and the signature pad were written for 
 ## Known gaps and next phases
 
 * Card (NFC keyboard-wedge) sign-in is untested until a reader is available.
+* The admin console loads the existing `static/js/ripley-link-guard.js`, which turns every `<a href>` into a plain "was link" label.
+  So product links in the admin document view show the URL but aren't clickable there. They are clickable in the sealed PDF and present in the CSV.
+  The add-on doesn't override that guard.
 * Records aren't mirrored into interactive-data tables. Use the CSV export or the API.
 * Phase 2, emailed signing links: the session origin `link:<id>` is reserved. Phase 3, uploading arbitrary PDFs to sign, isn't started.
 * There's no approval workflow (for example, a supervisor countersigning) yet.
