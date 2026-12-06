@@ -2,8 +2,26 @@
 var rendered = {};
 const PLAYER_URL_PARAMS = new URLSearchParams(window.location.search);
 const PLAYER_HASH_PARAMS = new URLSearchParams(window.location.hash.slice(1));
-const PLAYER_CAPABILITY = PLAYER_HASH_PARAMS.get('player_capability') || PLAYER_URL_PARAMS.get('player_capability') || '';
-const PLAYER_RENDERER_URL = PLAYER_HASH_PARAMS.get('renderer_url') || '';
+// The local renderer POSTs the short-lived player capability to /player.html, which hands it over in an inert JSON
+// block (never in the address).  Older renderers still put it in the fragment; read that, then scrub it from the URL.
+const PLAYER_BOOT = (function() {
+  try {
+    var node = typeof document !== 'undefined' && document.getElementById ? document.getElementById('screentra-player-boot') : null;
+    var boot = node ? JSON.parse(node.textContent || '{}') : {};
+    return boot && typeof boot === 'object' ? boot : {};
+  } catch (_) { return {}; }
+})();
+const PLAYER_CAPABILITY = String(PLAYER_BOOT.player_capability || PLAYER_HASH_PARAMS.get('player_capability') || PLAYER_URL_PARAMS.get('player_capability') || '');
+const PLAYER_RENDERER_URL = String(PLAYER_BOOT.renderer_url || PLAYER_HASH_PARAMS.get('renderer_url') || '');
+(function scrubPlayerCapabilityFromUrl() {
+  if (!PLAYER_HASH_PARAMS.has('player_capability') && !PLAYER_URL_PARAMS.has('player_capability')) return;
+  try {
+    var query = new URLSearchParams(window.location.search);
+    query.delete('player_capability');
+    var qs = query.toString();
+    window.history.replaceState(null, '', window.location.pathname + (qs ? '?' + qs : ''));
+  } catch (_) {}
+})();
 const PLAYER_CLIENT_ID = PLAYER_URL_PARAMS.get('client_id') || '';
 // The layout editor stores clock format as '12h'/'24h' plus show_seconds (widget-schemas.js); clock.js only
 // understands its four explicit patterns, so translate here (an unknown value used to fall back to 24h).
@@ -1351,6 +1369,50 @@ function interactiveThankYou(root, capture) {
 }
 
 // Returns {ok:true} on save, {ok:false, message, errors} otherwise.
+// Mirrors the server's validate_record (src/interactive_data.rs) for the rules a kiosk form can break, so a record
+// that will be spooled offline is checked before the visitor walks away.  The server stays authoritative online.
+function interactiveValidateLocally(capture, values) {
+  var errors = [];
+  ((capture && capture.fields) || []).forEach(function(field) {
+    if (!field || !field.key || field.hidden || field.hidden_in_version != null) return;
+    var raw = values[field.key];
+    var blank = raw == null || (typeof raw === 'string' && raw.trim() === '') || (Array.isArray(raw) && raw.length === 0);
+    if (blank && field.default != null) { raw = field.default; blank = false; }
+    function err(message) { errors.push({key: field.key, label: field.label || field.key, message: message}); }
+    if (blank) { if (field.required) err('Required'); return; }
+    var cfg = field.config || {}, type = field.type || field.field_type || 'text', text = typeof raw === 'string' ? raw.trim() : raw;
+    function range(n) {
+      if (typeof cfg.min === 'number' && n < cfg.min) return err('Must be at least ' + cfg.min);
+      if (typeof cfg.max === 'number' && n > cfg.max) return err('Must be at most ' + cfg.max);
+    }
+    if (type === 'text' || type === 'long_text') {
+      var hard = type === 'long_text' ? 4000 : 500, max = Math.min(Number(cfg.max_len) || hard, hard);
+      var bad = type === 'long_text' ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/ : /[\u0000-\u001f\u007f]/;
+      if (bad.test(String(raw))) err('Contains control characters');
+      else if (Array.from(String(text)).length > max) err('At most ' + max + ' characters');
+    } else if (type === 'integer' || type === 'number') {
+      var n = Number(text);
+      if (String(text).trim() === '' || !isFinite(n) || (type === 'integer' && Math.floor(n) !== n)) err(type === 'integer' ? 'Expected a whole number' : 'Expected a number');
+      else range(n);
+    } else if (type === 'bool') {
+      var b = raw === true || raw === 1 || /^(true|yes|y|1|on|checked)$/i.test(String(raw).trim());
+      if (!b && field.required) err('Must be checked');
+    } else if (type === 'email') {
+      var at = String(text).split('@'), domain = at[1] || '';
+      if (String(text).length > 254 || /\s/.test(String(text)) || at.length !== 2 || !at[0] || domain.indexOf('.') < 0 || domain.charAt(0) === '.' || domain.charAt(domain.length - 1) === '.') err('Expected an email address');
+    } else if (type === 'phone') {
+      var digits = String(text).replace(/\D/g, '').length;
+      if (digits < 5 || digits > 20 || !/^[0-9 +\-().]+$/.test(String(text))) err('Expected a phone number');
+    } else if (type === 'select') {
+      var opts = Array.isArray(cfg.options) ? cfg.options.map(String) : [];
+      if (opts.length && opts.indexOf(String(text)) < 0) err('Not one of the options');
+    } else if (type === 'date') {
+      if (!/^\d{4}-\d{2}-\d{2}/.test(String(text))) err('Expected a date (YYYY-MM-DD)');
+    }
+  });
+  return errors;
+}
+
 async function submitInteractiveRecord(clientId, layout, widgets, root) {
   var capture = layout.data_capture;
   var collected = interactiveCollectValues(layout, widgets, root);
@@ -1364,15 +1426,30 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
     collected_at: new Date().toISOString(),
     consent: capture.consent_text ? true : undefined,
   };
+  if (capture.schema_version != null) body.schema_version = capture.schema_version;
+  // Offline (the cached renderer, or a hand-off to it) nobody else validates the record before it is spooled.
+  var localErrors = interactiveValidateLocally(capture, collected.values);
+  function rejectLocally() {
+    interactiveShowErrors(root, collected.nodes, localErrors);
+    root.__interactiveSubmitId = null;
+    return {ok:false, message:'Please check the highlighted fields'};
+  }
+  if (ripleyEmbedMode && localErrors.length) return rejectLocally();
   var res;
   try {
     res = await playerFetch('/api/data/submit', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
   } catch (e) {
+    if (localErrors.length && PLAYER_RENDERER_URL) return rejectLocally();
+    if (interactiveOfflineHandoff(body)) return {ok:true, queued:true, handoff:true};
     return {ok:false, retry:true, message:'Could not reach the server. Please try again.'};
+  }
+  if (res.status === 502 || res.status === 503 || res.status === 504) {
+    if (localErrors.length && PLAYER_RENDERER_URL) return rejectLocally();
+    if (interactiveOfflineHandoff(body)) return {ok:true, queued:true, handoff:true};
   }
   var data = {};
   try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (_e) {}
-  if (res.ok) return {ok:true, data:data};
+  if (res.ok) return {ok:true, data:data, queued: data && data.status === 'queued'};
   if (res.status === 422 || res.status === 409) {
     interactiveShowErrors(root, collected.nodes, data.errors);
     // A rejected record was not stored: the next attempt is a new record.
@@ -1380,6 +1457,24 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
     return {ok:false, message: data.error || 'Please check the highlighted fields'};
   }
   return {ok:false, retry:true, message: (res.status >= 500 ? 'The server could not save this right now. Please try again.' : (data.error || 'This form cannot be submitted right now.'))};
+}
+
+// The live page cannot keep a record durably (the browser profile is on tmpfs, and the public page may not call the
+// loopback renderer).  When the server is unreachable it hands the record to the local cached renderer by a top-level
+// navigation: the renderer page reads it from the fragment (never sent over the network), spools it on disk, shows the
+// thank-you and flushes the spool once the server is back.  Returns false when there is no local renderer.
+function interactiveOfflineHandoff(body) {
+  if (!PLAYER_RENDERER_URL || !body || !body.id) return false;
+  var target;
+  try {
+    target = new URL('offline-handoff', PLAYER_RENDERER_URL);
+    if (target.protocol !== 'http:' || ['127.0.0.1', 'localhost', '[::1]'].indexOf(target.hostname) < 0) return false;
+  } catch (_) { return false; }
+  var record = JSON.stringify(body);
+  if (record.length > 96 * 1024) return false;
+  lg('Server unreachable; handing form record ' + body.id + ' to the local renderer spool');
+  setTimeout(function() { window.location.replace(target.href + '#record=' + encodeURIComponent(record)); }, 0);
+  return true;
 }
 
 async function postInteractivePageSubmissions(clientId, layout, widgets, root) {
@@ -1415,6 +1510,7 @@ async function runInteractiveSubmit(clientId, layout, widgets, root) {
   interactiveClearErrors(root);
   if (layout && layout.data_capture && layout.data_capture.table_id) {
     var result = await submitInteractiveRecord(clientId, layout, widgets, root);
+    if (result.ok && result.handoff) { interactiveResetForm(root); return result; }
     if (result.ok) { interactiveThankYou(root, layout.data_capture); interactiveResetForm(root); }
     else interactiveBanner(root, result.message);
     return result;
@@ -2369,11 +2465,24 @@ async function init() {
 }
 
 const ripleyPreviewMode = window.location.pathname.endsWith('/preview.html') || new URLSearchParams(window.location.search).get('preview') === '1';
-if (ripleyPreviewMode) {
+// SCREENTRA_PLAYER_EMBED: the client's cached offline renderer loads this file (cached from the server) inside its
+// own page to render and run interactive forms exactly like the live player, without starting the live runtime.
+const ripleyEmbedMode = typeof window !== 'undefined' && window.SCREENTRA_PLAYER_EMBED === true;
+if (ripleyPreviewMode || ripleyEmbedMode) {
   window.RipleyPreviewRenderer = {
     buildWidgetHTML: buildWidgetHTML,
     bindInteractiveKeyboardRuntime: bindInteractiveKeyboardRuntime,
   };
+  if (ripleyEmbedMode) {
+    Object.assign(window.RipleyPreviewRenderer, {
+      embedVersion: 1,
+      runInteractiveSubmit: runInteractiveSubmit,
+      bindInteractiveIdleReset: bindInteractiveIdleReset,
+      interactiveResetForm: interactiveResetForm,
+      interactiveThankYou: interactiveThankYou,
+      setRenderOrientation: ripleySetRenderOrientation,
+    });
+  }
 } else {
   init();
 }

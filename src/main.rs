@@ -19,6 +19,7 @@ mod middleware;
 mod models;
 mod news;
 mod observability;
+mod player_boot;
 mod postgres;
 mod rate_limit;
 mod schedule;
