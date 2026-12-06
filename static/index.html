@@ -130,11 +130,17 @@
                             <div id="layout-browser-panel" style="display:none;position:absolute;top:100%;left:0;z-index:10000;width:360px;max-height:520px;overflow:hidden;background:var(--bg-card);border:1px solid var(--border);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.45);margin-top:4px;">
                                 <div style="padding:.6rem;border-bottom:1px solid var(--border);display:flex;gap:.4rem;">
                                     <input id="layout-browser-search" class="text-input" type="search" placeholder="Search layouts..." style="flex:1;min-width:0;padding:.4rem .5rem;">
+                                    <select id="layout-browser-sort" class="select" title="Sort layouts" aria-label="Sort layouts" style="width:auto;padding:.3rem;font-size:.75rem;">
+                                        <option value="updated">Recent</option>
+                                        <option value="name">A–Z</option>
+                                    </select>
                                     <button id="layout-browser-new-folder" class="btn btn-secondary" type="button" title="New folder" style="padding:.35rem .5rem;">📁+</button>
                                 </div>
                                 <div id="layout-browser-breadcrumb" style="padding:.45rem .65rem;font-size:.75rem;color:var(--text-muted);border-bottom:1px solid var(--border);">Layouts</div>
                                 <div id="layout-browser-list" style="overflow:auto;max-height:400px;padding:.35rem;"></div>
-                                <div style="padding:.45rem .6rem;border-top:1px solid var(--border);display:flex;justify-content:flex-end;">
+                                <div style="padding:.45rem .6rem;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:.4rem;">
+                                    <button id="layout-browser-import" class="btn btn-secondary btn-sm" type="button" title="Import layouts from an Export JSON / Export All file">⇪ Import JSON</button>
+                                    <input id="layout-browser-import-file" type="file" accept="application/json,.json" hidden>
                                     <button id="layout-browser-new" class="btn btn-primary btn-sm" type="button">+ New Layout</button>
                                 </div>
                             </div>

@@ -71,7 +71,53 @@
     return clockFormat(format, showSeconds).replace(/HH|hh|mm|ss|A/g, t => map[t]);
   }
 
-  const api = { CLOCK_FORMATS, clockFormat, usesFractions, normalizeWidget, normalizeLayout, textOf, formatClock };
+  /**
+   * Turn imported JSON (one exported layout, `{layouts:[…]}` from Export All, or an array) into new-layout payloads:
+   * no id (the server assigns one), no folder or timestamps, unique names, unique widget ids, normalized widgets.
+   * Throws an Error with a readable message when the file is not a layout export.
+   */
+  function prepareImport(data, existingNames) {
+    const list = Array.isArray(data) ? data : (data && Array.isArray(data.layouts) ? data.layouts : [data]);
+    if (!list.length) throw new Error('The file contains no layouts.');
+    if (list.length > 50) throw new Error('At most 50 layouts can be imported at once.');
+    const taken = new Set((existingNames || []).map(n => String(n).toLowerCase()));
+    return list.map((src, index) => {
+      if (!src || typeof src !== 'object' || Array.isArray(src) || !Array.isArray(src.widgets)) {
+        throw new Error(`Item ${index + 1} is not a layout (it needs a "widgets" list).`);
+      }
+      if (src.widgets.length > 4096) throw new Error(`Layout ${index + 1} has too many widgets.`);
+      const baseName = String(src.name || 'Imported layout').trim().slice(0, 200) || 'Imported layout';
+      let name = baseName, n = 1;
+      while (taken.has(name.toLowerCase())) name = `${baseName} (imported${n++ > 1 ? ' ' + (n - 1) : ''})`;
+      taken.add(name.toLowerCase());
+      const ids = new Set();
+      const widgets = src.widgets.map((w, wi) => {
+        if (!w || typeof w !== 'object' || typeof (w.type || w.widget_type) !== 'string') {
+          throw new Error(`Widget ${wi + 1} of "${baseName}" has no type.`);
+        }
+        const copy = JSON.parse(JSON.stringify(w));
+        let id = typeof copy.id === 'string' && copy.id.trim() && copy.id.length <= 128 ? copy.id : `w-${Date.now().toString(36)}-${wi}`;
+        while (ids.has(id)) id = `${id}-${wi}`;
+        ids.add(id);
+        copy.id = id;
+        for (const k of ['x', 'y', 'w', 'h', 'z']) copy[k] = Number.isFinite(Number(copy[k])) ? Number(copy[k]) : (k === 'w' || k === 'h' ? 20 : 0);
+        copy.props = copy.props && typeof copy.props === 'object' && !Array.isArray(copy.props) ? copy.props : {};
+        return copy;
+      });
+      const layout = {
+        id: '', name, widgets,
+        interactive: !!src.interactive,
+        canvas_orientation: src.canvas_orientation === 'portrait' ? 'portrait' : 'landscape',
+        page_type: ['single', 'interactive'].includes(src.page_type) ? src.page_type : 'single',
+        timing_mode: 'global', duration: Number(src.duration) >= 1 ? Math.min(86400, Math.round(Number(src.duration))) : 15,
+        shuffle: false, items: [], folder_id: null,
+      };
+      normalizeLayout(layout);
+      return layout;
+    });
+  }
+
+  const api = { CLOCK_FORMATS, clockFormat, usesFractions, normalizeWidget, normalizeLayout, textOf, formatClock, prepareImport };
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.LayoutModel = api;
 })(typeof window !== 'undefined' ? window : globalThis);

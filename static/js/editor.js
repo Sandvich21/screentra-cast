@@ -216,6 +216,28 @@ const Editor = {
         this.browserSearch = e.target.value || '';
         this.renderLayoutBrowser();
       };
+      // Enter opens the first match; the sort choice is remembered.
+      E.layoutBrowserSearch.onkeydown = e => {
+        if (e.key !== 'Enter') return;
+        const first = E.layoutBrowserList?.querySelector('[data-layout-open]');
+        if (first) { e.preventDefault(); first.click(); }
+      };
+      const sortSel = document.getElementById('layout-browser-sort');
+      if (sortSel) {
+        try { this.browserSort = localStorage.getItem('signage.layoutBrowserSort') || 'updated'; } catch (_e) { this.browserSort = 'updated'; }
+        sortSel.value = this.browserSort === 'name' ? 'name' : 'updated';
+        sortSel.onchange = () => {
+          this.browserSort = sortSel.value;
+          try { localStorage.setItem('signage.layoutBrowserSort', sortSel.value); } catch (_e) {}
+          this.renderLayoutBrowser();
+        };
+      }
+      const importBtn = document.getElementById('layout-browser-import');
+      const importFile = document.getElementById('layout-browser-import-file');
+      if (importBtn && importFile) {
+        importBtn.onclick = e => { e.stopPropagation(); importFile.value = ''; importFile.click(); };
+        importFile.onchange = () => { const file = importFile.files?.[0]; if (file) this.importLayoutsFromFile(file); };
+      }
       document.addEventListener('click', e => {
         const insideBrowser = e.composedPath
           ? e.composedPath().includes(E.layoutBrowser)
@@ -782,14 +804,26 @@ const Editor = {
       }
     }
 
-    const visibleLayouts = search
+    const byName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''), undefined, { numeric: true, sensitivity: 'base' });
+    const byUpdated = (a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')) || byName(a, b);
+    const visibleLayouts = (search
       ? this.layouts.filter(l => String(l.name || '').toLowerCase().includes(search))
-      : this.layouts.filter(l => (l.folder_id || null) === (this.browserFolderId || null));
+      : this.layouts.filter(l => (l.folder_id || null) === (this.browserFolderId || null))
+    ).slice().sort(this.browserSort === 'name' ? byName : byUpdated);
+    const ago = iso => {
+      const t = Date.parse(iso || '');
+      if (!Number.isFinite(t)) return '';
+      const m = Math.round((Date.now() - t) / 60000);
+      if (m < 1) return 'just now';
+      if (m < 60) return `${m} min ago`;
+      if (m < 1440) return `${Math.round(m / 60)} h ago`;
+      return new Date(t).toLocaleDateString();
+    };
     const visibleFolders = search ? [] : this.folders.filter(f => (f.parent_id || null) === (this.browserFolderId || null));
 
     E.layoutBrowserList.innerHTML = [
       ...visibleFolders.map(folder => `<div style="display:flex;align-items:center;gap:.25rem;padding:.35rem;border-radius:5px;" data-folder-row="${this.esc(folder.id)}"><button type="button" data-folder-open="${this.esc(folder.id)}" style="flex:1;text-align:left;border:0;background:none;color:var(--text);cursor:pointer;padding:.3rem;">📁 ${this.esc(folder.name)}</button><button type="button" data-folder-rename="${this.esc(folder.id)}" title="Rename folder" style="border:0;background:none;color:var(--text-muted);cursor:pointer;">✎</button><button type="button" data-folder-delete="${this.esc(folder.id)}" title="Delete empty folder" style="border:0;background:none;color:var(--danger);cursor:pointer;">🗑</button></div>`),
-      ...visibleLayouts.map(layout => `<div style="display:flex;align-items:center;gap:.35rem;padding:.35rem;border-radius:5px;${layout.id === this.currentLayoutId ? 'background:rgba(167,139,250,.16);' : ''}" data-layout-row="${this.esc(layout.id)}"><button type="button" data-layout-open="${this.esc(layout.id)}" style="flex:1;min-width:0;text-align:left;border:0;background:none;color:var(--text);cursor:pointer;padding:.25rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${layout.interactive ? '🕹️' : '📐'} ${this.esc(layout.name)} <small style="color:var(--text-muted);">· ${(layout.widgets || []).length} widget(s)</small></button><button type="button" data-layout-rename="${this.esc(layout.id)}" title="Rename layout" style="border:0;background:none;color:var(--text-muted);cursor:pointer;">✎</button><button type="button" data-layout-delete="${this.esc(layout.id)}" title="Delete layout" style="border:0;background:none;color:var(--danger);cursor:pointer;">🗑</button><select data-layout-move="${this.esc(layout.id)}" title="Move layout" style="max-width:92px;font-size:.7rem;background:var(--bg);color:var(--text);border:1px solid var(--border);"><option value="">Root</option>${this.folders.map(f => `<option value="${this.esc(f.id)}" ${layout.folder_id === f.id ? 'selected' : ''}>${this.esc(f.name)}</option>`).join('')}</select></div>`),
+      ...visibleLayouts.map(layout => `<div style="display:flex;align-items:center;gap:.35rem;padding:.35rem;border-radius:5px;${layout.id === this.currentLayoutId ? 'background:rgba(167,139,250,.16);' : ''}" data-layout-row="${this.esc(layout.id)}"><button type="button" data-layout-open="${this.esc(layout.id)}" style="flex:1;min-width:0;text-align:left;border:0;background:none;color:var(--text);cursor:pointer;padding:.25rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${layout.interactive ? '🕹️' : '📐'} ${this.esc(layout.name)} <small style="color:var(--text-muted);">· ${layout.canvas_orientation === 'portrait' ? 'portrait' : 'landscape'} · ${(layout.widgets || []).length} widget(s)${layout.updated_at ? ' · ' + this.esc(ago(layout.updated_at)) : ''}</small></button><button type="button" data-layout-rename="${this.esc(layout.id)}" title="Rename layout" style="border:0;background:none;color:var(--text-muted);cursor:pointer;">✎</button><button type="button" data-layout-delete="${this.esc(layout.id)}" title="Delete layout" style="border:0;background:none;color:var(--danger);cursor:pointer;">🗑</button><select data-layout-move="${this.esc(layout.id)}" title="Move layout" style="max-width:92px;font-size:.7rem;background:var(--bg);color:var(--text);border:1px solid var(--border);"><option value="">Root</option>${this.folders.map(f => `<option value="${this.esc(f.id)}" ${layout.folder_id === f.id ? 'selected' : ''}>${this.esc(f.name)}</option>`).join('')}</select></div>`),
     ].join('') || `<div style="padding:1rem;text-align:center;color:var(--text-muted);">${search ? 'No matching layouts' : 'This folder is empty'}</div>`;
 
     E.layoutBrowserList.querySelectorAll('[data-folder-open]').forEach(btn => btn.onclick = (e) => {
@@ -4200,6 +4234,30 @@ const Editor = {
     }
     this._previewWindow = window.open(url, 'screentra-cast-layout-preview');
     if (this._previewWindow) this._previewWindow.focus();
+  },
+
+  /** Import layouts from an Export JSON / Export All file. Each becomes a new layout (never overwrites one). */
+  async importLayoutsFromFile(file) {
+    const status = this.el.publishStatus;
+    try {
+      if (file.size > 20 * 1024 * 1024) throw new Error('The file is larger than 20 MB.');
+      let data;
+      try { data = JSON.parse(await file.text()); } catch (_e) { throw new Error('The file is not valid JSON.'); }
+      const layouts = window.LayoutModel.prepareImport(data, this.layouts.map(l => l.name));
+      const created = [];
+      for (const layout of layouts) {
+        const saved = await API.saveLayout(layout);
+        this._normalizeLayout(saved);
+        this.layouts.unshift(saved);
+        created.push(saved);
+      }
+      this.renderSidebar();
+      this.renderLayoutBrowser();
+      if (created.length) this.switchToLayout(created[0].id);
+      if (status) status.textContent = `Imported ${created.length} layout${created.length === 1 ? '' : 's'}`;
+    } catch (e) {
+      alert('Import failed: ' + (e?.message || e));
+    }
   },
 
   exportAll() {
