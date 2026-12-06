@@ -98,6 +98,7 @@ pub(crate) static PROCESS_ENV_TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()
 
 #[tokio::main]
 async fn main() {
+    crate::version::mark_process_start();
     // rustls 0.23+ requires a process-level crypto provider. We use ring.
     // Both reqwest (rustls-tls) and our direct axum-server dep share this
     // installation, so we set it once at startup.

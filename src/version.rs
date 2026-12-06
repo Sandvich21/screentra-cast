@@ -353,7 +353,11 @@ pub struct VersionInfo {
     pub pkg_name: String,
     pub build_time: String,
     pub git_commit: String,
+    /// Machine uptime from `/proc/uptime`.  Distinct from `process_uptime_seconds`.
     pub uptime_seconds: u64,
+    /// Seconds this server process has been running.  Use this to detect a restart; machine uptime does not reset.
+    #[serde(default)]
+    pub process_uptime_seconds: u64,
     pub binary_path: String,
     pub install_dir: String,
     pub database_path: String,
@@ -379,6 +383,7 @@ pub fn collect_version_info() -> VersionInfo {
         build_time: BUILD_TIME.to_string(),
         git_commit: GIT_COMMIT.to_string(),
         uptime_seconds: uptime_seconds(),
+        process_uptime_seconds: process_uptime_seconds(),
         binary_path: exe.to_string_lossy().to_string(),
         install_dir,
         database_path: format!("{}/signage.db", local_share),
@@ -600,7 +605,7 @@ pub fn static_dir_path() -> PathBuf {
 }
 
 pub fn uptime_seconds() -> u64 {
-    // Read /proc/uptime — Linux-specific, but the kiosk is Linux.
+    // Read /proc/uptime — Linux-specific, but the kiosk is Linux.  This is the machine's uptime, not the process's.
     if let Ok(bytes) = read_bounded_file(Path::new("/proc/uptime"), 4096) {
         if let Ok(s) = std::str::from_utf8(&bytes) {
             if let Some(first) = s.split_whitespace().next() {
@@ -611,6 +616,22 @@ pub fn uptime_seconds() -> u64 {
         }
     }
     0
+}
+
+static PROCESS_STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+
+/// Record the process start time.  Called from `main` so `/api/version` measures from boot, not the first request.
+pub fn mark_process_start() {
+    let _ = PROCESS_STARTED.get_or_init(Instant::now);
+}
+
+/// Seconds this process has been running.  Independent of the machine uptime in `uptime_seconds`.
+pub fn process_uptime_seconds() -> u64 {
+    mark_process_start();
+    PROCESS_STARTED
+        .get()
+        .map(|start| start.elapsed().as_secs())
+        .unwrap_or(0)
 }
 
 // ── State export/import (for migration to a new device) ──
@@ -1366,6 +1387,8 @@ pub struct UpdateResult {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct PreviousVersionRecord {
     version: String,
+    #[serde(default)]
+    release_tag: String,
     commit: String,
 }
 
@@ -1384,6 +1407,7 @@ fn previous_version_path() -> PathBuf {
 fn write_previous_version_record() {
     let record = PreviousVersionRecord {
         version: VERSION.to_string(),
+        release_tag: release_tag().to_string(),
         commit: GIT_COMMIT.to_string(),
     };
     if let Ok(bytes) = serde_json::to_vec_pretty(&record) {
@@ -1398,7 +1422,13 @@ fn write_previous_version_record() {
 fn read_previous_version() -> Option<String> {
     let bytes = fs::read(previous_version_path()).ok()?;
     let record: PreviousVersionRecord = serde_json::from_slice(&bytes).ok()?;
-    (!record.version.is_empty()).then_some(record.version)
+    if !record.release_tag.is_empty() {
+        Some(record.release_tag)
+    } else if !record.version.is_empty() {
+        Some(record.version)
+    } else {
+        None
+    }
 }
 
 pub fn previous_version() -> Option<String> {
@@ -1426,22 +1456,65 @@ fn cleanup_old_update_backups(exe: &Path, install_dir: &str, keep_timestamp: &st
     }
 }
 
+/// The retained previous application: the newest `exe.bak.<timestamp>` that has a matching
+/// `static.rollback.<timestamp>` directory.  Timestamps are compared numerically.  Entries that
+/// are not backups, cannot be read, or have no matching static tree are skipped — a sibling such
+/// as `server.env` must never hide a valid pair (before 0.1.13-rc.4, `?` on `strip_prefix`
+/// returned as soon as it saw one, which is why Revert stayed disabled).
 fn update_backup_pair(exe: &Path, install_dir: &str) -> Option<(PathBuf, PathBuf, String)> {
     let parent = exe.parent()?;
     let prefix = format!("{}.bak.", exe.file_name()?.to_string_lossy());
     let mut candidates = Vec::new();
-    for entry in fs::read_dir(parent).ok()?.flatten() {
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(_) => return None,
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(_) => continue,
+        };
         let name = entry.file_name().to_string_lossy().to_string();
-        let timestamp = name.strip_prefix(&prefix)?.to_string();
-        if timestamp.chars().all(|c| c.is_ascii_digit()) {
-            let static_backup = PathBuf::from(install_dir).join(format!("static.rollback.{timestamp}"));
-            if static_backup.is_dir() {
-                candidates.push((timestamp, entry.path(), static_backup));
-            }
+        let Some(timestamp) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if timestamp.is_empty() || !timestamp.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let path = entry.path();
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+            _ => continue,
+        }
+        let Some(static_backup) = matching_static_backup(parent, install_dir, timestamp) else {
+            continue;
+        };
+        candidates.push((timestamp.to_string(), path, static_backup));
+    }
+    candidates.sort_by(|a, b| backup_timestamp_order(&a.0, &b.0));
+    candidates
+        .pop()
+        .map(|(timestamp, binary, static_backup)| (binary, static_backup, timestamp))
+}
+
+fn backup_timestamp_order(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<u128>(), b.parse::<u128>()) {
+        (Ok(left), Ok(right)) => left.cmp(&right),
+        _ => a.len().cmp(&b.len()).then_with(|| a.cmp(b)),
+    }
+}
+
+/// Look beside the binary and in `install_dir` (they are the same directory on a normal install).
+fn matching_static_backup(exe_parent: &Path, install_dir: &str, timestamp: &str) -> Option<PathBuf> {
+    let name = format!("static.rollback.{timestamp}");
+    for dir in [exe_parent.to_path_buf(), PathBuf::from(install_dir)] {
+        let candidate = dir.join(&name);
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => return Some(candidate),
+            _ => {}
         }
     }
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
-    candidates.pop().map(|(timestamp, binary, static_backup)| (binary, static_backup, timestamp))
+    None
 }
 
 /// Return the one retained application backup, if a previous update exists.
@@ -2830,6 +2903,106 @@ mod update_swap_tests {
         assert_eq!(choose_restart_plan("system", None, 7), RestartPlan::SudoSystemctl);
         assert_eq!(choose_restart_plan("user", None, 7), RestartPlan::UserSystemctl);
         assert_eq!(RESTART_EXIT_CODE, 75);
+    }
+
+    fn write_exe_tree(root: &Path, name: &str) -> PathBuf {
+        fs::create_dir_all(root).unwrap();
+        let exe = root.join(name);
+        fs::write(&exe, b"current").unwrap();
+        exe
+    }
+
+    fn write_pair(root: &Path, name: &str, timestamp: &str, body: &[u8]) {
+        fs::write(root.join(format!("{name}.bak.{timestamp}")), body).unwrap();
+        fs::create_dir_all(root.join(format!("static.rollback.{timestamp}"))).unwrap();
+        fs::write(root.join(format!("static.rollback.{timestamp}")).join("index.html"), b"ok").unwrap();
+    }
+
+    #[test]
+    fn update_backup_pair_skips_non_bak_entries_and_picks_the_newest_complete_pair() {
+        let root = std::env::temp_dir().join(format!("screentra-backup-pair-{}", Uuid::new_v4()));
+        let exe = write_exe_tree(&root, "screentra-cast-server");
+        // Names that sort before the .bak. prefix — the pre-rc.4 `?` returned on the first of these.
+        for name in ["CHANGELOG.md", "addon-seed", "certs", "server.env", "server-update-status.json", "static"] {
+            let path = root.join(name);
+            if name == "certs" || name == "addon-seed" || name == "static" {
+                fs::create_dir_all(&path).unwrap();
+            } else {
+                fs::write(&path, b"x").unwrap();
+            }
+        }
+        write_pair(&root, "screentra-cast-server", "2", b"old");
+        write_pair(&root, "screentra-cast-server", "10", b"newest"); // numeric 10 > 2; string sort would pick "2"
+        write_pair(&root, "screentra-cast-server", "3", b"mid");
+        // Incomplete / invalid leftovers must not win or abort the scan.
+        fs::write(root.join("screentra-cast-server.bak.50"), b"no static").unwrap();
+        fs::create_dir_all(root.join("static.rollback.99")).unwrap(); // no matching binary
+        fs::create_dir_all(root.join("screentra-cast-server.bak.11")).unwrap(); // bak path is a directory
+        fs::write(root.join("screentra-cast-server.bak."), b"empty timestamp").unwrap();
+        fs::write(root.join("screentra-cast-server.bak.abc"), b"not digits").unwrap();
+        fs::write(root.join("screentra-cast-server.bak.4"), b"static is a file").unwrap();
+        fs::write(root.join("static.rollback.4"), b"file").unwrap();
+
+        let (binary, static_backup, timestamp) =
+            update_backup_pair(&exe, root.to_str().unwrap()).expect("a complete pair must be found");
+        assert_eq!(timestamp, "10");
+        assert_eq!(binary, root.join("screentra-cast-server.bak.10"));
+        assert_eq!(static_backup, root.join("static.rollback.10"));
+        assert!(fs::read(&binary).unwrap() == b"newest");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_backup_pair_finds_the_static_tree_beside_the_binary_or_in_install_dir() {
+        let root = std::env::temp_dir().join(format!("screentra-backup-pair-split-{}", Uuid::new_v4()));
+        let bin_dir = root.join("bin");
+        let install_dir = root.join("install");
+        let exe = write_exe_tree(&bin_dir, "screentra-cast-server");
+        fs::create_dir_all(&install_dir).unwrap();
+        fs::write(bin_dir.join("screentra-cast-server.bak.7"), b"prev").unwrap();
+        fs::create_dir_all(install_dir.join("static.rollback.7")).unwrap();
+        let (binary, static_backup, timestamp) =
+            update_backup_pair(&exe, install_dir.to_str().unwrap()).expect("pair across the two directories");
+        assert_eq!(timestamp, "7");
+        assert_eq!(binary, bin_dir.join("screentra-cast-server.bak.7"));
+        assert_eq!(static_backup, install_dir.join("static.rollback.7"));
+
+        // No complete pair: missing static tree.
+        let _ = fs::remove_dir_all(install_dir.join("static.rollback.7"));
+        assert!(update_backup_pair(&exe, install_dir.to_str().unwrap()).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn previous_version_prefers_the_release_tag_and_accepts_legacy_records() {
+        let root = std::env::temp_dir().join(format!("screentra-prev-version-{}", Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        // The production helper writes under install_dir_for_static(); test the record shape directly.
+        let legacy = serde_json::json!({"version": "0.1.13", "commit": "abc"});
+        let modern = serde_json::json!({"version": "0.1.13", "release_tag": "v0.1.13-rc.3", "commit": "def"});
+        let parse = |v: serde_json::Value| {
+            let record: PreviousVersionRecord = serde_json::from_value(v).unwrap();
+            if !record.release_tag.is_empty() {
+                record.release_tag
+            } else {
+                record.version
+            }
+        };
+        assert_eq!(parse(legacy), "0.1.13");
+        assert_eq!(parse(modern), "v0.1.13-rc.3");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn process_uptime_is_distinct_from_machine_uptime() {
+        mark_process_start();
+        let process = process_uptime_seconds();
+        let machine = uptime_seconds();
+        assert!(process < 86_400, "a test process should not report a full day of uptime, got {process}");
+        // On Linux the machine has almost certainly been up longer than this process.
+        if machine > 0 {
+            assert!(machine >= process);
+        }
     }
 
 }
