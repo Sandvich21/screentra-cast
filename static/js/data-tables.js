@@ -181,7 +181,7 @@
           </div>
           <div class="dt-actions">
             <button class="btn btn-secondary" id="dt-form-layout" title="Make a ready-to-publish kiosk form layout bound to this table">🧾 Create form layout</button>
-            <a class="btn btn-secondary" id="dt-export" href="/api/data/tables/${encodeURIComponent(table.id)}/export.csv">⬇ Export CSV</a>
+            <button class="btn btn-secondary" id="dt-export">⬇ Export CSV</button>
             ${table.archived_at ? '<button class="btn btn-secondary" id="dt-restore-table">Restore table</button>' : '<button class="btn btn-secondary" id="dt-archive">Archive</button>'}
           </div>
         </div>
@@ -199,6 +199,7 @@
       root.querySelector('#dt-back').onclick = () => { this.state.current = null; this.state.tab = 'records'; this.load(); };
       root.querySelector('#dt-rename').onclick = () => this.renameTable();
       root.querySelector('#dt-form-layout').onclick = () => this.createFormLayout();
+      root.querySelector('#dt-export').onclick = () => this.exportCsv();
       const archive = root.querySelector('#dt-archive');
       if (archive) archive.onclick = () => this.archiveTable(true);
       const restore = root.querySelector('#dt-restore-table');
@@ -297,7 +298,7 @@
         ${f ? `<div class="dt-sub">Stored as <code>${esc(f.key)}</code> — this never changes, so renaming is always safe.</div>` : ''}
         <label class="dt-label">Type<select class="dt-input" id="dtf-type">${types.map((t) => `<option value="${esc(t)}" ${(f ? f.type : 'text') === t ? 'selected' : ''}>${esc(typeLabel(t))}</option>`).join('')}</select></label>
         <div id="dtf-convert"></div>
-        <label class="dt-label dtf-options" ${['select', 'multiselect'].includes(f ? f.type : 'text') ? '' : 'hidden'}>Choices (one per line)<textarea class="dt-input" id="dtf-options" rows="5">${esc(this.optionsText(f))}</textarea></label>
+        <label class="dt-label dtf-options" style="${['select', 'multiselect'].includes(f ? f.type : 'text') ? '' : 'display:none;'}">Choices (one per line)<textarea class="dt-input" id="dtf-options" rows="5">${esc(this.optionsText(f))}</textarea></label>
         <label class="dt-check-label"><input type="checkbox" id="dtf-required" ${f && f.required ? 'checked' : ''}> Required</label>
         <label class="dt-check-label"><input type="checkbox" id="dtf-unique" ${f && f.unique ? 'checked' : ''}> No duplicates (e.g. one sign-up per email)</label>
         <label class="dt-check-label"><input type="checkbox" id="dtf-pii" ${f && f.pii ? 'checked' : ''}> Personal data (masked for non-admins)</label>
@@ -313,7 +314,7 @@
       const readConfig = (type) => (['select', 'multiselect'].includes(type) ? { options: p.querySelector('#dtf-options').value.split('\n').map((s) => s.trim()).filter(Boolean) } : {});
       typeSel.onchange = async () => {
         const type = typeSel.value;
-        optsLabel.hidden = !['select', 'multiselect'].includes(type);
+        optsLabel.style.display = ['select', 'multiselect'].includes(type) ? '' : 'none';
         convertBox.innerHTML = '';
         saveBtn.disabled = false;
         if (!f || type === f.type) return;
@@ -449,6 +450,21 @@
         this.toast(`${res.deleted} record${res.deleted === 1 ? '' : 's'} deleted`);
         this.openTable(this.state.current.table.id);
       } catch (e) { this.toast(e.status === 403 ? 'Only admins can delete records' : e.message, 'err'); }
+    },
+
+    async exportCsv() {
+      const t = this.state.current.table;
+      try {
+        const res = await fetch(`/api/data/tables/${encodeURIComponent(t.id)}/export.csv`);
+        if (!res.ok) throw new Error(res.status === 403 ? 'Your role cannot export this table' : `Export failed (HTTP ${res.status})`);
+        const blob = await res.blob();
+        const name = ((res.headers.get('Content-Disposition') || '').match(/filename="([^"]+)"/) || [])[1] || `${t.slug || 'table'}.csv`;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove();
+        setTimeout(() => URL.revokeObjectURL(url), 5000);
+        this.toast(`Exported ${name}`);
+      } catch (e) { this.toast(e.message, 'err'); }
     },
 
     async createFormLayout() {
