@@ -1940,66 +1940,16 @@ const Editor = {
   snapToWidgetEdges(candidateX, candidateY, w, thresholdX, thresholdY) {
     const wW = Number(w.w) || 0;
     const wH = Number(w.h) || 0;
-    const nx = Math.max(0, Math.min(100 - wW, candidateX));
-    const ny = Math.max(0, Math.min(100 - wH, candidateY));
     const snap = this._tplSnapGrid || { enabled: true, visible: true, size: 10, snap_size: 10 };
-    if (!snap.enabled) return { nx, ny, snapped: false };
-
-    const myZ = Number(w.z) || 0;
-    const threshX = Math.max(Number(thresholdX) || 0, 3);
-    const threshY = Math.max(Number(thresholdY) || 0, 3);
-    const others = (this.currentLayout?.widgets || [])
-      .filter(other => other.id !== w.id && other.id != null && Math.abs((Number(other.z) || 0) - myZ) < 0.5)
-      .map(other => {
-        const x = Number(other.x) || 0;
-        const y = Number(other.y) || 0;
-        const width = Number(other.w) || 0;
-        const height = Number(other.h) || 0;
-        return {
-          x: [x, x + width, x + width / 2],
-          y: [y, y + height, y + height / 2],
-        };
-      });
-
-    let bestX = nx;
-    let bestY = ny;
-    let bestDistanceX = Infinity;
-    let bestDistanceY = Infinity;
-
-    for (const other of others) {
-      for (const edge of other.x) {
-        const leftDistance = Math.abs(nx - edge);
-        if (leftDistance <= threshX && leftDistance < bestDistanceX) {
-          bestDistanceX = leftDistance;
-          bestX = edge;
-        }
-        const rightDistance = Math.abs(nx + wW - edge);
-        if (rightDistance <= threshX && rightDistance < bestDistanceX) {
-          bestDistanceX = rightDistance;
-          bestX = edge - wW;
-        }
-      }
-      for (const edge of other.y) {
-        const topDistance = Math.abs(ny - edge);
-        if (topDistance <= threshY && topDistance < bestDistanceY) {
-          bestDistanceY = topDistance;
-          bestY = edge;
-        }
-        const bottomDistance = Math.abs(ny + wH - edge);
-        if (bottomDistance <= threshY && bottomDistance < bestDistanceY) {
-          bestDistanceY = bottomDistance;
-          bestY = edge - wH;
-        }
-      }
+    if (!snap.enabled || typeof window.LayoutModel === 'undefined') {
+      const nx = Math.max(0, Math.min(100 - wW, candidateX));
+      const ny = Math.max(0, Math.min(100 - wH, candidateY));
+      return { nx, ny, snapped: false };
     }
-
-    const snappedX = Number.isFinite(bestDistanceX);
-    const snappedY = Number.isFinite(bestDistanceY);
-    return {
-      nx: snappedX ? Math.max(0, Math.min(100 - wW, bestX)) : nx,
-      ny: snappedY ? Math.max(0, Math.min(100 - wH, bestY)) : ny,
-      snapped: snappedX || snappedY,
-    };
+    const myZ = Number(w.z) || 0;
+    const others = (this.currentLayout?.widgets || []).filter(other => other.id !== w.id && other.id != null && Math.abs((Number(other.z) || 0) - myZ) < 0.5);
+    const result = window.LayoutModel.snapPosition(candidateX, candidateY, wW, wH, others, thresholdX, thresholdY);
+    return { nx: result.x, ny: result.y, snapped: result.snapped, snappedX: result.snappedX, snappedY: result.snappedY };
   },
 
   bindLayoutWidgetNodes() {
@@ -2127,13 +2077,8 @@ const Editor = {
             const threshY = (snap.snap_size / s.rect.height) * 100;
             // Snap to widget edges first (higher priority), then snap to grid
             const edgeSnap = this.snapToWidgetEdges(nx, ny, w, threshX, threshY);
-            if (edgeSnap.snapped) {
-              nx = edgeSnap.nx;
-              ny = edgeSnap.ny;
-            } else {
-              nx = this.snapToGrid(nx, gridCellX, threshX);
-              ny = this.snapToGrid(ny, gridCellY, threshY);
-            }
+            nx = edgeSnap.snappedX ? edgeSnap.nx : this.snapToGrid(nx, gridCellX, threshX);
+            ny = edgeSnap.snappedY ? edgeSnap.ny : this.snapToGrid(ny, gridCellY, threshY);
           }
           w.x = nx;
           w.y = ny;

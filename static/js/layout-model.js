@@ -118,7 +118,58 @@
     });
   }
 
-  const api = { CLOCK_FORMATS, clockFormat, usesFractions, normalizeWidget, normalizeLayout, textOf, formatClock, prepareImport };
+  /** Clamp a widget so it stays fully on the 0–100 canvas. */
+  function clampPosition(x, y, w, h) {
+    const width = Number(w) || 0, height = Number(h) || 0;
+    return {
+      x: Math.max(0, Math.min(100 - width, Number(x) || 0)),
+      y: Math.max(0, Math.min(100 - height, Number(y) || 0)),
+    };
+  }
+
+  /**
+   * Snap a proposed position to other widgets' edges/centers and to the canvas sides (0 and 100).
+   * thresholds are in percent of the canvas (from the snap-size in pixels); there is no extra floor —
+   * a 3 % floor used to glue widgets that already share an edge, so they could not be dragged to the sides.
+   */
+  function snapPosition(candidateX, candidateY, w, h, others, thresholdX, thresholdY) {
+    const width = Number(w) || 0, height = Number(h) || 0;
+    const clamped = clampPosition(candidateX, candidateY, width, height);
+    let nx = clamped.x, ny = clamped.y;
+    const threshX = Math.max(0, Number(thresholdX) || 0);
+    const threshY = Math.max(0, Number(thresholdY) || 0);
+    const xTargets = [0, 100];
+    const yTargets = [0, 100];
+    for (const other of others || []) {
+      const ox = Number(other.x) || 0, oy = Number(other.y) || 0;
+      const ow = Number(other.w) || 0, oh = Number(other.h) || 0;
+      xTargets.push(ox, ox + ow, ox + ow / 2);
+      yTargets.push(oy, oy + oh, oy + oh / 2);
+    }
+    let bestX = nx, bestY = ny, bestDistanceX = Infinity, bestDistanceY = Infinity;
+    if (threshX > 0) {
+      for (const edge of xTargets) {
+        const left = Math.abs(nx - edge);
+        if (left <= threshX && left < bestDistanceX) { bestDistanceX = left; bestX = edge; }
+        const right = Math.abs(nx + width - edge);
+        if (right <= threshX && right < bestDistanceX) { bestDistanceX = right; bestX = edge - width; }
+      }
+    }
+    if (threshY > 0) {
+      for (const edge of yTargets) {
+        const top = Math.abs(ny - edge);
+        if (top <= threshY && top < bestDistanceY) { bestDistanceY = top; bestY = edge; }
+        const bottom = Math.abs(ny + height - edge);
+        if (bottom <= threshY && bottom < bestDistanceY) { bestDistanceY = bottom; bestY = edge - height; }
+      }
+    }
+    const snappedX = Number.isFinite(bestDistanceX) && bestDistanceX !== Infinity;
+    const snappedY = Number.isFinite(bestDistanceY) && bestDistanceY !== Infinity;
+    const out = clampPosition(snappedX ? bestX : nx, snappedY ? bestY : ny, width, height);
+    return { x: out.x, y: out.y, snappedX, snappedY, snapped: snappedX || snappedY };
+  }
+
+  const api = { CLOCK_FORMATS, clockFormat, usesFractions, normalizeWidget, normalizeLayout, textOf, formatClock, prepareImport, clampPosition, snapPosition };
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.LayoutModel = api;
 })(typeof window !== 'undefined' ? window : globalThis);

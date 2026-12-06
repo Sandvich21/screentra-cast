@@ -81,4 +81,37 @@ for (const [type, [x, y, w, h]] of publishedRc.concat([['weather', [0.63, 0.83, 
   M.normalizeWidget(widget);
   assert.deepStrictEqual([widget.x, widget.y, widget.w, widget.h].map(v => Math.round(v * 1e4) / 1e4), expected, type);
 }
+
+// Horizontal snap must not glue widgets that share an edge: a 3% floor used to snap x=1 back to 3
+// when a neighbour sat at x=3, so you could not drag to the canvas sides.
+// Mid-canvas: a neighbour at x=40 must not glue a widget at x=38 when the threshold is 1%
+// (the old 3% floor would pull it back, which is why widgets aligned at x=3 could not reach x=0).
+const neighbour = { x: 40, y: 3, w: 20, h: 14 };
+const unstuck = M.snapPosition(38, 3, 20, 14, [neighbour], 1, 1);
+assert.strictEqual(unstuck.x, 38);
+assert.strictEqual(unstuck.snappedX, false);
+const stuckWithOldFloor = M.snapPosition(38, 3, 20, 14, [neighbour], 3, 3);
+assert.strictEqual(stuckWithOldFloor.x, 40, 'a 3% threshold is what used to lock the widget');
+
+// Canvas sides are snap targets, and the clamp lets a widget sit flush at x=0 and x+w=100.
+const toLeft = M.snapPosition(0.4, 10, 20, 15, [], 1, 1);
+assert.strictEqual(toLeft.x, 0);
+assert.strictEqual(toLeft.snappedX, true);
+const toRight = M.snapPosition(79.6, 10, 20, 15, [], 1, 1);
+assert.strictEqual(toRight.x, 80);
+assert.strictEqual(toRight.snappedX, true);
+assert.deepStrictEqual(M.clampPosition(-4, 10, 20, 15), { x: 0, y: 10 });
+assert.deepStrictEqual(M.clampPosition(90, 10, 20, 15), { x: 80, y: 10 });
+assert.deepStrictEqual(M.clampPosition(10, -2, 20, 15), { x: 10, y: 0 });
+assert.deepStrictEqual(M.clampPosition(10, 90, 20, 15), { x: 10, y: 85 });
+
+// Group drag: the same clamp used for a group's bounding box must allow x=0 and x+w=100.
+const group = [{ x: 3, y: 3, w: 20, h: 10 }, { x: 52, y: 22, w: 45, h: 70 }];
+const minX = Math.min(...group.map(g => g.x)), maxX = Math.max(...group.map(g => g.x + g.w));
+const leftDx = Math.max(-minX, Math.min(100 - maxX, -20));
+assert.strictEqual(minX + leftDx, 0);
+const rightDx = Math.max(-minX, Math.min(100 - maxX, 50));
+assert.strictEqual(maxX + rightDx, 100);
+
 console.log('layout-model: ok');
+
