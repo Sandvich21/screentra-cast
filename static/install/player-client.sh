@@ -266,7 +266,7 @@ is_ssh_session() {
 INTERVAL="${RIPLEY_HEARTBEAT_INTERVAL:-30}"
 ROLE="${RIPLEY_CLIENT_ROLE:-player}"
 CLIENT_NAME="${RIPLEY_CLIENT_NAME:-$(hostname)}"
-VERSION="${RIPLEY_CLIENT_VERSION:-0.1.0}"
+VERSION="${RIPLEY_CLIENT_VERSION:-0.1.13}"
 CLIENT_VERSION="$VERSION"
 SOURCE_TARBALL_DIR="${RIPLEY_CLIENT_SOURCE_DIR:-/home/ripley/screentra-client-client}"
 # Short git hash or "dev" if .git is missing. Used in no-layout.html footer.
@@ -278,8 +278,8 @@ mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$SYSTEMD_USER_DIR"
 # default. This prevents '13 (trixie)' or '0.1.0; rm -rf /' from
 # corrupting the unit file's ExecStart line.
 if printf '%s' "$VERSION" | grep -qE '[^A-Za-z0-9._-]'; then
-    echo "WARN: VERSION value '$VERSION' contains unsafe characters; defaulting to 0.1.0"
-    VERSION="0.1.0"
+    echo "WARN: VERSION value '$VERSION' contains unsafe characters; defaulting to 0.1.13"
+    VERSION="0.1.13"
 fi
 printf "%s\n" "$VERSION" > "$INSTALL_DIR/VERSION"
 if [ -z "$SERVER_URL" ] && [ -f "$INSTALL_DIR/server" ]; then
@@ -445,6 +445,7 @@ install_screentra_cast_service() {
 Description=Screentra Cast Kiosk Display %i
 After=network-online.target
 Wants=network-online.target
+StartLimitIntervalSec=0
 
 [Service]
 Type=simple
@@ -463,10 +464,13 @@ RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
 ExecStart=/usr/local/bin/screentra-kiosk.sh
 Restart=always
 RestartSec=5
+# RestartSteps and RestartMaxDelaySec require systemd 254 or newer.
+RestartSteps=6
+RestartMaxDelaySec=300
 # Actor-triggered kiosk refreshes terminate this wrapper with SIGTERM. Treat
 # that controlled handoff as a successful stop rather than a crash.
 SuccessExitStatus=143 SIGTERM
-Environment=HOME=/home/board
+Environment=HOME=__SCREENTRA_BOARD_HOME__
 # The launcher selects the GLES2 workaround only for AMD amdgpu hardware.
 # Other devices use wlroots' default renderer unless explicitly overridden.
 Environment=SCREENTRA_DISPLAY_INDEX=%i
@@ -476,16 +480,79 @@ Environment=SCREENTRA_RENDERER_URL=http://127.0.0.1:3900/
 # server player so physical displays use the same fonts and sizing as Preview.
 # RTSP layouts remain on the local cached renderer path.
 Environment=SCREENTRA_LIVE_PLAYER_REDIRECT=1
-Environment=SCREENTRA_BOARD_USER=board
+Environment=SCREENTRA_BOARD_USER=__SCREENTRA_BOARD_USER__
 
 [Install]
 WantedBy=multi-user.target
 EOF_UNIT
+    local board_user="${SCREENTRA_BOARD_USER:-board}"
+    if [[ ! "$board_user" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
+        echo "ERROR: invalid SCREENTRA_BOARD_USER for kiosk unit: $board_user" >&2
+        return 1
+    fi
+    local board_home="$PLAYER_HOME"
+    if [[ ! "$board_home" =~ ^[A-Za-z0-9_./-]+$ ]]; then
+        echo "ERROR: invalid PLAYER_HOME for kiosk unit: $board_home" >&2
+        return 1
+    fi
+    run_privileged sed -i -e "s|__SCREENTRA_BOARD_HOME__|$board_home|g" -e "s|__SCREENTRA_BOARD_USER__|$board_user|g" "$unit_src"
+    if run_privileged grep -q '__SCREENTRA_BOARD_' "$unit_src"; then
+        echo "ERROR: kiosk unit contains unresolved board placeholders" >&2
+        return 1
+    fi
     # Copy kiosk script from install dir (bundled by build-installer.py as static file)
     run_privileged install -m 0755 "$INSTALL_DIR/screentra-kiosk.sh" /usr/local/bin/screentra-kiosk.sh
+    # Rotate by size, not by day: `size` rotates as soon as a log passes 50M whenever logrotate runs, and the hourly
+    # timer below makes that check happen every hour (the distro's logrotate timer only runs daily). copytruncate
+    # because the kiosk children keep the file open through >> redirects; `create` is ignored with copytruncate, so
+    # it is not listed (the log keeps its 0640 root mode).
+    run_privileged tee /etc/logrotate.d/screentra-cast-kiosk >/dev/null <<'EOF_LOGROTATE'
+/var/log/screentra-cast/*.log {
+    size 50M
+    rotate 7
+    maxage 14
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+}
+EOF_LOGROTATE
+    run_privileged chmod 0644 /etc/logrotate.d/screentra-cast-kiosk
+    local logrotate_bin
+    logrotate_bin="$(command -v logrotate 2>/dev/null || true)"
+    if [ -n "$logrotate_bin" ]; then
+        run_privileged tee /etc/systemd/system/screentra-cast-logrotate.service >/dev/null <<EOF_LOGROTATE_SERVICE
+[Unit]
+Description=Rotate Screentra Cast kiosk logs by size
+
+[Service]
+Type=oneshot
+ExecStart=$logrotate_bin /etc/logrotate.d/screentra-cast-kiosk
+EOF_LOGROTATE_SERVICE
+        run_privileged tee /etc/systemd/system/screentra-cast-logrotate.timer >/dev/null <<'EOF_LOGROTATE_TIMER'
+[Unit]
+Description=Hourly size check for Screentra Cast kiosk logs
+
+[Timer]
+OnCalendar=hourly
+RandomizedDelaySec=300
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF_LOGROTATE_TIMER
+        run_privileged chmod 0644 /etc/systemd/system/screentra-cast-logrotate.service /etc/systemd/system/screentra-cast-logrotate.timer
+    else
+        echo "WARNING: logrotate is not installed; /var/log/screentra-cast/kiosk.log will not be rotated."
+    fi
     # Install and enable the systemd unit
     run_privileged install -m 0644 "$unit_src" /etc/systemd/system/screentra-cast-kiosk@.service
     run_privileged systemctl daemon-reload
+    if [ -n "$logrotate_bin" ]; then
+        run_privileged systemctl enable --now screentra-cast-logrotate.timer >/dev/null 2>&1 \
+            || echo "WARNING: could not enable screentra-cast-logrotate.timer; kiosk.log rotation falls back to the distro's daily logrotate."
+    fi
     if ! run_privileged systemctl enable --now screentra-cast-kiosk@0.service; then
         echo "WARNING: could not start screentra-cast-kiosk@0.service from this session; it remains enabled for the next physical seat login."
     fi
@@ -3083,7 +3150,7 @@ def main():
     ap.add_argument('--client-id', default=os.environ.get('RIPLEY_CLIENT_ID'))
     ap.add_argument('--name', default=os.environ.get('RIPLEY_CLIENT_NAME'))
     ap.add_argument('--role', default=os.environ.get('RIPLEY_CLIENT_ROLE', 'player'))
-    ap.add_argument('--version', default=os.environ.get('RIPLEY_CLIENT_VERSION', '0.1.0'))
+    ap.add_argument('--version', default=os.environ.get('RIPLEY_CLIENT_VERSION', '0.1.13'))  # release default: 0.1.13
     ap.add_argument('--active-layout-id', default=os.environ.get('RIPLEY_ACTIVE_LAYOUT_ID'))
     ap.add_argument('--cache-dir', default=os.environ.get('RIPLEY_CLIENT_CACHE_DIR', os.path.expanduser('~/.local/share/screentra-client/cache')))
     ap.add_argument('--max-displays', type=int, default=int(os.environ.get('RIPLEY_MAX_DISPLAYS', '4')))
@@ -4536,6 +4603,15 @@ def _bound_text(value: str | None, maximum: int) -> str:
     return encoded[:maximum].decode('utf-8', errors='ignore')
 
 
+def _geometry_is_fraction(x, y, w, h) -> bool:
+    """Fractions iff all values are finite and in [0,1]; 1 is included and negative, missing or >1 means percent.
+
+    A 1%×1% top-left widget is indistinguishable from a full-canvas fraction (accepted because editor minimum size
+    exceeds 1%); all-zero is fractional, though callers keep their positive-size rescale guard.
+    """
+    return all(math.isfinite(value) and 0 <= value <= 1 for value in (x, y, w, h))
+
+
 def _read_bounded_path(path: Path, maximum: int) -> str:
     with path.open('rb') as handle:
         return handle.read(maximum).decode('utf-8', errors='replace')
@@ -5363,7 +5439,8 @@ def _ram_usage() -> dict:
         return {'error': _bound_text(str(e), MAX_ERROR_BYTES)}
 
 def _gpu_usage() -> dict:
-    helper = Path.home() / '.local/share/screentra-client/ripley-gpu-health.py'
+    helper_dir = Path.home() / '.local/share/screentra-client'
+    helper = next((p for p in (helper_dir / 'screentra-gpu-health.py', helper_dir / 'ripley-gpu-health.py') if p.exists()), helper_dir / 'screentra-gpu-health.py')
     if helper.exists():
         try:
             r = _sp.run([sys.executable, str(helper)], stdout=_sp.PIPE, stderr=_sp.PIPE, text=True, timeout=4, check=False)
@@ -5725,9 +5802,8 @@ function cachedAssetUrl(u){const value=String(u||'');return value.startsWith('/u
 function isYouTubeUrl(u){return /(?:youtube\.com|youtu\.be)/i.test(String(u||''));}
 function youtubeId(u){const s=String(u||'');let m=s.match(/[?&]v=([^&]+)/); if(m) return m[1]; m=s.match(/youtu\.be\/([^?&/]+)/); if(m) return m[1]; m=s.match(/youtube\.com\/(?:embed|shorts)\/([^?&/]+)/); return m?m[1]:'';}
 function youtubeEmbedUrl(u,p){const id=youtubeId(u); const params=new URLSearchParams({autoplay:'1',mute:(p.mute||p.muted)?'1':'0',loop:'1',playsinline:'1',rel:'0'}); if(id) params.set('playlist',id); return id ? ('https://www.youtube.com/embed/'+encodeURIComponent(id)+'?'+params.toString()) : String(u||'');}
-function cachedLayoutPercent(value){value=Number(value)||0;return Math.abs(value)>1?value/100:value;}
 function cachedOpacity(value){const n=Number(value);return (Number.isFinite(n)?Math.max(0,Math.min(100,n))/100:1);}
-function styleFor(w){const rx=Number(w.x)||0,ry=Number(w.y)||0,rw=Number(w.w??w.width)||0.1,rh=Number(w.h??w.height)||0.1,percentMode=[rx,ry,rw,rh].some(v=>Math.abs(v)>1),x=percentMode?rx/100:rx,y=percentMode?ry/100:ry,ww=percentMode?rw/100:rw,hh=percentMode?rh/100:rh,z=Number(w.z)||1;return `left:${x*100}%;top:${y*100}%;width:${ww*100}%;height:${hh*100}%;z-index:${z};`;}
+function styleFor(w){const rx=Number(w.x)||0,ry=Number(w.y)||0,rw=Number(w.w??w.width)||0.1,rh=Number(w.h??w.height)||0.1,/* shared geometry rule: fractions iff all finite values are in [0,1] */percentMode=![rx,ry,rw,rh].every(v=>Number.isFinite(v)&&v>=0&&v<=1),x=percentMode?rx/100:rx,y=percentMode?ry/100:ry,ww=percentMode?rw/100:rw,hh=percentMode?rh/100:rh,z=Number(w.z)||1;return `left:${x*100}%;top:${y*100}%;width:${ww*100}%;height:${hh*100}%;z-index:${z};`;}
 function wmoIcon(code){const m={'0':'☀️','1':'🌤️','2':'⛅','3':'☁️','45':'🌫️','48':'🌫️','51':'🌦️','53':'🌦️','55':'🌦️','61':'🌧️','63':'🌧️','65':'🌧️','71':'❄️','73':'❄️','75':'❄️','80':'🌦️','81':'🌧️','82':'🌧️','95':'⛈️','96':'⛈️','99':'⛈️'};return m[String(code)]||'🌤️';}
 function wmoIconHtml(code,p,staticOnly=false){const key=String(code),custom=p&&p.custom_icons&&p.custom_icons[key];if(custom)return `<img src="${esc(custom)}" style="width:100%;height:100%;object-fit:contain;">`;const slugs={'0':'clear-day','1':'mostly-clear-day','2':'partly-cloudy-day','3':'overcast-day','45':'fog-day','48':'overcast-day-fog','51':'drizzle','53':'drizzle','55':'extreme-drizzle','61':'rain','63':'rain','65':'extreme-rain','71':'snow','73':'snow','75':'extreme-snow','80':'partly-cloudy-day-rain','81':'overcast-day-rain','82':'extreme-day-rain','95':'thunderstorms-day','96':'thunderstorms-day-hail','99':'extreme-thunderstorms-day','0_night':'clear-night','1_night':'mostly-clear-night','2_night':'partly-cloudy-night','3_night':'overcast-night','45_night':'fog-night','48_night':'overcast-night-fog','80_night':'partly-cloudy-night-rain','81_night':'overcast-night-rain','82_night':'extreme-night-rain','95_night':'thunderstorms-night','96_night':'thunderstorms-night-hail','99_night':'extreme-thunderstorms-night-hail'},slug=slugs[key]||'partly-cloudy-day',prefix=staticOnly?'/assets/weather/meteocons/fill-static/':'/assets/weather/meteocons/fill/';return `<img class="ripley-weather-icon" src="${prefix}${slug}.svg?v=20261030100000-weather-animation-budget" alt="Weather" loading="eager" decoding="async" style="display:block;width:100%;height:100%;object-fit:contain;">`;}
 function weatherAlertMarkup(slug,label){return '<img class="ripley-weather-alert-icon" src="/assets/weather/meteocons/fill-static/'+slug+'.svg" alt="'+esc(label)+'" loading="eager" decoding="async" style="display:block;width:100%;height:100%;object-fit:contain;">';}
@@ -11311,6 +11387,8 @@ CONFIG_JSON="$CLIENT_DIR/config.json"
 SWAY_CONFIG_DIR="/run/screentra-cast/sway"
 
 install -d -o root -g root -m 0755 /var/log/screentra-cast
+touch "$LOG"
+chmod 0640 "$LOG"
 install -d -o root -g root -m 0755 /run/screentra-cast
 log() { echo "[$(date)] $*" >> "$LOG"; }
 log "screentra-kiosk.sh starting (PID=$$)"
@@ -11403,8 +11481,8 @@ for attempt in $(seq 1 20); do
     fi
 done
 if [ -z "$DISPLAY_SPEC" ]; then
-    log "ERROR: no active display mapping; refusing to start an empty compositor"
-    exit 1
+    log "ERROR: no active display mapping; refusing to start an empty compositor (exit 75; systemd will retry with backoff)"
+    exit 75
 fi
 log "Active displays: $(printf '%s' "$DISPLAY_SPEC" | tr '\n' ' ')"
 
@@ -11427,8 +11505,14 @@ fi
 {
     printf 'seat * {\n    hide_cursor 3000\n}\n'
     printf 'output * {\n    transform %s\n}\n' "$SWAY_TRANSFORM"
+    TOUCH_MAPPED=0
     while IFS='|' read -r idx connector port; do
         [ -n "$idx" ] || continue
+        if [ "$TOUCH_MAPPED" -eq 0 ]; then
+            # type:touch includes the SiS HID Touch Controller 1111:2073.
+            printf 'input type:touch map_to_output %s\n' "$connector"
+            TOUCH_MAPPED=1
+        fi
         printf 'for_window [app_id="screentra-cast-display-%s"] move container to output %s\n' "$idx" "$connector"
         printf 'for_window [title="^Screentra Cast Display %s"] move container to output %s\n' "$idx" "$connector"
         printf 'for_window [app_id="screentra-cast-display-%s"] fullscreen enable\n' "$idx"
@@ -11528,9 +11612,9 @@ log "Starting sway..."
 sudo -u "$BOARD_USER" env \
     HOME="$BOARD_HOME" PATH="$PATH" XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" \
     env -u WAYLAND_DISPLAY \
-    WLR_BACKENDS="${WLR_BACKENDS:-drm}" \
+    WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}" \
     "${SWAY_RENDERER_ENV[@]}" \
-    sway -d -c "$SWAY_CONFIG_DIR/config" \
+    sway -c "$SWAY_CONFIG_DIR/config" \
     >> "$LOG" 2>&1 &
 SWAY_PID=$!
 log "Sway PID=$SWAY_PID"
@@ -11632,7 +11716,7 @@ while IFS='|' read -r idx connector port; do
         --ozone-platform=wayland --hide-cursor --ash-hide-cursor \
         --app="$BROWSER_URL" --kiosk --start-fullscreen \
         --no-first-run --disable-infobars --disable-session-crashed-bubble \
-        --enable-logging=stderr --v=0 --disable-features=TranslateUI \
+        --enable-logging=stderr --log-level=1 --v=0 --disable-features=TranslateUI \
         --autoplay-policy=no-user-gesture-required --check-for-update-interval=31536000 \
         --disable-dev-shm-usage --disable-crash-reporter --disable-breakpad \
         --user-data-dir="$CHROMIUM_USER_DATA" \
