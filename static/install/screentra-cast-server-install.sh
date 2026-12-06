@@ -537,6 +537,12 @@ ExecStart=/home/board/server/screentra-cast-server
 WorkingDirectory=/home/board/server
 Restart=on-failure
 RestartSec=5s
+# In-app updates restart the server by exiting with status 75 after the new binary is in place (the unit is hardened
+# with NoNewPrivileges, so the server cannot run `sudo systemctl restart`).  Restart on that status whatever
+# Restart= says, and do not report it as a failure.  Servers installed before 0.1.13-rc.3 (Restart=on-failure
+# without these two lines) restart on it too, because it is a non-zero exit.
+RestartForceExitStatus=75
+SuccessExitStatus=75
 StandardOutput=journal
 StandardError=journal
 NoNewPrivileges=yes

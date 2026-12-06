@@ -1216,6 +1216,18 @@ async fn systemctl_action_real(action: &str, service: &str, kind: &str) -> Resul
         log::warn!("refusing systemctl action for unapproved service target: kind={kind}");
         return Err("service action denied".to_string());
     }
+    if action == "restart" && kind != "user" {
+        // The hardened unit cannot sudo; this exits for systemd to restart when it is the supervised main process.
+        let service = service.to_string();
+        let kind = kind.to_string();
+        return tokio::task::spawn_blocking(move || crate::version::restart_service(&service, &kind))
+            .await
+            .map_err(|_| "service action failed".to_string())?
+            .map_err(|error| {
+                eprintln!("systemctl action failed: {error}");
+                "service action failed".to_string()
+            });
+    }
     let mut cmd = if kind == "user" {
         let mut c = Command::new("systemctl");
         c.arg("--user");

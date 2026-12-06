@@ -411,6 +411,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import ssl
 import subprocess
 import tempfile
@@ -488,7 +489,13 @@ def main() -> int:
     current = bounded_read_text(digest_file, 128, 'ascii').strip() if digest_file.is_file() else ''
     if current and (len(current) != 64 or any(c not in '0123456789abcdef' for c in current.lower())):
         current = ''
-    check_url = server + '/api/clients/' + urllib.parse.quote(client_id, safe='') + '/update-check?current_sha256=' + urllib.parse.quote(current, safe='')
+    # The installed release (0.1.13-rc.3, from the VERSION file this installer stamped) lets the server compare full
+    # SemVer and refuse to walk a newer client back to an older installer.
+    version_file = install_dir / 'VERSION'
+    current_version = bounded_read_text(version_file, 128, 'ascii').strip() if version_file.is_file() else ''
+    if not re.fullmatch(r'[A-Za-z0-9._+-]{1,64}', current_version):
+        current_version = ''
+    check_url = server + '/api/clients/' + urllib.parse.quote(client_id, safe='') + '/update-check?current_sha256=' + urllib.parse.quote(current, safe='') + (('&current_version=' + urllib.parse.quote(current_version, safe='')) if current_version else '')
     context = ssl.create_default_context(cafile=str(ca_file))
     headers = {'X-SCREENTRA-CLIENT-TOKEN': token, 'Accept': 'application/json'}
     request = urllib.request.Request(check_url, headers=headers)

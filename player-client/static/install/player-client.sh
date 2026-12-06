@@ -266,7 +266,7 @@ is_ssh_session() {
 INTERVAL="${RIPLEY_HEARTBEAT_INTERVAL:-30}"
 ROLE="${RIPLEY_CLIENT_ROLE:-player}"
 CLIENT_NAME="${RIPLEY_CLIENT_NAME:-$(hostname)}"
-VERSION="${RIPLEY_CLIENT_VERSION:-0.1.13}"
+VERSION="${RIPLEY_CLIENT_VERSION:-0.1.13-rc.3}"
 CLIENT_VERSION="$VERSION"
 SOURCE_TARBALL_DIR="${RIPLEY_CLIENT_SOURCE_DIR:-/home/ripley/screentra-client-client}"
 # Short git hash or "dev" if .git is missing. Used in no-layout.html footer.
@@ -278,8 +278,8 @@ mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$SYSTEMD_USER_DIR"
 # default. This prevents '13 (trixie)' or '0.1.0; rm -rf /' from
 # corrupting the unit file's ExecStart line.
 if printf '%s' "$VERSION" | grep -qE '[^A-Za-z0-9._-]'; then
-    echo "WARN: VERSION value '$VERSION' contains unsafe characters; defaulting to 0.1.13"
-    VERSION="0.1.13"
+    echo "WARN: VERSION value '$VERSION' contains unsafe characters; defaulting to 0.1.13-rc.3"
+    VERSION="0.1.13-rc.3"
 fi
 printf "%s\n" "$VERSION" > "$INSTALL_DIR/VERSION"
 if [ -z "$SERVER_URL" ] && [ -f "$INSTALL_DIR/server" ]; then
@@ -596,6 +596,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import ssl
 import subprocess
 import tempfile
@@ -673,7 +674,13 @@ def main() -> int:
     current = bounded_read_text(digest_file, 128, 'ascii').strip() if digest_file.is_file() else ''
     if current and (len(current) != 64 or any(c not in '0123456789abcdef' for c in current.lower())):
         current = ''
-    check_url = server + '/api/clients/' + urllib.parse.quote(client_id, safe='') + '/update-check?current_sha256=' + urllib.parse.quote(current, safe='')
+    # The installed release (0.1.13-rc.3, from the VERSION file this installer stamped) lets the server compare full
+    # SemVer and refuse to walk a newer client back to an older installer.
+    version_file = install_dir / 'VERSION'
+    current_version = bounded_read_text(version_file, 128, 'ascii').strip() if version_file.is_file() else ''
+    if not re.fullmatch(r'[A-Za-z0-9._+-]{1,64}', current_version):
+        current_version = ''
+    check_url = server + '/api/clients/' + urllib.parse.quote(client_id, safe='') + '/update-check?current_sha256=' + urllib.parse.quote(current, safe='') + (('&current_version=' + urllib.parse.quote(current_version, safe='')) if current_version else '')
     context = ssl.create_default_context(cafile=str(ca_file))
     headers = {'X-SCREENTRA-CLIENT-TOKEN': token, 'Accept': 'application/json'}
     request = urllib.request.Request(check_url, headers=headers)
@@ -3150,7 +3157,7 @@ def main():
     ap.add_argument('--client-id', default=os.environ.get('RIPLEY_CLIENT_ID'))
     ap.add_argument('--name', default=os.environ.get('RIPLEY_CLIENT_NAME'))
     ap.add_argument('--role', default=os.environ.get('RIPLEY_CLIENT_ROLE', 'player'))
-    ap.add_argument('--version', default=os.environ.get('RIPLEY_CLIENT_VERSION', '0.1.13'))  # release default: 0.1.13
+    ap.add_argument('--version', default=os.environ.get('RIPLEY_CLIENT_VERSION', '0.1.13-rc.3'))  # release default: 0.1.13-rc.3
     ap.add_argument('--active-layout-id', default=os.environ.get('RIPLEY_ACTIVE_LAYOUT_ID'))
     ap.add_argument('--cache-dir', default=os.environ.get('RIPLEY_CLIENT_CACHE_DIR', os.path.expanduser('~/.local/share/screentra-client/cache')))
     ap.add_argument('--max-displays', type=int, default=int(os.environ.get('RIPLEY_MAX_DISPLAYS', '4')))
