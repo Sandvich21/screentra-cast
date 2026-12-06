@@ -114,6 +114,13 @@ fn is_display_state_path(path: &str) -> bool {
 
 /// Method+path prefixes that are always open even though the prefix overlaps
 /// with the gated namespace (e.g. config fetches by enrolled players).
+fn is_esign_kiosk_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/esign/kiosk/") else {
+        return false;
+    };
+    !rest.is_empty() && rest.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
 fn is_open_path(path: &str, method: &str) -> bool {
     // The static fallback serves the login page, player pages, stylesheets,
     // scripts, and bundled assets before a session exists. Keep API, client,
@@ -146,6 +153,12 @@ fn is_open_path(path: &str, method: &str) -> bool {
         return true;
     }
 
+    // E-sign kiosk routes: no admin session. Each handler requires the kiosk
+    // key (X-Esign-Kiosk) and, for anything that reads or signs documents, a
+    // signer session created by employee code + PIN.
+    if is_esign_kiosk_path(path) && (method == "GET" || method == "POST") {
+        return true;
+    }
     if method == "POST" && is_client_resource_path(path, &["enroll"]) {
         return true;
     }
@@ -353,6 +366,21 @@ fn required_capability(path: &str, method: &str) -> &'static str {
         && method == "POST"
     {
         return "publish_layout";
+    }
+    if path == "/api/esign" || path.starts_with("/api/esign/") {
+        // Kiosk routes are open (see is_open_path); everything else is the admin console.
+        if path == "/api/esign/export.csv" {
+            return "esign_export";
+        }
+        if path == "/api/esign/verify" {
+            return "esign_view";
+        }
+        if matches!(path, "/api/esign/identify" | "/api/esign/logout" | "/api/esign/compute")
+            || (path.starts_with("/api/esign/documents") && method == "POST")
+        {
+            return "esign_sign";
+        }
+        return if is_unsafe_method(method) { "esign_manage" } else { "esign_view" };
     }
     if path == "/api/data" || path.starts_with("/api/data/") {
         if path.ends_with("/export.csv") {
@@ -729,6 +757,29 @@ mod authorization_tests {
         assert!(!is_open_path("/api/traffic/map.png", "POST"));
         assert!(!is_open_path("/api/traffic/map.png", "PUT"));
         assert!(!is_open_path("/api/traffic/map.png", "DELETE"));
+    }
+
+    #[test]
+    fn esign_routes_are_admin_only_except_the_kiosk() {
+        assert!(is_open_path("/api/esign/kiosk/config", "GET"));
+        assert!(is_open_path("/api/esign/kiosk/identify", "POST"));
+        assert!(is_open_path("/api/esign/kiosk/documents/abc/revisions", "POST"));
+        assert!(!is_open_path("/api/esign/kiosk/documents", "DELETE"));
+        assert!(!is_open_path("/api/esign/kiosk/", "GET"));
+        assert!(!is_open_path("/api/esign/kiosk/../signers", "GET"));
+        assert!(!is_open_path("/api/esign/signers", "GET"));
+        assert!(!is_open_path("/api/esign/documents", "POST"));
+        assert_eq!(required_capability("/api/esign/signers", "GET"), "esign_view");
+        assert_eq!(required_capability("/api/esign/signers", "POST"), "esign_manage");
+        assert_eq!(required_capability("/api/esign/kiosks/k1", "DELETE"), "esign_manage");
+        assert_eq!(required_capability("/api/esign/documents", "POST"), "esign_sign");
+        assert_eq!(required_capability("/api/esign/documents/d1/revisions", "POST"), "esign_sign");
+        assert_eq!(required_capability("/api/esign/export.csv", "GET"), "esign_export");
+        assert_eq!(required_capability("/api/esign/verify", "POST"), "esign_view");
+        assert!(role_has_capability("admin", "esign_manage"));
+        assert!(!role_has_capability("layout-manager", "esign_view"));
+        assert!(!role_has_capability("operator", "esign_sign"));
+        assert!(!role_has_capability("viewer", "esign_view"));
     }
 
     #[test]

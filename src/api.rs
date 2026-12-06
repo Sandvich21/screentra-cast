@@ -1842,6 +1842,8 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/screenshots",
             get(crate::screenshot::list_screenshots),
         )
+        // E-sign forms add-on: its own namespace, tables and UI (src/esign).
+        .merge(crate::esign::router())
         .layer(axum::middleware::from_fn_with_state(
             rate_limit_state,
             crate::api::rate_limit_files_layer,

@@ -3163,6 +3163,7 @@ pub async fn apply_initial_schema() -> Result<(), String> {
         ("0007_client_heartbeat_cpu_temp", CLIENT_HEARTBEAT_CPU_TEMP_MIGRATION),
         ("0008_client_display_blacklist", CLIENT_DISPLAY_BLACKLIST_MIGRATION),
         ("0009_interactive_data", INTERACTIVE_DATA_MIGRATION),
+        ("0010_esign", crate::esign::POSTGRES_MIGRATION),
     ] {
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])

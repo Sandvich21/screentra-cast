@@ -8,6 +8,7 @@ mod auth;
 mod backup_api;
 mod db;
 mod display;
+mod esign;
 mod discovery;
 mod fonts;
 mod layout_normalize;
@@ -868,7 +869,7 @@ async fn main() {
         };
         tokio::spawn(async move {
             log::info!("Secondary HTTP server starting on :3005");
-            if let Err(error) = axum::serve(listener_3005, router_3005).await {
+            if let Err(error) = axum::serve(listener_3005, router_3005.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
                 log::error!("Secondary HTTP server stopped: {error}");
             }
         });
@@ -876,7 +877,7 @@ async fn main() {
         tokio::spawn(async move {
             log::info!("Secondary HTTPS server starting on :3005");
             if let Err(error) = axum_server::bind_rustls(addr_3005, rustls_config_3005)
-                .serve(router_3005.into_make_service())
+                .serve(router_3005.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await
             {
                 log::error!("Secondary HTTPS server stopped: {error}");
@@ -897,7 +898,7 @@ async fn main() {
                 return;
             }
         };
-        if let Err(error) = axum::serve(listener, app_router).await {
+        if let Err(error) = axum::serve(listener, app_router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
             eprintln!("FATAL: HTTP server stopped: {error}");
         }
     } else {
@@ -912,7 +913,7 @@ async fn main() {
             tls_mode
         );
         if let Err(error) = axum_server::bind_rustls(addr, rustls_config)
-            .serve(app_router.clone().into_make_service())
+            .serve(app_router.clone().into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await
         {
             eprintln!("FATAL: HTTPS server stopped: {error}");
