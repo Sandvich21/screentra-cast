@@ -429,6 +429,21 @@ const Editor = {
     if ([...document.querySelectorAll('dialog[open], .modal-overlay, .account-popup-overlay')].some(overlay => !overlay.hidden && (overlay.offsetParent !== null || getComputedStyle(overlay).display !== 'none'))) return;
     const command = e.ctrlKey || e.metaKey;
     const key = String(e.key || '').toLowerCase();
+    if (command && !e.altKey && (key === '0' || e.code === 'Numpad0' || e.code === 'Digit0')) {
+      e.preventDefault();
+      this.resetZoomToFit();
+      return;
+    }
+    if (command && !e.altKey && (key === '=' || key === '+' || e.code === 'NumpadAdd' || e.code === 'Equal')) {
+      e.preventDefault();
+      this.setCanvasZoom('in', { anchor: 'center' });
+      return;
+    }
+    if (command && !e.altKey && (key === '-' || key === '_' || e.code === 'NumpadSubtract' || e.code === 'Minus')) {
+      e.preventDefault();
+      this.setCanvasZoom('out', { anchor: 'center' });
+      return;
+    }
     if (command && !e.altKey && ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey))) {
       e.preventDefault();
       this.redo();
@@ -744,7 +759,7 @@ const Editor = {
     this.renderCanvas();
     this.renderProps();
     this.updateInfo();
-    this._scheduleZoomSync();
+    this.resetZoomToFit();
 
     // GET /api/layouts intentionally redacts protected RTSP sources. Load the
     // authenticated edit representation before the next save, otherwise any
@@ -3763,17 +3778,10 @@ const Editor = {
   _designWidth() { return window.LayoutModel ? window.LayoutModel.designWidth(this._zoomOrientation()) : (this._zoomOrientation() === 'portrait' ? 540 : 960); },
   _outputWidth() { return window.LayoutModel ? window.LayoutModel.outputWidth(this._zoomOrientation()) : (this._zoomOrientation() === 'portrait' ? 1080 : 1920); },
 
-  _readSavedZoom() {
-    try {
-      return (window.LayoutModel ? window.LayoutModel.parseSavedZoom(localStorage.getItem('signage.editorZoom')) : 'fit');
-    } catch (_e) { return 'fit'; }
-  },
-
-  _writeSavedZoom(mode) {
-    try {
-      if (mode == null || mode === 'fit') localStorage.removeItem('signage.editorZoom');
-      else localStorage.setItem('signage.editorZoom', JSON.stringify(mode));
-    } catch (_e) {}
+  resetZoomToFit() {
+    this._canvasZoom = 'fit';
+    try { localStorage.removeItem('signage.editorZoom'); } catch (_e) {}
+    this.setCanvasZoom('fit');
   },
 
   _canvasViewport() { return document.getElementById('interactive-canvas-viewport'); },
@@ -3789,33 +3797,56 @@ const Editor = {
     return r.width >= 160 && r.height >= 80;
   },
 
-  _updateZoomLabel() {
-    const label = document.getElementById('canvas-zoom-label');
-    if (!label) return;
-    const mode = this._canvasZoom || 'fit';
+  _currentZoomPercent() {
     const width = this.el.canvas?.getBoundingClientRect().width;
-    const percent = window.LayoutModel ? window.LayoutModel.zoomPercent(width, this._zoomOrientation()) : null;
-    const usable = percent != null;
-    if (mode === 'fit') label.textContent = usable ? `Fit · ${percent}%` : 'Fit';
-    else if (mode === 'design') label.textContent = '100%';
-    else if (mode === 'actual') label.textContent = '200% · 1:1 output';
-    else label.textContent = usable ? `${percent}%` : 'Zoom';
-    label.title = usable
-      ? `${percent}% of the design size (100% = ${this._designWidth()}px; 1:1 output is ${this._outputWidth()}px, 200%)`
-      : 'Canvas size is not ready yet; Fit will be measured once the editor is visible';
+    return window.LayoutModel ? window.LayoutModel.zoomPercent(width, this._zoomOrientation()) : null;
+  },
+
+  _updateZoomLabel() {
+    const toggle = document.getElementById('canvas-zoom-toggle');
+    const mode = this._canvasZoom || 'fit';
+    const percent = this._currentZoomPercent();
+    const text = window.LayoutModel ? window.LayoutModel.zoomControlLabel(mode, percent) : (mode === 'fit' ? 'Fit' : `${percent || ''}%`);
+    if (toggle) {
+      toggle.textContent = text;
+      toggle.title = percent != null
+        ? `${text} — percent of the design size (100% = ${this._designWidth()}px)`
+        : 'Canvas size is not ready yet; Fit will be measured once the editor is visible';
+    }
+    const menu = document.getElementById('canvas-zoom-dropdown');
+    if (menu) {
+      const selected = mode === 'fit' ? 'fit'
+        : mode === 'actual' ? 'actual'
+        : mode === 'design' ? '100'
+        : (percent != null && [50, 75, 100, 150, 200].includes(percent) ? String(percent) : '');
+      menu.querySelectorAll('[data-zoom]').forEach(item => {
+        item.setAttribute('aria-selected', item.dataset.zoom === selected ? 'true' : 'false');
+      });
+    }
     const bar = document.getElementById('canvas-zoom-bar');
-    if (bar) bar.querySelectorAll('[data-zoom]').forEach(button => {
-      const on = (button.dataset.zoom === 'fit' && mode === 'fit')
-        || (button.dataset.zoom === 'design' && mode === 'design')
-        || (button.dataset.zoom === 'actual' && mode === 'actual');
-      button.setAttribute('aria-pressed', on ? 'true' : 'false');
+    bar?.querySelectorAll('button[data-zoom="fit"]').forEach(button => {
+      button.setAttribute('aria-pressed', mode === 'fit' ? 'true' : 'false');
     });
+  },
+
+  _setZoomMenuOpen(open) {
+    const menu = document.getElementById('canvas-zoom-dropdown');
+    const toggle = document.getElementById('canvas-zoom-toggle');
+    if (!menu || !toggle) return;
+    menu.hidden = !open;
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
   },
 
   syncCanvasZoom() {
     const mode = this._canvasZoom || 'fit';
+    const orientation = this._zoomOrientation();
     if (mode === 'fit') this.setCanvasZoom('fit');
-    else this._updateZoomLabel();
+    else if (this._lastSyncedOrientation && this._lastSyncedOrientation !== orientation) {
+      this.setCanvasZoom(mode, { anchor: 'center' });
+    } else {
+      this._updateZoomLabel();
+    }
+    this._lastSyncedOrientation = orientation;
   },
 
   /** Called when the Layout Editor section becomes visible (nav, login, tab). */
@@ -3867,81 +3898,132 @@ const Editor = {
     }
     canvas.style.width = size.width + 'px';
     this._fitCanvasWidth = size.width;
-    // Subpixel / outline overflow: shrink 1px at a time rather than show a scrollbar.
     for (let i = 0; i < 8 && (viewport.scrollWidth > viewport.clientWidth || viewport.scrollHeight > viewport.clientHeight); i++) {
       const next = Math.max(160, size.width - (i + 1));
       canvas.style.width = next + 'px';
       this._fitCanvasWidth = next;
     }
+    viewport.scrollLeft = 0;
+    viewport.scrollTop = 0;
   },
 
-  setCanvasZoom(mode) {
+  _zoomAnchorFromEvent(anchor) {
+    const canvas = this.el?.canvas;
+    const viewport = this._canvasViewport();
+    if (!canvas || !viewport) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    let cx, cy;
+    if (anchor && Number.isFinite(anchor.x) && Number.isFinite(anchor.y)) {
+      cx = anchor.x;
+      cy = anchor.y;
+    } else {
+      const box = viewport.getBoundingClientRect();
+      cx = box.left + box.width / 2;
+      cy = box.top + box.height / 2;
+    }
+    return { fracX: (cx - rect.left) / rect.width, fracY: (cy - rect.top) / rect.height, cx, cy };
+  },
+
+  _restoreZoomAnchor(anchor) {
+    const canvas = this.el?.canvas;
+    const viewport = this._canvasViewport();
+    if (!canvas || !viewport || !anchor) return;
+    const rect = canvas.getBoundingClientRect();
+    viewport.scrollLeft += (rect.left + anchor.fracX * rect.width) - anchor.cx;
+    viewport.scrollTop += (rect.top + anchor.fracY * rect.height) - anchor.cy;
+  },
+
+  setCanvasZoom(mode, options = {}) {
     const canvas = this.el?.canvas;
     const viewport = this._canvasViewport();
     if (!canvas) return;
     const Model = window.LayoutModel;
-    const current = this._canvasZoom || 'fit';
-    const measuredCurrent = canvas.getBoundingClientRect().width;
-    const currentWidth = (Model ? Model.clampZoomWidth(measuredCurrent, this._zoomOrientation()) : null)
-      || this._fitCanvasWidth
-      || this._designWidth();
+    const currentPercent = this._currentZoomPercent();
     let next = mode;
     if (mode === 'in' || mode === 'out') {
-      // Fit is the largest no-scroll size (often above 100%), not a floor: zooming out from 100%
-      // must get smaller, not jump up to Fit. Snapping to Fit only when the step lands on it.
-      const scaled = currentWidth * (mode === 'in' ? 1.25 : 0.8);
-      const fitWidth = this._measureFitSize()?.width;
-      next = (fitWidth && Math.abs(scaled - fitWidth) / fitWidth < 0.02) ? 'fit' : scaled;
+      const from = currentPercent != null ? currentPercent : 100;
+      const stepped = Model ? Model.stepZoomPercent(from, mode) : (mode === 'in' ? from + 25 : from - 25);
+      next = `${stepped}%`;
     }
-    if (next === '100' || next === '100%') next = 'design';
-    if (typeof next === 'number' || (typeof next === 'string' && next !== 'fit' && next !== 'design' && next !== 'actual')) {
-      const clamped = Model ? Model.clampZoomWidth(next, this._zoomOrientation()) : (Number.isFinite(Number(next)) && Number(next) >= 160 ? Number(next) : null);
-      if (clamped == null) next = 'fit';
-      else next = clamped;
+    if (next === '100' || next === '100%' || next === 'design') next = 'design';
+    else if (next === 'actual' || next === '1:1') next = 'actual';
+    else if (next !== 'fit' && next != null) {
+      const raw = typeof next === 'string' && next.endsWith('%') ? next.slice(0, -1) : next;
+      if (typeof raw === 'string' && /^\d+(\.\d+)?$/.test(raw)) {
+        const width = Model ? Model.widthForPercent(raw, this._zoomOrientation()) : this._designWidth() * Number(raw) / 100;
+        next = width;
+        this._zoomPercentMode = Number(raw);
+      } else if (typeof raw === 'number' && raw > 0 && raw <= 400) {
+        const width = Model ? Model.widthForPercent(raw, this._zoomOrientation()) : this._designWidth() * raw / 100;
+        next = width;
+        this._zoomPercentMode = raw;
+      }
     }
-    if (next !== 'fit' && next !== 'design' && next !== 'actual' && typeof next !== 'number') next = 'fit';
 
-    this._canvasZoom = next;
+    const anchor = (next !== 'fit') ? this._zoomAnchorFromEvent(options.anchor) : null;
+    this._canvasZoom = (next === 'fit' || next === 'design' || next === 'actual') ? next : (this._zoomPercentMode || next);
     if (next === 'fit') {
-      this._writeSavedZoom('fit');
+      this._zoomPercentMode = null;
       this._applyFitSize();
     } else if (next === 'design') {
+      this._zoomPercentMode = 100;
       viewport?.classList.remove('fitting');
       viewport?.classList.add('zoomed');
       canvas.style.width = this._designWidth() + 'px';
-      this._writeSavedZoom('design');
     } else if (next === 'actual') {
+      this._zoomPercentMode = null;
       viewport?.classList.remove('fitting');
       viewport?.classList.add('zoomed');
       canvas.style.width = this._outputWidth() + 'px';
-      this._writeSavedZoom('actual');
     } else {
       viewport?.classList.remove('fitting');
       viewport?.classList.add('zoomed');
       canvas.style.width = Math.round(next) + 'px';
-      this._writeSavedZoom(next);
+    }
+    if (next === 'fit') {
+      if (viewport) { viewport.scrollLeft = 0; viewport.scrollTop = 0; }
+    } else {
+      this._restoreZoomAnchor(anchor);
     }
     this._updateZoomLabel();
     this._fitTrafficTemplateText?.();
+    this._setZoomMenuOpen(false);
   },
 
   _bindCanvasZoom() {
     const viewport = this._canvasViewport();
     const bar = document.getElementById('canvas-zoom-bar');
     if (!viewport || !bar) return;
-    if (!this._zoomRestored) {
-      this._zoomRestored = true;
-      this._canvasZoom = this._readSavedZoom();
+    if (!this._zoomReady) {
+      this._zoomReady = true;
+      this._canvasZoom = 'fit';
+      try { localStorage.removeItem('signage.editorZoom'); } catch (_e) {}
     }
     if (this._canvasZoomBound) return;
     this._canvasZoomBound = true;
-    bar.querySelectorAll('[data-zoom]').forEach(button => button.addEventListener('click', () => this.setCanvasZoom(button.dataset.zoom)));
+    const toggle = document.getElementById('canvas-zoom-toggle');
+    const menu = document.getElementById('canvas-zoom-dropdown');
+    toggle?.addEventListener('click', e => {
+      e.stopPropagation();
+      this._setZoomMenuOpen(!!menu?.hidden);
+    });
+    bar.querySelectorAll('[data-zoom]').forEach(button => button.addEventListener('click', e => {
+      e.stopPropagation();
+      this.setCanvasZoom(button.dataset.zoom, { anchor: 'center' });
+    }));
+    document.addEventListener('click', e => {
+      if (!bar.contains(e.target)) this._setZoomMenuOpen(false);
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') this._setZoomMenuOpen(false);
+    });
     viewport.addEventListener('wheel', e => {
       if (!(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
-      this.setCanvasZoom(e.deltaY < 0 ? 'in' : 'out');
+      this.setCanvasZoom(e.deltaY < 0 ? 'in' : 'out', { anchor: { x: e.clientX, y: e.clientY } });
     }, { passive: false });
-    // Pan: hold Space and drag, or drag with the middle mouse button.
+    // Pan: hold Space and drag, or drag with the middle mouse button, when the canvas can scroll.
     let pan = null;
     document.addEventListener('keydown', e => {
       if (e.code !== 'Space' || e.repeat || e.target?.closest?.('input, textarea, select, button, [contenteditable="true"]')) return;

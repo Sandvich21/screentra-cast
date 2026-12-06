@@ -4,7 +4,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Digital Signage — Layout Editor</title>
     <link rel="stylesheet" href="/css/main.css?v=20261030-live-preview">
-    <link rel="stylesheet" href="/css/editor.css?v=20261030-video-wait-after">
+    <link rel="stylesheet" href="/css/editor.css?v=20261206h-zoom-control">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261002240000">
 
 <style id="ripley-link-guard-style">
@@ -222,12 +222,21 @@
                         <div class="canvas-footer">
                             <div id="interactive-canvas-info" class="canvas-info"></div>
                             <div id="canvas-zoom-bar" class="canvas-zoom-bar" role="toolbar" aria-label="Canvas zoom">
-                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="out" title="Zoom out (Ctrl+wheel)">−</button>
-                                <span id="canvas-zoom-label" class="canvas-zoom-label">Fit</span>
-                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="in" title="Zoom in (Ctrl+wheel)">+</button>
-                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="fit" title="Largest size that fits in the window without scrolling (not capped at 100%)">Fit</button>
-                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="design" title="100% of the design size (960×540 landscape / 540×960 portrait), the size fonts are authored at">100%</button>
-                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="actual" title="Real output size (1920×1080 / 1080×1920), as the player draws it — 200% of the design size">1:1 output</button>
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="out" title="Zoom out (Ctrl+− or Ctrl+wheel)">−</button>
+                                <div class="canvas-zoom-menu">
+                                    <button type="button" id="canvas-zoom-toggle" class="btn btn-secondary btn-sm canvas-zoom-toggle" aria-haspopup="listbox" aria-expanded="false" aria-controls="canvas-zoom-dropdown" title="Zoom level (percent of the design size)">Fit</button>
+                                    <div id="canvas-zoom-dropdown" class="canvas-zoom-dropdown" role="listbox" hidden>
+                                        <button type="button" role="option" data-zoom="fit" title="Largest size that fits in the window without scrolling">Fit</button>
+                                        <button type="button" role="option" data-zoom="50">50%</button>
+                                        <button type="button" role="option" data-zoom="75">75%</button>
+                                        <button type="button" role="option" data-zoom="100" title="100% of the design size (960×540)">100%</button>
+                                        <button type="button" role="option" data-zoom="150">150%</button>
+                                        <button type="button" role="option" data-zoom="200">200%</button>
+                                        <button type="button" role="option" data-zoom="actual" title="Real player size, 1920×1080">1:1 output</button>
+                                    </div>
+                                </div>
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="in" title="Zoom in (Ctrl+= or Ctrl+wheel)">+</button>
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="fit" title="Fit the canvas in the window without scrolling">Fit</button>
                             </div>
                         </div>
                     </div>
@@ -1223,8 +1232,8 @@
     <script src="/js/filebrowser.js?v=1789404930"></script>
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
-    <script src="/js/layout-model.js?v=20261206g-fit-max"></script>
-    <script src="/js/editor.js?v=20261206g-fit-max"></script>
+    <script src="/js/layout-model.js?v=20261206h-zoom-control"></script>
+    <script src="/js/editor.js?v=20261206h-zoom-control"></script>
     <script src="/js/widget-schemas.js?v=1789404930"></script>
     <script src="/js/widget-template-editor.js?v=1789404930"></script>
     <!-- Layout Picker Modal for Layout Sets -->
@@ -1243,7 +1252,7 @@
         </div>
     </div>
 
-<script defer src="/js/app.js?v=20261206g-fit-max"></script>
+<script defer src="/js/app.js?v=20261206h-zoom-control"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>
 </body>

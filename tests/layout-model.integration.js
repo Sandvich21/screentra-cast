@@ -156,7 +156,25 @@ assert.ok(Math.abs(port.width / port.height - 9 / 16) < 0.02);
 assert.strictEqual(M.fitCanvasSize(50, 50, 'landscape', 8), null);
 assert.ok(M.fitCanvasSize(1920, 1080, 'landscape', 8).width > 960);
 
+
+assert.deepStrictEqual(M.ZOOM_STEPS.slice(0, 4), [25, 50, 75, 100]);
+assert.strictEqual(M.stepZoomPercent(100, 'in'), 125);
+assert.strictEqual(M.stepZoomPercent(100, 'out'), 75);
+assert.strictEqual(M.stepZoomPercent(120, 'in'), 125, 'from Fit at 120%, plus goes to the next step');
+assert.strictEqual(M.stepZoomPercent(120, 'out'), 100);
+assert.strictEqual(M.stepZoomPercent(25, 'out'), 25);
+assert.strictEqual(M.stepZoomPercent(400, 'in'), 400);
+assert.strictEqual(M.widthForPercent(100, 'landscape'), 960);
+assert.strictEqual(M.widthForPercent(200, 'landscape'), 1920);
+assert.strictEqual(M.widthForPercent(50, 'landscape'), 480);
+assert.strictEqual(M.zoomControlLabel('fit', 120), 'Fit (120%)');
+assert.strictEqual(M.zoomControlLabel('fit', null), 'Fit');
+assert.strictEqual(M.zoomControlLabel('actual', 200), '1:1 (200%)');
+assert.strictEqual(M.zoomControlLabel('design', 100), '100%');
+assert.strictEqual(M.zoomControlLabel(150, 150), '150%');
+
 console.log('layout-model: ok');
+
 
 
 

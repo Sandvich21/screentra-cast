@@ -148,6 +148,7 @@ async function readAppJsonBounded(response, maximumBytes = MAX_APP_RESPONSE_BYTE
                 const activePage = document.querySelector('.page.active')?.id;
                 if (activePage === 'page-displays' && typeof App !== 'undefined' && App.loadConnectedClientsPage) await App.loadConnectedClientsPage();
                 if (activePage === 'page-system' && typeof App !== 'undefined' && App.loadSystemPage) await App.loadSystemPage();
+                if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.resetZoomToFit === 'function') Editor.resetZoomToFit();
                 if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.refresh === 'function') await Editor.refresh();
                 if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') Editor.onEditorShown();
             } catch (err) {
@@ -330,6 +331,7 @@ const App = {
                 document.getElementById(`page-${page}`).classList.add('active');
 
                 if (page === 'editor') {
+                    if (typeof Editor !== 'undefined' && typeof Editor.resetZoomToFit === 'function') Editor.resetZoomToFit();
                     if (typeof Editor !== 'undefined' && typeof Editor.refresh === 'function') Editor.refresh();
                     if (typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') Editor.onEditorShown();
                 }

@@ -225,7 +225,34 @@
     return { width, height };
   }
 
-  const api = { CLOCK_FORMATS, clockFormat, usesFractions, normalizeWidget, normalizeLayout, textOf, formatClock, prepareImport, clampPosition, snapPosition, designWidth, outputWidth, clampZoomWidth, parseSavedZoom, zoomPercent, FIT_MARGIN, fitCanvasSize };
+  /** Fixed zoom steps (percent of the design size), used by +/− and Ctrl+wheel. */
+  const ZOOM_STEPS = [25, 50, 75, 100, 125, 150, 175, 200, 250, 300, 400];
+
+  function stepZoomPercent(current, direction) {
+    const p = Number(current);
+    const steps = ZOOM_STEPS;
+    if (!Number.isFinite(p)) return direction === 'out' ? 50 : 100;
+    if (direction === 'in') {
+      const next = steps.find(step => step > p + 0.5);
+      return next == null ? steps[steps.length - 1] : next;
+    }
+    const below = steps.filter(step => step < p - 0.5);
+    return below.length ? below[below.length - 1] : steps[0];
+  }
+
+  function widthForPercent(percent, orientation) {
+    const p = Math.max(25, Math.min(400, Number(percent) || 0));
+    return Math.max(80, Math.round(designWidth(orientation) * p / 100));
+  }
+
+  /** Visible label for the zoom control: "Fit (120%)", "150%", "1:1 (200%)". */
+  function zoomControlLabel(mode, percent) {
+    if (mode === 'fit') return Number.isFinite(percent) ? `Fit (${percent}%)` : 'Fit';
+    if (mode === 'actual') return Number.isFinite(percent) ? `1:1 (${percent}%)` : '1:1 output';
+    return Number.isFinite(percent) ? `${percent}%` : 'Zoom';
+  }
+
+  const api = { CLOCK_FORMATS, clockFormat, usesFractions, normalizeWidget, normalizeLayout, textOf, formatClock, prepareImport, clampPosition, snapPosition, designWidth, outputWidth, clampZoomWidth, parseSavedZoom, zoomPercent, FIT_MARGIN, fitCanvasSize, ZOOM_STEPS, stepZoomPercent, widthForPercent, zoomControlLabel };
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.LayoutModel = api;
 })(typeof window !== 'undefined' ? window : globalThis);
