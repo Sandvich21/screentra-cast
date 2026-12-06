@@ -69,4 +69,16 @@ const fresh = M.prepareImport({ widgets: [{ id: 'keep-me', type: 'text' }] }, []
 assert.notStrictEqual(fresh[0].widgets[0].id, 'keep-me');
 assert.ok(/^w-/.test(fresh[0].widgets[0].id));
 
+// Parity with player.js buildWidgetHTML: 0-1 unless any of x/y/w/h > 1 (then percent as-is).
+const playerPercent = w => [w.x, w.y, w.w, w.h].some(v => Math.abs(v) > 1) ? [w.x, w.y, w.w, w.h] : [w.x, w.y, w.w, w.h].map(v => v * 100);
+const publishedRc = [ // RC test revision 3, as displayed on test-client2
+  ['clock', [0.66, 0.03, 0.31, 0.14]], ['text', [0.03, 0.03, 0.6, 0.14]],
+  ['traffic', [0.52, 0.22, 0.45, 0.7]], ['weather', [0.03, 0.22, 0.45, 0.7]],
+];
+for (const [type, [x, y, w, h]] of publishedRc.concat([['weather', [0.63, 0.83, 41.52, 99.17]], ['text', [42.15, 0.03, 0.6, 14]]])) {
+  const widget = { type, x, y, w, h, props: {} };
+  const expected = playerPercent(widget).map(v => Math.round(v * 1e4) / 1e4);
+  M.normalizeWidget(widget);
+  assert.deepStrictEqual([widget.x, widget.y, widget.w, widget.h].map(v => Math.round(v * 1e4) / 1e4), expected, type);
+}
 console.log('layout-model: ok');

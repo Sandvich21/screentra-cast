@@ -136,6 +136,47 @@ mod tests {
         assert!(!normalize_layout(&mut layout), "second pass must be a no-op");
     }
 
+    /// What player.js `buildWidgetHTML` does with a widget's geometry, in percent: 0-1 values unless any of
+    /// x/y/w/h is above 1, in which case all four are already percent.
+    fn player_percent(x: f32, y: f32, w: f32, h: f32) -> [f32; 4] {
+        if [x, y, w, h].iter().any(|v| v.abs() > 1.0) { [x, y, w, h] } else { [x * 100.0, y * 100.0, w * 100.0, h * 100.0] }
+    }
+
+    /// The RC test layout as published (revision 3, the layout test-client2 displayed): every widget in 0-1 fractions.
+    /// Normalizing must give exactly the percent boxes the player drew: title top, weather left and traffic right
+    /// below it from y = 22 %.
+    #[test]
+    fn published_rc_layout_normalizes_to_what_the_player_drew() {
+        let published = [
+            ("clock", [0.66f32, 0.03, 0.31, 0.14], [66.0f32, 3.0, 31.0, 14.0]),
+            ("text", [0.03, 0.03, 0.6, 0.14], [3.0, 3.0, 60.0, 14.0]),
+            ("traffic", [0.52, 0.22, 0.45, 0.7], [52.0, 22.0, 45.0, 70.0]),
+            ("weather", [0.03, 0.22, 0.45, 0.7], [3.0, 22.0, 45.0, 70.0]),
+        ];
+        for (kind, f, expected) in published {
+            let mut w = widget(kind, f[0], f[1], f[2], f[3], json!({}));
+            assert!(normalize_widget(&mut w));
+            let got = [w.x, w.y, w.w, w.h];
+            let player = player_percent(f[0], f[1], f[2], f[3]);
+            for i in 0..4 {
+                assert!((got[i] - expected[i]).abs() < 1e-3, "{kind}[{i}]: {} vs {}", got[i], expected[i]);
+                assert!((got[i] - player[i]).abs() < 1e-3, "{kind}[{i}] differs from the player rule");
+            }
+        }
+    }
+
+    /// Mixed geometry (small x/y with percent w/h, as an old editor session left on the RC draft) is read by the
+    /// player as percent, so the migration reads it the same way and must not rescale it. Such a widget can only be
+    /// repaired from a known-good copy (here: the published revision), never guessed.
+    #[test]
+    fn mixed_geometry_is_read_like_the_player_and_never_rescaled() {
+        for g in [[0.63f32, 0.83, 41.52, 99.17], [0.03, 0.03, 0.6, 14.0], [42.15, 0.03, 35.9, 32.9]] {
+            let mut w = widget("weather", g[0], g[1], g[2], g[3], json!({}));
+            assert!(!normalize_widget(&mut w), "{g:?}");
+            assert_eq!([w.x, w.y, w.w, w.h], player_percent(g[0], g[1], g[2], g[3]));
+        }
+    }
+
     #[test]
     fn text_keeps_existing_content_and_clock_formats_translate() {
         let mut t = widget("text", 10.0, 10.0, 20.0, 10.0, json!({"content": "new", "text": "old"}));

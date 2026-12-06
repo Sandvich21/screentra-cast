@@ -1801,6 +1801,12 @@ const Editor = {
     </div>`;
   },
 
+  /** font-family declaration for a preview, from the widget's font_family (same sanitizing as player.js). */
+  _previewFontFamilyCss(p) {
+    const family = String((p && (p.font_family || p.fontFamily)) || '').trim();
+    return /^[A-Za-z0-9 _,'"-]{1,160}$/.test(family) ? `font-family:${family.replace(/"/g, "'")};` : '';
+  },
+
   layoutWidgetInner(w) {
     const p = w.props || {};
     // Normal (display) widgets
@@ -1846,7 +1852,7 @@ const Editor = {
       const units = String(p.units || 'metric') === 'imperial' ? '°F' : '°C';
       const city = p.city || p.location || 'Choose a location';
       const days = Math.max(1, Math.min(5, Number(p.shown_days) || 4));
-      return `<div class="editor-weather-preview" data-weather-preview-id="${this.esc(w.id)}" style="font-size:${this.editorFontCss(Math.max(6, Math.min(200, Number(p.font_size) || 16)))};"><div class="editor-weather-location">${this.esc(city)}</div><div class="editor-weather-current"><span class="editor-weather-icon" style="display:inline-flex;width:1.4em;height:1.4em;flex:0 0 1.4em;">${this._weatherIconHtml(2, false, p)}</span><span class="editor-weather-temp">—${units}</span></div><div class="editor-weather-forecast">${Array.from({length: days}, (_, i) => `<div><b>${i === 0 ? 'Today' : 'Day ' + (i + 1)}</b><span>— / —${units}</span></div>`).join('')}</div><small class="editor-weather-status">Loading weather…</small></div>`;
+      return `<div class="editor-weather-preview" data-weather-preview-id="${this.esc(w.id)}" style="${this._previewFontFamilyCss(p)}font-size:${this.editorFontCss(Math.max(6, Math.min(200, Number(p.font_size) || 16)))};"><div class="editor-weather-location">${this.esc(city)}</div><div class="editor-weather-current"><span class="editor-weather-icon" style="display:inline-flex;width:1.4em;height:1.4em;flex:0 0 1.4em;">${this._weatherIconHtml(2, false, p)}</span><span class="editor-weather-temp">—${units}</span></div><div class="editor-weather-forecast">${Array.from({length: days}, (_, i) => `<div><b>${i === 0 ? 'Today' : 'Day ' + (i + 1)}</b><span>— / —${units}</span></div>`).join('')}</div><small class="editor-weather-status">Loading weather…</small></div>`;
     }
     if (w.type === 'traffic') {
       const templatePreview = this._trafficTemplatePreviewHtml(w);
@@ -1855,7 +1861,7 @@ const Editor = {
       const defaultTrafficKey = p.traffic_variable || 'traffic_summary';
       const defaultTrafficValues = { traffic_summary: '3 traffic events', traffic_incidents: '1', traffic_crashes_closures: 'Crash on I-80 eastbound', traffic_closures: '1', traffic_delays: '1' };
       const defaultTrafficValue = defaultTrafficValues[defaultTrafficKey] || defaultTrafficValues.traffic_summary;
-      return `<div class="editor-traffic-preview" data-traffic-preview-id="${this.esc(w.id)}" style="font-size:${this.editorFontCss(Math.max(6, Math.min(200, Number(p.font_size) || 16)))};width:100%;height:100%;padding:.5em;box-sizing:border-box;overflow:hidden;color:#fff;background:rgba(30,41,59,.55);"><div style="font-weight:700;">🚧 ${this.esc(area)}</div><div class="editor-traffic-default-variable" style="font-size:1.15em;font-weight:700;margin-top:.35rem;">${this.esc(defaultTrafficValue)}</div><div class="editor-traffic-list" style="margin-top:.4rem;font-size:.8em;"><div>Select an area to load road events</div></div><small class="editor-traffic-status" style="display:block;margin-top:.35rem;color:#94a3b8;">Traffic preview</small></div>`;
+      return `<div class="editor-traffic-preview" data-traffic-preview-id="${this.esc(w.id)}" style="${this._previewFontFamilyCss(p)}font-size:${this.editorFontCss(Math.max(6, Math.min(200, Number(p.font_size) || 16)))};width:100%;height:100%;padding:.5em;box-sizing:border-box;overflow:hidden;color:#fff;background:rgba(30,41,59,.55);"><div style="font-weight:700;">🚧 ${this.esc(area)}</div><div class="editor-traffic-default-variable" style="font-size:1.15em;font-weight:700;margin-top:.35rem;">${this.esc(defaultTrafficValue)}</div><div class="editor-traffic-list" style="margin-top:.4rem;font-size:.8em;"><div>Select an area to load road events</div></div><small class="editor-traffic-status" style="display:block;margin-top:.35rem;color:#94a3b8;">Traffic preview</small></div>`;
     }
     if (w.type === 'countdown') {
       const fontSize = this.editorFontCss(Math.max(8, Math.min(160, Number(p.font_size) || 48)));
