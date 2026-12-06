@@ -134,7 +134,16 @@
 
   // Render the form into a container
   function renderForm(container, schema, currentProps, onChange) {
-    const props = currentProps || {};
+    // Accept older keys/values on read (0.1.13 layout model): `aliases` names legacy keys, `readValue` maps a
+    // stored value onto the field's current options (e.g. clock `12h` -> `hh:mm A`).
+    const props = { ...(currentProps || {}) };
+    for (const field of (schema.fields || [])) {
+      if (props[field.key] == null && Array.isArray(field.aliases)) {
+        const alias = field.aliases.find(a => props[a] != null);
+        if (alias) props[field.key] = props[alias];
+      }
+      if (typeof field.readValue === 'function') props[field.key] = field.readValue(props[field.key], props);
+    }
     // Group fields by section
     const sections = (schema.sections || []).map(s => ({
       ...s,

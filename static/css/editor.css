@@ -1,8 +1,18 @@
 /* ── Editor Body Layout ── */
+#page-editor.active {
+    display: flex;
+    flex-direction: column;
+    height: 100%;
+    max-height: 100%;
+    box-sizing: border-box;
+    overflow: hidden;
+}
 .editor-body {
     display: flex;
     gap: 1rem;
-    height: calc(100vh - 140px);
+    flex: 1 1 auto;
+    min-height: 0;
+    height: auto;
 }
 
 /* ── Widget Palette ── */
@@ -902,3 +912,52 @@
   .layout-slideshow-picker-footer > div { width: 100%; }
   .layout-slideshow-picker-footer button { flex: 1; }
 }
+
+/* ── Canvas zoom / pan (0.1.13) ── */
+.canvas-viewport {
+    flex: 1;
+    width: 100%;
+    min-height: 0;
+    display: flex;
+    overflow: auto;
+}
+.canvas-viewport > .canvas { margin: auto; flex: 0 0 auto; }
+.canvas-viewport.zoomed > .canvas,
+.canvas-viewport.fitting > .canvas { max-width: none; max-height: none; }
+/* Fit sizes the canvas to the viewport; hide overflow so subpixels cannot show a scrollbar. */
+.canvas-viewport.fitting { overflow: hidden; }
+.canvas-viewport.panning, .canvas-viewport.pan-ready { cursor: grab; }
+.canvas-viewport.panning { cursor: grabbing; user-select: none; }
+.canvas-footer { display: flex; align-items: center; justify-content: space-between; gap: .75rem; width: 100%; margin-top: .4rem; }
+.canvas-zoom-bar { display: flex; align-items: center; gap: .2rem; }
+.canvas-zoom-bar .btn { padding: .15rem .5rem; font-size: .75rem; }
+.canvas-zoom-menu { position: relative; }
+.canvas-zoom-toggle { min-width: 7.2rem; font-variant-numeric: tabular-nums; }
+.canvas-zoom-dropdown {
+    position: absolute;
+    right: 0;
+    bottom: calc(100% + 4px);
+    z-index: 30;
+    min-width: 11rem;
+    padding: .25rem 0;
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    box-shadow: 0 8px 24px rgba(0,0,0,.45);
+}
+.canvas-zoom-dropdown[hidden] { display: none; }
+.canvas-zoom-dropdown button {
+    display: block;
+    width: 100%;
+    margin: 0;
+    padding: .3rem .75rem;
+    border: 0;
+    background: none;
+    color: var(--text);
+    font-size: .8rem;
+    text-align: left;
+    cursor: pointer;
+}
+.canvas-zoom-dropdown button:hover,
+.canvas-zoom-dropdown button:focus { background: rgba(167,139,250,.16); outline: none; }
+.canvas-zoom-dropdown button[aria-selected="true"] { color: #ddd6fe; font-weight: 600; }

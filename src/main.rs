@@ -10,6 +10,7 @@ mod db;
 mod display;
 mod discovery;
 mod fonts;
+mod layout_normalize;
 #[cfg(test)]
 mod golden;
 mod github_update;

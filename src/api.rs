@@ -1824,7 +1824,45 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             metrics,
             crate::observability::request_layer,
         ))
+        .layer(axum::middleware::from_fn(restore_host_header))
         .with_state(runtime_state)
+}
+
+/// HTTP/2 carries the host in the `:authority` pseudo-header (the request URI), not in a `Host` header.  The CSRF
+/// check, login check and public URL code read `Host`, so over HTTPS (where browsers negotiate h2) every
+/// cookie-authenticated save/publish failed with "CSRF origin required".  Restore `Host` from the URI authority when
+/// it is missing; a client-sent `Host` is never replaced.
+async fn restore_host_header(mut req: axum::extract::Request, next: axum::middleware::Next) -> axum::response::Response {
+    add_missing_host_header(&mut req);
+    next.run(req).await
+}
+
+fn add_missing_host_header<B>(req: &mut axum::http::Request<B>) {
+    if req.headers().contains_key(axum::http::header::HOST) {
+        return;
+    }
+    let authority = req.uri().authority().map(|a| a.as_str().to_string());
+    if let Some(value) = authority.and_then(|a| axum::http::HeaderValue::from_str(&a).ok()) {
+        req.headers_mut().insert(axum::http::header::HOST, value);
+    }
+}
+
+#[cfg(test)]
+mod host_header_tests {
+    use super::add_missing_host_header;
+
+    #[test]
+    fn http2_authority_becomes_host_and_existing_host_is_kept() {
+        let mut h2 = axum::http::Request::builder().uri("https://11.1.1.26:3000/api/layouts").body(()).unwrap();
+        add_missing_host_header(&mut h2);
+        assert_eq!(h2.headers()["host"], "11.1.1.26:3000");
+        let mut h1 = axum::http::Request::builder().uri("https://evil.example/x").header("host", "11.1.1.26:3000").body(()).unwrap();
+        add_missing_host_header(&mut h1);
+        assert_eq!(h1.headers()["host"], "11.1.1.26:3000");
+        let mut bare = axum::http::Request::builder().uri("/x").body(()).unwrap();
+        add_missing_host_header(&mut bare);
+        assert!(bare.headers().get("host").is_none());
+    }
 }
 
 // ── Layout handlers ──────────────────────────────────────────
@@ -2017,6 +2055,7 @@ async fn create_layout(
         layout.created_at = now.clone();
     }
     layout.updated_at = now;
+    crate::layout_normalize::normalize_layout(&mut layout);
     validate_layout_payload(&layout)?;
 
     repository
@@ -2059,6 +2098,7 @@ async fn update_layout(
         layout.duration = 15;
     }
     layout.updated_at = Utc::now().to_rfc3339();
+    crate::layout_normalize::normalize_layout(&mut layout);
     validate_layout_payload(&layout)?;
     repository
         .save_layout(&layout)
@@ -8908,6 +8948,24 @@ pub(crate) async fn migrate_legacy_layouts(repository: &ClientRepository) {
         eprintln!("FATAL: legacy camera widget migration failed: {error}");
         std::process::exit(1);
     }
+    match migrate_layout_representation(repository).await {
+        Ok(0) => {}
+        Ok(n) => log::info!("layout normalization: {n} layout(s) converted to percent geometry / canonical text and clock props"),
+        Err(error) => log::warn!("layout normalization skipped: {error}"),
+    }
+}
+
+/// 0.1.13: rewrites stored layouts with mixed fraction/percent geometry, `props.text` text widgets or `12h`/`24h`
+/// clocks into the one representation (see `layout_normalize`).  Idempotent; returns how many layouts changed.
+pub(crate) async fn migrate_layout_representation(repository: &ClientRepository) -> Result<usize, String> {
+    let mut changed = 0;
+    for mut layout in repository.list_layouts().await? {
+        if crate::layout_normalize::normalize_layout(&mut layout) {
+            repository.save_layout(&layout).await?;
+            changed += 1;
+        }
+    }
+    Ok(changed)
 }
 
 /// Phase 6 (0.1.12): routes removed together with the weather/traffic/camera compatibility shims.  `410 Gone`

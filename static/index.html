@@ -4,7 +4,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Digital Signage — Layout Editor</title>
     <link rel="stylesheet" href="/css/main.css?v=20261030-live-preview">
-    <link rel="stylesheet" href="/css/editor.css?v=20261030-video-wait-after">
+    <link rel="stylesheet" href="/css/editor.css?v=20261206h-zoom-control">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261002240000">
 
 <style id="ripley-link-guard-style">
@@ -130,11 +130,17 @@
                             <div id="layout-browser-panel" style="display:none;position:absolute;top:100%;left:0;z-index:10000;width:360px;max-height:520px;overflow:hidden;background:var(--bg-card);border:1px solid var(--border);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.45);margin-top:4px;">
                                 <div style="padding:.6rem;border-bottom:1px solid var(--border);display:flex;gap:.4rem;">
                                     <input id="layout-browser-search" class="text-input" type="search" placeholder="Search layouts..." style="flex:1;min-width:0;padding:.4rem .5rem;">
+                                    <select id="layout-browser-sort" class="select" title="Sort layouts" aria-label="Sort layouts" style="width:auto;padding:.3rem;font-size:.75rem;">
+                                        <option value="updated">Recent</option>
+                                        <option value="name">A–Z</option>
+                                    </select>
                                     <button id="layout-browser-new-folder" class="btn btn-secondary" type="button" title="New folder" style="padding:.35rem .5rem;">📁+</button>
                                 </div>
                                 <div id="layout-browser-breadcrumb" style="padding:.45rem .65rem;font-size:.75rem;color:var(--text-muted);border-bottom:1px solid var(--border);">Layouts</div>
                                 <div id="layout-browser-list" style="overflow:auto;max-height:400px;padding:.35rem;"></div>
-                                <div style="padding:.45rem .6rem;border-top:1px solid var(--border);display:flex;justify-content:flex-end;">
+                                <div style="padding:.45rem .6rem;border-top:1px solid var(--border);display:flex;justify-content:space-between;gap:.4rem;">
+                                    <button id="layout-browser-import" class="btn btn-secondary btn-sm" type="button" title="Import layouts from an Export JSON / Export All file">⇪ Import JSON</button>
+                                    <input id="layout-browser-import-file" type="file" accept="application/json,.json" hidden>
                                     <button id="layout-browser-new" class="btn btn-primary btn-sm" type="button">+ New Layout</button>
                                 </div>
                             </div>
@@ -142,6 +148,8 @@
                         <select id="layout-select" class="select" style="display:none;" aria-hidden="true">
                             <option value="">— Select Layout —</option>
                         </select>
+                        <button id="btn-editor-undo" class="btn btn-secondary" type="button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled style="padding:.3rem .6rem;">↶</button>
+                        <button id="btn-editor-redo" class="btn btn-secondary" type="button" title="Redo (Ctrl+Shift+Z / Ctrl+Y)" aria-label="Redo" disabled style="padding:.3rem .6rem;">↷</button>
                         <button id="btn-editor-save" class="btn btn-success">Save</button>
                         <button id="btn-editor-delete" class="btn btn-danger">Delete</button>
                         <button id="btn-editor-publish" class="btn btn-primary" disabled title="Save the current layout and tell players to refresh">Publish</button>
@@ -206,10 +214,31 @@
 
                     <!-- Canvas -->
                     <div id="interactive-canvas-wrapper" class="canvas-wrapper">
-                        <div id="interactive-canvas" class="canvas" tabindex="0">
-                            <div class="canvas-empty">Select or create a layout to begin</div>
+                        <div id="interactive-canvas-viewport" class="canvas-viewport">
+                            <div id="interactive-canvas" class="canvas" tabindex="0">
+                                <div class="canvas-empty">Select or create a layout to begin</div>
+                            </div>
                         </div>
-                        <div id="interactive-canvas-info" class="canvas-info"></div>
+                        <div class="canvas-footer">
+                            <div id="interactive-canvas-info" class="canvas-info"></div>
+                            <div id="canvas-zoom-bar" class="canvas-zoom-bar" role="toolbar" aria-label="Canvas zoom">
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="out" title="Zoom out (Ctrl+− or Ctrl+wheel)">−</button>
+                                <div class="canvas-zoom-menu">
+                                    <button type="button" id="canvas-zoom-toggle" class="btn btn-secondary btn-sm canvas-zoom-toggle" aria-haspopup="listbox" aria-expanded="false" aria-controls="canvas-zoom-dropdown" title="Zoom level (percent of the design size)">Fit</button>
+                                    <div id="canvas-zoom-dropdown" class="canvas-zoom-dropdown" role="listbox" hidden>
+                                        <button type="button" role="option" data-zoom="fit" title="Largest size that fits in the window without scrolling">Fit</button>
+                                        <button type="button" role="option" data-zoom="50">50%</button>
+                                        <button type="button" role="option" data-zoom="75">75%</button>
+                                        <button type="button" role="option" data-zoom="100" title="100% of the design size (960×540)">100%</button>
+                                        <button type="button" role="option" data-zoom="150">150%</button>
+                                        <button type="button" role="option" data-zoom="200">200%</button>
+                                        <button type="button" role="option" data-zoom="actual" title="Real player size, 1920×1080">1:1 output</button>
+                                    </div>
+                                </div>
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="in" title="Zoom in (Ctrl+= or Ctrl+wheel)">+</button>
+                                <button type="button" class="btn btn-secondary btn-sm" data-zoom="fit" title="Fit the canvas in the window without scrolling">Fit</button>
+                            </div>
+                        </div>
                     </div>
 
                     <!-- Properties Panel -->
@@ -1203,7 +1232,8 @@
     <script src="/js/filebrowser.js?v=1789404930"></script>
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
-    <script src="/js/editor.js?v=20261104213000-calendar-editor-count"></script>
+    <script src="/js/layout-model.js?v=20261206h-zoom-control"></script>
+    <script src="/js/editor.js?v=20261206h-zoom-control"></script>
     <script src="/js/widget-schemas.js?v=1789404930"></script>
     <script src="/js/widget-template-editor.js?v=1789404930"></script>
     <!-- Layout Picker Modal for Layout Sets -->
@@ -1222,7 +1252,7 @@
         </div>
     </div>
 
-<script defer src="/js/app.js?v=20261105020000-client-version-update"></script>
+<script defer src="/js/app.js?v=20261206h-zoom-control"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>
 </body>

@@ -148,7 +148,9 @@ async function readAppJsonBounded(response, maximumBytes = MAX_APP_RESPONSE_BYTE
                 const activePage = document.querySelector('.page.active')?.id;
                 if (activePage === 'page-displays' && typeof App !== 'undefined' && App.loadConnectedClientsPage) await App.loadConnectedClientsPage();
                 if (activePage === 'page-system' && typeof App !== 'undefined' && App.loadSystemPage) await App.loadSystemPage();
+                if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.resetZoomToFit === 'function') Editor.resetZoomToFit();
                 if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.refresh === 'function') await Editor.refresh();
+                if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') Editor.onEditorShown();
             } catch (err) {
                 errEl.textContent = err.message || 'login failed';
                 errEl.hidden = false;
@@ -329,7 +331,9 @@ const App = {
                 document.getElementById(`page-${page}`).classList.add('active');
 
                 if (page === 'editor') {
+                    if (typeof Editor !== 'undefined' && typeof Editor.resetZoomToFit === 'function') Editor.resetZoomToFit();
                     if (typeof Editor !== 'undefined' && typeof Editor.refresh === 'function') Editor.refresh();
+                    if (typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') Editor.onEditorShown();
                 }
                 if (page === 'displays') this.loadConnectedClientsPage ? this.loadConnectedClientsPage() : this.loadDisplaysPage();
                 if (page === 'schedules') this.loadSchedulesPage();
@@ -382,8 +386,10 @@ const App = {
             const isCollapsed = !sidebar.classList.contains('collapsed');
             setSidebarState(isCollapsed);
             localStorage.setItem('signage.sidebarCollapsed', isCollapsed ? 'true' : 'false');
-            // Trigger a resize event for any layout that might need it
             window.dispatchEvent(new Event('resize'));
+            if (typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') {
+                requestAnimationFrame(() => Editor.onEditorShown());
+            }
         };
     },
     _initAccountMenu() {

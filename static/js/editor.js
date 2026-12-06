@@ -95,6 +95,12 @@ const Editor = {
     } catch (e) {}
 
     this.bind();
+    if (!this._keyboardShortcutsBound) {
+      this._keyboardShortcutsBound = true;
+      document.addEventListener('keydown', e => this.handleKeyboardShortcut(e));
+      document.getElementById('btn-editor-undo')?.addEventListener('click', () => this.undo());
+      document.getElementById('btn-editor-redo')?.addEventListener('click', () => this.redo());
+    }
 
     // Snap & Grid options — runs after bind() so Editor._tplSnapGrid is initialized
     (() => {
@@ -210,6 +216,28 @@ const Editor = {
         this.browserSearch = e.target.value || '';
         this.renderLayoutBrowser();
       };
+      // Enter opens the first match; the sort choice is remembered.
+      E.layoutBrowserSearch.onkeydown = e => {
+        if (e.key !== 'Enter') return;
+        const first = E.layoutBrowserList?.querySelector('[data-layout-open]');
+        if (first) { e.preventDefault(); first.click(); }
+      };
+      const sortSel = document.getElementById('layout-browser-sort');
+      if (sortSel) {
+        try { this.browserSort = localStorage.getItem('signage.layoutBrowserSort') || 'updated'; } catch (_e) { this.browserSort = 'updated'; }
+        sortSel.value = this.browserSort === 'name' ? 'name' : 'updated';
+        sortSel.onchange = () => {
+          this.browserSort = sortSel.value;
+          try { localStorage.setItem('signage.layoutBrowserSort', sortSel.value); } catch (_e) {}
+          this.renderLayoutBrowser();
+        };
+      }
+      const importBtn = document.getElementById('layout-browser-import');
+      const importFile = document.getElementById('layout-browser-import-file');
+      if (importBtn && importFile) {
+        importBtn.onclick = e => { e.stopPropagation(); importFile.value = ''; importFile.click(); };
+        importFile.onchange = () => { const file = importFile.files?.[0]; if (file) this.importLayoutsFromFile(file); };
+      }
       document.addEventListener('click', e => {
         const insideBrowser = e.composedPath
           ? e.composedPath().includes(E.layoutBrowser)
@@ -248,20 +276,9 @@ const Editor = {
                 const displaySel = document.getElementById('assign-display');
                 const assignDo = document.getElementById('assign-do');
                 const displayHint = document.getElementById('assign-display-hint');
-                if (clientSel && !clientSel.dataset.loaded) {
-                    clientSel.dataset.loaded = '1';
-                    ;(async () => {
-                        try {
-                            const clients = await API.getClients();
-                            const online = clients.filter(c => c.status === 'online');
-                            clientSel.replaceChildren(new Option('— Select a device —', ''));
-                            for (const client of online) {
-                                const option = new Option(`${client.name || client.id} (${client.status})`, client.id);
-                                clientSel.appendChild(option);
-                            }
-                            if (online.length === 0) clientSel.replaceChildren(new Option('No online devices', ''));
-                        } catch(e) { clientSel.innerHTML = '<option value="">Failed to load</option>'; }
-                    })();
+                if (clientSel) {
+                    if (!clientSel.dataset.handlersBound) {
+                        clientSel.dataset.handlersBound = '1';
                     clientSel.onchange = async () => {
                         displaySel.disabled = true;
                         displaySel.innerHTML = '<option value="">— Select a display —</option>';
@@ -276,7 +293,7 @@ const Editor = {
                             displays.forEach((d, i) => {
                                 const active = d.status === 'active' || d.status === 'online' || d.assigned_layout_id;
                                 const label = d.label || d.name || `Display ${i}`;
-                                const option = new Option(`${active ? '●' : '●'} ${label} — ${d.status || 'unknown'}`, String(i));
+                                const option = new Option(`${active ? '●' : '●'} ${label} — ${d.status || 'unknown'}`, String(d.display_index == null ? i : d.display_index));
                                 option.dataset.active = String(!!active);
                                 displaySel.appendChild(option);
                             });
@@ -285,6 +302,27 @@ const Editor = {
                         } catch(e) { if (hint) { hint.textContent = 'Failed to load'; hint.style.color = '#f85149'; } }
                     };
                     displaySel.onchange = () => { if (assignDo) assignDo.disabled = !displaySel.value; };
+                    }
+                    const selectedClientId = clientSel.value;
+                    ;(async () => {
+                        try {
+                            const clients = await API.getClients();
+                            clientSel.replaceChildren(new Option('— Select a device —', ''));
+                            for (const client of clients) {
+                                const option = new Option(`${client.name || client.id} (${client.status || 'unknown'})`, client.id);
+                                clientSel.appendChild(option);
+                            }
+                            if (clients.length === 0) clientSel.replaceChildren(new Option('No devices', ''));
+                            if (selectedClientId && clients.some(client => String(client.id) === selectedClientId)) {
+                                clientSel.value = selectedClientId;
+                            } else {
+                                displaySel.replaceChildren(new Option('— Select a display —', ''));
+                                displaySel.disabled = true;
+                                if (assignDo) assignDo.disabled = true;
+                                if (displayHint) displayHint.textContent = 'Choose a device first';
+                            }
+                        } catch(e) { clientSel.innerHTML = '<option value="">Failed to load</option>'; }
+                    })();
                 }
             }
         };
@@ -342,7 +380,9 @@ const Editor = {
     E.canvas.onclick = e => {
       if (e.target === E.canvas) {
         this.selectedWidgetId = null;
+        this.selectedWidgetIds = [];
         this.selectedWidget = null;
+        this._syncSelectionClasses();
         this.renderProps();
       }
     };
@@ -381,6 +421,89 @@ const Editor = {
     });
   },
 
+  handleKeyboardShortcut(e) {
+    const canvas = this.el.canvas;
+    if (!canvas || canvas.offsetParent === null || !canvas.getClientRects().length) return;
+    const target = e.target;
+    if (target?.isContentEditable || target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
+    if ([...document.querySelectorAll('dialog[open], .modal-overlay, .account-popup-overlay')].some(overlay => !overlay.hidden && (overlay.offsetParent !== null || getComputedStyle(overlay).display !== 'none'))) return;
+    const command = e.ctrlKey || e.metaKey;
+    const key = String(e.key || '').toLowerCase();
+    if (command && !e.altKey && (key === '0' || e.code === 'Numpad0' || e.code === 'Digit0')) {
+      e.preventDefault();
+      this.resetZoomToFit();
+      return;
+    }
+    if (command && !e.altKey && (key === '=' || key === '+' || e.code === 'NumpadAdd' || e.code === 'Equal')) {
+      e.preventDefault();
+      this.setCanvasZoom('in', { anchor: 'center' });
+      return;
+    }
+    if (command && !e.altKey && (key === '-' || key === '_' || e.code === 'NumpadSubtract' || e.code === 'Minus')) {
+      e.preventDefault();
+      this.setCanvasZoom('out', { anchor: 'center' });
+      return;
+    }
+    if (command && !e.altKey && ((key === 'z' && e.shiftKey) || (key === 'y' && !e.shiftKey))) {
+      e.preventDefault();
+      this.redo();
+      return;
+    }
+    if (command && !e.altKey && key === 'z') {
+      e.preventDefault();
+      this.undo();
+      return;
+    }
+    if (command && e.key.toLowerCase() === 's') {
+      e.preventDefault();
+      this.saveCurrent({ silent: false }).catch(error => alert(error.message));
+      return;
+    }
+    if (command && e.key.toLowerCase() === 'd') {
+      e.preventDefault();
+      this.duplicateSelectedWidget();
+      return;
+    }
+    if (e.key === 'Delete') {
+      if (this.selectedWidgetId) this.deleteSelectedWidget();
+      return;
+    }
+    if (command && key === 'a' && this.currentLayout?.widgets?.length) {
+      e.preventDefault();
+      this.selectedWidgetIds = this.currentLayout.widgets.map(w => w.id);
+      this.selectedWidgetId = this.selectedWidgetIds[this.selectedWidgetIds.length - 1];
+      this.selectedWidget = this.currentLayout.widgets.find(w => w.id === this.selectedWidgetId) || null;
+      this.paneMode = 'widget';
+      this.renderCanvas();
+      this.renderProps();
+      return;
+    }
+    if (e.key === 'Escape' && this.selectedWidgetId && !document.querySelector('.interactive-context-menu')) {
+      this.selectedWidgetId = null;
+      this.selectedWidgetIds = [];
+      this.selectedWidget = null;
+      this.renderCanvas();
+      this.renderProps();
+      return;
+    }
+    const directions = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] };
+    const direction = directions[e.key];
+    if (!direction || !this.selectedWidgetId || command || e.altKey) return;
+    const selected = this._selectionIds().map(id => this.currentLayout?.widgets?.find(item => item.id === id)).filter(Boolean);
+    const rect = this.el.canvas?.getBoundingClientRect();
+    if (!selected.length || !rect?.width || !rect?.height) return;
+    e.preventDefault();
+    const step = e.shiftKey ? 10 : 1;
+    let ddx = direction[0] * step / rect.width * 100;
+    let ddy = direction[1] * step / rect.height * 100;
+    ddx = Math.max(-Math.min(...selected.map(w => w.x)), Math.min(100 - Math.max(...selected.map(w => w.x + w.w)), ddx));
+    ddy = Math.max(-Math.min(...selected.map(w => w.y)), Math.min(100 - Math.max(...selected.map(w => w.y + w.h)), ddy));
+    for (const widget of selected) { widget.x += ddx; widget.y += ddy; }
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
+  },
+
   refresh() {
     // Authentication can complete after Editor.init() has already attempted
     // its first API load. Re-run the complete load after sign-in so the layout
@@ -410,6 +533,7 @@ const Editor = {
     this.renderSidebar();
     this.renderCanvas();
     this.renderProps();
+    this._scheduleZoomSync();
   },
 
   async fetchLayouts(epoch = this._fetchEpoch) {
@@ -532,6 +656,8 @@ const Editor = {
       }
       return w;
     });
+    // One representation (percent geometry, props.content, explicit clock formats); see js/layout-model.js.
+    if (window.LayoutModel) window.LayoutModel.normalizeLayout(l);
     return l;
   },
 
@@ -626,12 +752,14 @@ const Editor = {
 
   switchToLayout(id) {
     this.currentLayoutId = id;
+    this._historyBaseline(this.currentLayout);
     this.selectedWidgetId = null;
     this.selectedWidget = null;
     this.renderSidebar();
     this.renderCanvas();
     this.renderProps();
     this.updateInfo();
+    this.resetZoomToFit();
 
     // GET /api/layouts intentionally redacts protected RTSP sources. Load the
     // authenticated edit representation before the next save, otherwise any
@@ -647,6 +775,7 @@ const Editor = {
       if (index < 0) return;
       this.layouts[index] = this._normalizeLayout(fullLayout);
       this._layoutLoadReadyId = id;
+      this._historyBaseline(this.layouts[index]);
       this.renderSidebar();
       this.renderCanvas();
       this.renderProps();
@@ -692,14 +821,26 @@ const Editor = {
       }
     }
 
-    const visibleLayouts = search
+    const byName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''), undefined, { numeric: true, sensitivity: 'base' });
+    const byUpdated = (a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')) || byName(a, b);
+    const visibleLayouts = (search
       ? this.layouts.filter(l => String(l.name || '').toLowerCase().includes(search))
-      : this.layouts.filter(l => (l.folder_id || null) === (this.browserFolderId || null));
+      : this.layouts.filter(l => (l.folder_id || null) === (this.browserFolderId || null))
+    ).slice().sort(this.browserSort === 'name' ? byName : byUpdated);
+    const ago = iso => {
+      const t = Date.parse(iso || '');
+      if (!Number.isFinite(t)) return '';
+      const m = Math.round((Date.now() - t) / 60000);
+      if (m < 1) return 'just now';
+      if (m < 60) return `${m} min ago`;
+      if (m < 1440) return `${Math.round(m / 60)} h ago`;
+      return new Date(t).toLocaleDateString();
+    };
     const visibleFolders = search ? [] : this.folders.filter(f => (f.parent_id || null) === (this.browserFolderId || null));
 
     E.layoutBrowserList.innerHTML = [
       ...visibleFolders.map(folder => `<div style="display:flex;align-items:center;gap:.25rem;padding:.35rem;border-radius:5px;" data-folder-row="${this.esc(folder.id)}"><button type="button" data-folder-open="${this.esc(folder.id)}" style="flex:1;text-align:left;border:0;background:none;color:var(--text);cursor:pointer;padding:.3rem;">📁 ${this.esc(folder.name)}</button><button type="button" data-folder-rename="${this.esc(folder.id)}" title="Rename folder" style="border:0;background:none;color:var(--text-muted);cursor:pointer;">✎</button><button type="button" data-folder-delete="${this.esc(folder.id)}" title="Delete empty folder" style="border:0;background:none;color:var(--danger);cursor:pointer;">🗑</button></div>`),
-      ...visibleLayouts.map(layout => `<div style="display:flex;align-items:center;gap:.35rem;padding:.35rem;border-radius:5px;${layout.id === this.currentLayoutId ? 'background:rgba(167,139,250,.16);' : ''}" data-layout-row="${this.esc(layout.id)}"><button type="button" data-layout-open="${this.esc(layout.id)}" style="flex:1;min-width:0;text-align:left;border:0;background:none;color:var(--text);cursor:pointer;padding:.25rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${layout.interactive ? '🕹️' : '📐'} ${this.esc(layout.name)} <small style="color:var(--text-muted);">· ${(layout.widgets || []).length} widget(s)</small></button><button type="button" data-layout-rename="${this.esc(layout.id)}" title="Rename layout" style="border:0;background:none;color:var(--text-muted);cursor:pointer;">✎</button><button type="button" data-layout-delete="${this.esc(layout.id)}" title="Delete layout" style="border:0;background:none;color:var(--danger);cursor:pointer;">🗑</button><select data-layout-move="${this.esc(layout.id)}" title="Move layout" style="max-width:92px;font-size:.7rem;background:var(--bg);color:var(--text);border:1px solid var(--border);"><option value="">Root</option>${this.folders.map(f => `<option value="${this.esc(f.id)}" ${layout.folder_id === f.id ? 'selected' : ''}>${this.esc(f.name)}</option>`).join('')}</select></div>`),
+      ...visibleLayouts.map(layout => `<div style="display:flex;align-items:center;gap:.35rem;padding:.35rem;border-radius:5px;${layout.id === this.currentLayoutId ? 'background:rgba(167,139,250,.16);' : ''}" data-layout-row="${this.esc(layout.id)}"><button type="button" data-layout-open="${this.esc(layout.id)}" style="flex:1;min-width:0;text-align:left;border:0;background:none;color:var(--text);cursor:pointer;padding:.25rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${layout.interactive ? '🕹️' : '📐'} ${this.esc(layout.name)} <small style="color:var(--text-muted);">· ${layout.canvas_orientation === 'portrait' ? 'portrait' : 'landscape'} · ${(layout.widgets || []).length} widget(s)${layout.updated_at ? ' · ' + this.esc(ago(layout.updated_at)) : ''}</small></button><button type="button" data-layout-rename="${this.esc(layout.id)}" title="Rename layout" style="border:0;background:none;color:var(--text-muted);cursor:pointer;">✎</button><button type="button" data-layout-delete="${this.esc(layout.id)}" title="Delete layout" style="border:0;background:none;color:var(--danger);cursor:pointer;">🗑</button><select data-layout-move="${this.esc(layout.id)}" title="Move layout" style="max-width:92px;font-size:.7rem;background:var(--bg);color:var(--text);border:1px solid var(--border);"><option value="">Root</option>${this.folders.map(f => `<option value="${this.esc(f.id)}" ${layout.folder_id === f.id ? 'selected' : ''}>${this.esc(f.name)}</option>`).join('')}</select></div>`),
     ].join('') || `<div style="padding:1rem;text-align:center;color:var(--text-muted);">${search ? 'No matching layouts' : 'This folder is empty'}</div>`;
 
     E.layoutBrowserList.querySelectorAll('[data-folder-open]').forEach(btn => btn.onclick = (e) => {
@@ -1004,6 +1145,10 @@ const Editor = {
     } else {
       E.canvas.classList.remove('interactive-grid-visible');
     }
+    this._bindCanvasZoom();
+    this.syncCanvasZoom();
+    // Installed fonts (e.g. Lobster) must be loaded in the editor document for the canvas to look like the player.
+    if (typeof this._fetchInstalledFonts === 'function' && !this._installedFontsPromise) this._fetchInstalledFonts().catch?.(() => {});
     E.canvas.innerHTML = widgets.slice().sort((a, b) => a.z - b.z).map(w => this.renderLayoutWidget(w)).join('');
     this._fitTrafficTemplateText();
     this.bindLayoutWidgetNodes();
@@ -1143,7 +1288,8 @@ const Editor = {
   },
 
   renderLayoutWidget(w) {
-    const sel = w.id === this.selectedWidgetId ? 'selected' : '';
+    const selectedIds = this._selectionIds();
+    const sel = selectedIds.includes(w.id) ? (selectedIds.length > 1 ? (w.id === this.selectedWidgetId ? 'selected multi-selected primary-selected' : 'selected multi-selected') : 'selected') : '';
     const label = w.props?._addon_label || (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
     const rotation = Math.max(-180, Math.min(180, Number.isFinite(Number(w.props?.rotation)) ? Number(w.props.rotation) : 0));
     const x = Math.max(0, Math.min(100, Number(w.x) || 0));
@@ -1528,7 +1674,8 @@ const Editor = {
     return `<div class="editor-calendar-preview" data-calendar-preview-id="${this.esc(w.id)}"><div class="editor-calendar-title">📆 ${this.esc(source ? 'iCal Calendar' : 'US Holidays')}</div>${rows || '<div class="editor-calendar-empty">No upcoming events</div>'}${source ? `<small class="editor-calendar-status">Source configured: ${this.esc(source)}</small>` : '<small class="editor-calendar-status">Editor preview uses US holidays</small>'}</div>`;
   },
 
-  _formatEditorClock(format) {
+  _formatEditorClock(format, showSeconds) {
+    if (window.LayoutModel) return window.LayoutModel.formatClock(format, showSeconds);
     const now = new Date();
     const pad = value => String(value).padStart(2, '0');
     const h24 = now.getHours();
@@ -1586,7 +1733,7 @@ const Editor = {
     if (!this.el?.canvas) return;
     this.el.canvas.querySelectorAll('[data-editor-clock-id]').forEach(node => {
       const widget = (this.currentLayout?.widgets || []).find(item => item.id === node.dataset.editorClockId);
-      if (widget) node.textContent = this._formatEditorClock(widget.props?.format);
+      if (widget) node.textContent = this._formatEditorClock(widget.props?.format, widget.props?.show_seconds);
     });
     this.el.canvas.querySelectorAll('[data-editor-date-id]').forEach(node => {
       const widget = (this.currentLayout?.widgets || []).find(item => item.id === node.dataset.editorDateId);
@@ -1671,12 +1818,24 @@ const Editor = {
     </div>`;
   },
 
+  /** font-family declaration for a preview, from the widget's font_family (same sanitizing as player.js). */
+  _previewFontFamilyCss(p) {
+    const family = String((p && (p.font_family || p.fontFamily)) || '').trim();
+    return /^[A-Za-z0-9 _,'"-]{1,160}$/.test(family) ? `font-family:${family.replace(/"/g, "'")};` : '';
+  },
+
   layoutWidgetInner(w) {
     const p = w.props || {};
     // Normal (display) widgets
     if (w.type === 'text') {
+      // Rendered like player.js: centred flex box, player default size 24, align, shadow and outline.
       const fontFamily = this.esc(p.font_family || p.fontFamily || 'sans-serif');
-      return `<div style="font-size:${this.editorFontCss(p.font_size || p.fontSize || 16)};color:${this.esc(p.color || '#fff')};font-family:${fontFamily};padding:4px;">${this.esc(p.content || '')}</div>`;
+      const align = ['left', 'center', 'right', 'justify'].includes(String(p.align || '').toLowerCase()) ? String(p.align).toLowerCase() : 'center';
+      const justify = align === 'left' ? 'flex-start' : align === 'right' ? 'flex-end' : 'center';
+      const cssColor = value => /^#[0-9a-fA-F]{3,8}$/.test(String(value || '')) ? String(value) : '#000000';
+      const shadow = p.text_shadow_enabled ? `text-shadow:${Number(p.text_shadow_x ?? 2) || 0}px ${Number(p.text_shadow_y ?? 2) || 0}px ${Number(p.text_shadow_blur ?? 4) || 0}px ${cssColor(p.text_shadow_color)};` : '';
+      const outline = p.text_outline_enabled ? `-webkit-text-stroke:${Number(p.text_outline_width ?? 1) || 0}px ${cssColor(p.text_outline_color)};` : '';
+      return `<div class="editor-text-preview" style="width:100%;height:100%;display:flex;align-items:center;justify-content:${justify};overflow:hidden;font-size:${this.editorFontCss(p.font_size || p.fontSize || 24)};color:${this.esc(p.color || '#fff')};font-family:${fontFamily};text-align:${align};${shadow}${outline}">${this.esc(window.LayoutModel ? window.LayoutModel.textOf(p) : (p.content ?? p.text ?? ''))}</div>`;
     }
     if (w.type === 'image') {
       const fit = ['cover', 'contain', 'fill', 'none', 'scale-down'].includes(p.fit) ? p.fit : 'cover';
@@ -1697,7 +1856,7 @@ const Editor = {
     if (w.type === 'clock') {
       const fontFamily = this.esc(p.font_family || p.fontFamily || 'sans-serif');
       const color = this.esc(p.color || '#ffffff');
-      return `<div data-editor-clock-id="${this.esc(w.id)}" style="font-size:${this.editorFontCss(Math.max(6, Math.min(400, Number(p.font_size) || 36)))};font-weight:bold;color:${color};font-family:${fontFamily};text-align:center;line-height:1;">${this.esc(this._formatEditorClock(p.format))}</div>`;
+      return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;"><div data-editor-clock-id="${this.esc(w.id)}" style="white-space:nowrap;font-size:${this.editorFontCss(Math.max(6, Math.min(400, Number(p.font_size) || 36)))};font-weight:bold;color:${color};font-family:${fontFamily};text-align:center;line-height:1;">${this.esc(this._formatEditorClock(p.format, p.show_seconds))}</div></div>`;
     }
     if (w.type === 'date') {
       const fontFamily = this.esc(p.font_family || p.fontFamily || 'sans-serif');
@@ -1710,7 +1869,7 @@ const Editor = {
       const units = String(p.units || 'metric') === 'imperial' ? '°F' : '°C';
       const city = p.city || p.location || 'Choose a location';
       const days = Math.max(1, Math.min(5, Number(p.shown_days) || 4));
-      return `<div class="editor-weather-preview" data-weather-preview-id="${this.esc(w.id)}"><div class="editor-weather-location">${this.esc(city)}</div><div class="editor-weather-current"><span class="editor-weather-icon" style="display:inline-flex;width:1.4em;height:1.4em;flex:0 0 1.4em;">${this._weatherIconHtml(2, false, p)}</span><span class="editor-weather-temp">—${units}</span></div><div class="editor-weather-forecast">${Array.from({length: days}, (_, i) => `<div><b>${i === 0 ? 'Today' : 'Day ' + (i + 1)}</b><span>— / —${units}</span></div>`).join('')}</div><small class="editor-weather-status">Loading weather…</small></div>`;
+      return `<div class="editor-weather-preview" data-weather-preview-id="${this.esc(w.id)}" style="${this._previewFontFamilyCss(p)}font-size:${this.editorFontCss(Math.max(6, Math.min(200, Number(p.font_size) || 16)))};"><div class="editor-weather-location">${this.esc(city)}</div><div class="editor-weather-current"><span class="editor-weather-icon" style="display:inline-flex;width:1.4em;height:1.4em;flex:0 0 1.4em;">${this._weatherIconHtml(2, false, p)}</span><span class="editor-weather-temp">—${units}</span></div><div class="editor-weather-forecast">${Array.from({length: days}, (_, i) => `<div><b>${i === 0 ? 'Today' : 'Day ' + (i + 1)}</b><span>— / —${units}</span></div>`).join('')}</div><small class="editor-weather-status">Loading weather…</small></div>`;
     }
     if (w.type === 'traffic') {
       const templatePreview = this._trafficTemplatePreviewHtml(w);
@@ -1719,7 +1878,7 @@ const Editor = {
       const defaultTrafficKey = p.traffic_variable || 'traffic_summary';
       const defaultTrafficValues = { traffic_summary: '3 traffic events', traffic_incidents: '1', traffic_crashes_closures: 'Crash on I-80 eastbound', traffic_closures: '1', traffic_delays: '1' };
       const defaultTrafficValue = defaultTrafficValues[defaultTrafficKey] || defaultTrafficValues.traffic_summary;
-      return `<div class="editor-traffic-preview" data-traffic-preview-id="${this.esc(w.id)}" style="width:100%;height:100%;padding:.5rem;box-sizing:border-box;overflow:hidden;color:#fff;background:rgba(30,41,59,.55);"><div style="font-weight:700;">🚧 ${this.esc(area)}</div><div class="editor-traffic-default-variable" style="font-size:1.15em;font-weight:700;margin-top:.35rem;">${this.esc(defaultTrafficValue)}</div><div class="editor-traffic-list" style="margin-top:.4rem;font-size:.8em;"><div>Select an area to load road events</div></div><small class="editor-traffic-status" style="display:block;margin-top:.35rem;color:#94a3b8;">Traffic preview</small></div>`;
+      return `<div class="editor-traffic-preview" data-traffic-preview-id="${this.esc(w.id)}" style="${this._previewFontFamilyCss(p)}font-size:${this.editorFontCss(Math.max(6, Math.min(200, Number(p.font_size) || 16)))};width:100%;height:100%;padding:.5em;box-sizing:border-box;overflow:hidden;color:#fff;background:rgba(30,41,59,.55);"><div style="font-weight:700;">🚧 ${this.esc(area)}</div><div class="editor-traffic-default-variable" style="font-size:1.15em;font-weight:700;margin-top:.35rem;">${this.esc(defaultTrafficValue)}</div><div class="editor-traffic-list" style="margin-top:.4rem;font-size:.8em;"><div>Select an area to load road events</div></div><small class="editor-traffic-status" style="display:block;margin-top:.35rem;color:#94a3b8;">Traffic preview</small></div>`;
     }
     if (w.type === 'countdown') {
       const fontSize = this.editorFontCss(Math.max(8, Math.min(160, Number(p.font_size) || 48)));
@@ -1798,66 +1957,16 @@ const Editor = {
   snapToWidgetEdges(candidateX, candidateY, w, thresholdX, thresholdY) {
     const wW = Number(w.w) || 0;
     const wH = Number(w.h) || 0;
-    const nx = Math.max(0, Math.min(100 - wW, candidateX));
-    const ny = Math.max(0, Math.min(100 - wH, candidateY));
     const snap = this._tplSnapGrid || { enabled: true, visible: true, size: 10, snap_size: 10 };
-    if (!snap.enabled) return { nx, ny, snapped: false };
-
-    const myZ = Number(w.z) || 0;
-    const threshX = Math.max(Number(thresholdX) || 0, 3);
-    const threshY = Math.max(Number(thresholdY) || 0, 3);
-    const others = (this.currentLayout?.widgets || [])
-      .filter(other => other.id !== w.id && other.id != null && Math.abs((Number(other.z) || 0) - myZ) < 0.5)
-      .map(other => {
-        const x = Number(other.x) || 0;
-        const y = Number(other.y) || 0;
-        const width = Number(other.w) || 0;
-        const height = Number(other.h) || 0;
-        return {
-          x: [x, x + width, x + width / 2],
-          y: [y, y + height, y + height / 2],
-        };
-      });
-
-    let bestX = nx;
-    let bestY = ny;
-    let bestDistanceX = Infinity;
-    let bestDistanceY = Infinity;
-
-    for (const other of others) {
-      for (const edge of other.x) {
-        const leftDistance = Math.abs(nx - edge);
-        if (leftDistance <= threshX && leftDistance < bestDistanceX) {
-          bestDistanceX = leftDistance;
-          bestX = edge;
-        }
-        const rightDistance = Math.abs(nx + wW - edge);
-        if (rightDistance <= threshX && rightDistance < bestDistanceX) {
-          bestDistanceX = rightDistance;
-          bestX = edge - wW;
-        }
-      }
-      for (const edge of other.y) {
-        const topDistance = Math.abs(ny - edge);
-        if (topDistance <= threshY && topDistance < bestDistanceY) {
-          bestDistanceY = topDistance;
-          bestY = edge;
-        }
-        const bottomDistance = Math.abs(ny + wH - edge);
-        if (bottomDistance <= threshY && bottomDistance < bestDistanceY) {
-          bestDistanceY = bottomDistance;
-          bestY = edge - wH;
-        }
-      }
+    if (!snap.enabled || typeof window.LayoutModel === 'undefined') {
+      const nx = Math.max(0, Math.min(100 - wW, candidateX));
+      const ny = Math.max(0, Math.min(100 - wH, candidateY));
+      return { nx, ny, snapped: false };
     }
-
-    const snappedX = Number.isFinite(bestDistanceX);
-    const snappedY = Number.isFinite(bestDistanceY);
-    return {
-      nx: snappedX ? Math.max(0, Math.min(100 - wW, bestX)) : nx,
-      ny: snappedY ? Math.max(0, Math.min(100 - wH, bestY)) : ny,
-      snapped: snappedX || snappedY,
-    };
+    const myZ = Number(w.z) || 0;
+    const others = (this.currentLayout?.widgets || []).filter(other => other.id !== w.id && other.id != null && Math.abs((Number(other.z) || 0) - myZ) < 0.5);
+    const result = window.LayoutModel.snapPosition(candidateX, candidateY, wW, wH, others, thresholdX, thresholdY);
+    return { nx: result.x, ny: result.y, snapped: result.snapped, snappedX: result.snappedX, snappedY: result.snappedY };
   },
 
   bindLayoutWidgetNodes() {
@@ -1868,10 +1977,28 @@ const Editor = {
       node.onpointerdown = e => {
         if (e.button !== 0) return;
         e.stopPropagation();
+        // Shift/Ctrl/Cmd+click adds or removes a widget from the selection; a plain click on a widget that is
+        // already part of a multi-selection keeps the group so it can be dragged together.
+        const additive = e.shiftKey || e.ctrlKey || e.metaKey;
+        let ids = this._selectionIds();
+        if (additive && ids.includes(id) && ids.length > 1) {
+          ids = ids.filter(x => x !== id);
+          this.selectedWidgetIds = ids;
+          this.selectedWidgetId = ids[ids.length - 1];
+          this.selectedWidget = this.currentLayout?.widgets?.find(x => x.id === this.selectedWidgetId) || null;
+          this._syncSelectionClasses();
+          this.renderProps();
+          return;
+        }
+        this._pendingCollapse = (!additive && ids.length > 1 && ids.includes(id)) ? id : null;
+        if (additive) ids = [...ids.filter(x => x !== id), id];
+        else if (!ids.includes(id)) ids = [id];
+        this.selectedWidgetIds = ids;
         this.selectedWidgetId = id;
         const w = this.currentLayout?.widgets?.find(x => x.id === id);
         this.selectedWidget = w || null;
         this.paneMode = 'widget';
+        this._syncSelectionClasses();
         const rect = E.canvas.getBoundingClientRect();
         this.dragState = null;
         this.resizeState = null;
@@ -1906,7 +2033,10 @@ const Editor = {
             rect,
           };
         } else {
-          this.dragState = { id, startX: e.clientX, startY: e.clientY, x: w?.x || 0, y: w?.y || 0, rect };
+          const group = ids.length > 1
+            ? ids.map(gid => this.currentLayout?.widgets?.find(x => x.id === gid)).filter(Boolean).map(g => ({ id: g.id, x: Number(g.x) || 0, y: Number(g.y) || 0, w: Number(g.w) || 0, h: Number(g.h) || 0 }))
+            : null;
+          this.dragState = { id, startX: e.clientX, startY: e.clientY, x: w?.x || 0, y: w?.y || 0, rect, group };
         }
         node.setPointerCapture(e.pointerId);
         this.renderProps();
@@ -1924,6 +2054,7 @@ const Editor = {
           while (rotation < -180) rotation += 360;
           w.props = w.props || {};
           w.props.rotation = Math.max(-180, Math.min(180, rotation));
+          this.rotationState.moved = true;
           node.style.transform = `rotate(${w.props.rotation}deg)`;
           const input = this.el.props?.querySelector('[data-prop="rotation"]');
           if (input) input.value = String(Math.round(w.props.rotation));
@@ -1931,9 +2062,27 @@ const Editor = {
         }
         const s = this.dragState?.id === id ? this.dragState : this.resizeState?.id === id ? this.resizeState : null;
         if (!s) return;
-        const dx = ((e.clientX - s.startX) / s.rect.width) * 100;
-        const dy = ((e.clientY - s.startY) / s.rect.height) * 100;
+        let dx = ((e.clientX - s.startX) / s.rect.width) * 100;
+        let dy = ((e.clientY - s.startY) / s.rect.height) * 100;
+        if (!s.moved && Math.abs(e.clientX - s.startX) < 2 && Math.abs(e.clientY - s.startY) < 2) return;
+        s.moved = true;
         const snap = this._tplSnapGrid || { enabled: true, visible: true, size: 10, snap_size: 10 };
+        if (this.dragState?.id === id && s.group) {
+          // Group drag: move every selected widget by the same offset, kept inside the canvas as a block.
+          const minX = Math.min(...s.group.map(g => g.x)), minY = Math.min(...s.group.map(g => g.y));
+          const maxX = Math.max(...s.group.map(g => g.x + g.w)), maxY = Math.max(...s.group.map(g => g.y + g.h));
+          dx = Math.max(-minX, Math.min(100 - maxX, dx));
+          dy = Math.max(-minY, Math.min(100 - maxY, dy));
+          for (const g of s.group) {
+            const gw = this.currentLayout?.widgets?.find(x => x.id === g.id);
+            if (!gw) continue;
+            gw.x = g.x + dx;
+            gw.y = g.y + dy;
+            const gnode = this._widgetNode(g.id);
+            if (gnode) { gnode.style.left = gw.x + '%'; gnode.style.top = gw.y + '%'; }
+          }
+          return;
+        }
         if (this.dragState?.id === id) {
           let nx = Math.max(0, Math.min(100 - w.w, s.x + dx));
           let ny = Math.max(0, Math.min(100 - w.h, s.y + dy));
@@ -1945,13 +2094,8 @@ const Editor = {
             const threshY = (snap.snap_size / s.rect.height) * 100;
             // Snap to widget edges first (higher priority), then snap to grid
             const edgeSnap = this.snapToWidgetEdges(nx, ny, w, threshX, threshY);
-            if (edgeSnap.snapped) {
-              nx = edgeSnap.nx;
-              ny = edgeSnap.ny;
-            } else {
-              nx = this.snapToGrid(nx, gridCellX, threshX);
-              ny = this.snapToGrid(ny, gridCellY, threshY);
-            }
+            nx = edgeSnap.snappedX ? edgeSnap.nx : this.snapToGrid(nx, gridCellX, threshX);
+            ny = edgeSnap.snappedY ? edgeSnap.ny : this.snapToGrid(ny, gridCellY, threshY);
           }
           w.x = nx;
           w.y = ny;
@@ -2009,11 +2153,21 @@ const Editor = {
         node.style.height = w.h + '%';
       };
       node.onpointerup = () => {
+        const changed = !!(this.dragState?.moved || this.resizeState?.moved || this.rotationState?.moved);
         this.dragState = null;
         this.resizeState = null;
         this.rotationState = null;
-        this.saveCurrent();
-        this.renderCanvas();
+        // A plain click selects; only a real move/resize/rotate is saved (and becomes an undo step).
+        if (changed) {
+          this.saveCurrent();
+          this.renderCanvas();
+        } else if (this._pendingCollapse === id) {
+          // A plain click (no drag) on one widget of a group selects just that widget.
+          this.selectedWidgetIds = [id];
+          this._syncSelectionClasses();
+        }
+        this._pendingCollapse = null;
+        this.renderProps();
       };
       node.oncontextmenu = e => {
         e.preventDefault();
@@ -2165,6 +2319,15 @@ const Editor = {
     if (mode === 'widget') {
       if (!this.selectedWidget) {
         E.props.insertAdjacentHTML('beforeend', '<p class="props-empty" style="margin-top:10px;">Click a widget on the canvas to edit its properties.</p>');
+        this.renderLayoutCanvasProperties();
+        // Rotation / set settings live in the Slideshow pane (own ids and handlers); link to it from here.
+        E.props.insertAdjacentHTML('beforeend', '<div class="prop-group" style="margin-top:10px;"><button type="button" class="btn btn-secondary btn-sm" data-open-rotation style="width:100%;">🔁 Rotation &amp; set settings…</button></div>');
+        E.props.querySelector('[data-open-rotation]')?.addEventListener('click', () => { this.paneMode = 'slideshow'; this.renderProps(); });
+        return;
+      }
+      const multi = this._selectionIds();
+      if (multi.length > 1) {
+        this.renderMultiSelectionProps(multi);
         return;
       }
       this.renderLayoutWidgetProps(this.selectedWidget);
@@ -2467,7 +2630,7 @@ const Editor = {
         <summary><span>Canvas</span><small>${widgets.length} widget${widgets.length === 1 ? '' : 's'}</small></summary>
         <div class="tpl-prop-section-body">
           <div class="prop-group"><label>Mode</label>
-            <select id="prop-layout-type" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
+            <select id="prop-canvas-layout-type" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
               <option value="single" ${widgets.length <= 1 && (layout.page_type || 'single') !== 'set' ? 'selected' : ''}>Single layout</option>
               <option value="set" ${layout.page_type === 'set' ? 'selected' : ''}>Slideshow (multiple layouts)</option>
             </select>
@@ -2490,7 +2653,7 @@ const Editor = {
       </details>
       ${widgetList}
     `);
-    const typeSel = document.getElementById('prop-layout-type');
+    const typeSel = E.props.querySelector('#prop-canvas-layout-type');
     if (typeSel) typeSel.onchange = e => { layout.page_type = e.target.value; this.saveCurrent(); };
     const orientationSel = document.getElementById('prop-layout-orientation');
     if (orientationSel) orientationSel.onchange = e => {
@@ -2591,7 +2754,7 @@ const Editor = {
     let defaultsHtml = '';
     if (w.type === 'text') {
       defaultsHtml = `
-        <div class="prop-group"><label>Content</label><textarea data-prop="content" rows="2" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(p.content || '')}</textarea></div>
+        <div class="prop-group"><label>Content</label><textarea data-prop="content" rows="2" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(window.LayoutModel ? window.LayoutModel.textOf(p) : (p.content ?? p.text ?? ''))}</textarea></div>
         <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#ffffff')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
         <div class="prop-group"><label>Font Size</label><input type="number" data-prop="font_size" value="${this.esc(String(p.font_size || 24))}" min="6" max="400" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Font Family</label><div style="display:flex;gap:6px;"><select data-prop="font_family" class="font-family-select select" data-select-id="${this.esc(w.id)}" style="flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="sans-serif" selected>Loading…</option></select><input data-prop="font_family_custom" value="${this.esc(p.font_family || p.fontFamily || '')}" placeholder="CSS font-family, e.g. Arial, Helvetica, sans-serif" class="text-input font-family-custom-input" style="${'display:none;'}flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><button type="button" data-action="browse-font" class="text-input" style="padding:6px 10px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg-elev,#21262d);color:var(--text,#e6edf3);cursor:pointer;">Browse…</button></div></div>
@@ -3497,6 +3660,9 @@ const Editor = {
 
   async saveCurrent(options = {}) {
     const silent = options.silent !== false;
+    // Every edit path (drag, resize, props, delete, nudge, duplicate…) ends in saveCurrent, so the undo history is
+    // recorded here, before the autosave: an autosaved slip stays one Ctrl+Z away.
+    if (!options.skipHistory) this._recordHistory();
     const pendingLayoutLoad = this._layoutLoadPromise;
     if (pendingLayoutLoad && this._layoutLoadId === this.currentLayoutId) {
       try {
@@ -3524,11 +3690,18 @@ const Editor = {
     // Queue writes so a fast drag/input sequence cannot let an older request
     // finish after a newer one and overwrite the latest draft.
     const snapshot = JSON.parse(JSON.stringify(layout));
+    const saveSeq = this._saveSeq = (this._saveSeq || 0) + 1;
+    const sentKey = this._historySnapshot(snapshot);
     const operation = this._savePromise.then(async () => {
       const saved = await API.saveLayout(snapshot);
       this._normalizeLayout(saved);
+      // A newer queued save (another edit, an undo) owns the in-memory layout; only the latest answer replaces it.
+      if (saveSeq !== this._saveSeq) return saved;
       const idx = this.layouts.findIndex(l => l.id === saved.id);
       if (idx >= 0) this.layouts[idx] = saved;
+      // The server's copy can differ cosmetically (f32 rounding, defaults); it is the same history step.
+      const historyEntry = this._history?.[saved.id];
+      if (historyEntry && historyEntry.base === sentKey) historyEntry.base = this._historySnapshot(saved);
       if (this.selectedWidgetId && saved.widgets) {
         const live = saved.widgets.find(x => x.id === this.selectedWidgetId);
         if (live) this.selectedWidget = live;
@@ -3538,7 +3711,11 @@ const Editor = {
     });
     this._savePromise = operation.catch(() => {});
     try {
-      return await operation;
+      const saved = await operation;
+      if (!silent && !this._publishBusy && this.el.publishStatus) {
+        this.el.publishStatus.textContent = 'Saved, not on screens yet';
+      }
+      return saved;
     } catch (e) {
       if (!silent) throw e;
       console.warn(e);
@@ -3591,15 +3768,494 @@ const Editor = {
 
 
 
+  // ── Zoom / pan ───────────────────────────────────────────────────────────
+  // Zoom changes the canvas element's CSS width (never a transform), so pointer maths (percent of the canvas rect)
+  // and the cqw-based font sizes stay exact at every zoom level.
+  //   fit     = stylesheet's responsive size (window)
+  //   design  = 100% of the authored design size (960×540 / 540×960)
+  //   actual  = 1:1 real output size (1920×1080 / 1080×1920) — 200% of the design size
+  _zoomOrientation() { return this.currentLayout?.canvas_orientation === 'portrait' ? 'portrait' : 'landscape'; },
+  _designWidth() { return window.LayoutModel ? window.LayoutModel.designWidth(this._zoomOrientation()) : (this._zoomOrientation() === 'portrait' ? 540 : 960); },
+  _outputWidth() { return window.LayoutModel ? window.LayoutModel.outputWidth(this._zoomOrientation()) : (this._zoomOrientation() === 'portrait' ? 1080 : 1920); },
+
+  resetZoomToFit() {
+    this._canvasZoom = 'fit';
+    try { localStorage.removeItem('signage.editorZoom'); } catch (_e) {}
+    this.setCanvasZoom('fit');
+  },
+
+  _canvasViewport() { return document.getElementById('interactive-canvas-viewport'); },
+
+  /** True when the editor page is visible and the viewport has a real size (not a hidden tab or an unsized flex child). */
+  _canvasIsMeasurable() {
+    const page = this.el?.page || document.getElementById('page-editor');
+    const viewport = this._canvasViewport();
+    if (!page || !viewport || !page.classList.contains('active')) return false;
+    const style = getComputedStyle(page);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const r = viewport.getBoundingClientRect();
+    return r.width >= 160 && r.height >= 80;
+  },
+
+  _currentZoomPercent() {
+    const width = this.el.canvas?.getBoundingClientRect().width;
+    return window.LayoutModel ? window.LayoutModel.zoomPercent(width, this._zoomOrientation()) : null;
+  },
+
+  _updateZoomLabel() {
+    const toggle = document.getElementById('canvas-zoom-toggle');
+    const mode = this._canvasZoom || 'fit';
+    const percent = this._currentZoomPercent();
+    const text = window.LayoutModel ? window.LayoutModel.zoomControlLabel(mode, percent) : (mode === 'fit' ? 'Fit' : `${percent || ''}%`);
+    if (toggle) {
+      toggle.textContent = text;
+      toggle.title = percent != null
+        ? `${text} — percent of the design size (100% = ${this._designWidth()}px)`
+        : 'Canvas size is not ready yet; Fit will be measured once the editor is visible';
+    }
+    const menu = document.getElementById('canvas-zoom-dropdown');
+    if (menu) {
+      const selected = mode === 'fit' ? 'fit'
+        : mode === 'actual' ? 'actual'
+        : mode === 'design' ? '100'
+        : (percent != null && [50, 75, 100, 150, 200].includes(percent) ? String(percent) : '');
+      menu.querySelectorAll('[data-zoom]').forEach(item => {
+        item.setAttribute('aria-selected', item.dataset.zoom === selected ? 'true' : 'false');
+      });
+    }
+    const bar = document.getElementById('canvas-zoom-bar');
+    bar?.querySelectorAll('button[data-zoom="fit"]').forEach(button => {
+      button.setAttribute('aria-pressed', mode === 'fit' ? 'true' : 'false');
+    });
+  },
+
+  _setZoomMenuOpen(open) {
+    const menu = document.getElementById('canvas-zoom-dropdown');
+    const toggle = document.getElementById('canvas-zoom-toggle');
+    if (!menu || !toggle) return;
+    menu.hidden = !open;
+    toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+  },
+
+  syncCanvasZoom() {
+    const mode = this._canvasZoom || 'fit';
+    const orientation = this._zoomOrientation();
+    if (mode === 'fit') this.setCanvasZoom('fit');
+    else if (this._lastSyncedOrientation && this._lastSyncedOrientation !== orientation) {
+      this.setCanvasZoom(mode, { anchor: 'center' });
+    } else {
+      this._updateZoomLabel();
+    }
+    this._lastSyncedOrientation = orientation;
+  },
+
+  /** Called when the Layout Editor section becomes visible (nav, login, tab). */
+  onEditorShown() {
+    this._scheduleZoomSync();
+  },
+
+  _scheduleZoomSync() {
+    if (this._zoomSyncTimer) cancelAnimationFrame(this._zoomSyncTimer);
+    this._zoomSyncTimer = requestAnimationFrame(() => {
+      this._zoomSyncTimer = requestAnimationFrame(() => {
+        this._zoomSyncTimer = 0;
+        this.syncCanvasZoom();
+      });
+    });
+  },
+
+  _measureFitSize() {
+    const viewport = this._canvasViewport();
+    if (!viewport || !this._canvasIsMeasurable()) return null;
+    const Model = window.LayoutModel;
+    const margin = Model && Model.FIT_MARGIN != null ? Model.FIT_MARGIN : 8;
+    if (Model && typeof Model.fitCanvasSize === 'function') {
+      return Model.fitCanvasSize(viewport.clientWidth, viewport.clientHeight, this._zoomOrientation(), margin);
+    }
+    const boxW = viewport.clientWidth - margin * 2, boxH = viewport.clientHeight - margin * 2;
+    if (boxW < 160 || boxH < 90) return null;
+    const ratio = this._zoomOrientation() === 'portrait' ? 9 / 16 : 16 / 9;
+    const width = Math.floor(Math.min(boxW, boxH * ratio));
+    return width >= 160 ? { width, height: width / ratio } : null;
+  },
+
+  _applyFitSize() {
+    const canvas = this.el?.canvas;
+    const viewport = this._canvasViewport();
+    if (!canvas || !viewport) return;
+    viewport.classList.remove('zoomed');
+    viewport.classList.add('fitting');
+    if (!this._canvasIsMeasurable()) {
+      canvas.style.width = '';
+      this._updateZoomLabel();
+      return;
+    }
+    const size = this._measureFitSize();
+    if (!size) {
+      canvas.style.width = '';
+      this._updateZoomLabel();
+      return;
+    }
+    canvas.style.width = size.width + 'px';
+    this._fitCanvasWidth = size.width;
+    for (let i = 0; i < 8 && (viewport.scrollWidth > viewport.clientWidth || viewport.scrollHeight > viewport.clientHeight); i++) {
+      const next = Math.max(160, size.width - (i + 1));
+      canvas.style.width = next + 'px';
+      this._fitCanvasWidth = next;
+    }
+    viewport.scrollLeft = 0;
+    viewport.scrollTop = 0;
+  },
+
+  _zoomAnchorFromEvent(anchor) {
+    const canvas = this.el?.canvas;
+    const viewport = this._canvasViewport();
+    if (!canvas || !viewport) return null;
+    const rect = canvas.getBoundingClientRect();
+    if (!rect.width || !rect.height) return null;
+    let cx, cy;
+    if (anchor && Number.isFinite(anchor.x) && Number.isFinite(anchor.y)) {
+      cx = anchor.x;
+      cy = anchor.y;
+    } else {
+      const box = viewport.getBoundingClientRect();
+      cx = box.left + box.width / 2;
+      cy = box.top + box.height / 2;
+    }
+    return { fracX: (cx - rect.left) / rect.width, fracY: (cy - rect.top) / rect.height, cx, cy };
+  },
+
+  _restoreZoomAnchor(anchor) {
+    const canvas = this.el?.canvas;
+    const viewport = this._canvasViewport();
+    if (!canvas || !viewport || !anchor) return;
+    const rect = canvas.getBoundingClientRect();
+    viewport.scrollLeft += (rect.left + anchor.fracX * rect.width) - anchor.cx;
+    viewport.scrollTop += (rect.top + anchor.fracY * rect.height) - anchor.cy;
+  },
+
+  setCanvasZoom(mode, options = {}) {
+    const canvas = this.el?.canvas;
+    const viewport = this._canvasViewport();
+    if (!canvas) return;
+    const Model = window.LayoutModel;
+    const currentPercent = this._currentZoomPercent();
+    let next = mode;
+    if (mode === 'in' || mode === 'out') {
+      const from = currentPercent != null ? currentPercent : 100;
+      const stepped = Model ? Model.stepZoomPercent(from, mode) : (mode === 'in' ? from + 25 : from - 25);
+      next = `${stepped}%`;
+    }
+    if (next === '100' || next === '100%' || next === 'design') next = 'design';
+    else if (next === 'actual' || next === '1:1') next = 'actual';
+    else if (next !== 'fit' && next != null) {
+      const raw = typeof next === 'string' && next.endsWith('%') ? next.slice(0, -1) : next;
+      if (typeof raw === 'string' && /^\d+(\.\d+)?$/.test(raw)) {
+        const width = Model ? Model.widthForPercent(raw, this._zoomOrientation()) : this._designWidth() * Number(raw) / 100;
+        next = width;
+        this._zoomPercentMode = Number(raw);
+      } else if (typeof raw === 'number' && raw > 0 && raw <= 400) {
+        const width = Model ? Model.widthForPercent(raw, this._zoomOrientation()) : this._designWidth() * raw / 100;
+        next = width;
+        this._zoomPercentMode = raw;
+      }
+    }
+
+    const anchor = (next !== 'fit') ? this._zoomAnchorFromEvent(options.anchor) : null;
+    this._canvasZoom = (next === 'fit' || next === 'design' || next === 'actual') ? next : (this._zoomPercentMode || next);
+    if (next === 'fit') {
+      this._zoomPercentMode = null;
+      this._applyFitSize();
+    } else if (next === 'design') {
+      this._zoomPercentMode = 100;
+      viewport?.classList.remove('fitting');
+      viewport?.classList.add('zoomed');
+      canvas.style.width = this._designWidth() + 'px';
+    } else if (next === 'actual') {
+      this._zoomPercentMode = null;
+      viewport?.classList.remove('fitting');
+      viewport?.classList.add('zoomed');
+      canvas.style.width = this._outputWidth() + 'px';
+    } else {
+      viewport?.classList.remove('fitting');
+      viewport?.classList.add('zoomed');
+      canvas.style.width = Math.round(next) + 'px';
+    }
+    if (next === 'fit') {
+      if (viewport) { viewport.scrollLeft = 0; viewport.scrollTop = 0; }
+    } else {
+      this._restoreZoomAnchor(anchor);
+    }
+    this._updateZoomLabel();
+    this._fitTrafficTemplateText?.();
+    this._setZoomMenuOpen(false);
+  },
+
+  _bindCanvasZoom() {
+    const viewport = this._canvasViewport();
+    const bar = document.getElementById('canvas-zoom-bar');
+    if (!viewport || !bar) return;
+    if (!this._zoomReady) {
+      this._zoomReady = true;
+      this._canvasZoom = 'fit';
+      try { localStorage.removeItem('signage.editorZoom'); } catch (_e) {}
+    }
+    if (this._canvasZoomBound) return;
+    this._canvasZoomBound = true;
+    const toggle = document.getElementById('canvas-zoom-toggle');
+    const menu = document.getElementById('canvas-zoom-dropdown');
+    toggle?.addEventListener('click', e => {
+      e.stopPropagation();
+      this._setZoomMenuOpen(!!menu?.hidden);
+    });
+    bar.querySelectorAll('[data-zoom]').forEach(button => button.addEventListener('click', e => {
+      e.stopPropagation();
+      this.setCanvasZoom(button.dataset.zoom, { anchor: 'center' });
+    }));
+    document.addEventListener('click', e => {
+      if (!bar.contains(e.target)) this._setZoomMenuOpen(false);
+    });
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape') this._setZoomMenuOpen(false);
+    });
+    viewport.addEventListener('wheel', e => {
+      if (!(e.ctrlKey || e.metaKey)) return;
+      e.preventDefault();
+      this.setCanvasZoom(e.deltaY < 0 ? 'in' : 'out', { anchor: { x: e.clientX, y: e.clientY } });
+    }, { passive: false });
+    // Pan: hold Space and drag, or drag with the middle mouse button, when the canvas can scroll.
+    let pan = null;
+    document.addEventListener('keydown', e => {
+      if (e.code !== 'Space' || e.repeat || e.target?.closest?.('input, textarea, select, button, [contenteditable="true"]')) return;
+      if (!this.el.canvas || this.el.canvas.offsetParent === null || !viewport.classList.contains('zoomed')) return;
+      this._spacePan = true;
+      viewport.classList.add('pan-ready');
+      e.preventDefault();
+    });
+    document.addEventListener('keyup', e => { if (e.code === 'Space') { this._spacePan = false; viewport.classList.remove('pan-ready'); } });
+    viewport.addEventListener('pointerdown', e => {
+      if (!(e.button === 1 || (e.button === 0 && this._spacePan))) return;
+      e.preventDefault();
+      e.stopPropagation();
+      pan = { x: e.clientX, y: e.clientY, left: viewport.scrollLeft, top: viewport.scrollTop, id: e.pointerId };
+      viewport.classList.add('panning');
+      viewport.setPointerCapture(e.pointerId);
+    }, true);
+    viewport.addEventListener('pointermove', e => {
+      if (!pan || e.pointerId !== pan.id) return;
+      viewport.scrollLeft = pan.left - (e.clientX - pan.x);
+      viewport.scrollTop = pan.top - (e.clientY - pan.y);
+    });
+    const end = e => { if (pan && e.pointerId === pan.id) { pan = null; viewport.classList.remove('panning'); } };
+    viewport.addEventListener('pointerup', end);
+    viewport.addEventListener('pointercancel', end);
+    window.addEventListener('resize', () => this._scheduleZoomSync());
+    if (typeof ResizeObserver === 'function' && !this._zoomResizeObserver) {
+      this._zoomResizeObserver = new ResizeObserver(() => this._scheduleZoomSync());
+      this._zoomResizeObserver.observe(viewport);
+      const page = this.el?.page || document.getElementById('page-editor');
+      if (page) this._zoomResizeObserver.observe(page);
+    }
+  },
+
+  // ── Multi-select, align, distribute ─────────────────────────────────────
+  _selectionIds() {
+    if (!this.selectedWidgetId) return [];
+    const ids = Array.isArray(this.selectedWidgetIds) ? this.selectedWidgetIds : [];
+    return ids.includes(this.selectedWidgetId) ? ids.slice() : [this.selectedWidgetId];
+  },
+
+  _widgetNode(id) {
+    return this.el.canvas?.querySelector(`.interactive-widget[data-id="${CSS.escape(String(id))}"]`) || null;
+  },
+
+  _syncSelectionClasses() {
+    const ids = this._selectionIds();
+    this.el.canvas?.querySelectorAll('.interactive-widget[data-type="layout"]').forEach(node => {
+      const on = ids.includes(node.dataset.id);
+      node.classList.toggle('selected', on);
+      node.classList.toggle('multi-selected', on && ids.length > 1);
+      node.classList.toggle('primary-selected', on && ids.length > 1 && node.dataset.id === this.selectedWidgetId);
+    });
+  },
+
+  /** Align the selection: to its own bounding box, or to the canvas when one widget is selected. */
+  alignSelection(mode) {
+    const widgets = this._selectionIds().map(id => this.currentLayout?.widgets?.find(w => w.id === id)).filter(Boolean);
+    if (!widgets.length) return;
+    const box = widgets.length > 1
+      ? { x0: Math.min(...widgets.map(w => w.x)), y0: Math.min(...widgets.map(w => w.y)), x1: Math.max(...widgets.map(w => w.x + w.w)), y1: Math.max(...widgets.map(w => w.y + w.h)) }
+      : { x0: 0, y0: 0, x1: 100, y1: 100 };
+    for (const w of widgets) {
+      if (mode === 'left') w.x = box.x0;
+      else if (mode === 'right') w.x = box.x1 - w.w;
+      else if (mode === 'hcenter') w.x = (box.x0 + box.x1) / 2 - w.w / 2;
+      else if (mode === 'top') w.y = box.y0;
+      else if (mode === 'bottom') w.y = box.y1 - w.h;
+      else if (mode === 'vmiddle') w.y = (box.y0 + box.y1) / 2 - w.h / 2;
+      w.x = Math.max(0, Math.min(100 - w.w, w.x));
+      w.y = Math.max(0, Math.min(100 - w.h, w.y));
+    }
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
+  },
+
+  /** Equal gaps between three or more selected widgets, horizontally or vertically. */
+  distributeSelection(axis) {
+    const widgets = this._selectionIds().map(id => this.currentLayout?.widgets?.find(w => w.id === id)).filter(Boolean);
+    if (widgets.length < 3) return;
+    const pos = axis === 'v' ? 'y' : 'x', size = axis === 'v' ? 'h' : 'w';
+    const sorted = widgets.slice().sort((a, b) => a[pos] - b[pos]);
+    const start = sorted[0][pos];
+    const end = Math.max(...sorted.map(w => w[pos] + w[size]));
+    const total = sorted.reduce((sum, w) => sum + w[size], 0);
+    const gap = (end - start - total) / (sorted.length - 1);
+    let cursor = start;
+    for (const w of sorted) { w[pos] = cursor; cursor += w[size] + gap; }
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
+  },
+
+  renderMultiSelectionProps(ids) {
+    const E = this.el;
+    const btn = (action, label, title) => `<button type="button" class="btn btn-secondary btn-sm" data-multi-action="${action}" title="${title}" style="padding:.3rem .45rem;min-width:2.1rem;">${label}</button>`;
+    E.props.insertAdjacentHTML('beforeend', `
+      <div class="multi-select-panel" style="margin-top:10px;display:flex;flex-direction:column;gap:.6rem;">
+        <div style="font-weight:600;">${ids.length} widgets selected</div>
+        <small style="color:var(--text-muted,#888);">Shift/Ctrl+click adds or removes widgets. Drag any of them to move the group; arrow keys nudge.</small>
+        <div class="prop-group"><label>Align</label><div style="display:flex;flex-wrap:wrap;gap:.3rem;">
+          ${btn('align:left', '⇤', 'Align left edges')}${btn('align:hcenter', '↔', 'Align horizontal centers')}${btn('align:right', '⇥', 'Align right edges')}
+          ${btn('align:top', '⤒', 'Align top edges')}${btn('align:vmiddle', '↕', 'Align vertical middles')}${btn('align:bottom', '⤓', 'Align bottom edges')}
+        </div></div>
+        <div class="prop-group"><label>Distribute</label><div style="display:flex;gap:.3rem;">
+          ${btn('distribute:h', '⋯ Horizontally', 'Equal horizontal gaps (3+ widgets)')}${btn('distribute:v', '⋮ Vertically', 'Equal vertical gaps (3+ widgets)')}
+        </div></div>
+        <div style="display:flex;gap:.3rem;">${btn('delete', '🗑 Delete selected', 'Delete the selected widgets (Ctrl+Z to undo)')}</div>
+      </div>`);
+    E.props.querySelectorAll('[data-multi-action]').forEach(button => {
+      const [action, arg] = button.dataset.multiAction.split(':');
+      if (action === 'distribute' && ids.length < 3) button.disabled = true;
+      button.onclick = () => {
+        if (action === 'align') this.alignSelection(arg);
+        else if (action === 'distribute') this.distributeSelection(arg);
+        else if (action === 'delete') this.deleteSelectedWidget();
+      };
+    });
+  },
+
+  // ── Undo / redo ──────────────────────────────────────────────────────────
+  // Per-layout snapshot history. `base` is the last recorded state; an edit pushes the previous base onto `undo`.
+  // Edits less than HISTORY_COALESCE_MS apart (typing in a field, holding an arrow key) form one step.
+  _historySnapshot(layout) {
+    if (!layout) return null;
+    const stable = value => {
+      if (Array.isArray(value)) return value.map(stable);
+      if (value && typeof value === 'object') {
+        const out = {};
+        for (const key of Object.keys(value).sort()) if (value[key] !== undefined) out[key] = stable(value[key]);
+        return out;
+      }
+      return value;
+    };
+    const { updated_at, created_at, ...rest } = layout;
+    return JSON.stringify(stable(rest));
+  },
+
+  _historyEntry(id) {
+    this._history = this._history || {};
+    if (!id) return null;
+    if (!this._history[id]) this._history[id] = { undo: [], redo: [], base: null, at: 0 };
+    return this._history[id];
+  },
+
+  _historyBaseline(layout) {
+    const entry = this._historyEntry(layout?.id);
+    if (!entry) return;
+    entry.base = this._historySnapshot(layout);
+    entry.at = 0;
+    this._updateHistoryButtons();
+  },
+
+  _recordHistory() {
+    const layout = this.currentLayout;
+    const entry = this._historyEntry(layout?.id);
+    if (!entry) return;
+    const current = this._historySnapshot(layout);
+    if (entry.base == null) { entry.base = current; this._updateHistoryButtons(); return; }
+    if (current === entry.base) return;
+    const now = Date.now();
+    if (!(entry.undo.length && now - entry.at < 600)) {
+      entry.undo.push(entry.base);
+      if (entry.undo.length > 100) entry.undo.shift();
+    }
+    entry.redo = [];
+    entry.base = current;
+    entry.at = now;
+    this._updateHistoryButtons();
+  },
+
+  _applyHistorySnapshot(snapshot) {
+    const layout = this.currentLayout;
+    if (!layout || !snapshot) return;
+    const restored = { ...JSON.parse(snapshot), id: layout.id, created_at: layout.created_at, updated_at: layout.updated_at };
+    const index = this.layouts.findIndex(l => l.id === layout.id);
+    if (index >= 0) this.layouts[index] = restored;
+    const ids = new Set((restored.widgets || []).map(w => w.id));
+    this.selectedWidgetIds = (this.selectedWidgetIds || []).filter(id => ids.has(id));
+    if (this.selectedWidgetId && !ids.has(this.selectedWidgetId)) this.selectedWidgetId = null;
+    this.selectedWidget = this.selectedWidgetId ? restored.widgets.find(w => w.id === this.selectedWidgetId) : null;
+    this.renderCanvas();
+    this.renderProps();
+    this.updateInfo();
+    this.saveCurrent({ skipHistory: true }).catch(error => console.warn(error));
+  },
+
+  undo() {
+    this._recordHistory();
+    const entry = this._historyEntry(this.currentLayoutId);
+    if (!entry || !entry.undo.length) return false;
+    entry.redo.push(entry.base);
+    entry.base = entry.undo.pop();
+    entry.at = 0;
+    this._applyHistorySnapshot(entry.base);
+    this._updateHistoryButtons();
+    return true;
+  },
+
+  redo() {
+    this._recordHistory();
+    const entry = this._historyEntry(this.currentLayoutId);
+    if (!entry || !entry.redo.length) return false;
+    entry.undo.push(entry.base);
+    entry.base = entry.redo.pop();
+    entry.at = 0;
+    this._applyHistorySnapshot(entry.base);
+    this._updateHistoryButtons();
+    return true;
+  },
+
+  _updateHistoryButtons() {
+    const entry = this._history?.[this.currentLayoutId];
+    const undo = document.getElementById('btn-editor-undo');
+    const redo = document.getElementById('btn-editor-redo');
+    if (undo) undo.disabled = !entry?.undo?.length;
+    if (redo) redo.disabled = !entry?.redo?.length;
+  },
+
   deleteSelectedWidget() {
     // Immediate delete (no confirm) per the editor toolbar buttons.
     if (!this.selectedWidgetId) return;
     const layout = this.currentLayout;
     if (!layout) return;
-    layout.widgets = (layout.widgets || []).filter(w => w.id !== this.selectedWidgetId);
+    const doomed = new Set(this._selectionIds());
+    layout.widgets = (layout.widgets || []).filter(w => !doomed.has(w.id));
+    this.selectedWidgetIds = [];
     this.selectedWidgetId = null;
     this.selectedWidget = null;
     this.saveCurrent();
+    if (this.el.publishStatus) this.el.publishStatus.textContent = `${doomed.size > 1 ? doomed.size + ' widgets' : 'Widget'} deleted — Ctrl+Z to undo`;
     this.renderCanvas();
     this.renderProps();
   },
@@ -3762,6 +4418,30 @@ const Editor = {
     }
     this._previewWindow = window.open(url, 'screentra-cast-layout-preview');
     if (this._previewWindow) this._previewWindow.focus();
+  },
+
+  /** Import layouts from an Export JSON / Export All file. Each becomes a new layout (never overwrites one). */
+  async importLayoutsFromFile(file) {
+    const status = this.el.publishStatus;
+    try {
+      if (file.size > 20 * 1024 * 1024) throw new Error('The file is larger than 20 MB.');
+      let data;
+      try { data = JSON.parse(await file.text()); } catch (_e) { throw new Error('The file is not valid JSON.'); }
+      const layouts = window.LayoutModel.prepareImport(data, this.layouts.map(l => l.name));
+      const created = [];
+      for (const layout of layouts) {
+        const saved = await API.saveLayout(layout);
+        this._normalizeLayout(saved);
+        this.layouts.unshift(saved);
+        created.push(saved);
+      }
+      this.renderSidebar();
+      this.renderLayoutBrowser();
+      if (created.length) this.switchToLayout(created[0].id);
+      if (status) status.textContent = `Imported ${created.length} layout${created.length === 1 ? '' : 's'}`;
+    } catch (e) {
+      alert('Import failed: ' + (e?.message || e));
+    }
   },
 
   exportAll() {
