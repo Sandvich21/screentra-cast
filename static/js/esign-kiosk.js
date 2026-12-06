@@ -242,6 +242,13 @@
     setTimeout(() => el.scrollIntoView({ block: 'center', behavior: 'smooth' }), 50);
   });
   osk.addEventListener('pointerdown', (ev) => ev.preventDefault());
+  // A tap anywhere outside the keyboard and outside a text field puts the keyboard away.
+  document.addEventListener('pointerdown', (ev) => {
+    if (osk.hidden || osk.contains(ev.target)) return;
+    if (ev.target.closest && ev.target.closest('input, textarea, select')) return;
+    if (oskTarget) oskTarget.blur();
+    hideOsk();
+  });
   osk.addEventListener('click', (ev) => {
     const b = ev.target.closest('[data-k]');
     if (!b || !oskTarget) return;

@@ -75,12 +75,17 @@
         parts.push(`</tbody></table></div>`);
         if (!opts.readOnly) parts.push(`<button type="button" class="es-btn es-btn-ghost es-addrow" data-add-row="${esc(s.key)}">+ Add row</button>`);
         parts.push(`<small class="es-err" data-err-for="${esc(s.key)}"></small>`);
-        for (const g of s.group_totals || []) parts.push(`<div class="es-groups" data-group="${esc(g.key)}"></div>`);
+        for (const g of s.group_totals || []) {
+          // Read-only views show the stored (server-calculated) groups; live forms fill them in recalc().
+          const list = opts.readOnly ? ((((opts.values || {}).groups) || {})[g.key] || []) : [];
+          const inner = list.length ? `<span class="es-groups-label">${esc(g.label)}:</span> ${list.map((x) => `<span class="es-chip">${esc(x.group)} <b>${esc(X.display(x.value, g.format))}</b></span>`).join(' ')}` : '';
+          parts.push(`<div class="es-groups" data-group="${esc(g.key)}">${inner}</div>`);
+        }
         parts.push('</section>');
       }
       if ((def.totals || []).length) {
         parts.push('<div class="es-totals">');
-        for (const t of def.totals) parts.push(`<div class="es-total"><span>${esc(t.label)}</span><output data-total="${esc(t.key)}"></output></div>`);
+        for (const t of def.totals) parts.push(`<div class="es-total"><span>${esc(t.label)}</span><output data-total="${esc(t.key)}">${opts.readOnly ? esc(X.display(fieldVals[t.key], t.format)) : ''}</output></div>`);
         parts.push('</div>');
       }
       parts.push('<small class="es-err es-formerr" data-err-for="_form"></small>');

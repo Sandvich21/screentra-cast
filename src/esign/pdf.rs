@@ -90,6 +90,15 @@ pub fn wrap(s: &str, font: Font, size: f64, max_w: f64) -> Vec<String> {
     lines
 }
 
+/// Document-information strings (Title, Subject) are text strings, not
+/// content-stream strings, so they use UTF-16BE with a byte-order mark.
+fn pdf_text_string(s: &str) -> String {
+    let mut out = String::from("<FEFF");
+    for u in s.encode_utf16() { let _ = write!(out, "{u:04X}"); }
+    out.push('>');
+    out
+}
+
 fn pdf_string(s: &str) -> String {
     let mut out = String::from("(");
     for c in s.chars() {
@@ -180,7 +189,7 @@ pub fn write(pages: &[Page], info: &DocInfo) -> Vec<u8> {
     }
     objs.push(format!(
         "<< /Title {} /Subject {} /Producer (Screentra Cast e-sign) /Creator (Screentra Cast) /CreationDate ({}) /ModDate ({}) >>",
-        pdf_string(info.title), pdf_string(info.subject), info.date, info.date
+        pdf_text_string(info.title), pdf_text_string(info.subject), info.date, info.date
     ));
     let mut kids = Vec::new();
     for page in pages {

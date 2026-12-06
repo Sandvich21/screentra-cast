@@ -237,6 +237,7 @@ fn pdf_is_well_formed_flat_and_deterministic() {
     }
     assert!(text.contains("/S /URI /URI (https://www.example.com/valve?id=12)"), "product links are clickable");
     assert!(text.contains("(Audit trail and seal)"));
+    assert!(text.contains("/Title <FEFF0050007500720063"), "Info title is a UTF-16 text string");
     assert!(text.contains("\\(paren \\)"), "parentheses are escaped");
     // xref offsets point at their objects (work on bytes: the header comment is binary)
     let latin: String = a.iter().map(|&b| b as char).collect();

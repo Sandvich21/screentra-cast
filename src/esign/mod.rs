@@ -172,6 +172,10 @@ fn display_time(t: &DateTime<Utc>) -> String {
     format!("{} (UTC {})", local.format("%Y-%m-%d %H:%M:%S %:z"), t.format("%Y-%m-%d %H:%M:%SZ"))
 }
 
+fn display_time_short(t: &DateTime<Utc>) -> String {
+    t.with_timezone(&Local).format("%Y-%m-%d %H:%M:%S %:z").to_string()
+}
+
 // ── Rate limit for identify attempts ────────────────────────────────────────
 
 fn identify_limiter() -> &'static Mutex<HashMap<String, Vec<std::time::Instant>>> {
@@ -564,10 +568,10 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
     let mut events = Vec::new();
     if let Ok(rows) = q(repo, "SELECT at, action FROM esign_audit WHERE document_id = ?1 ORDER BY at LIMIT 50", &[DVal::t(&doc_id)]).await {
         for r in rows {
-            events.push(render::Event { at: parse_time(&r[0].s()).map(|t| display_time(&t)).unwrap_or_else(|| r[0].s()), text: action_label(&r[1].s()).to_string() });
+            events.push(render::Event { at: parse_time(&r[0].s()).map(|t| display_time_short(&t)).unwrap_or_else(|| r[0].s()), text: action_label(&r[1].s()).to_string() });
         }
     }
-    events.push(render::Event { at: display_time(&signed_at), text: format!("Identity confirmed ({identity_method}); consent accepted; signed and sealed as revision {revision}") });
+    events.push(render::Event { at: display_time_short(&signed_at), text: format!("Identity confirmed ({identity_method}); consent accepted; signed and sealed as revision {revision}") });
     let pdf_date = format!("D:{}Z", signed_at.format("%Y%m%d%H%M%S"));
     let pdf_bytes = render::render(&render::RenderInput {
         def: &def, data: &computed.data, doc_id: &doc_id, revision, title: &title, template_version: tpl_version,

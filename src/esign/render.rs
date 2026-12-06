@@ -179,7 +179,9 @@ pub fn render(inp: &RenderInput) -> Vec<u8> {
     // Title block
     {
         let p = d.page();
-        p.text(M, M, 18.0, Font::Bold, &pdf::fit(inp.title, Font::Bold, 18.0, W - 120.0));
+        let mut size = 18.0;
+        while size > 12.0 && pdf::text_width(inp.title, Font::Bold, size) > W - 120.0 { size -= 0.5; }
+        p.text(M, M + (18.0 - size) / 2.0, size, Font::Bold, &pdf::fit(inp.title, Font::Bold, size, W - 120.0));
         p.text_right(M + W, M + 2.0, 8.5, Font::Bold, "ELECTRONICALLY SIGNED");
         p.text(M, M + 24.0, 9.0, Font::Regular, &format!("{} v{}  ·  Document {}  ·  Revision {}", def.name, inp.template_version, inp.doc_id, inp.revision));
         p.line(M, M + 40.0, M + W, M + 40.0, 0.8, 0.3);

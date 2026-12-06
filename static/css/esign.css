@@ -38,7 +38,7 @@
 .es-rowdel { width: 40px; height: 40px; border: 1px solid #dc2626; color: #dc2626; background: transparent; border-radius: 6px; cursor: pointer; }
 .es-addrow { margin-top: 8px; }
 .es-groups { display: flex; flex-wrap: wrap; gap: 8px; }
-.es-chip { display: inline-flex; align-items: center; border: 1px solid var(--border, #9ca3af); border-radius: 999px; padding: 5px 12px; }
+.es-chip { display: inline-flex; align-items: center; gap: .45em; border: 1px solid var(--border, #9ca3af); border-radius: 999px; padding: 5px 12px; }
 .es-totals { display: flex; flex-direction: column; align-items: flex-end; }
 .es-total { display: flex; justify-content: space-between; gap: 24px; min-width: 320px; font-size: 1.1em; font-weight: 700; }
 .es-link { color: #2563eb; text-decoration: underline; }
@@ -76,7 +76,7 @@
 .es-admin .es-form {
   box-sizing: border-box;
   color: var(--text, #e5e7eb);
-  background: var(--bg, #111827);
+  background: transparent;
   font: .9rem/1.45 system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
 }
 .es-admin *, .es-admin *::before, .es-admin *::after { box-sizing: border-box; }
