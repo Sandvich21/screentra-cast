@@ -481,6 +481,9 @@ pub struct SignPayload {
     /// Sign this unsigned draft (filled from an interactive layout).
     #[serde(default)]
     pub draft_id: Option<String>,
+    /// The draft version the signer saw; signing fails with 409 if rows arrived since.
+    #[serde(default)]
+    pub draft_version: Option<i64>,
     /// Server-side only: seal without a signature (layout binding marked
     /// "no signature required"); the text says how the person was identified.
     #[serde(skip)]
@@ -566,6 +569,7 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
     };
     if let Some(d) = &draft {
         if d.status != "open" { return Err(deny(StatusCode::CONFLICT, "This draft was already signed or discarded")); }
+        if p.draft_version.map(|v| v != d.version).unwrap_or(false) { return Err(deny(StatusCode::CONFLICT, "New entries arrived for this draft; reload it before signing")); }
         if d.signer_id != signer.id && d.signer_id != ANONYMOUS_SIGNER_ID {
             return Err(deny(StatusCode::FORBIDDEN, "Only the person this draft belongs to can sign it"));
         }
@@ -707,14 +711,17 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
     ));
     if let Some(d) = &draft {
         stmts.push(st_expect(
-            "UPDATE esign_drafts SET status = 'signed', open_key = NULL, document_id = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3 AND status = 'open'",
-            vec![DVal::t(&doc_id), DVal::t(&signed_at_s), DVal::t(&d.id)],
+            "UPDATE esign_drafts SET status = 'signed', open_key = NULL, document_id = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3 AND status = 'open' AND version = ?4",
+            vec![DVal::t(&doc_id), DVal::t(&signed_at_s), DVal::t(&d.id), DVal::i(d.version)],
         ));
         stmts.push(st("UPDATE esign_layout_entries SET document_id = ?1 WHERE draft_id = ?2", vec![DVal::t(&doc_id), DVal::t(&d.id)]));
     }
     let action = match (existing.is_some(), p.unsigned.is_some()) { (true, _) => "revised", (false, true) => "submitted_unsigned", _ => "signed" };
     stmts.push(audit_stmt(ctx.actor, action, Some(&doc_id), Some(&signer.id), Some(ctx.origin), Some(ctx.ip), &json!({"revision": revision, "content_sha256": content_sha, "pdf_sha256": pdf_sha, "template": tpl.slug, "identity_method": identity_method, "draft": draft.as_ref().map(|d| d.id.clone())})));
-    tx(repo, &stmts).await.map_err(|e| tx_err(e, "Document").into_response())?;
+    tx(repo, &stmts).await.map_err(|e| match (&e, &draft) {
+        (TxError::Expectation(_), Some(_)) => deny(StatusCode::CONFLICT, "This draft changed while it was being signed; reload it and sign again"),
+        _ => tx_err(e, "Document").into_response(),
+    })?;
     Ok(json!({"document_id": doc_id, "revision": revision, "title": title, "content_sha256": content_sha, "pdf_sha256": pdf_sha, "seal_key": key.fingerprint, "signed_at": signed_at_s, "data": computed.data}))
 }
 
@@ -1110,11 +1117,16 @@ async fn admin_logout_handler(State(repo): State<ClientRepository>, Extension(pr
 }
 
 #[derive(Debug, Deserialize)]
-struct ComputePayload { template_id: String, #[serde(default)] values: Value }
+struct ComputePayload { template_id: String, #[serde(default)] values: Value, #[serde(default)] template_version: Option<i64> }
 
 async fn compute_core(repo: &ClientRepository, p: &ComputePayload) -> Response {
     let t = match load_template(repo, &p.template_id).await { Ok(Some(t)) => t, Ok(None) => return deny(StatusCode::NOT_FOUND, "Form not found"), Err(e) => return e.into_response() };
-    match template::compute(&t.def, &p.values) {
+    // Drafts and corrections check against the version they are pinned to.
+    let def = match p.template_version.filter(|v| *v != t.version) {
+        Some(v) => match template_version(repo, &t.id, v).await { Ok(Some(d)) => d, Ok(None) => return deny(StatusCode::NOT_FOUND, "That form version is missing"), Err(e) => return e.into_response() },
+        None => t.def.clone(),
+    };
+    match template::compute(&def, &p.values) {
         Ok(c) => Json(json!({"ok": true, "data": c.data, "mismatches": c.mismatches})).into_response(),
         Err(errors) => (StatusCode::OK, Json(json!({"ok": false, "errors": errors}))).into_response(),
     }

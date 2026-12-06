@@ -27,6 +27,13 @@
       this.cache[layoutId] = data;
       return data;
     },
+    forms: null,
+    async formList(force) {
+      if (!force && this.forms) return this.forms;
+      try { const data = await api('GET', '/api/esign/templates'); this.forms = (data.templates || []).filter((t) => !t.archived); }
+      catch (_) { this.forms = []; }
+      return this.forms;
+    },
     async tableList(force) {
       if (!force && this.tables) return this.tables;
       const data = await api('GET', '/api/data/tables');
@@ -63,23 +70,48 @@
   Editor.ixRenderDataPanel = async function (layout, force) {
     const body = document.getElementById('ix-data-body');
     if (!body) return;
-    let info, tables;
-    try { [info, tables] = await Promise.all([IX.binding(layout.id, force), IX.tableList(force)]); }
-    catch (e) { body.innerHTML = `<small style="color:#fca5a5;">Could not load data settings: ${esc(e.message)}</small>`; return; }
+    let info, tables, forms = [];
+    try {
+      [info, tables] = await Promise.all([IX.binding(layout.id, force), IX.tableList(force)]);
+      if (info.esign_enabled || (info.binding && info.binding.esign)) forms = await IX.formList(force);
+    } catch (e) { body.innerHTML = `<small style="color:#fca5a5;">Could not load data settings: ${esc(e.message)}</small>`; return; }
     if (!document.body.contains(body) || this.currentLayout !== layout) return;
     const b = info.binding || {};
+    const eb = b.esign || null;
     const summary = document.getElementById('ix-data-summary');
-    if (summary) summary.textContent = info.table ? info.table.name : 'not saving';
+    if (summary) summary.textContent = info.esign_form ? `form: ${info.esign_form.name}` : info.table ? info.table.name : 'not saving';
     const formWidgets = (layout.widgets || []).filter((w) => FORM_TYPES[w.type]);
     const bound = formWidgets.filter((w) => w.props && w.props.data_field_id).length;
+    const canForm = info.esign_enabled || !!eb;
+    const opt = (v, cur, label) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''}>${esc(label)}</option>`;
+    const curForm = eb ? forms.find((t) => t.id === eb.template_id) : null;
+    const sections = curForm ? (curForm.definition.sections || []) : [];
     body.innerHTML = `
+      ${canForm ? `<div class="prop-group"><label>Send submissions to</label>
+        <select id="ix-target" style="${inputStyle}">${opt('table', eb ? 'form' : 'table', 'A data table')}${opt('form', eb ? 'form' : 'table', 'An e-sign form')}</select></div>` : ''}
+      <div id="ix-target-table" ${eb ? 'hidden' : ''}>
       <div class="prop-group"><label>Save submissions to</label>
         <select id="ix-table" style="${inputStyle}">
           <option value="">— Don't save to a table —</option>
           ${tables.map((t) => `<option value="${esc(t.id)}" ${b.table_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
         </select>
         ${formWidgets.length ? `<button type="button" class="btn btn-secondary btn-sm" id="ix-from-layout" style="width:100%;margin-top:6px;">＋ Create a table from this form</button>` : ''}
-      </div>
+      </div></div>
+      ${canForm ? `<div id="ix-target-form" ${eb ? '' : 'hidden'}>
+        ${info.esign_enabled ? '' : '<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ The E-signatures add-on is off; entries wait on the display until it is turned on.</div>'}
+        <div class="prop-group"><label>Form</label><select id="ix-esf" style="${inputStyle}"><option value="">— Pick a form —</option>${forms.map((t) => opt(t.id, eb ? eb.template_id : '', `${t.name} (v${t.version})`)).join('')}</select></div>
+        <div class="prop-group"><label>Each submission</label><select id="ix-esmode" style="${inputStyle}">${opt('entry', eb ? eb.mode : 'entry', 'Creates a new form')}${opt('append_row', eb ? eb.mode : 'entry', 'Adds a row to the person’s open form')}</select></div>
+        <div id="ix-es-append" ${eb && eb.mode === 'append_row' ? '' : 'hidden'}>
+          <div class="prop-group"><label>Table on the form</label><select id="ix-essec" style="${inputStyle}">${sections.map((x) => opt(x.key, eb ? eb.section : '', x.label)).join('') || '<option value="">(pick a form with a table)</option>'}</select></div>
+          <div class="prop-group" style="display:flex;gap:8px;">
+            <div style="flex:1;"><label>One open form per</label><select id="ix-esper" style="${inputStyle}">${[['week', 'Week (Mon–Sun)'], ['day', 'Day'], ['month', 'Month'], ['none', 'Until signed']].map(([v, l]) => opt(v, eb ? eb.period : 'week', l)).join('')}</select></div>
+            <div style="flex:1;"><label>Period field shows</label><select id="ix-esanchor" style="${inputStyle}">${opt('start', eb ? eb.period_anchor : 'start', 'First day')}${opt('end', eb ? eb.period_anchor : 'start', 'Last day')}</select></div>
+          </div>
+        </div>
+        <div class="prop-group"><label>Who is submitting</label><select id="ix-esid" style="${inputStyle}">${opt('pin', eb ? eb.identity : 'pin', 'Employee code + PIN widgets')}${opt('kiosk', eb ? eb.identity : 'pin', 'Person signed in at the linked kiosk')}${opt('anonymous', eb ? eb.identity : 'pin', 'Anyone (no sign-in)')}</select></div>
+        <div class="prop-group"><label>Signature</label><select id="ix-essig" style="${inputStyle}">${opt('1', eb && eb.signature_required === false ? '0' : '1', 'Signed later at a kiosk or in the admin')}${opt('0', eb && eb.signature_required === false ? '0' : '1', 'No signature required (sealed right away)')}</select></div>
+        ${info.esign_form ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 8px;">${bound} of ${formWidgets.length} form widget${formWidgets.length === 1 ? '' : 's'} mapped. Select a widget to map it to a form field. Entries become drafts under E-Signatures › Drafts.</small>` : ''}
+      </div>` : ''}
       ${info.table ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 8px;">${bound} of ${formWidgets.length} form widget${formWidgets.length === 1 ? '' : 's'} saved to a field. Table version v${esc(info.table.schema_version)}.</small>` : ''}
       ${(info.errors || []).map((m) => `<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ ${esc(m)}</div>`).join('')}
       ${(info.warnings || []).map((m) => `<div style="color:#fde68a;font-size:.8rem;margin:4px 0;">⚠ ${esc(m)}</div>`).join('')}
@@ -92,8 +124,17 @@
       <button type="button" class="btn btn-primary btn-sm" id="ix-save-binding" style="width:100%;">Save data settings</button>
       <small class="tpl-field-help" style="display:block;color:#888;margin-top:6px;">Players use these after you publish. Each record keeps the layout revision and table version it was collected with.</small>`;
     body.querySelector('#ix-save-binding').onclick = async () => {
+      const toForm = body.querySelector('#ix-target') && body.querySelector('#ix-target').value === 'form';
+      let esign = null;
+      if (toForm) {
+        const mode = body.querySelector('#ix-esmode').value;
+        esign = { template_id: body.querySelector('#ix-esf').value, mode, identity: body.querySelector('#ix-esid').value, signature_required: body.querySelector('#ix-essig').value === '1' };
+        if (!esign.template_id) { window.alert('Pick a form'); return; }
+        if (mode === 'append_row') { esign.section = body.querySelector('#ix-essec').value || null; esign.period = body.querySelector('#ix-esper').value; esign.period_anchor = body.querySelector('#ix-esanchor').value; }
+      }
       const payload = {
-        table_id: body.querySelector('#ix-table').value || null,
+        esign,
+        table_id: toForm ? null : (body.querySelector('#ix-table').value || null),
         thank_you_message: body.querySelector('#ix-thanks').value.trim() || null,
         thank_you_seconds: Number(body.querySelector('#ix-thanks-s').value) || 4,
         idle_seconds: Number(body.querySelector('#ix-idle').value) || 0,
@@ -105,6 +146,23 @@
         if (this.el.publishStatus) this.el.publishStatus.textContent = 'Data settings saved · publish to apply';
         this.ixRenderDataPanel(layout);
       } catch (e) { window.alert(`Could not save data settings: ${e.message}`); }
+    };
+    const target = body.querySelector('#ix-target');
+    if (target) target.onchange = () => { body.querySelector('#ix-target-table').hidden = target.value === 'form'; body.querySelector('#ix-target-form').hidden = target.value !== 'form'; };
+    const esMode = body.querySelector('#ix-esmode');
+    const syncMode = () => {
+      const append = esMode.value === 'append_row';
+      body.querySelector('#ix-es-append').hidden = !append;
+      const anon = body.querySelector('#ix-esid option[value="anonymous"]');
+      anon.disabled = append;
+      if (append && body.querySelector('#ix-esid').value === 'anonymous') body.querySelector('#ix-esid').value = 'pin';
+    };
+    if (esMode) { esMode.onchange = syncMode; syncMode(); }
+    const esf = body.querySelector('#ix-esf');
+    if (esf) esf.onchange = () => {
+      const t = forms.find((x) => x.id === esf.value);
+      const secs = t ? (t.definition.sections || []) : [];
+      body.querySelector('#ix-essec').innerHTML = secs.map((x) => `<option value="${esc(x.key)}">${esc(x.label)}</option>`).join('') || '<option value="">(this form has no table)</option>';
     };
     const fromBtn = body.querySelector('#ix-from-layout');
     if (fromBtn) fromBtn.onclick = async () => {
@@ -145,6 +203,7 @@
     let info;
     try { info = await IX.binding(layout.id, force); } catch (e) { body.innerHTML = `<small style="color:#fca5a5;">${esc(e.message)}</small>`; return; }
     if (!document.body.contains(body) || this.selectedWidget !== w) return;
+    if (info.esign_form) return this.ixRenderFormFieldBinding(layout, w, info, body);
     if (!info.table) {
       body.innerHTML = '<small class="tpl-field-help" style="color:#888;">This layout isn\'t saving to a data table yet. Click an empty spot on the canvas and choose a table under “Data capture”.</small>';
       return;
@@ -183,6 +242,38 @@
         await IX.binding(layout.id, true);
         this.ixRenderFieldBinding(layout, w);
       } catch (e) { window.alert(`Could not add the field: ${e.message}`); }
+    };
+  };
+
+  /* Map a widget to a field of the bound e-sign form: f.* header fields,
+   * r.* columns of the row added per submission, or the identity inputs. */
+  Editor.ixRenderFormFieldBinding = function (layout, w, info, body) {
+    const fields = info.fields || [];
+    const current = (w.props || {}).data_field_id || '';
+    const usedElsewhere = new Set((layout.widgets || []).filter((x) => x !== w && x.props && x.props.data_field_id).map((x) => x.props.data_field_id));
+    const summary = document.getElementById('ix-field-summary');
+    const f = fields.find((x) => x.id === current);
+    if (summary) summary.textContent = f ? f.label : 'not mapped';
+    const group = (title, list) => list.length ? `<optgroup label="${esc(title)}">${list.map((x) => `<option value="${esc(x.id)}" ${x.id === current ? 'selected' : ''}>${esc(x.label)}${x.required ? ' *' : ''} · ${esc(x.esign_type)}${usedElsewhere.has(x.id) ? ' (used by another widget)' : ''}</option>`).join('')}</optgroup>` : '';
+    body.innerHTML = `
+      <div class="prop-group"><label>Field on “${esc(info.esign_form.name)}”</label>
+        <select id="ix-field" style="${inputStyle}">
+          <option value="">— Not mapped (ignored) —</option>
+          ${group('Form fields', fields.filter((x) => x.id.startsWith('f.')))}
+          ${group('Row added per submission', fields.filter((x) => x.id.startsWith('r.')))}
+          ${group('Who is submitting', fields.filter((x) => x.id.startsWith('$')))}
+        </select>
+      </div>
+      ${current && !f ? '<div style="color:#fde68a;font-size:.8rem;">⚠ This widget is mapped to a field that is not on the form any more. Pick another one.</div>' : ''}
+      ${current === '$pin' && w.type === 'textbox' ? '<small class="tpl-field-help" style="display:block;color:#888;">The PIN box hides what is typed and is never stored with the entry.</small>' : ''}
+      <small class="tpl-field-help" style="display:block;color:#888;">* required for the entry to be accepted.</small>`;
+    body.querySelector('#ix-field').onchange = (e) => {
+      w.props = w.props || {};
+      if (e.target.value) w.props.data_field_id = e.target.value; else delete w.props.data_field_id;
+      if (e.target.value === '$pin' && w.type === 'textbox') w.props.masked = true;
+      this.saveCurrent({ silent: true });
+      if (summary) summary.textContent = e.target.value ? (fields.find((x) => x.id === e.target.value) || {}).label || '' : 'not mapped';
+      this.ixRenderFormFieldBinding(layout, w, info, body);
     };
   };
 

@@ -820,11 +820,16 @@ async fn publish_bound_layout(repo: &ClientRepository, template: &str, binding: 
     let b = b.clean(repo).await.unwrap();
     let layout_id = Uuid::new_v4().to_string();
     let mut l: crate::models::Layout = serde_json::from_value(layout::starter_layout(&t.def, &b, &layout_id, "Entry")).unwrap();
+    // Even if an admin maps the PIN by hand and forgets to hide it, publish masks it.
+    for w in l.widgets.iter_mut() { if let Some(o) = w.props.as_object_mut() { o.remove("masked"); } }
     repo.save_layout(&l).await.unwrap();
     crate::interactive_data::set_binding(repo, &layout_id, &crate::interactive_data::LayoutBinding { esign: Some(b), ..Default::default() }).await.unwrap();
     let warnings = crate::interactive_data::attach_data_capture(repo, &mut l).await.unwrap();
     let cap = l.data_capture.clone().expect("capture pinned");
     assert_eq!(cap["kind"], json!("esign"), "{warnings:?}");
+    for w in &l.widgets {
+        if w.props.get("data_field_id") == Some(&json!("$pin")) { assert_eq!(w.props["masked"], json!(true), "published PIN boxes are masked"); }
+    }
     let rev = repo.publish_layout_revision(&l, Some("tester")).await.unwrap().revision;
     (layout_id, rev)
 }
@@ -906,7 +911,9 @@ async fn layout_rows_build_a_weekly_draft_idempotently_and_sign_at_the_kiosk() {
     let kd = send(&repo, "GET", &format!("/api/esign/kiosk/drafts/{draft_id}"), None, &h).await;
     assert_eq!(kd.status, StatusCode::OK);
     assert!(kd.body.get("entries").is_none());
-    let signed = send(&repo, "POST", "/api/esign/kiosk/documents", Some(json!({"draft_id": draft_id, "template_id": kd.body["template"]["id"], "values": kd.body["values"], "signature": drawn(), "consent": true})), &h).await;
+    let stale = send(&repo, "POST", "/api/esign/kiosk/documents", Some(json!({"draft_id": draft_id, "draft_version": kd.body["version"].as_i64().unwrap() - 1, "template_id": kd.body["template"]["id"], "values": kd.body["values"], "signature": drawn(), "consent": true})), &h).await;
+    assert_eq!(stale.status, StatusCode::CONFLICT, "rows arrived after the signer opened the draft: reload first");
+    let signed = send(&repo, "POST", "/api/esign/kiosk/documents", Some(json!({"draft_id": draft_id, "draft_version": kd.body["version"], "template_id": kd.body["template"]["id"], "values": kd.body["values"], "signature": drawn(), "consent": true})), &h).await;
     assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.body);
     assert_eq!(signed.body["data"]["fields"]["total_hours"], json!(11.5));
     let doc = signed.body["document_id"].as_str().unwrap().to_string();

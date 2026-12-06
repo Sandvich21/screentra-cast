@@ -219,6 +219,7 @@
     const look = (scopes) => (n) => { for (const s of scopes) if (Object.prototype.hasOwnProperty.call(s, n)) return s[n]; return undefined; };
     const safe = (src, scopes, key) => { try { return evalStr(src, look(scopes)); } catch (err) { errors.push({ key, message: err.message }); return null; } };
     for (const f of def.fields || []) {
+      if (f.type === 'signature') continue;
       if (f.type === 'calc') header[f.key] = safe(f.expr, [header], f.key);
       else header[f.key] = isBlank(inF[f.key]) ? (f.default !== undefined ? f.default : null) : inF[f.key];
     }

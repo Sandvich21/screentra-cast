@@ -68,7 +68,7 @@
   function signOut(message) {
     const had = S.session;
     if (had) { const token = had.token; fetch('/api/esign/kiosk/logout', { method: 'POST', headers: { 'X-Esign-Kiosk': S.key || '', 'X-Esign-Session': token, 'Content-Type': 'application/json' }, body: '{}', credentials: 'omit' }).catch(() => {}); }
-    S.session = null; S.template = null; S.form = null; S.pad = null; S.editing = null;
+    S.session = null; S.template = null; S.form = null; S.pad = null; S.editing = null; S.draft = null; S.wantMine = false;
     $('es-form').innerHTML = ''; $('es-sigpad').innerHTML = ''; $('es-review').innerHTML = '';
     $('es-pin').value = ''; $('es-code').value = ''; $('es-reason').value = ''; $('es-consent').checked = false;
     $('es-idle-warn').hidden = true;
@@ -87,20 +87,28 @@
   // ── Home and identify ────────────────────────────────────────────────────
   function renderHome() {
     const list = S.config.templates || [];
-    $('es-choices').innerHTML = list.map((t) => `<button type="button" class="es-choice" data-template="${esc(t.id)}"><span class="es-choice-name">${esc(t.name)}</span><span class="es-choice-desc">${esc(t.definition.description || '')}</span></button>`).join('') || '<p class="es-muted">No forms are offered on this kiosk.</p>';
+    $('es-choices').innerHTML = (list.map((t) => `<button type="button" class="es-choice" data-template="${esc(t.id)}"><span class="es-choice-name">${esc(t.name)}</span><span class="es-choice-desc">${esc(t.definition.description || '')}</span></button>`).join('') || '<p class="es-muted">No forms are offered on this kiosk.</p>')
+      + '<button type="button" class="es-choice es-choice-mine" data-mine="1"><span class="es-choice-name">My forms to sign</span><span class="es-choice-desc">Entries you made on a display, and forms you signed recently</span></button>';
   }
 
   $('es-choices').addEventListener('click', (ev) => {
+    if (ev.target.closest('[data-mine]')) {
+      S.wantMine = true; S.template = null;
+      if (S.session) return showMine();
+      $('es-identify-err').textContent = '';
+      show('identify'); $('es-code').focus();
+      return;
+    }
     const b = ev.target.closest('[data-template]');
     if (!b) return;
     S.template = (S.config.templates || []).find((t) => t.id === b.dataset.template);
-    S.editing = null;
+    S.editing = null; S.draft = null; S.wantMine = false;
     if (S.session) return openForm();
     $('es-identify-err').textContent = '';
     show('identify');
     $('es-code').focus();
   });
-  $('es-identify-back').addEventListener('click', () => { S.template = null; show('home'); });
+  $('es-identify-back').addEventListener('click', () => { S.template = null; S.wantMine = false; show('home'); });
 
   let pendingCard = null;
   $('es-identify-form').addEventListener('submit', async (ev) => {
@@ -115,7 +123,7 @@
       S.session = s; S.lastActive = Date.now(); S.lastPing = Date.now();
       pendingCard = null; $('es-pin').value = '';
       setBanner();
-      openForm();
+      if (S.wantMine) showMine(); else openForm();
     } catch (e) {
       $('es-identify-err').textContent = e.message; $('es-pin').value = ''; $('es-pin').focus();
     } finally { $('es-identify-go').disabled = false; }
@@ -142,18 +150,18 @@
   // ── Form ─────────────────────────────────────────────────────────────────
   function openForm(values) {
     const def = S.template.definition;
-    $('es-form-title').textContent = def.name + (S.editing ? ' (correction)' : '');
+    $('es-form-title').textContent = def.name + (S.editing ? ' (correction)' : S.draft ? ' (from a display)' : '');
     $('es-correction').hidden = !S.editing;
     S.form = F.render($('es-form'), def, { values, kiosk: true });
     show('form');
   }
-  $('es-form-cancel').addEventListener('click', () => { S.template = null; S.form = null; S.editing = null; $('es-form').innerHTML = ''; show('home'); });
+  $('es-form-cancel').addEventListener('click', () => { S.template = null; S.form = null; S.editing = null; S.draft = null; $('es-form').innerHTML = ''; show('home'); });
   $('es-form-next').addEventListener('click', async () => {
     const values = S.form.getValues();
     if (S.editing && !$('es-reason').value.trim()) { flash('Say why you are correcting this form.'); $('es-reason').focus(); return; }
     // Ask the server to check the form before the signature step.
     try {
-      const r = await call('POST', '/api/esign/kiosk/compute', { template_id: S.template.id, values });
+      const r = await call('POST', '/api/esign/kiosk/compute', { template_id: S.template.id, values, template_version: S.draft ? S.draft.template_version : undefined });
       if (!r.ok) { S.form.setErrors(r.errors); flash('Some fields need attention.'); return; }
       S.form.setErrors([]);
       renderReview(r.data);
@@ -181,13 +189,14 @@
     $('es-sign-go').disabled = true;
     try {
       const body = { template_id: S.template.id, values: S.form.getValues(), signature: S.pad.get(), consent: true };
+      if (S.draft) { body.draft_id = S.draft.id; body.draft_version = S.draft.version; }
       let r;
       if (S.editing) { body.reason = $('es-reason').value.trim(); r = await call('POST', `/api/esign/kiosk/documents/${encodeURIComponent(S.editing.id)}/revisions`, body); }
       else r = await call('POST', '/api/esign/kiosk/documents', body);
       $('es-done-text').textContent = `${r.title} — revision ${r.revision}.`;
       $('es-done-seal').textContent = `Document ${r.document_id} · seal ${r.content_sha256.slice(0, 16)}…`;
       show('done');
-      S.form = null; S.editing = null;
+      S.form = null; S.editing = null; S.draft = null;
       clearTimeout(S.doneTimer); S.doneTimer = setTimeout(() => { if (!$('es-screen-done').hidden) signOut(); }, 15000);
     } catch (e) {
       if (e.status === 422 && e.data) { show('form'); S.form.setErrors(e.data.errors, e.data.mismatches); flash(e.message); }
@@ -198,19 +207,35 @@
   $('es-signout').addEventListener('click', () => signOut());
   $('es-idle-stay').addEventListener('click', () => touch());
 
-  // ── My recent forms (start a correction) ──────────────────────────────────
-  $('es-mydocs-btn').addEventListener('click', async () => {
+  // ── My forms: drafts from displays to sign, and recent forms to correct ──
+  async function showMine() {
+    S.wantMine = false;
     try {
-      const r = await call('GET', '/api/esign/kiosk/documents');
+      const [r, dr] = await Promise.all([call('GET', '/api/esign/kiosk/documents'), call('GET', '/api/esign/kiosk/drafts').catch(() => ({ drafts: [] }))]);
       const docs = r.documents || [];
-      $('es-mydocs').innerHTML = docs.length ? `<table class="es-table es-doclist"><thead><tr><th>Form</th><th>Period</th><th class="es-r">Total</th><th>Rev.</th><th></th></tr></thead><tbody>${docs.map((d) => `<tr><td>${esc(d.title)}</td><td>${esc(d.period || '')}</td><td class="es-r">${esc(d.amount || '')}</td><td>${esc(d.current_revision)}</td><td><button type="button" class="es-btn es-btn-ghost" data-correct="${esc(d.id)}">Correct</button></td></tr>`).join('')}</tbody></table>` : '<p class="es-muted">You have not signed any forms yet.</p>';
+      const drafts = (dr.drafts || []).filter((d) => d.signature_required);
+      const draftHtml = drafts.length ? `<h2 class="es-h2">Waiting for your signature</h2><table class="es-table es-doclist"><thead><tr><th>Form</th><th>Period</th><th class="es-r">Entries</th><th></th></tr></thead><tbody>${drafts.map((d) => `<tr><td>${esc(d.title)}</td><td>${esc(d.period || '')}</td><td class="es-r">${esc(d.entries)}</td><td><button type="button" class="es-btn es-btn-primary" data-draft="${esc(d.id)}">Review and sign</button></td></tr>`).join('')}</tbody></table><h2 class="es-h2">Signed recently</h2>` : '';
+      $('es-mydocs').innerHTML = draftHtml + (docs.length ? `<table class="es-table es-doclist"><thead><tr><th>Form</th><th>Period</th><th class="es-r">Total</th><th>Rev.</th><th></th></tr></thead><tbody>${docs.map((d) => `<tr><td>${esc(d.title)}</td><td>${esc(d.period || '')}</td><td class="es-r">${esc(d.amount || '')}</td><td>${esc(d.current_revision)}</td><td><button type="button" class="es-btn es-btn-ghost" data-correct="${esc(d.id)}">Correct</button></td></tr>`).join('')}</tbody></table>` : '<p class="es-muted">You have not signed any forms yet.</p>');
       show('mydocs');
     } catch (e) { flash(e.message); }
-  });
+  }
+  $('es-mydocs-btn').addEventListener('click', showMine);
   $('es-mydocs-back').addEventListener('click', () => show(S.form ? 'form' : 'home'));
   $('es-mydocs').addEventListener('click', async (ev) => {
+    const db = ev.target.closest('[data-draft]');
+    if (db) {
+      try {
+        const d = await call('GET', `/api/esign/kiosk/drafts/${encodeURIComponent(db.dataset.draft)}`);
+        // The draft keeps the form version it started with, even if the kiosk does not list that form.
+        S.template = { id: d.template.id, name: d.template.name, definition: d.definition };
+        S.editing = null; S.draft = { id: d.id, version: d.version, template_version: d.template_version };
+        openForm(d.values);
+      } catch (e) { flash(e.message); }
+      return;
+    }
     const b = ev.target.closest('[data-correct]');
     if (!b) return;
+    S.draft = null;
     try {
       const r = await call('GET', `/api/esign/kiosk/documents/${encodeURIComponent(b.dataset.correct)}`);
       const t = (S.config.templates || []).find((x) => x.id === r.document.template_id);

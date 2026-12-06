@@ -1179,6 +1179,12 @@ pub(crate) async fn attach_data_capture(repo: &ClientRepository, layout: &mut cr
             }
             if let Some((t, fields)) = bound {
                 layout.interactive = true;
+                // The published copy always hides what is typed into the PIN box.
+                for w in layout.widgets.iter_mut() {
+                    if widget_field_id(w).as_deref() == Some("$pin") {
+                        if let Some(obj) = w.props.as_object_mut() { obj.insert("masked".into(), Value::Bool(true)); }
+                    }
+                }
                 layout.data_capture = Some(json!({
                     "kind": "esign",
                     "table_id": format!("esign:{}", t.id),

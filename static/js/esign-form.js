@@ -60,6 +60,11 @@
       if (def.description && !opts.readOnly) parts.push(`<p class="es-desc">${esc(def.description)}</p>`);
       parts.push('<div class="es-fields">');
       for (const f of def.fields || []) {
+        if (f.type === 'signature') {
+          // Holds no value: marks where the signature goes. The signer signs at the end.
+          parts.push(`<div class="es-field es-wide es-sigmark"><span class="es-label">${esc(f.label)}</span><span class="es-muted es-small">${opts.readOnly ? 'See the signature block on the sealed PDF.' : 'Signed at the end of the form.'}</span></div>`);
+          continue;
+        }
         const wide = f.type === 'long_text' ? ' es-wide' : '';
         parts.push(`<label class="es-field${wide}"><span class="es-label">${esc(f.label)}${f.required ? ' <b class="es-req">*</b>' : ''}</span>${inputFor(f, fieldVals[f.key] !== undefined ? fieldVals[f.key] : f.default, f.key, opts)}${f.help ? `<small class="es-help">${esc(f.help)}</small>` : ''}<small class="es-err" data-err-for="${esc(f.key)}"></small></label>`);
       }
