@@ -222,6 +222,33 @@ async fn startup_migration_rewrites_stored_layouts_once() {
     let _ = std::fs::remove_dir_all(&data);
 }
 
+#[tokio::test]
+async fn startup_migration_normalizes_mixed_layout_geometry_text_and_clock() {
+    let db = Database::open(":memory:").expect("db");
+    let layout: Layout = serde_json::from_value(json!({
+        "id": "rc-mixed", "name": "RC test",
+        "widgets": [
+            {"id": "w-clock", "widget_type": "clock", "x": 42.15, "y": 0.03, "w": 35.9, "h": 32.9, "z": 1, "props": {"format": "12h", "show_seconds": true}},
+            {"id": "w-title", "widget_type": "text", "x": 0.03, "y": 0.03, "w": 0.6, "h": 0.14, "z": 2, "props": {"text": "Hello", "font_family": "Lobster"}},
+            {"id": "w-traffic", "widget_type": "traffic", "x": 42.15, "y": 32.95, "w": 57.85, "h": 67.05, "z": 1, "props": {}},
+            {"id": "w-weather", "widget_type": "weather", "x": 0.63, "y": 0.83, "w": 41.52, "h": 99.17, "z": 1, "props": {"units": "imperial"}}
+        ]
+    })).unwrap();
+    db.save_layout(&layout).unwrap();
+    let repository = ClientRepository::Sqlite(std::sync::Arc::new(db));
+    assert_eq!(super::migrate_layout_representation(&repository).await.unwrap(), 1);
+    let stored = repository.get_layout("rc-mixed").await.unwrap().unwrap();
+    let by_id = |id: &str| stored.widgets.iter().find(|w| w.id == id).unwrap().clone();
+    let title = by_id("w-title");
+    assert!((title.x - 3.0).abs() < 1e-3 && (title.y - 3.0).abs() < 1e-3 && (title.w - 60.0).abs() < 1e-3 && (title.h - 14.0).abs() < 1e-3);
+    assert_eq!(title.props, json!({"content": "Hello", "font_family": "Lobster"}));
+    assert_eq!(by_id("w-clock").props, json!({"format": "hh:mm:ss A"}));
+    let weather = by_id("w-weather");
+    assert_eq!((weather.x, weather.y, weather.w), (0.63, 0.83, 41.52), "percent widgets are left alone");
+    assert_eq!(by_id("w-traffic").w, 57.85);
+    assert_eq!(super::migrate_layout_representation(&repository).await.unwrap(), 0, "idempotent");
+}
+
 #[test]
 fn image_channel_answers_are_served_as_raw_images_only() {
     use crate::addon_runtime::gateway::ChannelResponse;
