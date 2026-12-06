@@ -169,7 +169,42 @@
     return { x: out.x, y: out.y, snappedX, snappedY, snapped: snappedX || snappedY };
   }
 
-  const api = { CLOCK_FORMATS, clockFormat, usesFractions, normalizeWidget, normalizeLayout, textOf, formatClock, prepareImport, clampPosition, snapPosition };
+  /** Canvas size the editor authors against (fonts, 100% zoom). */
+  function designWidth(orientation) { return orientation === 'portrait' ? 540 : 960; }
+  /** Real player output size (1:1 output zoom). */
+  function outputWidth(orientation) { return orientation === 'portrait' ? 1080 : 1920; }
+
+  /** A usable CSS pixel width, or null when the value is 0, NaN, or otherwise not a zoom. */
+  function clampZoomWidth(width, orientation) {
+    const n = typeof width === 'number' ? width : Number(width);
+    if (!Number.isFinite(n) || n < 160) return null;
+    return Math.max(160, Math.min(outputWidth(orientation) * 2, n));
+  }
+
+  /** Restore a zoom mode from localStorage; anything invalid or tiny becomes 'fit'. */
+  function parseSavedZoom(raw) {
+    if (raw == null || raw === '') return 'fit';
+    let value = raw;
+    if (typeof raw === 'string') {
+      const trimmed = raw.trim();
+      if (trimmed === 'fit' || trimmed === 'design' || trimmed === 'actual') return trimmed;
+      if (trimmed === '100' || trimmed === '100%') return 'design';
+      if (trimmed === '1:1' || trimmed === 'actual') return 'actual';
+      try { value = JSON.parse(trimmed); } catch { return 'fit'; }
+    }
+    if (value === 'fit' || value === 'design' || value === 'actual') return value;
+    const n = clampZoomWidth(value, 'landscape');
+    return n == null ? 'fit' : n;
+  }
+
+  /** Integer percent of the design size, or null when the canvas has no measurable width. */
+  function zoomPercent(canvasWidth, orientation) {
+    const w = Number(canvasWidth), d = designWidth(orientation);
+    if (!Number.isFinite(w) || w <= 0 || !d) return null;
+    return Math.round(w / d * 100);
+  }
+
+  const api = { CLOCK_FORMATS, clockFormat, usesFractions, normalizeWidget, normalizeLayout, textOf, formatClock, prepareImport, clampPosition, snapPosition, designWidth, outputWidth, clampZoomWidth, parseSavedZoom, zoomPercent };
   if (typeof module === 'object' && module.exports) module.exports = api;
   root.LayoutModel = api;
 })(typeof window !== 'undefined' ? window : globalThis);

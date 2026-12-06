@@ -518,6 +518,7 @@ const Editor = {
     this.renderSidebar();
     this.renderCanvas();
     this.renderProps();
+    this._scheduleZoomSync();
   },
 
   async fetchLayouts(epoch = this._fetchEpoch) {
@@ -743,6 +744,7 @@ const Editor = {
     this.renderCanvas();
     this.renderProps();
     this.updateInfo();
+    this._scheduleZoomSync();
 
     // GET /api/layouts intentionally redacts protected RTSP sources. Load the
     // authenticated edit representation before the next save, otherwise any
@@ -1129,7 +1131,7 @@ const Editor = {
       E.canvas.classList.remove('interactive-grid-visible');
     }
     this._bindCanvasZoom();
-    if ((this._canvasZoom || 'fit') === 'fit') this.setCanvasZoom('fit');
+    this.syncCanvasZoom();
     // Installed fonts (e.g. Lobster) must be loaded in the editor document for the canvas to look like the player.
     if (typeof this._fetchInstalledFonts === 'function' && !this._installedFontsPromise) this._fetchInstalledFonts().catch?.(() => {});
     E.canvas.innerHTML = widgets.slice().sort((a, b) => a.z - b.z).map(w => this.renderLayoutWidget(w)).join('');
@@ -3753,46 +3755,149 @@ const Editor = {
 
   // ── Zoom / pan ───────────────────────────────────────────────────────────
   // Zoom changes the canvas element's CSS width (never a transform), so pointer maths (percent of the canvas rect)
-  // and the cqw-based font sizes stay exact at every zoom level. 'fit' = the stylesheet's responsive size.
-  _outputWidth() { return this.currentLayout?.canvas_orientation === 'portrait' ? 1080 : 1920; },
+  // and the cqw-based font sizes stay exact at every zoom level.
+  //   fit     = stylesheet's responsive size (window)
+  //   design  = 100% of the authored design size (960×540 / 540×960)
+  //   actual  = 1:1 real output size (1920×1080 / 1080×1920) — 200% of the design size
+  _zoomOrientation() { return this.currentLayout?.canvas_orientation === 'portrait' ? 'portrait' : 'landscape'; },
+  _designWidth() { return window.LayoutModel ? window.LayoutModel.designWidth(this._zoomOrientation()) : (this._zoomOrientation() === 'portrait' ? 540 : 960); },
+  _outputWidth() { return window.LayoutModel ? window.LayoutModel.outputWidth(this._zoomOrientation()) : (this._zoomOrientation() === 'portrait' ? 1080 : 1920); },
+
+  _readSavedZoom() {
+    try {
+      return (window.LayoutModel ? window.LayoutModel.parseSavedZoom(localStorage.getItem('signage.editorZoom')) : 'fit');
+    } catch (_e) { return 'fit'; }
+  },
+
+  _writeSavedZoom(mode) {
+    try {
+      if (mode == null || mode === 'fit') localStorage.removeItem('signage.editorZoom');
+      else localStorage.setItem('signage.editorZoom', JSON.stringify(mode));
+    } catch (_e) {}
+  },
+
+  _canvasViewport() { return document.getElementById('interactive-canvas-viewport'); },
+
+  /** True when the editor page is visible and the viewport has a real size (not a hidden tab or an unsized flex child). */
+  _canvasIsMeasurable() {
+    const page = this.el?.page || document.getElementById('page-editor');
+    const viewport = this._canvasViewport();
+    if (!page || !viewport || !page.classList.contains('active')) return false;
+    const style = getComputedStyle(page);
+    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    const r = viewport.getBoundingClientRect();
+    return r.width >= 160 && r.height >= 80;
+  },
+
+  _updateZoomLabel() {
+    const label = document.getElementById('canvas-zoom-label');
+    if (!label) return;
+    const mode = this._canvasZoom || 'fit';
+    const width = this.el.canvas?.getBoundingClientRect().width;
+    const percent = window.LayoutModel ? window.LayoutModel.zoomPercent(width, this._zoomOrientation()) : null;
+    const usable = percent != null;
+    if (mode === 'fit') label.textContent = usable ? `Fit · ${percent}%` : 'Fit';
+    else if (mode === 'design') label.textContent = '100%';
+    else if (mode === 'actual') label.textContent = '200% · 1:1 output';
+    else label.textContent = usable ? `${percent}%` : 'Zoom';
+    label.title = usable
+      ? `${percent}% of the design size (100% = ${this._designWidth()}px; 1:1 output is ${this._outputWidth()}px, 200%)`
+      : 'Canvas size is not ready yet; Fit will be measured once the editor is visible';
+    const bar = document.getElementById('canvas-zoom-bar');
+    if (bar) bar.querySelectorAll('[data-zoom]').forEach(button => {
+      const on = (button.dataset.zoom === 'fit' && mode === 'fit')
+        || (button.dataset.zoom === 'design' && mode === 'design')
+        || (button.dataset.zoom === 'actual' && mode === 'actual');
+      button.setAttribute('aria-pressed', on ? 'true' : 'false');
+    });
+  },
+
+  syncCanvasZoom() {
+    const mode = this._canvasZoom || 'fit';
+    if (mode === 'fit') this.setCanvasZoom('fit');
+    else this._updateZoomLabel();
+  },
+
+  /** Called when the Layout Editor section becomes visible (nav, login, tab). */
+  onEditorShown() {
+    this._scheduleZoomSync();
+  },
+
+  _scheduleZoomSync() {
+    if (this._zoomSyncTimer) cancelAnimationFrame(this._zoomSyncTimer);
+    this._zoomSyncTimer = requestAnimationFrame(() => {
+      this._zoomSyncTimer = requestAnimationFrame(() => {
+        this._zoomSyncTimer = 0;
+        this.syncCanvasZoom();
+      });
+    });
+  },
 
   setCanvasZoom(mode) {
-    const canvas = this.el.canvas;
-    const viewport = document.getElementById('interactive-canvas-viewport');
+    const canvas = this.el?.canvas;
+    const viewport = this._canvasViewport();
     if (!canvas) return;
+    const Model = window.LayoutModel;
     const current = this._canvasZoom || 'fit';
-    if (current === 'fit' && mode !== 'fit') this._fitCanvasWidth = canvas.getBoundingClientRect().width || 960;
-    const fitWidth = this._fitCanvasWidth || 960;
-    const currentWidth = current === 'fit' ? fitWidth : canvas.getBoundingClientRect().width;
-    let width = null;
-    if (mode === 'in') width = currentWidth * 1.25;
-    else if (mode === 'out') width = currentWidth / 1.25;
-    else if (mode === 'actual') width = this._outputWidth();
-    else if (typeof mode === 'number') width = mode;
-    if (width != null) width = Math.max(240, Math.min(this._outputWidth() * 2, width));
-    if (width == null || (mode === 'out' && width <= fitWidth)) {
-      this._canvasZoom = 'fit';
+    // Remember the last good Fit width for in/out, never 0/NaN.
+    if (current === 'fit' && mode !== 'fit') {
+      const measured = canvas.getBoundingClientRect().width;
+      this._fitCanvasWidth = (Model ? Model.clampZoomWidth(measured, this._zoomOrientation()) : (measured >= 160 ? measured : null)) || this._fitCanvasWidth || this._designWidth();
+    }
+    const fitWidth = this._fitCanvasWidth || this._designWidth();
+    const measuredCurrent = canvas.getBoundingClientRect().width;
+    const currentWidth = current === 'fit'
+      ? fitWidth
+      : ((Model ? Model.clampZoomWidth(measuredCurrent, this._zoomOrientation()) : null) || fitWidth);
+    let next = mode;
+    if (mode === 'in' || mode === 'out') {
+      const scaled = currentWidth * (mode === 'in' ? 1.25 : 0.8);
+      next = (mode === 'out' && scaled <= fitWidth * 1.02) ? 'fit' : scaled;
+    }
+    if (next === '100' || next === '100%') next = 'design';
+    if (typeof next === 'number' || (typeof next === 'string' && next !== 'fit' && next !== 'design' && next !== 'actual')) {
+      const clamped = Model ? Model.clampZoomWidth(next, this._zoomOrientation()) : (Number.isFinite(Number(next)) && Number(next) >= 160 ? Number(next) : null);
+      if (clamped == null) next = 'fit';
+      else next = clamped;
+    }
+    if (next !== 'fit' && next !== 'design' && next !== 'actual' && typeof next !== 'number') next = 'fit';
+
+    this._canvasZoom = next;
+    if (next === 'fit') {
       canvas.style.width = '';
       viewport?.classList.remove('zoomed');
-    } else {
-      this._canvasZoom = width;
+      this._writeSavedZoom('fit');
+      // Don't paint "Fit · 0%" when the editor is still hidden or unsized; retry once it has a box.
+      if (!this._canvasIsMeasurable()) {
+        this._updateZoomLabel();
+        return; // ResizeObserver and onEditorShown retry once the section is visible; do not loop rAF while hidden.
+      }
+    } else if (next === 'design') {
       viewport?.classList.add('zoomed');
-      canvas.style.width = Math.round(width) + 'px';
+      canvas.style.width = this._designWidth() + 'px';
+      this._writeSavedZoom('design');
+    } else if (next === 'actual') {
+      viewport?.classList.add('zoomed');
+      canvas.style.width = this._outputWidth() + 'px';
+      this._writeSavedZoom('actual');
+    } else {
+      viewport?.classList.add('zoomed');
+      canvas.style.width = Math.round(next) + 'px';
+      this._writeSavedZoom(next);
     }
-    const label = document.getElementById('canvas-zoom-label');
-    if (label) {
-      const real = canvas.getBoundingClientRect().width / this._outputWidth();
-      label.textContent = this._canvasZoom === 'fit' ? `Fit · ${Math.round(real * 100)}%` : `${Math.round(real * 100)}%`;
-      label.title = 'Share of the real output size (100% = 1:1)';
-    }
+    this._updateZoomLabel();
     this._fitTrafficTemplateText?.();
   },
 
   _bindCanvasZoom() {
-    if (this._canvasZoomBound) return;
-    const viewport = document.getElementById('interactive-canvas-viewport');
+    const viewport = this._canvasViewport();
     const bar = document.getElementById('canvas-zoom-bar');
     if (!viewport || !bar) return;
+    if (!this._zoomRestored) {
+      this._zoomRestored = true;
+      this._canvasZoom = this._readSavedZoom();
+    }
+    if (this._canvasZoomBound) return;
     this._canvasZoomBound = true;
     bar.querySelectorAll('[data-zoom]').forEach(button => button.addEventListener('click', () => this.setCanvasZoom(button.dataset.zoom)));
     viewport.addEventListener('wheel', e => {
@@ -3826,7 +3931,13 @@ const Editor = {
     const end = e => { if (pan && e.pointerId === pan.id) { pan = null; viewport.classList.remove('panning'); } };
     viewport.addEventListener('pointerup', end);
     viewport.addEventListener('pointercancel', end);
-    window.addEventListener('resize', () => { if ((this._canvasZoom || 'fit') === 'fit') this.setCanvasZoom('fit'); });
+    window.addEventListener('resize', () => this._scheduleZoomSync());
+    if (typeof ResizeObserver === 'function' && !this._zoomResizeObserver) {
+      this._zoomResizeObserver = new ResizeObserver(() => this._scheduleZoomSync());
+      this._zoomResizeObserver.observe(viewport);
+      const page = this.el?.page || document.getElementById('page-editor');
+      if (page) this._zoomResizeObserver.observe(page);
+    }
   },
 
   // ── Multi-select, align, distribute ─────────────────────────────────────

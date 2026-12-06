@@ -113,5 +113,30 @@ assert.strictEqual(minX + leftDx, 0);
 const rightDx = Math.max(-minX, Math.min(100 - maxX, 50));
 assert.strictEqual(maxX + rightDx, 100);
 
+
+assert.strictEqual(M.designWidth('landscape'), 960);
+assert.strictEqual(M.designWidth('portrait'), 540);
+assert.strictEqual(M.outputWidth('landscape'), 1920);
+assert.notStrictEqual(M.designWidth('landscape'), M.outputWidth('landscape'), '100% (design) is not the same as 1:1 output');
+assert.strictEqual(M.clampZoomWidth(0, 'landscape'), null);
+assert.strictEqual(M.clampZoomWidth(Number.NaN, 'landscape'), null);
+assert.strictEqual(M.clampZoomWidth(12, 'landscape'), null);
+assert.strictEqual(M.clampZoomWidth('nope', 'landscape'), null);
+assert.strictEqual(M.clampZoomWidth(960, 'landscape'), 960);
+assert.strictEqual(M.clampZoomWidth(99999, 'landscape'), 3840);
+assert.strictEqual(M.parseSavedZoom(null), 'fit');
+assert.strictEqual(M.parseSavedZoom('0'), 'fit');
+assert.strictEqual(M.parseSavedZoom('NaN'), 'fit');
+assert.strictEqual(M.parseSavedZoom('{}'), 'fit');
+assert.strictEqual(M.parseSavedZoom('fit'), 'fit');
+assert.strictEqual(M.parseSavedZoom('100%'), 'design');
+assert.strictEqual(M.parseSavedZoom('960'), 960);
+assert.strictEqual(M.zoomPercent(0, 'landscape'), null);
+assert.strictEqual(M.zoomPercent(Number.NaN, 'landscape'), null);
+assert.strictEqual(M.zoomPercent(960, 'landscape'), 100);
+assert.strictEqual(M.zoomPercent(1920, 'landscape'), 200);
+assert.strictEqual(M.zoomPercent(540, 'portrait'), 100);
+
 console.log('layout-model: ok');
+
 
