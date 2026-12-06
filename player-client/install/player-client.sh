@@ -298,6 +298,20 @@ WantedBy=multi-user.target
 EOF_UNIT
     # Copy kiosk script from install dir (bundled by build-installer.py as static file)
     run_privileged install -m 0755 "$INSTALL_DIR/screentra-kiosk.sh" /usr/local/bin/screentra-kiosk.sh
+    run_privileged tee /etc/logrotate.d/screentra-cast-kiosk >/dev/null <<'EOF_LOGROTATE'
+/var/log/screentra-cast/*.log {
+    daily
+    rotate 7
+    maxsize 50M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    copytruncate
+    create 0640 root root
+}
+EOF_LOGROTATE
+    run_privileged chmod 0644 /etc/logrotate.d/screentra-cast-kiosk
     # Install and enable the systemd unit
     run_privileged install -m 0644 "$unit_src" /etc/systemd/system/screentra-cast-kiosk@.service
     run_privileged systemctl daemon-reload

@@ -21,6 +21,8 @@ CONFIG_JSON="$CLIENT_DIR/config.json"
 SWAY_CONFIG_DIR="/run/screentra-cast/sway"
 
 install -d -o root -g root -m 0755 /var/log/screentra-cast
+touch "$LOG"
+chmod 0640 "$LOG"
 install -d -o root -g root -m 0755 /run/screentra-cast
 log() { echo "[$(date)] $*" >> "$LOG"; }
 log "screentra-kiosk.sh starting (PID=$$)"
@@ -246,7 +248,7 @@ sudo -u "$BOARD_USER" env \
     env -u WAYLAND_DISPLAY \
     WLR_BACKENDS="${WLR_BACKENDS:-drm,libinput}" \
     "${SWAY_RENDERER_ENV[@]}" \
-    sway -d -c "$SWAY_CONFIG_DIR/config" \
+    sway -c "$SWAY_CONFIG_DIR/config" \
     >> "$LOG" 2>&1 &
 SWAY_PID=$!
 log "Sway PID=$SWAY_PID"
@@ -348,7 +350,7 @@ while IFS='|' read -r idx connector port; do
         --ozone-platform=wayland --hide-cursor --ash-hide-cursor \
         --app="$BROWSER_URL" --kiosk --start-fullscreen \
         --no-first-run --disable-infobars --disable-session-crashed-bubble \
-        --enable-logging=stderr --v=0 --disable-features=TranslateUI \
+        --enable-logging=stderr --log-level=1 --v=0 --disable-features=TranslateUI \
         --autoplay-policy=no-user-gesture-required --check-for-update-interval=31536000 \
         --disable-dev-shm-usage --disable-crash-reporter --disable-breakpad \
         --user-data-dir="$CHROMIUM_USER_DATA" \
