@@ -33,6 +33,15 @@ pub struct RenderInput<'a> {
     pub content_sha256: &'a str,
     pub key_fingerprint: &'a str,
     pub supersedes: Option<(i64, String)>,
+    /// Builder preview: sample data, no seal, marked "PREVIEW".
+    pub preview: bool,
+}
+
+/// The stamp in the top-right corner.
+fn badge(inp: &RenderInput) -> &'static str {
+    if inp.preview { "PREVIEW – NOT SIGNED" }
+    else if inp.signature.get("type").and_then(Value::as_str) == Some("none") { "SUBMITTED – NO SIGNATURE REQUIRED" }
+    else { "ELECTRONICALLY SIGNED" }
 }
 
 struct Doc { pages: Vec<Page>, y: f64 }
@@ -54,7 +63,7 @@ fn signature_block(d: &mut Doc, inp: &RenderInput) {
     d.need(150.0);
     let y0 = d.y + 8.0;
     let p = d.page();
-    p.text(M, y0, 11.0, Font::Bold, "Signature");
+    p.text(M, y0, 11.0, Font::Bold, &pdf::fit(&inp.def.signature_label(), Font::Bold, 11.0, W));
     let bx = M;
     let by = y0 + 18.0;
     let (bw, bh) = (280.0, 80.0);
@@ -76,6 +85,10 @@ fn signature_block(d: &mut Doc, inp: &RenderInput) {
             }).unwrap_or_default();
             p.strokes(&paths, 1.4);
         }
+        Some("none") | None if inp.preview || inp.signature.get("type").and_then(Value::as_str) == Some("none") => {
+            let text = if inp.preview { "Signature goes here" } else { "No signature required" };
+            p.text_color(bx + 10.0, by + 34.0, 12.0, Font::Oblique, text, (0.45, 0.45, 0.45));
+        }
         _ => {
             let text = inp.signature.get("text").and_then(Value::as_str).unwrap_or(inp.signer_name);
             let shown = pdf::fit(text, Font::Oblique, 26.0, bw - 20.0);
@@ -86,13 +99,18 @@ fn signature_block(d: &mut Doc, inp: &RenderInput) {
     let tw = W - bw - 16.0;
     p.text(tx, by, 10.0, Font::Bold, &pdf::fit(inp.signer_name, Font::Bold, 10.0, tw));
     let mut ty = by + 14.0;
-    let kind = if inp.signature.get("type").and_then(Value::as_str) == Some("drawn") { "Drawn signature" } else { "Typed signature" };
-    for line in [
+    let none = inp.preview || inp.signature.get("type").and_then(Value::as_str) == Some("none");
+    let kind = match inp.signature.get("type").and_then(Value::as_str) { Some("drawn") => "Drawn signature", Some("none") => "Submitted without a signature", _ => "Typed signature" };
+    let identity = inp.signature.get("identity").and_then(Value::as_str).unwrap_or("identity confirmed by PIN");
+    let lines: Vec<String> = if inp.preview {
+        vec!["Preview of the form layout with sample data.".into(), "Nothing here is signed or sealed.".into()]
+    } else { vec![
         format!("Employee code: {}", inp.signer_code),
-        format!("Signed: {}", inp.signed_at_display),
-        format!("{kind}, identity confirmed by PIN"),
-        "Electronically signed; see the audit trail page.".to_string(),
-    ] {
+        format!("{}: {}", if none { "Submitted" } else { "Signed" }, inp.signed_at_display),
+        format!("{kind}, {identity}"),
+        if none { "Sealed by the server; see the audit trail page.".to_string() } else { "Electronically signed; see the audit trail page.".to_string() },
+    ] };
+    for line in lines {
         for l in pdf::wrap(&line, Font::Regular, 8.5, tw) {
             p.text(tx, ty, 8.5, Font::Regular, &l);
             ty += 11.0;
@@ -182,7 +200,7 @@ pub fn render(inp: &RenderInput) -> Vec<u8> {
         let mut size = 18.0;
         while size > 12.0 && pdf::text_width(inp.title, Font::Bold, size) > W - 120.0 { size -= 0.5; }
         p.text(M, M + (18.0 - size) / 2.0, size, Font::Bold, &pdf::fit(inp.title, Font::Bold, size, W - 120.0));
-        p.text_right(M + W, M + 2.0, 8.5, Font::Bold, "ELECTRONICALLY SIGNED");
+        p.text_right(M + W, M + 2.0, 8.5, Font::Bold, badge(inp));
         p.text(M, M + 24.0, 9.0, Font::Regular, &format!("{} v{}  ·  Document {}  ·  Revision {}", def.name, inp.template_version, inp.doc_id, inp.revision));
         p.line(M, M + 40.0, M + W, M + 40.0, 0.8, 0.3);
     }
@@ -197,7 +215,7 @@ pub fn render(inp: &RenderInput) -> Vec<u8> {
     }
     // Header fields
     let mut header: Vec<(String, String)> = vec![("Signed by".into(), format!("{} ({})", inp.signer_name, inp.signer_code))];
-    for f in &def.fields {
+    for f in def.fields.iter().filter(|f| f.field_type != "signature") {
         let s = display(fields.get(&f.key).unwrap_or(&Value::Null), f.format.as_deref());
         header.push((f.label.clone(), if s.is_empty() { "—".into() } else { s }));
     }

@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "id": "screentra.esign",
+  "name": "E-signatures",
+  "description": "Forms people fill in and sign: timesheets, requisitions and forms you build yourself, signed at a kiosk with an employee code and PIN and kept as sealed PDFs. Interactive layouts can add entries to a form without opening it. Turning the add-on off hides the page, the kiosk and the /api/esign routes; nothing stored is removed.",
+  "version": "0.2.0",
+  "kind": "declarative",
+  "min_server_version": "0.1.13",
+  "admin_pages": [
+    { "id": "esign", "name": "E-Signatures", "icon": "✍" }
+  ]
+}

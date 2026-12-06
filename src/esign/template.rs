@@ -12,7 +12,7 @@ use crate::interactive_data::{validate_value, FieldError, FieldSpec};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-pub const FIELD_TYPES: &[&str] = &["text", "long_text", "number", "integer", "date", "time", "email", "select", "bool", "link", "calc"];
+pub const FIELD_TYPES: &[&str] = &["text", "long_text", "number", "integer", "date", "time", "email", "select", "bool", "link", "calc", "signature"];
 pub const FORMATS: &[&str] = &["number", "hours", "currency", "integer"];
 const MAX_FIELDS: usize = 40;
 const MAX_SECTIONS: usize = 4;
@@ -107,7 +107,13 @@ pub struct Definition {
 }
 fn default_roles() -> Vec<Value> { vec![json!({"key": "signer", "label": "Signed by"})] }
 
-fn valid_key(k: &str) -> bool {
+/// Signer group names: 1-40 characters, letters, digits, space, '-' and '_'.
+pub fn valid_group(g: &str) -> bool {
+    let t = g.trim();
+    !t.is_empty() && t.len() <= 40 && t == g && t.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '_')
+}
+
+pub fn valid_key(k: &str) -> bool {
     let mut c = k.chars();
     matches!(c.next(), Some(ch) if ch.is_ascii_lowercase()) && k.len() <= 40 && k.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
 }
@@ -133,11 +139,48 @@ fn check_field(f: &FieldDef, ctx: &str) -> Result<(), String> {
     } else if f.expr.is_some() {
         return Err(format!("{ctx}: only calc fields have an expr ('{}')", f.key));
     }
+    if f.field_type == "select" {
+        let n = f.config.get("options").and_then(Value::as_array).map(|o| o.len()).unwrap_or(0);
+        if n == 0 { return Err(format!("{ctx}: choice field '{}' needs at least one option", f.key)); }
+    }
     Ok(())
 }
 
 impl Definition {
     pub fn section(&self, key: &str) -> Option<&Section> { self.sections.iter().find(|s| s.key == key) }
+
+    /// Signer groups allowed to sign this form (role 1). Empty: anyone active.
+    pub fn signer_groups(&self) -> Vec<String> {
+        self.signer_roles.first().and_then(|r| r.get("groups")).and_then(Value::as_array)
+            .map(|g| g.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+    }
+
+    /// The label printed over the signature ("Signed by", "Employee signature").
+    pub fn signature_label(&self) -> String {
+        self.fields.iter().find(|f| f.field_type == "signature").map(|f| f.label.clone())
+            .or_else(|| self.signer_roles.first().and_then(|r| r.get("label")).and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_else(|| "Signature".into())
+    }
+
+    fn validate_roles(&self) -> Result<(), String> {
+        if self.signer_roles.is_empty() || self.signer_roles.len() > 1 {
+            return Err("A form has exactly one signer role for now".into());
+        }
+        for r in &self.signer_roles {
+            let key = r.get("key").and_then(Value::as_str).unwrap_or("");
+            let label = r.get("label").and_then(Value::as_str).unwrap_or("");
+            if !valid_key(key) || label.trim().is_empty() || label.len() > 80 {
+                return Err("Each signer role needs a key and a label".into());
+            }
+            if let Some(g) = r.get("groups") {
+                let list = g.as_array().ok_or("Signer groups must be a list")?;
+                if list.len() > 20 || list.iter().any(|v| v.as_str().map(|s| !valid_group(s)).unwrap_or(true)) {
+                    return Err("Signer groups must be short names (letters, digits, spaces, - and _)".into());
+                }
+            }
+        }
+        Ok(())
+    }
 
     /// Structural validation, including that every expression only refers to
     /// fields that exist and are computed before it.
@@ -154,12 +197,20 @@ impl Definition {
         if self.fields.len() > MAX_FIELDS || self.totals.len() > MAX_FIELDS || self.sections.len() > MAX_SECTIONS {
             return Err("Template is too large".into());
         }
+        self.validate_roles()?;
         let mut seen: Vec<String> = Vec::new();
         let mut known: Vec<String> = Vec::new(); // names available to header-level expressions
+        let mut signature_fields = 0;
         for f in &self.fields {
             check_field(f, "field")?;
             if seen.contains(&f.key) { return Err(format!("Duplicate key '{}'", f.key)); }
             seen.push(f.key.clone());
+            if f.field_type == "signature" {
+                // Marks where the signature block goes; it holds no value and cannot be used in formulas.
+                signature_fields += 1;
+                if signature_fields > 1 { return Err("A form has at most one signature field".into()); }
+                continue;
+            }
             if let Some(src) = &f.expr {
                 for r in expr::refs(&expr::parse(src)?) {
                     if !known.contains(&r) { return Err(format!("'{}' refers to '{r}', which is not defined before it", f.key)); }
@@ -176,6 +227,7 @@ impl Definition {
             let mut cols: Vec<String> = Vec::new();
             for c in &s.columns {
                 check_field(c, &format!("section {}", s.key))?;
+                if c.field_type == "signature" { return Err(format!("Section '{}': a signature cannot be a table column", s.key)); }
                 if cols.contains(&c.key) { return Err(format!("Duplicate column '{}'", c.key)); }
                 if let Some(src) = &c.expr {
                     for r in expr::refs(&expr::parse(src)?) {
@@ -269,7 +321,7 @@ pub fn clean_value(f: &FieldDef, v: &Value) -> Result<Value, String> {
             Ok(json!(format!("{:02}:{:02}", m / 60, m % 60)))
         }
         "link" => clean_link(v.as_str().ok_or("Expected a link")?).map(Value::String),
-        "calc" => Ok(Value::Null),
+        "calc" | "signature" => Ok(Value::Null),
         _ => validate_value(&spec_for(f), v),
     }
 }
@@ -297,6 +349,18 @@ pub struct Computed {
 /// with the calc values the client displayed. Input shape:
 /// `{fields: {k: v}, sections: {key: [{k: v}]}}`.
 pub fn compute(def: &Definition, input: &Value) -> Result<Computed, Vec<FieldError>> {
+    compute_mode(def, input, true)
+}
+
+/// Like `compute`, for a draft that is still being filled (from an
+/// interactive layout, one row at a time): values are still validated and
+/// every calculation still runs, but missing required values, minimum row
+/// counts and whole-form checks wait until the draft is signed.
+pub fn compute_draft(def: &Definition, input: &Value) -> Result<Computed, Vec<FieldError>> {
+    compute_mode(def, input, false)
+}
+
+fn compute_mode(def: &Definition, input: &Value, strict: bool) -> Result<Computed, Vec<FieldError>> {
     let mut errors = Vec::new();
     let mut mismatches = Vec::new();
     let empty = Map::new();
@@ -318,6 +382,7 @@ pub fn compute(def: &Definition, input: &Value) -> Result<Computed, Vec<FieldErr
         scope.iter().find_map(|m| m.get(name)).map(Val::from_json)
     };
     for f in &def.fields {
+        if f.field_type == "signature" { continue; }
         if f.field_type == "calc" {
             let v = expr::eval_str(f.expr.as_deref().unwrap_or(""), &|n| lookup_in(&[&header], n)).map(|v| v.to_json());
             match v {
@@ -329,7 +394,7 @@ pub fn compute(def: &Definition, input: &Value) -> Result<Computed, Vec<FieldErr
         let raw = in_fields.get(&f.key).cloned().or_else(|| f.default.clone()).unwrap_or(Value::Null);
         match clean_value(f, &raw) {
             Ok(v) => {
-                if f.required && v.is_null() { errors.push(fe(f.key.clone(), &f.label, "Required")); }
+                if strict && f.required && v.is_null() { errors.push(fe(f.key.clone(), &f.label, "Required")); }
                 header.insert(f.key.clone(), v);
             }
             Err(e) => { errors.push(fe(f.key.clone(), &f.label, e)); header.insert(f.key.clone(), Value::Null); }
@@ -348,7 +413,7 @@ pub fn compute(def: &Definition, input: &Value) -> Result<Computed, Vec<FieldErr
         if rows_in.len() > s.max_rows {
             errors.push(fe(s.key.clone(), &s.label, format!("At most {} rows", s.max_rows)));
         }
-        if rows_in.len() < s.min_rows {
+        if strict && rows_in.len() < s.min_rows {
             errors.push(fe(s.key.clone(), &s.label, format!("Add at least {} row{}", s.min_rows, if s.min_rows == 1 { "" } else { "s" })));
         }
         let mut rows_out = Vec::new();
@@ -404,7 +469,7 @@ pub fn compute(def: &Definition, input: &Value) -> Result<Computed, Vec<FieldErr
             Err(e) => { errors.push(fe(t.key.clone(), &t.label, e)); header.insert(t.key.clone(), Value::Null); }
         }
     }
-    for chk in &def.checks {
+    for chk in def.checks.iter().filter(|_| strict) {
         match expr::eval_str(&chk.expr, &|n| lookup_in(&[&header, &columns], n)) {
             Ok(Val::Bool(true)) => {}
             Ok(_) => errors.push(fe("_form".into(), "Form", chk.message.clone())),

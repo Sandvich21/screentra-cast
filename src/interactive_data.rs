@@ -1029,10 +1029,17 @@ pub struct LayoutBinding {
     pub idle_seconds: Option<i64>,
     #[serde(default)]
     pub consent_text: Option<String>,
+    /// Send submissions to an e-sign form instead of a data table (the
+    /// E-signatures add-on). Exclusive with `table_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esign: Option<crate::esign::layout::EsignBinding>,
 }
 
 impl LayoutBinding {
     fn clean(mut self) -> Result<Self, String> {
+        if self.esign.is_some() {
+            self.table_id = None;
+        }
         for text in [&mut self.thank_you_message, &mut self.consent_text] {
             if let Some(t) = text.as_ref() {
                 let t = t.trim().to_string();
@@ -1064,15 +1071,15 @@ pub(crate) async fn set_binding(repo: &ClientRepository, layout_id: &str, bindin
     Ok(())
 }
 
-fn widget_field_id(widget: &crate::models::Widget) -> Option<String> {
+pub(crate) fn widget_field_id(widget: &crate::models::Widget) -> Option<String> {
     widget.props.get("data_field_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-fn widget_type_name(widget: &crate::models::Widget) -> String {
+pub(crate) fn widget_type_name(widget: &crate::models::Widget) -> String {
     serde_json::to_value(&widget.widget_type).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
-const FORM_WIDGETS: &[&str] = &["textbox", "dropdown", "radio", "checkbox", "checkbox-list"];
+pub(crate) const FORM_WIDGETS: &[&str] = &["textbox", "dropdown", "radio", "checkbox", "checkbox-list"];
 
 /// Rebuild the used-by index for one layout. Called after every layout save.
 pub(crate) async fn sync_layout_bindings(repo: &ClientRepository, layout: &crate::models::Layout) -> Result<(), String> {
@@ -1101,6 +1108,12 @@ pub(crate) async fn binding_report(repo: &ClientRepository, layout: &crate::mode
         warnings.push("This layout has form widgets but is not marked interactive; they will be inert on players.".into());
     }
     let Some(binding) = get_binding(repo, &layout.id).await? else { return Ok((errors, warnings, None)) };
+    if let Some(eb) = &binding.esign {
+        let (e, w, _) = esign_report(repo, layout, eb).await;
+        errors.extend(e);
+        warnings.extend(w);
+        return Ok((errors, warnings, None));
+    }
     let Some(table_id) = binding.table_id.clone() else { return Ok((errors, warnings, None)) };
     let Some(table) = load_table(repo, &table_id).await? else {
         errors.push("The bound data table no longer exists.".into());
@@ -1140,9 +1153,50 @@ pub(crate) async fn binding_report(repo: &ClientRepository, layout: &crate::mode
     Ok((errors, warnings, Some((table, fields, binding))))
 }
 
+fn has_submit_button(layout: &crate::models::Layout) -> bool {
+    layout.widgets.iter().any(|w| widget_type_name(w) == "button" && w.props.get("action").and_then(Value::as_str) == Some("submit_page"))
+        || layout.widgets.iter().any(|w| widget_type_name(w) == "countdown" && w.props.get("expiry_action").and_then(Value::as_str) == Some("submit_page"))
+}
+
+async fn esign_report(repo: &ClientRepository, layout: &crate::models::Layout, eb: &crate::esign::layout::EsignBinding) -> (Vec<String>, Vec<String>, Option<(crate::esign::TemplateRow, Vec<Value>)>) {
+    let widgets: Vec<(String, Option<String>)> = layout
+        .widgets
+        .iter()
+        .filter(|w| FORM_WIDGETS.contains(&widget_type_name(w).as_str()))
+        .map(|w| (w.props.get("label").and_then(Value::as_str).unwrap_or(&w.id).to_string(), widget_field_id(w)))
+        .collect();
+    crate::esign::layout::report(repo, eb, &widgets, has_submit_button(layout)).await
+}
+
 /// Embed the pinned schema into a layout about to be published.
 pub(crate) async fn attach_data_capture(repo: &ClientRepository, layout: &mut crate::models::Layout) -> Result<Vec<String>, OpError> {
     layout.data_capture = None;
+    if let Some(binding) = get_binding(repo, &layout.id).await? {
+        if let Some(eb) = binding.esign.clone() {
+            let (errors, warnings, bound) = esign_report(repo, layout, &eb).await;
+            if !errors.is_empty() {
+                return Err(OpError::Conflict(errors.join(" ")));
+            }
+            if let Some((t, fields)) = bound {
+                layout.interactive = true;
+                layout.data_capture = Some(json!({
+                    "kind": "esign",
+                    "table_id": format!("esign:{}", t.id),
+                    "table_name": t.name,
+                    "schema_version": t.version,
+                    "template_id": t.id,
+                    "esign": eb,
+                    "fields": fields,
+                    "thank_you_message": binding.thank_you_message.unwrap_or_else(|| if eb.signature_required { "Saved. Sign it later at the kiosk.".into() } else { "Thank you!".into() }),
+                    "thank_you_seconds": binding.thank_you_seconds.unwrap_or(4),
+                    "idle_seconds": binding.idle_seconds.unwrap_or(0),
+                    "consent_text": binding.consent_text,
+                    "consent_version": 1,
+                }));
+            }
+            return Ok(warnings);
+        }
+    }
     let (errors, warnings, bound) = binding_report(repo, layout).await?;
     if !errors.is_empty() {
         return Err(OpError::Conflict(errors.join(" ")));
@@ -1510,6 +1564,10 @@ pub(crate) async fn submit_record(repo: &ClientRepository, p: SubmitPayload, ver
     let Some(capture) = snapshot.get("data_capture").filter(|c| c.is_object()) else {
         return Err(bad(StatusCode::CONFLICT, "This layout revision does not collect data"));
     };
+    if capture.get("kind").and_then(Value::as_str) == Some("esign") {
+        let _ = verified;
+        return crate::esign::layout::submit(repo, &p, revision, capture, client_address).await;
+    }
     let table_id = capture.get("table_id").and_then(Value::as_str).unwrap_or("").to_string();
     let version = capture.get("schema_version").and_then(Value::as_i64).unwrap_or(0);
     let table = load_table(repo, &table_id).await.map_err(|e| OpError::Internal(e).into_response())?;
@@ -2338,7 +2396,7 @@ pub(crate) async fn form_layout_handler(State(repo): State<ClientRepository>, Pa
     let mut layout: crate::models::Layout = serde_json::from_value(form_layout_for(&table, &fields, &layout_id, &name)).map_err(|e| OpError::Internal(e.to_string()))?;
     crate::layout_normalize::normalize_layout(&mut layout);
     repo.save_layout(&layout).await?;
-    let binding = LayoutBinding { table_id: Some(table.id.clone()), thank_you_message: Some("Thank you!".into()), thank_you_seconds: Some(4), idle_seconds: Some(60), consent_text: None };
+    let binding = LayoutBinding { table_id: Some(table.id.clone()), thank_you_message: Some("Thank you!".into()), thank_you_seconds: Some(4), idle_seconds: Some(60), consent_text: None, esign: None };
     set_binding(&repo, &layout.id, &binding).await?;
     sync_layout_bindings(&repo, &layout).await?;
     Ok(Json(json!({"layout": layout, "binding": binding})))
@@ -2351,15 +2409,27 @@ pub(crate) async fn legacy_sync_handler(State(repo): State<ClientRepository>) ->
 pub(crate) async fn get_binding_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
     let layout = repo.get_layout(&id).await?.ok_or_else(|| OpError::NotFound("Layout not found".into()))?;
     let binding = get_binding(&repo, &id).await?;
+    let esign_enabled = crate::esign::gate::enabled();
+    if let Some(eb) = binding.as_ref().and_then(|b| b.esign.clone()) {
+        let (errors, warnings, bound) = esign_report(&repo, &layout, &eb).await;
+        let (form, fields) = match bound { Some((t, f)) => (json!({"id": t.id, "name": t.name, "version": t.version}), f), None => (Value::Null, vec![]) };
+        return Ok(Json(json!({"binding": binding, "table": null, "esign_form": form, "fields": fields, "errors": errors, "warnings": warnings, "esign_enabled": esign_enabled})));
+    }
     let (errors, warnings, bound) = binding_report(&repo, &layout).await?;
     let fields = bound.as_ref().map(|(_, f, _)| f.clone()).unwrap_or_default();
     let table = bound.map(|(t, _, _)| t);
-    Ok(Json(json!({"binding": binding, "table": table, "fields": fields, "errors": errors, "warnings": warnings})))
+    Ok(Json(json!({"binding": binding, "table": table, "fields": fields, "errors": errors, "warnings": warnings, "esign_enabled": esign_enabled})))
 }
 
 pub(crate) async fn put_binding_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(binding): Json<LayoutBinding>) -> Result<Json<Value>, OpError> {
     let layout = repo.get_layout(&id).await?.ok_or_else(|| OpError::NotFound("Layout not found".into()))?;
-    let binding = binding.clean().map_err(OpError::Invalid)?;
+    let mut binding = binding.clean().map_err(OpError::Invalid)?;
+    if let Some(eb) = binding.esign.take() {
+        if !crate::esign::gate::enabled() {
+            return Err(OpError::Invalid("Turn on the E-signatures add-on (System > Add-ons) to send entries to a form".into()));
+        }
+        binding.esign = Some(eb.clean(&repo).await.map_err(OpError::Invalid)?);
+    }
     if let Some(tid) = binding.table_id.as_deref() {
         table_or_404(&repo, tid).await?;
     }

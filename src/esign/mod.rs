@@ -15,8 +15,17 @@
 //! Phase 2 (emailed signer links) adds a session origin `link:<id>` next to
 //! `kiosk:<id>` and `admin:<user>`; phase 3 (uploaded PDFs) adds a template
 //! kind with a page background. Neither changes the tables below.
+//!
+//! Step 2 (`gate`, `builder` and `layout`): the feature is the
+//! `screentra.esign` add-on and is off unless enabled in System > Add-ons; a
+//! visual form builder replaces hand-written JSON; and interactive layouts can
+//! feed a form without opening it, as unsigned drafts that are signed later
+//! (`esign_drafts`, `esign_layout_entries`, `0011_esign_drafts.sql`).
 
+mod builder;
 pub mod expr;
+pub mod gate;
+pub mod layout;
 mod pdf;
 mod render;
 pub mod seal;
@@ -72,12 +81,29 @@ pub const LIBRARIES: &[(&str, &str, &str)] = &[
 // ── Schema ──────────────────────────────────────────────────────────────────
 
 const SCHEMA_SQL: &str = include_str!("../../migrations/postgres/0010_esign.sql");
+const DRAFTS_SQL: &str = include_str!("../../migrations/postgres/0011_esign_drafts.sql");
 
 pub fn ensure_sqlite_schema(db: &crate::db::Database) -> Result<(), String> {
-    db.data_batch(&SCHEMA_SQL.replace("BIGINT", "INTEGER"))
+    db.data_batch(&SCHEMA_SQL.replace("BIGINT", "INTEGER"))?;
+    let shared = DRAFTS_SQL.split("-- @postgres-only").next().unwrap_or(DRAFTS_SQL);
+    db.data_batch(&shared.replace("BIGINT", "INTEGER"))?;
+    for (table, column) in [("esign_signers", "groups_json"), ("esign_kiosks", "client_id")] {
+        let exists = db
+            .data_query(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), &[DVal::t(column)])?
+            .first()
+            .and_then(|row| row.first())
+            .and_then(DVal::int)
+            .unwrap_or(0)
+            > 0;
+        if !exists {
+            db.data_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
+        }
+    }
+    Ok(())
 }
 
 pub const POSTGRES_MIGRATION: &str = SCHEMA_SQL;
+pub const POSTGRES_MIGRATION_DRAFTS: &str = DRAFTS_SQL;
 
 // ── Small helpers ───────────────────────────────────────────────────────────
 
@@ -276,17 +302,28 @@ async fn list_templates(repo: &ClientRepository, include_archived: bool) -> Resu
 // ── Signers and sessions ────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
-pub struct SignerRow { pub id: String, pub code: String, pub name: String, pub email: Option<String>, pub pin_hash: Option<String>, pub has_card: bool, pub active: bool, pub failed: i64, pub locked_until: Option<String> }
+pub struct SignerRow { pub id: String, pub code: String, pub name: String, pub email: Option<String>, pub pin_hash: Option<String>, pub has_card: bool, pub active: bool, pub failed: i64, pub locked_until: Option<String>, pub groups: Vec<String> }
 
-const SIGNER_COLS: &str = "id, code, display_name, email, pin_hash, card_hash, active, failed_attempts, locked_until";
+impl SignerRow {
+    /// May this person sign a form whose signer role is limited to `groups`?
+    pub fn may_sign(&self, groups: &[String]) -> bool {
+        groups.is_empty() || self.groups.iter().any(|g| groups.iter().any(|w| w.eq_ignore_ascii_case(g)))
+    }
+}
+
+const SIGNER_COLS: &str = "id, code, display_name, email, pin_hash, card_hash, active, failed_attempts, locked_until, groups_json";
+
+/// System signer for anonymous layout entries (a requisition request from a
+/// lobby screen). It cannot sign in: it is inactive and has no PIN.
+pub const ANONYMOUS_SIGNER_ID: &str = "esign-anonymous";
 
 fn signer_from(r: &[DVal]) -> SignerRow {
-    SignerRow { id: r[0].s(), code: r[1].s(), name: r[2].s(), email: r[3].text(), pin_hash: r[4].text(), has_card: r[5].text().is_some(), active: r[6].int().unwrap_or(0) == 1, failed: r[7].int().unwrap_or(0), locked_until: r[8].text() }
+    SignerRow { id: r[0].s(), code: r[1].s(), name: r[2].s(), email: r[3].text(), pin_hash: r[4].text(), has_card: r[5].text().is_some(), active: r[6].int().unwrap_or(0) == 1, failed: r[7].int().unwrap_or(0), locked_until: r[8].text(), groups: r[9].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
 }
 
 fn signer_json(s: &SignerRow) -> Value {
     let locked = s.locked_until.as_deref().and_then(parse_time).filter(|t| *t > Utc::now()).map(|t| t.to_rfc3339());
-    json!({"id": s.id, "code": s.code, "name": s.name, "email": s.email, "has_pin": s.pin_hash.is_some(), "has_card": s.has_card, "active": s.active, "locked_until": locked})
+    json!({"id": s.id, "code": s.code, "name": s.name, "email": s.email, "has_pin": s.pin_hash.is_some(), "has_card": s.has_card, "active": s.active, "locked_until": locked, "groups": s.groups})
 }
 
 async fn load_signer(repo: &ClientRepository, id: &str) -> Result<Option<SignerRow>, OpError> {
@@ -301,7 +338,7 @@ async fn load_signer(repo: &ClientRepository, id: &str) -> Result<Option<SignerR
 pub enum Identifier { Code(String), Card(String) }
 
 impl Identifier {
-    fn method(&self) -> &'static str { match self { Identifier::Code(_) => "code+pin", Identifier::Card(_) => "card+pin" } }
+    pub fn method(&self) -> &'static str { match self { Identifier::Code(_) => "code+pin", Identifier::Card(_) => "card+pin" } }
 }
 
 fn dummy_hash() -> &'static str {
@@ -311,24 +348,26 @@ fn dummy_hash() -> &'static str {
 
 pub struct SessionInfo { pub token: String, pub signer: SignerRow, pub idle_seconds: i64, pub method: String }
 
-/// Verify identity and PIN, with per-signer lockout. Returns a new session.
-pub async fn identify(repo: &ClientRepository, who: Identifier, pin: &str, origin: &str, idle_seconds: i64, ip: &str) -> Result<SessionInfo, Response> {
-    let (sql_where, value) = match &who {
-        Identifier::Code(c) => ("code = ?1", clean_code(c).map_err(|e| e.into_response())?),
-        Identifier::Card(uid) => ("card_hash = ?1", card_hash(&normalize_card_uid(uid).ok_or_else(|| deny(StatusCode::BAD_REQUEST, "Card not recognised"))?)),
+/// Check an identifier and PIN, with per-signer lockout, without opening a
+/// session. Errors are (status, message) so callers can shape them.
+pub async fn verify_identity(repo: &ClientRepository, who: &Identifier, pin: &str, origin: &str, ip: &str) -> Result<SignerRow, (StatusCode, String)> {
+    let internal = |e: String| (StatusCode::INTERNAL_SERVER_ERROR, e);
+    let (sql_where, value) = match who {
+        Identifier::Code(c) => ("code = ?1", clean_code(c).map_err(|_| (StatusCode::BAD_REQUEST, "Enter your employee code".to_string()))?),
+        Identifier::Card(uid) => ("card_hash = ?1", card_hash(&normalize_card_uid(uid).ok_or((StatusCode::BAD_REQUEST, "Card not recognised".to_string()))?)),
     };
-    let rows = q(repo, &format!("SELECT {SIGNER_COLS} FROM esign_signers WHERE {sql_where}"), &[DVal::t(&value)]).await.map_err(|e| OpError::Internal(e).into_response())?;
+    let rows = q(repo, &format!("SELECT {SIGNER_COLS} FROM esign_signers WHERE {sql_where}"), &[DVal::t(&value)]).await.map_err(internal)?;
     let signer = rows.first().map(|r| signer_from(r));
-    let generic = "Employee code or PIN is not right";
+    let generic = "Employee code or PIN is not right".to_string();
     let Some(signer) = signer.filter(|s| s.active) else {
         let _ = crate::auth::verify_password(pin, dummy_hash());
         audit(repo, origin, "identify_failed", None, None, Some(origin), Some(ip), json!({"method": who.method(), "reason": "unknown"})).await;
-        return Err(deny(StatusCode::UNAUTHORIZED, generic));
+        return Err((StatusCode::UNAUTHORIZED, generic));
     };
     if let Some(until) = signer.locked_until.as_deref().and_then(parse_time) {
         if until > Utc::now() {
             audit(repo, origin, "identify_locked", None, Some(&signer.id), Some(origin), Some(ip), json!({"method": who.method()})).await;
-            return Err(deny(StatusCode::TOO_MANY_REQUESTS, "Too many wrong PINs. Try again in a few minutes or ask an administrator."));
+            return Err((StatusCode::TOO_MANY_REQUESTS, "Too many wrong PINs. Try again in a few minutes or ask an administrator.".into()));
         }
     }
     let ok = signer.pin_hash.as_deref().map(|h| crate::auth::verify_password(pin, h)).unwrap_or_else(|| { let _ = crate::auth::verify_password(pin, dummy_hash()); false });
@@ -337,8 +376,17 @@ pub async fn identify(repo: &ClientRepository, who: Identifier, pin: &str, origi
         let (failed, locked) = if failed >= MAX_PIN_FAILURES { (0, Some((Utc::now() + chrono::Duration::seconds(LOCKOUT_SECONDS)).to_rfc3339())) } else { (failed, None) };
         let _ = x(repo, "UPDATE esign_signers SET failed_attempts = ?1, locked_until = ?2 WHERE id = ?3", &[DVal::i(failed), DVal::ot(locked.as_deref()), DVal::t(&signer.id)]).await;
         audit(repo, origin, if locked.is_some() { "identify_lockout" } else { "identify_failed" }, None, Some(&signer.id), Some(origin), Some(ip), json!({"method": who.method(), "reason": "pin"})).await;
-        return Err(deny(StatusCode::UNAUTHORIZED, generic));
+        return Err((StatusCode::UNAUTHORIZED, generic));
     }
+    if signer.failed > 0 {
+        let _ = x(repo, "UPDATE esign_signers SET failed_attempts = 0, locked_until = NULL WHERE id = ?1", &[DVal::t(&signer.id)]).await;
+    }
+    Ok(signer)
+}
+
+/// Verify identity and PIN, with per-signer lockout. Returns a new session.
+pub async fn identify(repo: &ClientRepository, who: Identifier, pin: &str, origin: &str, idle_seconds: i64, ip: &str) -> Result<SessionInfo, Response> {
+    let signer = verify_identity(repo, &who, pin, origin, ip).await.map_err(|(code, m)| deny(code, &m))?;
     let token = random_token();
     let ts = now();
     let r = tx(repo, &[
@@ -395,6 +443,12 @@ async fn end_session(repo: &ClientRepository, headers: &HeaderMap, origin: &str)
 #[allow(dead_code)]
 pub struct KioskRow { pub id: String, pub name: String, pub idle_seconds: i64, pub template_ids: Option<Vec<String>>, pub revoked: bool, pub created_at: String }
 
+impl KioskRow {
+    pub fn offers(&self, t: &TemplateRow) -> bool {
+        self.template_ids.as_ref().map(|ids| ids.contains(&t.id) || ids.contains(&t.slug)).unwrap_or(true)
+    }
+}
+
 async fn kiosk_from_headers(repo: &ClientRepository, headers: &HeaderMap) -> Result<KioskRow, Response> {
     let token = headers.get("x-esign-kiosk").and_then(|v| v.to_str().ok()).unwrap_or("");
     if token.is_empty() || token.len() > 100 {
@@ -424,6 +478,19 @@ pub struct SignPayload {
     pub reason: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
+    /// Sign this unsigned draft (filled from an interactive layout).
+    #[serde(default)]
+    pub draft_id: Option<String>,
+    /// Server-side only: seal without a signature (layout binding marked
+    /// "no signature required"); the text says how the person was identified.
+    #[serde(skip)]
+    pub unsigned: Option<String>,
+    /// Server-side only: use this template version instead of the current one.
+    #[serde(skip)]
+    pub pinned_version: Option<i64>,
+    /// Server-side only: where the data came from (layout, display, entry ids).
+    #[serde(skip)]
+    pub source: Option<Value>,
 }
 
 /// Check and normalise a drawn or typed signature.
@@ -483,17 +550,41 @@ fn default_title(def: &Definition, data: &Value, signer: &SignerRow) -> String {
 
 /// Create a new document (revision 1) or a new revision of `existing`.
 pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &SignerRow, identity_method: &str, p: &SignPayload, existing: Option<&str>) -> Result<Value, Response> {
-    if !p.consent {
-        return Err(deny(StatusCode::BAD_REQUEST, "Tick the consent box to sign electronically"));
+    let signature = match &p.unsigned {
+        Some(identity) => json!({"type": "none", "identity": identity}),
+        None => {
+            if !p.consent {
+                return Err(deny(StatusCode::BAD_REQUEST, "Tick the consent box to sign electronically"));
+            }
+            clean_signature(&p.signature, &signer.name).map_err(|e| deny(StatusCode::BAD_REQUEST, &e))?
+        }
+    };
+    let draft = match (&p.draft_id, existing) {
+        (Some(id), None) => Some(layout::load_draft(repo, id).await.map_err(|e| e.into_response())?.ok_or_else(|| deny(StatusCode::NOT_FOUND, "Draft not found"))?),
+        (Some(_), Some(_)) => return Err(deny(StatusCode::BAD_REQUEST, "A correction cannot also sign a draft")),
+        _ => None,
+    };
+    if let Some(d) = &draft {
+        if d.status != "open" { return Err(deny(StatusCode::CONFLICT, "This draft was already signed or discarded")); }
+        if d.signer_id != signer.id && d.signer_id != ANONYMOUS_SIGNER_ID {
+            return Err(deny(StatusCode::FORBIDDEN, "Only the person this draft belongs to can sign it"));
+        }
+        if p.template_id.as_deref().map(|t| t != d.template_id).unwrap_or(false) {
+            return Err(deny(StatusCode::BAD_REQUEST, "The draft belongs to another form"));
+        }
     }
-    let signature = clean_signature(&p.signature, &signer.name).map_err(|e| deny(StatusCode::BAD_REQUEST, &e))?;
     // Template: new documents use the template's current version; revisions keep the document's pinned version.
     let (doc_id, revision, tpl, tpl_version, def, previous, title_prev) = match existing {
         None => {
-            let tid = p.template_id.as_deref().unwrap_or("");
-            let t = load_template(repo, tid).await.map_err(|e| e.into_response())?.filter(|t| !t.archived).ok_or_else(|| deny(StatusCode::NOT_FOUND, "Form not found"))?;
-            let def = t.def.clone();
-            (Uuid::new_v4().to_string(), 1i64, t.clone(), t.version, def, None, None)
+            let tid = draft.as_ref().map(|d| d.template_id.as_str()).or(p.template_id.as_deref()).unwrap_or("");
+            let t = load_template(repo, tid).await.map_err(|e| e.into_response())?.filter(|t| !t.archived || draft.is_some()).ok_or_else(|| deny(StatusCode::NOT_FOUND, "Form not found"))?;
+            // A draft stays on the form version it was started with.
+            let pinned = draft.as_ref().map(|d| d.template_version).or(p.pinned_version).filter(|v| *v != t.version);
+            let (ver, def) = match pinned {
+                Some(v) => (v, template_version(repo, &t.id, v).await.map_err(|e| e.into_response())?.ok_or_else(|| deny(StatusCode::CONFLICT, "That form version is missing"))?),
+                None => (t.version, t.def.clone()),
+            };
+            (Uuid::new_v4().to_string(), 1i64, t.clone(), ver, def, None, None)
         }
         Some(id) => {
             let rows = q(repo, "SELECT template_id, signer_id, current_revision, title FROM esign_documents WHERE id = ?1", &[DVal::t(id)]).await.map_err(|e| OpError::Internal(e).into_response())?;
@@ -510,6 +601,9 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
             (id.to_string(), cur + 1, t, ver, def, Some((cur, prev[1].s())), Some(r[3].s()))
         }
     };
+    if p.unsigned.is_none() && !signer.may_sign(&def.signer_groups()) {
+        return Err(deny(StatusCode::FORBIDDEN, "You are not on the list of people who sign this form"));
+    }
     let reason = match existing {
         Some(_) => Some(p.reason.as_deref().map(|r| clean_text(r, 300, "Reason for the correction")).transpose().map_err(|e| e.into_response())?.ok_or_else(|| deny(StatusCode::BAD_REQUEST, "Say why this revision replaces the signed one"))?),
         None => None,
@@ -549,19 +643,28 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         "previous": previous.as_ref().map(|(r, h)| json!({"revision": r, "pdf_sha256": h})),
         "reason": reason,
     });
+    let mut content = content;
+    if let Some(src) = &p.source { content["source"] = src.clone(); }
+    if let Some(d) = &draft { content["draft_id"] = json!(d.id); }
     let content_json = seal::canonical_json(&content);
     let content_sha = seal::sha256_hex(content_json.as_bytes());
     let mut audit_rows = vec![
         render::AuditRow { label: "Document".into(), value: format!("{doc_id} (revision {revision})") },
         render::AuditRow { label: "Form".into(), value: format!("{} ({}, template version {tpl_version})", def.name, tpl.slug) },
         render::AuditRow { label: "Signer".into(), value: format!("{} – employee code {}", signer.name, signer.code) },
-        render::AuditRow { label: "Identity check".into(), value: match identity_method { "card+pin" => "Badge card and personal PIN".into(), _ => "Employee code and personal PIN".to_string() } },
+        render::AuditRow { label: "Identity check".into(), value: identity_label(identity_method).to_string() },
         render::AuditRow { label: "Signed at".into(), value: display_time(&signed_at) },
         render::AuditRow { label: "Signed on".into(), value: match ctx.kiosk_name { Some(k) => format!("Kiosk \"{k}\""), None => format!("Admin console ({})", ctx.actor) } },
         render::AuditRow { label: "Client address".into(), value: ctx.ip.to_string() },
         render::AuditRow { label: "Browser".into(), value: if ctx.user_agent.is_empty() { "—".into() } else { ctx.user_agent.to_string() } },
-        render::AuditRow { label: "Signature".into(), value: if signature["type"] == "drawn" { "Drawn on screen".into() } else { format!("Typed: {}", signature["text"].as_str().unwrap_or("")) } },
+        render::AuditRow { label: "Signature".into(), value: match signature["type"].as_str() { Some("drawn") => "Drawn on screen".into(), Some("none") => "Not required for this form entry".into(), _ => format!("Typed: {}", signature["text"].as_str().unwrap_or("")) } },
     ];
+    if let Some(src) = &p.source {
+        audit_rows.push(render::AuditRow { label: "Entered on".into(), value: src.get("label").and_then(Value::as_str).unwrap_or("Interactive layout").to_string() });
+    }
+    if let Some(d) = &draft {
+        audit_rows.push(render::AuditRow { label: "Draft".into(), value: format!("{} ({} layout entr{})", d.id, d.entries, if d.entries == 1 { "y" } else { "ies" }) });
+    }
     if let Some((r, h)) = &previous {
         audit_rows.push(render::AuditRow { label: "Replaces".into(), value: format!("Revision {r}, PDF SHA-256 {h}") });
     }
@@ -571,13 +674,17 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
             events.push(render::Event { at: parse_time(&r[0].s()).map(|t| display_time_short(&t)).unwrap_or_else(|| r[0].s()), text: action_label(&r[1].s()).to_string() });
         }
     }
-    events.push(render::Event { at: display_time_short(&signed_at), text: format!("Identity confirmed ({identity_method}); consent accepted; signed and sealed as revision {revision}") });
+    if let Some(d) = &draft {
+        events.push(render::Event { at: parse_time(&d.created_at).map(|t| display_time_short(&t)).unwrap_or_default(), text: format!("Draft started from an interactive layout ({} entr{} since)", d.entries, if d.entries == 1 { "y" } else { "ies" }) });
+    }
+    events.push(render::Event { at: display_time_short(&signed_at), text: if p.unsigned.is_some() { format!("Submitted ({identity_method}); no signature required; sealed as revision {revision}") } else { format!("Identity confirmed ({identity_method}); consent accepted; signed and sealed as revision {revision}") } });
     let pdf_date = format!("D:{}Z", signed_at.format("%Y%m%d%H%M%S"));
     let pdf_bytes = render::render(&render::RenderInput {
         def: &def, data: &computed.data, doc_id: &doc_id, revision, title: &title, template_version: tpl_version,
         signer_name: &signer.name, signer_code: &signer.code, signature: &signature, signed_at_display: &display_time(&signed_at),
         pdf_date: &pdf_date, consent_text: &consent_text, audit: audit_rows, events, content_sha256: &content_sha,
         key_fingerprint: &key.fingerprint, supersedes: previous.as_ref().map(|(r, _)| (*r, reason.clone().unwrap_or_default())),
+        preview: false,
     });
     let pdf_sha = seal::sha256_hex(&pdf_bytes);
     let sig = key.sign(&seal::seal_message(&doc_id, revision, &content_sha, &pdf_sha));
@@ -598,14 +705,34 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         "INSERT INTO esign_revisions (document_id, revision, template_version, content_json, content_sha256, pdf_sha256, pdf_b64, seal_alg, seal_key, seal_sig, signer_id, signed_at, client_ip, user_agent, origin, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
         vec![DVal::t(&doc_id), DVal::i(revision), DVal::i(tpl_version), DVal::t(&content_json), DVal::t(&content_sha), DVal::t(&pdf_sha), DVal::t(&pdf_b64), DVal::t(seal::SEAL_ALG), DVal::t(&key.fingerprint), DVal::t(&sig), DVal::t(&signer.id), DVal::t(&signed_at_s), DVal::t(ctx.ip), DVal::t(ctx.user_agent), DVal::t(ctx.origin), DVal::ot(reason.as_deref())],
     ));
-    stmts.push(audit_stmt(ctx.actor, if existing.is_some() { "revised" } else { "signed" }, Some(&doc_id), Some(&signer.id), Some(ctx.origin), Some(ctx.ip), &json!({"revision": revision, "content_sha256": content_sha, "pdf_sha256": pdf_sha, "template": tpl.slug, "identity_method": identity_method})));
+    if let Some(d) = &draft {
+        stmts.push(st_expect(
+            "UPDATE esign_drafts SET status = 'signed', open_key = NULL, document_id = ?1, version = version + 1, updated_at = ?2 WHERE id = ?3 AND status = 'open'",
+            vec![DVal::t(&doc_id), DVal::t(&signed_at_s), DVal::t(&d.id)],
+        ));
+        stmts.push(st("UPDATE esign_layout_entries SET document_id = ?1 WHERE draft_id = ?2", vec![DVal::t(&doc_id), DVal::t(&d.id)]));
+    }
+    let action = match (existing.is_some(), p.unsigned.is_some()) { (true, _) => "revised", (false, true) => "submitted_unsigned", _ => "signed" };
+    stmts.push(audit_stmt(ctx.actor, action, Some(&doc_id), Some(&signer.id), Some(ctx.origin), Some(ctx.ip), &json!({"revision": revision, "content_sha256": content_sha, "pdf_sha256": pdf_sha, "template": tpl.slug, "identity_method": identity_method, "draft": draft.as_ref().map(|d| d.id.clone())})));
     tx(repo, &stmts).await.map_err(|e| tx_err(e, "Document").into_response())?;
     Ok(json!({"document_id": doc_id, "revision": revision, "title": title, "content_sha256": content_sha, "pdf_sha256": pdf_sha, "seal_key": key.fingerprint, "signed_at": signed_at_s, "data": computed.data}))
+}
+
+fn identity_label(method: &str) -> &'static str {
+    match method {
+        "card+pin" => "Badge card and personal PIN",
+        "layout:code+pin" => "Employee code and personal PIN, entered on a display",
+        "layout:kiosk-session" => "Signed in at the e-sign kiosk linked to the display",
+        "anonymous" => "None (anonymous entry from a display)",
+        _ => "Employee code and personal PIN",
+    }
 }
 
 fn action_label(a: &str) -> &str {
     match a {
         "signed" => "Signed and sealed",
+        "submitted_unsigned" => "Submitted without a signature and sealed",
+        "draft_entry" => "Entry added from an interactive layout",
         "revised" => "Corrected revision signed and sealed",
         "pdf_downloaded" => "PDF downloaded",
         "verified" => "Seal verified",
@@ -652,13 +779,23 @@ where
     S: Clone + Send + Sync + 'static,
 {
     Router::new()
+        .route("/esign-kiosk.html", get(kiosk_page_handler))
         .route("/api/esign/status", get(status_handler))
         .route("/api/esign/templates", get(templates_handler).post(create_template_handler))
+        .route("/api/esign/templates/preview", post(builder::preview_handler).layer(DefaultBodyLimit::max(MAX_SIGN_BODY)))
         .route("/api/esign/templates/{id}", get(template_handler).put(update_template_handler))
+        .route("/api/esign/templates/{id}/duplicate", post(builder::duplicate_handler))
+        .route("/api/esign/templates/{id}/versions", get(builder::versions_handler))
+        .route("/api/esign/templates/{id}/layout", post(layout::starter_layout_handler))
+        .route("/api/esign/preview/{file}", get(builder::preview_pdf_handler))
         .route("/api/esign/signers", get(signers_handler).post(create_signer_handler))
         .route("/api/esign/signers/{id}", axum::routing::patch(patch_signer_handler))
         .route("/api/esign/kiosks", get(kiosks_handler).post(create_kiosk_handler))
-        .route("/api/esign/kiosks/{id}", axum::routing::delete(revoke_kiosk_handler))
+        .route("/api/esign/kiosks/{id}", axum::routing::delete(revoke_kiosk_handler).put(update_kiosk_handler))
+        .route("/api/esign/drafts", get(layout::drafts_handler))
+        .route("/api/esign/drafts/{id}", get(layout::draft_handler))
+        .route("/api/esign/drafts/{id}/finalize", post(layout::finalize_handler))
+        .route("/api/esign/drafts/{id}/discard", post(layout::discard_handler))
         .route("/api/esign/identify", post(admin_identify_handler))
         .route("/api/esign/logout", post(admin_logout_handler))
         .route("/api/esign/compute", post(compute_handler))
@@ -679,6 +816,18 @@ where
         .route("/api/esign/kiosk/documents", get(kiosk_documents_handler).post(kiosk_sign_handler).layer(DefaultBodyLimit::max(MAX_SIGN_BODY)))
         .route("/api/esign/kiosk/documents/{id}", get(kiosk_document_handler))
         .route("/api/esign/kiosk/documents/{id}/revisions", post(kiosk_revise_handler).layer(DefaultBodyLimit::max(MAX_SIGN_BODY)))
+        .route("/api/esign/kiosk/drafts", get(layout::kiosk_drafts_handler))
+        .route("/api/esign/kiosk/drafts/{id}", get(layout::kiosk_draft_handler))
+        // Off unless the add-on is enabled; data is kept either way.
+        .layer(axum::middleware::from_fn(gate::layer))
+}
+
+/// The kiosk page is part of the add-on: 404 while the add-on is off.
+async fn kiosk_page_handler() -> Response {
+    match tokio::fs::read("static/esign-kiosk.html").await {
+        Ok(bytes) => ([(header::CONTENT_TYPE, "text/html; charset=utf-8"), (header::CACHE_CONTROL, "no-cache")], bytes).into_response(),
+        Err(_) => deny(StatusCode::NOT_FOUND, "Not found"),
+    }
 }
 
 type Principal = Extension<crate::middleware::AuthenticatedPrincipal>;
@@ -754,7 +903,7 @@ async fn update_template_handler(State(repo): State<ClientRepository>, Extension
 }
 
 async fn signers_handler(State(repo): State<ClientRepository>) -> Result<Json<Value>, OpError> {
-    let rows = q(&repo, &format!("SELECT {SIGNER_COLS} FROM esign_signers ORDER BY active DESC, display_name LIMIT 2000"), &[]).await?;
+    let rows = q(&repo, &format!("SELECT {SIGNER_COLS} FROM esign_signers WHERE id <> ?1 ORDER BY active DESC, display_name LIMIT 2000"), &[DVal::t(ANONYMOUS_SIGNER_ID)]).await?;
     Ok(Json(json!({"signers": rows.iter().map(|r| signer_json(&signer_from(r))).collect::<Vec<_>>()})))
 }
 
@@ -768,6 +917,20 @@ pub struct SignerPayload {
     #[serde(default)] pub clear_card: Option<bool>,
     #[serde(default)] pub active: Option<bool>,
     #[serde(default)] pub unlock: Option<bool>,
+    #[serde(default)] pub groups: Option<Vec<String>>,
+}
+
+fn clean_groups(raw: &Option<Vec<String>>) -> Result<Option<String>, OpError> {
+    let Some(list) = raw else { return Ok(None) };
+    let mut out: Vec<String> = Vec::new();
+    for g in list {
+        let g = g.trim().to_string();
+        if g.is_empty() { continue; }
+        if !template::valid_group(&g) { return Err(OpError::Invalid("Group names are 1 to 40 letters, digits, spaces, - or _".into())); }
+        if !out.iter().any(|o| o.eq_ignore_ascii_case(&g)) { out.push(g); }
+    }
+    if out.len() > 20 { return Err(OpError::Invalid("At most 20 groups per person".into())); }
+    Ok(Some(serde_json::to_string(&out).unwrap_or_else(|_| "[]".into())))
 }
 
 fn clean_email(raw: &Option<String>) -> Result<Option<String>, OpError> {
@@ -789,19 +952,20 @@ async fn create_signer_handler(State(repo): State<ClientRepository>, Extension(p
         Some(uid) => Some(card_hash(&normalize_card_uid(uid).ok_or_else(|| OpError::Invalid("Card ID must be 4 to 40 letters or digits".into()))?)),
         None => None,
     };
+    let groups = clean_groups(&p.groups)?;
     let exists = q(&repo, "SELECT COUNT(*) FROM esign_signers WHERE code = ?1", &[DVal::t(&code)]).await?;
     if exists.first().and_then(|r| r[0].int()).unwrap_or(0) > 0 { return Err(OpError::Conflict("That employee code is already used".into())); }
     let id = Uuid::new_v4().to_string();
     let ts = now();
     tx(&repo, &[
-        st("INSERT INTO esign_signers (id, code, display_name, email, pin_hash, card_hash, active, failed_attempts, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, ?7, ?7)", vec![DVal::t(&id), DVal::t(&code), DVal::t(&name), DVal::ot(email.as_deref()), DVal::ot(pin_hash.as_deref()), DVal::ot(card.as_deref()), DVal::t(&ts)]),
+        st("INSERT INTO esign_signers (id, code, display_name, email, pin_hash, card_hash, active, failed_attempts, created_at, updated_at, groups_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, 0, ?7, ?7, ?8)", vec![DVal::t(&id), DVal::t(&code), DVal::t(&name), DVal::ot(email.as_deref()), DVal::ot(pin_hash.as_deref()), DVal::ot(card.as_deref()), DVal::t(&ts), DVal::ot(groups.as_deref())]),
         audit_stmt(&principal.username, "signer_created", None, Some(&id), None, None, &json!({"code": code, "pin_set": pin_hash.is_some(), "card_set": card.is_some()})),
     ]).await.map_err(|e| tx_err(e, "Signer"))?;
     Ok(Json(signer_json(&load_signer(&repo, &id).await?.ok_or_else(|| OpError::Internal("signer vanished".into()))?)))
 }
 
 async fn patch_signer_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(p): Json<SignerPayload>) -> Result<Json<Value>, OpError> {
-    let s = load_signer(&repo, &id).await?.ok_or_else(|| OpError::NotFound("Signer not found".into()))?;
+    let s = load_signer(&repo, &id).await?.filter(|s| s.id != ANONYMOUS_SIGNER_ID).ok_or_else(|| OpError::NotFound("Signer not found".into()))?;
     let ts = now();
     let mut stmts = Vec::new();
     let mut changed = Vec::new();
@@ -827,6 +991,7 @@ async fn patch_signer_handler(State(repo): State<ClientRepository>, Extension(pr
         if !a { stmts.push(st("UPDATE esign_sessions SET ended_at = ?1 WHERE signer_id = ?2 AND ended_at IS NULL", vec![DVal::t(&ts), DVal::t(&id)])); }
         changed.push("active");
     }
+    if let Some(g) = clean_groups(&p.groups)? { stmts.push(st("UPDATE esign_signers SET groups_json = ?1, updated_at = ?2 WHERE id = ?3", vec![DVal::t(g), DVal::t(&ts), DVal::t(&id)])); changed.push("groups"); }
     if p.unlock == Some(true) { stmts.push(st("UPDATE esign_signers SET failed_attempts = 0, locked_until = NULL WHERE id = ?1", vec![DVal::t(&id)])); changed.push("unlock"); }
     if stmts.is_empty() { return Ok(Json(signer_json(&s))); }
     stmts.push(audit_stmt(&principal.username, "signer_updated", None, Some(&id), None, None, &json!({"changed": changed})));
@@ -835,12 +1000,59 @@ async fn patch_signer_handler(State(repo): State<ClientRepository>, Extension(pr
 }
 
 async fn kiosks_handler(State(repo): State<ClientRepository>) -> Result<Json<Value>, OpError> {
-    let rows = q(&repo, "SELECT id, name, idle_seconds, template_ids_json, revoked_at, created_at, created_by FROM esign_kiosks ORDER BY revoked_at IS NOT NULL, created_at DESC LIMIT 200", &[]).await?;
-    Ok(Json(json!({"kiosks": rows.iter().map(|r| json!({"id": r[0].s(), "name": r[1].s(), "idle_seconds": r[2].int(), "template_ids": r[3].text().and_then(|s| serde_json::from_str::<Value>(&s).ok()), "revoked_at": r[4].text(), "created_at": r[5].s(), "created_by": r[6].text()})).collect::<Vec<_>>()})))
+    let rows = q(&repo, "SELECT id, name, idle_seconds, template_ids_json, revoked_at, created_at, created_by, client_id FROM esign_kiosks ORDER BY revoked_at IS NOT NULL, created_at DESC LIMIT 200", &[]).await?;
+    Ok(Json(json!({"kiosks": rows.iter().map(|r| json!({"id": r[0].s(), "name": r[1].s(), "idle_seconds": r[2].int(), "template_ids": r[3].text().and_then(|s| serde_json::from_str::<Value>(&s).ok()), "revoked_at": r[4].text(), "created_at": r[5].s(), "created_by": r[6].text(), "client_id": r[7].text()})).collect::<Vec<_>>()})))
 }
 
 #[derive(Debug, Deserialize)]
 struct KioskPayload { name: String, #[serde(default)] idle_seconds: Option<i64>, #[serde(default)] template_ids: Option<Vec<String>> }
+
+#[derive(Debug, Deserialize)]
+struct KioskUpdate {
+    #[serde(default)] name: Option<String>,
+    #[serde(default)] idle_seconds: Option<i64>,
+    /// `[]` or null: every form. Otherwise template ids or slugs.
+    #[serde(default)] template_ids: Option<Vec<String>>,
+    #[serde(default)] all_forms: Option<bool>,
+    /// Display client this kiosk sits next to; a layout on that display can
+    /// use the person signed in here as the identity for its entries.
+    #[serde(default)] client_id: Option<String>,
+}
+
+async fn update_kiosk_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(p): Json<KioskUpdate>) -> Result<Json<Value>, OpError> {
+    let exists = q(&repo, "SELECT COUNT(*) FROM esign_kiosks WHERE id = ?1 AND revoked_at IS NULL", &[DVal::t(&id)]).await?;
+    if exists.first().and_then(|r| r[0].int()).unwrap_or(0) == 0 { return Err(OpError::NotFound("Kiosk not found or revoked".into())); }
+    let mut stmts = Vec::new();
+    if let Some(n) = &p.name { stmts.push(st("UPDATE esign_kiosks SET name = ?1 WHERE id = ?2", vec![DVal::t(clean_text(n, 80, "Kiosk name")?), DVal::t(&id)])); }
+    if let Some(i) = p.idle_seconds { stmts.push(st("UPDATE esign_kiosks SET idle_seconds = ?1 WHERE id = ?2", vec![DVal::i(i.clamp(20, 600)), DVal::t(&id)])); }
+    if p.all_forms == Some(true) {
+        stmts.push(st("UPDATE esign_kiosks SET template_ids_json = NULL WHERE id = ?1", vec![DVal::t(&id)]));
+    } else if let Some(ids) = &p.template_ids {
+        if ids.len() > 200 { return Err(OpError::Invalid("Too many forms".into())); }
+        let mut clean = Vec::new();
+        for t in ids {
+            let row = load_template(&repo, t).await?.ok_or_else(|| OpError::Invalid(format!("Unknown form '{t}'")))?;
+            if !clean.contains(&row.id) { clean.push(row.id); }
+        }
+        let v = if clean.is_empty() { None } else { Some(serde_json::to_string(&clean).unwrap_or_default()) };
+        stmts.push(st("UPDATE esign_kiosks SET template_ids_json = ?1 WHERE id = ?2", vec![DVal::ot(v.as_deref()), DVal::t(&id)]));
+    }
+    if let Some(c) = &p.client_id {
+        let c = c.trim();
+        if c.len() > 128 || c.chars().any(char::is_control) { return Err(OpError::Invalid("Bad display id".into())); }
+        if !c.is_empty() {
+            let taken = q(&repo, "SELECT COUNT(*) FROM esign_kiosks WHERE client_id = ?1 AND id <> ?2 AND revoked_at IS NULL", &[DVal::t(c), DVal::t(&id)]).await?;
+            if taken.first().and_then(|r| r[0].int()).unwrap_or(0) > 0 { return Err(OpError::Conflict("Another kiosk is already linked to that display".into())); }
+        }
+        stmts.push(st("UPDATE esign_kiosks SET client_id = ?1 WHERE id = ?2", vec![if c.is_empty() { DVal::Text(None) } else { DVal::t(c) }, DVal::t(&id)]));
+    }
+    if stmts.is_empty() { return Err(OpError::Invalid("Nothing to change".into())); }
+    stmts.push(audit_stmt(&principal.username, "kiosk_updated", None, None, Some(&format!("kiosk:{id}")), None, &json!({"name": p.name, "idle_seconds": p.idle_seconds, "template_ids": p.template_ids, "client_id": p.client_id})));
+    tx(&repo, &stmts).await.map_err(|e| tx_err(e, "Kiosk"))?;
+    let all = kiosks_handler(State(repo)).await?;
+    let k = all.0["kiosks"].as_array().and_then(|l| l.iter().find(|k| k["id"] == json!(id)).cloned()).unwrap_or(Value::Null);
+    Ok(Json(k))
+}
 
 async fn create_kiosk_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Json(p): Json<KioskPayload>) -> Result<Json<Value>, OpError> {
     let name = clean_text(&p.name, 80, "Kiosk name")?;
@@ -1125,7 +1337,7 @@ fn kiosk_origin(k: &KioskRow) -> String { format!("kiosk:{}", k.id) }
 async fn kiosk_config_handler(State(repo): State<ClientRepository>, headers: HeaderMap) -> Response {
     let k = match kiosk_from_headers(&repo, &headers).await { Ok(k) => k, Err(r) => return r };
     let list = match list_templates(&repo, false).await { Ok(l) => l, Err(e) => return e.into_response() };
-    let list: Vec<Value> = list.iter().filter(|t| k.template_ids.as_ref().map(|ids| ids.contains(&t.id) || ids.contains(&t.slug)).unwrap_or(true)).map(template_json).collect();
+    let list: Vec<Value> = list.iter().filter(|t| k.offers(t)).map(template_json).collect();
     Json(json!({"kiosk": {"id": k.id, "name": k.name, "idle_seconds": k.idle_seconds}, "templates": list, "identify": {"code": true, "card": true, "card_note": "Card readers that type the card number (keyboard-wedge) are supported but not tested yet."}})).into_response()
 }
 

@@ -11812,6 +11812,7 @@ mod signed_client_package_http_tests {
             client_service: None,
             client_sha256: None,
             client_api_version: None,
+            admin_pages: Vec::new(),
         };
         crate::addons::install(initial.clone()).expect("install declarative test addon");
         let mut updated = initial;
@@ -11901,6 +11902,7 @@ mod signed_client_package_http_tests {
             client_service: None,
             client_sha256: None,
             client_api_version: None,
+            admin_pages: Vec::new(),
         };
         crate::addons::install(initial).expect("install declarative test addon");
 
@@ -12255,6 +12257,7 @@ mod audit_validation_tests {
             client_service: None,
             client_sha256: None,
             client_api_version: None,
+            admin_pages: Vec::new(),
         };
         crate::addons::install(manifest).expect("install test addon");
         std::fs::create_dir_all(&staged_dir).unwrap();

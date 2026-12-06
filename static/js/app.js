@@ -307,6 +307,7 @@ const App = {
     init() {
         this.bindNav();
         Editor.init();
+        this.refreshAddonPages();
         // Apply persisted system variables (theme, etc.) before any UI renders.
         let _savedVars = null;
         try { _savedVars = JSON.parse(localStorage.getItem('signage.systemVars') || 'null'); } catch (e) {}
@@ -329,6 +330,27 @@ const App = {
         // Handle backup section
         this.setupBackupSection();
         this.wireBackupUpload();
+    },
+    /** Sidebar items that belong to an add-on (data-addon-page) show only
+     * while an enabled add-on declares that admin page. */
+    async refreshAddonPages() {
+        const items = document.querySelectorAll('.nav-link[data-addon-page]');
+        if (!items.length) return;
+        let pages = new Set();
+        try {
+            const addons = await API.listAddons();
+            for (const a of addons || []) if (a.enabled) for (const pg of a.admin_pages || []) pages.add(pg.id);
+        } catch (e) { /* no access to add-ons: keep add-on pages hidden */ }
+        window.AddonPages = pages;
+        items.forEach((li) => {
+            const on = pages.has(li.dataset.addonPage);
+            li.hidden = !on;
+            if (!on && li.classList.contains('active')) {
+                const home = document.querySelector('.nav-link[data-page="editor"]');
+                if (home) home.click();
+            }
+        });
+        document.dispatchEvent(new CustomEvent('addon-pages-changed', { detail: { pages: [...pages] } }));
     },
     wireSystemCollapsibles() {
         document.querySelectorAll('#page-system .sys-collapsible').forEach(section => {
@@ -1056,14 +1078,14 @@ const App = {
                 <div class="sys-card" style="display:flex; justify-content:space-between; align-items:center; gap:1rem; margin-bottom:0.5rem; padding:0.75rem 1rem;">
                     <div style="display:flex; flex-direction:column; gap:0.25rem; min-width:0;">
                         <div style="font-weight:bold;">${esc(addon.name)} <span style="font-weight:normal; color:var(--text-dim);">v${esc(addon.version)}</span></div>
-                        <div style="font-size:0.78rem; color:var(--text-dim);">${esc(addon.id)} · ${addon.widget_types.length} widget type(s) · ${addon.enabled ? 'Enabled' : 'Disabled'}</div>
+                        <div style="font-size:0.78rem; color:var(--text-dim);">${esc(addon.id)} · ${(addon.admin_pages || []).length ? `adds the ${(addon.admin_pages || []).map(pg => esc(pg.name)).join(', ')} page` : `${addon.widget_types.length} widget type(s)`} · ${addon.enabled ? 'Enabled' : 'Disabled'}</div>
                         <div style="font-size:0.8rem; color:var(--text-dim);">${esc(addon.description || 'No description')}</div>
                         ${addon.kind === 'client_extension' ? `<div style="font-size:0.78rem; color:var(--text-dim);">Signed client package · Client execution remains disabled${addon.rollback_available ? ` · rollback available: v${esc(addon.rollback_version)}` : ' · no retained rollback'}</div>` : ''}
                     </div>
                     <div style="display:flex; gap:0.5rem; flex-wrap:wrap; justify-content:flex-end;">
                         <button class="btn btn-secondary btn-sm addon-toggle" data-id="${esc(addon.id)}" data-enabled="${addon.enabled}">${addon.enabled ? 'Disable' : 'Enable'}</button>
                         ${addon.rollback_available ? `<button class="btn btn-secondary btn-sm addon-rollback" data-id="${esc(addon.id)}" data-kind="${esc(addon.kind)}">Rollback to v${esc(addon.rollback_version)}</button>` : ''}
-                        <button class="btn btn-danger btn-sm addon-delete" data-id="${esc(addon.id)}">Remove</button>
+                        ${(addon.admin_pages || []).length ? '' : `<button class="btn btn-danger btn-sm addon-delete" data-id="${esc(addon.id)}">Remove</button>`}
                     </div>
                 </div>
             `).join('');
@@ -1072,6 +1094,7 @@ const App = {
                     try {
                         await API.setAddonEnabled(btn.dataset.id, btn.dataset.enabled !== 'true');
                         await this.loadAddons();
+                        await this.refreshAddonPages();
                     } catch (e) { alert('Addon update failed: ' + e.message); }
                 };
             });

@@ -121,6 +121,16 @@ fn is_esign_kiosk_path(path: &str) -> bool {
     !rest.is_empty() && rest.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
+#[cfg(test)]
+pub(crate) fn tests_support_is_open(path: &str, method: &str) -> bool { is_open_path(path, method) }
+
+fn is_esign_preview_path(path: &str) -> bool {
+    let Some(file) = path.strip_prefix("/api/esign/preview/") else {
+        return false;
+    };
+    file.len() <= 64 && file.ends_with(".pdf") && file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
+}
+
 fn is_open_path(path: &str, method: &str) -> bool {
     // The static fallback serves the login page, player pages, stylesheets,
     // scripts, and bundled assets before a session exists. Keep API, client,
@@ -157,6 +167,12 @@ fn is_open_path(path: &str, method: &str) -> bool {
     // key (X-Esign-Kiosk) and, for anything that reads or signs documents, a
     // signer session created by employee code + PIN.
     if is_esign_kiosk_path(path) && (method == "GET" || method == "POST") {
+        return true;
+    }
+    // Builder PDF previews: an iframe cannot send the admin bearer token, so
+    // the preview URL itself is the credential (256-bit random, 10 minutes,
+    // sample data only; see esign::builder).
+    if method == "GET" && is_esign_preview_path(path) {
         return true;
     }
     if method == "POST" && is_client_resource_path(path, &["enroll"]) {

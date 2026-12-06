@@ -218,7 +218,7 @@ fn sample_pdf(signature: Value) -> Vec<u8> {
         pdf_date: "D:20261206220000Z", consent_text: template::CONSENT_TEXT,
         audit: vec![render::AuditRow { label: "Client address".into(), value: "10.0.0.5".into() }],
         events: vec![render::Event { at: "2026-12-06".into(), text: "Signed (paren ) and \\ backslash".into() }],
-        content_sha256: &"ab".repeat(32), key_fingerprint: "SHA256:00", supersedes: None,
+        content_sha256: &"ab".repeat(32), key_fingerprint: "SHA256:00", supersedes: None, preview: false,
     })
 }
 
@@ -349,9 +349,19 @@ fn test_repo() -> ClientRepository {
     ClientRepository::Sqlite(std::sync::Arc::new(crate::db::Database::open(&path).unwrap()))
 }
 
+thread_local! {
+    // Each test (own thread) gets its own client address, so the shared
+    // per-address sign-in rate limit does not couple parallel tests.
+    static TEST_ADDR: std::net::SocketAddr = {
+        let n = Uuid::new_v4().as_bytes().to_owned();
+        std::net::SocketAddr::from(([127, n[0], n[1], n[2].max(1)], 40000))
+    };
+}
+
 fn app(repo: &ClientRepository) -> Router {
     router::<ClientRepository>()
         .layer(Extension(crate::middleware::AuthenticatedPrincipal { username: "admin".into(), role: "admin".into() }))
+        .layer(Extension(ConnectInfo(TEST_ADDR.with(|a| *a))))
         .with_state(repo.clone())
 }
 
@@ -655,4 +665,383 @@ fn parity_fixture_is_current() {
     }
     let have: Value = serde_json::from_str(&std::fs::read_to_string(&path).expect("run with ESIGN_UPDATE_FIXTURE=1 to create the fixture")).unwrap();
     assert_eq!(have, want, "tests/fixtures/esign-parity.json is stale; rerun with ESIGN_UPDATE_FIXTURE=1");
+}
+
+// ── Step 2: add-on gate, builder, layouts that fill forms ───────────────────
+
+#[tokio::test]
+async fn addon_gate_hides_routes_and_keeps_data() {
+    let repo = test_repo();
+    let (key, _token) = setup(&repo).await;
+    assert_eq!(send(&repo, "GET", "/esign-kiosk.html", None, &[]).await.status, StatusCode::OK);
+    gate::force_for_test(Some(false));
+    for (m, uri) in [("GET", "/api/esign/templates"), ("GET", "/api/esign/signers"), ("POST", "/api/esign/kiosk/identify"), ("GET", "/api/esign/kiosk/config"), ("GET", "/esign-kiosk.html"), ("GET", "/api/esign/drafts")] {
+        let r = send(&repo, m, uri, if m == "POST" { Some(json!({})) } else { None }, &[("x-esign-kiosk", key.as_str())]).await;
+        assert_eq!(r.status, StatusCode::NOT_FOUND, "{m} {uri} must be hidden while the add-on is off");
+    }
+    gate::force_for_test(Some(true));
+    let s = send(&repo, "GET", "/api/esign/signers", None, &[]).await;
+    assert_eq!(s.status, StatusCode::OK);
+    assert_eq!(s.body["signers"].as_array().unwrap().len(), 2, "turning the add-on off and on keeps the data");
+    assert_eq!(send(&repo, "GET", "/api/esign/kiosk/config", None, &[("x-esign-kiosk", key.as_str())]).await.status, StatusCode::OK);
+    gate::force_for_test(None);
+}
+
+#[test]
+fn addon_manifest_declares_the_admin_page_and_only_its_own() {
+    let m: crate::addons::AddonManifest = serde_json::from_str(include_str!("../../addon-packages/screentra-esign/manifest.json")).unwrap();
+    crate::addons::validate_manifest(&m).unwrap();
+    assert_eq!(m.id, ADDON_ID);
+    assert_eq!(m.admin_pages[0].id, gate::ADMIN_PAGE);
+    let mut other = m.clone();
+    other.id = "example.thief".into();
+    assert!(crate::addons::validate_manifest(&other).is_err(), "another add-on cannot claim the e-sign page");
+    let mut unknown = m.clone();
+    unknown.admin_pages[0].id = "billing".into();
+    assert!(crate::addons::validate_manifest(&unknown).is_err());
+}
+
+#[test]
+fn builder_field_rules_signature_choices_and_groups() {
+    let mut def = tpl("requisition");
+    def.fields.push(template::FieldDef { key: "approver_sig".into(), label: "Requested by".into(), field_type: "signature".into(), ..Default::default() });
+    def.validate().unwrap();
+    assert_eq!(def.signature_label(), "Requested by");
+    let c = template::compute(&def, &requisition_values()).unwrap();
+    assert!(c.data["fields"].get("approver_sig").is_none(), "a signature field holds no value");
+    let mut two = def.clone();
+    two.fields.push(template::FieldDef { key: "sig2".into(), label: "Second".into(), field_type: "signature".into(), ..Default::default() });
+    assert!(two.validate().unwrap_err().contains("at most one signature"));
+    let mut in_formula = def.clone();
+    in_formula.totals.push(template::FieldDef { key: "z".into(), label: "Z".into(), field_type: "calc".into(), expr: Some("approver_sig + 1".into()), ..Default::default() });
+    assert!(in_formula.validate().is_err(), "a signature cannot be used in a formula");
+    let mut no_options = def.clone();
+    no_options.fields.push(template::FieldDef { key: "shift".into(), label: "Shift".into(), field_type: "select".into(), ..Default::default() });
+    assert!(no_options.validate().unwrap_err().contains("option"));
+    let mut grouped = def.clone();
+    grouped.signer_roles = vec![json!({"key": "signer", "label": "Requested by", "groups": ["Shop floor"]})];
+    grouped.validate().unwrap();
+    assert_eq!(grouped.signer_groups(), vec!["Shop floor".to_string()]);
+    grouped.signer_roles = vec![json!({"key": "signer", "label": "x", "groups": ["bad<group>"]})];
+    assert!(grouped.validate().is_err());
+    // Drafts skip required values, minimum rows and whole-form checks, but not bad values.
+    let ts = tpl("timesheet");
+    assert!(template::compute(&ts, &json!({})).is_err());
+    let d = template::compute_draft(&ts, &json!({})).unwrap();
+    assert_eq!(d.data["fields"]["total_hours"], json!(0.0));
+    assert!(template::compute_draft(&ts, &json!({"sections": {"entries": [{"date": "2026-12-07", "time_in": "25:00", "time_out": "08:00"}]}})).is_err());
+}
+
+#[tokio::test]
+async fn builder_duplicate_versions_archive_and_preview() {
+    let repo = test_repo();
+    let (key, token) = setup(&repo).await;
+    let h = [("x-esign-kiosk", key.as_str()), ("x-esign-session", token.as_str())];
+    let ts = template_id(&repo, &key, "timesheet").await;
+    let dup = send(&repo, "POST", &format!("/api/esign/templates/{ts}/duplicate"), Some(json!({"name": "Night shift timesheet"})), &[]).await;
+    assert_eq!(dup.status, StatusCode::OK, "{:?}", dup.body);
+    assert_eq!(dup.body["version"], json!(1));
+    assert_eq!(dup.body["builtin"], json!(false));
+    assert_eq!(dup.body["slug"], json!("night-shift-timesheet"));
+    let id = dup.body["id"].as_str().unwrap().to_string();
+    let again = send(&repo, "POST", &format!("/api/esign/templates/{ts}/duplicate"), None, &[]).await;
+    assert_eq!(again.body["name"], json!("Weekly timesheet (copy)"));
+
+    // Sign one document on version 1.
+    let mut values = timesheet_values();
+    values["fields"]["total_hours"] = json!(51);
+    let signed = send(&repo, "POST", "/api/esign/kiosk/documents", Some(json!({"template_id": id, "values": values, "signature": drawn(), "consent": true})), &h).await;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.body);
+    let doc = signed.body["document_id"].as_str().unwrap().to_string();
+
+    // Builder save: new field + signature marker = version 2; a bad formula is refused.
+    let mut def: Definition = serde_json::from_value(dup.body["definition"].clone()).unwrap();
+    def.fields.push(template::FieldDef { key: "supervisor".into(), label: "Supervisor".into(), field_type: "text".into(), ..Default::default() });
+    def.fields.push(template::FieldDef { key: "sig".into(), label: "Employee signature".into(), field_type: "signature".into(), ..Default::default() });
+    let saved = send(&repo, "PUT", &format!("/api/esign/templates/{id}"), Some(json!({"definition": def})), &[]).await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    assert_eq!(saved.body["version"], json!(2));
+    let unchanged = send(&repo, "PUT", &format!("/api/esign/templates/{id}"), Some(json!({"definition": def})), &[]).await;
+    assert_eq!(unchanged.body["version"], json!(2), "saving without changes adds no version");
+    let mut bad = def.clone();
+    bad.totals[0].expr = Some("SUM(entries.hours) + later_total".into());
+    assert_eq!(send(&repo, "PUT", &format!("/api/esign/templates/{id}"), Some(json!({"definition": bad})), &[]).await.status, StatusCode::BAD_REQUEST);
+    let versions = send(&repo, "GET", &format!("/api/esign/templates/{id}/versions"), None, &[]).await;
+    assert_eq!(versions.body["versions"].as_array().unwrap().len(), 2);
+    assert_eq!(versions.body["versions"][1]["signed_revisions"], json!(1));
+    // The signed document stays on version 1.
+    let d = send(&repo, "GET", &format!("/api/esign/documents/{doc}"), None, &[]).await;
+    assert_eq!(d.body["revisions"][0]["template_version"], json!(1), "{:?}", d.body["revisions"][0]);
+    assert_eq!(send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/verify"), None, &[]).await.body["valid"], json!(true));
+
+    // Preview: an unsaved definition, served under a random name.
+    let pv = send(&repo, "POST", "/api/esign/templates/preview", Some(json!({"definition": def, "values": timesheet_values()})), &[]).await;
+    assert_eq!(pv.status, StatusCode::OK, "{:?}", pv.body);
+    let url = pv.body["url"].as_str().unwrap().to_string();
+    assert!(url.starts_with("/api/esign/preview/") && url.ends_with(".pdf"));
+    let pdf = send(&repo, "GET", &url, None, &[]).await;
+    assert_eq!(pdf.status, StatusCode::OK);
+    assert!(pdf.bytes.starts_with(b"%PDF-"));
+    let text = String::from_utf8_lossy(&pdf.bytes).to_string();
+    assert!(text.contains("PREVIEW") && text.contains("Employee signature"), "watermarked and uses the signature label");
+    assert_eq!(send(&repo, "GET", "/api/esign/preview/nope.pdf", None, &[]).await.status, StatusCode::NOT_FOUND);
+    assert!(crate::middleware::tests_support_is_open(&url, "GET"), "an iframe can load the preview without the admin token");
+    assert!(!crate::middleware::tests_support_is_open("/api/esign/templates", "GET"));
+
+    // Archive: gone from the kiosk, documents stay.
+    let arch = send(&repo, "PUT", &format!("/api/esign/templates/{id}"), Some(json!({"definition": def, "archived": true})), &[]).await;
+    assert_eq!(arch.body["archived"], json!(true));
+    let cfg = send(&repo, "GET", "/api/esign/kiosk/config", None, &[("x-esign-kiosk", key.as_str())]).await;
+    assert!(!cfg.body["templates"].as_array().unwrap().iter().any(|t| t["id"] == json!(id)));
+    assert_eq!(send(&repo, "GET", &format!("/api/esign/documents/{doc}"), None, &[]).await.status, StatusCode::OK);
+
+    // Kiosk settings: limit forms and link a display.
+    let kiosks = send(&repo, "GET", "/api/esign/kiosks", None, &[]).await;
+    let kid = kiosks.body["kiosks"][0]["id"].as_str().unwrap().to_string();
+    let upd = send(&repo, "PUT", &format!("/api/esign/kiosks/{kid}"), Some(json!({"template_ids": ["timesheet"], "client_id": "display-7", "idle_seconds": 90})), &[]).await;
+    assert_eq!(upd.status, StatusCode::OK, "{:?}", upd.body);
+    assert_eq!(upd.body["client_id"], json!("display-7"));
+    assert_eq!(upd.body["idle_seconds"], json!(90));
+    let cfg = send(&repo, "GET", "/api/esign/kiosk/config", None, &[("x-esign-kiosk", key.as_str())]).await;
+    assert_eq!(cfg.body["templates"].as_array().unwrap().len(), 1);
+}
+
+// Layouts → forms
+
+async fn publish_bound_layout(repo: &ClientRepository, template: &str, binding: Value) -> (String, i64) {
+    ensure_templates(repo).await.unwrap();
+    let t = load_template(repo, template).await.unwrap().unwrap();
+    let mut b: layout::EsignBinding = serde_json::from_value(json!({"template_id": t.id})).unwrap();
+    for (k, v) in binding.as_object().unwrap() {
+        let mut bv = serde_json::to_value(&b).unwrap();
+        bv[k] = v.clone();
+        b = serde_json::from_value(bv).unwrap();
+    }
+    let b = b.clean(repo).await.unwrap();
+    let layout_id = Uuid::new_v4().to_string();
+    let mut l: crate::models::Layout = serde_json::from_value(layout::starter_layout(&t.def, &b, &layout_id, "Entry")).unwrap();
+    repo.save_layout(&l).await.unwrap();
+    crate::interactive_data::set_binding(repo, &layout_id, &crate::interactive_data::LayoutBinding { esign: Some(b), ..Default::default() }).await.unwrap();
+    let warnings = crate::interactive_data::attach_data_capture(repo, &mut l).await.unwrap();
+    let cap = l.data_capture.clone().expect("capture pinned");
+    assert_eq!(cap["kind"], json!("esign"), "{warnings:?}");
+    let rev = repo.publish_layout_revision(&l, Some("tester")).await.unwrap().revision;
+    (layout_id, rev)
+}
+
+fn entry(layout_id: &str, rev: i64, client: &str, at: &str, values: Value) -> crate::interactive_data::SubmitPayload {
+    crate::interactive_data::SubmitPayload {
+        id: Uuid::new_v4().to_string(), client_id: client.into(), display_index: Some(0), layout_id: layout_id.into(), layout_revision: Some(rev),
+        values: values.as_object().cloned().unwrap(), collected_at: Some(at.into()), consent: None, session_id: None,
+    }
+}
+
+async fn submit_entry(repo: &ClientRepository, p: &crate::interactive_data::SubmitPayload) -> Result<(bool, Value), (StatusCode, Value)> {
+    let clone = crate::interactive_data::SubmitPayload { id: p.id.clone(), client_id: p.client_id.clone(), display_index: p.display_index, layout_id: p.layout_id.clone(), layout_revision: p.layout_revision, values: p.values.clone(), collected_at: p.collected_at.clone(), consent: p.consent, session_id: p.session_id.clone() };
+    match crate::interactive_data::submit_record(repo, clone, true, Some("10.0.0.9")).await {
+        Ok(crate::interactive_data::SubmitOutcome::Saved(v)) => Ok((true, v)),
+        Ok(crate::interactive_data::SubmitOutcome::Duplicate(v)) => Ok((false, v)),
+        Err(r) => {
+            let status = r.status();
+            let bytes = to_bytes(r.into_body(), 1 << 20).await.unwrap();
+            Err((status, serde_json::from_slice(&bytes).unwrap_or(Value::Null)))
+        }
+    }
+}
+
+#[tokio::test]
+async fn layout_rows_build_a_weekly_draft_idempotently_and_sign_at_the_kiosk() {
+    let repo = test_repo();
+    let (key, token) = setup(&repo).await;
+    let (layout_id, rev) = publish_bound_layout(&repo, "timesheet", json!({"mode": "append_row", "section": "entries", "period": "week", "identity": "pin"})).await;
+    let row = |time_in: &str, time_out: &str| json!({"$code": "E100", "$pin": "4821", "r.time_in": time_in, "r.time_out": time_out, "r.break_min": 30, "r.task": "WO-77"});
+    // Tuesday and Wednesday of the week starting Monday 2026-11-23.
+    let first = entry(&layout_id, rev, "display-1", "2026-11-24T14:00:00Z", row("07:00", "15:30"));
+    let (saved, v) = submit_entry(&repo, &first).await.expect("first row");
+    assert!(saved);
+    let draft_id = v["draft_id"].as_str().unwrap().to_string();
+    assert_eq!(v["period"], json!("2026-11-23"));
+    let second = entry(&layout_id, rev, "display-1", "2026-11-25T14:00:00Z", row("08:00", "12:00"));
+    let (_, v2) = submit_entry(&repo, &second).await.expect("second row");
+    assert_eq!(v2["draft_id"], json!(draft_id), "same person, same week: same draft");
+    assert_eq!(v2["row"], json!(2));
+    // Offline replay of the first entry: reported as a duplicate, nothing added.
+    let (saved, dup) = submit_entry(&repo, &first).await.expect("replay");
+    assert!(!saved);
+    assert_eq!(dup["status"], json!("duplicate"));
+    assert_eq!(dup["draft_id"], json!(draft_id));
+    let d = send(&repo, "GET", &format!("/api/esign/drafts/{draft_id}"), None, &[]).await;
+    assert_eq!(d.body["values"]["sections"]["entries"].as_array().unwrap().len(), 2);
+    assert_eq!(d.body["values"]["fields"]["week_start"], json!("2026-11-23"), "the period fills Week starting");
+    assert_eq!(d.body["values"]["sections"]["entries"][0]["date"], json!("2026-11-24"), "the row date is the day of the entry");
+    assert_eq!(d.body["data"]["fields"]["total_hours"], json!(11.5), "recomputed on the server: 8 + 3.5");
+    assert_eq!(d.body["entries"].as_array().unwrap().len(), 2);
+    assert!(d.body["missing"].as_array().unwrap().is_empty(), "{:?}", d.body["missing"]);
+    // Next week: a new draft.
+    let (_, v3) = submit_entry(&repo, &entry(&layout_id, rev, "display-1", "2026-12-01T14:00:00Z", row("07:00", "09:00"))).await.unwrap();
+    assert_ne!(v3["draft_id"], json!(draft_id));
+
+    // Validation errors come back under the layout's keys; nothing is stored.
+    let (code, body) = submit_entry(&repo, &entry(&layout_id, rev, "display-1", "2026-11-24T15:00:00Z", row("25:00", "15:30"))).await.unwrap_err();
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["errors"][0]["key"], json!("r.time_in"), "{body:?}");
+    let mut wrong = row("07:00", "08:00");
+    wrong["$pin"] = json!("1111");
+    let (code, body) = submit_entry(&repo, &entry(&layout_id, rev, "display-1", "2026-11-24T15:00:00Z", wrong)).await.unwrap_err();
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "a wrong PIN is final for the offline spool, not retried");
+    assert_eq!(body["errors"][0]["key"], json!("$pin"));
+    let mut nocode = row("07:00", "08:00");
+    nocode.as_object_mut().unwrap().remove("$code");
+    assert_eq!(submit_entry(&repo, &entry(&layout_id, rev, "display-1", "2026-11-24T15:00:00Z", nocode)).await.unwrap_err().1["errors"][0]["key"], json!("$code"));
+    let d = send(&repo, "GET", &format!("/api/esign/drafts/{draft_id}"), None, &[]).await;
+    assert_eq!(d.body["values"]["sections"]["entries"].as_array().unwrap().len(), 2);
+    // The PIN is never stored with the entry.
+    let stored = q(&repo, "SELECT values_json FROM esign_layout_entries", &[]).await.unwrap();
+    assert!(stored.iter().all(|r| !r[0].s().contains("4821") && !r[0].s().contains("$code")));
+
+    // Kiosk: My drafts, then sign it (the draft is marked signed in the same step).
+    let h = [("x-esign-kiosk", key.as_str()), ("x-esign-session", token.as_str())];
+    let mine = send(&repo, "GET", "/api/esign/kiosk/drafts", None, &h).await;
+    assert_eq!(mine.body["drafts"].as_array().unwrap().len(), 2);
+    let kd = send(&repo, "GET", &format!("/api/esign/kiosk/drafts/{draft_id}"), None, &h).await;
+    assert_eq!(kd.status, StatusCode::OK);
+    assert!(kd.body.get("entries").is_none());
+    let signed = send(&repo, "POST", "/api/esign/kiosk/documents", Some(json!({"draft_id": draft_id, "template_id": kd.body["template"]["id"], "values": kd.body["values"], "signature": drawn(), "consent": true})), &h).await;
+    assert_eq!(signed.status, StatusCode::OK, "{:?}", signed.body);
+    assert_eq!(signed.body["data"]["fields"]["total_hours"], json!(11.5));
+    let doc = signed.body["document_id"].as_str().unwrap().to_string();
+    let after = send(&repo, "GET", &format!("/api/esign/drafts/{draft_id}"), None, &[]).await;
+    assert_eq!(after.body["status"], json!("signed"));
+    assert_eq!(after.body["document_id"], json!(doc));
+    let again = send(&repo, "POST", "/api/esign/kiosk/documents", Some(json!({"draft_id": draft_id, "values": kd.body["values"], "signature": drawn(), "consent": true})), &h).await;
+    assert_eq!(again.status, StatusCode::CONFLICT, "a draft is signed once");
+    let pdf = send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/pdf"), None, &[]).await;
+    assert!(String::from_utf8_lossy(&pdf.bytes).contains("interactive layout"), "the audit page says where the data came from");
+    // A row for the now-signed week starts a fresh draft instead of changing the signed one.
+    let (_, v4) = submit_entry(&repo, &entry(&layout_id, rev, "display-1", "2026-11-26T14:00:00Z", row("07:00", "09:00"))).await.unwrap();
+    assert_ne!(v4["draft_id"], json!(draft_id));
+    // Someone else's draft cannot be signed from this session.
+    let grace = send(&repo, "POST", "/api/esign/kiosk/identify", Some(json!({"code": "E200", "pin": "7395"})), &[("x-esign-kiosk", key.as_str())]).await;
+    let gt = grace.body["token"].as_str().unwrap().to_string();
+    let other = send(&repo, "POST", "/api/esign/kiosk/documents", Some(json!({"draft_id": v4["draft_id"], "values": kd.body["values"], "signature": drawn(), "consent": true})), &[("x-esign-kiosk", key.as_str()), ("x-esign-session", gt.as_str())]).await;
+    assert_eq!(other.status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn anonymous_entries_without_signature_are_sealed_once() {
+    let repo = test_repo();
+    setup(&repo).await;
+    let (layout_id, rev) = publish_bound_layout(&repo, "requisition", json!({"mode": "entry", "section": "items", "identity": "anonymous", "signature_required": false})).await;
+    let p = entry(&layout_id, rev, "lobby-1", "2026-12-08T14:00:00Z", json!({"f.department": "Front desk", "r.description": "Printer paper", "r.link": "https://supplier.example/paper", "r.qty": 3, "r.unit_price": 12.49, "f.tax_rate": 7}));
+    let (saved, v) = submit_entry(&repo, &p).await.expect("sealed");
+    assert!(saved);
+    let doc = v["document_id"].as_str().unwrap().to_string();
+    let (saved, again) = submit_entry(&repo, &p).await.expect("replay");
+    assert!(!saved);
+    assert_eq!(again["document_id"], json!(doc));
+    let docs = send(&repo, "GET", "/api/esign/documents", None, &[]).await;
+    assert_eq!(docs.body["documents"].as_array().unwrap().len(), 1, "a replay never makes a second document");
+    let d = send(&repo, "GET", &format!("/api/esign/documents/{doc}"), None, &[]).await;
+    assert_eq!(d.body["revisions"][0]["data"]["fields"]["grand_total"], json!(40.09), "3 × 12.49 + 7 % tax, computed on the server");
+    let ver = send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/verify"), None, &[]).await;
+    assert_eq!(ver.body["valid"], json!(true));
+    let pdf = send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/pdf"), None, &[]).await;
+    let text = String::from_utf8_lossy(&pdf.bytes).to_string();
+    assert!(text.contains("NO SIGNATURE REQUIRED") && text.contains("Anonymous"));
+    // Required values are enforced when sealing at once.
+    let (code, body) = submit_entry(&repo, &entry(&layout_id, rev, "lobby-1", "2026-12-08T14:00:00Z", json!({"r.description": "Pens", "r.qty": 1, "r.unit_price": 2}))).await.unwrap_err();
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(body["errors"][0]["key"], json!("f.department"), "{body:?}");
+    // The system signer is not listed and cannot sign in.
+    let signers = send(&repo, "GET", "/api/esign/signers", None, &[]).await;
+    assert!(signers.body["signers"].as_array().unwrap().iter().all(|s| s["id"] != json!(ANONYMOUS_SIGNER_ID)));
+}
+
+#[tokio::test]
+async fn kiosk_identity_groups_finalize_discard_and_gate() {
+    let repo = test_repo();
+    let (key, token) = setup(&repo).await;
+    let kid = send(&repo, "GET", "/api/esign/kiosks", None, &[]).await.body["kiosks"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(send(&repo, "PUT", &format!("/api/esign/kiosks/{kid}"), Some(json!({"client_id": "display-2"})), &[]).await.status, StatusCode::OK);
+    let (layout_id, rev) = publish_bound_layout(&repo, "timesheet", json!({"mode": "append_row", "period": "week", "identity": "kiosk", "signature_required": false})).await;
+    let now_s = Utc::now().to_rfc3339();
+    // Ada is signed in at the kiosk linked to display-2.
+    let (_, v) = submit_entry(&repo, &entry(&layout_id, rev, "display-2", &now_s, json!({"r.time_in": "07:00", "r.time_out": "11:00"}))).await.expect("kiosk identity");
+    let draft = v["draft_id"].as_str().unwrap().to_string();
+    let d = send(&repo, "GET", &format!("/api/esign/drafts/{draft}"), None, &[]).await;
+    assert_eq!(d.body["signer"]["code"], json!("E100"));
+    assert_eq!(d.body["signature_required"], json!(false));
+    // Another display has no kiosk: it needs code + PIN.
+    let (code, _) = submit_entry(&repo, &entry(&layout_id, rev, "display-3", &now_s, json!({"r.time_in": "07:00", "r.time_out": "11:00"}))).await.unwrap_err();
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    // After sign-out, entries made later are refused; entries collected earlier (offline) still count.
+    let h = [("x-esign-kiosk", key.as_str()), ("x-esign-session", token.as_str())];
+    send(&repo, "POST", "/api/esign/kiosk/logout", Some(json!({})), &h).await;
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let later = (Utc::now() + chrono::Duration::seconds(30)).to_rfc3339();
+    assert!(submit_entry(&repo, &entry(&layout_id, rev, "display-2", &later, json!({"r.time_in": "12:00", "r.time_out": "13:00"}))).await.is_err());
+    let (_, v2) = submit_entry(&repo, &entry(&layout_id, rev, "display-2", &now_s, json!({"r.time_in": "12:00", "r.time_out": "13:00"}))).await.expect("collected while signed in");
+    assert_eq!(v2["draft_id"], json!(draft));
+
+    // No signature needed: the admin finalizes it.
+    let fin = send(&repo, "POST", &format!("/api/esign/drafts/{draft}/finalize"), Some(json!({})), &[]).await;
+    assert_eq!(fin.status, StatusCode::OK, "{:?}", fin.body);
+    assert_eq!(fin.body["data"]["fields"]["total_hours"], json!(5.0));
+    let doc = fin.body["document_id"].as_str().unwrap();
+    assert_eq!(send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/verify"), None, &[]).await.body["valid"], json!(true));
+
+    // Discard.
+    let (_, v3) = submit_entry(&repo, &entry(&layout_id, rev, "display-2", &now_s, json!({"$code": "E200", "$pin": "7395", "r.time_in": "07:00", "r.time_out": "08:00"}))).await.expect("code + PIN fallback");
+    let d3 = v3["draft_id"].as_str().unwrap();
+    assert_eq!(send(&repo, "POST", &format!("/api/esign/drafts/{d3}/discard"), Some(json!({})), &[]).await.status, StatusCode::OK);
+    assert_eq!(send(&repo, "POST", &format!("/api/esign/drafts/{d3}/discard"), Some(json!({})), &[]).await.status, StatusCode::NOT_FOUND);
+    let open = send(&repo, "GET", "/api/esign/drafts", None, &[]).await;
+    assert!(open.body["drafts"].as_array().unwrap().is_empty(), "{:?}", open.body);
+    let all = send(&repo, "GET", "/api/esign/drafts?status=all", None, &[]).await;
+    assert_eq!(all.body["drafts"].as_array().unwrap().len(), 2);
+
+    // Signer groups: only listed people may fill in or sign the form.
+    let t = load_template(&repo, "requisition").await.unwrap().unwrap();
+    let mut def = t.def.clone();
+    def.signer_roles = vec![json!({"key": "signer", "label": "Requested by", "groups": ["Shop"]})];
+    assert_eq!(send(&repo, "PUT", &format!("/api/esign/templates/{}", t.id), Some(json!({"definition": def})), &[]).await.status, StatusCode::OK);
+    let (gl, grev) = publish_bound_layout(&repo, "requisition", json!({"mode": "entry", "section": "items", "identity": "pin"})).await;
+    let body = json!({"$code": "E100", "$pin": "4821", "f.department": "Shop", "r.description": "Gloves", "r.qty": 2, "r.unit_price": 5});
+    let (code, err) = submit_entry(&repo, &entry(&gl, grev, "display-9", &now_s, body.clone())).await.unwrap_err();
+    assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err["error"].as_str().unwrap().contains("not on the list"));
+    let ada = send(&repo, "GET", "/api/esign/signers", None, &[]).await.body["signers"].as_array().unwrap().iter().find(|s| s["code"] == json!("E100")).unwrap()["id"].as_str().unwrap().to_string();
+    let g = send(&repo, "PATCH", &format!("/api/esign/signers/{ada}"), Some(json!({"groups": ["shop", " Maintenance "]})), &[]).await;
+    assert_eq!(g.body["groups"], json!(["shop", "Maintenance"]));
+    let (_, ok) = submit_entry(&repo, &entry(&gl, grev, "display-9", &now_s, body)).await.expect("in the group now");
+    assert!(ok["draft_id"].is_string(), "signature required: a draft");
+
+    // Add-on off: entries are refused with a retryable status (the display keeps them).
+    gate::force_for_test(Some(false));
+    let (code, _) = submit_entry(&repo, &entry(&gl, grev, "display-9", &now_s, json!({}))).await.unwrap_err();
+    assert_eq!(code, StatusCode::SERVICE_UNAVAILABLE);
+    gate::force_for_test(None);
+}
+
+#[tokio::test]
+async fn layout_binding_report_flags_missing_and_unknown_fields() {
+    let repo = test_repo();
+    setup(&repo).await;
+    ensure_templates(&repo).await.unwrap();
+    let t = load_template(&repo, "requisition").await.unwrap().unwrap();
+    let b: layout::EsignBinding = serde_json::from_value(json!({"template_id": "requisition", "mode": "entry", "section": "items", "identity": "pin", "signature_required": false})).unwrap();
+    let b = b.clean(&repo).await.unwrap();
+    assert_eq!(b.template_id, t.id, "slug is stored as the form id");
+    let widgets = vec![("Item".to_string(), Some("r.description".to_string())), ("Old".to_string(), Some("f.gone".to_string())), ("Loose".to_string(), None)];
+    let (errors, warnings, _) = layout::report(&repo, &b, &widgets, true).await;
+    assert!(errors.iter().any(|e| e.contains("f.gone")), "{errors:?}");
+    assert!(errors.iter().any(|e| e.contains("Department")), "required header field without a widget: {errors:?}");
+    assert!(errors.iter().any(|e| e.contains("Employee code")), "{errors:?}");
+    assert!(warnings.iter().any(|w| w.contains("Loose")));
+    let anon_rows: Result<layout::EsignBinding, _> = serde_json::from_value::<layout::EsignBinding>(json!({"template_id": "timesheet", "mode": "append_row", "identity": "anonymous"})).unwrap().clean(&repo).await;
+    assert!(anon_rows.is_err(), "rows go to a person's draft, so anonymous is refused");
+    gate::force_for_test(Some(false));
+    let (errors, _, _) = layout::report(&repo, &b, &[], true).await;
+    assert!(errors.iter().any(|e| e.contains("turned off")));
+    gate::force_for_test(None);
 }
