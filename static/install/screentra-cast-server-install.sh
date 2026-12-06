@@ -556,7 +556,8 @@ log "Service file written."
 log "Starting service..."
 systemctl daemon-reload
 systemctl enable screentra-cast-server.service
-systemctl start screentra-cast-server.service
+# restart, not start: on an upgrade the old binary may still be running and would otherwise keep serving.
+systemctl restart screentra-cast-server.service
 
 # ── Wait for server ──────────────────────────────────────────────────────────
 log "Waiting for server to start..."
