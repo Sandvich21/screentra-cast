@@ -2236,6 +2236,9 @@ const Editor = {
       if (!this.selectedWidget) {
         E.props.insertAdjacentHTML('beforeend', '<p class="props-empty" style="margin-top:10px;">Click a widget on the canvas to edit its properties.</p>');
         this.renderLayoutCanvasProperties();
+        // Rotation / set settings live in the Slideshow pane (own ids and handlers); link to it from here.
+        E.props.insertAdjacentHTML('beforeend', '<div class="prop-group" style="margin-top:10px;"><button type="button" class="btn btn-secondary btn-sm" data-open-rotation style="width:100%;">🔁 Rotation &amp; set settings…</button></div>');
+        E.props.querySelector('[data-open-rotation]')?.addEventListener('click', () => { this.paneMode = 'slideshow'; this.renderProps(); });
         return;
       }
       this.renderLayoutWidgetProps(this.selectedWidget);
@@ -2538,7 +2541,7 @@ const Editor = {
         <summary><span>Canvas</span><small>${widgets.length} widget${widgets.length === 1 ? '' : 's'}</small></summary>
         <div class="tpl-prop-section-body">
           <div class="prop-group"><label>Mode</label>
-            <select id="prop-layout-type" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
+            <select id="prop-canvas-layout-type" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
               <option value="single" ${widgets.length <= 1 && (layout.page_type || 'single') !== 'set' ? 'selected' : ''}>Single layout</option>
               <option value="set" ${layout.page_type === 'set' ? 'selected' : ''}>Slideshow (multiple layouts)</option>
             </select>
@@ -2561,7 +2564,7 @@ const Editor = {
       </details>
       ${widgetList}
     `);
-    const typeSel = document.getElementById('prop-layout-type');
+    const typeSel = E.props.querySelector('#prop-canvas-layout-type');
     if (typeSel) typeSel.onchange = e => { layout.page_type = e.target.value; this.saveCurrent(); };
     const orientationSel = document.getElementById('prop-layout-orientation');
     if (orientationSel) orientationSel.onchange = e => {
