@@ -5,7 +5,7 @@
 //! safe way to validate configuration and initialize the PostgreSQL schema
 //! without changing the current default runtime.
 
-use crate::db::{TableColumnRecord, TableExportResult, TableQueryResult, UserRecord};
+use crate::db::UserRecord;
 use crate::schedule::ScheduleEntry;
 use crate::models::{AddLayoutSetEntry, Backup, DisplayAssignment, DisplayState, Layout, LayoutFolder, LayoutRevision, LayoutSetEntry, LayoutSetSummary, LayoutSetWithItems, NewsFeed, ScheduleRun, AuditEvent, TemplateMeta, UpdateLayoutSetEntry, Widget, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType};
 use crate::db::{ClientAdminUser, ClientDisplayRecord, ClientDisplayRegistration, ClientRegistration};
@@ -14,11 +14,11 @@ use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
 
 const MAX_TABLE_ROWS: u32 = 10_000;
-const MAX_TABLE_COLUMNS: i64 = 1_024;
 
 const DATABASE_URL_ENV: &str = "SIGNAGE_DATABASE_URL";
 const INITIAL_SCHEMA: &str = include_str!("../migrations/postgres/0001_initial.sql");
 const RUNTIME_COLUMNS_MIGRATION: &str = include_str!("../migrations/postgres/0002_runtime_columns.sql");
+const INTERACTIVE_DATA_MIGRATION: &str = include_str!("../migrations/postgres/0009_interactive_data.sql");
 const ADDON_STORAGE_MIGRATION: &str = include_str!("../migrations/postgres/0003_addon_storage.sql");
 const DISPLAY_SETTINGS_MIGRATION: &str = include_str!("../migrations/postgres/0004_schedule_display_settings.sql");
 const SCHEDULE_END_ACTION_MIGRATION: &str = include_str!("../migrations/postgres/0005_schedule_end_action.sql");
@@ -60,6 +60,72 @@ pub struct PostgresStore {
 }
 
 impl PostgresStore {
+    // ── Interactive data primitives (metadata + JSON records) ─────────────
+    fn data_sql(sql: &str) -> String {
+        crate::interactive_data::to_postgres_placeholders(sql)
+    }
+
+    fn data_params(params: &[crate::interactive_data::DVal]) -> Vec<Box<dyn ToSql + Sync + Send>> {
+        params.iter().map(crate::interactive_data::DVal::to_postgres).collect()
+    }
+
+    pub(crate) async fn data_query(
+        &self,
+        sql: &str,
+        params: &[crate::interactive_data::DVal],
+    ) -> Result<Vec<Vec<crate::interactive_data::DVal>>, String> {
+        let boxed = Self::data_params(params);
+        let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(|value| value.as_ref() as &(dyn ToSql + Sync)).collect();
+        let rows = self
+            .client
+            .query(&Self::data_sql(sql), &refs)
+            .await
+            .map_err(|error| format!("data query: {error}"))?;
+        Ok(rows.iter().map(crate::interactive_data::DVal::row_from_postgres).collect())
+    }
+
+    pub(crate) async fn data_exec(
+        &self,
+        sql: &str,
+        params: &[crate::interactive_data::DVal],
+    ) -> Result<u64, String> {
+        let boxed = Self::data_params(params);
+        let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(|value| value.as_ref() as &(dyn ToSql + Sync)).collect();
+        self.client
+            .execute(&Self::data_sql(sql), &refs)
+            .await
+            .map_err(|error| format!("data exec: {error}"))
+    }
+
+    pub(crate) async fn data_tx(
+        &self,
+        statements: &[crate::interactive_data::DStmt],
+    ) -> Result<Vec<u64>, crate::interactive_data::TxError> {
+        use crate::interactive_data::TxError;
+        let mut client = connect().await.map_err(TxError::Other)?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|error| TxError::Other(format!("begin data transaction: {error}")))?;
+        let mut counts = Vec::with_capacity(statements.len());
+        for (index, statement) in statements.iter().enumerate() {
+            let boxed = Self::data_params(&statement.params);
+            let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(|value| value.as_ref() as &(dyn ToSql + Sync)).collect();
+            let changed = tx
+                .execute(&Self::data_sql(&statement.sql), &refs)
+                .await
+                .map_err(|error| TxError::Other(format!("data statement: {error}")))?;
+            if statement.expect_rows && changed == 0 {
+                return Err(TxError::Expectation(index));
+            }
+            counts.push(changed);
+        }
+        tx.commit()
+            .await
+            .map_err(|error| TxError::Other(format!("commit data transaction: {error}")))?;
+        Ok(counts)
+    }
+
     pub async fn connect() -> Result<Self, String> {
         let store = Self { client: connect().await? };
         store
@@ -1460,45 +1526,15 @@ impl PostgresStore {
         if !self.delete_user_record(&id).await? || self.get_user(&id).await?.is_some() { return Err("user cleanup failed".into()); }
         Ok(())
     }
-    fn validate_table_name(table: &str) -> Result<(), String> {
-        if table.is_empty() || !table.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { Err("Invalid table name".into()) } else { Ok(()) }
-    }
-
-    pub async fn list_table_names(&self) -> Result<Vec<String>, String> {
-        self.client.query("SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_type='BASE TABLE' ORDER BY table_name LIMIT 4096", &[]).await.map(|rows| rows.into_iter().map(|row| row.get(0)).collect()).map_err(|error| format!("list table names: {error}"))
-    }
-
-    pub async fn query_table_rows(&self, table: &str, limit: u32, offset: u32) -> Result<TableQueryResult, String> {
-        Self::validate_table_name(table)?;
-        let limit = limit.min(MAX_TABLE_ROWS);
-        let columns = self.client.query("SELECT column_name,data_type,is_nullable,column_default FROM information_schema.columns WHERE table_schema='public' AND table_name=$1 ORDER BY ordinal_position LIMIT $2", &[&table, &MAX_TABLE_COLUMNS]).await.map_err(|error| format!("table columns: {error}"))?.into_iter().map(|row| TableColumnRecord { name: row.get(0), col_type: row.get(1), notnull: row.get::<_, String>(2) == "NO", dflt_value: row.get(3), pk: false }).collect::<Vec<_>>();
-        let total = self.client.query_one(&format!("SELECT count(*) FROM public.\"{table}\""), &[]).await.map(|row| row.get(0)).map_err(|error| format!("table count: {error}"))?;
-        let rows = self.client.query(&format!("SELECT row_to_json(t)::text FROM (SELECT * FROM public.\"{table}\" LIMIT {limit} OFFSET {offset}) t"), &[]).await.map_err(|error| format!("table rows: {error}"))?;
-        let values = rows.into_iter().map(|row| { let object: serde_json::Value = serde_json::from_str(row.get::<_, String>(0).as_str()).unwrap_or(serde_json::Value::Null); columns.iter().map(|column| object.get(&column.name).cloned().unwrap_or(serde_json::Value::Null)).collect() }).collect();
-        Ok(TableQueryResult { columns, rows: values, total })
-    }
-
-    pub async fn export_table_rows(&self, table: &str) -> Result<TableExportResult, String> {
-        let result = self.query_table_rows(table, u32::MAX, 0).await?;
-        Ok(TableExportResult { columns: result.columns.iter().map(|column| column.name.clone()).collect(), rows: result.rows })
-    }
-
-    pub async fn delete_table_rows(&self, table: &str, ids: &[i64]) -> Result<usize, String> {
-        Self::validate_table_name(table)?;
-        if ids.len() > MAX_TABLE_ROWS as usize {
-            return Err("too many table row ids".to_string());
-        }
-        let pk = self.client.query_opt("SELECT kcu.column_name FROM information_schema.table_constraints tc JOIN information_schema.key_column_usage kcu ON tc.constraint_name=kcu.constraint_name AND tc.table_schema=kcu.table_schema WHERE tc.table_schema='public' AND tc.table_name=$1 AND tc.constraint_type='PRIMARY KEY' ORDER BY kcu.ordinal_position LIMIT 1", &[&table]).await.map_err(|error| format!("table primary key: {error}"))?.ok_or("Table has no primary key")?.get::<_, String>(0);
-        let mut deleted = 0; for id in ids { deleted += self.client.execute(&format!("DELETE FROM public.\"{table}\" WHERE \"{pk}\"=$1"), &[id]).await.map_err(|error| format!("delete table row: {error}"))? as usize; } Ok(deleted)
-    }
+    /// `--postgres-table-smoke`: the interactive data tables exist and a
+    /// round trip through the shared data primitives works.
     pub async fn table_admin_round_trip_probe(&self) -> Result<(), String> {
-        let tables = self.list_table_names().await?;
-        if !tables.iter().any(|table| table == "clients") { return Err("clients table missing".into()); }
-        let result = self.query_table_rows("refresh_state", 10, 0).await?;
-        if result.columns.iter().all(|column| column.name != "epoch") { return Err("refresh_state metadata missing epoch".into()); }
-        let export = self.export_table_rows("refresh_state").await?;
-        if export.columns.len() != result.columns.len() || export.rows.len() != 1 { return Err("table export mismatch".into()); }
-        if self.query_table_rows("bad-name", 1, 0).await.is_ok() { return Err("invalid table name accepted".into()); }
+        for table in ["data_tables", "data_fields", "data_table_versions", "data_records", "data_unique_keys", "layout_data_bindings", "data_audit"] {
+            let rows = self.client.query("SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name=$1", &[&table]).await.map_err(|error| format!("table probe: {error}"))?;
+            if rows.is_empty() { return Err(format!("{table} table missing")); }
+        }
+        let rows = self.data_query("SELECT COUNT(*) FROM data_tables WHERE id = ?1", &[crate::interactive_data::DVal::Text(Some("probe-missing".into()))]).await?;
+        if rows.len() != 1 { return Err("data primitive round trip failed".into()); }
         Ok(())
     }
 
@@ -2078,7 +2114,7 @@ impl PostgresStore {
 
     fn layout_from_row(row: &tokio_postgres::Row) -> Result<Layout, String> {
         let items = serde_json::from_str(&row.get::<_, String>(9)).unwrap_or_default();
-        Ok(Layout { id: row.get(0), name: row.get(1), interactive: row.get(2), page_type: row.get(3), timing_mode: row.get(4), duration: row.get::<_, i32>(5).max(1), shuffle: row.get(6), canvas_orientation: row.get(7), folder_id: row.get(8), items, created_at: row.get(10), updated_at: row.get(11), widgets: Vec::new() })
+        Ok(Layout { id: row.get(0), name: row.get(1), interactive: row.get(2), page_type: row.get(3), timing_mode: row.get(4), duration: row.get::<_, i32>(5).max(1), shuffle: row.get(6), canvas_orientation: row.get(7), folder_id: row.get(8), items, created_at: row.get(10), updated_at: row.get(11), widgets: Vec::new(), data_capture: None })
     }
 
     pub async fn list_layouts(&self) -> Result<Vec<Layout>, String> {
@@ -2148,7 +2184,7 @@ impl PostgresStore {
     pub async fn layout_round_trip_probe(&self) -> Result<(), String> {
         let id = format!("__postgres_layout_probe_{}", Uuid::new_v4());
         let widget = Widget { id: "probe-widget".into(), widget_type: WidgetType::Text, x: 0.1, y: 0.2, w: 0.5, h: 0.3, z: 1, props: serde_json::json!({"text": "hello"}) };
-        let layout = Layout { id: id.clone(), name: "PostgreSQL layout probe".into(), widgets: vec![widget], interactive: true, canvas_orientation: "portrait".into(), folder_id: None, page_type: "single".into(), timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into() };
+        let layout = Layout { id: id.clone(), name: "PostgreSQL layout probe".into(), widgets: vec![widget], interactive: true, canvas_orientation: "portrait".into(), folder_id: None, page_type: "single".into(), timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into(), data_capture: None };
         self.save_layout(&layout).await?;
         let stored = self.get_layout(&id).await?.ok_or("layout missing")?;
         if stored.name != layout.name || !stored.interactive || stored.canvas_orientation != "portrait" || stored.widgets.len() != 1 || stored.widgets[0].widget_type != WidgetType::Text || stored.widgets[0].props["text"] != "hello" || !self.list_layouts().await?.iter().any(|item| item.id == id) { return Err("layout round-trip mismatch".into()); }
@@ -3126,6 +3162,7 @@ pub async fn apply_initial_schema() -> Result<(), String> {
         ("0005_schedule_end_action", SCHEDULE_END_ACTION_MIGRATION),
         ("0007_client_heartbeat_cpu_temp", CLIENT_HEARTBEAT_CPU_TEMP_MIGRATION),
         ("0008_client_display_blacklist", CLIENT_DISPLAY_BLACKLIST_MIGRATION),
+        ("0009_interactive_data", INTERACTIVE_DATA_MIGRATION),
     ] {
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])

@@ -29,6 +29,7 @@ fn camera_layout(widgets: Vec<Widget>) -> Layout {
         items: vec![],
         created_at: String::new(),
         updated_at: String::new(),
+        data_capture: None,
     }
 }
 

@@ -26,6 +26,9 @@ pub const OPEN_ROUTES: &[&str] = &[
     "/api/system/readiness",
     "/metrics",
     "/api/interactive/submit",
+    // Interactive data submit: the handler itself requires a player
+    // capability token or the enrolled client's credential.
+    "/api/data/submit",
     // 2026-08-11: /api/ics-proxy is open so the calendar widget iframe
     // (no auth token) can fetch external ICS feeds. SSRF hardening is
     // still enforced by validate_proxy_url (no localhost/private IPs).
@@ -125,7 +128,7 @@ fn is_open_path(path: &str, method: &str) -> bool {
     }
     if OPEN_ROUTES.contains(&path) {
         let public_method = match path {
-            "/api/auth/login" | "/api/setup" | "/api/clients/register" | "/api/log" | "/api/interactive/submit" => method == "POST",
+            "/api/auth/login" | "/api/setup" | "/api/clients/register" | "/api/log" | "/api/interactive/submit" | "/api/data/submit" => method == "POST",
             "/api/auth/status" | "/api/setup/status" | "/api/system" | "/api/system/time" | "/api/system/liveness" | "/api/system/readiness" | "/metrics" | "/api/ics-proxy" | "/api/weather/forecast" | "/api/traffic/events" | "/api/traffic/map.png" | "/camera-stream.mjpeg" | "/install/screentra-cast-installers.tar.gz" | "/install/player-client.sh" | "/install/player-client.sh.sig" | "/install/player-client-bundle.tar.gz" | "/install/player-client-bundle-install.sh" | "/install/screentra-cast-signage-ca.crt" => method == "GET",
             _ => false,
         };
@@ -345,8 +348,20 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     if path.starts_with("/api/interactive/submissions") {
         return "manage_submissions";
     }
-    if path.starts_with("/api/layouts/") && path.ends_with("/publish") && method == "POST" {
+    if path.starts_with("/api/layouts/")
+        && (path.ends_with("/publish") || path.ends_with("/rollback"))
+        && method == "POST"
+    {
         return "publish_layout";
+    }
+    if path == "/api/data" || path.starts_with("/api/data/") {
+        if path.ends_with("/export.csv") {
+            return "data_export";
+        }
+        if path.ends_with("/records") && method == "DELETE" {
+            return "data_delete";
+        }
+        return if is_unsafe_method(method) { "data_schema" } else { "data_view" };
     }
     if path.starts_with("/api/layouts")
         || path.starts_with("/api/layout-folders")
@@ -465,7 +480,7 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     "viewer"
 }
 
-fn role_has_capability(role: &str, capability: &str) -> bool {
+pub(crate) fn role_has_capability(role: &str, capability: &str) -> bool {
     if role == "admin" {
         return true;
     }
@@ -478,6 +493,9 @@ fn role_has_capability(role: &str, capability: &str) -> bool {
                 | "manage_files"
                 | "manage_fonts"
                 | "manage_presets"
+                | "data_view"
+                | "data_schema"
+                | "data_export"
         ),
         "operator" => matches!(
             capability,
@@ -718,6 +736,21 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/new-state-changing-route", "POST"), "server_admin");
         assert_eq!(required_capability("/api/layouts/one", "PUT"), "manage_layouts");
         assert_eq!(required_capability("/api/layouts/one/publish", "POST"), "publish_layout");
+        assert_eq!(required_capability("/api/layouts/one/rollback", "POST"), "publish_layout");
+        assert_eq!(required_capability("/api/data/tables", "GET"), "data_view");
+        assert_eq!(required_capability("/api/data/tables", "POST"), "data_schema");
+        assert_eq!(required_capability("/api/data/tables/t1/fields/a", "PATCH"), "data_schema");
+        assert_eq!(required_capability("/api/data/tables/t1/export.csv", "GET"), "data_export");
+        assert_eq!(required_capability("/api/data/tables/t1/records", "DELETE"), "data_delete");
+        assert!(is_open_path("/api/data/submit", "POST"));
+        assert!(!is_open_path("/api/data/submit", "GET"));
+        assert!(!is_open_path("/api/data/tables", "GET"));
+        assert!(role_has_capability("layout-manager", "data_schema"));
+        assert!(!role_has_capability("layout-manager", "data_delete"));
+        assert!(!role_has_capability("layout-manager", "data_pii_view"));
+        assert!(!role_has_capability("operator", "data_view"));
+        assert!(!role_has_capability("viewer", "data_view"));
+        assert!(role_has_capability("admin", "data_pii_view"));
         assert_eq!(required_capability("/api/clients/one/nudge", "POST"), "control_clients");
         assert_eq!(required_capability("/api/clients/one/assignment", "PUT"), "assign_clients");
         assert_eq!(required_capability("/api/backups", "GET"), "manage_backups");

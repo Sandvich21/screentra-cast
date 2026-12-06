@@ -723,7 +723,7 @@ impl ClientRepository {
         }
     }
 
-    async fn save_layout(&self, layout: &Layout) -> Result<(), String> {
+    pub(crate) async fn save_layout(&self, layout: &Layout) -> Result<(), String> {
         match self {
             Self::Sqlite(db) => db.save_layout(layout),
             Self::Postgres(db) => db.save_layout(layout).await,
@@ -1205,6 +1205,49 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/camera-stream.mjpeg", get(legacy_route_gone))
         .route("/api/layouts/{id}/publish", post(publish_layout))
         .route("/api/layouts/{id}/revisions", get(list_layout_revisions))
+        .route("/api/layouts/{id}/revision-history", get(crate::interactive_data::revision_list_handler))
+        .route("/api/layouts/{id}/revisions/{revision}", get(crate::interactive_data::revision_get_handler))
+        .route("/api/layouts/{id}/revisions/{revision}/diff", get(crate::interactive_data::revision_diff_handler))
+        .route("/api/layouts/{id}/revisions/{revision}/restore-draft", post(crate::interactive_data::restore_draft_handler))
+        .route("/api/layouts/{id}/rollback", post(rollback_layout))
+        .route(
+            "/api/layouts/{id}/data-binding",
+            get(crate::interactive_data::get_binding_handler).put(crate::interactive_data::put_binding_handler),
+        )
+        .route("/api/data/tables", get(crate::interactive_data::list_tables_handler).post(crate::interactive_data::create_table_handler))
+        .route("/api/data/templates", get(crate::interactive_data::templates_handler))
+        .route("/api/data/tables/from-layout", post(crate::interactive_data::from_layout_handler))
+        .route("/api/data/legacy/sync", post(crate::interactive_data::legacy_sync_handler))
+        .route(
+            "/api/data/tables/{id}",
+            get(crate::interactive_data::get_table_handler)
+                .patch(crate::interactive_data::patch_table_handler)
+                .delete(crate::interactive_data::archive_table_handler),
+        )
+        .route("/api/data/tables/{id}/restore", post(crate::interactive_data::restore_table_handler))
+        .route("/api/data/tables/{id}/fields", post(crate::interactive_data::add_field_handler))
+        .route("/api/data/tables/{id}/fields/{field}", axum::routing::patch(crate::interactive_data::patch_field_handler))
+        .route("/api/data/tables/{id}/fields/{field}/hide", post(crate::interactive_data::hide_field_handler))
+        .route("/api/data/tables/{id}/fields/{field}/restore", post(crate::interactive_data::restore_field_handler))
+        .route("/api/data/tables/{id}/fields/{field}/convert-preview", post(crate::interactive_data::convert_preview_handler))
+        .route("/api/data/tables/{id}/fields/{field}/convert", post(crate::interactive_data::convert_handler))
+        .route("/api/data/tables/{id}/versions", get(crate::interactive_data::versions_handler))
+        .route("/api/data/tables/{id}/versions/{version}/diff", get(crate::interactive_data::version_diff_handler))
+        .route("/api/data/tables/{id}/history", get(crate::interactive_data::history_handler))
+        .route("/api/data/tables/{id}/used-by", get(crate::interactive_data::used_by_handler))
+        .route(
+            "/api/data/tables/{id}/records",
+            get(crate::interactive_data::records_handler).delete(crate::interactive_data::delete_records_handler),
+        )
+        .route("/api/data/tables/{id}/unmatched", get(crate::interactive_data::unmatched_handler))
+        .route("/api/data/tables/{id}/unmatched/promote", post(crate::interactive_data::promote_handler))
+        .route("/api/data/tables/{id}/export.csv", get(crate::interactive_data::export_handler))
+        .route("/api/data/tables/{id}/form-layout", post(crate::interactive_data::form_layout_handler))
+        .route(
+            "/api/data/submit",
+            post(crate::interactive_data::submit_handler)
+                .layer(DefaultBodyLimit::max(crate::interactive_data::MAX_SUBMIT_BODY_BYTES)),
+        )
         .route("/api/layouts/{id}/propagation", get(layout_propagation_status))
         .route(
             "/api/layouts/{id}",
@@ -2062,6 +2105,9 @@ async fn create_layout(
         .save_layout(&layout)
         .await
         .map_err(|_| internal_server_error())?;
+    if let Err(error) = crate::interactive_data::sync_layout_bindings(&repository, &layout).await {
+        log::warn!("could not index data field bindings for layout {}: {error}", layout.id);
+    }
     // If the layout contains any News widgets, make sure their feed URLs
     // are registered in the news_feeds cache so the next maintenance pass
     // starts fetching them. Errors here are non-fatal: the maintenance
@@ -2104,6 +2150,9 @@ async fn update_layout(
         .save_layout(&layout)
         .await
         .map_err(|_| internal_server_error())?;
+    if let Err(error) = crate::interactive_data::sync_layout_bindings(&repository, &layout).await {
+        log::warn!("could not index data field bindings for layout {}: {error}", layout.id);
+    }
     for (_, url) in crate::news::collect_news_feed_urls(&[layout.clone()]) {
         if let Err(e) = repository.ensure_news_feed_registered(&url).await {
             log::warn!("could not register news feed {url}: {e}");
@@ -2124,22 +2173,96 @@ async fn list_layout_revisions(
     Ok(AxumJson(revisions))
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct PublishLayoutPayload {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+fn publish_note(body: &[u8]) -> Result<Option<String>, (StatusCode, String)> {
+    if body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(None);
+    }
+    let payload: PublishLayoutPayload = serde_json::from_slice(body)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid publish request".to_string()))?;
+    let note = payload.note.map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
+    if note.as_ref().is_some_and(|n| n.len() > 500 || n.chars().any(|c| c.is_control())) {
+        return Err((StatusCode::BAD_REQUEST, "Publish note must be 1-500 printable characters".to_string()));
+    }
+    Ok(note)
+}
+
 async fn publish_layout(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    body: axum::body::Bytes,
+) -> Result<Response, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
+    let note = publish_note(&body)?;
     let layout = repository
         .get_layout(&id)
         .await
         .map_err(|_| internal_server_error())?;
-    let Some(layout) = layout else {
+    let Some(mut layout) = layout else {
         return Err((StatusCode::NOT_FOUND, "Layout not found".to_string()));
     };
+    let warnings = match crate::interactive_data::attach_data_capture(&repository, &mut layout).await {
+        Ok(warnings) => warnings,
+        Err(error) => return Ok(error.into_response()),
+    };
+    let by = principal.map(|Extension(p)| p.username);
+    let mut result = publish_snapshot(&repository, &id, &layout, by.as_deref(), note.as_deref(), None).await?;
+    result["warnings"] = serde_json::json!(warnings);
+    Ok(AxumJson(result).into_response())
+}
+
+#[derive(Debug, Deserialize)]
+struct RollbackPayload {
+    revision: i64,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+/// Roll the live layout back by publishing an old snapshot again as a new
+/// revision (history is never rewritten). The snapshot keeps its data pin.
+async fn rollback_layout(
+    State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
+    Path(id): Path<String>,
+    AxumJson(payload): AxumJson<RollbackPayload>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_optional_layout_id(Some(&id))?;
+    let (revision, snapshot) = crate::interactive_data::revision_snapshot(&repository, &id, Some(payload.revision))
+        .await
+        .map_err(|_| internal_server_error())?
+        .ok_or((StatusCode::NOT_FOUND, "Revision not found".to_string()))?;
+    let layout: Layout = serde_json::from_value(snapshot).map_err(|_| internal_server_error())?;
+    let note = payload
+        .note
+        .map(|n| n.trim().chars().take(500).collect::<String>())
+        .filter(|n| !n.is_empty() && !n.chars().any(|c| c.is_control()))
+        .unwrap_or_else(|| format!("Rolled back to revision {revision}"));
+    let by = principal.map(|Extension(p)| p.username);
+    let result = publish_snapshot(&repository, &id, &layout, by.as_deref(), Some(&note), Some(revision)).await?;
+    Ok(AxumJson(result))
+}
+
+async fn publish_snapshot(
+    repository: &ClientRepository,
+    id: &str,
+    layout: &Layout,
+    published_by: Option<&str>,
+    note: Option<&str>,
+    restored_from: Option<i64>,
+) -> Result<serde_json::Value, (StatusCode, String)> {
     let revision = repository
-        .publish_layout_revision(&layout, None)
+        .publish_layout_revision(layout, published_by)
         .await
         .map_err(|_| internal_server_error())?;
+    if let Err(error) = crate::interactive_data::stamp_revision(repository, layout, revision.revision, note, restored_from).await {
+        log::warn!("could not stamp layout revision {} of {}: {error}", revision.revision, id);
+    }
     let epoch = repository
         .bump_refresh_epoch()
         .await
@@ -2164,13 +2287,13 @@ async fn publish_layout(
             .list_client_displays(client_id)
             .await
             .map_err(|_| internal_server_error())?;
-        let assigned = client_layout_id.as_deref() == Some(id.as_str())
+        let assigned = client_layout_id.as_deref() == Some(id)
             || displays
                 .iter()
-                .any(|display| display.assigned_layout_id.as_deref() == Some(id.as_str()));
+                .any(|display| display.assigned_layout_id.as_deref() == Some(id));
         if assigned {
             queue_repository_command(
-                &repository,
+                repository,
                 client_id,
                 "reload_layout",
                 Some(&reload_payload),
@@ -2181,14 +2304,16 @@ async fn publish_layout(
             reload_queued += 1;
         }
     }
-    log::info!("layout published layout_id={} revision={} refresh_epoch={} reload_queued={}", id, revision.revision, epoch, reload_queued);
-    Ok(AxumJson(serde_json::json!({
+    log::info!("layout published layout_id={} revision={} refresh_epoch={} reload_queued={} restored_from={:?}", id, revision.revision, epoch, reload_queued, restored_from);
+    Ok(serde_json::json!({
         "layout_id": id,
         "revision": revision.revision,
         "refresh_epoch": epoch,
         "reload_queued": reload_queued,
         "published_at": revision.created_at,
-    })))
+        "restored_from": restored_from,
+        "data_capture": layout.data_capture.as_ref().map(|c| serde_json::json!({"table_id": c.get("table_id"), "schema_version": c.get("schema_version")})),
+    }))
 }
 
 async fn delete_layout(
@@ -7588,6 +7713,18 @@ pub(crate) fn validate_client_identifier(client_id: &str) -> Result<(), (StatusC
     Ok(())
 }
 
+/// Enrolled-client credential (or admin session) check used by the data
+/// submit endpoint when no browser-player capability is present.
+pub(crate) async fn require_client_or_admin_for_data(
+    repository: &ClientRepository,
+    auth: &crate::auth::AuthState,
+    client_id: &str,
+    headers: &HeaderMap,
+) -> Result<(), (StatusCode, String)> {
+    validate_client_identifier(client_id)?;
+    require_client_or_admin(repository, auth, client_id, headers).await
+}
+
 pub(crate) async fn require_client_or_admin(
     repository: &ClientRepository,
     auth: &crate::auth::AuthState,
@@ -8938,6 +9075,20 @@ async fn get_player_layout(
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
     redact_calendar_sources(&mut layout);
+    // Players render the layout row; the data-capture pin (table, schema
+    // version, fields) comes from the latest published revision so every
+    // submit names the revision it was collected under.
+    layout.data_capture = None;
+    match crate::interactive_data::revision_snapshot(&repository, &id, None).await {
+        Ok(Some((revision, snapshot))) => {
+            if let Some(mut capture) = snapshot.get("data_capture").cloned().filter(|c| c.is_object()) {
+                capture["layout_revision"] = serde_json::json!(revision);
+                layout.data_capture = Some(capture);
+            }
+        }
+        Ok(None) => {}
+        Err(error) => log::warn!("could not read published data pin for layout {id}: {error}"),
+    }
     Ok(AxumJson(layout))
 }
 
@@ -9735,6 +9886,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
+            data_capture: None,
         };
 
         assert_eq!(
@@ -9775,6 +9927,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
+            data_capture: None,
         };
         let mut redacted = existing.clone();
         redact_calendar_sources(&mut redacted);
@@ -9853,6 +10006,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
+            data_capture: None,
         };
         assert!(validate_layout_payload(&valid).is_ok());
         let mut oversized = valid;
@@ -11139,8 +11293,11 @@ fn interactive_validate_payload_textbox_dropdown_radio_caps_string() {
     assert!(validate_payload("radio", &serde_json::json!("one")).is_ok());
     // Wrong type
     assert!(validate_payload("textbox", &serde_json::json!(1)).is_err());
-    // Too long
-    let big = "a".repeat(257);
+    // Multi-line answers longer than the old 256-byte cap are kept...
+    let long = "a".repeat(1_000);
+    assert!(validate_payload("textbox", &serde_json::json!(long)).is_ok());
+    // ...up to 4 KiB.
+    let big = "a".repeat(4 * 1024 + 1);
     assert!(validate_payload("textbox", &serde_json::json!(big)).is_err());
 }
 
@@ -12126,7 +12283,7 @@ struct RateLimitLayerState {
 /// - /api/files/*: 60 requests / 60 seconds / IP
 /// - client registration/polling traffic: 120 requests / 60 seconds / IP
 /// - authenticated client-control mutations: 30 requests / 60 seconds / IP
-/// - /api/interactive/submit: 60 requests / 60 seconds / IP
+/// - /api/interactive/submit, /api/data/submit: 60 requests / 60 seconds / IP each
 /// - /api/ics-proxy: 30 requests / 300 seconds / IP
 async fn rate_limit_files_layer(
     State(layer_state): State<RateLimitLayerState>,
@@ -12148,6 +12305,8 @@ async fn rate_limit_files_layer(
         ("clients", crate::rate_limit::POLICY_REGISTER)
     } else if path == "/api/interactive/submit" {
         ("interactive_submit", crate::rate_limit::POLICY_INTERACTIVE_SUBMIT)
+    } else if path == "/api/data/submit" {
+        ("data_submit", crate::rate_limit::POLICY_INTERACTIVE_SUBMIT)
     } else if path == "/api/ics-proxy" {
         ("ics_proxy", crate::rate_limit::POLICY_ICS_PROXY)
     } else {
@@ -12496,8 +12655,18 @@ struct InteractiveSubmissionPayload {
     #[serde(default)]
     client_id: Option<String>,
     client_address: Option<String>,
+    #[serde(alias = "layout_id")]
     interactive_layout_id: Option<String>,
+    #[serde(alias = "layout_name")]
     interactive_layout_name: Option<String>,
+    /// Field name the editor gave the widget (was silently dropped before).
+    #[serde(default, alias = "field_key")]
+    field: Option<String>,
+    /// Groups every widget of one form submit together.
+    #[serde(default)]
+    link_id: Option<String>,
+    #[serde(default)]
+    display_index: Option<i64>,
     widget_id: String,
     widget_type: String,
     widget_label: Option<String>,
@@ -12525,7 +12694,8 @@ const MAX_CLIENT_ID_LEN: usize = 64;
 /// Per-payload size caps (bytes). See `interactive-submission-contract` skill.
 const MAX_PAYLOAD_BYTES_BUTTON: usize = 4 * 1024;
 const MAX_PAYLOAD_BYTES_CHECKBOX_LIST: usize = 8 * 1024;
-const MAX_PAYLOAD_BYTES_SMALL: usize = 256;
+/// Text answers (textbox may be multi-line) — was 256, which cut real answers.
+const MAX_PAYLOAD_BYTES_SMALL: usize = 4 * 1024;
 const MAX_CHECKBOX_LIST_ITEMS: usize = 64;
 const MAX_CHECKBOX_LIST_ITEM_LEN: usize = 128;
 
@@ -12697,6 +12867,7 @@ const MAX_CLIENT_ADDRESS_LEN: usize = 128;
 
 async fn post_interactive_submission_handler(
     State(repository): State<ClientRepository>,
+    Extension(auth): Extension<crate::auth::AuthState>,
     headers: axum::http::HeaderMap,
     AxumJson(payload): AxumJson<InteractiveSubmissionPayload>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
@@ -12766,6 +12937,39 @@ async fn post_interactive_submission_handler(
         .transpose()?;
     let collected_at = validate_collected_at(payload.collected_at.as_deref())
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+    // A browser player that holds a capability proves its client id; a bad
+    // token is refused. Old players without one still work unless enforcement
+    // is switched on (SIGNAGE_LEGACY_SUBMIT_REQUIRE_CAPABILITY=1).
+    match headers
+        .get("x-screentra-player-capability")
+        .and_then(|v| v.to_str().ok())
+    {
+        Some(token) => {
+            if !auth.verify_player_capability(token, &client_id, payload.display_index) {
+                return Err((StatusCode::UNAUTHORIZED, "invalid player capability".to_string()));
+            }
+        }
+        None if crate::interactive_data::legacy_submit_requires_capability() => {
+            if require_client_or_admin(&repository, &auth, &client_id, &headers).await.is_err() {
+                return Err((StatusCode::UNAUTHORIZED, "player capability required".to_string()));
+            }
+        }
+        None => {}
+    }
+    let field_key = payload
+        .field
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_field(s, MAX_WIDGET_LABEL_LEN).map_err(|e| (StatusCode::BAD_REQUEST, e)))
+        .transpose()?;
+    let link_id = payload
+        .link_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| normalize_field(s, MAX_WIDGET_ID_LEN).map_err(|e| (StatusCode::BAD_REQUEST, e)))
+        .transpose()?;
 
     // Re-serialize the payload through validation; we never trust the client's
     // raw JSON (whitespace normalization + shape enforcement).
@@ -12786,6 +12990,11 @@ async fn post_interactive_submission_handler(
         )
         .await
         .map_err(|_| internal_server_error())?;
+    if field_key.is_some() || link_id.is_some() {
+        if let Err(error) = crate::interactive_data::set_legacy_field_meta(&repository, id, field_key.as_deref(), link_id.as_deref()).await {
+            log::warn!("could not store field name for interactive submission {id}: {error}");
+        }
+    }
     Ok(AxumJson(serde_json::json!({
         "id": id,
         "status": "received",
@@ -12941,14 +13150,9 @@ async fn export_interactive_submissions_csv_handler(
     Ok((headers, csv.into_bytes()))
 }
 
+/// Formula-safe CSV cell (a cell starting with = + - @ is prefixed with ').
 fn csv_escape(s: &str) -> String {
-    let needs_quotes = s.contains(',') || s.contains('"') || s.contains('\n') || s.contains('\r');
-    let escaped = s.replace('"', "\"\"");
-    if needs_quotes {
-        format!("\"{}\"", escaped)
-    } else {
-        escaped
-    }
+    crate::interactive_data::csv_cell(s)
 }
 
 #[derive(serde::Deserialize)]
@@ -13042,11 +13246,17 @@ async fn sync_interactive_submissions_to_google_handler(
         match payload.action.as_str() {
             "sync_pending_for_layout" => {
                 if let Some(layout_id) = payload.layout_id.as_deref() {
-                    let rows = repository
-                        .list_interactive_submissions(5000, None, Some(layout_id), Some("pending"))
-                        .await
-                        .map_err(|_| internal_server_error())?;
-                    rows.iter().filter_map(|v| v["id"].as_i64()).collect()
+                    // 'skipped' rows (Google was not configured then) are retried too.
+                    let mut ids = Vec::new();
+                    for status in ["pending", "skipped"] {
+                        let rows = repository
+                            .list_interactive_submissions(5000, None, Some(layout_id), Some(status))
+                            .await
+                            .map_err(|_| internal_server_error())?;
+                        ids.extend(rows.iter().filter_map(|v| v["id"].as_i64()));
+                    }
+                    ids.truncate(5000);
+                    ids
                 } else {
                     return Err((
                         StatusCode::BAD_REQUEST,
@@ -13056,11 +13266,16 @@ async fn sync_interactive_submissions_to_google_handler(
             }
             _ => {
                 // sync_all_pending
-                let rows = repository
-                    .list_interactive_submissions(5000, None, None, Some("pending"))
-                    .await
-                    .map_err(|_| internal_server_error())?;
-                rows.iter().filter_map(|v| v["id"].as_i64()).collect()
+                let mut ids = Vec::new();
+                for status in ["pending", "skipped"] {
+                    let rows = repository
+                        .list_interactive_submissions(5000, None, None, Some(status))
+                        .await
+                        .map_err(|_| internal_server_error())?;
+                    ids.extend(rows.iter().filter_map(|v| v["id"].as_i64()));
+                }
+                ids.truncate(5000);
+                ids
             }
         }
     };
@@ -13146,194 +13361,6 @@ async fn sync_interactive_submissions_to_google_handler(
             })))
         }
     }
-}
-
-// ── Table Management ──────────────────────────────────────────────────────────
-
-#[derive(serde::Deserialize)]
-struct CreateTablePayload {
-    name: String,
-    columns: Vec<ColumnDef>,
-}
-
-#[derive(serde::Deserialize)]
-struct ColumnDef {
-    name: String,
-    col_type: String,
-}
-
-#[derive(serde::Deserialize)]
-struct DeleteRowsPayload {
-    ids: Vec<i64>,
-}
-
-#[derive(serde::Serialize)]
-struct TableInfo {
-    name: String,
-}
-
-#[derive(serde::Serialize)]
-struct ColumnMeta {
-    name: String,
-    col_type: String,
-    notnull: bool,
-    dflt_value: Option<String>,
-    pk: bool,
-}
-
-#[derive(serde::Serialize)]
-struct TableRows {
-    columns: Vec<ColumnMeta>,
-    rows: Vec<Vec<serde_json::Value>>,
-    total: i64,
-    limit: i64,
-    offset: i64,
-}
-
-async fn list_tables_handler(
-    State(state): State<RuntimeState>,
-) -> Result<AxumJson<Vec<TableInfo>>, (StatusCode, String)> {
-    let db = state.legacy_db.clone().ok_or((
-        StatusCode::NOT_IMPLEMENTED,
-        "Table inspection is only supported for SQLite installations".to_string(),
-    ))?;
-    let names = db
-        .list_table_names()
-        .map_err(|_| internal_server_error())?;
-    Ok(AxumJson(
-        names.into_iter().map(|name| TableInfo { name }).collect(),
-    ))
-}
-
-
-struct TableQueryParams {
-    limit: Option<u32>,
-    offset: Option<u32>,
-}
-
-async fn query_table_handler(
-    State(state): State<RuntimeState>,
-    axum::extract::Path(table): axum::extract::Path<String>,
-    Query(params): Query<TableQueryParams>,
-) -> Result<AxumJson<TableRows>, (StatusCode, String)> {
-    let db = state.legacy_db.clone().ok_or((
-        StatusCode::NOT_IMPLEMENTED,
-        "Table inspection is only supported for SQLite installations".to_string(),
-    ))?;
-    let limit = params.limit.unwrap_or(100).min(500);
-    let offset = params.offset.unwrap_or(0);
-
-    let safe_table = table.replace('-', "_");
-    if !safe_table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return Err((StatusCode::BAD_REQUEST, "Invalid table name".into()));
-    }
-
-    let result = db
-        .query_table_rows(&safe_table, limit, offset)
-        .map_err(|_| internal_server_error())?;
-
-    let columns = result
-        .columns
-        .into_iter()
-        .map(|column| ColumnMeta {
-            name: column.name,
-            col_type: column.col_type,
-            notnull: column.notnull,
-            dflt_value: column.dflt_value,
-            pk: column.pk,
-        })
-        .collect();
-
-    Ok(AxumJson(TableRows {
-        columns,
-        rows: result.rows,
-        total: result.total,
-        limit: limit as i64,
-        offset: offset as i64,
-    }))
-}
-
-async fn delete_table_rows_handler(
-    State(state): State<RuntimeState>,
-    axum::extract::Path(table): axum::extract::Path<String>,
-    AxumJson(payload): AxumJson<DeleteRowsPayload>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
-    let db = state.legacy_db.clone().ok_or((
-        StatusCode::NOT_IMPLEMENTED,
-        "Table inspection is only supported for SQLite installations".to_string(),
-    ))?;
-    let safe_table = table.replace('-', "_");
-    if !safe_table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return Err((StatusCode::BAD_REQUEST, "Invalid table name".into()));
-    }
-
-    let protected = ["users", "backups", "sessions", "client_heartbeats", "client_commands"];
-    if protected.contains(&safe_table.as_str()) {
-        return Err((StatusCode::FORBIDDEN, "Cannot delete from protected table".into()));
-    }
-
-    if payload.ids.is_empty() {
-        return Ok(AxumJson(serde_json::json!({"deleted": 0})));
-    }
-    validate_mutation_id_count(&payload.ids, "too many table row ids")?;
-
-    let deleted = db
-        .delete_table_rows(&safe_table, &payload.ids)
-        .map_err(|_| internal_server_error())?;
-
-    Ok(AxumJson(serde_json::json!({"deleted": deleted})))
-}
-
-async fn export_table_csv_handler(
-    State(state): State<RuntimeState>,
-    axum::extract::Path(table): axum::extract::Path<String>,
-) -> Result<impl axum::response::IntoResponse, (StatusCode, String)> {
-    let db = state.legacy_db.clone().ok_or((
-        StatusCode::NOT_IMPLEMENTED,
-        "Table inspection is unavailable on PostgreSQL-backed servers".to_string(),
-    ))?;
-    let safe_table = table.replace('-', "_");
-    if !safe_table.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return Err((StatusCode::BAD_REQUEST, "Invalid table name".into()));
-    }
-
-    let export = db
-        .export_table_rows(&safe_table)
-        .map_err(|_| internal_server_error())?;
-    let mut csv = String::new();
-    csv.push_str(
-        &export
-            .columns
-            .iter()
-            .map(|column| csv_escape(column))
-            .collect::<Vec<_>>()
-            .join(","),
-    );
-    csv.push('\n');
-    for row in export.rows {
-        let values = row
-            .into_iter()
-            .map(|value| {
-                let text = match value {
-                    serde_json::Value::Null => String::new(),
-                    serde_json::Value::String(value) => value,
-                    value => value.to_string(),
-                };
-                csv_escape(&text)
-            })
-            .collect::<Vec<_>>();
-        csv.push_str(&values.join(","));
-        csv.push('\n');
-    }
-    let csv_data = csv;
-
-    let filename = format!("{}.csv", safe_table);
-    Ok(axum::response::Response::builder()
-        .status(StatusCode::OK)
-        .header("Content-Type", "text/csv; charset=utf-8")
-        .header("Content-Disposition", format!("attachment; filename=\"{}\");", filename))
-        .body(axum::body::Body::from(csv_data))
-        .unwrap())
 }
 
 async fn push_submissions_to_google_sheets(
