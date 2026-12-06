@@ -309,7 +309,7 @@ fn approving_services_is_the_execution_approval_for_a_high_risk_package() {
 
 #[test]
 fn seeding_a_re_signed_copy_of_the_installed_version_is_skipped_not_a_conflict() {
-    // 0.1.12-rc.2: release builds re-sign the bundled packages; an unchanged add-on (same manifest and files, new
+    // 0.1.13: release builds re-sign the bundled packages; an unchanged add-on (same manifest and files, new
     // signature envelope) must not fail seeding on servers that already have it.
     let (key, trust) = first_party();
     let store = new_store();

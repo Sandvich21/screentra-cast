@@ -210,7 +210,7 @@ function injectInstalledFonts(fonts) {
     document.head.appendChild(style);
   }
 }
-// 0.1.12-rc.2: add-on widget frames are sandboxed (null origin, CSP font-src 'self' data:), so they cannot load
+// 0.1.13: add-on widget frames are sandboxed (null origin, CSP font-src 'self' data:), so they cannot load
 // /uploads/fonts/*.woff2 themselves.  The host page reads the installed fonts once and hands frames the ones
 // their props name as data: URLs (bounded), which the frame's existing @font-face injection uses unchanged.
 var ripleyAddonFontData = Object.create(null);
@@ -1598,7 +1598,7 @@ async function init() {
       await ripleyPrepareAddonFonts(fontsList);
     }
   } catch (_fe) { /* ignore — fonts are optional */ }
-  // 0.1.12-rc.2: pick up fonts installed while the player runs (new families only; no reload needed).
+  // 0.1.13: pick up fonts installed while the player runs (new families only; no reload needed).
   setInterval(function() {
     playerFetch('/api/fonts/installed').then(function(r) { return r.ok ? readPlayerJsonBounded(r) : null; }).then(function(list) {
       if (!Array.isArray(list)) return;
@@ -2177,7 +2177,7 @@ async function init() {
 
   await renderLoop();
   setInterval(renderLoop, 10000);
-  // Offline-first (0.1.12-rc.2): if the server stops answering for about a minute, hand the display back to the
+  // Offline-first (0.1.13): if the server stops answering for about a minute, hand the display back to the
   // local cached renderer, which keeps showing the last layout, media, fonts and data from the client's own cache
   // (and returns here by itself once the server is reachable again).  The current frame stays up meanwhile.
   if (PLAYER_RENDERER_URL) {

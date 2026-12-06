@@ -407,7 +407,7 @@
           var q = Object.keys(params).map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]); }).join('&');
           // `options.public` (Phase 3): players without a session read a first-party add-on's public channels.
           var url = '/api/addons/' + encodeURIComponent(descriptor.id) + (options.public ? '/public/' : '/data/') + encodeURIComponent(channel) + (q ? '?' + q : '');
-          // 0.1.12-rc.2 offline-first: remember the last good answer per channel+params in the host page's storage
+          // 0.1.13 offline-first: remember the last good answer per channel+params in the host page's storage
           // and, while the server is unreachable, answer with it marked stale (with its time) instead of an error.
           var cacheKey = 'screentra-addon-data:' + descriptor.id + ':' + channel + '?' + q;
           function ls() { try { return win.localStorage || null; } catch (e) { return null; } }

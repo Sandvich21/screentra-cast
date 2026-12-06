@@ -13,7 +13,7 @@ spec.loader.exec_module(renderer)
 
 
 class OfflineLiveDataCacheTests(unittest.TestCase):
-    """0.1.12-rc.2 offline-first: weather/traffic keep their last good answer while the server is down."""
+    """0.1.13 offline-first: weather/traffic keep their last good answer while the server is down."""
 
     def test_last_good_answer_is_served_when_the_server_is_unreachable(self):
         with tempfile.TemporaryDirectory() as tmp:

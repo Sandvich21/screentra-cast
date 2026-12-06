@@ -8,7 +8,7 @@ engine's traffic variables and the closure aging / manual blocking rules) as a v
 
 ```
 package/              what gets packed (every file is collected by `screentra-addon pack`)
-  manifest.json       id screentra.traffic, version == server release (compat min 0.1.10 / max 0.1.11)
+  manifest.json       id screentra.traffic, version == server release (compat min 0.1.12 / max 0.1.14; weather 0.1.14 carries the rc fixes)
   wasm/traffic.wasm   provider "feeds" (fuel 2e9, memory 256 MiB, 32 host fetches/call, 120 s, output 1 MiB)
   web/                widget "events": sandboxed frame = SDK + storage bridge + traffic-runtime.js (closure rules)
                       + template-sdk.js (the core template engine) + card.js (the player's default card)

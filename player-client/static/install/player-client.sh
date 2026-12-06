@@ -5,7 +5,7 @@ SERVER_URL="${SCREENTRA_SERVER_URL:-${RIPLEY_SERVER_URL:-}}"
 DISCOVERED_CA_B64=""
 DISCOVERED_SERVER_NAME=""
 INSTALL_DIR="${SCREENTRA_CLIENT_DIR:-/home/${SCREENTRA_BOARD_USER:-board}/.local/share/screentra-client}"
-# 0.1.12-rc.2: helper links and user units belong to the player account, never /root/.local (the installer
+# 0.1.13: helper links and user units belong to the player account, never /root/.local (the installer
 # usually runs as root through sudo).
 PLAYER_HOME="/home/${SCREENTRA_BOARD_USER:-board}"
 if [ "$(id -u)" = "0" ]; then
@@ -397,7 +397,7 @@ install_client_update_public_key() {
 
 
 install_kiosk_control_units() {
-    # 0.1.12-rc.2: the player services run with NoNewPrivileges, so `sudo systemctl restart` cannot work from
+    # 0.1.13: the player services run with NoNewPrivileges, so `sudo systemctl restart` cannot work from
     # them.  They drop a request file instead; this root path unit restarts only screentra-cast-kiosk@0-7.
     local board_user="${SCREENTRA_BOARD_USER:-board}"
     printf 'd /run/screentra-cast/control 0770 root %s -\n' "$board_user" | run_privileged tee /etc/tmpfiles.d/screentra-cast-control.conf >/dev/null
@@ -800,7 +800,7 @@ required_packages() {
             # python3, sudo, curl, wget, openssl, ca-certificates, dbus, logind
             # display:  (only supported kiosk compositor) + sway (for wlr-randr)
             # browser: chromium
-            # 0.1.12-rc.2: the browser (chromium / chromium-browser / google-chrome) is detected separately and
+            # 0.1.13: the browser (chromium / chromium-browser / google-chrome) is detected separately and
             # distro-specific extras (firmware-amd-graphics is Debian-only) are optional_packages.
             echo "python3 python3-venv sudo curl wget openssl ca-certificates dbus libnss3-tools sway seatd ffmpeg fonts-noto-color-emoji"
             ;;
@@ -2728,7 +2728,7 @@ FONT_FAMILY_RE = re.compile(r'^[A-Za-z0-9 _-]{1,96}$')
 
 
 def sync_installed_fonts(server, cache_dir):
-    """Offline-first (0.1.12-rc.2): mirror the server's installed Google Fonts into the client cache.
+    """Offline-first (0.1.13): mirror the server's installed Google Fonts into the client cache.
 
     Lists /api/fonts/installed, downloads new or changed woff2 files (verified against the server's SHA-256),
     removes fonts the server no longer has, and writes fonts/manifest.json for the cached renderer, which
@@ -6119,7 +6119,7 @@ def _live_data_cache_file(cache_dir: Path, path: str, query: str) -> Path:
 
 
 def _store_live_data(cache_dir: Path, path: str, query: str, content_type: str, body: bytes) -> None:
-    """Offline-first (0.1.12-rc.2): remember the last successful weather/traffic/calendar answer on disk."""
+    """Offline-first (0.1.13): remember the last successful weather/traffic/calendar answer on disk."""
     try:
         target = _live_data_cache_file(cache_dir, path, query)
         if not _ensure_real_directory(target.parent, create=True):
@@ -6752,7 +6752,7 @@ class Handler(BaseHTTPRequestHandler):
             except FileNotFoundError:
                 return self.send_text(404, 'calibration page not installed', 'text/plain')
         if path == '/api/live-available':
-            # Offline-first (0.1.12-rc.2): the cached page polls this and goes back to the live player once the
+            # Offline-first (0.1.13): the cached page polls this and goes back to the live player once the
             # server answers again, so the display catches up on its own after an outage.
             live_url = _live_player_url()
             available = bool(ENABLE_LIVE_PLAYER_REDIRECT and live_url
@@ -8621,7 +8621,7 @@ def _run_list(args: list[str], timeout: int = 20, input_data: str | None = None,
 
 
 def _restart_kiosk(index=0):
-    """0.1.12-rc.2: kiosk restart via the root path unit's request file (NoNewPrivileges-safe), else sudo."""
+    """0.1.13: kiosk restart via the root path unit's request file (NoNewPrivileges-safe), else sudo."""
     try:
         index = int(index)
     except (TypeError, ValueError):
@@ -10691,7 +10691,7 @@ chown root:root "$SWAY_CONFIG_DIR"
 chmod 0755 "$SWAY_CONFIG_DIR"
 
 # Kill stale children from an earlier compositor/browser stack.
-# 0.1.12-rc.2: Ubuntu has no Debian chromium package; use whichever Chromium-family browser is installed.
+# 0.1.13: Ubuntu has no Debian chromium package; use whichever Chromium-family browser is installed.
 KIOSK_BROWSER="${SCREENTRA_BROWSER_BIN:-}"
 if [ -z "$KIOSK_BROWSER" ]; then
     for candidate in chromium chromium-browser google-chrome-stable google-chrome; do

@@ -1095,7 +1095,7 @@ FONT_FAMILY_RE = re.compile(r'^[A-Za-z0-9 _-]{1,96}$')
 
 
 def sync_installed_fonts(server, cache_dir):
-    """Offline-first (0.1.12-rc.2): mirror the server's installed Google Fonts into the client cache.
+    """Offline-first (0.1.13): mirror the server's installed Google Fonts into the client cache.
 
     Lists /api/fonts/installed, downloads new or changed woff2 files (verified against the server's SHA-256),
     removes fonts the server no longer has, and writes fonts/manifest.json for the cached renderer, which

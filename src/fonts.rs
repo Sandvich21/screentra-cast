@@ -41,7 +41,7 @@ pub struct InstalledFont {
     pub url: String,
     pub filename: String,
     pub size_bytes: u64,
-    /// 0.1.12-rc.2: SHA-256 (hex) of the woff2 file, so clients can sync installed fonts into their offline cache
+    /// 0.1.13: SHA-256 (hex) of the woff2 file, so clients can sync installed fonts into their offline cache
     /// and verify what they downloaded.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sha256: String,

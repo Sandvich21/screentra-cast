@@ -5,7 +5,7 @@
 | Version | Status |
 |---|---|
 | `v0.1.8` (latest stable) | supported |
-| `v0.1.12-rc.N` (release candidates) | testing only; fixes go into the next candidate |
+| `v0.1.13-rc.N` (release candidates) | testing only; fixes go into the next candidate |
 | `nightly` | untested, not supported |
 | older releases | upgrade to the latest stable release |
 

@@ -625,7 +625,7 @@ pub struct UpdateManifest {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub addon_seed_sha256: String,
 
-    /// 0.1.12-rc.2: add-on helper executables (`screentra-addon-host`, `screentra-addon-launch`) carried in
+    /// 0.1.13: add-on helper executables (`screentra-addon-host`, `screentra-addon-launch`) carried in
     /// `helpers/`, name -> SHA256.  Covered by the manifest signature; installed next to the server binary.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub helpers: std::collections::BTreeMap<String, String>,

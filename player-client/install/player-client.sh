@@ -5,7 +5,7 @@ SERVER_URL="${SCREENTRA_SERVER_URL:-${RIPLEY_SERVER_URL:-}}"
 DISCOVERED_CA_B64=""
 DISCOVERED_SERVER_NAME=""
 INSTALL_DIR="${SCREENTRA_CLIENT_DIR:-/home/${SCREENTRA_BOARD_USER:-board}/.local/share/screentra-client}"
-# 0.1.12-rc.2: helper links and user units belong to the player account, never /root/.local (the installer
+# 0.1.13: helper links and user units belong to the player account, never /root/.local (the installer
 # usually runs as root through sudo).
 PLAYER_HOME="/home/${SCREENTRA_BOARD_USER:-board}"
 if [ "$(id -u)" = "0" ]; then
@@ -219,7 +219,7 @@ install_client_update_public_key() {
 
 
 install_kiosk_control_units() {
-    # 0.1.12-rc.2: the player services run with NoNewPrivileges, so `sudo systemctl restart` cannot work from
+    # 0.1.13: the player services run with NoNewPrivileges, so `sudo systemctl restart` cannot work from
     # them.  They drop a request file instead; this root path unit restarts only screentra-cast-kiosk@0-7.
     local board_user="${SCREENTRA_BOARD_USER:-board}"
     printf 'd /run/screentra-cast/control 0770 root %s -\n' "$board_user" | run_privileged tee /etc/tmpfiles.d/screentra-cast-control.conf >/dev/null
@@ -615,7 +615,7 @@ required_packages() {
             # python3, sudo, curl, wget, openssl, ca-certificates, dbus, logind
             # display:  (only supported kiosk compositor) + sway (for wlr-randr)
             # browser: chromium
-            # 0.1.12-rc.2: the browser (chromium / chromium-browser / google-chrome) is detected separately and
+            # 0.1.13: the browser (chromium / chromium-browser / google-chrome) is detected separately and
             # distro-specific extras (firmware-amd-graphics is Debian-only) are optional_packages.
             echo "python3 python3-venv sudo curl wget openssl ca-certificates dbus libnss3-tools sway seatd ffmpeg fonts-noto-color-emoji"
             ;;
@@ -6897,7 +6897,7 @@ chown "$BOARD_USER:$BOARD_USER" "$XDG_RUNTIME_DIR" "$CACHE_DIR"
 chmod 0700 "$XDG_RUNTIME_DIR"
 
 # Kill stale children from an earlier compositor/browser stack.
-# 0.1.12-rc.2: Ubuntu has no Debian chromium package; use whichever Chromium-family browser is installed.
+# 0.1.13: Ubuntu has no Debian chromium package; use whichever Chromium-family browser is installed.
 KIOSK_BROWSER="${SCREENTRA_BROWSER_BIN:-}"
 if [ -z "$KIOSK_BROWSER" ]; then
     for candidate in chromium chromium-browser google-chrome-stable google-chrome; do

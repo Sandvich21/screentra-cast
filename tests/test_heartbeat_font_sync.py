@@ -23,7 +23,7 @@ class _Resp(io.BytesIO):
 
 
 class FontSyncTests(unittest.TestCase):
-    """0.1.12-rc.2: installed server fonts are mirrored into the client cache, verified by SHA-256."""
+    """0.1.13: installed server fonts are mirrored into the client cache, verified by SHA-256."""
 
     def run_sync(self, cache, files, listing):
         def fake_open(req, timeout=10):

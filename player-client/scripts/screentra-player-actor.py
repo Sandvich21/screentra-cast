@@ -401,7 +401,7 @@ def _run_list(args: list[str], timeout: int = 20, input_data: str | None = None,
 
 
 def _restart_kiosk(index=0):
-    """0.1.12-rc.2: kiosk restart via the root path unit's request file (NoNewPrivileges-safe), else sudo."""
+    """0.1.13: kiosk restart via the root path unit's request file (NoNewPrivileges-safe), else sudo."""
     try:
         index = int(index)
     except (TypeError, ValueError):

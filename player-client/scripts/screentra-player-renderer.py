@@ -1649,7 +1649,7 @@ def _live_data_cache_file(cache_dir: Path, path: str, query: str) -> Path:
 
 
 def _store_live_data(cache_dir: Path, path: str, query: str, content_type: str, body: bytes) -> None:
-    """Offline-first (0.1.12-rc.2): remember the last successful weather/traffic/calendar answer on disk."""
+    """Offline-first (0.1.13): remember the last successful weather/traffic/calendar answer on disk."""
     try:
         target = _live_data_cache_file(cache_dir, path, query)
         if not _ensure_real_directory(target.parent, create=True):
@@ -2282,7 +2282,7 @@ class Handler(BaseHTTPRequestHandler):
             except FileNotFoundError:
                 return self.send_text(404, 'calibration page not installed', 'text/plain')
         if path == '/api/live-available':
-            # Offline-first (0.1.12-rc.2): the cached page polls this and goes back to the live player once the
+            # Offline-first (0.1.13): the cached page polls this and goes back to the live player once the
             # server answers again, so the display catches up on its own after an outage.
             live_url = _live_player_url()
             available = bool(ENABLE_LIVE_PLAYER_REDIRECT and live_url

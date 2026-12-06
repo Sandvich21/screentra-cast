@@ -192,7 +192,7 @@ impl WX {
 fn the_bundled_manifest_parses_and_declares_only_what_weather_needs() {
     let m = weather_manifest();
     assert_eq!(m.id, WEATHER);
-    // Pinned to the core release line: a packaging-only fix (0.1.12-rc.2: the classic widget's unit fix) bumps the
+    // Pinned to the core release line: a packaging-only fix (0.1.13: the classic widget's unit fix) bumps the
     // add-on's patch version past the core's, because an installed version can never be replaced by different
     // contents under the same version number.  It must stay on the core's major.minor and accept this core.
     let v = crate::addon_pkg::semver::Version::parse(&m.version).unwrap();

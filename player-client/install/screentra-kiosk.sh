@@ -34,7 +34,7 @@ chown root:root "$SWAY_CONFIG_DIR"
 chmod 0755 "$SWAY_CONFIG_DIR"
 
 # Kill stale children from an earlier compositor/browser stack.
-# 0.1.12-rc.2: Ubuntu has no Debian chromium package; use whichever Chromium-family browser is installed.
+# 0.1.13: Ubuntu has no Debian chromium package; use whichever Chromium-family browser is installed.
 KIOSK_BROWSER="${SCREENTRA_BROWSER_BIN:-}"
 if [ -z "$KIOSK_BROWSER" ]; then
     for candidate in chromium chromium-browser google-chrome-stable google-chrome; do
