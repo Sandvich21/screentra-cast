@@ -228,9 +228,128 @@ pub const GIT_COMMIT: &str = match option_env!("SIGNAGE_GIT_COMMIT") {
     None => "unknown",
 };
 
+/// The exact release this binary was built for (`v0.1.13-rc.3`).  It lives in `release-tag.txt` at the repository
+/// root so an RC bump never touches `Cargo.toml`/`Cargo.lock`; the release workflow refuses to build when the file
+/// and the published tag differ.  Update checks compare this, not the bare Cargo version.
+pub fn release_tag() -> &'static str {
+    include_str!("../release-tag.txt").trim()
+}
+
+/// A semantic version with full SemVer 2.0 precedence, including the pre-release part
+/// (`0.1.13-rc.2 < 0.1.13-rc.3 < 0.1.13`).  Build metadata (`+...`) is ignored, as the spec requires.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pre: Vec<PreId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PreId {
+    Numeric(u64),
+    Text(String),
+}
+
+impl SemVer {
+    /// Parse `1.2.3`, `v1.2.3-rc.4` or `1.2.3-rc.4+build`.  Returns None for anything else.
+    pub fn parse(value: &str) -> Option<SemVer> {
+        let value = value.trim().trim_start_matches(['v', 'V']);
+        let value = value.split('+').next()?;
+        let (core, pre) = match value.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (value, None),
+        };
+        let mut parts = core.split('.');
+        let major = parts.next()?.parse().ok()?;
+        let minor = parts.next()?.parse().ok()?;
+        let patch = parts.next()?.parse().ok()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let pre = match pre {
+            None => Vec::new(),
+            Some(pre) => {
+                let mut ids = Vec::new();
+                for id in pre.split('.') {
+                    if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                        return None;
+                    }
+                    ids.push(match id.parse::<u64>() {
+                        Ok(n) if id.bytes().all(|b| b.is_ascii_digit()) => PreId::Numeric(n),
+                        _ => PreId::Text(id.to_string()),
+                    });
+                }
+                ids
+            }
+        };
+        Some(SemVer { major, minor, patch, pre })
+    }
+
+    pub fn is_prerelease(&self) -> bool {
+        !self.pre.is_empty()
+    }
+}
+
+impl Ord for PreId {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        match (self, other) {
+            (PreId::Numeric(a), PreId::Numeric(b)) => a.cmp(b),
+            (PreId::Numeric(_), PreId::Text(_)) => Less,
+            (PreId::Text(_), PreId::Numeric(_)) => Greater,
+            (PreId::Text(a), PreId::Text(b)) => a.cmp(b),
+        }
+    }
+}
+impl PartialOrd for PreId {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        use std::cmp::Ordering::*;
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Equal,
+                (true, false) => Greater, // a release outranks its own pre-releases
+                (false, true) => Less,
+                (false, false) => self.pre.cmp(&other.pre), // identifier-wise; a shorter prefix is lower
+            })
+    }
+}
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// The release this binary is: `release-tag.txt`, falling back to the Cargo version when the tag file is unusable.
+pub fn installed_release() -> SemVer {
+    SemVer::parse(release_tag())
+        .or_else(|| SemVer::parse(VERSION))
+        .unwrap_or(SemVer { major: 0, minor: 0, patch: 0, pre: Vec::new() })
+}
+
+/// Is `candidate` (a tag such as `v0.1.13-rc.3`) strictly newer than what is installed?  Unparseable tags are never
+/// offered: without a comparison they could just as well be a downgrade.
+pub fn is_newer_than_installed(candidate: &str) -> bool {
+    SemVer::parse(candidate).map_or(false, |candidate| candidate > installed_release())
+}
+
+/// Is `candidate` newer than `installed`?  Both are tags or versions.  Used by the client update channel.
+pub fn is_newer_release_than(candidate: &str, installed: &str) -> Option<bool> {
+    Some(SemVer::parse(candidate)? > SemVer::parse(installed)?)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VersionInfo {
     pub version: String,
+    /// Exact installed release tag (`v0.1.13-rc.3`); `version` is only the Cargo base version.
+    #[serde(default)]
+    pub release_tag: String,
     pub pkg_name: String,
     pub build_time: String,
     pub git_commit: String,
@@ -255,6 +374,7 @@ pub fn collect_version_info() -> VersionInfo {
 
     VersionInfo {
         version: VERSION.to_string(),
+        release_tag: release_tag().to_string(),
         pkg_name: PKG_NAME.to_string(),
         build_time: BUILD_TIME.to_string(),
         git_commit: GIT_COMMIT.to_string(),
@@ -307,6 +427,76 @@ pub fn configured_service() -> (String, &'static str) {
     ("screentra-cast-server.service".to_string(), "system")
 }
 
+/// Exit status the server uses to ask systemd for a restart after an in-app update (EX_TEMPFAIL).  The shipped
+/// unit lists it in `RestartForceExitStatus=`/`SuccessExitStatus=`; units written by older installers
+/// (`Restart=on-failure`) restart on any non-zero exit, so they honor it too.
+pub const RESTART_EXIT_CODE: i32 = 75;
+/// Delay before the process exits, so the HTTP response that reports the successful update is flushed first.
+const RESTART_EXIT_DELAY: Duration = Duration::from_millis(2500);
+
+/// How the server gets restarted after an update or rollback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartPlan {
+    /// A user service: `systemctl --user restart` needs no privileges.
+    UserSystemctl,
+    /// A system service whose hardened unit (NoNewPrivileges=yes) cannot run `sudo systemctl restart`: exit with
+    /// `RESTART_EXIT_CODE` after the response and let systemd's `Restart=` bring the new binary up.
+    SupervisorExit,
+    /// Not supervised (dev run, or a unit with no restart policy): the legacy `sudo -n systemctl restart`.
+    SudoSystemctl,
+}
+
+/// What `systemctl show` told us about the running service.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ServiceSupervision {
+    pub main_pid: Option<u32>,
+    pub restart: String,
+    pub restart_force_exit_status: String,
+}
+
+impl ServiceSupervision {
+    /// Parse `systemctl show -p MainPID -p Restart -p RestartForceExitStatus` (`Key=value` lines).
+    pub fn parse(output: &str) -> ServiceSupervision {
+        let mut parsed = ServiceSupervision::default();
+        for line in output.lines() {
+            match line.split_once('=') {
+                Some(("MainPID", value)) => parsed.main_pid = value.trim().parse().ok(),
+                Some(("Restart", value)) => parsed.restart = value.trim().to_string(),
+                Some(("RestartForceExitStatus", value)) => parsed.restart_force_exit_status = value.trim().to_string(),
+                _ => {}
+            }
+        }
+        parsed
+    }
+
+    /// systemd restarts this process after exit status 75: `Restart=` covers any non-zero exit, or 75 is forced.
+    pub fn restarts_on_exit_code(&self) -> bool {
+        matches!(self.restart.as_str(), "on-failure" | "always")
+            || self.restart_force_exit_status.split_whitespace().any(|status| status == "75" || status == "EX_TEMPFAIL")
+    }
+}
+
+/// Pick the restart method.  `supervision` is None when systemd could not be asked.  The exit is only used when
+/// systemd confirms that *this* process is the unit's main process and that it will restart it; otherwise exiting
+/// would simply take a dev or manually started server down.
+pub fn choose_restart_plan(kind: &str, supervision: Option<&ServiceSupervision>, own_pid: u32) -> RestartPlan {
+    if kind == "user" {
+        return RestartPlan::UserSystemctl;
+    }
+    match supervision {
+        Some(info) if info.main_pid == Some(own_pid) && info.restarts_on_exit_code() => RestartPlan::SupervisorExit,
+        _ => RestartPlan::SudoSystemctl,
+    }
+}
+
+fn query_supervision(service: &str) -> Option<ServiceSupervision> {
+    let mut command = Command::new("systemctl");
+    command
+        .args(["show", "-p", "MainPID", "-p", "Restart", "-p", "RestartForceExitStatus", service]);
+    let (status, stdout) = bounded_command_stdout(command, 16 * 1024).ok()?;
+    status.success().then(|| ServiceSupervision::parse(&String::from_utf8_lossy(&stdout)))
+}
+
 pub fn restart_configured_service() -> Result<(), String> {
     // Unit tests must never restart a real service (see backup_api::systemctl_action).
     #[cfg(test)]
@@ -314,28 +504,47 @@ pub fn restart_configured_service() -> Result<(), String> {
         return Err("restart skipped in unit tests".to_string());
     }
     #[cfg(not(test))]
-    restart_configured_service_real()
+    {
+        let (service, kind) = configured_service();
+        restart_service(&service, kind)
+    }
 }
 
+/// Restart `service`.  Returns once the restart is under way: for `SupervisorExit` that means "scheduled", the
+/// process leaves a moment later so the caller can still answer its HTTP request.
 #[cfg(not(test))]
-fn restart_configured_service_real() -> Result<(), String> {
-    let (service, kind) = configured_service();
-    let mut command = if kind == "user" {
-        let mut command = Command::new("systemctl");
-        command.arg("--user");
-        command
-    } else {
-        let mut command = Command::new("sudo");
-        command.arg("-n").arg("systemctl");
-        command
-    };
-    command.arg("restart").arg(&service);
-    let status = bounded_command_status(command, Duration::from_secs(30))
-        .map_err(|error| format!("restart {service}: {error}"))?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!("restart {service} exited with {:?}", status.code()))
+pub fn restart_service(service: &str, kind: &str) -> Result<(), String> {
+    let supervision = if kind == "user" { None } else { query_supervision(service) };
+    match choose_restart_plan(kind, supervision.as_ref(), std::process::id()) {
+        RestartPlan::SupervisorExit => {
+            log::warn!(
+                "restarting {service} by exiting with status {RESTART_EXIT_CODE}; systemd (Restart=) starts the new binary"
+            );
+            std::thread::spawn(|| {
+                std::thread::sleep(RESTART_EXIT_DELAY);
+                std::process::exit(RESTART_EXIT_CODE);
+            });
+            Ok(())
+        }
+        plan => {
+            let mut command = if plan == RestartPlan::UserSystemctl {
+                let mut command = Command::new("systemctl");
+                command.arg("--user");
+                command
+            } else {
+                let mut command = Command::new("sudo");
+                command.arg("-n").arg("systemctl");
+                command
+            };
+            command.arg("restart").arg(service);
+            let status = bounded_command_status(command, Duration::from_secs(30))
+                .map_err(|error| format!("restart {service}: {error}"))?;
+            if status.success() {
+                Ok(())
+            } else {
+                Err(format!("restart {service} exited with {:?}", status.code()))
+            }
+        }
     }
 }
 
@@ -604,6 +813,10 @@ pub struct UpdateManifest {
     pub pkg_name: String,
     pub build_time: String,
     pub git_commit: String,
+    /// 0.1.13-rc.3: the exact release tag this bundle was built for (e.g. `v0.1.13-rc.3`); covered by the manifest
+    /// signature.  Absent in older bundles, which only carry the bare Cargo `version`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub release_tag: String,
     pub source_binary_path: String,
     pub source_install_dir: String,
 
@@ -1090,6 +1303,7 @@ pub fn export_update_bundle(dest: &Path) -> Result<UpdateManifest, String> {
         pkg_name: PKG_NAME.to_string(),
         build_time: BUILD_TIME.to_string(),
         git_commit: GIT_COMMIT.to_string(),
+        release_tag: release_tag().to_string(),
         source_binary_path: exe.to_string_lossy().to_string(),
         source_install_dir: install_dir.clone(),
         binary_sha256,
@@ -2372,6 +2586,7 @@ mod update_swap_tests {
             pkg_name: "screentra-cast".into(),
             build_time: String::new(),
             git_commit: String::new(),
+            release_tag: String::new(),
             source_binary_path: String::new(),
             source_install_dir: String::new(),
             binary_sha256: String::new(),
@@ -2541,6 +2756,7 @@ mod update_swap_tests {
             pkg_name: "signage".to_string(),
             build_time: chrono::Utc::now().to_rfc3339(),
             git_commit: "abc1234".to_string(),
+            release_tag: String::new(),
             source_binary_path: "/tmp/x".to_string(),
             source_install_dir: "/tmp/y".to_string(),
             binary_sha256: "deadbeef".to_string(),
@@ -2569,4 +2785,51 @@ mod update_swap_tests {
         assert!(read_last_update_failed(&install_str).is_none());
         let _ = fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn semver_precedence_includes_the_prerelease_part() {
+        let v = |s: &str| SemVer::parse(s).unwrap();
+        assert!(v("0.1.13-rc.2") < v("0.1.13-rc.3"));
+        assert!(v("v0.1.13-rc.3") < v("0.1.13"));
+        assert!(v("0.1.13-rc.9") < v("0.1.13-rc.10"), "numeric identifiers compare as numbers");
+        assert!(v("0.1.13-rc.3") < v("0.1.13-rc.3.1"), "a shorter prefix is lower");
+        assert!(v("0.1.13-alpha") < v("0.1.13-rc.1"));
+        assert!(v("0.1.13-1") < v("0.1.13-rc"), "numeric identifiers rank below text");
+        assert!(v("0.1.12") < v("0.1.13-rc.1"));
+        assert!(v("0.1.13") < v("0.2.0-rc.1"));
+        assert_eq!(v("0.1.13-rc.3+build.5"), v("0.1.13-rc.3"));
+        assert!(SemVer::parse("0.1").is_none() && SemVer::parse("0.1.x").is_none() && SemVer::parse("1.2.3.4").is_none());
+        assert!(SemVer::parse("1.2.3-").is_none() && SemVer::parse("1.2.3-a..b").is_none());
+        assert_eq!(is_newer_release_than("v0.1.13-rc.3", "0.1.13-rc.2"), Some(true));
+        assert_eq!(is_newer_release_than("v0.1.13-rc.2", "0.1.13"), Some(false));
+        assert_eq!(is_newer_release_than("nightly", "0.1.13"), None);
+    }
+
+    #[test]
+    fn release_tag_file_matches_the_cargo_version() {
+        let tag = SemVer::parse(release_tag()).expect("release-tag.txt must hold a semver tag such as v0.1.13-rc.3");
+        let cargo = SemVer::parse(VERSION).unwrap();
+        assert_eq!((tag.major, tag.minor, tag.patch), (cargo.major, cargo.minor, cargo.patch));
+        assert!(release_tag().starts_with('v'));
+        assert_eq!(installed_release(), tag);
+    }
+
+    #[test]
+    fn restart_uses_the_exit_path_only_when_systemd_confirms_it() {
+        let supervised = ServiceSupervision::parse("MainPID=4242\nRestart=on-failure\nRestartForceExitStatus=\n");
+        assert_eq!(supervised.main_pid, Some(4242));
+        assert!(supervised.restarts_on_exit_code());
+        // The unit shipped by older installers (Restart=on-failure) and the new one (forced status 75) both qualify.
+        assert_eq!(choose_restart_plan("system", Some(&supervised), 4242), RestartPlan::SupervisorExit);
+        let forced = ServiceSupervision::parse("MainPID=7\nRestart=no\nRestartForceExitStatus=75\n");
+        assert_eq!(choose_restart_plan("system", Some(&forced), 7), RestartPlan::SupervisorExit);
+        // A different main pid (a dev run beside the unit), no restart policy, or no systemd answer: never exit.
+        assert_eq!(choose_restart_plan("system", Some(&supervised), 1), RestartPlan::SudoSystemctl);
+        let unrestarted = ServiceSupervision::parse("MainPID=7\nRestart=no\nRestartForceExitStatus=\n");
+        assert_eq!(choose_restart_plan("system", Some(&unrestarted), 7), RestartPlan::SudoSystemctl);
+        assert_eq!(choose_restart_plan("system", None, 7), RestartPlan::SudoSystemctl);
+        assert_eq!(choose_restart_plan("user", None, 7), RestartPlan::UserSystemctl);
+        assert_eq!(RESTART_EXIT_CODE, 75);
+    }
+
 }

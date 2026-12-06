@@ -36,6 +36,14 @@ RELEASE_VERSION_TOKEN = "__SCREENTRA_RELEASE_VERSION__"
 
 
 def release_version() -> str:
+    """The release the client is stamped with: the tag in release-tag.txt without its `v` (0.1.13-rc.3), so an RC
+    bump needs no Cargo change.  Falls back to the Cargo package version when the tag file is absent."""
+    tag_file = PLAYER_ROOT.parent / "release-tag.txt"
+    if tag_file.is_file():
+        tag = read_bounded_text(tag_file, 256).strip()
+        if not re.fullmatch(r"v?\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?", tag):
+            raise ValueError(f"release-tag.txt does not hold a version tag: {tag!r}")
+        return tag[1:] if tag.startswith("v") else tag
     cargo_toml = PLAYER_ROOT.parent / "Cargo.toml"
     text = read_bounded_text(cargo_toml, MAX_SOURCE_FILE_BYTES)
     match = re.search(r"(?ms)^\[package\]\s.*?^version\s*=\s*\"([^\"]+)\"", text)

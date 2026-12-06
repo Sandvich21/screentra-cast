@@ -42,6 +42,40 @@ async function readAppJsonBounded(response, maximumBytes = MAX_APP_RESPONSE_BYTE
     return JSON.parse(await readAppTextBounded(response, maximumBytes));
 }
 
+
+// After the server accepted an update or rollback it exits and systemd starts the new binary a few seconds later.
+// Poll /api/version until the new process answers, instead of reloading blindly into a connection error.
+async function waitForServerRestart(setStatus, opts = {}) {
+    const timeoutMs = opts.timeoutMs || 180000;
+    const expectedTag = opts.expectedTag || '';
+    const expectedCommit = opts.expectedCommit && opts.expectedCommit !== 'unknown' ? opts.expectedCommit : '';
+    const started = Date.now();
+    let sawDown = false;
+    let before = null;
+    try { before = await API.getVersion(); } catch (e) { sawDown = true; }
+    const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+    while (Date.now() - started < timeoutMs) {
+        await sleep(1500);
+        let running = null;
+        try { running = await API.getVersion(); } catch (e) { running = null; }
+        if (!running) {
+            sawDown = true;
+            setStatus('Server is restarting… reconnecting (' + Math.round((Date.now() - started) / 1000) + 's)');
+            continue;
+        }
+        const tag = running.release_tag || '';
+        const commit = running.git_commit || '';
+        const changed = (expectedTag && tag === expectedTag) || (expectedCommit && commit === expectedCommit);
+        const restarted = before && typeof running.uptime_seconds === 'number' && typeof before.uptime_seconds === 'number'
+            && running.uptime_seconds < before.uptime_seconds;
+        if (sawDown || restarted || (changed && (!before || tag !== before.release_tag || commit !== before.git_commit))) {
+            return { ok: true, running };
+        }
+        setStatus('Update applied. Waiting for the server to restart…');
+    }
+    return { ok: false };
+}
+
 (function bootstrapAuth(){
     let pendingReauth = null;
     let reauthOriginalText = null;
@@ -1725,7 +1759,7 @@ const App = {
         try {
             const v = await API.getVersion();
             const set = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = val; };
-            set('vi-version', v.version || '—');
+            set('vi-version', v.release_tag ? v.release_tag.replace(/^v/, '') : (v.version || '—'));
             set('vi-build-time', v.build_time || '—');
             set('vi-git-commit', v.git_commit || '—');
             // Format uptime
@@ -1756,7 +1790,7 @@ const App = {
             const state = u.state || 'unknown';
             if (githubDetails) {
                 const lines = [
-                    `Current: ${u.current_version || 'unknown'}${u.current_commit && u.current_commit !== 'unknown' ? ' (' + u.current_commit + ')' : ''}`,
+                    `Current: ${(u.current_tag ? u.current_tag.replace(/^v/, '') : u.current_version) || 'unknown'}${u.current_commit && u.current_commit !== 'unknown' ? ' (' + u.current_commit + ')' : ''}`,
                     `Latest ${u.release_channel === 'rc' ? 'RC / pre-release' : 'stable'}: ${latest}`,
                     u.latest_name ? `Release: ${u.latest_name}` : '',
                     u.asset_name ? `Artifact: ${u.asset_name}` : '',
@@ -1795,9 +1829,17 @@ const App = {
                 try {
                     const result = await API.applyGithubUpdate();
                     const commit = result.manifest && result.manifest.git_commit ? result.manifest.git_commit : 'unknown';
+                    const expectedTag = result.manifest && result.manifest.release_tag ? result.manifest.release_tag : '';
                     try { localStorage.setItem('ripley-pending-update-commit', commit); } catch (e) {}
-                    if (githubStatus) githubStatus.textContent = '✓ Update applied. Service restarting…';
-                    setTimeout(() => window.location.reload(), 4000);
+                    const say = (text) => { if (githubStatus) githubStatus.textContent = text; };
+                    say('✓ Update applied. The server is restarting…');
+                    const back = await waitForServerRestart(say, { expectedTag, expectedCommit: commit });
+                    if (back.ok) {
+                        say('✓ Server is back on ' + (back.running.release_tag || back.running.version) + '. Reloading…');
+                        setTimeout(() => window.location.reload(), 800);
+                    } else {
+                        say('Update applied, but the server has not answered yet. Reload this page in a minute.');
+                    }
                 } catch (e) {
                     if (githubStatus) githubStatus.textContent = '✕ ' + e.message;
                     await loadGithubUpdate();
@@ -1812,8 +1854,15 @@ const App = {
                 if (githubStatus) githubStatus.textContent = 'Restoring the previous version…';
                 try {
                     await API.rollbackGithubUpdate();
-                    if (githubStatus) githubStatus.textContent = '✓ Previous version restored. Service restarting…';
-                    setTimeout(() => window.location.reload(), 4000);
+                    const say = (text) => { if (githubStatus) githubStatus.textContent = text; };
+                    say('✓ Previous version restored. The server is restarting…');
+                    const back = await waitForServerRestart(say, {});
+                    if (back.ok) {
+                        say('✓ Server is back on ' + (back.running.release_tag || back.running.version) + '. Reloading…');
+                        setTimeout(() => window.location.reload(), 800);
+                    } else {
+                        say('Previous version restored, but the server has not answered yet. Reload this page in a minute.');
+                    }
                 } catch (e) {
                     if (githubStatus) githubStatus.textContent = '✕ ' + e.message;
                     await loadGithubUpdate();

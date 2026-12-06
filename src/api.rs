@@ -5279,6 +5279,7 @@ async fn get_version() -> Result<AxumJson<crate::version::VersionInfo>, (StatusC
 
     Ok(AxumJson(VersionInfo {
         version: VERSION.to_string(),
+        release_tag: crate::version::release_tag().to_string(),
         pkg_name: PKG_NAME.to_string(),
         build_time: BUILD_TIME.to_string(),
         git_commit: GIT_COMMIT.to_string(),
@@ -7111,6 +7112,9 @@ async fn get_client_update_check(
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     require_client_command_token(&repository, &id, &headers).await?;
     let current = query.current_sha256.as_deref().unwrap_or("");
+    let client_version = query.current_version.as_deref().filter(|value| {
+        value.len() <= 64 && value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+' | b'_'))
+    });
     if !current.is_empty()
         && (current.len() != 64
             || !current
@@ -7147,8 +7151,9 @@ async fn get_client_update_check(
     let digest = format!("{:x}", hasher.finalize());
     Ok(AxumJson(serde_json::json!({
         "client_id": id,
-        "update_required": current != digest,
+        "update_required": client_update_required(current, &digest, client_version, crate::version::release_tag()),
         "version": crate::version::VERSION,
+        "release_tag": crate::version::release_tag(),
         "sha256": digest,
         "artifact_url": "/install/player-client.sh",
         "signature_url": "/install/player-client.sh.sig",
@@ -7255,6 +7260,21 @@ pub(crate) struct CommandRecord {
 #[derive(Debug, Deserialize)]
 struct ClientUpdateCheckQuery {
     current_sha256: Option<String>,
+    /// The client's installed release (`0.1.13-rc.3`), sent by 0.1.13-rc.3+ updaters.
+    current_version: Option<String>,
+}
+
+/// Does a client need the installer this server serves?  The digest is the exact test (any difference means a
+/// different build), but a client that already runs a *newer* release than the server's must not be walked back
+/// by a server that is behind it; the comparison is full SemVer, so `0.1.13-rc.2 < 0.1.13-rc.3 < 0.1.13`.
+fn client_update_required(current_sha256: &str, served_sha256: &str, client_version: Option<&str>, server_release: &str) -> bool {
+    if current_sha256 == served_sha256 {
+        return false;
+    }
+    !matches!(
+        client_version.and_then(|client| crate::version::is_newer_release_than(client, server_release)),
+        Some(true)
+    )
 }
 
 const CLIENT_COMMAND_TTL_SECS: i64 = 180;
@@ -9867,6 +9887,21 @@ mod characterization;
 mod tests {
     use super::*;
     use crate::models::{Widget, WidgetType};
+
+    #[test]
+    fn client_update_check_compares_full_semver_and_never_downgrades() {
+        let (old, new) = ("a".repeat(64), "b".repeat(64));
+        // Same digest: current.  Different digest: update, unless the client is already newer than the server.
+        assert!(!client_update_required(&new, &new, None, "v0.1.13-rc.3"));
+        assert!(client_update_required(&old, &new, None, "v0.1.13-rc.3"));
+        assert!(client_update_required(&old, &new, Some("0.1.13-rc.2"), "v0.1.13-rc.3"));
+        assert!(client_update_required(&old, &new, Some("0.1.13-rc.3"), "v0.1.13-rc.3"));
+        assert!(!client_update_required(&old, &new, Some("0.1.13"), "v0.1.13-rc.3"), "final outranks its rc");
+        assert!(!client_update_required(&old, &new, Some("0.1.14-rc.1"), "v0.1.13-rc.3"));
+        assert!(client_update_required(&old, &new, Some("garbage"), "v0.1.13-rc.3"));
+        assert!(client_update_required("", &new, None, "v0.1.13-rc.3"));
+    }
+
 
     #[test]
     fn public_calendar_proxy_resolves_only_a_calendar_widget_source() {

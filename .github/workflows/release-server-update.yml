@@ -16,6 +16,18 @@ jobs:
         with:
           ref: ${{ github.event.release.tag_name }}
 
+      - name: Require release-tag.txt to name this release
+        env:
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          # The binary and the player installer are stamped from release-tag.txt, and the in-app update check
+          # compares it with the published tag; a stale file would make a fresh release look outdated forever.
+          test "$(tr -d '[:space:]' < release-tag.txt)" = "$RELEASE_TAG" || {
+            echo "release-tag.txt ($(cat release-tag.txt)) does not match the release tag $RELEASE_TAG" >&2
+            exit 1
+          }
+
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 

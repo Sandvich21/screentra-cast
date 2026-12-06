@@ -12,8 +12,8 @@ updates.
 ## Current status
 
 - **Latest stable release:** [`v0.1.8`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.8)
-- **Current release candidate:** [`v0.1.13-rc.2`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.13-rc.2)
-  (prerelease; supersedes `v0.1.13-rc.1`; see [0.1.13 changes](#0113-release-candidate) below). The server
+- **Current release candidate:** [`v0.1.13-rc.3`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.13-rc.3)
+  (prerelease; supersedes `v0.1.13-rc.2`; see [0.1.13 changes](#0113-release-candidate) below). The server
   updater ignores prereleases, so installed servers stay on the stable channel.
 - **Nightly:** [`nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly),
   rebuilt from `main`; untested, not for production
@@ -28,6 +28,8 @@ updates.
 and a player installer for Ubuntu 26.04 (notes: [`docs/release-notes/2026-12-05-0.1.13.md`](docs/release-notes/2026-12-05-0.1.13.md)).
 `v0.1.13-rc.2` adds the layout editor work, data tables for interactive forms with offline form submission, and
 kiosk/touch/logging fixes (notes: [`docs/release-notes/2026-12-06-0.1.13-rc.2.md`](docs/release-notes/2026-12-06-0.1.13-rc.2.md)).
+`v0.1.13-rc.3` fixes the in-app server update (it restarts itself, and the RC channel compares full SemVer) (notes:
+[`docs/release-notes/2026-12-06-0.1.13-rc.3.md`](docs/release-notes/2026-12-06-0.1.13-rc.3.md)).
 The 0.1.12 description below still applies.
 
 ## 0.1.12 (release candidate, superseded by 0.1.13-rc.1)
@@ -415,7 +417,7 @@ media through a separate backed-up migration procedure.
 ## Project status
 
 `main` carries the 0.1.10 line; the add-on revamp is on
-`release/0.1.13-rc` as release candidates `v0.1.13-rc.1` and `v0.1.13-rc.2` (`release/0.1.12-rc` carried `v0.1.12-rc.1`). The latest stable
+`release/0.1.13-rc` as release candidates `v0.1.13-rc.1`, `v0.1.13-rc.2` and `v0.1.13-rc.3` (`release/0.1.12-rc` carried `v0.1.12-rc.1`). The latest stable
 server release is `v0.1.8`. Debian 13 amd64 is the validated platform; Ubuntu
 Server amd64 and the appliance ISO need independent validation before
 production rollout. Security reports: see [`SECURITY.md`](SECURITY.md).
