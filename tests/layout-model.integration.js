@@ -64,4 +64,9 @@ assert.throws(() => M.prepareImport([], []), Error);
 assert.throws(() => M.prepareImport(Array.from({ length: 51 }, () => ({ widgets: [] })), []), Error);
 assert.throws(() => M.prepareImport({ widgets: [{ id: 'missing-type' }] }, []), Error);
 
+// Widget ids are global on the server: imports never reuse the file's ids.
+const fresh = M.prepareImport({ widgets: [{ id: 'keep-me', type: 'text' }] }, []);
+assert.notStrictEqual(fresh[0].widgets[0].id, 'keep-me');
+assert.ok(/^w-/.test(fresh[0].widgets[0].id));
+
 console.log('layout-model: ok');

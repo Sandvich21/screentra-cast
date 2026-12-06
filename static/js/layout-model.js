@@ -73,7 +73,7 @@
 
   /**
    * Turn imported JSON (one exported layout, `{layouts:[…]}` from Export All, or an array) into new-layout payloads:
-   * no id (the server assigns one), no folder or timestamps, unique names, unique widget ids, normalized widgets.
+   * no id (the server assigns one), no folder or timestamps, unique names, fresh widget ids, normalized widgets.
    * Throws an Error with a readable message when the file is not a layout export.
    */
   function prepareImport(data, existingNames) {
@@ -96,8 +96,9 @@
           throw new Error(`Widget ${wi + 1} of "${baseName}" has no type.`);
         }
         const copy = JSON.parse(JSON.stringify(w));
-        let id = typeof copy.id === 'string' && copy.id.trim() && copy.id.length <= 128 ? copy.id : `w-${Date.now().toString(36)}-${wi}`;
-        while (ids.has(id)) id = `${id}-${wi}`;
+        // Widget ids are unique across all layouts on the server, so an imported copy always gets fresh ids.
+        let id;
+        do { id = `w-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}-${wi}`; } while (ids.has(id));
         ids.add(id);
         copy.id = id;
         for (const k of ['x', 'y', 'w', 'h', 'z']) copy[k] = Number.isFinite(Number(copy[k])) ? Number(copy[k]) : (k === 'w' || k === 'h' ? 20 : 0);
