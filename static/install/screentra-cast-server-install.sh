@@ -42,7 +42,7 @@ UPDATE_PUBKEY_DIR="/etc/screentra-cast"
 UPDATE_PUBKEY_FILE="$UPDATE_PUBKEY_DIR/server-update-signing.pub"
 # Pinned server-update signing key (same as static/install/screentra-cast-server-update.pub in the release).
 PINNED_SERVER_UPDATE_PUBKEY='-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAf4pFFDLp5PBXPYsd2Fyk1KsqfErA/iH7Ru3rxIZeeig=
+MCowBQYDK2VwAyEA7jmRx4qkRZz/wtAx7w7/ObCEf513ihzAqFxz1Pv4vBU=
 -----END PUBLIC KEY-----'
 
 log() { printf '[screentra-cast-installer] %s\n' "$*"; }
