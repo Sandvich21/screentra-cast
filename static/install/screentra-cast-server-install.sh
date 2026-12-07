@@ -433,10 +433,41 @@ if [ ! -f "$SHARE_HELPER_SOURCE" ]; then
     exit 1
 fi
 install -o root -g root -m 0755 "$SHARE_HELPER_SOURCE" /usr/local/libexec/screentra-cast-share-helper
-printf '%s\n' 'board ALL=(root) NOPASSWD: /usr/local/libexec/screentra-cast-share-helper' > /etc/sudoers.d/screentra-cast-share-helper
-chmod 0440 /etc/sudoers.d/screentra-cast-share-helper
-visudo -cf /etc/sudoers.d/screentra-cast-share-helper >/dev/null
-log "Dashboard SMB/NFS helper installed with a narrowly scoped sudo rule."
+# The server unit runs with NoNewPrivileges=yes, so it cannot use sudo. It reaches the root helper
+# through a socket that only root and the service group can open; systemd starts one helper per
+# connection with the request on stdin and the JSON answer on stdout.
+cat > /etc/systemd/system/screentra-cast-share-helper.socket <<SOCKET
+[Unit]
+Description=Screentra Cast backup share helper socket
+
+[Socket]
+ListenStream=/run/screentra-cast-share-helper.sock
+SocketUser=root
+SocketGroup=$BOARD_USER
+SocketMode=0660
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target
+SOCKET
+cat > /etc/systemd/system/screentra-cast-share-helper@.service <<'HELPER'
+[Unit]
+Description=Screentra Cast backup share helper (SMB/NFS mount)
+
+[Service]
+ExecStart=/usr/local/libexec/screentra-cast-share-helper
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+User=root
+RuntimeMaxSec=150
+HELPER
+# The sudo rule used before 0.1.14 never worked under NoNewPrivileges; remove it.
+rm -f /etc/sudoers.d/screentra-cast-share-helper
+systemctl daemon-reload
+systemctl enable --now screentra-cast-share-helper.socket
+log "Dashboard SMB/NFS helper installed behind a root-owned socket."
 
 if [ "$FRESH_INSTALL" = "true" ]; then
     provision_local_tls
@@ -470,7 +501,7 @@ if [ "$FRESH_INSTALL" = "true" ]; then
     env_lines[SIGNAGE_REPOSITORY_BACKEND]="postgres"
     env_lines[SIGNAGE_DATABASE_URL]="host=/var/run/postgresql dbname=$POSTGRES_DB user=$BOARD_USER"
 elif [ "${env_lines[SIGNAGE_REPOSITORY_BACKEND]:-}" != "postgres" ]; then
-    log "FATAL: Existing installation is not PostgreSQL-backed. Refusing to silently abandon its SQLite database. Migrate it first, then rerun the installer."
+    log "FATAL: Existing installation is not PostgreSQL-backed (SIGNAGE_REPOSITORY_BACKEND is not 'postgres'). This server version has no SQLite support. Migrate the old SQLite database with tools/migrate_sqlite_to_postgres.py first, then rerun the installer."
     exit 1
 elif [ -z "${env_lines[SIGNAGE_DATABASE_URL]:-}" ]; then
     log "FATAL: Existing PostgreSQL installation is missing SIGNAGE_DATABASE_URL."

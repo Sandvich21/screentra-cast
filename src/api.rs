@@ -1,11 +1,11 @@
 use crate::backup_api;
 use crate::addons::{AddonError, AddonManifest, AddonRecord, AddonWidgetRegistration, ClientAddonStatusReport};
-use crate::db::{ClientDisplayRegistration, ClientRegistration, Database};
+use crate::records::{ClientDisplayRegistration, ClientRegistration};
 use crate::display::detect_displays;
 use crate::models::{
-    AddLayoutSetEntry, CreateLayoutSet, CreateLayoutSetItem, DisplayAssignment, DisplayInfo, DisplayMode, DisplayState,
+    CreateLayoutSet, CreateLayoutSetItem, DisplayAssignment, DisplayInfo, DisplayMode, DisplayState,
     Layout, LayoutFolder, LayoutSetEntry, LayoutSetSummary, LayoutSetWithItems, SystemStatus, TemplateMeta,
-    UpdateLayoutSet, UpdateLayoutSetEntry, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType,
+    UpdateLayoutSet, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType,
 };
 use crate::schedule::ScheduleEntry;
 use crate::system::get_system_status;
@@ -19,7 +19,7 @@ use axum::{
 };
 use chrono::Utc;
 use futures_util::StreamExt;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use std::collections::HashMap;
@@ -37,7 +37,6 @@ use uuid::Uuid;
 
 
 
-pub type AppState = Arc<Database>;
 
 fn internal_server_error() -> (StatusCode, String) {
     (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
@@ -45,13 +44,11 @@ fn internal_server_error() -> (StatusCode, String) {
 
 #[derive(Clone)]
 pub(crate) enum ClientRepository {
-    Sqlite(Arc<Database>),
     Postgres(Arc<crate::postgres::PostgresStore>),
 }
 
 #[derive(Clone)]
 pub(crate) enum AddonStorageRepository {
-    Sqlite(Arc<Database>),
     Postgres(Arc<crate::postgres::PostgresStore>),
 }
 
@@ -64,7 +61,6 @@ impl AddonStorageRepository {
         updated_at: &str,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.set_addon_storage(addon_id, storage_key, value_json, updated_at),
             Self::Postgres(store) => store
                 .set_addon_storage(addon_id, storage_key, value_json, updated_at)
                 .await,
@@ -73,23 +69,18 @@ impl AddonStorageRepository {
 
     async fn get(&self, addon_id: &str, storage_key: &str) -> Result<Option<String>, String> {
         match self {
-            Self::Sqlite(db) => db.get_addon_storage(addon_id, storage_key),
             Self::Postgres(store) => store.get_addon_storage(addon_id, storage_key).await,
         }
     }
 
     async fn delete(&self, addon_id: &str, storage_key: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.delete_addon_storage(addon_id, storage_key),
             Self::Postgres(store) => store.delete_addon_storage(addon_id, storage_key).await,
         }
     }
 
     async fn delete_namespace(&self, addon_id: &str) -> Result<u64, String> {
         match self {
-            Self::Sqlite(db) => db
-                .delete_addon_storage_namespace(addon_id)
-                .map(|count| count as u64),
             Self::Postgres(store) => store.delete_addon_storage_namespace(addon_id).await,
         }
     }
@@ -98,22 +89,25 @@ impl AddonStorageRepository {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RepositoryBackend {
     Postgres,
-    Sqlite,
 }
 
+/// PostgreSQL is the only backend. `SIGNAGE_REPOSITORY_BACKEND` may be left unset or set to
+/// `postgres`; the SQLite backend was removed after 0.1.13, so `sqlite` is refused with a pointer
+/// to the migration tool instead of silently starting on an empty database.
 pub(crate) fn repository_backend_from_value(
     value: Option<&str>,
 ) -> Result<RepositoryBackend, String> {
-    match value {
-        Some("postgres") => Ok(RepositoryBackend::Postgres),
-        Some("sqlite") => Ok(RepositoryBackend::Sqlite),
-        Some(value) => Err(format!(
-            "SIGNAGE_REPOSITORY_BACKEND must be exactly 'postgres' or 'sqlite'; got '{value}'"
-        )),
-        None => Err(
-            "SIGNAGE_REPOSITORY_BACKEND must be set explicitly; use 'postgres' for production or 'sqlite' for development/test only"
+    match value.map(str::trim) {
+        None | Some("") | Some("postgres") => Ok(RepositoryBackend::Postgres),
+        Some("sqlite") => Err(
+            "SIGNAGE_REPOSITORY_BACKEND=sqlite is no longer supported: Screentra Cast runs on PostgreSQL only. \
+             Migrate the SQLite database with tools/migrate_sqlite_to_postgres.py, then set \
+             SIGNAGE_REPOSITORY_BACKEND=postgres and SIGNAGE_DATABASE_URL."
                 .to_string(),
         ),
+        Some(value) => Err(format!(
+            "SIGNAGE_REPOSITORY_BACKEND must be 'postgres' (or unset); got '{value}'"
+        )),
     }
 }
 
@@ -124,7 +118,6 @@ pub(crate) fn configured_repository_backend() -> Result<RepositoryBackend, Strin
 
 #[derive(Clone)]
 pub struct RuntimeState {
-    legacy_db: Option<AppState>,
     client_repository: ClientRepository,
     addon_storage_repository: AddonStorageRepository,
     auth_repository: crate::auth::AuthRepository,
@@ -133,24 +126,21 @@ pub struct RuntimeState {
 }
 
 impl RuntimeState {
-    pub async fn from_env(db: Option<AppState>) -> Result<Self, String> {
-        match configured_repository_backend()? {
-            RepositoryBackend::Postgres => {
-                crate::postgres::apply_initial_schema().await?;
-                let store = Arc::new(crate::postgres::PostgresStore::connect().await?);
-                Ok(Self {
-                    legacy_db: None,
-                    client_repository: ClientRepository::Postgres(store.clone()),
-                    addon_storage_repository: AddonStorageRepository::Postgres(store.clone()),
-                    auth_repository: crate::auth::AuthRepository::Postgres(store.clone()),
-                    backup_repository: backup_api::BackupMetadataRepository::Postgres(store),
-                    metrics: crate::observability::Metrics::new(),
-                })
-            }
-            RepositoryBackend::Sqlite => {
-                let db = db.ok_or_else(|| "SQLite state is required when PostgreSQL is disabled".to_string())?;
-                Ok(Self::sqlite(db))
-            }
+    pub async fn from_env() -> Result<Self, String> {
+        configured_repository_backend()?;
+        crate::postgres::apply_initial_schema().await?;
+        let store = Arc::new(crate::postgres::PostgresStore::connect().await?);
+        Ok(Self::postgres(store))
+    }
+
+    /// Every repository on one PostgreSQL store.
+    pub(crate) fn postgres(store: Arc<crate::postgres::PostgresStore>) -> Self {
+        Self {
+            client_repository: ClientRepository::Postgres(store.clone()),
+            addon_storage_repository: AddonStorageRepository::Postgres(store.clone()),
+            auth_repository: crate::auth::AuthRepository::Postgres(store.clone()),
+            backup_repository: backup_api::BackupMetadataRepository::Postgres(store),
+            metrics: crate::observability::Metrics::new(),
         }
     }
 
@@ -160,19 +150,6 @@ impl RuntimeState {
 
     pub(crate) fn auth_repository(&self) -> crate::auth::AuthRepository {
         self.auth_repository.clone()
-    }
-
-    pub fn sqlite(db: AppState) -> Self {
-        let auth_repository = crate::auth::AuthRepository::Sqlite(db.clone());
-        let backup_repository = backup_api::BackupMetadataRepository::Sqlite(db.clone());
-        Self {
-            legacy_db: Some(db.clone()),
-            client_repository: ClientRepository::Sqlite(db.clone()),
-            addon_storage_repository: AddonStorageRepository::Sqlite(db),
-            auth_repository,
-            backup_repository,
-            metrics: crate::observability::Metrics::new(),
-        }
     }
 }
 
@@ -194,17 +171,18 @@ impl FromRef<RuntimeState> for backup_api::BackupMetadataRepository {
     }
 }
 
-type RegisteredClientRow = (
-    String, String, String, String, Option<String>, Option<i64>, Option<f32>, Option<i64>, Option<i64>,
-    Option<i64>, Option<i64>, Option<String>, Option<String>, String, i64, Option<String>, Option<String>,
-    Option<i64>, Option<i64>, Option<String>, Option<String>, i64,
-);
+type RegisteredClientRow = crate::postgres::RegisteredClientTuple;
 
 impl ClientRepository {
     async fn list_registered_clients(&self) -> Result<Vec<RegisteredClientRow>, String> {
         match self {
-            Self::Sqlite(db) => db.list_registered_clients(),
             Self::Postgres(db) => db.list_registered_clients().await,
+        }
+    }
+
+    async fn get_registered_client(&self, id: &str) -> Result<Option<RegisteredClientRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_registered_client(id).await,
         }
     }
 
@@ -214,14 +192,12 @@ impl ClientRepository {
         displays: &[ClientDisplayRegistration],
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.register_client(client, displays),
             Self::Postgres(db) => db.register_client(client, displays).await,
         }
     }
 
     async fn get_client_auth_token_hash(&self, client_id: &str) -> Result<Option<String>, String> {
         match self {
-            Self::Sqlite(db) => db.get_client_auth_token_hash(client_id),
             Self::Postgres(db) => db.get_client_auth_token_hash(client_id).await,
         }
     }
@@ -232,7 +208,6 @@ impl ClientRepository {
         display_index: i64,
     ) -> Result<Option<(Option<String>, String)>, String> {
         match self {
-            Self::Sqlite(db) => db.get_display_assignment_and_last_seen(client_id, display_index),
             Self::Postgres(db) => db
                 .get_display_assignment_and_last_seen(client_id, display_index)
                 .await
@@ -242,7 +217,6 @@ impl ClientRepository {
 
     async fn get_display_state(&self) -> Result<DisplayState, String> {
         match self {
-            Self::Sqlite(db) => db.get_display_state(),
             Self::Postgres(db) => db.get_display_state().await,
         }
     }
@@ -253,103 +227,88 @@ impl ClientRepository {
         day_of_week: i32,
     ) -> Result<Vec<ScheduleEntry>, String> {
         match self {
-            Self::Sqlite(db) => db.get_active_schedules_full(current_time, day_of_week),
             Self::Postgres(db) => db.get_active_schedules_full(current_time, day_of_week).await,
         }
     }
 
     pub(crate) async fn get_schedule_runtime_active(&self, id: &str) -> Result<Option<bool>, String> {
         match self {
-            Self::Sqlite(db) => db.get_schedule_runtime_active(id),
             Self::Postgres(db) => db.get_schedule_runtime_active(id).await,
         }
     }
 
     pub(crate) async fn set_schedule_runtime_active(&self, id: &str, active: bool) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.set_schedule_runtime_active(id, active),
             Self::Postgres(db) => db.set_schedule_runtime_active(id, active).await,
         }
     }
 
     pub(crate) async fn get_display_assignment(&self, display: &str) -> Result<Option<DisplayAssignment>, String> {
         match self {
-            Self::Sqlite(db) => db.get_display_assignment(display),
             Self::Postgres(db) => db.get_display_assignment(display).await,
         }
     }
 
     pub(crate) async fn set_display_assignment(&self, display: &str, layout_id: Option<&str>) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.set_display_assignment(display, layout_id),
             Self::Postgres(db) => db.set_display_assignment(display, layout_id).await,
         }
     }
 
     async fn delete_display_assignment(&self, display: &str) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.delete_display_assignment(display),
             Self::Postgres(db) => db.delete_display_assignment(display).await,
         }
     }
     async fn get_display_overrides(&self) -> Result<std::collections::HashMap<String, (u32, u32)>, String> {
         match self {
-            Self::Sqlite(db) => db.get_display_overrides(),
             Self::Postgres(db) => db.get_display_overrides().await,
         }
     }
 
     async fn set_display_override(&self, display: &str, width: u32, height: u32) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.set_display_override(display, width, height),
             Self::Postgres(db) => db.set_display_override(display, width, height).await,
         }
     }
 
     async fn clear_display_override(&self, display: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.clear_display_override(display),
             Self::Postgres(db) => db.clear_display_override(display).await,
         }
     }
 
     pub(crate) async fn count_stale_clients(&self, threshold_secs: i64) -> Result<i64, String> {
         match self {
-            Self::Sqlite(db) => db.count_stale_clients(threshold_secs),
             Self::Postgres(db) => db.count_stale_clients(threshold_secs).await,
         }
     }
     async fn set_client_enrolled(&self, client_id: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.set_client_enrolled(client_id),
             Self::Postgres(db) => db.set_client_enrolled(client_id).await,
         }
     }
 
     async fn get_client_virtual_flag(&self, client_id: &str) -> Result<Option<bool>, String> {
         match self {
-            Self::Sqlite(db) => db.get_client_virtual_flag(client_id),
             Self::Postgres(db) => db.get_client_virtual_flag(client_id).await,
         }
     }
 
     async fn get_client_assignment(&self, client_id: &str) -> Result<Option<String>, String> {
         match self {
-            Self::Sqlite(db) => db.get_client_assignment(client_id),
             Self::Postgres(db) => db.get_client_assignment(client_id).await,
         }
     }
 
     async fn set_client_assignment(&self, client_id: &str, layout_id: Option<&str>) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.set_client_assignment(client_id, layout_id).map(|_| true),
             Self::Postgres(db) => db.set_client_assignment(client_id, layout_id).await,
         }
     }
 
     async fn bulk_set_display_layout(&self, client_id: &str, layout_id: Option<&str>) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.bulk_set_display_layout(client_id, layout_id),
             Self::Postgres(db) => db.bulk_set_display_layout(client_id, layout_id).await,
         }
     }
@@ -360,21 +319,18 @@ impl ClientRepository {
         layout_id: Option<&str>,
     ) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.bulk_set_client_assignment(client_ids, layout_id),
             Self::Postgres(db) => db.bulk_set_client_assignment(client_ids, layout_id).await,
         }
     }
 
     async fn get_client_theme(&self, client_id: &str) -> Result<Option<String>, String> {
         match self {
-            Self::Sqlite(db) => db.get_client_theme(client_id),
             Self::Postgres(db) => db.get_client_theme(client_id).await,
         }
     }
 
     async fn set_client_theme(&self, client_id: &str, theme: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.set_client_theme(client_id, theme),
             Self::Postgres(db) => db.set_client_theme(client_id, theme).await,
         }
     }
@@ -382,44 +338,38 @@ impl ClientRepository {
     async fn list_client_admin_users(
         &self,
         client_id: &str,
-    ) -> Result<Option<(bool, Vec<crate::db::ClientAdminUser>)>, String> {
+    ) -> Result<Option<(bool, Vec<crate::records::ClientAdminUser>)>, String> {
         match self {
-            Self::Sqlite(db) => db.list_client_admin_users(client_id),
             Self::Postgres(db) => db.list_client_admin_users(client_id).await,
         }
     }
 
     async fn create_virtual_client(&self, id: &str, name: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.create_virtual_client(id, name),
             Self::Postgres(db) => db.create_virtual_client(id, name).await,
         }
     }
 
     async fn get_virtual_client(&self, id: &str) -> Result<Option<(String, bool)>, String> {
         match self {
-            Self::Sqlite(db) => db.get_virtual_client(id),
             Self::Postgres(db) => db.get_virtual_client(id).await,
         }
     }
 
     async fn is_virtual_client(&self, id: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.is_virtual_client(id),
             Self::Postgres(db) => db.is_virtual_client(id).await,
         }
     }
 
     async fn update_virtual_client_name(&self, id: &str, name: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.update_virtual_client_name(id, name),
             Self::Postgres(db) => db.update_virtual_client_name(id, name).await,
         }
     }
 
     async fn set_virtual_client_layout(&self, id: &str, layout_id: &str) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.set_virtual_client_layout(id, layout_id),
             Self::Postgres(db) => db.set_virtual_client_layout(id, layout_id).await,
         }
     }
@@ -430,21 +380,18 @@ impl ClientRepository {
         requested: Option<i64>,
     ) -> Result<Option<(i64, i64)>, String> {
         match self {
-            Self::Sqlite(db) => db.set_client_display_count(client_id, requested),
             Self::Postgres(db) => db.set_client_display_count(client_id, requested).await,
         }
     }
 
     async fn client_exists(&self, client_id: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.client_exists(client_id),
             Self::Postgres(db) => db.client_exists(client_id).await,
         }
     }
 
     async fn set_client_touch_binding(&self, client_id: &str, binding_json: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.set_client_touch_binding(client_id, binding_json),
             Self::Postgres(db) => db.set_client_touch_binding(client_id, binding_json).await,
         }
     }
@@ -456,7 +403,6 @@ impl ClientRepository {
         layout_id: Option<&str>,
     ) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.set_display_layout(client_id, display_index, layout_id),
             Self::Postgres(db) => db.set_display_layout(client_id, display_index, layout_id).await,
         }
     }
@@ -468,14 +414,12 @@ impl ClientRepository {
         orientation: &str,
     ) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.set_display_orientation(client_id, display_index, orientation),
             Self::Postgres(db) => db.set_display_orientation(client_id, display_index, orientation).await,
         }
     }
 
     async fn clear_client_display_command(&self, client_id: &str, display_index: i64) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.clear_client_display_command(client_id, display_index),
             Self::Postgres(db) => db.clear_client_display_command(client_id, display_index).await,
         }
     }
@@ -486,14 +430,12 @@ impl ClientRepository {
         limit: i64,
     ) -> Result<Vec<(String, Option<f64>, Option<f64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>)>, String> {
         match self {
-            Self::Sqlite(db) => db.list_client_heartbeats(client_id, limit),
             Self::Postgres(db) => db.list_client_heartbeats(client_id, limit).await,
         }
     }
 
     async fn delete_client_history(&self, client_id: &str) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.delete_client_history(client_id),
             Self::Postgres(db) => db.delete_client_history(client_id).await,
         }
     }
@@ -511,10 +453,6 @@ impl ClientRepository {
         collected_at: &str,
     ) -> Result<i64, String> {
         match self {
-            Self::Sqlite(db) => db.insert_interactive_submission(
-                client_id, client_address, interactive_layout_id, interactive_layout_name,
-                widget_id, widget_type, widget_label, payload_json, collected_at,
-            ),
             Self::Postgres(db) => db.insert_interactive_submission(
                 client_id, client_address, interactive_layout_id, interactive_layout_name,
                 widget_id, widget_type, widget_label, payload_json, collected_at,
@@ -530,14 +468,12 @@ impl ClientRepository {
         status_filter: Option<&str>,
     ) -> Result<Vec<serde_json::Value>, String> {
         match self {
-            Self::Sqlite(db) => db.list_interactive_submissions(limit, client_filter, page_filter, status_filter),
             Self::Postgres(db) => db.list_interactive_submissions(limit, client_filter, page_filter, status_filter).await,
         }
     }
 
     async fn count_interactive_submissions(&self, status_filter: Option<&str>) -> Result<i64, String> {
         match self {
-            Self::Sqlite(db) => db.count_interactive_submissions(status_filter),
             Self::Postgres(db) => db.count_interactive_submissions(status_filter).await,
         }
     }
@@ -550,28 +486,24 @@ impl ClientRepository {
         sheet_id: Option<&str>,
     ) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.update_interactive_submission_sync_status(ids, status, message, sheet_id),
             Self::Postgres(db) => db.update_interactive_submission_sync_status(ids, status, message, sheet_id).await,
         }
     }
 
     async fn delete_interactive_submissions(&self, ids: &[i64]) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.delete_interactive_submissions(ids),
             Self::Postgres(db) => db.delete_interactive_submissions(ids).await,
         }
     }
 
     async fn list_templates(&self) -> Result<Vec<TemplateMeta>, String> {
         match self {
-            Self::Sqlite(db) => db.list_templates(),
             Self::Postgres(db) => db.list_templates().await,
         }
     }
 
     async fn get_template(&self, id: &str) -> Result<Option<String>, String> {
         match self {
-            Self::Sqlite(db) => db.get_template(id),
             Self::Postgres(db) => db.get_template(id).await,
         }
     }
@@ -586,14 +518,12 @@ impl ClientRepository {
         created_at: &str,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.save_template(id, name, category, is_builtin, layout_json, created_at),
             Self::Postgres(db) => db.save_template(id, name, category, is_builtin, layout_json, created_at).await,
         }
     }
 
     async fn delete_template(&self, id: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.delete_template(id),
             Self::Postgres(db) => db.delete_template(id).await,
         }
     }
@@ -603,14 +533,12 @@ impl ClientRepository {
         widget_type: Option<&str>,
     ) -> Result<Vec<WidgetPresetMeta>, String> {
         match self {
-            Self::Sqlite(db) => db.list_widget_presets(widget_type),
             Self::Postgres(db) => db.list_widget_presets(widget_type).await,
         }
     }
 
     async fn get_widget_preset(&self, id: &str) -> Result<Option<WidgetPreset>, String> {
         match self {
-            Self::Sqlite(db) => db.get_widget_preset(id),
             Self::Postgres(db) => db.get_widget_preset(id).await,
         }
     }
@@ -624,7 +552,6 @@ impl ClientRepository {
         now: &str,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.create_widget_preset(id, name, widget_type, props_json, now),
             Self::Postgres(db) => db
                 .create_widget_preset(id, name, widget_type, props_json, now)
                 .await,
@@ -640,7 +567,6 @@ impl ClientRepository {
         now: &str,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.update_widget_preset(id, name, widget_type, props_json, now),
             Self::Postgres(db) => db
                 .update_widget_preset(id, name, widget_type, props_json, now)
                 .await,
@@ -649,30 +575,12 @@ impl ClientRepository {
 
     async fn delete_widget_preset(&self, id: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.delete_widget_preset(id),
             Self::Postgres(db) => db.delete_widget_preset(id).await,
-        }
-    }
-
-    async fn list_widget_preset_assets(
-        &self,
-        preset_id: &str,
-    ) -> Result<Vec<WidgetPresetAsset>, String> {
-        match self {
-            Self::Sqlite(db) => db.list_widget_preset_assets(preset_id),
-            Self::Postgres(db) => db.list_widget_preset_assets(preset_id).await,
         }
     }
 
     async fn upsert_widget_preset_asset(&self, asset: &WidgetPresetAsset) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.upsert_widget_preset_asset(
-                &asset.id,
-                &asset.preset_id,
-                &asset.kind,
-                &asset.key,
-                &asset.url,
-            ),
             Self::Postgres(db) => db.upsert_widget_preset_asset(asset).await,
         }
     }
@@ -683,91 +591,78 @@ impl ClientRepository {
         id: &str,
     ) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.delete_widget_preset_asset(preset_id, id),
             Self::Postgres(db) => db.delete_widget_preset_asset(preset_id, id).await,
         }
     }
 
     async fn list_layout_folders(&self) -> Result<Vec<LayoutFolder>, String> {
         match self {
-            Self::Sqlite(db) => db.list_layout_folders(),
             Self::Postgres(db) => db.list_layout_folders().await,
         }
     }
 
     async fn get_layout_folder(&self, id: &str) -> Result<Option<LayoutFolder>, String> {
         match self {
-            Self::Sqlite(db) => db.get_layout_folder(id),
             Self::Postgres(db) => db.get_layout_folder(id).await,
         }
     }
 
     async fn save_layout_folder(&self, folder: &LayoutFolder) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.save_layout_folder(folder),
             Self::Postgres(db) => db.save_layout_folder(folder).await,
         }
     }
 
     async fn delete_layout_folder(&self, id: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.delete_layout_folder(id),
             Self::Postgres(db) => db.delete_layout_folder(id).await,
         }
     }
 
     async fn list_layouts(&self) -> Result<Vec<Layout>, String> {
         match self {
-            Self::Sqlite(db) => db.list_layouts(),
             Self::Postgres(db) => db.list_layouts().await,
         }
     }
 
     pub(crate) async fn save_layout(&self, layout: &Layout) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.save_layout(layout),
             Self::Postgres(db) => db.save_layout(layout).await,
         }
     }
 
     async fn delete_layout(&self, id: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.delete_layout(id),
             Self::Postgres(db) => db.delete_layout(id).await,
         }
     }
 
     pub(crate) async fn list_schedules(&self) -> Result<Vec<ScheduleEntry>, String> {
         match self {
-            Self::Sqlite(db) => db.list_schedules(),
             Self::Postgres(db) => db.list_schedules().await,
         }
     }
 
     async fn create_schedule(&self, entry: &ScheduleEntry) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.create_schedule(entry),
             Self::Postgres(db) => db.create_schedule(entry).await,
         }
     }
 
     async fn get_schedule(&self, id: &str) -> Result<Option<ScheduleEntry>, String> {
         match self {
-            Self::Sqlite(db) => db.get_schedule(id),
             Self::Postgres(db) => db.get_schedule(id).await,
         }
     }
 
     async fn update_schedule(&self, entry: &ScheduleEntry) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.update_schedule(entry),
             Self::Postgres(db) => db.update_schedule(entry).await,
         }
     }
 
     async fn delete_schedule(&self, id: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.delete_schedule(id),
             Self::Postgres(db) => db.delete_schedule(id).await,
         }
     }
@@ -782,7 +677,6 @@ impl ClientRepository {
         occurred_at: &str,
     ) -> Result<i64, String> {
         match self {
-            Self::Sqlite(db) => db.log_schedule_run(schedule_id, action, target, success, message, occurred_at),
             Self::Postgres(db) => db
                 .log_schedule_run(schedule_id, action, target, success, message, occurred_at)
                 .await,
@@ -800,9 +694,6 @@ impl ClientRepository {
         occurred_at: &str,
     ) -> Result<i64, String> {
         match self {
-            Self::Sqlite(db) => db.record_audit_event(
-                actor, role, event_type, target, outcome, detail, occurred_at,
-            ),
             Self::Postgres(db) => db
                 .record_audit_event(actor, role, event_type, target, outcome, detail, occurred_at)
                 .await,
@@ -814,34 +705,29 @@ impl ClientRepository {
         limit: i64,
     ) -> Result<Vec<crate::models::AuditEvent>, String> {
         match self {
-            Self::Sqlite(db) => db.list_audit_events(limit),
             Self::Postgres(db) => db.list_audit_events(limit).await,
         }
     }
     async fn list_schedule_runs(&self, limit: i64) -> Result<Vec<crate::models::ScheduleRun>, String> {
         match self {
-            Self::Sqlite(db) => db.list_schedule_runs(limit),
             Self::Postgres(db) => db.list_schedule_runs(limit).await,
         }
     }
 
     async fn ensure_news_feed_registered(&self, url: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.ensure_news_feed_registered(url).map(|_| ()),
             Self::Postgres(db) => db.ensure_news_feed_registered(url).await.map(|_| ()),
         }
     }
 
     async fn get_news_feed(&self, url: &str) -> Result<Option<crate::models::NewsFeed>, String> {
         match self {
-            Self::Sqlite(db) => db.get_news_feed(url),
             Self::Postgres(db) => db.get_news_feed(url).await,
         }
     }
 
     pub(crate) async fn list_news_feeds(&self) -> Result<Vec<crate::models::NewsFeed>, String> {
         match self {
-            Self::Sqlite(db) => db.list_news_feeds(),
             Self::Postgres(db) => db.list_news_feeds().await,
         }
     }
@@ -855,49 +741,42 @@ impl ClientRepository {
         last_modified: Option<&str>,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.upsert_news_feed(url, title, headlines_json, etag, last_modified),
             Self::Postgres(db) => db.upsert_news_feed(url, title, headlines_json, etag, last_modified).await,
         }
     }
 
     pub(crate) async fn mark_news_feed_fetched(&self, url: &str, fetched_at: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.mark_news_feed_fetched(url, fetched_at),
             Self::Postgres(db) => db.mark_news_feed_fetched(url, fetched_at).await,
         }
     }
 
     pub(crate) async fn record_news_feed_error(&self, url: &str, error: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.record_news_feed_error(url, error),
             Self::Postgres(db) => db.record_news_feed_error(url, error).await,
         }
     }
 
     pub(crate) async fn get_layout(&self, id: &str) -> Result<Option<Layout>, String> {
         match self {
-            Self::Sqlite(db) => db.get_layout(id),
             Self::Postgres(db) => db.get_layout(id).await,
         }
     }
 
     pub(crate) async fn get_published_layout(&self, id: &str) -> Result<Option<Layout>, String> {
         match self {
-            Self::Sqlite(db) => db.get_published_layout(id),
             Self::Postgres(db) => db.get_published_layout(id).await,
         }
     }
 
     pub(crate) async fn publish_layout_revision(&self, layout: &Layout, published_by: Option<&str>) -> Result<crate::models::LayoutRevision, String> {
         match self {
-            Self::Sqlite(db) => db.publish_layout_revision(layout, published_by),
             Self::Postgres(db) => db.publish_layout_revision(layout, published_by).await,
         }
     }
 
     pub(crate) async fn list_layout_revisions(&self, id: &str) -> Result<Vec<crate::models::LayoutRevision>, String> {
         match self {
-            Self::Sqlite(db) => db.list_layout_revisions(id),
             Self::Postgres(db) => db.list_layout_revisions(id).await,
         }
     }
@@ -908,31 +787,21 @@ impl ClientRepository {
         display_index: i64,
     ) -> Result<(Option<String>, String), String> {
         match self {
-            Self::Sqlite(db) => db.get_display_config(client_id, display_index),
             Self::Postgres(db) => db.get_display_config(client_id, display_index).await,
         }
     }
 
         async fn list_client_display_blacklist(&self, client_id: &str) -> Result<Vec<String>, String> {
             match self {
-                Self::Sqlite(db) => db.list_client_display_blacklist(client_id),
                 Self::Postgres(db) => db.list_client_display_blacklist(client_id).await,
-            }
-        }
-
-        async fn set_client_display_blacklist(&self, client_id: &str, keys: &[String]) -> Result<bool, String> {
-            match self {
-                Self::Sqlite(db) => db.set_client_display_blacklist(client_id, keys),
-                Self::Postgres(db) => db.set_client_display_blacklist(client_id, keys).await,
             }
         }
 
     async fn list_client_displays(
         &self,
         client_id: &str,
-    ) -> Result<(bool, Option<String>, Vec<crate::db::ClientDisplayRecord>), String> {
+    ) -> Result<(bool, Option<String>, Vec<crate::records::ClientDisplayRecord>), String> {
         match self {
-            Self::Sqlite(db) => db.list_client_displays(client_id),
             Self::Postgres(db) => db.list_client_displays(client_id).await,
         }
     }
@@ -942,86 +811,49 @@ impl ClientRepository {
         layout_ids: &[String],
     ) -> Result<std::collections::HashMap<String, LayoutSetWithItems>, String> {
         match self {
-            Self::Sqlite(db) => db.get_layout_sets_for_layouts(layout_ids),
             Self::Postgres(db) => db.get_layout_sets_for_layouts(layout_ids).await,
         }
     }
 
     async fn list_layout_sets(&self) -> Result<Vec<LayoutSetSummary>, String> {
         match self {
-            Self::Sqlite(db) => db.list_layout_sets(),
             Self::Postgres(db) => db.list_layout_sets().await,
         }
     }
 
     pub(crate) async fn get_refresh_epoch(&self) -> Result<i64, String> {
         match self {
-            Self::Sqlite(db) => db.get_refresh_epoch(),
             Self::Postgres(db) => db.get_refresh_epoch().await,
         }
     }
 
     pub(crate) async fn bump_refresh_epoch(&self) -> Result<i64, String> {
         match self {
-            Self::Sqlite(db) => db.bump_refresh_epoch(),
             Self::Postgres(db) => db.bump_refresh_epoch().await,
         }
     }
 
     pub(crate) async fn get_layout_set(&self, id: &str) -> Result<Option<LayoutSetWithItems>, String> {
         match self {
-            Self::Sqlite(db) => db.get_layout_set(id),
             Self::Postgres(db) => db.get_layout_set(id).await,
         }
     }
 
     async fn create_layout_set(&self, set: &LayoutSetWithItems) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.create_layout_set(set),
             Self::Postgres(db) => db.create_layout_set(set).await,
         }
     }
 
     async fn update_layout_set(&self, set: &LayoutSetWithItems) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.update_layout_set(set),
             Self::Postgres(db) => db.update_layout_set(set).await,
         }
     }
 
     async fn delete_layout_set(&self, id: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.delete_layout_set(id),
             Self::Postgres(db) => db.delete_layout_set(id).await,
-        }
-    }
-
-    async fn add_layout_set_entry(
-        &self,
-        layout_set_id: &str,
-        entry: &AddLayoutSetEntry,
-    ) -> Result<(), String> {
-        match self {
-            Self::Sqlite(db) => db.add_layout_set_entry(layout_set_id, entry),
-            Self::Postgres(db) => db.add_layout_set_entry(layout_set_id, entry).await,
-        }
-    }
-
-    async fn update_layout_set_entry(
-        &self,
-        entry_id: &str,
-        update: &UpdateLayoutSetEntry,
-    ) -> Result<(), String> {
-        match self {
-            Self::Sqlite(db) => db.update_layout_set_entry(entry_id, update),
-            Self::Postgres(db) => db.update_layout_set_entry(entry_id, update).await,
-        }
-    }
-
-    async fn delete_layout_set_entry(&self, entry_id: &str) -> Result<(), String> {
-        match self {
-            Self::Sqlite(db) => db.delete_layout_set_entry(entry_id),
-            Self::Postgres(db) => db.delete_layout_set_entry(entry_id).await,
         }
     }
 
@@ -1031,21 +863,18 @@ impl ClientRepository {
         entries: Vec<LayoutSetEntry>,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.replace_layout_set_entries(layout_set_id, entries),
             Self::Postgres(db) => db.replace_layout_set_entries(layout_set_id, entries).await,
         }
     }
 
     async fn delete_virtual_client(&self, id: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.delete_virtual_client(id),
             Self::Postgres(db) => db.delete_virtual_client(id).await,
         }
     }
 
     async fn delete_client(&self, id: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.delete_client(id),
             Self::Postgres(db) => db.delete_client(id).await,
         }
     }
@@ -1059,7 +888,6 @@ impl ClientRepository {
         requested_by: Option<&str>,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.queue_client_command(client_id, action, payload, requested_at, requested_by),
             Self::Postgres(db) => db.queue_client_command(client_id, action, payload, requested_at, requested_by).await,
         }
     }
@@ -1069,7 +897,6 @@ impl ClientRepository {
         client_id: &str,
     ) -> Result<Option<(String, String, Option<String>, String, Option<String>)>, String> {
         match self {
-            Self::Sqlite(db) => db.get_client_command(client_id),
             Self::Postgres(db) => db.get_client_command(client_id).await,
         }
     }
@@ -1080,14 +907,12 @@ impl ClientRepository {
         requested_at: &str,
     ) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.delete_client_command_if_requested_at(client_id, requested_at),
             Self::Postgres(db) => db.delete_client_command_if_requested_at(client_id, requested_at).await,
         }
     }
 
     async fn clear_client_command(&self, client_id: &str) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.clear_client_command(client_id),
             Self::Postgres(db) => db.clear_client_command(client_id).await,
         }
     }
@@ -1098,7 +923,6 @@ impl ClientRepository {
         display_index: i64,
     ) -> Result<Option<(Option<String>, Option<String>, Option<i64>, Option<i64>, Option<f64>, bool, String, String)>, String> {
         match self {
-            Self::Sqlite(db) => db.get_display_control(client_id, display_index),
             Self::Postgres(db) => db.get_display_control(client_id, display_index).await,
         }
     }
@@ -1110,7 +934,6 @@ impl ClientRepository {
         method: &str,
     ) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.set_display_control_method(client_id, display_index, method),
             Self::Postgres(db) => db.set_display_control_method(client_id, display_index, method).await,
         }
     }
@@ -1121,7 +944,6 @@ impl ClientRepository {
         assignments: &[(i64, Option<String>)],
     ) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.publish_scene_assignments(client_id, assignments),
             Self::Postgres(db) => db.publish_scene_assignments(client_id, assignments).await,
         }
     }
@@ -1131,14 +953,12 @@ impl ClientRepository {
         scene_id: &str,
     ) -> Result<Option<(String, String, Option<String>, String, String, Vec<(i64, Option<String>)>)>, String> {
         match self {
-            Self::Sqlite(db) => db.get_scene(scene_id),
             Self::Postgres(db) => db.get_scene(scene_id).await,
         }
     }
 
     async fn list_scene_ids(&self) -> Result<Vec<String>, String> {
         match self {
-            Self::Sqlite(db) => db.list_scene_ids(),
             Self::Postgres(db) => db.list_scene_ids().await,
         }
     }
@@ -1153,7 +973,6 @@ impl ClientRepository {
         update: bool,
     ) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.save_scene(id, name, description, timestamp, assignments, update),
             Self::Postgres(db) => db
                 .save_scene(id, name, description, timestamp, assignments, update)
                 .await,
@@ -1162,7 +981,6 @@ impl ClientRepository {
 
     async fn delete_scene(&self, scene_id: &str) -> Result<usize, String> {
         match self {
-            Self::Sqlite(db) => db.delete_scene(scene_id),
             Self::Postgres(db) => db.delete_scene(scene_id).await,
         }
     }
@@ -1214,6 +1032,14 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/layouts/{id}/data-binding",
             get(crate::interactive_data::get_binding_handler).put(crate::interactive_data::put_binding_handler),
         )
+        .route("/api/layouts/{id}/test-submit", post(crate::destinations::test_submit_handler))
+        .route("/api/layouts/{id}/deliveries", get(crate::destinations::deliveries_handler))
+        .route("/api/deliveries/{id}/retry", post(crate::destinations::retry_handler))
+        .route(
+            "/api/destinations/google",
+            get(crate::destinations::google_get_handler).put(crate::destinations::google_put_handler).delete(crate::destinations::google_delete_handler),
+        )
+        .route("/api/destinations/google/check", post(crate::destinations::google_check_handler))
         .route("/api/data/tables", get(crate::interactive_data::list_tables_handler).post(crate::interactive_data::create_table_handler))
         .route("/api/data/templates", get(crate::interactive_data::templates_handler))
         .route("/api/data/tables/from-layout", post(crate::interactive_data::from_layout_handler))
@@ -1745,7 +1571,6 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             post(set_clock).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route("/api/system/time/sync-ntp", post(sync_ntp))
-        .route("/api/system/maintenance/vacuum", post(vacuum_database))
         .route("/api/system/health", get(get_system_health))
         .route("/api/system/liveness", get(get_system_liveness))
         .route("/api/system/readiness", get(get_system_readiness))
@@ -1842,6 +1667,8 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/screenshots",
             get(crate::screenshot::list_screenshots),
         )
+        // E-sign forms add-on: its own namespace, tables and UI (src/esign).
+        .merge(crate::esign::router())
         .layer(axum::middleware::from_fn_with_state(
             rate_limit_state,
             crate::api::rate_limit_files_layer,
@@ -3279,7 +3106,8 @@ pub(crate) fn disallowed_proxy_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn validate_proxy_url(url: &str) -> Result<(String, u16, std::net::IpAddr), String> {
+/// Syntax and host-name checks for an ICS proxy URL. Returns the lower-cased host and port.
+fn parse_proxy_target(url: &str) -> Result<(String, u16), String> {
     if url.len() > 2048 || url.chars().any(|character| character.is_control()) {
         return Err("Invalid url".to_string());
     }
@@ -3303,22 +3131,39 @@ fn validate_proxy_url(url: &str) -> Result<(String, u16, std::net::IpAddr), Stri
         return Err("Disallowed url host".to_string());
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<std::net::IpAddr> =
-        std::net::ToSocketAddrs::to_socket_addrs(&(host_lower.as_str(), port))
-            .map_err(|e| format!("dns resolve failed: {}", e))?
-            .map(|sa| sa.ip())
-            .collect();
+    Ok((host_lower, port))
+}
+
+/// Reject the target when any resolved address is private, loopback or otherwise internal, and
+/// pin the request to the first address (prevents DNS rebinding between validation and fetch).
+fn pin_proxy_target(
+    host: String,
+    port: u16,
+    addrs: &[std::net::IpAddr],
+) -> Result<(String, u16, std::net::IpAddr), String> {
     if addrs.is_empty() {
         return Err("dns resolve returned no addresses".to_string());
     }
-    for ip in &addrs {
+    for ip in addrs {
         if disallowed_proxy_ip(*ip) {
             return Err("Disallowed url host".to_string());
         }
     }
-    // Pin the request to the address validated above. This prevents a DNS
-    // rebinding between validation and reqwest's later resolver lookup.
-    Ok((host_lower, port, addrs[0]))
+    Ok((host, port, addrs[0]))
+}
+
+/// Validate an ICS proxy URL, resolving its host with the async resolver (no blocking DNS
+/// lookup on a runtime worker thread).
+async fn validate_proxy_url(url: &str) -> Result<(String, u16, std::net::IpAddr), String> {
+    let (host, port) = parse_proxy_target(url)?;
+    // IPv6 literals arrive bracketed from host_str(); lookup_host wants them bare.
+    let lookup_host_name = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let addrs: Vec<std::net::IpAddr> = tokio::net::lookup_host((lookup_host_name.as_str(), port))
+        .await
+        .map_err(|e| format!("dns resolve failed: {}", e))?
+        .map(|sa| sa.ip())
+        .collect();
+    pin_proxy_target(host, port, &addrs)
 }
 
 
@@ -3347,7 +3192,7 @@ async fn ics_proxy(
     let url = calendar_source_url(&layout, &params.widget_id)
         .ok_or((StatusCode::NOT_FOUND, "Calendar source not found".to_string()))?;
 
-    let (resolved_host, resolved_port, resolved_ip) = validate_proxy_url(&url).map_err(|reason| {
+    let (resolved_host, resolved_port, resolved_ip) = validate_proxy_url(&url).await.map_err(|reason| {
         log::warn!("proxy URL rejected: {reason}");
         let status =
             if reason.starts_with("dns resolve") || reason == "dns resolve returned no addresses" {
@@ -4784,70 +4629,6 @@ async fn delete_layout_set(
     }
 }
 
-async fn add_layout_set_entry(
-    State(repository): State<ClientRepository>,
-    Path(layout_set_id): Path<String>,
-    Json(payload): Json<AddLayoutSetEntry>,
-) -> Result<Json<LayoutSetWithItems>, StatusCode> {
-    validate_layout_set_id(&layout_set_id)?;
-    if payload.layout_id.trim().is_empty() || payload.layout_id.len() > 128 {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if payload.interval_secs.is_some_and(|seconds| seconds == 0 || seconds > 86_400) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    repository
-        .add_layout_set_entry(&layout_set_id, &payload)
-        .await
-        .map_err(|e| {
-            eprintln!("add_layout_set_entry error: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    match repository.get_layout_set(&layout_set_id).await {
-        Ok(Some(s)) => Ok(Json(s)),
-        Ok(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-        Err(e) => {
-            eprintln!("get_layout_set error: {e}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
-}
-
-async fn update_layout_set_entry(
-    State(repository): State<ClientRepository>,
-    Path((layout_set_id, entry_id)): Path<(String, String)>,
-    Json(payload): Json<UpdateLayoutSetEntry>,
-) -> StatusCode {
-    if validate_layout_set_id(&layout_set_id).is_err()
-        || validate_layout_set_id(&entry_id).is_err()
-    {
-        return StatusCode::BAD_REQUEST;
-    }
-    match repository.update_layout_set_entry(&entry_id, &payload).await {
-        Ok(()) => StatusCode::NO_CONTENT,
-        Err(e) => {
-            eprintln!("update_layout_set_entry error: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-    }
-}
-
-async fn delete_layout_set_entry(
-    State(repository): State<ClientRepository>,
-    Path((layout_set_id, entry_id)): Path<(String, String)>,
-) -> StatusCode {
-    if validate_layout_set_id(&layout_set_id).is_err()
-        || validate_layout_set_id(&entry_id).is_err()
-    {
-        return StatusCode::BAD_REQUEST;
-    }
-    if repository.delete_layout_set_entry(&entry_id).await.is_ok() {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
-    }
-}
-
 async fn replace_layout_set_entries(
     State(repository): State<ClientRepository>,
     Path(layout_set_id): Path<String>,
@@ -5272,7 +5053,6 @@ async fn get_version() -> Result<AxumJson<crate::version::VersionInfo>, (StatusC
         .unwrap_or_else(|_| crate::version::static_dir_path());
     let backups_dir = data_dir.join("backups");
     let uploads_dir = data_dir.join("uploads");
-    let db_path = data_dir.join("signage.db");
     let install_dir = static_dir.parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("/home/board/server"));
@@ -5287,7 +5067,7 @@ async fn get_version() -> Result<AxumJson<crate::version::VersionInfo>, (StatusC
         process_uptime_seconds: crate::version::process_uptime_seconds(),
         binary_path: exe.to_string_lossy().to_string(),
         install_dir: install_dir.to_string_lossy().to_string(),
-        database_path: db_path.to_string_lossy().to_string(),
+        database_path: crate::postgres::describe_configured_database(),
         static_dir: static_dir.to_string_lossy().to_string(),
         backups_dir: backups_dir.to_string_lossy().to_string(),
         uploads_dir: uploads_dir.to_string_lossy().to_string(),
@@ -5558,29 +5338,6 @@ fn read_bounded_file(path: &StdPath, maximum_bytes: usize) -> Result<Vec<u8>, St
         return Err("file exceeds its bound".to_string());
     }
     Ok(bytes)
-}
-
-async fn read_response_json_limited<T: DeserializeOwned>(
-    response: reqwest::Response,
-    maximum_bytes: usize,
-    label: &str,
-) -> Result<T, String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > maximum_bytes as u64)
-    {
-        return Err(format!("{label} exceeds response size limit"));
-    }
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("{label}: {error}"))?;
-        if bytes.len().saturating_add(chunk.len()) > maximum_bytes {
-            return Err(format!("{label} exceeds response size limit"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).map_err(|error| format!("{label}: {error}"))
 }
 
 async fn read_bounded_async_file(path: &StdPath, maximum_bytes: u64) -> Result<Vec<u8>, String> {
@@ -5937,40 +5694,6 @@ async fn sync_ntp() -> Result<StatusCode, (StatusCode, String)> {
     Ok(StatusCode::NO_CONTENT)
 }
 
-async fn vacuum_database(
-    State(state): State<RuntimeState>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
-    let db = state.legacy_db.clone().ok_or((
-        StatusCode::NOT_IMPLEMENTED,
-        "VACUUM is only supported for SQLite installations".to_string(),
-    ))?;
-    // Reclaim disk space from dropped tables / deleted rows by rebuilding the
-    // SQLite file. VACUUM requires no other connections holding a write lock
-    // and rewrites the file in place, so the file size can drop significantly
-    // after large DROPs or bulk deletes.
-    //
-    // Returns the file size before and after so operators can see the effect.
-    use std::path::PathBuf;
-    let path: PathBuf = std::env::var("SIGNAGE_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/home/board/data"))
-        .join("signage.db");
-    let size_before = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    db.vacuum().map_err(|_| internal_server_error())?;
-    let size_after = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    log::info!(
-        "VACUUM complete: {} bytes -> {} bytes (saved {})",
-        size_before,
-        size_after,
-        size_before.saturating_sub(size_after)
-    );
-    Ok(AxumJson(serde_json::json!({
-        "size_before": size_before,
-        "size_after": size_after,
-        "reclaimed": size_before.saturating_sub(size_after),
-    })))
-}
-
 /// POST /api/system/maintenance/purge-sessions
 ///
 /// Delete all `sessions` rows whose `expires_at` is in the past.
@@ -6090,19 +5813,19 @@ async fn reset_default_widget_presets(
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     // Read the default templates from the static file
     let path = std::path::Path::new("static/default-templates.json");
-    let raw = String::from_utf8(read_bounded_file(path, 1024 * 1024).map_err(|e| {
+    let raw = String::from_utf8(read_bounded_file(path, 1024 * 1024).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Unable to read default templates".to_string(),
         )
     })?)
-    .map_err(|e| {
+    .map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Unable to read default templates".to_string(),
         )
     })?;
-    let arr: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(|e| {
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Unable to parse default templates".to_string(),
@@ -6377,7 +6100,7 @@ fn normalize_role(role: &str) -> Result<String, (StatusCode, String)> {
     }
 }
 
-fn user_from_record(record: crate::db::UserRecord) -> UserInfo {
+fn user_from_record(record: crate::records::UserRecord) -> UserInfo {
     UserInfo {
         id: record.id,
         username: record.username,
@@ -7525,6 +7248,7 @@ fn validate_client_command_for_client(
     validate_client_service_payload(action, payload)
 }
 
+#[cfg(test)]
 fn validate_client_command(
     action: &str,
     payload: Option<&serde_json::Value>,
@@ -7556,32 +7280,6 @@ fn command_is_stale(requested_at: &str) -> bool {
                 > CLIENT_COMMAND_TTL_SECS
         })
         .unwrap_or(false)
-}
-
-pub(crate) fn queue_command(
-    db: &Database,
-    client_id: &str,
-    action: &str,
-    payload: Option<&serde_json::Value>,
-    requested_by: Option<&str>,
-) -> Result<CommandRecord, String> {
-    validate_client_command_for_client(client_id, action, payload)?;
-    let now = Utc::now().to_rfc3339();
-    let payload_str = payload.and_then(|v| serde_json::to_string(v).ok());
-    db.queue_client_command(
-        client_id,
-        action,
-        payload_str.as_deref(),
-        &now,
-        requested_by,
-    )?;
-    Ok(CommandRecord {
-        client_id: client_id.to_string(),
-        action: action.to_string(),
-        payload: payload.cloned(),
-        requested_at: now,
-        requested_by: requested_by.map(|s| s.to_string()),
-    })
 }
 
 async fn queue_repository_command(
@@ -9547,13 +9245,13 @@ async fn register_client(
         }
     }
 
-    let rows = repository
-        .list_registered_clients()
+    let row = repository
+        .get_registered_client(&id)
         .await
         .map_err(|_| internal_server_error())?;
-    load_registered_clients_from_rows(rows)
+    load_registered_clients_from_rows(row.into_iter().collect())
         .into_iter()
-        .find(|c| c.id == id)
+        .next()
         .map(AxumJson)
         .ok_or((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -9622,14 +9320,6 @@ fn collect_connected_clients_from_rows(rows: Vec<RegisteredClientRow>, run_searc
         clients.push(candidate);
     }
     clients
-}
-
-fn load_registered_clients(db: &Database) -> Vec<ConnectedClientInfo> {
-    let rows = match db.list_registered_clients() {
-        Ok(rows) => rows,
-        Err(_) => return Vec::new(),
-    };
-    load_registered_clients_from_rows(rows)
 }
 
 fn load_registered_clients_from_rows(rows: Vec<RegisteredClientRow>) -> Vec<ConnectedClientInfo> {
@@ -10075,8 +9765,6 @@ mod tests {
         assert!(!update_span.contains(".unwrap()"), "update_scene reload must handle missing rows");
     }
 
-    use super::*;
-
     #[test]
     fn player_log_messages_are_bounded_by_bytes() {
         let message = "x".repeat(MAX_PLAYER_LOG_MESSAGE_BYTES + 1);
@@ -10427,9 +10115,7 @@ mod tests {
         unsafe {
             std::env::set_var("SIGNAGE_DATA_DIR", &data_root);
         }
-        let db_path = std::env::temp_dir().join(format!("screentra-addon-approval-api-{}.db", Uuid::new_v4()));
-        let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open test database"));
-        let state = RuntimeState::sqlite(db);
+        let state = crate::test_db::runtime_state().await;
         let admin = crate::middleware::AuthenticatedPrincipal {
             username: "approval-admin".to_string(),
             role: "admin".to_string(),
@@ -10507,7 +10193,6 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(data_root);
-        let _ = std::fs::remove_file(db_path);
     }
 
     #[tokio::test]
@@ -10521,9 +10206,7 @@ mod tests {
         unsafe {
             std::env::set_var("SIGNAGE_DATA_DIR", &data_root);
         }
-        let db_path = std::env::temp_dir().join(format!("screentra-addon-target-api-{}.db", Uuid::new_v4()));
-        let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open target test database"));
-        let state = RuntimeState::sqlite(db);
+        let state = crate::test_db::runtime_state().await;
         let admin = crate::middleware::AuthenticatedPrincipal {
             username: "target-admin".to_string(),
             role: "admin".to_string(),
@@ -10631,7 +10314,6 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(data_root);
-        let _ = std::fs::remove_file(db_path);
     }
 
     #[test]
@@ -10640,16 +10322,13 @@ mod tests {
             repository_backend_from_value(Some("postgres")),
             Ok(RepositoryBackend::Postgres)
         );
-        assert_eq!(
-            repository_backend_from_value(Some("sqlite")),
-            Ok(RepositoryBackend::Sqlite)
-        );
-        assert!(repository_backend_from_value(None)
-            .expect_err("missing backend must fail closed")
-            .contains("must be set explicitly"));
+        assert_eq!(repository_backend_from_value(None), Ok(RepositoryBackend::Postgres));
+        let sqlite = repository_backend_from_value(Some("sqlite"))
+            .expect_err("the removed SQLite backend must fail closed");
+        assert!(sqlite.contains("no longer supported") && sqlite.contains("migrate_sqlite_to_postgres.py"));
         assert!(repository_backend_from_value(Some("POSTGRES"))
             .expect_err("unknown backend must fail closed")
-            .contains("exactly 'postgres' or 'sqlite'"));
+            .contains("must be 'postgres'"));
     }
 
     #[test]
@@ -10771,9 +10450,7 @@ mod tests {
 
     #[tokio::test]
     async fn addon_storage_handlers_enforce_admin_and_round_trip() {
-        let db_path = std::env::temp_dir().join(format!("screentra-addon-storage-api-{}.db", Uuid::new_v4()));
-        let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open test database"));
-        let repository = AddonStorageRepository::Sqlite(db);
+        let repository = AddonStorageRepository::Postgres(crate::test_db::store().await);
         let admin = crate::middleware::AuthenticatedPrincipal {
             username: "storage-admin".to_string(),
             role: "admin".to_string(),
@@ -10840,7 +10517,6 @@ mod tests {
         .await
         .expect_err("deleted addon storage should be absent");
         assert_eq!(missing.0, StatusCode::NOT_FOUND);
-        let _ = std::fs::remove_file(db_path);
     }
 
     #[tokio::test]
@@ -11157,7 +10833,29 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+/// Offline stand-in for the resolver: IP literals resolve to themselves and names to a public
+/// documentation-range address, so these tests do not depend on live DNS.
+fn validate_offline(url: &str) -> Result<(String, u16, std::net::IpAddr), String> {
+    let (host, port) = parse_proxy_target(url)?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let ip = bare
+        .parse::<std::net::IpAddr>()
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 215, 14)));
+    pin_proxy_target(host, port, &[ip])
+}
+
 #[test]
+fn pin_proxy_target_rejects_names_that_resolve_to_private_addresses() {
+    let private = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5));
+    let public = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 215, 14));
+    assert!(pin_proxy_target("cal.example".into(), 443, &[public, private]).is_err());
+    assert!(pin_proxy_target("cal.example".into(), 443, &[]).is_err());
+    assert_eq!(pin_proxy_target("cal.example".into(), 443, &[public]).unwrap().2, public);
+}
+
+#[test
+]
 fn validate_proxy_url_rejects_disallowed_schemes() {
     for bad in [
         "file:///etc/passwd",
@@ -11166,7 +10864,7 @@ fn validate_proxy_url_rejects_disallowed_schemes() {
         "javascript:alert(1)",
         "https://user:password@example.com/cal.ics",
     ] {
-        assert!(validate_proxy_url(bad).is_err(), "should reject {:?}", bad);
+        assert!(validate_offline(bad).is_err(), "should reject {:?}", bad);
     }
 }
 
@@ -11178,7 +10876,7 @@ fn validate_proxy_url_rejects_localhost_aliases() {
         "http://x.localhost/cal.ics",
         "http://printer.local/cal.ics",
     ] {
-        let r = validate_proxy_url(bad);
+        let r = validate_offline(bad);
         assert!(r.is_err(), "should reject {:?}, got {:?}", bad, r);
     }
 }
@@ -11191,7 +10889,7 @@ fn validate_proxy_url_rejects_loopback_ip_literals() {
         "http://[::1]/cal.ics",
         "http://[::]/cal.ics",
     ] {
-        let r = validate_proxy_url(bad);
+        let r = validate_offline(bad);
         assert!(r.is_err(), "should reject {:?}, got {:?}", bad, r);
     }
 }
@@ -11207,7 +10905,7 @@ fn validate_proxy_url_rejects_private_ip_literals() {
         "http://[fd00::1]/cal.ics",
         "http://[fe80::1]/cal.ics",
     ] {
-        let r = validate_proxy_url(bad);
+        let r = validate_offline(bad);
         assert!(r.is_err(), "should reject {:?}, got {:?}", bad, r);
     }
 }
@@ -11215,20 +10913,20 @@ fn validate_proxy_url_rejects_private_ip_literals() {
 #[test]
 fn validate_proxy_url_rejects_malformed() {
     for bad in ["", "not a url", "http://"] {
-        assert!(validate_proxy_url(bad).is_err(), "should reject {:?}", bad);
+        assert!(validate_offline(bad).is_err(), "should reject {:?}", bad);
     }
 }
 
 #[test]
 fn validate_proxy_url_rejects_oversized_and_control_input() {
-    assert!(validate_proxy_url(&format!("https://example.com/{}", "x".repeat(2048))).is_err());
-    assert!(validate_proxy_url("https://example.com/cal.ics\n").is_err());
+    assert!(validate_offline(&format!("https://example.com/{}", "x".repeat(2048))).is_err());
+    assert!(validate_offline("https://example.com/cal.ics\n").is_err());
 }
 #[test]
 fn validate_proxy_url_accepts_public_http_https() {
-    // These must not resolve to private/loopback ranges. Use example.com.
+    // Hermetic: the offline resolver maps names to a public address.
     for ok in ["https://example.com/cal.ics", "http://example.com/cal.ics"] {
-        let r = validate_proxy_url(ok);
+        let r = validate_offline(ok);
         assert!(r.is_ok(), "should accept {:?}, got {:?}", ok, r);
     }
 }
@@ -11517,7 +11215,7 @@ mod signed_client_package_http_tests {
 
     #[tokio::test]
     async fn addon_package_upload_rejects_oversized_payload() {
-        let app = rollback_app("admin");
+        let app = rollback_app("admin").await;
         let oversized = vec![0u8; 8 * 1024 * 1024 + 1];
         let response = app
             .oneshot(multipart_request("POST", &oversized))
@@ -11547,9 +11245,8 @@ mod signed_client_package_http_tests {
         (status, String::from_utf8(body.to_vec()).unwrap())
     }
 
-    fn rollback_app(role: &str) -> Router {
-        let db = Arc::new(Database::open(":memory:").expect("open in-memory test database"));
-        rollback_app_with_state(role, RuntimeState::sqlite(db))
+    async fn rollback_app(role: &str) -> Router {
+        rollback_app_with_state(role, crate::test_db::runtime_state().await)
     }
 
     fn rollback_app_with_state(role: &str, state: RuntimeState) -> Router {
@@ -11578,9 +11275,7 @@ mod signed_client_package_http_tests {
             .lock()
             .unwrap();
         let (fixture, private_key) = setup_fixture();
-        let db_path = std::env::temp_dir().join(format!("screentra-addon-audit-{}.db", Uuid::new_v4()));
-        let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open audit test database"));
-        let state = RuntimeState::sqlite(db);
+        let state = crate::test_db::runtime_state().await;
         let app = rollback_app_with_state("admin", state.clone());
         let old_payload = b"window.ScreentraAddon = { version: '0.1.0' };\\n";
         let new_payload = b"window.ScreentraAddon = { version: '0.2.0' };\\n";
@@ -11625,7 +11320,6 @@ mod signed_client_package_http_tests {
         assert!(!event.event_type.contains("window.ScreentraAddon"));
         assert!(!event.target.as_deref().unwrap().contains("client/index.js"));
         drop(state);
-        let _ = fs::remove_file(db_path);
     }
 
     #[tokio::test]
@@ -11637,7 +11331,7 @@ mod signed_client_package_http_tests {
         let (fixture, private_key) = setup_fixture();
         let old_payload = b"window.ScreentraAddon = { version: '0.1.0' };\\n";
         let new_payload = b"window.ScreentraAddon = { version: '0.2.0' };\\n";
-        let app = rollback_app("admin");
+        let app = rollback_app("admin").await;
 
         let install = package(
             &fixture.root,
@@ -11681,9 +11375,7 @@ mod signed_client_package_http_tests {
             .lock()
             .unwrap();
         let (fixture, private_key) = setup_fixture();
-        let state = RuntimeState::sqlite(Arc::new(
-            Database::open(":memory:").expect("open in-memory audit database"),
-        ));
+        let state = crate::test_db::runtime_state().await;
         let app = rollback_app_with_state("admin", state.clone());
         let old_payload = b"window.ScreentraAddon = { version: '0.1.0' };\\n";
         let new_payload = b"window.ScreentraAddon = { version: '0.2.0' };\\n";
@@ -11756,7 +11448,7 @@ mod signed_client_package_http_tests {
             .lock()
             .unwrap();
         let (fixture, private_key) = setup_fixture();
-        let admin_app = rollback_app("admin");
+        let admin_app = rollback_app("admin").await;
         let old_payload = b"window.ScreentraAddon = { version: '0.1.0' };\\n";
         let install = package(
             &fixture.root,
@@ -11774,7 +11466,7 @@ mod signed_client_package_http_tests {
         assert!(matches!(status, StatusCode::BAD_REQUEST | StatusCode::NOT_FOUND));
         assert_eq!(fs::read(fixture.addon_dir.join("client/index.js")).unwrap(), old_payload);
 
-        let operator_app = rollback_app("operator");
+        let operator_app = rollback_app("operator").await;
         let (status, _) = send_rollback(&operator_app, "example.weather").await;
         assert_eq!(status, StatusCode::FORBIDDEN);
         assert_eq!(fs::read(fixture.addon_dir.join("client/index.js")).unwrap(), old_payload);
@@ -11810,6 +11502,7 @@ mod signed_client_package_http_tests {
             client_service: None,
             client_sha256: None,
             client_api_version: None,
+            admin_pages: Vec::new(),
         };
         crate::addons::install(initial.clone()).expect("install declarative test addon");
         let mut updated = initial;
@@ -11817,9 +11510,7 @@ mod signed_client_package_http_tests {
         updated.name = "Updated HTTP declarative test".to_string();
         crate::addons::update(updated).expect("update declarative test addon");
 
-        let state = RuntimeState::sqlite(Arc::new(
-            Database::open(":memory:").expect("open in-memory audit database"),
-        ));
+        let state = crate::test_db::runtime_state().await;
         let operator_app = rollback_app_with_state("operator", state.clone());
         let denied = operator_app
             .oneshot(
@@ -11899,12 +11590,11 @@ mod signed_client_package_http_tests {
             client_service: None,
             client_sha256: None,
             client_api_version: None,
+            admin_pages: Vec::new(),
         };
         crate::addons::install(initial).expect("install declarative test addon");
 
-        let state = RuntimeState::sqlite(Arc::new(
-            Database::open(":memory:").expect("open in-memory audit database"),
-        ));
+        let state = crate::test_db::runtime_state().await;
         let app = rollback_app_with_state("admin", state.clone());
         let response = app
             .oneshot(
@@ -11954,7 +11644,7 @@ mod signed_client_package_http_tests {
         let (fixture, private_key) = setup_fixture();
         let old_payload = b"window.ScreentraAddon = { version: '0.1.0' };\\n";
         let new_payload = b"window.ScreentraAddon = { version: '0.2.0' };\\n";
-        let app = rollback_app("admin");
+        let app = rollback_app("admin").await;
 
         let install = package(&fixture.root, &private_key, "example.weather", "0.1.0", old_payload, old_payload);
         let (status, body) = send(&app, "POST", &install).await;
@@ -12253,6 +11943,7 @@ mod audit_validation_tests {
             client_service: None,
             client_sha256: None,
             client_api_version: None,
+            admin_pages: Vec::new(),
         };
         crate::addons::install(manifest).expect("install test addon");
         std::fs::create_dir_all(&staged_dir).unwrap();
@@ -12282,13 +11973,13 @@ mod audit_validation_tests {
                 .unwrap();
         }
         std::fs::write(runtime_dir.join("runtime.json"), b"inert").unwrap();
-        let db_path = data_dir.join("signage.db");
-        let db = Arc::new(Database::open(db_path.to_str().unwrap()).expect("open storage database"));
+        let db = crate::test_db::store().await;
         db.set_addon_storage(&addon_id, "settings", "{\"enabled\":true}", "2026-10-15T00:00:00Z")
+            .await
             .expect("seed addon storage");
         let removed = delete_addon(
-            State(AddonStorageRepository::Sqlite(db.clone())),
-            State(RuntimeState::sqlite(db.clone())),
+            State(AddonStorageRepository::Postgres(db.clone())),
+            State(RuntimeState::postgres(db.clone())),
             Extension(crate::middleware::AuthenticatedPrincipal {
                 username: "test-user".to_string(),
                 role: "admin".to_string(),
@@ -12298,7 +11989,7 @@ mod audit_validation_tests {
             .await
             .expect("addon removal should succeed");
         assert_eq!(removed, StatusCode::NO_CONTENT);
-        assert_eq!(db.get_addon_storage(&addon_id, "settings").unwrap(), None);
+        assert_eq!(db.get_addon_storage(&addon_id, "settings").await.unwrap(), None);
         assert!(!staged_dir.exists());
         assert!(!runtime_dir.exists());
         assert!(!crate::addons::list().unwrap().iter().any(|record| record.manifest.id == addon_id));
@@ -12352,10 +12043,12 @@ async fn rate_limit_files_layer(
         ("data_submit", crate::rate_limit::POLICY_INTERACTIVE_SUBMIT)
     } else if path == "/api/ics-proxy" {
         ("ics_proxy", crate::rate_limit::POLICY_ICS_PROXY)
+    } else if path == "/api/log" {
+        ("client_log", crate::rate_limit::POLICY_CLIENT_LOG)
     } else {
         return next.run(req).await;
     };
-    let ip = crate::auth::client_ip(req.headers());
+    let ip = crate::auth::client_ip(req.headers(), crate::auth::peer_addr(req.extensions()));
     match layer_state
         .limiter
         .check(&format!("{}:{}", bucket, ip), policy)
@@ -12414,7 +12107,32 @@ async fn csp_layer(req: axum::extract::Request, next: axum::middleware::Next) ->
         axum::http::header::X_FRAME_OPTIONS,
         axum::http::HeaderValue::from_static("SAMEORIGIN"),
     );
+    // Browsers must not guess a script or HTML type for uploads or JSON. (frame-src stays https: because the
+    // webpage widget embeds operator-chosen sites; HSTS is not sent because most installs use self-signed
+    // certificates, where it would turn a bypassable certificate warning into a hard lock-out.)
+    resp.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
     resp
+}
+
+#[cfg(test)]
+mod security_header_tests {
+    use axum::{body::Body, http::Request, routing::get, Router};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn every_response_carries_csp_frame_and_nosniff_headers() {
+        let app = Router::new()
+            .route("/x", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(super::csp_layer));
+        let resp = app.oneshot(Request::get("/x").body(Body::empty()).unwrap()).await.unwrap();
+        let h = resp.headers();
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["x-frame-options"], "SAMEORIGIN");
+        assert!(h["content-security-policy"].to_str().unwrap().contains("object-src 'none'"));
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -13603,13 +13321,6 @@ async fn set_virtual_client_layout(
         "client_id": id,
         "assigned_layout_id": req.layout_id,
     })))
-}
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\"", "&quot;")
-        .replace("\'", "&#39;")
 }
 
 

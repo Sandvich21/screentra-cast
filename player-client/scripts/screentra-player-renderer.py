@@ -1893,6 +1893,10 @@ def _normalize_offline_record(payload, client_id: str, display_index: int, cache
     if schema is not None:
         record['schema_version'] = schema
     collected = payload.get('collected_at')
+    # Layouts with several destinations send every widget's value by widget id so each destination can map it.
+    widget_values = payload.get('widget_values')
+    if isinstance(widget_values, dict) and widget_values and len(widget_values) <= 500:
+        record['widget_values'] = widget_values
     record['collected_at'] = collected if isinstance(collected, str) and len(collected) <= 64 else _iso_now()
     if payload.get('consent') is True:
         record['consent'] = True

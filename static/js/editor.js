@@ -91,7 +91,8 @@ const Editor = {
     // Restore the previously selected Properties-panel pane from localStorage.
     try {
       const saved = localStorage.getItem('signage.editorPaneMode');
-      if (saved) this.paneMode = saved;
+      // The old "Integrations" entry is gone; send-to settings live under "Send data to".
+      if (saved && saved !== 'integrations') this.paneMode = saved;
     } catch (e) {}
 
     this.bind();
@@ -2308,10 +2309,6 @@ const Editor = {
     E.props.innerHTML = this._buildPaneSelectorHtml();
     this._wirePaneSelector();
     const mode = this.paneMode || 'widget';
-    if (mode === 'integrations') {
-      E.props.insertAdjacentHTML('beforeend', '<p class="props-empty" style="margin-top:10px;">Integrations coming soon</p>');
-      return;
-    }
     if (mode === 'slideshow') {
       this.renderLayoutSlideshowProperties();
       return;
@@ -2581,9 +2578,9 @@ const Editor = {
           <option value="widget" ${mode === 'widget' ? 'selected' : ''}>Widget Properties</option>
           <option value="page" ${mode === 'page' ? 'selected' : ''}>Canvas Properties</option>
           <option value="slideshow" ${mode === 'slideshow' ? 'selected' : ''}>Slideshow Options</option>
-          <option value="integrations" ${mode === 'integrations' ? 'selected' : ''}>Integrations</option>
         </select>
       </div>
+      <div id="ix-dest-root"></div>
     `;
   },
 
@@ -2667,6 +2664,7 @@ const Editor = {
       layout.interactive = !!e.target.checked;
       this.saveCurrent();
       this.renderSidebar();
+      this.renderProps();
     };
     E.props.querySelectorAll('.interactive-widget-list-item').forEach(btn => {
       btn.onclick = () => {

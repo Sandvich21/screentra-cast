@@ -74,12 +74,23 @@ function _stepUpDialog(scope) {
     return _stepUpInFlight[scope];
 }
 
+// The admin bearer token is attached only to requests for this server. A
+// cross-origin URL (an embedded feed, a CDN, a third-party API) never sees it.
+function _isSameOriginRequest(input) {
+    try {
+        const url = typeof input === 'string' ? input : (input && input.url) || String(input || '');
+        return new URL(url, window.location.href).origin === window.location.origin;
+    } catch (_) {
+        return false;
+    }
+}
+
 window.fetch = async function(input, init) {
     init = init || {};
     let headers = new Headers(init.headers || {});
     try {
         const tok = localStorage.getItem('signage.adminToken');
-        if (tok && !headers.has('Authorization')) headers.set('Authorization', 'Bearer ' + tok);
+        if (tok && !headers.has('Authorization') && _isSameOriginRequest(input)) headers.set('Authorization', 'Bearer ' + tok);
     } catch(e) {}
     const requestInit = Object.assign({}, init, { headers, credentials: init.credentials || 'same-origin' });
     let response = await _origFetch(input, requestInit);

@@ -7,6 +7,7 @@
     <link rel="stylesheet" href="/css/editor.css?v=20261206h-zoom-control">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261002240000">
     <link rel="stylesheet" href="/css/data-tables.css?v=20261206-ix2">
+    <link rel="stylesheet" href="/css/esign.css?v=20261206-es5">
 
 <style id="ripley-link-guard-style">
 .was-link,.ripley-was-link{display:inline-flex;align-items:center;gap:.45em;border:1px dashed rgba(125,211,252,.65);background:rgba(14,116,144,.16);color:#bae6fd;border-radius:999px;padding:.14em .55em;text-decoration:none;cursor:default;}
@@ -98,6 +99,9 @@
 
                 <li class="nav-link" data-page="interactive-data">
                     <span class="nav-icon">🗂</span><span class="nav-text">Data Tables</span>
+                </li>
+                <li class="nav-link" data-page="esign" data-addon-page="esign" hidden>
+                    <span class="nav-icon">✍️</span><span class="nav-text">E-Signatures</span>
                 </li>
                 <li class="nav-link" data-page="widget-templates">
                     <span class="nav-icon">🎨</span><span class="nav-text">Widget Templates</span>
@@ -531,6 +535,11 @@
                 <div id="data-tables-root"></div>
             </div>
 
+            <!-- ── E-Signatures (add-on) ── -->
+            <div id="page-esign" class="page">
+                <div id="esign-root"></div>
+            </div>
+
             <!-- ── System Page ── -->
             <div id="page-system" class="page system-page">
                 <div class="page-header system-page-header">
@@ -543,17 +552,6 @@
                 <div id="system-info" class="system-grid system-status-grid">
                     <p>Loading system info...</p>
                 </div>
-
-                <!-- ── Collapsible: Update Test ── -->
-                <details class="sys-collapsible" id="update-test-system" style="margin-top:1rem;">
-                    <summary>
-                        <span class="sys-collapsible-icon">🧪</span>
-                        <span class="sys-collapsible-title">update test</span>
-                    </summary>
-                    <div class="sys-collapsible-body">
-                        <p style="margin:0;">test</p>
-                    </div>
-                </details>
 
                 <!-- ── Collapsible: System Variables ── -->
                 <details class="sys-collapsible" id="vars-system" style="margin-top:1rem;">
@@ -1142,13 +1140,13 @@
 
     <script defer src="/js/auth.js?v=20261105130000-stepup-http-fix"></script>
     <script defer src="/js/traffic-runtime.js?v=20261011140500-manual-traffic-closure-classification"></script>
-    <script defer src="/js/api.js?v=20261105130000-stepup-http-fix"></script>
+    <script defer src="/js/api.js?v=20261207-same-origin-token"></script>
     <script src="/js/filebrowser.js?v=1789404930"></script>
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
     <script src="/js/layout-model.js?v=20261206h-zoom-control"></script>
-    <script src="/js/editor.js?v=20261206h-zoom-control"></script>
-    <script src="/js/editor-data.js?v=20261206-ix2"></script>
+    <script src="/js/editor.js?v=20261206h-dest"></script>
+    <script src="/js/editor-data.js?v=20261206-dest2"></script>
     <script src="/js/widget-schemas.js?v=1789404930"></script>
     <script src="/js/widget-template-editor.js?v=1789404930"></script>
     <!-- Layout Picker Modal for Layout Sets -->
@@ -1168,6 +1166,10 @@
     </div>
 
 <script defer src="/js/data-tables.js?v=20261206-ix2"></script>
+<script defer src="/js/esign-expr.js?v=20261206-es5"></script>
+<script defer src="/js/esign-form.js?v=20261206-es5"></script>
+<script defer src="/js/esign-builder.js?v=20261206-es5"></script>
+<script defer src="/js/esign-admin.js?v=20261206-es5"></script>
 <script defer src="/js/app.js?v=20261206-rc4-rollback"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>

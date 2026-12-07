@@ -11,14 +11,21 @@ updates.
 
 ## Current status
 
-- **Latest stable release:** [`v0.1.13`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.13)
-  (supersedes `v0.1.8`; see [0.1.13](#0113) below). Notes: [`docs/release-notes/2026-12-06-0.1.13.md`](docs/release-notes/2026-12-06-0.1.13.md).
+- **Latest stable release:** [`v0.1.14`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.14)
+  (supersedes `v0.1.13`; see [0.1.14](#0114) below). Notes: [`docs/release-notes/2026-12-07-0.1.14.md`](docs/release-notes/2026-12-07-0.1.14.md).
 - **Nightly:** [`nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly),
   rebuilt from `main`; untested, not for production
 - **Validated server platform:** Debian 13 amd64. Ubuntu Server amd64 with `apt`
   and `systemd` is expected to work; validate it before production use.
 - **Appliance ISO:** not working yet (amd64/UEFI work in progress; not shipped in
   releases)
+
+## 0.1.14
+
+`v0.1.14` adds the e-signature forms add-on (installed disabled) and layout destinations, makes PostgreSQL the only
+database, and ships the security and reliability hardening from the server audit (notes:
+[`docs/release-notes/2026-12-07-0.1.14.md`](docs/release-notes/2026-12-07-0.1.14.md)). Read "Before you update a
+server" in the notes first.
 
 ## 0.1.13
 
@@ -191,7 +198,7 @@ The following packages are sufficient for a Debian 13 amd64 build host:
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
-  git build-essential cmake pkg-config libssl-dev libsqlite3-dev libpq-dev \
+  git build-essential cmake pkg-config libssl-dev libpq-dev postgresql \
   nodejs npm python3
 ```
 
@@ -211,12 +218,55 @@ git clone https://github.com/Sandvich21/screentra-cast.git
 cd screentra-cast
 
 cargo build --release
-cargo test --release
+tools/test-postgres.sh cargo test --release
 python3 -B -m py_compile tools/*.py player-client/scripts/*.py iso/tests/*.py
 
 while IFS= read -r file; do node --check "$file"; done < <(git ls-files '*.js')
 while IFS= read -r file; do bash -n "$file"; done < <(git ls-files '*.sh')
 ```
+
+### Database and tests
+
+PostgreSQL is the only supported database. The server reads
+`SIGNAGE_DATABASE_URL` (libpq `key=value` form such as
+`host=/var/run/postgresql dbname=screentra_cast user=board`, or a
+`postgres://` URL) and applies the migrations in `migrations/postgres/` at
+start-up. `SIGNAGE_REPOSITORY_BACKEND` may be left unset or set to `postgres`;
+the old `sqlite` value is refused at start-up.
+
+The Rust tests need a PostgreSQL server they can create databases on.
+`tools/test-postgres.sh` starts a throwaway cluster (`initdb` from the
+`postgresql` package) on port 55432, sets `TEST_DATABASE_URL`, runs the given
+command (default `cargo test --bin screentra-cast`), and deletes the cluster
+afterwards. Each test clones its own empty database from a migrated template,
+so tests run in parallel. In CI, point `TEST_DATABASE_URL` at a Postgres
+service (a role with `CREATEDB`) and the script runs the command directly. The
+backup tests also call `pg_dump` and `psql` from `/usr/bin`.
+
+Servers installed before PostgreSQL became the default kept their data in
+`data/signage.db`. Current releases cannot open that file: import a copy of it
+with `tools/migrate_sqlite_to_postgres.py` (see `--help`; `--dry-run` inspects
+the file without writing anything), then set `SIGNAGE_REPOSITORY_BACKEND=postgres`
+and `SIGNAGE_DATABASE_URL`.
+
+### Server settings added in the hardening release
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SIGNAGE_DATABASE_POOL_SIZE` | `16` (1–256) | PostgreSQL connections in the pool. Dropped connections are replaced automatically. |
+| `SIGNAGE_TRUSTED_PROXIES` | none | Comma-separated CIDRs of reverse proxies whose `X-Forwarded-For` is believed. Without it, rate limits use the socket peer address. The old `SIGNAGE_TRUSTED_PROXY=1` trusts loopback only. |
+| `SIGNAGE_METRICS_ALLOW` | none | Comma-separated CIDRs that may scrape `/metrics` without signing in. Loopback is always allowed; anyone else needs an admin session. |
+| `SIGNAGE_SIGNING_KEY_FILE` | `$SIGNAGE_DATA_DIR/signing.key` | Token-signing key (32 random bytes, mode 0600), created on first start. Rotate with `screentra-cast --rotate-signing-key`. See `docs/runbooks/token-signing-key.md`. |
+| `SIGNAGE_LEGACY_TOKEN_GRACE_HOURS` | `168` | How long tokens signed with the old password-derived key (or the previous key after a rotation) keep working. |
+| `SIGNAGE_ALLOW_UPDATE_DOWNGRADE` | off | Set to `1` to install a signed update bundle older than the running release. |
+| `SIGNAGE_SHARE_HELPER_SOCKET` | `/run/screentra-cast-share-helper.sock` | Root helper socket used to mount backup shares (the server unit runs with `NoNewPrivileges`, so `sudo` cannot work). |
+
+Existing servers that mount SMB/NFS backup shares need the helper socket once (the installer does this for new
+installs): install `screentra-cast-share-helper.socket` and `screentra-cast-share-helper@.service` as written by
+`static/install/screentra-cast-server-install.sh`, run `systemctl enable --now screentra-cast-share-helper.socket`,
+and remove `/etc/sudoers.d/screentra-cast-share-helper`.
+
+The server drains in-flight requests for up to 10 seconds on `SIGTERM` and before an in-app restart.
 
 The release server binary is produced at:
 
@@ -305,10 +355,10 @@ for the gated client-delivery phase; no custom client code is loaded yet.
 
 Core-owned namespaced addon storage is available through the authenticated admin
 boundary at `GET|PUT|DELETE /api/addons/{addon_id}/storage/{storage_key}`. Values
-are JSON text bounded to 64 KiB, keys are bounded to 128 bytes, and both SQLite
-and PostgreSQL use the same namespace/key contract with upsert and delete
-semantics. This API does not expose raw SQL, arbitrary table creation, the main
-SQLite file, credentials, or unrelated core tables; trusted server containers
+are JSON text bounded to 64 KiB, keys are bounded to 128 bytes, and storage
+uses a namespace/key contract with upsert and delete semantics. This API does
+not expose raw SQL, arbitrary table creation, the core database, credentials,
+or unrelated core tables; trusted server containers
 remain disabled until their separate capability and isolation runtime exists.
 
 Unsigned executable server code and client JavaScript are rejected. A signed
@@ -412,6 +462,6 @@ media through a separate backed-up migration procedure.
 
 ## Project status
 
-`main` carries `v0.1.13`. The latest stable server release is `v0.1.13`. Debian 13 amd64 is the validated platform;
+`main` carries `v0.1.14`. The latest stable server release is `v0.1.14`. Debian 13 amd64 is the validated platform;
 Ubuntu Server amd64 and the appliance ISO need independent validation before production rollout. Security reports:
 see [`SECURITY.md`](SECURITY.md).

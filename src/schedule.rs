@@ -1,10 +1,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::Arc;
 
-use chrono::{DateTime, Datelike, Local, TimeZone, Timelike};
+use chrono::{DateTime, Datelike, Local, Timelike};
 
-use crate::db::Database;
 use crate::models::LayoutSetWithItems;
 
 /// "Every Day" mask (all 7 day-bits set). Stored in the
@@ -96,29 +94,12 @@ fn default_end_action() -> String {
 /// tick can fire up to 30s "late" but the next tick catches it.
 ///
 /// For each active `switch_layout` schedule, this updates the
-/// matching `display_state` row and bumps the refresh epoch so
-/// connected players reload.
-///
-/// If the schedule references a `layout_set_id` (and `layout_id`
-/// is empty), the scheduler picks the current entry from the set
-/// based on the local time and each entry's `interval_secs` -
-/// cycling through the entries automatically.
-///
-/// `power_on` / `power_off` schedules are NOT handled here; they
-/// are dispatched via `crate::api::queue_command` in the player
-/// command pipeline.
-pub async fn run_scheduler(db: Arc<Database>) {
-    let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
-    loop {
-        interval.tick().await;
-        if let Err(e) = apply_active_schedules_at(&db, Local::now()).await {
-            log::error!("Scheduler error: {e}");
-        }
-    }
-}
-
-/// Backend-neutral production scheduler. The SQLite-only helper below remains
-/// available for focused unit tests while runtime work uses ClientRepository.
+/// matching display assignment and bumps the refresh epoch so
+/// connected players reload. If the schedule references a
+/// `layout_set_id` (and `layout_id` is empty), the current entry is
+/// picked from the set by local time and each entry's
+/// `interval_secs`. `display_settings` and power schedules queue a
+/// client command for `target_client`.
 pub async fn run_repository_scheduler(repository: crate::api::ClientRepository) {
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
     loop {
@@ -322,6 +303,18 @@ async fn apply_repository_display_settings_action(
         schedule.brightness,
         schedule.contrast,
     );
+    // The API validates new schedules, but rows written before that validation (or edited in
+    // the database) must not queue a DDC command at an empty or wrong target.
+    if target.is_empty()
+        || schedule.control_method.as_deref() != Some("ddc")
+        || (schedule.brightness.is_none() && schedule.contrast.is_none())
+    {
+        let message = "display_settings schedules require a target client, DDC/CI, and brightness or contrast";
+        let _ = repository
+            .log_schedule_run(&schedule.id, &command, target, false, Some(message), now_rfc)
+            .await;
+        return Ok(());
+    }
     let payload_json = payload.to_string();
     let result = repository
         .queue_client_command(target, &command, Some(&payload_json), now_rfc, Some("scheduler"))
@@ -368,24 +361,34 @@ async fn apply_repository_power_action(
     {
         Ok(()) => {
             let detail = format!("action={command}");
-            let _ = repository.record_audit_event(
-                Some("scheduler"),
-                Some("service"),
-                "client_command_persist",
-                Some(target),
-                "success",
-                Some(&detail),
-                now_rfc,
-            );
-            let _ = repository.record_audit_event(
-                Some("scheduler"),
-                Some("service"),
-                "client_command_create",
-                Some(target),
-                "success",
-                Some(&detail),
-                now_rfc,
-            );
+            if let Err(error) = repository
+                .record_audit_event(
+                    Some("scheduler"),
+                    Some("service"),
+                    "client_command_persist",
+                    Some(target),
+                    "success",
+                    Some(&detail),
+                    now_rfc,
+                )
+                .await
+            {
+                log::warn!("scheduler: audit event client_command_persist for {target} not recorded: {error}");
+            }
+            if let Err(error) = repository
+                .record_audit_event(
+                    Some("scheduler"),
+                    Some("service"),
+                    "client_command_create",
+                    Some(target),
+                    "success",
+                    Some(&detail),
+                    now_rfc,
+                )
+                .await
+            {
+                log::warn!("scheduler: audit event client_command_create for {target} not recorded: {error}");
+            }
             let message = format!("queued {command} via {method}");
             let _ = repository
                 .log_schedule_run(
@@ -509,300 +512,6 @@ fn display_settings_command(
     ("display_settings".to_string(), serde_json::Value::Object(payload))
 }
 
-/// Apply any schedules active at the given local time. Exposed for
-/// tests; production callers should use `run_scheduler`.
-pub async fn apply_active_schedules_at(
-    db: &Arc<Database>,
-    now: DateTime<Local>,
-) -> Result<(), String> {
-    // We use the local time because the user enters schedule times
-    // in their local timezone (e.g. "08:00" means 8 AM on the wall
-    // clock), and the OS timezone (e.g. America/New_York) determines
-    // what "now" actually is. If we used Utc::now() here, schedules
-    // would fire at the wrong wall-clock time.
-    // chrono: 0 = Sunday, 1 = Monday, ..., 6 = Saturday
-    // We store: bit 0 = Sunday, bit 6 = Saturday
-    let day_of_week = now.weekday().num_days_from_sunday() as i32; // 0-6
-    let current_time = format!("{:02}:{:02}", now.hour(), now.minute());
-
-    log::debug!("Scheduler tick: day={day_of_week}, time={current_time}");
-
-    let active = db.get_active_schedules_full(&current_time, day_of_week)?;
-    for schedule in &active {
-        // Dispatch on `schedule.action`. The default is `switch_layout`
-        // (backward compat with rows created before the action column
-        // existed). New actions: `power_on`, `display_sleep`, and `power_off` queue a
-        // `ir_blast` command for `target_client` so the player can
-        // power-cycle the attached display.
-        let action = if schedule.action.is_empty() {
-            "switch_layout"
-        } else {
-            schedule.action.as_str()
-        };
-        let now_rfc = chrono::Utc::now().to_rfc3339();
-        match action {
-            "switch_layout" => {
-                apply_switch_layout(db, schedule, now, &current_time, day_of_week)?;
-            }
-            "display_settings" => {
-                apply_display_settings_action(db, schedule, &now_rfc)?;
-            }
-            "power_on" | "display_sleep" | "power_off" => {
-                apply_power_action(db, schedule, action, &now_rfc)?;
-            }
-            other => {
-                log::warn!(
-                    "Scheduler: schedule {} has unknown action '{other}', skipping",
-                    schedule.id
-                );
-                let msg = format!("unknown action '{other}'");
-                let _ = db.log_schedule_run(
-                    &schedule.id, other, &schedule.display, false, Some(&msg), &now_rfc,
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Default `switch_layout` branch. Resolves the layout_id (single
-/// layout or cycling from a layout_set) and writes the matching
-/// `display_state` row, bumping the refresh epoch if anything changed.
-fn apply_switch_layout(
-    db: &Arc<Database>,
-    schedule: &ScheduleEntry,
-    now: DateTime<Local>,
-    current_time: &str,
-    day_of_week: i32,
-) -> Result<(), String> {
-    let display = &schedule.display;
-    let layout_id = resolve_target_layout(db, schedule, now)?;
-    if layout_id.is_empty() {
-        log::debug!(
-            "Scheduler: display={display} has active switch_layout but no resolvable layout_id (empty set?)"
-        );
-        return Ok(());
-    }
-    let current = db.get_display_assignment(display)?;
-    let needs_update = match &current {
-        Some(c) => c.layout_id.as_deref() != Some(&layout_id),
-        None => true,
-    };
-    if needs_update {
-        log::info!(
-            "Schedule applied: display={display} -> layout={layout_id} (day={day_of_week}, time={current_time})"
-        );
-        db.set_display_assignment(display, Some(&layout_id))?;
-        // Bump the refresh epoch so connected players reload.
-        let _ = db.bump_refresh_epoch();
-        let now_rfc = chrono::Utc::now().to_rfc3339();
-        let _ = db.log_schedule_run(
-            &schedule.id, "switch_layout", display, true, None, &now_rfc,
-        );
-    }
-    Ok(())
-}
-
-fn apply_display_settings_action(
-    db: &Arc<Database>,
-    schedule: &ScheduleEntry,
-    now_rfc: &str,
-) -> Result<(), String> {
-    let target = schedule.target_client.as_deref().unwrap_or("");
-    let (command, payload) = display_settings_command(
-        schedule.display_index.unwrap_or(0),
-        schedule.brightness,
-        schedule.contrast,
-    );
-    if target.is_empty() || schedule.control_method.as_deref() != Some("ddc") || (schedule.brightness.is_none() && schedule.contrast.is_none()) {
-        let message = "display_settings schedules require a target client, DDC/CI, and brightness or contrast";
-        let _ = db.log_schedule_run(&schedule.id, &command, target, false, Some(message), now_rfc);
-        return Ok(());
-    }
-    match crate::api::queue_command(db, target, &command, Some(&payload), Some("scheduler")) {
-        Ok(_) => {
-            let _ = db.log_schedule_run(
-                &schedule.id,
-                &command,
-                target,
-                true,
-                Some("queued display settings via ddc"),
-                now_rfc,
-            );
-        }
-        Err(error) => {
-            let _ = db.log_schedule_run(&schedule.id, &command, target, false, Some(&error), now_rfc);
-        }
-    }
-    Ok(())
-}
-
-/// `power_on` / `power_off` branch. Queues an `ir_blast` command for
-/// `schedule.target_client`. The player polls its command endpoint
-/// and dispatches the IR (or CEC, or HTTP-to-gateway) to actually
-/// toggle power on the attached display. Empty `target_client` is
-/// logged as a failure but does not abort other schedules.
-fn apply_power_action(
-    db: &Arc<Database>,
-    schedule: &ScheduleEntry,
-    action: &str,
-    now_rfc: &str,
-) -> Result<(), String> {
-    let target = schedule
-        .target_client
-        .as_deref()
-        .unwrap_or("")
-        .to_string();
-    if target.is_empty() {
-        let msg = format!("{action} schedule {} has no target_client", schedule.id);
-        log::warn!("Scheduler: {msg}");
-        let _ = db.log_schedule_run(
-            &schedule.id, action, "", false, Some(&msg), now_rfc,
-        );
-        return Ok(());
-    }
-    let control_method = schedule.control_method.as_deref().unwrap_or("auto");
-    let display_index = schedule.display_index.unwrap_or(0);
-    let power_state = schedule
-        .power_state
-        .as_deref()
-        .unwrap_or(match action {
-            "power_on" => "on",
-            "display_sleep" => "sleep",
-            _ => "off",
-        });
-
-    let log_target = format!("{}[{}]", target, display_index);
-
-    let (dispatch_action, payload) = match (control_method, power_state) {
-        (_, "sleep") => (
-            "display_power".to_string(),
-            serde_json::json!({ "state": "off", "display_index": display_index }),
-        ),
-        ("dpms", "on") => (
-            "display_power".to_string(),
-            serde_json::json!({ "state": "on", "display_index": display_index }),
-        ),
-        ("dpms", _) => (
-            "display_power".to_string(),
-            serde_json::json!({ "state": "off", "display_index": display_index }),
-        ),
-        ("ddc", _) => {
-            // DDC/CI VCP D6: 1=on, 2=standby, 4=full power off.
-            // Also used for "sleep" power_state regardless of method (auto path).
-            let vcp_val = match power_state {
-                "on" => 1,
-                "sleep" | "standby" => 2,
-                _ => 4,
-            };
-            let payload = serde_json::json!({ "vcp": "D6", "value": vcp_val, "display_index": display_index });
-            ("ddc_set".to_string(), payload)
-        }
-        ("cec", "off") => {
-            // CEC standby — full power off (display cannot wake via CEC from this state)
-            let cmd = "standby 0";
-            let payload = serde_json::json!({ "cmd": cmd });
-            ("cec_send".to_string(), payload)
-        }
-        ("cec", "on") | ("cec", _) => {
-            // CEC power on
-            let cmd = "pow 0";
-            let payload = serde_json::json!({ "cmd": cmd });
-            ("cec_send".to_string(), payload)
-        }
-        ("auto", "off") => {
-            // Auto + power off → CEC standby
-            let cmd = "standby 0";
-            let payload = serde_json::json!({ "cmd": cmd });
-            ("cec_send".to_string(), payload)
-        }
-        ("ir", _) => {
-            // IR stub — queue ir_blast so it reaches the actor (actor has the stub)
-            let payload = serde_json::json!({ "state": power_state });
-            ("ir_blast".to_string(), payload)
-        }
-        _ => {
-            // Fallback: auto mode, wake → CEC pow
-            let cmd = if power_state == "on" { "pow 0" } else { "standby 0" };
-            let payload = serde_json::json!({ "cmd": cmd });
-            ("cec_send".to_string(), payload)
-        }
-    };
-
-    let queued = crate::api::queue_command(
-        db,
-        &target,
-        &dispatch_action,
-        Some(&payload),
-        Some("scheduler"),
-    );
-    match queued {
-        Ok(_rec) => {
-            log::info!(
-                "Schedule {action}[{log_target}]: queued {dispatch_action} for client {target} (state={power_state}, method={control_method})"
-            );
-            let _ = db.log_schedule_run(
-                &schedule.id, &dispatch_action, &target, true,
-                Some(&format!("queued {dispatch_action} via {control_method}")),
-                now_rfc,
-            );
-        }
-        Err(e) => {
-            log::warn!("Schedule {action}[{log_target}]: queue_command failed for {target}: {e}");
-            let _ = db.log_schedule_run(
-                &schedule.id, &dispatch_action, &target, false, Some(&e), now_rfc,
-            );
-        }
-    }
-    Ok(())
-}
-
-/// Resolve the layout_id that should be shown on `schedule.display`
-/// at local time `now`. Returns an empty string when the schedule
-/// cannot be satisfied (no layout, no entries, etc.).
-///
-/// Two cases:
-/// - `schedule.layout_id` is set: return it verbatim (single layout).
-/// - `schedule.layout_set_id` is set and `layout_id` is empty:
-///   fetch the set, pick the entry whose cumulative-interval
-///   window contains the current position within the schedule's
-///   time window. Return the entry's `layout_id`.
-fn resolve_target_layout(
-    db: &Arc<Database>,
-    schedule: &ScheduleEntry,
-    now: DateTime<Local>,
-) -> Result<String, String> {
-    if !schedule.layout_id.is_empty() {
-        return Ok(schedule.layout_id.clone());
-    }
-    let set_id = match schedule.layout_set_id.as_deref() {
-        Some(s) if !s.is_empty() => s,
-        _ => {
-            // Neither layout_id nor layout_set_id is set.
-            return Ok(String::new());
-        }
-    };
-    let set = match db.get_layout_set(set_id).map_err(|e| e.to_string())? {
-        Some(s) => s,
-        None => {
-            log::warn!(
-                "Scheduler: schedule {} references missing layout_set {set_id}",
-                schedule.id
-            );
-            return Ok(String::new());
-        }
-    };
-    if set.items.is_empty() {
-        log::warn!(
-            "Scheduler: schedule {} references empty layout_set {set_id}",
-            schedule.id
-        );
-        return Ok(String::new());
-    }
-    let entry = pick_entry_from_set(&set, &schedule.start_time, now);
-    Ok(entry.map(|e| e.layout_id.clone()).unwrap_or_default())
-}
-
 /// Pick the layout-set entry that should be active at local time
 /// `now`. The entry's `interval_secs` defines how long it should
 /// show; entries are visited in `position` order (shuffled
@@ -893,8 +602,7 @@ fn parse_hhmm(s: &str) -> (u32, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::Database;
-
+    
     #[test]
     fn ddc_power_modes_use_distinct_mccs_values() {
         let (_, on) = power_command("ddc", "on", 0);
@@ -950,22 +658,18 @@ mod tests {
         }));
     }
     use crate::models::LayoutSetEntry;
-    use rusqlite::Connection;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use tokio::runtime::Runtime;
+    use crate::postgres::PostgresStore;
+    use chrono::TimeZone;
+    use std::sync::Arc;
 
-    /// Build a `Database` open on a unique temp file. Each test
-    /// uses its own path so they can run in parallel.
-    fn fresh_db() -> (Arc<Database>, PathBuf) {
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let n = COUNTER.fetch_add(1, Ordering::SeqCst);
-        let pid = std::process::id();
-        let path = std::env::temp_dir()
-            .join(format!("ripley-sched-test-{pid}-{n}.db"));
-        let _ = std::fs::remove_file(&path);
-        let db = Database::open(path.to_str().unwrap()).expect("open");
-        (Arc::new(db), path)
+    /// A store on its own empty PostgreSQL database (see `crate::test_db`).
+    async fn fresh_db() -> Arc<PostgresStore> {
+        crate::test_db::store().await
+    }
+
+    /// Run one scheduler tick through the production repository path.
+    async fn tick(db: &Arc<PostgresStore>, now: DateTime<Local>) -> Result<(), String> {
+        apply_repository_schedules_at(&crate::api::ClientRepository::Postgres(db.clone()), now).await
     }
 
     fn monday_afternoon() -> DateTime<Local> {
@@ -982,7 +686,7 @@ mod tests {
 
     /// Insert a real `layouts` row so the FK from `schedules.layout_id`
     /// is satisfied. Returns the new layout's id.
-    fn insert_layout(db: &Database, id: &str) -> String {
+    async fn insert_layout(db: &PostgresStore, id: &str) -> String {
         use crate::models::SetScheduleItem;
         let layout = crate::models::Layout {
             id: id.to_string(),
@@ -1000,7 +704,7 @@ mod tests {
             updated_at: "2026-01-01T00:00:00Z".to_string(),
             data_capture: None,
         };
-        db.save_layout(&layout).expect("create layout");
+        db.save_layout(&layout).await.expect("create layout");
         id.to_string()
     }
 
@@ -1069,111 +773,96 @@ mod tests {
         assert_eq!(entry.action, "switch_layout");
     }
 
-    #[test]
-    fn scheduler_applies_active_switch_layout_schedule() {
-        let rt = Runtime::new().expect("runtime");
-        rt.block_on(async {
-            let sched = active_schedule("s1", "TestDisplay", "layout-A");
-            let (db, _path) = fresh_db();
-            insert_layout(&db, "layout-A");
-            db.create_schedule(&sched).expect("create_schedule");
-            assert!(db.get_display_assignment("TestDisplay").unwrap().is_none());
-            apply_active_schedules_at(&db, monday_afternoon())
-                .await
-                .expect("tick");
-            let assignment = db
-                .get_display_assignment("TestDisplay")
+    #[tokio::test]
+    async fn scheduler_applies_active_switch_layout_schedule() {
+        let sched = active_schedule("s1", "TestDisplay", "layout-A");
+        let db = fresh_db().await;
+        insert_layout(&db, "layout-A").await;
+        db.create_schedule(&sched).await.expect("create_schedule");
+        assert!(db.get_display_assignment("TestDisplay").await.unwrap().is_none());
+        tick(&db, monday_afternoon())
+            .await
+            .expect("tick");
+        let assignment = db
+            .get_display_assignment("TestDisplay").await
+            .unwrap()
+            .expect("assignment should now exist");
+        assert_eq!(assignment.layout_id.as_deref(), Some("layout-A"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_idempotent_when_assignment_already_matches() {
+        let sched = active_schedule("s1", "TestDisplay", "layout-A");
+        let db = fresh_db().await;
+        insert_layout(&db, "layout-A").await;
+        db.create_schedule(&sched).await.expect("create_schedule");
+        let now = monday_afternoon();
+        tick(&db, now).await.expect("first tick");
+        let epoch_after_first = db.get_refresh_epoch().await.unwrap();
+        assert!(epoch_after_first > 0);
+        tick(&db, now).await.expect("second tick");
+        let epoch_after_second = db.get_refresh_epoch().await.unwrap();
+        assert_eq!(epoch_after_first, epoch_after_second);
+    }
+
+    #[tokio::test]
+    async fn scheduler_skips_inactive_schedule_by_day_mask() {
+        let mut sched = active_schedule("s1", "TestDisplay", "layout-A");
+        sched.day_of_week = 1 << 6; // Saturday only
+        let db = fresh_db().await;
+        insert_layout(&db, "layout-A").await;
+        db.create_schedule(&sched).await.expect("create_schedule");
+        tick(&db, monday_afternoon())
+            .await
+            .expect("tick");
+        assert!(db.get_display_assignment("TestDisplay").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn scheduler_skips_inactive_schedule_by_time_window() {
+        let mut sched = active_schedule("s1", "TestDisplay", "layout-A");
+        sched.start_time = "22:00".to_string();
+        sched.end_time = "23:00".to_string();
+        let db = fresh_db().await;
+        insert_layout(&db, "layout-A").await;
+        db.create_schedule(&sched).await.expect("create_schedule");
+        tick(&db, monday_afternoon())
+            .await
+            .expect("tick");
+        assert!(db.get_display_assignment("TestDisplay").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn scheduler_applies_overnight_schedule_on_start_and_next_day() {
+        let mut sched = active_schedule("overnight", "TestDisplay", "layout-A");
+        sched.day_of_week = 1 << 1; // Monday start day only
+        sched.start_time = "22:00".to_string();
+        sched.end_time = "02:00".to_string();
+        let db = fresh_db().await;
+        insert_layout(&db, "layout-A").await;
+        db.create_schedule(&sched).await.expect("create_schedule");
+
+        tick(&db, monday_late_evening())
+            .await
+            .expect("Monday late-evening tick");
+        assert_eq!(
+            db.get_display_assignment("TestDisplay").await
                 .unwrap()
-                .expect("assignment should now exist");
-            assert_eq!(assignment.layout_id.as_deref(), Some("layout-A"));
-        });
-    }
+                .and_then(|assignment| assignment.layout_id),
+            Some("layout-A".to_string())
+        );
 
-    #[test]
-    fn scheduler_idempotent_when_assignment_already_matches() {
-        let rt = Runtime::new().expect("runtime");
-        rt.block_on(async {
-            let sched = active_schedule("s1", "TestDisplay", "layout-A");
-            let (db, _path) = fresh_db();
-            insert_layout(&db, "layout-A");
-            db.create_schedule(&sched).expect("create_schedule");
-            let now = monday_afternoon();
-            apply_active_schedules_at(&db, now).await.expect("first tick");
-            let epoch_after_first = db.get_refresh_epoch().unwrap();
-            assert!(epoch_after_first > 0);
-            apply_active_schedules_at(&db, now).await.expect("second tick");
-            let epoch_after_second = db.get_refresh_epoch().unwrap();
-            assert_eq!(epoch_after_first, epoch_after_second);
-        });
-    }
-
-    #[test]
-    fn scheduler_skips_inactive_schedule_by_day_mask() {
-        let rt = Runtime::new().expect("runtime");
-        rt.block_on(async {
-            let mut sched = active_schedule("s1", "TestDisplay", "layout-A");
-            sched.day_of_week = 1 << 6; // Saturday only
-            let (db, _path) = fresh_db();
-            insert_layout(&db, "layout-A");
-            db.create_schedule(&sched).expect("create_schedule");
-            apply_active_schedules_at(&db, monday_afternoon())
-                .await
-                .expect("tick");
-            assert!(db.get_display_assignment("TestDisplay").unwrap().is_none());
-        });
-    }
-
-    #[test]
-    fn scheduler_skips_inactive_schedule_by_time_window() {
-        let rt = Runtime::new().expect("runtime");
-        rt.block_on(async {
-            let mut sched = active_schedule("s1", "TestDisplay", "layout-A");
-            sched.start_time = "22:00".to_string();
-            sched.end_time = "23:00".to_string();
-            let (db, _path) = fresh_db();
-            insert_layout(&db, "layout-A");
-            db.create_schedule(&sched).expect("create_schedule");
-            apply_active_schedules_at(&db, monday_afternoon())
-                .await
-                .expect("tick");
-            assert!(db.get_display_assignment("TestDisplay").unwrap().is_none());
-        });
-    }
-
-    #[test]
-    fn scheduler_applies_overnight_schedule_on_start_and_next_day() {
-        let rt = Runtime::new().expect("runtime");
-        rt.block_on(async {
-            let mut sched = active_schedule("overnight", "TestDisplay", "layout-A");
-            sched.day_of_week = 1 << 1; // Monday start day only
-            sched.start_time = "22:00".to_string();
-            sched.end_time = "02:00".to_string();
-            let (db, _path) = fresh_db();
-            insert_layout(&db, "layout-A");
-            db.create_schedule(&sched).expect("create_schedule");
-
-            apply_active_schedules_at(&db, monday_late_evening())
-                .await
-                .expect("Monday late-evening tick");
-            assert_eq!(
-                db.get_display_assignment("TestDisplay")
-                    .unwrap()
-                    .and_then(|assignment| assignment.layout_id),
-                Some("layout-A".to_string())
-            );
-
-            db.delete_display_assignment("TestDisplay")
-                .expect("clear assignment");
-            apply_active_schedules_at(&db, tuesday_early_morning())
-                .await
-                .expect("Tuesday early-morning tick");
-            assert_eq!(
-                db.get_display_assignment("TestDisplay")
-                    .unwrap()
-                    .and_then(|assignment| assignment.layout_id),
-                Some("layout-A".to_string())
-            );
-        });
+        db.delete_display_assignment("TestDisplay").await
+            .expect("clear assignment");
+        tick(&db, tuesday_early_morning())
+            .await
+            .expect("Tuesday early-morning tick");
+        assert_eq!(
+            db.get_display_assignment("TestDisplay").await
+                .unwrap()
+                .and_then(|assignment| assignment.layout_id),
+            Some("layout-A".to_string())
+        );
     }
 
     // ── Layout-set cycling tests ───────────────────────────────────
@@ -1319,98 +1008,140 @@ mod tests {
         assert_eq!(entry.layout_id, "A");
     }
 
-    #[test]
-    fn scheduler_cycles_through_layout_set() {
+    #[tokio::test]
+    async fn scheduler_cycles_through_layout_set() {
         // End-to-end: create a schedule with layout_set_id and
         // verify the scheduler picks the current entry from the
         // set and writes it to display_state.
-        let rt = Runtime::new().expect("runtime");
-        rt.block_on(async {
-            let (db, _path) = fresh_db();
-            // The `layout_set_entries` table has a FK to
-            // `layouts(id)`, so we must create the layouts before
-            // creating the set. We need a raw Connection for this
-            // since the `Database` struct doesn't expose
-            // layout creation helpers.
-            {
-                let conn = Connection::open(_path.to_str().unwrap()).unwrap();
-                for lid in &["layout-A", "layout-B", "layout-C"] {
-                    conn.execute(
-                        "INSERT INTO layouts                          (id, name, page_type, timing_mode, duration,                           shuffle, interactive, items, created_at, updated_at)                          VALUES (?1, ?1, 'single', 'global', 15, 0, 0, '[]',                          '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
-                        rusqlite::params![lid],
-                    )
-                    .unwrap();
-                }
-            }
-            // Create a layout set with 3 entries, each 60s long.
-            let set = LayoutSetWithItems {
-                id: "test-set".to_string(),
-                name: "test set".to_string(),
-                shuffle: false,
-                dwell_secs: 30,
-                items: vec![
-                    LayoutSetEntry {
-                        id: "test-set-A".to_string(),
-                        layout_set_id: "test-set".to_string(),
-                        layout_id: "layout-A".to_string(),
-                        position: 0,
-                        interval_secs: Some(60),
-                        transition: None,
-                    },
-                    LayoutSetEntry {
-                        id: "test-set-B".to_string(),
-                        layout_set_id: "test-set".to_string(),
-                        layout_id: "layout-B".to_string(),
-                        position: 1,
-                        interval_secs: Some(60),
-                        transition: None,
-                    },
-                    LayoutSetEntry {
-                        id: "test-set-C".to_string(),
-                        layout_set_id: "test-set".to_string(),
-                        layout_id: "layout-C".to_string(),
-                        position: 2,
-                        interval_secs: Some(60),
-                        transition: None,
-                    },
-                ],
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                updated_at: "2026-01-01T00:00:00Z".to_string(),
-            };
-            db.create_layout_set(&set).expect("create set");
-            // Create a schedule that uses the set.
-            let sched = ScheduleEntry {
-                id: "cycle-sched".to_string(),
-                display: "CycleDisplay".to_string(),
-                layout_id: "".to_string(), // empty - use the set
-                layout_set_id: Some("test-set".to_string()),
-                day_of_week: DAY_EVERY,
-                start_time: "00:00".to_string(),
-                end_time: "23:59".to_string(),
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-                action: "switch_layout".to_string(),
-                target_client: None,
-                power_state: None,
-                display_name: Some("Cycle Display".to_string()),
-                control_method: None,
-                display_index: None,
-            brightness: None,
-            contrast: None,
-            end_action: "none".to_string(),
-            };
-            db.create_schedule(&sched).expect("create schedule");
+        let db = fresh_db().await;
+        // The `layout_set_entries` table has a FK to
+        // `layouts(id)`, so we must create the layouts before
+        // creating the set.
+        for lid in ["layout-A", "layout-B", "layout-C"] {
+            insert_layout(&db, lid).await;
+        }
+        // Create a layout set with 3 entries, each 60s long.
+        let set = LayoutSetWithItems {
+            id: "test-set".to_string(),
+            name: "test set".to_string(),
+            shuffle: false,
+            dwell_secs: 30,
+            items: vec![
+                LayoutSetEntry {
+                    id: "test-set-A".to_string(),
+                    layout_set_id: "test-set".to_string(),
+                    layout_id: "layout-A".to_string(),
+                    position: 0,
+                    interval_secs: Some(60),
+                    transition: None,
+                },
+                LayoutSetEntry {
+                    id: "test-set-B".to_string(),
+                    layout_set_id: "test-set".to_string(),
+                    layout_id: "layout-B".to_string(),
+                    position: 1,
+                    interval_secs: Some(60),
+                    transition: None,
+                },
+                LayoutSetEntry {
+                    id: "test-set-C".to_string(),
+                    layout_set_id: "test-set".to_string(),
+                    layout_id: "layout-C".to_string(),
+                    position: 2,
+                    interval_secs: Some(60),
+                    transition: None,
+                },
+            ],
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        db.create_layout_set(&set).await.expect("create set");
+        // Create a schedule that uses the set.
+        let sched = ScheduleEntry {
+            id: "cycle-sched".to_string(),
+            display: "CycleDisplay".to_string(),
+            layout_id: "".to_string(), // empty - use the set
+            layout_set_id: Some("test-set".to_string()),
+            day_of_week: DAY_EVERY,
+            start_time: "00:00".to_string(),
+            end_time: "23:59".to_string(),
+            created_at: "2026-01-01T00:00:00Z".to_string(),
+            action: "switch_layout".to_string(),
+            target_client: None,
+            power_state: None,
+            display_name: Some("Cycle Display".to_string()),
+            control_method: None,
+            display_index: None,
+        brightness: None,
+        contrast: None,
+        end_action: "none".to_string(),
+        };
+        db.create_schedule(&sched).await.expect("create schedule");
 
-            // Tick at 00:00:30 - should be in layout-A.
-            let t1 = Local.with_ymd_and_hms(2026, 9, 14, 0, 0, 30).unwrap();
-            apply_active_schedules_at(&db, t1).await.expect("tick 1");
-            let a1 = db.get_display_assignment("CycleDisplay").unwrap();
-            assert_eq!(a1.unwrap().layout_id.as_deref(), Some("layout-A"));
+        // Tick at 00:00:30 - should be in layout-A.
+        let t1 = Local.with_ymd_and_hms(2026, 9, 14, 0, 0, 30).unwrap();
+        tick(&db, t1).await.expect("tick 1");
+        let a1 = db.get_display_assignment("CycleDisplay").await.unwrap();
+        assert_eq!(a1.unwrap().layout_id.as_deref(), Some("layout-A"));
 
-            // Tick at 00:01:30 - should advance to layout-B.
-            let t2 = Local.with_ymd_and_hms(2026, 9, 14, 0, 1, 30).unwrap();
-            apply_active_schedules_at(&db, t2).await.expect("tick 2");
-            let a2 = db.get_display_assignment("CycleDisplay").unwrap();
-            assert_eq!(a2.unwrap().layout_id.as_deref(), Some("layout-B"));
-        });
+        // Tick at 00:01:30 - should advance to layout-B.
+        let t2 = Local.with_ymd_and_hms(2026, 9, 14, 0, 1, 30).unwrap();
+        tick(&db, t2).await.expect("tick 2");
+        let a2 = db.get_display_assignment("CycleDisplay").await.unwrap();
+        assert_eq!(a2.unwrap().layout_id.as_deref(), Some("layout-B"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_power_action_records_both_audit_events() {
+        let db = fresh_db().await;
+        insert_layout(&db, "layout-A").await;
+        db.client_for_tests().await
+            .batch_execute(
+                "INSERT INTO clients (id, name, address, last_seen) VALUES ('power-client', 'Power client', '127.0.0.1', '2026-09-14T00:00:00Z')",
+            )
+            .await
+            .expect("insert client");
+        let mut sched = active_schedule("power", "TestDisplay", "layout-A");
+        sched.action = "power_off".to_string();
+        sched.target_client = Some("power-client".to_string());
+        db.create_schedule(&sched).await.expect("create_schedule");
+        tick(&db, monday_afternoon()).await.expect("tick");
+        let events = db.list_audit_events(50).await.expect("audit events");
+        let kinds: Vec<&str> = events
+            .iter()
+            .filter(|event| event.actor.as_deref() == Some("scheduler"))
+            .map(|event| event.event_type.as_str())
+            .collect();
+        assert!(kinds.contains(&"client_command_persist"), "{kinds:?}");
+        assert!(kinds.contains(&"client_command_create"), "{kinds:?}");
+    }
+
+    #[tokio::test]
+    async fn scheduler_refuses_invalid_display_settings_rows() {
+        let db = fresh_db().await;
+        insert_layout(&db, "layout-A").await;
+        db.client_for_tests().await
+            .batch_execute(
+                "INSERT INTO clients (id, name, address, last_seen) VALUES ('ddc-client', 'DDC client', '127.0.0.1', '2026-09-14T00:00:00Z')",
+            )
+            .await
+            .expect("insert client");
+        let mut sched = active_schedule("ddc-bad", "TestDisplay", "layout-A");
+        sched.action = "display_settings".to_string();
+        sched.target_client = Some("ddc-client".to_string());
+        sched.control_method = Some("cec".to_string());
+        sched.brightness = Some(40);
+        db.create_schedule(&sched).await.expect("create_schedule");
+        tick(&db, monday_afternoon()).await.expect("tick");
+        let runs = db.list_schedule_runs(10).await.expect("runs");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!(!runs[0].success);
+        let queued: i64 = db
+            .client_for_tests().await
+            .query_one("SELECT count(*) FROM client_commands WHERE client_id='ddc-client'", &[])
+            .await
+            .expect("count")
+            .get(0);
+        assert_eq!(queued, 0);
     }
 }

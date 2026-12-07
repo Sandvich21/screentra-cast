@@ -1,7 +1,7 @@
 // HMAC-signed token + session cookie auth for the signage admin UI.
-use crate::db::{Database, UserRecord};
+use crate::records::UserRecord;
 use crate::postgres::PostgresStore;
-use crate::rate_limit::{Decision, RateLimiter, POLICY_AUTH_LOGIN};
+use crate::rate_limit::{Decision, RateLimiter, POLICY_AUTH_LOGIN, POLICY_AUTH_LOGIN_IP};
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
@@ -15,13 +15,12 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
-use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    collections::HashSet,
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
@@ -32,32 +31,13 @@ type HmacSha256 = Hmac<Sha256>;
 const MAX_SIGNED_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_SIGNED_PAYLOAD_BYTES: usize = 8 * 1024;
 const PLAYER_CAPABILITY_TTL_SECS: u64 = 3600;
-const MAX_GOOGLE_RESPONSE_BYTES: usize = 64 * 1024;
-
-async fn read_google_json<T: serde::de::DeserializeOwned>(
-    response: reqwest::Response,
-) -> Result<T, String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_GOOGLE_RESPONSE_BYTES as u64)
-    {
-        return Err("Google response exceeds size limit".to_string());
-    }
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| error.to_string())?;
-        if bytes.len().saturating_add(chunk.len()) > MAX_GOOGLE_RESPONSE_BYTES {
-            return Err("Google response exceeds size limit".to_string());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
-}
-
 #[derive(Clone)]
 pub struct AuthState {
+    /// Signs every new token (random, from `crate::signing_key`).
     key: Vec<u8>,
+    /// Also accepted when verifying: the previous or legacy password-derived key during the
+    /// migration grace period (see `crate::signing_key`).
+    accepted_keys: Arc<Vec<Vec<u8>>>,
     ttl: Duration,
     revoked: Arc<RwLock<HashSet<String>>>,
     login_limiter: Arc<RateLimiter>,
@@ -70,18 +50,9 @@ pub struct AuthAppState {
     pub repository: AuthRepository,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionState {
-    Active,
-    Revoked,
-    MissingOrExpired,
-}
-
-/// Backend-neutral authentication repository. SQLite remains the default
-/// adapter while PostgreSQL is introduced behind the same async boundary.
+/// Authentication repository (PostgreSQL).
 #[derive(Clone)]
 pub enum AuthRepository {
-    Sqlite(Arc<Database>),
     Postgres(Arc<PostgresStore>),
 }
 
@@ -91,14 +62,12 @@ impl AuthRepository {
         username: &str,
     ) -> Result<Option<(String, String, String)>, String> {
         match self {
-            Self::Sqlite(db) => db.find_active_user_credentials(username),
             Self::Postgres(db) => db.find_active_user_credentials(username).await,
         }
     }
 
     async fn record_user_login(&self, username: &str, now: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.record_user_login(username, now),
             Self::Postgres(db) => db.record_user_login(username, now).await,
         }
     }
@@ -108,14 +77,12 @@ impl AuthRepository {
         username: &str,
     ) -> Result<Option<(String, String, String, bool, Option<String>)>, String> {
         match self {
-            Self::Sqlite(db) => db.get_user_account(username),
             Self::Postgres(db) => db.get_user_account(username).await,
         }
     }
 
     async fn get_active_password_hash(&self, username: &str) -> Result<Option<String>, String> {
         match self {
-            Self::Sqlite(db) => db.get_active_password_hash(username),
             Self::Postgres(db) => db.get_active_password_hash(username).await,
         }
     }
@@ -127,14 +94,12 @@ impl AuthRepository {
         now: &str,
     ) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.update_user_password(username, password_hash, now),
             Self::Postgres(db) => db.update_user_password(username, password_hash, now).await,
         }
     }
 
     async fn clear_google_binding(&self, username: &str, now: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.clear_google_binding(username, now),
             Self::Postgres(db) => db.clear_google_binding(username, now).await,
         }
     }
@@ -147,7 +112,6 @@ impl AuthRepository {
         now: &str,
     ) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.bind_google_account(username, google_sub, google_email, now),
             Self::Postgres(db) => {
                 db.bind_google_account(username, google_sub, google_email, now)
                     .await
@@ -160,34 +124,12 @@ impl AuthRepository {
         google_sub: &str,
     ) -> Result<Option<(String, String)>, String> {
         match self {
-            Self::Sqlite(db) => db.find_active_google_user(google_sub),
             Self::Postgres(db) => db.find_active_google_user(google_sub).await,
-        }
-    }
-
-    async fn session_state(&self, token: &str) -> Result<SessionState, String> {
-        match self {
-            Self::Sqlite(db) => db
-                .session_state(token)
-                .map(|state| match state {
-                    Some(true) => SessionState::Revoked,
-                    Some(false) => SessionState::Active,
-                    None => SessionState::MissingOrExpired,
-                }),
-            Self::Postgres(db) => db.session_state(token).await.map(|state| match state {
-                Some(true) => SessionState::Revoked,
-                Some(false) => SessionState::Active,
-                None => SessionState::MissingOrExpired,
-            }),
         }
     }
 
     async fn revoke_session(&self, token: &str) -> Result<u64, String> {
         match self {
-            Self::Sqlite(db) => {
-                db.revoke_session(token);
-                Ok(1)
-            }
             Self::Postgres(db) => db.revoke_session(token).await,
         }
     }
@@ -197,7 +139,6 @@ impl AuthRepository {
         token: &str,
     ) -> Result<Option<(String, Option<String>, Option<bool>)>, String> {
         match self {
-            Self::Sqlite(db) => db.session_principal(token),
             Self::Postgres(db) => db.session_principal(token).await,
         }
     }
@@ -209,35 +150,30 @@ impl AuthRepository {
         expires_at: i64,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.create_session(token, username, expires_at),
             Self::Postgres(db) => db.create_session(token, username, expires_at).await,
         }
     }
 
     pub(crate) async fn purge_expired_sessions(&self) -> Result<u64, String> {
         match self {
-            Self::Sqlite(db) => db.purge_expired_sessions().map(|count| count as u64),
             Self::Postgres(db) => db.purge_expired_sessions().await,
         }
     }
 
     pub(crate) async fn list_users(&self) -> Result<Vec<UserRecord>, String> {
         match self {
-            Self::Sqlite(db) => db.list_users(),
             Self::Postgres(db) => db.list_users().await,
         }
     }
 
     pub(crate) async fn get_user(&self, id: &str) -> Result<Option<UserRecord>, String> {
         match self {
-            Self::Sqlite(db) => db.get_user(id),
             Self::Postgres(db) => db.get_user(id).await,
         }
     }
 
     pub(crate) async fn count_active_admins(&self) -> Result<i64, String> {
         match self {
-            Self::Sqlite(db) => db.count_active_admins(),
             Self::Postgres(db) => db.count_active_admins().await,
         }
     }
@@ -253,15 +189,6 @@ impl AuthRepository {
         occurred_at: &str,
     ) -> Result<i64, String> {
         match self {
-            Self::Sqlite(db) => db.record_audit_event(
-                Some(actor),
-                Some(role),
-                event_type,
-                Some(target),
-                outcome,
-                Some(detail),
-                occurred_at,
-            ),
             Self::Postgres(db) => db
                 .record_audit_event(
                     Some(actor),
@@ -287,7 +214,6 @@ impl AuthRepository {
         now: &str,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.create_user(id, username, display_name, role, password_hash, active, now),
             Self::Postgres(db) => db.create_user(id, username, display_name, role, password_hash, active, now).await,
         }
     }
@@ -301,7 +227,6 @@ impl AuthRepository {
         now: &str,
     ) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.create_initial_admin(id, username, display_name, password_hash, now),
             Self::Postgres(db) => db
                 .create_initial_admin(id, username, display_name, password_hash, now)
                 .await,
@@ -319,14 +244,12 @@ impl AuthRepository {
         now: &str,
     ) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.update_user(id, username, display_name, role, password_hash, active, now),
             Self::Postgres(db) => db.update_user(id, username, display_name, role, password_hash, active, now).await,
         }
     }
 
     pub(crate) async fn delete_user_record(&self, id: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.delete_user(id),
             Self::Postgres(db) => db.delete_user_record(id).await,
         }
     }
@@ -371,16 +294,25 @@ impl AuthState {
                  deployment."
             );
         }
+        // The pre-0.1.14 key, derived from the admin password. Only ever used to verify tokens
+        // issued before the upgrade, during the migration grace period.
         let mut mac =
             HmacSha256::new_from_slice(key_input.as_bytes()).expect("HMAC accepts any key length");
         mac.update(b"ripley-signage/v1");
-        let key = mac.finalize().into_bytes().to_vec();
+        let legacy_key = mac.finalize().into_bytes().to_vec();
+        let keys = crate::signing_key::load(legacy_key);
+        log::info!(
+            "auth: token-signing key from {} ({} older key(s) accepted during migration)",
+            keys.source,
+            keys.accepted.len()
+        );
         let ttl = std::env::var("SIGNAGE_SESSION_TTL_SECONDS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(15 * 60); // default 15 minutes
         AuthState {
-            key,
+            key: keys.current,
+            accepted_keys: Arc::new(keys.accepted),
             ttl: Duration::from_secs(ttl),
             revoked: Arc::new(RwLock::new(HashSet::new())),
             login_limiter: Arc::new(RateLimiter::new()),
@@ -480,10 +412,16 @@ impl AuthState {
             return None;
         }
         let sig_bytes: Vec<u8> = URL_SAFE_NO_PAD.decode(sig.as_bytes()).ok()?;
-        let mut mac = HmacSha256::new_from_slice(&self.key).ok()?;
-        mac.update(&payload_bytes);
-        let expected = mac.finalize().into_bytes();
-        if expected.ct_eq(&sig_bytes).unwrap_u8() != 1 {
+        let valid = std::iter::once(&self.key)
+            .chain(self.accepted_keys.iter())
+            .any(|key| {
+                let Ok(mut mac) = HmacSha256::new_from_slice(key) else {
+                    return false;
+                };
+                mac.update(&payload_bytes);
+                mac.finalize().into_bytes().ct_eq(&sig_bytes).unwrap_u8() == 1
+            });
+        if !valid {
             return None;
         }
         serde_json::from_slice(&payload_bytes).ok()
@@ -683,6 +621,15 @@ pub fn hash_password(password: &str) -> String {
         .to_string()
 }
 
+/// `verify_password` on the blocking pool: Argon2 takes tens of milliseconds of CPU, which would otherwise stall an
+/// async worker thread (and every request queued on it) for each login, step-up or PIN check.
+pub async fn verify_password_off_thread(password: &str, stored: &str) -> bool {
+    let (password, stored) = (password.to_owned(), stored.to_owned());
+    tokio::task::spawn_blocking(move || verify_password(&password, &stored))
+        .await
+        .unwrap_or(false)
+}
+
 pub fn verify_password(password: &str, stored: &str) -> bool {
     if let Ok(parsed) = PasswordHash::new(stored) {
         return Argon2::default()
@@ -724,7 +671,7 @@ async fn authenticate_db_user(
         .await
         .ok()
         .flatten()?;
-    if !verify_password(password, &row.2) {
+    if !verify_password_off_thread(password, &row.2).await {
         return None;
     }
     let now = chrono::Utc::now().to_rfc3339();
@@ -782,38 +729,11 @@ async fn current_username(auth: &AuthState, headers: &HeaderMap) -> Option<Strin
         .map(|v| v.to_string())
 }
 
-fn google_client_id() -> Option<String> {
-    std::env::var("SIGNAGE_GOOGLE_CLIENT_ID")
-        .ok()
-        .or_else(|| std::env::var("GOOGLE_CLIENT_ID").ok())
-        .filter(|v| !v.trim().is_empty())
-}
-fn google_client_secret() -> Option<String> {
-    std::env::var("SIGNAGE_GOOGLE_CLIENT_SECRET")
-        .ok()
-        .or_else(|| std::env::var("GOOGLE_CLIENT_SECRET").ok())
-        .filter(|v| !v.trim().is_empty())
-}
 fn google_configured() -> bool {
-    google_client_id().is_some() && google_client_secret().is_some()
+    crate::oidc::missing_config().is_none()
 }
 
-fn public_base(headers: &HeaderMap) -> String {
-    if let Ok(v) = std::env::var("SIGNAGE_PUBLIC_URL") {
-        if !v.trim().is_empty() {
-            return v.trim_end_matches('/').to_string();
-        }
-    }
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost:3000");
-    format!("https://{}", host)
-}
-
-fn google_redirect_uri(headers: &HeaderMap) -> String {
-    format!("{}/api/auth/google/callback", public_base(headers))
-}
+pub(crate) const GOOGLE_ADMIN_CALLBACK: &str = "/api/auth/google/callback";
 
 pub(crate) fn request_is_https(headers: &HeaderMap) -> bool {
     if let Some(proto) = headers
@@ -862,94 +782,15 @@ fn clear_session_cookie_value(headers: &HeaderMap) -> Option<&'static str> {
     }
 }
 
-fn state_key() -> Option<Vec<u8>> {
-    let key = std::env::var("SIGNAGE_AUTH_SECRET").ok()?.into_bytes();
-    (key.len() >= 32).then_some(key)
-}
-fn oauth_state_store() -> &'static Mutex<HashMap<String, u64>> {
-    static STORE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-fn sign_google_state(mode: &str, username: Option<&str>) -> Option<String> {
-    let nonce = uuid::Uuid::new_v4().to_string();
-    let issued_at = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let body = serde_json::json!({"mode":mode,"username":username.unwrap_or(""),"nonce":nonce,"iat":issued_at})
-        .to_string();
-    let body64 = URL_SAFE_NO_PAD.encode(body.as_bytes());
-    let mut mac = HmacSha256::new_from_slice(&state_key()?).ok()?;
-    mac.update(body64.as_bytes());
-    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    let mut store = oauth_state_store().lock().ok()?;
-    store.retain(|_, timestamp| issued_at.saturating_sub(*timestamp) <= 900);
-    if store.len() >= 4096 {
-        store.clear();
+fn google_start(headers: &HeaderMap, mode: &str, username: Option<&str>) -> Result<Response, (StatusCode, String)> {
+    let cfg = crate::oidc::Config::from_env().map_err(|m| (StatusCode::SERVICE_UNAVAILABLE, m))?;
+    let started = crate::oidc::begin(&cfg, &format!("admin-{mode}"), serde_json::json!({"username": username.unwrap_or("")}), GOOGLE_ADMIN_CALLBACK, None);
+    let mut resp = Json(serde_json::json!({"configured": true, "url": started.url})).into_response();
+    let secure = request_is_https(headers) || cfg.public_base.starts_with("https://");
+    if let Ok(v) = HeaderValue::from_str(&crate::oidc::binding_cookie(&started.binding, secure)) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
     }
-    store.insert(nonce, issued_at);
-    Some(format!("{}.{}", body64, sig))
-}
-fn verify_google_state(state: &str) -> Option<serde_json::Value> {
-    if state.len() > MAX_SIGNED_TOKEN_BYTES {
-        return None;
-    }
-    let (body64, sig) = state.rsplit_once('.')?;
-    if body64.len() > MAX_SIGNED_PAYLOAD_BYTES * 2 || sig.len() > 256 {
-        return None;
-    }
-    let mut mac = HmacSha256::new_from_slice(&state_key()?).ok()?;
-    mac.update(body64.as_bytes());
-    let expected = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    if expected.as_bytes().ct_eq(sig.as_bytes()).unwrap_u8() != 1 {
-        return None;
-    }
-    let body = URL_SAFE_NO_PAD.decode(body64.as_bytes()).ok()?;
-    if body.len() > MAX_SIGNED_PAYLOAD_BYTES {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
-    let issued_at = value.get("iat")?.as_u64()?;
-    let nonce = value.get("nonce")?.as_str()?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    if now.saturating_sub(issued_at) > 600 {
-        return None;
-    }
-    let mut store = oauth_state_store().lock().ok()?;
-    if store.remove(nonce).is_none() {
-        return None;
-    }
-    Some(value)
-}
-
-fn google_auth_url(
-    headers: &HeaderMap,
-    mode: &str,
-    username: Option<&str>,
-) -> Result<String, (StatusCode, String)> {
-    let client_id = google_client_id().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Google OAuth is not configured".to_string(),
-    ))?;
-    if google_client_secret().is_none() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Google OAuth is not configured".to_string(),
-        ));
-    }
-    let mut url = Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
-    url.query_pairs_mut()
-        .append_pair("client_id", &client_id)
-        .append_pair("redirect_uri", &google_redirect_uri(headers))
-        .append_pair("response_type", "code")
-        .append_pair("scope", "openid email profile")
-        .append_pair("prompt", "select_account")
-        .append_pair(
-            "state",
-            &sign_google_state(mode, username).ok_or((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "OAuth state signing is not configured".to_string(),
-            ))?,
-        );
-    Ok(url.to_string())
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -1150,6 +991,7 @@ mod csrf_tests {
 pub async fn login(
     State(state): State<AuthAppState>,
     headers: HeaderMap,
+    conn: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(body): Json<LoginRequest>,
 ) -> Result<Response, (StatusCode, String)> {
     // Rate-limit by client IP. We deliberately use the socket peer identity
@@ -1158,12 +1000,17 @@ pub async fn login(
     // CSRF check: reject cross-origin POSTs to /api/auth/login.
     csrf_check_login(&headers)?;
 
-    let ip = client_ip(&headers);
+    let ip = client_ip(&headers, conn.as_ref().map(|info| info.0 .0.ip()));
     let auth = &state.auth;
-    match auth
-        .login_limiter()
-        .check(&format!("login:{}", ip), POLICY_AUTH_LOGIN)
-    {
+    // Failed attempts are limited per account and source address, so one
+    // device guessing passwords cannot lock every administrator out; a looser
+    // per-address bucket stops one source from spraying many accounts.
+    let account_key = login_limit_key(&ip, body.username.as_deref());
+    let decision = match auth.login_limiter().check(&format!("login-ip:{ip}"), POLICY_AUTH_LOGIN_IP) {
+        Decision::Allow => auth.login_limiter().check(&account_key, POLICY_AUTH_LOGIN),
+        deny => deny,
+    };
+    match decision {
         Decision::Allow => {}
         Decision::Deny { retry_after_secs } => {
             log::warn!(
@@ -1207,7 +1054,7 @@ pub async fn login(
     };
     // Evict the successful attempt from the rate limiter so it does not
     // count against the 5-attempt failed-login budget.
-    auth.login_limiter().evict(&format!("login:{}", ip));
+    auth.login_limiter().evict(&account_key);
 
     log::info!(
         "auth: successful login from ip={} user={} role={}",
@@ -1347,7 +1194,7 @@ pub async fn step_up(
         }
     };
     let valid = if let Some(hash) = stored_hash.as_deref() {
-        verify_password(&body.password, hash)
+        verify_password_off_thread(&body.password, hash).await
     } else {
         let legacy_admin = if principal.username.eq_ignore_ascii_case("admin") {
             state
@@ -1510,7 +1357,7 @@ pub async fn change_password(
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "User not found".to_string()))?;
-    if !verify_password(&body.current_password, &stored) {
+    if !verify_password_off_thread(&body.current_password, &stored).await {
         return Err((
             StatusCode::UNAUTHORIZED,
             "Current password is incorrect".to_string(),
@@ -1529,7 +1376,7 @@ pub async fn change_password(
 pub async fn google_bind_url(
     State(state): State<AuthAppState>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     let username = current_username(&state.auth, &headers)
         .await
         .ok_or((StatusCode::UNAUTHORIZED, "auth required".to_string()))?;
@@ -1539,17 +1386,13 @@ pub async fn google_bind_url(
             "Create a database admin user before binding Google SSO".to_string(),
         ));
     }
-    Ok(Json(
-        serde_json::json!({"configured": google_configured(), "url": google_auth_url(&headers, "bind", Some(&username))?}),
-    ))
+    google_start(&headers, "bind", Some(&username))
 }
 
 pub async fn google_login_url(
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    Ok(Json(
-        serde_json::json!({"configured": google_configured(), "url": google_auth_url(&headers, "login", None)?}),
-    ))
+) -> Result<Response, (StatusCode, String)> {
+    google_start(&headers, "login", None)
 }
 
 pub async fn google_unbind(
@@ -1573,27 +1416,22 @@ pub async fn google_unbind(
     Ok(Json(serde_json::json!({"ok":true})))
 }
 
-#[derive(Deserialize)]
-struct GoogleTokenResponse {
-    access_token: String,
-}
-#[derive(Deserialize)]
-struct GoogleUserInfo {
-    sub: String,
-    email: Option<String>,
-}
-
 pub async fn google_callback(
     State(state): State<AuthAppState>,
     headers: HeaderMap,
     Query(q): Query<GoogleCallbackQuery>,
 ) -> Response {
+    let secure = request_is_https(&headers);
     let fail = |msg: &str| {
-        Redirect::temporary(&format!(
+        let mut r = Redirect::temporary(&format!(
             "/?google_error={}",
             url::form_urlencoded::byte_serialize(msg.as_bytes()).collect::<String>()
         ))
-        .into_response()
+        .into_response();
+        if let Ok(v) = HeaderValue::from_str(&crate::oidc::clear_binding_cookie(secure)) {
+            r.headers_mut().append(header::SET_COOKIE, v);
+        }
+        r
     };
     if let Some(e) = q.error.as_deref() {
         return fail(e);
@@ -1601,61 +1439,45 @@ pub async fn google_callback(
     let Some(code) = q.code.as_deref() else {
         return fail("missing_code");
     };
-    let Some(st) = q.state.as_deref().and_then(verify_google_state) else {
-        return fail("bad_state");
+    let pending = match crate::oidc::take_pending(&headers, q.state.as_deref().unwrap_or("")) {
+        Ok(p) if p.purpose.starts_with("admin-") => p,
+        Ok(_) => return fail("bad_state"),
+        Err(e) => return fail(&e),
     };
-    let mode = st.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    let st = pending.data.clone();
+    let mode = pending.purpose.trim_start_matches("admin-").to_string();
+    let mode = mode.as_str();
     if mode == "bind" {
+        // The pending sign-in was created by an authenticated request and is bound to this
+        // browser by cookie.  If this browser is signed in as someone else, refuse.
         let expected = st.get("username").and_then(|v| v.as_str()).unwrap_or("");
-        if expected.is_empty() || current_username(&state.auth, &headers).await.as_deref() != Some(expected) {
+        if expected.is_empty() {
             return fail("bind_session_mismatch");
         }
+        if let Some(current) = current_username(&state.auth, &headers).await {
+            if current != expected {
+                return fail("bind_session_mismatch");
+            }
+        }
     }
-    let client_id = match google_client_id() {
-        Some(v) => v,
-        None => return fail("google_not_configured"),
+    let cfg = match crate::oidc::Config::from_env() {
+        Ok(c) => c,
+        Err(_) => return fail("google_not_configured"),
     };
-    let client_secret = match google_client_secret() {
-        Some(v) => v,
-        None => return fail("google_not_configured"),
-    };
-    let client = reqwest::Client::new();
-    let token = match client
-        .post("https://oauth2.googleapis.com/token")
-        .form(&[
-            ("code", code),
-            ("client_id", &client_id),
-            ("client_secret", &client_secret),
-            ("redirect_uri", &google_redirect_uri(&headers)),
-            ("grant_type", "authorization_code"),
-        ])
-        .send()
-        .await
-    {
-        Ok(r) => match read_google_json::<GoogleTokenResponse>(r).await {
-            Ok(t) => t,
-            Err(_) => return fail("token_parse_failed"),
-        },
-        Err(_) => return fail("token_exchange_failed"),
-    };
-    let info = match client
-        .get("https://openidconnect.googleapis.com/v1/userinfo")
-        .bearer_auth(&token.access_token)
-        .send()
-        .await
-    {
-        Ok(r) => match read_google_json::<GoogleUserInfo>(r).await {
-            Ok(i) => i,
-            Err(_) => return fail("userinfo_parse_failed"),
-        },
-        Err(_) => return fail("userinfo_failed"),
+    let info = match crate::oidc::finish(&cfg, &pending, code).await {
+        Ok(i) => i,
+        Err(e) => {
+            log::warn!("google sign-in rejected: {}", e);
+            return fail(&e);
+        }
     };
     if mode == "bind" {
         let username = st.get("username").and_then(|v| v.as_str()).unwrap_or("");
         if username.is_empty() || username == "admin" {
             return fail("bad_bind_user");
         }
-        let email = info.email.unwrap_or_default();
+        // Only a Google-verified email is recorded.
+        let email = info.email.clone().unwrap_or_default();
         if let Err(e) = state
             .repository
             .bind_google_account(
@@ -1743,39 +1565,123 @@ pub fn extract_step_up_token(headers: &HeaderMap) -> Option<String> {
 #[allow(dead_code)]
 pub struct AuthUser;
 
-/// Resolve the client IP from request headers. Behavior depends on the
-/// `SIGNAGE_TRUSTED_PROXY` env var:
+/// Rate-limit key for failed logins: one bucket per source address and account.
+pub fn login_limit_key(ip: &str, username: Option<&str>) -> String {
+    let account = username.unwrap_or("").trim().to_lowercase();
+    let account = if account.is_empty() { "admin".to_string() } else { account };
+    format!("login:{ip}:{account}")
+}
+
+/// One trusted reverse-proxy address or network (`10.0.0.0/8`, `::1`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustedNet {
+    addr: std::net::IpAddr,
+    prefix: u8,
+}
+
+impl TrustedNet {
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        let (addr, prefix) = match value.split_once('/') {
+            Some((addr, prefix)) => (addr.trim(), Some(prefix.trim().parse::<u8>().ok()?)),
+            None => (value, None),
+        };
+        let addr: std::net::IpAddr = addr.parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.unwrap_or(max);
+        (prefix <= max).then_some(Self { addr, prefix })
+    }
+
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        use std::net::IpAddr;
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+            other => other,
+        };
+        match (self.addr, ip) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(self.prefix)) };
+                (u32::from(net) & mask) == (u32::from(ip) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = if self.prefix == 0 { 0 } else { u128::MAX << (128 - u32::from(self.prefix)) };
+                (u128::from(net) & mask) == (u128::from(ip) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Trusted reverse proxies from the environment.
 ///
-/// - `SIGNAGE_TRUSTED_PROXY=1` (default off): honors `X-Real-IP` /
-///   `X-Forwarded-For`. Operators MUST set this when running behind a
-///   reverse proxy that strips/forwards these headers; otherwise rate-limit
-///   can be bypassed by setting them in a direct request.
-/// - Otherwise (default): ignores both headers and falls through to
-///   "unknown". Rate-limit key collisions on "unknown" are acceptable on a
-///   LAN-only deployment; if you expose the server to the internet, set
-///   `SIGNAGE_TRUSTED_PROXY=1` AND terminate TLS at a reverse proxy that
-///   drops client-set `X-Real-IP` / `X-Forwarded-For` headers.
-pub fn client_ip(headers: &HeaderMap) -> String {
-    let trust_proxy = matches!(
+/// - `SIGNAGE_TRUSTED_PROXIES`: comma-separated IPs or CIDR networks whose
+///   `X-Forwarded-For` / `X-Real-IP` headers are believed.
+/// - `SIGNAGE_TRUSTED_PROXY=1` (legacy switch): trusts a proxy on the same host
+///   (127.0.0.1 and ::1) only. It no longer makes the headers trusted from anyone.
+pub fn trusted_proxies_from_env() -> Vec<TrustedNet> {
+    let mut nets: Vec<TrustedNet> = std::env::var("SIGNAGE_TRUSTED_PROXIES")
+        .ok()
+        .map(|value| value.split(',').filter_map(TrustedNet::parse).collect())
+        .unwrap_or_default();
+    if matches!(
         std::env::var("SIGNAGE_TRUSTED_PROXY").ok().as_deref(),
         Some("1") | Some("true") | Some("yes")
-    );
-    if !trust_proxy {
+    ) {
+        nets.extend(["127.0.0.0/8", "::1"].iter().filter_map(|net| TrustedNet::parse(net)));
+    }
+    nets
+}
+
+/// The address a request really came from, for rate limits and audit logs.
+///
+/// The TCP peer address is used unless the peer is a configured trusted proxy;
+/// only then are `X-Forwarded-For` (right-most address that is not itself a
+/// trusted proxy) and `X-Real-IP` consulted. `peer` is `None` only when the
+/// server runs without connect info (unit tests), giving "unknown".
+pub fn resolve_client_ip(
+    headers: &HeaderMap,
+    peer: Option<std::net::IpAddr>,
+    trusted: &[TrustedNet],
+) -> String {
+    let Some(peer) = peer else {
         return "unknown".to_string();
+    };
+    let is_trusted = |ip: std::net::IpAddr| trusted.iter().any(|net| net.contains(ip));
+    if !is_trusted(peer) {
+        return peer.to_string();
     }
-    if let Some(v) = headers.get("x-real-ip") {
-        if let Ok(s) = v.to_str() {
-            return s.to_string();
+    if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        let hops: Vec<std::net::IpAddr> = forwarded
+            .split(',')
+            .filter_map(|hop| hop.trim().parse::<std::net::IpAddr>().ok())
+            .collect();
+        if let Some(client) = hops.iter().rev().find(|ip| !is_trusted(**ip)) {
+            return client.to_string();
+        }
+        if let Some(first) = hops.first() {
+            return first.to_string();
         }
     }
-    if let Some(v) = headers.get("x-forwarded-for") {
-        if let Ok(s) = v.to_str() {
-            if let Some(first) = s.split(',').next() {
-                return first.trim().to_string();
-            }
-        }
+    if let Some(real) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
+    {
+        return real.to_string();
     }
-    "unknown".to_string()
+    peer.to_string()
+}
+
+/// [`resolve_client_ip`] with the trusted proxies from the environment.
+pub fn client_ip(headers: &HeaderMap, peer: Option<std::net::IpAddr>) -> String {
+    resolve_client_ip(headers, peer, &trusted_proxies_from_env())
+}
+
+/// The TCP peer address recorded by `into_make_service_with_connect_info`, if any.
+pub fn peer_addr(extensions: &axum::http::Extensions) -> Option<std::net::IpAddr> {
+    extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip())
 }
 
 #[cfg(test)]
@@ -1787,11 +1693,29 @@ mod tests {
     fn test_state() -> AuthState {
         AuthState {
             key: vec![1; 32],
+            accepted_keys: Arc::new(Vec::new()),
             ttl: Duration::from_secs(60),
             revoked: Arc::new(RwLock::new(HashSet::new())),
             login_limiter: Arc::new(RateLimiter::new()),
             repository: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[test]
+    fn tokens_signed_with_an_accepted_older_key_still_verify() {
+        let legacy = AuthState { key: vec![9; 32], ..test_state() };
+        let migrated = AuthState { accepted_keys: Arc::new(vec![vec![9; 32]]), ..test_state() };
+        let stranger = AuthState { key: vec![7; 32], ..test_state() };
+        let old_capability = legacy.issue_player_capability("player-1", 0);
+        assert!(migrated.verify_player_capability(&old_capability, "player-1", Some(0)));
+        assert!(!stranger.verify_player_capability(&old_capability, "player-1", Some(0)));
+        // New tokens are signed with the new key only.
+        let new_capability = migrated.issue_player_capability("player-1", 0);
+        assert!(!legacy.verify_player_capability(&new_capability, "player-1", Some(0)));
+        assert!(migrated.verify(&migrated.issue_for("admin", "admin")));
+        assert!(migrated.verify(&legacy.issue_for("admin", "admin")));
+        let after_grace = AuthState { accepted_keys: Arc::new(Vec::new()), ..migrated.clone() };
+        assert!(!after_grace.verify_player_capability(&old_capability, "player-1", Some(0)));
     }
 
     #[test]
@@ -1894,6 +1818,7 @@ mod tests {
     fn ttl_seconds_reflects_constructor() {
         let s = AuthState {
             key: vec![2; 32],
+            accepted_keys: Arc::new(Vec::new()),
             ttl: Duration::from_secs(123),
             revoked: Arc::new(RwLock::new(HashSet::new())),
             login_limiter: Arc::new(RateLimiter::new()),
@@ -1926,47 +1851,82 @@ mod tests {
         assert_eq!(extract_token(&h).as_deref(), Some("cookie-tok"));
     }
 
-    #[test]
-    fn client_ip_ignores_headers_when_trusted_proxy_disabled() {
-        let _guard = crate::PROCESS_ENV_TEST_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap();
-        // Make sure the gate is closed by default in tests
-        std::env::remove_var("SIGNAGE_TRUSTED_PROXY");
+    fn ip(value: &str) -> Option<std::net::IpAddr> {
+        Some(value.parse().unwrap())
+    }
+
+    fn spoofed_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert("x-real-ip", HeaderValue::from_static("1.2.3.4"));
         headers.insert("x-forwarded-for", HeaderValue::from_static("5.6.7.8"));
-        let ip = client_ip(&headers);
-        assert_eq!(
-            ip, "unknown",
-            "headers should be ignored when SIGNAGE_TRUSTED_PROXY is unset"
-        );
+        headers
     }
 
     #[test]
-    fn client_ip_honors_headers_when_trusted_proxy_enabled() {
-        let _guard = crate::PROCESS_ENV_TEST_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap();
-        std::env::set_var("SIGNAGE_TRUSTED_PROXY", "1");
+    fn client_ip_uses_the_socket_peer_and_ignores_headers_without_trusted_proxies() {
+        assert_eq!(resolve_client_ip(&spoofed_headers(), ip("192.168.1.20"), &[]), "192.168.1.20");
+        assert_eq!(resolve_client_ip(&HeaderMap::new(), None, &[]), "unknown");
+    }
+
+    #[test]
+    fn client_ip_ignores_forwarded_headers_from_untrusted_peers() {
+        let trusted = [TrustedNet::parse("10.0.0.0/8").unwrap()];
+        assert_eq!(resolve_client_ip(&spoofed_headers(), ip("192.168.1.20"), &trusted), "192.168.1.20");
+    }
+
+    #[test]
+    fn client_ip_honors_forwarded_headers_from_trusted_proxies() {
+        let trusted = [TrustedNet::parse("10.0.0.0/8").unwrap(), TrustedNet::parse("::1").unwrap()];
+        assert_eq!(resolve_client_ip(&spoofed_headers(), ip("10.1.2.3"), &trusted), "5.6.7.8");
+        // Right-most untrusted hop wins, so a client cannot prepend a fake address.
         let mut headers = HeaderMap::new();
-        headers.insert("x-real-ip", HeaderValue::from_static("1.2.3.4"));
-        assert_eq!(client_ip(&headers), "1.2.3.4");
-        std::env::remove_var("SIGNAGE_TRUSTED_PROXY");
+        headers.insert("x-forwarded-for", HeaderValue::from_static("9.9.9.9, 203.0.113.7, 10.0.0.2"));
+        assert_eq!(resolve_client_ip(&headers, ip("10.1.2.3"), &trusted), "203.0.113.7");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.9"));
+        assert_eq!(resolve_client_ip(&headers, ip("::1"), &trusted), "203.0.113.9");
+        assert_eq!(resolve_client_ip(&HeaderMap::new(), ip("10.1.2.3"), &trusted), "10.1.2.3");
     }
 
     #[test]
-    fn client_ip_falls_back_to_unknown_when_proxy_enabled_but_no_headers() {
+    fn failed_logins_lock_one_account_from_one_address_only() {
+        let limiter = RateLimiter::new();
+        let attacker = login_limit_key("192.168.1.50", Some("Admin"));
+        for _ in 0..POLICY_AUTH_LOGIN.max_requests {
+            assert_eq!(limiter.check(&attacker, POLICY_AUTH_LOGIN), Decision::Allow);
+        }
+        assert!(matches!(limiter.check(&attacker, POLICY_AUTH_LOGIN), Decision::Deny { .. }));
+        // Same account from the admin's own workstation, and another account from the
+        // attacker's address, are unaffected.
+        assert_eq!(limiter.check(&login_limit_key("192.168.1.10", Some("admin")), POLICY_AUTH_LOGIN), Decision::Allow);
+        assert_eq!(limiter.check(&login_limit_key("192.168.1.50", Some("tech")), POLICY_AUTH_LOGIN), Decision::Allow);
+        // Usernames are case-insensitive and an empty name is the env admin.
+        assert_eq!(login_limit_key("1.2.3.4", Some(" ADMIN ")), login_limit_key("1.2.3.4", None));
+    }
+
+    #[test]
+    fn trusted_net_matching() {
+        let net = TrustedNet::parse("192.168.0.0/16").unwrap();
+        assert!(net.contains("192.168.44.1".parse().unwrap()));
+        assert!(net.contains("::ffff:192.168.44.1".parse().unwrap()));
+        assert!(!net.contains("192.169.0.1".parse().unwrap()));
+        assert!(TrustedNet::parse("fd00::/8").unwrap().contains("fd12::1".parse().unwrap()));
+        assert!(TrustedNet::parse("10.0.0.0/33").is_none());
+        assert!(TrustedNet::parse("nonsense").is_none());
+    }
+
+    #[test]
+    fn legacy_trusted_proxy_switch_trusts_only_loopback() {
         let _guard = crate::PROCESS_ENV_TEST_LOCK
             .get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap();
+        std::env::remove_var("SIGNAGE_TRUSTED_PROXIES");
         std::env::set_var("SIGNAGE_TRUSTED_PROXY", "1");
-        let headers = HeaderMap::new();
-        assert_eq!(client_ip(&headers), "unknown");
+        assert_eq!(client_ip(&spoofed_headers(), ip("127.0.0.1")), "5.6.7.8");
+        assert_eq!(client_ip(&spoofed_headers(), ip("192.168.1.20")), "192.168.1.20");
         std::env::remove_var("SIGNAGE_TRUSTED_PROXY");
+        assert_eq!(client_ip(&spoofed_headers(), ip("127.0.0.1")), "127.0.0.1");
     }
 
     #[test]
@@ -2000,6 +1960,13 @@ mod tests {
     fn malformed_password_hashes_fail_closed() {
         assert!(!verify_password("password", "sha256:not-a-valid-record"));
         assert!(!verify_password("password", "not-a-password-hash"));
+    }
+
+    #[tokio::test]
+    async fn off_thread_verification_matches_the_blocking_one() {
+        let hash = hash_password("pin-1234");
+        assert!(verify_password_off_thread("pin-1234", &hash).await);
+        assert!(!verify_password_off_thread("pin-9999", &hash).await);
     }
 
     #[test]

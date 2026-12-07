@@ -16,20 +16,10 @@
 
 use crate::models::{NewsFeed, NewsHeadline};
 use std::io::Read;
-use std::time::Duration;
 
 /// Cap on the body we will read from a feed. RSS feeds should be tiny;
 /// anything past 1 MiB is almost certainly not a real feed.
 const MAX_BODY_BYTES: usize = 1024 * 1024;
-
-/// Per-fetch timeout. Feeds that take longer than this to respond
-/// (or to send their body) get dropped on the floor so a single slow
-/// host can't block the maintenance loop.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
-
-/// User-Agent string. Includes a contact hint so a feed operator can
-/// reach us if our polling is causing problems.
-const USER_AGENT: &str = "Screentra Cast/1.0 (news-ticker; +https://github.com/ripley-kiosk)";
 
 /// Parse a feed (RSS 2.0 or Atom) from raw bytes. The content_type is
 /// used only to disambiguate; if the body is well-formed XML we sniff
@@ -331,128 +321,6 @@ fn first_atom_link(entry: &str) -> Option<String> {
     None
 }
 
-/// Fetch a feed over HTTP(S), parse it, and return the headlines plus
-/// the cache-control hints we should store alongside.
-///
-/// On any failure (timeout, non-2xx, parse error) the function returns
-/// `Err` with a human-readable reason; the caller decides whether to
-/// record it as the feed's `last_error` or just log and move on.
-pub fn fetch_feed(
-    url: &str,
-    etag: Option<&str>,
-    last_modified: Option<&str>,
-) -> Result<FetchResult, String> {
-    // Validate the URL is http(s) and not pointing at a private address
-    // — we don't want a feed URL to be used as a SSRF probe.
-    if url.len() > 2048 || url.chars().any(|character| character.is_control()) {
-        return Err("invalid url".to_string());
-    }
-    let parsed = url::Url::parse(url).map_err(|e| format!("invalid url: {e}"))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err("url credentials are not allowed".to_string());
-    }
-    let scheme = parsed.scheme();
-    if scheme != "http" && scheme != "https" {
-        return Err(format!("unsupported scheme: {scheme}"));
-    }
-    let host = parsed
-        .host_str()
-        .ok_or_else(|| "url has no host".to_string())?;
-    if is_private_host(host) {
-        return Err(format!("refusing to fetch private host: {host}"));
-    }
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    let resolved_ip = resolve_public_host(host, port)?;
-
-    let client = reqwest::blocking::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(FETCH_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve(host, std::net::SocketAddr::new(resolved_ip, port))
-        .build()
-        .map_err(|e| format!("client build: {e}"))?;
-
-    let mut req = client.get(url);
-    if let Some(et) = etag {
-        req = req.header(reqwest::header::IF_NONE_MATCH, et);
-    }
-    if let Some(lm) = last_modified {
-        req = req.header(reqwest::header::IF_MODIFIED_SINCE, lm);
-    }
-
-    let resp = req.send().map_err(|e| format!("send: {e}"))?;
-    let status = resp.status();
-    if status == reqwest::StatusCode::NOT_MODIFIED {
-        return Ok(FetchResult {
-            headlines: Vec::new(),
-            new_etag: etag.map(|s| s.to_string()),
-            new_last_modified: last_modified.map(|s| s.to_string()),
-            not_modified: true,
-        });
-    }
-    if !status.is_success() {
-        return Err(format!("http {status}"));
-    }
-
-    let content_type = resp
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
-    let new_etag = resp
-        .headers()
-        .get(reqwest::header::ETAG)
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
-    let new_last_modified = resp
-        .headers()
-        .get(reqwest::header::LAST_MODIFIED)
-        .and_then(|h| h.to_str().ok())
-        .map(|s| s.to_string());
-
-    // Reject oversized responses before allocation, then read at most one byte
-    // beyond the limit so a lying/missing Content-Length cannot grow memory.
-    if resp
-        .content_length()
-        .is_some_and(|length| length > (MAX_BODY_BYTES + 1) as u64)
-    {
-        return Err(format!("body too large (max {} bytes)", MAX_BODY_BYTES));
-    }
-    let mut limited = resp.take((MAX_BODY_BYTES + 1) as u64);
-    let mut body = Vec::with_capacity(
-        limited
-            .get_ref()
-            .content_length()
-            .unwrap_or(0)
-            .min(MAX_BODY_BYTES as u64) as usize,
-    );
-    limited
-        .read_to_end(&mut body)
-        .map_err(|e| format!("read body: {e}"))?;
-    if body.len() > MAX_BODY_BYTES {
-        return Err(format!("body too large (max {} bytes)", MAX_BODY_BYTES));
-    }
-
-    let title = extract_feed_title(&body, content_type.as_deref());
-    let headlines = parse_feed(&body, content_type.as_deref(), &title);
-
-    Ok(FetchResult {
-        headlines,
-        new_etag,
-        new_last_modified,
-        not_modified: false,
-    })
-}
-
-pub struct FetchResult {
-    pub headlines: Vec<NewsHeadline>,
-    pub new_etag: Option<String>,
-    pub new_last_modified: Option<String>,
-    /// True if the server returned 304 Not Modified. The caller should
-    /// keep the existing cached headlines and just update the timestamp.
-    pub not_modified: bool,
-}
-
 /// Pull the channel/feed title out of the body. We use this as the
 /// `source` label on each headline. RSS 2.0 has it in <channel><title>;
 /// Atom has it as the root <feed><title>.
@@ -471,64 +339,6 @@ fn extract_feed_title(body: &[u8], content_type: Option<&str>) -> String {
         }
     }
     String::new()
-}
-
-/// Resolve a feed hostname once and reject every resolved address that is not
-/// publicly routable. The caller pins the HTTP client to the returned address
-/// so a later DNS answer cannot redirect the request into the LAN.
-fn resolve_public_host(host: &str, port: u16) -> Result<std::net::IpAddr, String> {
-    let addrs: Vec<std::net::IpAddr> = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
-        .map_err(|error| format!("dns resolve failed: {error}"))?
-        .map(|address| address.ip())
-        .collect();
-    if addrs.is_empty() {
-        return Err("dns resolve returned no addresses".to_string());
-    }
-    if addrs.iter().any(|address| disallowed_news_ip(*address)) {
-        return Err(format!("refusing to fetch private host: {host}"));
-    }
-    Ok(addrs[0])
-}
-
-/// Refuse to fetch hosts that are obviously private before DNS resolution.
-fn is_private_host(host: &str) -> bool {
-    let h = host.to_ascii_lowercase();
-    if h == "localhost" || h.ends_with(".local") || h.ends_with(".internal") {
-        return true;
-    }
-    // Strip IPv6 brackets if present.
-    let bare = h.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(addr) = bare.parse::<std::net::IpAddr>() {
-        disallowed_news_ip(addr)
-    } else {
-        // Hostname (not an IP literal) — trust DNS resolution, the
-        // network sandbox will block private ranges at the OS level.
-        false
-    }
-}
-
-fn disallowed_news_ip(ip: std::net::IpAddr) -> bool {
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            let o = v4.octets();
-            v4.is_private() || v4.is_loopback() || v4.is_link_local()
-                || v4.is_unspecified() || v4.is_broadcast() || v4.is_multicast()
-                || o[0] == 0 || (o[0] == 100 && (64..=127).contains(&o[1]))
-                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
-                || (o[0] == 192 && o[1] == 0 && o[2] == 2)
-                || (o[0] == 198 && o[1] == 51 && o[2] == 100)
-                || (o[0] == 203 && o[1] == 0 && o[2] == 113)
-                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) || o[0] >= 240
-        }
-        std::net::IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4() {
-                return disallowed_news_ip(std::net::IpAddr::V4(v4));
-            }
-            let first = v6.segments()[0];
-            v6.is_loopback() || v6.is_unspecified() || v6.is_multicast()
-                || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
-        }
-    }
 }
 
 /// Register every news widget's feedUrl in the news_feeds table.
@@ -562,58 +372,6 @@ pub fn collect_news_feed_urls(layouts: &[crate::models::Layout]) -> Vec<(String,
     out
 }
 
-/// Refresh all feeds that are older than `max_age_secs`. Called by the
-/// maintenance loop. Returns a count of feeds that were updated.
-pub fn refresh_stale_feeds(
-    db: &crate::db::Database,
-    http_client: Option<&reqwest::blocking::Client>,
-    max_age_secs: i64,
-) -> Result<usize, String> {
-    let stale = db.get_news_feeds_needing_refresh(max_age_secs)?;
-    if stale.is_empty() {
-        return Ok(0);
-    }
-    // If we didn't get a client, build one (used by the maintenance loop
-    // which keeps a single client alive for its lifetime).
-    let owned_client;
-    let client = match http_client {
-        Some(c) => c,
-        None => {
-            owned_client = reqwest::blocking::Client::builder()
-                .user_agent(USER_AGENT)
-                .timeout(FETCH_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| format!("client build: {e}"))?;
-            &owned_client
-        }
-    };
-    let mut updated = 0;
-    for feed in stale {
-        match fetch_one(db, client, &feed) {
-            Ok(true) => updated += 1,
-            Ok(false) => {}
-            Err(e) => {
-                eprintln!("news: refresh {} failed: {e}", feed.url);
-                let _ = db.record_news_feed_error(&feed.url, &e);
-            }
-        }
-    }
-    Ok(updated)
-}
-
-/// Public wrapper around the private `fetch_one` so the API layer
-/// can re-fetch a single feed by id without going through the
-/// staleness filter. Returns `true` if the feed was actually
-/// updated, `false` if the server returned 304 Not Modified.
-pub fn fetch_one_with_client(
-    db: &crate::db::Database,
-    client: &reqwest::blocking::Client,
-    feed: &NewsFeed,
-) -> Result<bool, String> {
-    fetch_one(db, client, feed)
-}
-
 /// Result of fetching one cached feed without choosing a storage backend.
 #[derive(Debug, Clone)]
 pub struct CachedFeedUpdate {
@@ -625,7 +383,7 @@ pub struct CachedFeedUpdate {
 }
 
 /// Fetch one feed using a caller-provided blocking client. Storage is left
-/// to the caller so SQLite and PostgreSQL repositories can share this path.
+/// to the caller (the PostgreSQL client repository).
 pub fn fetch_one_update_with_client(
     client: &reqwest::blocking::Client,
     feed: &NewsFeed,
@@ -696,27 +454,6 @@ pub fn fetch_one_update_with_client(
     })
 }
 
-fn fetch_one(
-    db: &crate::db::Database,
-    client: &reqwest::blocking::Client,
-    feed: &NewsFeed,
-) -> Result<bool, String> {
-    let update = fetch_one_update_with_client(client, feed)?;
-    let now = chrono::Utc::now().to_rfc3339();
-    if update.not_modified {
-        db.mark_news_feed_fetched(&feed.url, &now)?;
-        return Ok(false);
-    }
-    db.upsert_news_feed(
-        &feed.url,
-        &update.title,
-        &update.headlines_json,
-        update.new_etag.as_deref(),
-        update.new_last_modified.as_deref(),
-    )?;
-    Ok(true)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -755,11 +492,6 @@ mod tests {
   </entry>
 </feed>"#;
 
-    #[test]
-    fn fetch_feed_rejects_oversized_and_credential_urls() {
-        assert!(fetch_feed(&format!("https://example.com/{}", "x".repeat(2048)), None, None).is_err());
-        assert!(fetch_feed("https://user:password@example.com/feed", None, None).is_err());
-    }
     #[test]
     fn collect_news_feed_urls_extracts_news_widgets() {
         use crate::models::{Layout, Widget, WidgetType};
@@ -902,22 +634,6 @@ mod tests {
         assert_eq!(decode_entities("&lt;tag&gt;"), "<tag>");
         assert_eq!(decode_entities("&quot;hi&quot;"), "\"hi\"");
         assert_eq!(decode_entities("&apos;hi&apos;"), "'hi'");
-    }
-
-    #[test]
-    fn private_host_detection() {
-        assert!(is_private_host("localhost"));
-        assert!(is_private_host("LOCALHOST"));
-        assert!(is_private_host("foo.local"));
-        assert!(is_private_host("foo.internal"));
-        assert!(is_private_host("127.0.0.1"));
-        assert!(is_private_host("10.0.0.1"));
-        assert!(is_private_host("192.168.1.1"));
-        assert!(is_private_host("169.254.169.254"));
-        assert!(is_private_host("::1"));
-        assert!(is_private_host("fe80::1"));
-        assert!(!is_private_host("example.com"));
-        assert!(!is_private_host("8.8.8.8"));
     }
 
     #[test]

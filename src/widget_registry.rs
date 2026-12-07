@@ -84,7 +84,7 @@ pub fn resolve(wire: &str) -> Option<&'static WidgetTypeInfo> {
 }
 
 /// Map a stored widget-type string to its variant.  Unknown strings fall back
-/// to `Text`, exactly as the previous hand-written match in `db.rs` did.
+/// to `Text`, exactly as the old hand-written match in the removed SQLite layer did.
 pub fn widget_type_from_wire(wire: &str) -> WidgetType {
     resolve(wire)
         .map(|info| info.widget_type.clone())

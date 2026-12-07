@@ -77,7 +77,16 @@ impl Helper {
             if let Some(s) = self.child.try_wait().unwrap() {
                 return s;
             }
-            assert!(start.elapsed() < within, "helper did not exit within {within:?}");
+            if start.elapsed() >= within {
+                let pid = self.child.id();
+                let keep = |text: String, keys: &[&str]| text.lines().filter(|l| keys.iter().any(|k| l.starts_with(k))).collect::<Vec<_>>().join(" | ");
+                panic!(
+                    "helper did not exit within {within:?}; limits: {}; status: {}; stat: {}",
+                    keep(proc_file(pid, "limits"), &["Max cpu time"]),
+                    keep(proc_file(pid, "status"), &["State", "Threads", "SigBlk", "SigCgt", "SigIgn", "Seccomp"]),
+                    proc_file(pid, "stat").split(' ').skip(13).take(4).collect::<Vec<_>>().join(","),
+                );
+            }
             std::thread::sleep(Duration::from_millis(20));
         }
     }

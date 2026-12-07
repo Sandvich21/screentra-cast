@@ -3,8 +3,8 @@
 //! A table is metadata (`data_tables`, `data_fields`, `data_table_versions`)
 //! and every submission is one JSON record in `data_records`, keyed by the
 //! immutable field keys. No SQL is ever built from user input: identifiers are
-//! fixed in this file and every value is a bound parameter. The same SQL runs
-//! on SQLite and PostgreSQL (`?N` placeholders, TEXT and BIGINT columns).
+//! fixed in this file and every value is a bound parameter. Statements are written
+//! with `?N` placeholders (rewritten to `$N` for PostgreSQL) over TEXT and BIGINT columns.
 //!
 //! Versioning: every schema change writes a full field list to
 //! `data_table_versions`. Publishing a layout pins the bound table's schema
@@ -86,24 +86,6 @@ impl DVal {
     }
     pub fn s(&self) -> String { self.text().unwrap_or_default() }
 
-    pub fn to_sqlite(&self) -> rusqlite::types::Value {
-        use rusqlite::types::Value as V;
-        match self {
-            Self::Int(Some(n)) => V::Integer(*n),
-            Self::Text(Some(s)) => V::Text(s.clone()),
-            _ => V::Null,
-        }
-    }
-    pub fn from_sqlite(value: rusqlite::types::ValueRef<'_>) -> Self {
-        use rusqlite::types::ValueRef as R;
-        match value {
-            R::Null => Self::Text(None),
-            R::Integer(n) => Self::Int(Some(n)),
-            R::Real(f) => Self::Text(Some(f.to_string())),
-            R::Text(t) => Self::Text(Some(String::from_utf8_lossy(t).into_owned())),
-            R::Blob(b) => Self::Text(Some(String::from_utf8_lossy(b).into_owned())),
-        }
-    }
     pub fn to_postgres(&self) -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> {
         match self {
             Self::Int(v) => Box::new(*v),
@@ -157,52 +139,20 @@ pub fn to_postgres_placeholders(sql: &str) -> String {
     out
 }
 
-const SCHEMA_SQL: &str = include_str!("../migrations/postgres/0009_interactive_data.sql");
-
-fn shared_schema_sql() -> String {
-    let shared = SCHEMA_SQL.split("-- @postgres-only").next().unwrap_or(SCHEMA_SQL);
-    shared.replace("BIGINT", "INTEGER")
-}
-
-pub fn ensure_sqlite_schema(db: &crate::db::Database) -> Result<(), String> {
-    db.data_batch(&shared_schema_sql())?;
-    for (table, column, ty) in [
-        ("layout_revisions", "note", "TEXT"),
-        ("layout_revisions", "restored_from", "INTEGER"),
-        ("layout_revisions", "data_table_id", "TEXT"),
-        ("layout_revisions", "data_schema_version", "INTEGER"),
-        ("interactive_submissions", "field_key", "TEXT"),
-        ("interactive_submissions", "link_id", "TEXT"),
-    ] {
-        let exists = db
-            .data_query(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), &[DVal::t(column)])?
-            .first()
-            .and_then(|row| row.first())
-            .and_then(DVal::int)
-            .unwrap_or(0)
-            > 0;
-        if !exists {
-            db.data_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
-        }
-    }
-    Ok(())
-}
+pub(crate) const DESTINATIONS_SQL: &str = include_str!("../migrations/postgres/0014_layout_destinations.sql");
 
 pub(crate) async fn q(repo: &ClientRepository, sql: &str, params: &[DVal]) -> Result<Vec<Vec<DVal>>, String> {
     match repo {
-        ClientRepository::Sqlite(db) => db.data_query(sql, params),
         ClientRepository::Postgres(store) => store.data_query(sql, params).await,
     }
 }
 pub(crate) async fn x(repo: &ClientRepository, sql: &str, params: &[DVal]) -> Result<u64, String> {
     match repo {
-        ClientRepository::Sqlite(db) => db.data_exec(sql, params),
         ClientRepository::Postgres(store) => store.data_exec(sql, params).await,
     }
 }
 pub(crate) async fn tx(repo: &ClientRepository, statements: &[DStmt]) -> Result<Vec<u64>, TxError> {
     match repo {
-        ClientRepository::Sqlite(db) => db.data_tx(statements),
         ClientRepository::Postgres(store) => store.data_tx(statements).await,
     }
 }
@@ -807,7 +757,7 @@ pub fn templates() -> Value {
 
 // ── Repository operations ───────────────────────────────────────────────────
 
-fn now() -> String { Utc::now().to_rfc3339() }
+pub(crate) fn now() -> String { Utc::now().to_rfc3339() }
 
 pub(crate) async fn load_table(repo: &ClientRepository, id: &str) -> Result<Option<TableRow>, String> {
     let rows = q(repo, &format!("SELECT {TABLE_COLUMNS} FROM data_tables WHERE id = ?1"), &[DVal::t(id)]).await?;
@@ -824,7 +774,7 @@ pub(crate) async fn version_fields(repo: &ClientRepository, table_id: &str, vers
     Ok(rows.first().and_then(|r| r[0].text()).and_then(|s| serde_json::from_str(&s).ok()))
 }
 
-fn audit_stmt(actor: Option<&str>, action: &str, table_id: Option<&str>, target: Option<&str>, detail: &Value) -> DStmt {
+pub(crate) fn audit_stmt(actor: Option<&str>, action: &str, table_id: Option<&str>, target: Option<&str>, detail: &Value) -> DStmt {
     st(
         "INSERT INTO data_audit (id, at, actor, action, table_id, target, detail_json) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         vec![DVal::t(Uuid::new_v4().to_string()), DVal::t(now()), DVal::ot(actor), DVal::t(action), DVal::ot(table_id), DVal::ot(target), DVal::t(detail.to_string())],
@@ -1029,10 +979,53 @@ pub struct LayoutBinding {
     pub idle_seconds: Option<i64>,
     #[serde(default)]
     pub consent_text: Option<String>,
+    /// Send submissions to an e-sign form instead of a data table (the
+    /// E-signatures add-on). Exclusive with `table_id`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub esign: Option<crate::esign::layout::EsignBinding>,
+    /// Where submissions go: any of `data`, `esign`, `google`. `None` on a
+    /// binding saved before destinations existed (see [`LayoutBinding::effective_destinations`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destinations: Option<Vec<String>>,
+    /// The editor's "Send to more than one destination" checkbox.
+    #[serde(default)]
+    pub multi: bool,
+    /// Google apps destination (append a row to a Google Sheet).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub google: Option<crate::destinations::GoogleBinding>,
 }
 
 impl LayoutBinding {
+    /// Destinations in their fixed order (the first is the primary one: the
+    /// published capture and the widgets' `data_field_id` follow it).
+    pub fn effective_destinations(&self) -> Vec<String> {
+        match &self.destinations {
+            Some(d) => crate::destinations::order(d),
+            None if self.esign.is_some() => vec!["esign".into()],
+            None => vec!["data".into()],
+        }
+    }
+
+    pub fn has(&self, dest: &str) -> bool { self.effective_destinations().iter().any(|d| d == dest) }
+
     fn clean(mut self) -> Result<Self, String> {
+        match self.destinations.take() {
+            None => {
+                // An older editor: one destination, an e-sign form or a table.
+                if self.esign.is_some() { self.table_id = None; }
+            }
+            Some(list) => {
+                let list = crate::destinations::order(&list);
+                if list.is_empty() { return Err("Choose where the data goes".into()); }
+                if !self.multi && list.len() > 1 { return Err("Tick \"Send to more than one destination\" to choose several".into()); }
+                if !list.iter().any(|d| d == "data") { self.table_id = None; }
+                if !list.iter().any(|d| d == "esign") { self.esign = None; }
+                if list.iter().any(|d| d == "esign") && self.esign.is_none() { return Err("Pick the e-signature form".into()); }
+                if !list.iter().any(|d| d == "google") { self.google = None; }
+                if let Some(g) = self.google.take() { self.google = Some(g.clean()?); }
+                self.destinations = Some(list);
+            }
+        }
         for text in [&mut self.thank_you_message, &mut self.consent_text] {
             if let Some(t) = text.as_ref() {
                 let t = t.trim().to_string();
@@ -1050,7 +1043,19 @@ impl LayoutBinding {
 
 pub(crate) async fn get_binding(repo: &ClientRepository, layout_id: &str) -> Result<Option<LayoutBinding>, String> {
     let rows = q(repo, "SELECT binding_json FROM layout_data_bindings WHERE layout_id = ?1", &[DVal::t(layout_id)]).await?;
-    Ok(rows.first().and_then(|r| r[0].text()).and_then(|s| serde_json::from_str(&s).ok()))
+    let Some(mut binding) = rows.first().and_then(|r| r[0].text()).and_then(|s| serde_json::from_str::<LayoutBinding>(&s).ok()) else { return Ok(None) };
+    // Migration of a binding saved before destinations existed: an e-sign
+    // binding is E-signature, plus Data collection when this layout wrote
+    // data records before (its table is taken from the newest record).
+    if binding.destinations.is_none() && binding.esign.is_some() {
+        let prior = q(repo, "SELECT r.table_id FROM data_records r JOIN data_tables t ON t.id = r.table_id WHERE r.layout_id = ?1 AND t.archived_at IS NULL ORDER BY r.received_at DESC LIMIT 1", &[DVal::t(layout_id)]).await?;
+        if let Some(table_id) = prior.first().map(|r| r[0].s()) {
+            binding.table_id = Some(table_id);
+            binding.destinations = Some(vec!["data".into(), "esign".into()]);
+            binding.multi = true;
+        }
+    }
+    Ok(Some(binding))
 }
 
 pub(crate) async fn set_binding(repo: &ClientRepository, layout_id: &str, binding: &LayoutBinding) -> Result<(), String> {
@@ -1064,23 +1069,58 @@ pub(crate) async fn set_binding(repo: &ClientRepository, layout_id: &str, bindin
     Ok(())
 }
 
-fn widget_field_id(widget: &crate::models::Widget) -> Option<String> {
+pub(crate) fn widget_field_id(widget: &crate::models::Widget) -> Option<String> {
     widget.props.get("data_field_id").and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
-fn widget_type_name(widget: &crate::models::Widget) -> String {
+/// The field of destination `dest` ("data" or "esign") a widget saves to:
+/// `props.dest_fields[dest]`, else the older single `data_field_id` when it is
+/// of that destination's kind (e-sign ids look like `f.key`, `r.col`, `$code`).
+pub(crate) fn widget_dest_field(widget: &crate::models::Widget, dest: &str) -> Option<String> {
+    if let Some(v) = widget.props.get("dest_fields").and_then(|d| d.get(dest)).and_then(Value::as_str).filter(|s| !s.is_empty()) {
+        return Some(v.to_string());
+    }
+    let legacy = widget_field_id(widget)?;
+    let esign_like = legacy.starts_with("f.") || legacy.starts_with("r.") || legacy.starts_with('$');
+    match dest {
+        "esign" if esign_like => Some(legacy),
+        "data" if !esign_like => Some(legacy),
+        _ => None,
+    }
+}
+
+/// The key the player gives a widget's value when it has no mapped field
+/// (mirror of `interactiveFallbackKey` in player.js).
+pub(crate) fn fallback_key(widget: &crate::models::Widget) -> String {
+    let p = &widget.props;
+    let raw = p.get("dataField").and_then(Value::as_str).filter(|s| !s.is_empty())
+        .or_else(|| p.get("label").and_then(Value::as_str).filter(|s| !s.is_empty()))
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("w_{}", widget.id));
+    let mut out = String::new();
+    let mut last_us = true;
+    for c in raw.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() { out.push(c); last_us = false; } else if !last_us { out.push('_'); last_us = true; }
+    }
+    let out = out.trim_matches('_').to_string();
+    let mut out = if out.is_empty() { format!("w_{}", widget.id.to_lowercase().chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>()) } else { out };
+    if !out.chars().next().map(|c| c.is_ascii_lowercase()).unwrap_or(false) { out = format!("w_{out}"); }
+    out.chars().take(63).collect()
+}
+
+pub(crate) fn widget_type_name(widget: &crate::models::Widget) -> String {
     serde_json::to_value(&widget.widget_type).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
-const FORM_WIDGETS: &[&str] = &["textbox", "dropdown", "radio", "checkbox", "checkbox-list"];
+pub(crate) const FORM_WIDGETS: &[&str] = &["textbox", "dropdown", "radio", "checkbox", "checkbox-list"];
 
 /// Rebuild the used-by index for one layout. Called after every layout save.
 pub(crate) async fn sync_layout_bindings(repo: &ClientRepository, layout: &crate::models::Layout) -> Result<(), String> {
     let binding = get_binding(repo, &layout.id).await?;
     let mut statements = vec![st("DELETE FROM layout_field_bindings WHERE layout_id = ?1", vec![DVal::t(&layout.id)])];
-    if let Some(table_id) = binding.and_then(|b| b.table_id) {
+    if let Some(table_id) = binding.filter(|b| b.has("data")).and_then(|b| b.table_id) {
         for widget in &layout.widgets {
-            if let Some(field_id) = widget_field_id(widget) {
+            if let Some(field_id) = widget_dest_field(widget, "data") {
                 statements.push(st(
                     "INSERT INTO layout_field_bindings (layout_id, widget_id, table_id, field_id) VALUES (?1, ?2, ?3, ?4)",
                     vec![DVal::t(&layout.id), DVal::t(&widget.id), DVal::t(&table_id), DVal::t(field_id)],
@@ -1101,6 +1141,7 @@ pub(crate) async fn binding_report(repo: &ClientRepository, layout: &crate::mode
         warnings.push("This layout has form widgets but is not marked interactive; they will be inert on players.".into());
     }
     let Some(binding) = get_binding(repo, &layout.id).await? else { return Ok((errors, warnings, None)) };
+    if !binding.has("data") { return Ok((errors, warnings, None)); }
     let Some(table_id) = binding.table_id.clone() else { return Ok((errors, warnings, None)) };
     let Some(table) = load_table(repo, &table_id).await? else {
         errors.push("The bound data table no longer exists.".into());
@@ -1113,7 +1154,7 @@ pub(crate) async fn binding_report(repo: &ClientRepository, layout: &crate::mode
     let mut seen: Vec<String> = Vec::new();
     for widget in &form_widgets {
         let label = widget.props.get("label").and_then(Value::as_str).unwrap_or(&widget.id).to_string();
-        match widget_field_id(widget) {
+        match widget_dest_field(widget, "data") {
             None => warnings.push(format!("'{label}' is not bound to a field; its value will arrive under New data.")),
             Some(fid) => match fields.iter().find(|f| f.id == fid) {
                 None => errors.push(format!("'{label}' is bound to a field that no longer exists.")),
@@ -1140,32 +1181,173 @@ pub(crate) async fn binding_report(repo: &ClientRepository, layout: &crate::mode
     Ok((errors, warnings, Some((table, fields, binding))))
 }
 
-/// Embed the pinned schema into a layout about to be published.
+fn has_submit_button(layout: &crate::models::Layout) -> bool {
+    layout.widgets.iter().any(|w| widget_type_name(w) == "button" && w.props.get("action").and_then(Value::as_str) == Some("submit_page"))
+        || layout.widgets.iter().any(|w| widget_type_name(w) == "countdown" && w.props.get("expiry_action").and_then(Value::as_str) == Some("submit_page"))
+}
+
+async fn esign_report(repo: &ClientRepository, layout: &crate::models::Layout, eb: &crate::esign::layout::EsignBinding) -> (Vec<String>, Vec<String>, Option<(crate::esign::TemplateRow, Vec<Value>)>) {
+    let widgets: Vec<(String, Option<String>)> = layout
+        .widgets
+        .iter()
+        .filter(|w| FORM_WIDGETS.contains(&widget_type_name(w).as_str()))
+        .map(|w| (w.props.get("label").and_then(Value::as_str).unwrap_or(&w.id).to_string(), widget_dest_field(w, "esign")))
+        .collect();
+    crate::esign::layout::report(repo, eb, &widgets, has_submit_button(layout)).await
+}
+
+/// Everything the editor and the publish step need to know about the
+/// destinations of one layout: a report per destination and the pieces that
+/// get pinned into the published capture.
+#[derive(Default)]
+pub(crate) struct DestParts {
+    pub dests: Vec<String>,
+    pub data_errors: Vec<String>,
+    pub data_warnings: Vec<String>,
+    pub data: Option<(TableRow, Vec<FieldSpec>)>,
+    pub esign_errors: Vec<String>,
+    pub esign_warnings: Vec<String>,
+    pub esign: Option<(crate::esign::TemplateRow, Vec<Value>, crate::esign::layout::EsignBinding)>,
+    pub google_errors: Vec<String>,
+    pub google_warnings: Vec<String>,
+    pub google: Option<crate::destinations::GoogleBinding>,
+}
+
+pub(crate) async fn destination_parts(repo: &ClientRepository, layout: &crate::models::Layout, binding: &LayoutBinding) -> Result<DestParts, String> {
+    let mut parts = DestParts { dests: binding.effective_destinations(), ..Default::default() };
+    if binding.has("data") {
+        let (e, w, bound) = binding_report(repo, layout).await?;
+        parts.data_errors = e;
+        parts.data_warnings = w;
+        parts.data = bound.map(|(t, f, _)| (t, f));
+        if binding.table_id.is_none() && parts.dests.len() > 1 {
+            parts.data_warnings.push("Data collection: no table is chosen, so nothing is saved there.".into());
+        }
+    }
+    if binding.has("esign") {
+        if let Some(eb) = &binding.esign {
+            let (e, w, bound) = esign_report(repo, layout, eb).await;
+            parts.esign_errors = e;
+            parts.esign_warnings = w;
+            parts.esign = bound.map(|(t, f)| (t, f, eb.clone()));
+        }
+    }
+    if binding.has("google") {
+        match &binding.google {
+            Some(g) if !g.spreadsheet.is_empty() => {
+                if g.columns.is_empty() { parts.google_errors.push("Google: choose at least one form widget to send as a column.".into()); }
+                for c in &g.columns {
+                    if !layout.widgets.iter().any(|w| w.id == c.widget_id) {
+                        parts.google_errors.push(format!("Google: the column '{}' belongs to a widget that is no longer on this layout.", c.header));
+                    }
+                }
+                if !crate::destinations::google_status(repo).await.configured {
+                    parts.google_warnings.push("Google is not connected yet. Submissions are kept and sent as soon as it is.".into());
+                }
+                parts.google = Some(g.clone());
+            }
+            _ => parts.google_errors.push("Google: choose the spreadsheet to add rows to.".into()),
+        }
+    }
+    Ok(parts)
+}
+
+fn data_widget_keys(layout: &crate::models::Layout, fields: &[FieldSpec]) -> Value {
+    let mut map = Map::new();
+    for w in layout.widgets.iter().filter(|w| FORM_WIDGETS.contains(&widget_type_name(w).as_str())) {
+        let key = widget_dest_field(w, "data")
+            .and_then(|fid| fields.iter().find(|f| f.id == fid && f.visible()).map(|f| f.key.clone()))
+            .unwrap_or_else(|| fallback_key(w));
+        map.insert(w.id.clone(), json!(key));
+    }
+    Value::Object(map)
+}
+
+fn esign_widget_keys(layout: &crate::models::Layout, fields: &[Value]) -> Value {
+    let mut map = Map::new();
+    for w in layout.widgets.iter().filter(|w| FORM_WIDGETS.contains(&widget_type_name(w).as_str())) {
+        if let Some(fid) = widget_dest_field(w, "esign") {
+            if fields.iter().any(|f| f["key"].as_str() == Some(fid.as_str())) { map.insert(w.id.clone(), json!(fid)); }
+        }
+    }
+    Value::Object(map)
+}
+
+/// Embed the pinned destinations into a layout about to be published.
 pub(crate) async fn attach_data_capture(repo: &ClientRepository, layout: &mut crate::models::Layout) -> Result<Vec<String>, OpError> {
     layout.data_capture = None;
-    let (errors, warnings, bound) = binding_report(repo, layout).await?;
+    let Some(binding) = get_binding(repo, &layout.id).await? else {
+        let (errors, warnings, _) = binding_report(repo, layout).await?;
+        if !errors.is_empty() { return Err(OpError::Conflict(errors.join(" "))); }
+        return Ok(warnings);
+    };
+    let parts = destination_parts(repo, layout, &binding).await?;
+    let mut errors: Vec<String> = Vec::new();
+    errors.extend(parts.data_errors.clone());
+    errors.extend(parts.esign_errors.clone());
+    errors.extend(parts.google_errors.clone());
     if !errors.is_empty() {
         return Err(OpError::Conflict(errors.join(" ")));
     }
-    if let Some((table, fields, binding)) = bound {
-        layout.interactive = true;
-        let visible: Vec<Value> = fields
-            .iter()
-            .filter(|f| f.visible())
+    let mut warnings: Vec<String> = Vec::new();
+    for w in parts.data_warnings.iter().chain(&parts.esign_warnings).chain(&parts.google_warnings) {
+        if !warnings.contains(w) { warnings.push(w.clone()); }
+    }
+    let only_esign = parts.dests == ["esign"];
+    let thanks = binding.thank_you_message.clone().unwrap_or_else(|| {
+        if only_esign && binding.esign.as_ref().map(|e| e.signature_required).unwrap_or(false) { "Saved. Sign it later at the kiosk.".into() } else { "Thank you!".into() }
+    });
+    let common = |mut v: Value| -> Value {
+        v["thank_you_message"] = json!(thanks);
+        v["thank_you_seconds"] = json!(binding.thank_you_seconds.unwrap_or(4));
+        v["idle_seconds"] = json!(binding.idle_seconds.unwrap_or(0));
+        v["consent_text"] = json!(binding.consent_text);
+        v
+    };
+    // One entry per destination that can receive data, in the fixed order.
+    let mut entries: Vec<Value> = Vec::new();
+    if let Some((table, fields)) = &parts.data {
+        let visible: Vec<Value> = fields.iter().filter(|f| f.visible())
             .map(|f| json!({"id": f.id, "key": f.key, "label": f.label, "type": f.field_type, "required": f.required, "config": f.config, "default": f.default}))
             .collect();
-        layout.data_capture = Some(json!({
-            "table_id": table.id,
-            "table_name": table.name,
-            "schema_version": table.schema_version,
-            "fields": visible,
-            "thank_you_message": binding.thank_you_message.unwrap_or_else(|| "Thank you!".into()),
-            "thank_you_seconds": binding.thank_you_seconds.unwrap_or(4),
-            "idle_seconds": binding.idle_seconds.unwrap_or(0),
-            "consent_text": binding.consent_text,
-            "consent_version": table.consent_version,
-        }));
+        entries.push(common(json!({
+            "id": "data", "kind": "table", "table_id": table.id, "table_name": table.name, "schema_version": table.schema_version,
+            "fields": visible, "consent_version": table.consent_version, "widget_keys": data_widget_keys(layout, fields),
+        })));
     }
+    if let Some((t, fields, eb)) = &parts.esign {
+        entries.push(common(json!({
+            "id": "esign", "kind": "esign", "table_id": format!("esign:{}", t.id), "table_name": t.name, "schema_version": t.version,
+            "template_id": t.id, "esign": eb, "fields": fields, "consent_version": 1, "widget_keys": esign_widget_keys(layout, fields),
+        })));
+    }
+    if let Some(g) = &parts.google {
+        entries.push(common(json!({
+            "id": "google", "kind": "google", "table_id": format!("google:{}", g.spreadsheet), "table_name": format!("Google Sheet {}", g.sheet),
+            "schema_version": 1, "spreadsheet": g.spreadsheet, "sheet": g.sheet, "include_meta": g.include_meta, "columns": g.columns,
+            "fields": [], "consent_version": 1, "widget_keys": g.widget_keys(),
+        })));
+    }
+    if entries.is_empty() { return Ok(warnings); }
+    layout.interactive = true;
+    if entries.iter().any(|e| e["id"] == "esign") {
+        // The published copy always hides what is typed into the PIN box.
+        for w in layout.widgets.iter_mut() {
+            if widget_dest_field(w, "esign").as_deref() == Some("$pin") {
+                if let Some(obj) = w.props.as_object_mut() { obj.insert("masked".into(), Value::Bool(true)); }
+            }
+        }
+    }
+    let mut capture = entries[0].clone();
+    let needs_list = entries.len() > 1 || entries[0]["id"] == "google";
+    if needs_list {
+        capture["destinations"] = Value::Array(entries.clone());
+    } else {
+        // A single table or form keeps the shape older players and tools know.
+        if capture["id"] == "data" { capture.as_object_mut().map(|o| { o.remove("kind"); }); }
+        capture.as_object_mut().map(|o| { o.remove("id"); });
+    }
+    layout.data_capture = Some(capture);
     Ok(warnings)
 }
 
@@ -1472,7 +1654,7 @@ pub(crate) async fn sync_legacy(repo: &ClientRepository) -> Result<Value, OpErro
 
 // ── Submit (player) ─────────────────────────────────────────────────────────
 
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SubmitPayload {
     pub id: String,
     pub client_id: String,
@@ -1483,6 +1665,10 @@ pub struct SubmitPayload {
     pub layout_revision: Option<i64>,
     #[serde(default)]
     pub values: Map<String, Value>,
+    /// Layouts with several destinations (or tested in a preview) also send
+    /// each widget's value by widget id, so every destination can map it.
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    pub widget_values: Map<String, Value>,
     #[serde(default)]
     pub collected_at: Option<String>,
     #[serde(default)]
@@ -1510,6 +1696,19 @@ pub(crate) async fn submit_record(repo: &ClientRepository, p: SubmitPayload, ver
     let Some(capture) = snapshot.get("data_capture").filter(|c| c.is_object()) else {
         return Err(bad(StatusCode::CONFLICT, "This layout revision does not collect data"));
     };
+    if capture.get("destinations").map(Value::is_array).unwrap_or(false) {
+        return crate::destinations::submit(repo, p, verified, client_address, revision, capture).await;
+    }
+    submit_to_capture(repo, p, verified, client_address, revision, capture).await
+}
+
+/// Deliver one submission to a single published destination (a table or an e-sign form).
+pub(crate) async fn submit_to_capture(repo: &ClientRepository, p: SubmitPayload, verified: bool, client_address: Option<&str>, revision: i64, capture: &Value) -> Result<SubmitOutcome, Response> {
+    let bad = |code: StatusCode, msg: &str| (code, Json(json!({"error": msg}))).into_response();
+    if capture.get("kind").and_then(Value::as_str) == Some("esign") {
+        let _ = verified;
+        return crate::esign::layout::submit(repo, &p, revision, capture, client_address).await;
+    }
     let table_id = capture.get("table_id").and_then(Value::as_str).unwrap_or("").to_string();
     let version = capture.get("schema_version").and_then(Value::as_i64).unwrap_or(0);
     let table = load_table(repo, &table_id).await.map_err(|e| OpError::Internal(e).into_response())?;
@@ -1825,7 +2024,7 @@ pub fn form_layout_for(table: &TableRow, fields: &[FieldSpec], layout_id: &str, 
 
 // ── HTTP handlers ───────────────────────────────────────────────────────────
 
-type Principal = Extension<crate::middleware::AuthenticatedPrincipal>;
+pub(crate) type Principal = Extension<crate::middleware::AuthenticatedPrincipal>;
 
 fn can(principal: &crate::middleware::AuthenticatedPrincipal, capability: &str) -> bool {
     crate::middleware::role_has_capability(&principal.role, capability)
@@ -2176,6 +2375,11 @@ pub(crate) async fn records_handler(State(repo): State<ClientRepository>, Extens
     let limit = query.limit.unwrap_or(100).clamp(1, MAX_PAGE);
     let fields = load_fields(&repo, &id).await?;
     let mut records = list_records(&repo, &id, &query, limit).await?;
+    let ids: Vec<String> = records.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
+    let mut deliveries = crate::destinations::deliveries_for(&repo, &ids).await;
+    for r in records.iter_mut() {
+        if let Some(list) = r["id"].as_str().and_then(|i| deliveries.remove(i)) { r["deliveries"] = Value::Array(list); }
+    }
     let masked = !can(&principal, "data_pii_view");
     if masked {
         for r in records.iter_mut() {
@@ -2338,7 +2542,7 @@ pub(crate) async fn form_layout_handler(State(repo): State<ClientRepository>, Pa
     let mut layout: crate::models::Layout = serde_json::from_value(form_layout_for(&table, &fields, &layout_id, &name)).map_err(|e| OpError::Internal(e.to_string()))?;
     crate::layout_normalize::normalize_layout(&mut layout);
     repo.save_layout(&layout).await?;
-    let binding = LayoutBinding { table_id: Some(table.id.clone()), thank_you_message: Some("Thank you!".into()), thank_you_seconds: Some(4), idle_seconds: Some(60), consent_text: None };
+    let binding = LayoutBinding { table_id: Some(table.id.clone()), thank_you_message: Some("Thank you!".into()), thank_you_seconds: Some(4), idle_seconds: Some(60), consent_text: None, esign: None, destinations: None, multi: false, google: None };
     set_binding(&repo, &layout.id, &binding).await?;
     sync_layout_bindings(&repo, &layout).await?;
     Ok(Json(json!({"layout": layout, "binding": binding})))
@@ -2351,21 +2555,46 @@ pub(crate) async fn legacy_sync_handler(State(repo): State<ClientRepository>) ->
 pub(crate) async fn get_binding_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
     let layout = repo.get_layout(&id).await?.ok_or_else(|| OpError::NotFound("Layout not found".into()))?;
     let binding = get_binding(&repo, &id).await?;
-    let (errors, warnings, bound) = binding_report(&repo, &layout).await?;
-    let fields = bound.as_ref().map(|(_, f, _)| f.clone()).unwrap_or_default();
-    let table = bound.map(|(t, _, _)| t);
-    Ok(Json(json!({"binding": binding, "table": table, "fields": fields, "errors": errors, "warnings": warnings})))
+    let esign_enabled = crate::esign::gate::enabled();
+    let google = crate::destinations::google_status(&repo).await;
+    let Some(b) = binding.clone() else {
+        let (errors, warnings, _) = binding_report(&repo, &layout).await?;
+        return Ok(Json(json!({"binding": null, "destinations": ["data"], "table": null, "fields": [], "errors": errors, "warnings": warnings, "esign_enabled": esign_enabled, "google": google, "data": {"table": null, "fields": [], "errors": [], "warnings": []}, "esign": null})));
+    };
+    let parts = destination_parts(&repo, &layout, &b).await?;
+    let (table, table_fields) = match &parts.data { Some((t, f)) => (json!(t), json!(f)), None => (Value::Null, json!([])) };
+    let (form, esign_fields) = match &parts.esign { Some((t, f, _)) => (json!({"id": t.id, "name": t.name, "version": t.version}), json!(f)), None => (Value::Null, json!([])) };
+    let mut errors = parts.data_errors.clone();
+    errors.extend(parts.esign_errors.clone());
+    errors.extend(parts.google_errors.clone());
+    let mut warnings = parts.data_warnings.clone();
+    for w in parts.esign_warnings.iter().chain(&parts.google_warnings) { if !warnings.contains(w) { warnings.push(w.clone()); } }
+    // Older editor panels read these: the primary table or form.
+    let legacy_fields = if parts.data.is_some() { table_fields.clone() } else { esign_fields.clone() };
+    Ok(Json(json!({
+        "binding": binding, "destinations": parts.dests, "table": table, "esign_form": form, "fields": legacy_fields,
+        "errors": errors, "warnings": warnings, "esign_enabled": esign_enabled, "google": google,
+        "data": {"table": table, "fields": table_fields, "errors": parts.data_errors, "warnings": parts.data_warnings},
+        "esign": {"form": form, "fields": esign_fields, "errors": parts.esign_errors, "warnings": parts.esign_warnings},
+        "google_report": {"errors": parts.google_errors, "warnings": parts.google_warnings},
+    })))
 }
 
 pub(crate) async fn put_binding_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(binding): Json<LayoutBinding>) -> Result<Json<Value>, OpError> {
     let layout = repo.get_layout(&id).await?.ok_or_else(|| OpError::NotFound("Layout not found".into()))?;
-    let binding = binding.clean().map_err(OpError::Invalid)?;
+    let mut binding = binding.clean().map_err(OpError::Invalid)?;
+    if let Some(eb) = binding.esign.take() {
+        if !crate::esign::gate::enabled() {
+            return Err(OpError::Invalid("Turn on the E-signatures add-on (System > Add-ons) to send entries to a form".into()));
+        }
+        binding.esign = Some(eb.clean(&repo).await.map_err(OpError::Invalid)?);
+    }
     if let Some(tid) = binding.table_id.as_deref() {
         table_or_404(&repo, tid).await?;
     }
     set_binding(&repo, &id, &binding).await?;
     sync_layout_bindings(&repo, &layout).await?;
-    let _ = tx(&repo, &[audit_stmt(Some(&principal.username), "layout.binding", binding.table_id.as_deref(), Some(&id), &json!({"layout": layout.name}))]).await;
+    let _ = tx(&repo, &[audit_stmt(Some(&principal.username), "layout.binding", binding.table_id.as_deref(), Some(&id), &json!({"layout": layout.name, "destinations": binding.effective_destinations()}))]).await;
     get_binding_handler(State(repo), Path(id)).await
 }
 
@@ -2373,6 +2602,7 @@ pub(crate) async fn submit_handler(
     State(repo): State<ClientRepository>,
     Extension(auth): Extension<crate::auth::AuthState>,
     headers: HeaderMap,
+    conn: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(p): Json<SubmitPayload>,
 ) -> Response {
     let unauthorized = |msg: &str| (StatusCode::UNAUTHORIZED, Json(json!({"error": msg}))).into_response();
@@ -2394,7 +2624,7 @@ pub(crate) async fn submit_handler(
             true
         }
     };
-    let address = crate::auth::client_ip(&headers);
+    let address = crate::auth::client_ip(&headers, conn.as_ref().map(|info| info.0 .0.ip()));
     match submit_record(&repo, p, verified, Some(&address)).await {
         Ok(SubmitOutcome::Saved(v)) => (StatusCode::OK, Json(v)).into_response(),
         Ok(SubmitOutcome::Duplicate(v)) => (StatusCode::OK, Json(v)).into_response(),

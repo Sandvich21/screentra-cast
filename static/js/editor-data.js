@@ -27,6 +27,13 @@
       this.cache[layoutId] = data;
       return data;
     },
+    forms: null,
+    async formList(force) {
+      if (!force && this.forms) return this.forms;
+      try { const data = await api('GET', '/api/esign/templates'); this.forms = (data.templates || []).filter((t) => !t.archived); }
+      catch (_) { this.forms = []; }
+      return this.forms;
+    },
     async tableList(force) {
       if (!force && this.tables) return this.tables;
       const data = await api('GET', '/api/data/tables');
@@ -48,82 +55,395 @@
     origCanvas.apply(this, arguments);
     const layout = this.currentLayout;
     if (!layout || !this.el.props) return;
-    this.el.props.insertAdjacentHTML('beforeend', `
-      <details class="tpl-prop-section" open id="ix-data-section">
-        <summary><span>Data capture</span><small id="ix-data-summary">${layout.interactive ? 'loading…' : 'off'}</small></summary>
-        <div class="tpl-prop-section-body" id="ix-data-body">
-          ${layout.interactive ? '<p class="props-empty">Loading…</p>' : '<small class="tpl-field-help" style="color:#888;">Turn on “Interactive layout?” above to save this form into a data table.</small>'}
-        </div>
-      </details>
-      <div class="prop-group"><button type="button" class="btn btn-secondary btn-sm" id="ix-open-revisions" style="width:100%;">🕘 Revisions…</button></div>`);
+    this.el.props.insertAdjacentHTML('beforeend', `<div class="prop-group"><button type="button" class="btn btn-secondary btn-sm" id="ix-open-revisions" style="width:100%;">🕘 Revisions…</button></div>`);
     this.el.props.querySelector('#ix-open-revisions').onclick = () => this.ixShowRevisions();
-    if (layout.interactive) this.ixRenderDataPanel(layout);
   };
 
-  Editor.ixRenderDataPanel = async function (layout, force) {
-    const body = document.getElementById('ix-data-body');
-    if (!body) return;
-    let info, tables;
-    try { [info, tables] = await Promise.all([IX.binding(layout.id, force), IX.tableList(force)]); }
-    catch (e) { body.innerHTML = `<small style="color:#fca5a5;">Could not load data settings: ${esc(e.message)}</small>`; return; }
-    if (!document.body.contains(body) || this.currentLayout !== layout) return;
+  /* ── "Send data to": where an interactive layout's data goes ─────────────
+   * Sits directly under the Properties drop-down. One destination is a plain
+   * drop-down; the checkbox turns it into a multi-select and every chosen
+   * destination gets its own settings section. */
+  const DEST = [
+    { id: 'data', label: 'Data collection', hint: 'Built-in data tables. No add-on needed (the default).' },
+    { id: 'esign', label: 'E-signature form', hint: 'Fills in a form from the E-Signatures add-on.' },
+    { id: 'google', label: 'Google apps', hint: 'Adds a row to a Google Sheet.' },
+  ];
+  const destLabel = (id) => (DEST.find((d) => d.id === id) || { label: id }).label;
+  const orderDests = (list) => DEST.map((d) => d.id).filter((id) => list.includes(id));
+  const FORM_LABEL_STYLE = 'display:block;margin:6px 0 2px;font-size:.78rem;color:var(--text-dim,#888);';
+
+  function formWidgetsOf(layout) {
+    return (layout.widgets || []).filter((w) => FORM_TYPES[w.type]).slice().sort((a, b) => (Number(a.y) || 0) - (Number(b.y) || 0) || (Number(a.x) || 0) - (Number(b.x) || 0));
+  }
+  const widgetName = (w) => (w.props && (w.props.label || w.props.placeholder)) || w.type;
+
+  // The destination a widget value goes to: explicit dest_fields first, then the legacy single data_field_id by its shape.
+  function mapOf(w, dest) {
+    const p = w.props || {};
+    const m = (p.dest_fields || {})[dest];
+    if (m) return m;
+    const legacy = p.data_field_id || '';
+    const esignShaped = /^(f\.|r\.|\$)/.test(legacy);
+    if (dest === 'esign' && esignShaped) return legacy;
+    if (dest === 'data' && legacy && !esignShaped) return legacy;
+    return '';
+  }
+  function setMap(w, dest, value, dests) {
+    w.props = w.props || {};
+    const m = Object.assign({}, w.props.dest_fields || {});
+    dests.forEach((d) => { if (!(d in m)) { const cur = mapOf(w, d); if (cur) m[d] = cur; } });
+    if (value) m[dest] = value; else delete m[dest];
+    if (Object.keys(m).length) w.props.dest_fields = m; else delete w.props.dest_fields;
+    // The first destination keeps the single data_field_id that older tools read.
+    const primary = m[dests[0]];
+    if (primary) w.props.data_field_id = primary; else delete w.props.data_field_id;
+    if (dest === 'esign' && value === '$pin' && w.type === 'textbox') w.props.masked = true;
+  }
+  IX.mapOf = mapOf; IX.setMap = setMap;
+
+  function draftFrom(info, layout) {
     const b = info.binding || {};
-    const summary = document.getElementById('ix-data-summary');
-    if (summary) summary.textContent = info.table ? info.table.name : 'not saving';
-    const formWidgets = (layout.widgets || []).filter((w) => FORM_TYPES[w.type]);
-    const bound = formWidgets.filter((w) => w.props && w.props.data_field_id).length;
-    body.innerHTML = `
-      <div class="prop-group"><label>Save submissions to</label>
-        <select id="ix-table" style="${inputStyle}">
-          <option value="">— Don't save to a table —</option>
-          ${tables.map((t) => `<option value="${esc(t.id)}" ${b.table_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('')}
-        </select>
-        ${formWidgets.length ? `<button type="button" class="btn btn-secondary btn-sm" id="ix-from-layout" style="width:100%;margin-top:6px;">＋ Create a table from this form</button>` : ''}
-      </div>
-      ${info.table ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 8px;">${bound} of ${formWidgets.length} form widget${formWidgets.length === 1 ? '' : 's'} saved to a field. Table version v${esc(info.table.schema_version)}.</small>` : ''}
-      ${(info.errors || []).map((m) => `<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ ${esc(m)}</div>`).join('')}
-      ${(info.warnings || []).map((m) => `<div style="color:#fde68a;font-size:.8rem;margin:4px 0;">⚠ ${esc(m)}</div>`).join('')}
-      <div class="prop-group"><label>Thank-you message</label><input id="ix-thanks" style="${inputStyle}" maxlength="200" value="${esc(b.thank_you_message || 'Thank you!')}"></div>
-      <div class="prop-group" style="display:flex;gap:8px;">
-        <div style="flex:1;"><label>Show it for (s)</label><input id="ix-thanks-s" type="number" min="1" max="60" style="${inputStyle}" value="${esc(b.thank_you_seconds || 4)}"></div>
-        <div style="flex:1;"><label>Clear idle form after (s)</label><input id="ix-idle" type="number" min="0" max="3600" style="${inputStyle}" value="${esc(b.idle_seconds == null ? 60 : b.idle_seconds)}"></div>
-      </div>
-      <div class="prop-group"><label>Consent note (optional)</label><textarea id="ix-consent" rows="2" maxlength="1000" style="${inputStyle}" placeholder="e.g. We keep your details for 30 days.">${esc(b.consent_text || '')}</textarea></div>
-      <button type="button" class="btn btn-primary btn-sm" id="ix-save-binding" style="width:100%;">Save data settings</button>
-      <small class="tpl-field-help" style="display:block;color:#888;margin-top:6px;">Players use these after you publish. Each record keeps the layout revision and table version it was collected with.</small>`;
-    body.querySelector('#ix-save-binding').onclick = async () => {
-      const payload = {
-        table_id: body.querySelector('#ix-table').value || null,
-        thank_you_message: body.querySelector('#ix-thanks').value.trim() || null,
-        thank_you_seconds: Number(body.querySelector('#ix-thanks-s').value) || 4,
-        idle_seconds: Number(body.querySelector('#ix-idle').value) || 0,
-        consent_text: body.querySelector('#ix-consent').value.trim() || null,
+    const dests = orderDests(info.destinations || ['data']);
+    const eb = b.esign || { template_id: '', mode: 'entry', identity: 'pin', signature_required: true, period: 'week', period_anchor: 'start' };
+    let g = b.google;
+    if (!g) {
+      g = { spreadsheet: '', sheet: 'Sheet1', include_meta: true, columns: formWidgetsOf(layout).map((w) => ({ widget_id: w.id, header: String(widgetName(w)).slice(0, 100) })) };
+    }
+    return {
+      layoutId: layout.id, destinations: dests, multi: !!b.multi || dests.length > 1, table_id: b.table_id || null, esign: JSON.parse(JSON.stringify(eb)),
+      google: JSON.parse(JSON.stringify(g)), thank_you_message: b.thank_you_message || 'Thank you!', thank_you_seconds: b.thank_you_seconds || 4,
+      idle_seconds: b.idle_seconds == null ? 60 : b.idle_seconds, consent_text: b.consent_text || '', dirty: false,
+    };
+  }
+
+  // Open by default on the canvas pane; folded away while a widget is being edited (the pane keeps its own state).
+  Editor._ixOpenState = { canvas: true, widget: false };
+
+  const origWire = Editor._wirePaneSelector;
+  Editor._wirePaneSelector = function () {
+    origWire.apply(this, arguments);
+    this.ixRenderDestMenu();
+  };
+
+  Editor.ixRenderDestMenu = async function (force) {
+    const root = this.el && this.el.props && this.el.props.querySelector('#ix-dest-root');
+    const layout = this.currentLayout;
+    if (!root || !layout || !layout.interactive) return;
+    root.innerHTML = '<div class="ix-dest"><label class="ix-dest-title">Send data to</label><small class="tpl-field-help" style="color:#888;">Loading…</small></div>';
+    let info, tables, forms = [];
+    try {
+      [info, tables] = await Promise.all([IX.binding(layout.id, force), IX.tableList(force)]);
+      if (info.esign_enabled || (info.binding && info.binding.esign)) forms = await IX.formList(force);
+    } catch (e) { root.innerHTML = `<div class="ix-dest"><small style="color:#fca5a5;">Could not load data settings: ${esc(e.message)}</small></div>`; return; }
+    if (!document.body.contains(root) || this.currentLayout !== layout) return;
+    let D = this._ixDraft && this._ixDraft.layoutId === layout.id && !force ? this._ixDraft : null;
+    if (!D) D = this._ixDraft = draftFrom(info, layout);
+    this.ixPaintDestMenu(root, layout, info, tables, forms, D);
+  };
+
+  Editor.ixPaintDestMenu = function (root, layout, info, tables, forms, D) {
+    const self = this;
+    const addonOn = !!info.esign_enabled;
+    const opt = (v, cur, label, extra) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''} ${extra || ''}>${esc(label)}</option>`;
+    const optionLabel = (d) => d.id === 'esign' && !addonOn ? `${d.label} (add-on is off)` : d.label;
+    const pickHtml = D.multi
+      ? `<details class="ix-multipick" id="ix-pick-multi"><summary id="ix-pick-summary" style="${inputStyle}cursor:pointer;">${esc(D.destinations.map(destLabel).join(' + ') || 'Choose…')}</summary>
+          <div class="ix-multipick-list" style="border:1px solid var(--border,#30363d);border-radius:6px;padding:6px 8px;margin-top:2px;">
+            ${DEST.map((d) => `<label style="display:flex;gap:6px;align-items:flex-start;margin:3px 0;${d.id === 'esign' && !addonOn && !D.destinations.includes('esign') ? 'opacity:.55;' : ''}"><input type="checkbox" data-dest="${d.id}" ${D.destinations.includes(d.id) ? 'checked' : ''} ${d.id === 'esign' && !addonOn && !D.destinations.includes('esign') ? 'disabled' : ''}><span><b>${esc(optionLabel(d))}</b><br><small style="color:#888;">${esc(d.hint)}</small></span></label>`).join('')}
+          </div></details>`
+      : `<select id="ix-pick" style="${inputStyle}">${DEST.map((d) => opt(d.id, D.destinations[0] || 'data', optionLabel(d), d.id === 'esign' && !addonOn && D.destinations[0] !== 'esign' ? 'disabled' : '')).join('')}</select>`;
+    const saved = orderDests(info.destinations || []);
+    const savedText = (info.binding ? saved : []).map(destLabel).join(' + ') || 'Data collection (not saving yet)';
+    const widgetMode = !!this.selectedWidget && (this.paneMode || 'widget') === 'widget';
+    const open = widgetMode ? this._ixOpenState.widget : this._ixOpenState.canvas;
+    root.innerHTML = `
+      <div class="ix-dest" id="ix-dest" style="margin:0 0 10px;padding:8px;border:1px solid var(--border,#30363d);border-radius:8px;">
+        <label class="ix-dest-title" for="${D.multi ? 'ix-pick-summary' : 'ix-pick'}" style="display:block;font-weight:700;font-size:.85rem;margin-bottom:4px;">Send data to</label>
+        ${pickHtml}
+        <label style="display:flex;align-items:center;gap:6px;margin:8px 0 2px;font-size:.82rem;cursor:pointer;"><input type="checkbox" id="ix-multi" ${D.multi ? 'checked' : ''}> Send to more than one destination</label>
+        <small class="tpl-field-help" style="display:block;color:#888;">${D.multi ? 'Each entry goes to every destination you tick. If one is down, the others still get it and it is retried.' : 'Each entry goes to this one destination.'}</small>
+        <details id="ix-dest-details" ${open ? 'open' : ''} style="margin-top:8px;">
+          <summary style="cursor:pointer;font-weight:600;font-size:.82rem;">Settings <small id="ix-dest-state" style="font-weight:400;color:#888;">${D.dirty ? '· unsaved changes' : '· ' + esc(savedText)}</small></summary>
+          <div id="ix-dest-body" style="margin-top:6px;"></div>
+        </details>
+      </div>`;
+    const body = root.querySelector('#ix-dest-body');
+    const markDirty = () => { D.dirty = true; const st = root.querySelector('#ix-dest-state'); if (st) st.textContent = '· unsaved changes'; };
+    root.querySelector('#ix-dest-details').addEventListener('toggle', (e) => { self._ixOpenState[widgetMode ? 'widget' : 'canvas'] = e.target.open; });
+    const repaint = () => self.ixPaintDestMenu(root, layout, info, tables, forms, D);
+
+    const pick = root.querySelector('#ix-pick');
+    if (pick) pick.onchange = () => { D.destinations = [pick.value]; markDirty(); repaint(); };
+    root.querySelectorAll('[data-dest]').forEach((cb) => cb.onchange = () => {
+      const chosen = DEST.map((d) => d.id).filter((id) => { const el = root.querySelector(`[data-dest="${id}"]`); return el && el.checked; });
+      if (!chosen.length) { cb.checked = true; return; }
+      D.destinations = chosen; markDirty();
+      const sum = root.querySelector('#ix-pick-summary'); if (sum) sum.textContent = chosen.map(destLabel).join(' + ');
+      paintSections();
+    });
+    root.querySelector('#ix-multi').onchange = (e) => {
+      D.multi = e.target.checked;
+      if (!D.multi) D.destinations = D.destinations.slice(0, 1);
+      markDirty(); repaint();
+    };
+
+    const sectionBox = (id, title, inner) => `<div class="ix-sec" data-sec="${id}" style="margin:8px 0;padding:8px;border:1px solid var(--border,#30363d);border-radius:8px;${D.multi ? '' : 'border:0;padding:0;'}">${D.multi ? `<div style="font-weight:700;font-size:.82rem;margin-bottom:4px;">${esc(title)}</div>` : ''}${inner}</div>`;
+
+    const formWidgets = formWidgetsOf(layout);
+
+    // — Data collection —
+    const dataPanel = () => {
+      const t = info.data && info.data.table;
+      const mapped = formWidgets.filter((w) => mapOf(w, 'data')).length;
+      return sectionBox('data', 'Data collection', `
+        <div class="prop-group"><label>Save submissions to</label>
+          <select id="ix-table" style="${inputStyle}">
+            <option value="">— Don't save to a table —</option>
+            ${tables.map((x) => `<option value="${esc(x.id)}" ${D.table_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}
+          </select>
+          ${formWidgets.length ? `<button type="button" class="btn btn-secondary btn-sm" id="ix-from-layout" style="width:100%;margin-top:6px;">＋ Create a table from this form</button>` : ''}
+        </div>
+        ${t && t.id === D.table_id ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 6px;">${mapped} of ${formWidgets.length} form widget${formWidgets.length === 1 ? '' : 's'} saved to a field. Table version v${esc(t.schema_version)}. Select a widget to choose its field.</small>` : ''}
+        ${(info.data && info.data.errors || []).map((m) => `<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ ${esc(m)}</div>`).join('')}
+        ${(info.data && info.data.warnings || []).slice(0, 3).map((m) => `<div style="color:#fde68a;font-size:.8rem;margin:4px 0;">⚠ ${esc(m)}</div>`).join('')}`);
+    };
+
+    // — E-signature form —
+    const esignPanel = () => {
+      const eb = D.esign;
+      const curForm = forms.find((t) => t.id === eb.template_id);
+      const sections = curForm ? (curForm.definition.sections || []) : [];
+      const f = info.esign && info.esign.form;
+      const mapped = formWidgets.filter((w) => mapOf(w, 'esign')).length;
+      return sectionBox('esign', 'E-signature form', `
+        ${addonOn ? '' : '<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ The E-signatures add-on is off. Turn it on under System › Add-ons; until then entries wait on the display.</div>'}
+        <div class="prop-group"><label>Form</label><select id="ix-esf" style="${inputStyle}"><option value="">— Pick a form —</option>${forms.map((t) => opt(t.id, eb.template_id, `${t.name} (v${t.version})`)).join('')}</select></div>
+        <div class="prop-group"><label>Each submission</label><select id="ix-esmode" style="${inputStyle}">${opt('entry', eb.mode, 'Creates a new form')}${opt('append_row', eb.mode, 'Adds a row to the person’s open form')}</select></div>
+        <div id="ix-es-append" ${eb.mode === 'append_row' ? '' : 'hidden'}>
+          <div class="prop-group"><label>Table on the form</label><select id="ix-essec" style="${inputStyle}">${sections.map((x) => opt(x.key, eb.section, x.label)).join('') || '<option value="">(pick a form with a table)</option>'}</select></div>
+          <div class="prop-group" style="display:flex;gap:8px;">
+            <div style="flex:1;"><label>One open form per</label><select id="ix-esper" style="${inputStyle}">${[['week', 'Week (Mon–Sun)'], ['day', 'Day'], ['month', 'Month'], ['none', 'Until signed']].map(([v, l]) => opt(v, eb.period || 'week', l)).join('')}</select></div>
+            <div style="flex:1;"><label>Period field shows</label><select id="ix-esanchor" style="${inputStyle}">${opt('start', eb.period_anchor || 'start', 'First day')}${opt('end', eb.period_anchor || 'start', 'Last day')}</select></div>
+          </div>
+        </div>
+        <div class="prop-group"><label>Who is submitting</label><select id="ix-esid" style="${inputStyle}">${opt('pin', eb.identity, 'Employee code + PIN widgets')}${opt('kiosk', eb.identity, 'Person signed in at the linked kiosk')}${opt('anonymous', eb.identity, 'Anyone (no sign-in)')}${opt('external', eb.identity, 'Outside person (name + email, confirmed by email)')}</select></div>
+        <div class="prop-group"><label>Signature</label><select id="ix-essig" style="${inputStyle}">${opt('1', eb.signature_required === false ? '0' : '1', 'Signed later at a kiosk or in the admin')}${opt('0', eb.signature_required === false ? '0' : '1', 'No signature required (sealed right away)')}</select></div>
+        ${f ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 6px;">${mapped} of ${formWidgets.length} form widget${formWidgets.length === 1 ? '' : 's'} mapped. Select a widget to map it to a form field. Entries become drafts under E-Signatures › Drafts.</small>` : ''}
+        ${(info.esign && info.esign.errors || []).map((m) => `<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ ${esc(m)}</div>`).join('')}
+        ${(info.esign && info.esign.warnings || []).slice(0, 3).map((m) => `<div style="color:#fde68a;font-size:.8rem;margin:4px 0;">⚠ ${esc(m)}</div>`).join('')}`);
+    };
+
+    // — Google apps —
+    const googlePanel = () => {
+      const g = D.google, gs = info.google || {};
+      const cols = new Map((g.columns || []).map((c) => [c.widget_id, c.header]));
+      const connect = gs.configured
+        ? `<div class="ix-google-state ok" style="font-size:.8rem;margin:2px 0 6px;color:#86efac;">✔ Google is connected as <b>${esc(gs.client_email)}</b>. Share your spreadsheet with that address as an editor.</div>`
+        : `<div class="ix-google-state off" style="font-size:.82rem;margin:2px 0 8px;padding:8px;border-radius:6px;background:rgba(245,158,11,.12);border:1px solid #b45309;color:#fde68a;">
+            <b>Google is not connected yet.</b> You can set this up now and save; entries are kept and sent as soon as Google is connected.${gs.error ? `<div style="color:#fca5a5;margin-top:4px;">⛔ ${esc(gs.error)}</div>` : ''}
+            <button type="button" class="btn btn-primary btn-sm" id="ix-g-connect" style="width:100%;margin-top:6px;">Connect Google…</button></div>`;
+      return sectionBox('google', 'Google apps (Sheets)', `
+        ${connect}
+        <div id="ix-g-connect-form" hidden style="margin:0 0 8px;">
+          <small class="tpl-field-help" style="display:block;color:#aaa;margin-bottom:4px;">1) In Google Cloud, enable the <b>Google Sheets API</b>. 2) Create a <b>service account</b> and a <b>JSON key</b>. 3) Paste the key file here. It is stored on this server only and never shown again.</small>
+          <textarea id="ix-g-key" rows="4" spellcheck="false" style="${inputStyle}font-family:ui-monospace,monospace;font-size:.72rem;" placeholder='{"type": "service_account", "client_email": "…", "private_key": "…"}'></textarea>
+          <div style="display:flex;gap:6px;margin-top:4px;"><button type="button" class="btn btn-primary btn-sm" id="ix-g-save-key" style="flex:1;">Connect</button><button type="button" class="btn btn-secondary btn-sm" id="ix-g-cancel-key">Cancel</button></div>
+          <div id="ix-g-key-msg" style="font-size:.78rem;margin-top:4px;"></div>
+        </div>
+        <div class="prop-group"><label>Spreadsheet link or ID</label><input id="ix-g-sheet" style="${inputStyle}" placeholder="https://docs.google.com/spreadsheets/d/…" value="${esc(g.spreadsheet || '')}"></div>
+        <div class="prop-group" style="display:flex;gap:8px;align-items:flex-end;">
+          <div style="flex:1;"><label>Tab name</label><input id="ix-g-tab" style="${inputStyle}" maxlength="100" value="${esc(g.sheet || 'Sheet1')}"></div>
+          <button type="button" class="btn btn-secondary btn-sm" id="ix-g-check" ${gs.configured ? '' : 'disabled title="Connect Google first"'}>Check</button>
+        </div>
+        <div id="ix-g-check-msg" style="font-size:.78rem;margin:2px 0 6px;"></div>
+        <div class="prop-group"><label>Columns (one per widget, in this order)</label>
+          <div id="ix-g-cols">${formWidgets.length ? formWidgets.map((w) => `<div style="display:flex;gap:6px;align-items:center;margin:3px 0;"><input type="checkbox" data-gcol="${esc(w.id)}" ${cols.has(w.id) ? 'checked' : ''} aria-label="Send ${esc(widgetName(w))}" style="width:auto;flex:none;margin:0;"><input data-ghead="${esc(w.id)}" maxlength="100" value="${esc(cols.get(w.id) || widgetName(w))}" style="${inputStyle}flex:1;width:auto;min-width:0;" aria-label="Column title for ${esc(widgetName(w))}"></div>`).join('') : '<small style="color:#888;">Add form widgets (text boxes, drop-downs…) to the layout first.</small>'}</div>
+        </div>
+        <label style="display:flex;gap:6px;align-items:center;font-size:.8rem;"><input type="checkbox" id="ix-g-meta" ${g.include_meta !== false ? 'checked' : ''}> Also add “Received at”, “Display” and “Record id”</label>
+        <small class="tpl-field-help" style="display:block;color:#888;margin-top:4px;">Row 1 of the tab should read: <b>${esc([...(g.columns || []).map((c) => c.header), ...(g.include_meta !== false ? ['Received at', 'Display', 'Record id'] : [])].join(' | ') || '—')}</b>. Each entry adds one row.</small>
+        ${gs.configured ? '<button type="button" class="btn btn-secondary btn-sm" id="ix-g-disconnect" style="margin-top:6px;">Disconnect Google</button>' : ''}
+        ${(info.google_report && info.google_report.errors || []).map((m) => `<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ ${esc(m)}</div>`).join('')}
+        ${(info.google_report && info.google_report.warnings || []).map((m) => `<div style="color:#fde68a;font-size:.8rem;margin:4px 0;">⚠ ${esc(m)}</div>`).join('')}`);
+    };
+
+    const paintSections = () => {
+      const parts = [];
+      if (D.destinations.includes('data')) parts.push(dataPanel());
+      if (D.destinations.includes('esign')) parts.push(esignPanel());
+      if (D.destinations.includes('google')) parts.push(googlePanel());
+      body.innerHTML = `${parts.join('')}
+        <div class="ix-common" style="margin-top:8px;">
+          <div class="prop-group"><label>Thank-you message</label><input id="ix-thanks" style="${inputStyle}" maxlength="200" value="${esc(D.thank_you_message)}"></div>
+          <div class="prop-group" style="display:flex;gap:8px;">
+            <div style="flex:1;"><label>Show it for (s)</label><input id="ix-thanks-s" type="number" min="1" max="60" style="${inputStyle}" value="${esc(D.thank_you_seconds)}"></div>
+            <div style="flex:1;"><label>Clear idle form after (s)</label><input id="ix-idle" type="number" min="0" max="3600" style="${inputStyle}" value="${esc(D.idle_seconds)}"></div>
+          </div>
+          <div class="prop-group"><label>Consent note (optional)</label><textarea id="ix-consent" rows="2" maxlength="1000" style="${inputStyle}" placeholder="e.g. We keep your details for 30 days.">${esc(D.consent_text)}</textarea></div>
+        </div>
+        <button type="button" class="btn btn-primary btn-sm" id="ix-save-binding" style="width:100%;">Save data settings</button>
+        <div id="ix-save-msg" style="font-size:.8rem;margin-top:4px;"></div>
+        <small class="tpl-field-help" style="display:block;color:#888;margin-top:6px;">Players use these after you publish. Each record keeps the layout revision it was collected with.</small>
+        <div id="ix-deliveries"></div>`;
+      wire();
+      self.ixRenderDeliveries(layout, body.querySelector('#ix-deliveries'));
+    };
+
+    const wire = () => {
+      const val = (id) => { const el = body.querySelector(id); return el ? el.value : ''; };
+      const on = (id, fn, ev) => { const el = body.querySelector(id); if (el) el[ev || 'onchange'] = fn; };
+      on('#ix-thanks', () => { D.thank_you_message = val('#ix-thanks'); markDirty(); }, 'oninput');
+      on('#ix-thanks-s', () => { D.thank_you_seconds = Number(val('#ix-thanks-s')) || 4; markDirty(); }, 'oninput');
+      on('#ix-idle', () => { D.idle_seconds = Number(val('#ix-idle')) || 0; markDirty(); }, 'oninput');
+      on('#ix-consent', () => { D.consent_text = val('#ix-consent'); markDirty(); }, 'oninput');
+      // data
+      on('#ix-table', () => { D.table_id = val('#ix-table') || null; markDirty(); });
+      const fromBtn = body.querySelector('#ix-from-layout');
+      if (fromBtn) fromBtn.onclick = async () => {
+        const name = window.prompt('Name for the new table', `${layout.name} data`);
+        if (name == null) return;
+        try {
+          await self.saveCurrent({ silent: false });
+          const res = await api('POST', '/api/data/tables/from-layout', { layout_id: layout.id, name: name.trim() || undefined });
+          (res.layout.widgets || []).forEach((sw) => {
+            const w = (layout.widgets || []).find((x) => x.id === sw.id);
+            if (w && sw.props && sw.props.data_field_id) setMap(w, 'data', sw.props.data_field_id, D.destinations);
+          });
+          layout.interactive = true;
+          IX.tables = null;
+          D.table_id = res.table.id;
+          await api('PUT', `/api/layouts/${encodeURIComponent(layout.id)}/data-binding`, bindingPayload(D));
+          await self.saveCurrent({ silent: true });
+          if (self.el.publishStatus) self.el.publishStatus.textContent = `Table “${res.table.name}” created · publish to start collecting`;
+          self._ixDraft = null; IX.cache = {};
+          self.ixRenderDestMenu(true);
+        } catch (e) { window.alert(`Could not create the table: ${e.message}`); }
       };
-      try {
-        await this.saveCurrent({ silent: true });
-        IX.cache[layout.id] = await api('PUT', `/api/layouts/${encodeURIComponent(layout.id)}/data-binding`, payload);
-        if (this.el.publishStatus) this.el.publishStatus.textContent = 'Data settings saved · publish to apply';
-        this.ixRenderDataPanel(layout);
-      } catch (e) { window.alert(`Could not save data settings: ${e.message}`); }
-    };
-    const fromBtn = body.querySelector('#ix-from-layout');
-    if (fromBtn) fromBtn.onclick = async () => {
-      const name = window.prompt('Name for the new table', `${layout.name} data`);
-      if (name == null) return;
-      try {
-        await this.saveCurrent({ silent: false });
-        const res = await api('POST', '/api/data/tables/from-layout', { layout_id: layout.id, name: name.trim() || undefined });
-        // The server bound the widgets to the new fields; take its copy.
-        (res.layout.widgets || []).forEach((sw) => {
-          const w = (layout.widgets || []).find((x) => x.id === sw.id);
-          if (w && sw.props && sw.props.data_field_id) { w.props = w.props || {}; w.props.data_field_id = sw.props.data_field_id; }
+      // e-sign
+      const eb = D.esign;
+      const esMode = body.querySelector('#ix-esmode');
+      const syncMode = () => {
+        const append = esMode.value === 'append_row';
+        body.querySelector('#ix-es-append').hidden = !append;
+        ['anonymous', 'external'].forEach((v) => { const o = body.querySelector(`#ix-esid option[value="${v}"]`); if (o) o.disabled = append; });
+        if (append && ['anonymous', 'external'].includes(body.querySelector('#ix-esid').value)) { body.querySelector('#ix-esid').value = 'pin'; eb.identity = 'pin'; }
+      };
+      if (esMode) {
+        esMode.onchange = () => { eb.mode = esMode.value; syncMode(); markDirty(); };
+        syncMode();
+        on('#ix-esf', () => {
+          eb.template_id = val('#ix-esf');
+          const t = forms.find((x) => x.id === eb.template_id);
+          const secs = t ? (t.definition.sections || []) : [];
+          eb.section = secs[0] ? secs[0].key : null;
+          body.querySelector('#ix-essec').innerHTML = secs.map((x) => `<option value="${esc(x.key)}">${esc(x.label)}</option>`).join('') || '<option value="">(this form has no table)</option>';
+          markDirty();
         });
-        layout.interactive = true;
-        IX.tables = null;
-        if (this.el.publishStatus) this.el.publishStatus.textContent = `Table “${res.table.name}” created · publish to start collecting`;
-        this.ixRenderDataPanel(layout, true);
-      } catch (e) { window.alert(`Could not create the table: ${e.message}`); }
+        on('#ix-essec', () => { eb.section = val('#ix-essec') || null; markDirty(); });
+        on('#ix-esper', () => { eb.period = val('#ix-esper'); markDirty(); });
+        on('#ix-esanchor', () => { eb.period_anchor = val('#ix-esanchor'); markDirty(); });
+        on('#ix-esid', () => { eb.identity = val('#ix-esid'); markDirty(); });
+        on('#ix-essig', () => { eb.signature_required = val('#ix-essig') === '1'; markDirty(); });
+        if (!eb.section && eb.mode === 'append_row') eb.section = val('#ix-essec') || null;
+      }
+      // google
+      const g = D.google;
+      const syncCols = () => {
+        g.columns = formWidgets.filter((w) => { const cb = body.querySelector(`[data-gcol="${CSS.escape(w.id)}"]`); return cb && cb.checked; })
+          .map((w) => ({ widget_id: w.id, header: (body.querySelector(`[data-ghead="${CSS.escape(w.id)}"]`).value || '').trim() || String(widgetName(w)) }));
+        markDirty();
+      };
+      on('#ix-g-sheet', () => { g.spreadsheet = val('#ix-g-sheet').trim(); markDirty(); }, 'oninput');
+      on('#ix-g-tab', () => { g.sheet = val('#ix-g-tab').trim() || 'Sheet1'; markDirty(); }, 'oninput');
+      on('#ix-g-meta', () => { g.include_meta = body.querySelector('#ix-g-meta').checked; markDirty(); });
+      body.querySelectorAll('[data-gcol]').forEach((el) => el.onchange = syncCols);
+      body.querySelectorAll('[data-ghead]').forEach((el) => el.oninput = syncCols);
+      const connectBtn = body.querySelector('#ix-g-connect');
+      if (connectBtn) connectBtn.onclick = () => { body.querySelector('#ix-g-connect-form').hidden = false; connectBtn.hidden = true; body.querySelector('#ix-g-key').focus(); };
+      const cancelKey = body.querySelector('#ix-g-cancel-key');
+      if (cancelKey) cancelKey.onclick = () => { body.querySelector('#ix-g-connect-form').hidden = true; if (connectBtn) connectBtn.hidden = false; };
+      const saveKey = body.querySelector('#ix-g-save-key');
+      if (saveKey) saveKey.onclick = async () => {
+        const msg = body.querySelector('#ix-g-key-msg');
+        msg.style.color = '#aaa'; msg.textContent = 'Connecting…';
+        try {
+          await api('PUT', '/api/destinations/google', { service_account_json: body.querySelector('#ix-g-key').value });
+          IX.cache = {};
+          const fresh = await IX.binding(layout.id, true);
+          Object.assign(info, { google: fresh.google });
+          repaint();
+        } catch (e) { msg.style.color = '#fca5a5'; msg.textContent = e.status === 403 ? 'Only an administrator can connect Google.' : e.message; }
+      };
+      const disc = body.querySelector('#ix-g-disconnect');
+      if (disc) disc.onclick = async () => {
+        if (!window.confirm('Disconnect Google? Entries waiting to be sent stay queued until it is connected again.')) return;
+        try { await api('DELETE', '/api/destinations/google'); IX.cache = {}; const fresh = await IX.binding(layout.id, true); Object.assign(info, { google: fresh.google }); repaint(); }
+        catch (e) { window.alert(e.status === 403 ? 'Only an administrator can disconnect Google.' : e.message); }
+      };
+      const check = body.querySelector('#ix-g-check');
+      if (check) check.onclick = async () => {
+        const msg = body.querySelector('#ix-g-check-msg');
+        msg.style.color = '#aaa'; msg.textContent = 'Checking…';
+        try {
+          const r = await api('POST', '/api/destinations/google/check', { spreadsheet: g.spreadsheet, sheet: g.sheet });
+          msg.style.color = r.tab_found ? '#86efac' : '#fde68a';
+          msg.textContent = r.tab_found ? `✔ “${r.title}” found, tab “${g.sheet}” exists.` : `“${r.title}” found, but there is no tab named “${g.sheet}” (tabs: ${(r.tabs || []).join(', ') || 'none'}).`;
+        } catch (e) { msg.style.color = '#fca5a5'; msg.textContent = e.message; }
+      };
+      // save
+      body.querySelector('#ix-save-binding').onclick = async () => {
+        const msg = body.querySelector('#ix-save-msg');
+        if (D.destinations.includes('esign') && !D.esign.template_id) { msg.style.color = '#fca5a5'; msg.textContent = 'Pick the e-signature form first.'; return; }
+        try {
+          await self.saveCurrent({ silent: true });
+          IX.cache[layout.id] = await api('PUT', `/api/layouts/${encodeURIComponent(layout.id)}/data-binding`, bindingPayload(D));
+          if (self.el.publishStatus) self.el.publishStatus.textContent = 'Data settings saved · publish to apply';
+          self._ixDraft = null;
+          self.ixRenderDestMenu();
+        } catch (e) { msg.style.color = '#fca5a5'; msg.textContent = `Could not save: ${e.message}`; }
+      };
     };
+    paintSections();
+  };
+
+  function bindingPayload(D) {
+    const dests = orderDests(D.destinations);
+    return {
+      destinations: dests, multi: dests.length > 1 ? true : !!D.multi,
+      table_id: dests.includes('data') ? (D.table_id || null) : null,
+      esign: dests.includes('esign') ? D.esign : null,
+      google: dests.includes('google') ? D.google : null,
+      thank_you_message: (D.thank_you_message || '').trim() || null,
+      thank_you_seconds: Number(D.thank_you_seconds) || 4,
+      idle_seconds: Number(D.idle_seconds) || 0,
+      consent_text: (D.consent_text || '').trim() || null,
+    };
+  }
+  IX.bindingPayload = bindingPayload;
+
+  // Delivery status per destination, with Retry for anything that has not arrived.
+  Editor.ixRenderDeliveries = async function (layout, box) {
+    if (!box) return;
+    let data;
+    try { data = await api('GET', `/api/layouts/${encodeURIComponent(layout.id)}/deliveries`); } catch (_) { return; }
+    if (!document.body.contains(box)) return;
+    const summary = data.summary || {};
+    const ids = Object.keys(summary);
+    if (!ids.length) return;
+    const waiting = (data.items || []).filter((i) => i.status !== 'delivered').slice(0, 10);
+    box.innerHTML = `
+      <details class="ix-deliveries" style="margin-top:10px;" ${waiting.length ? 'open' : ''}>
+        <summary style="cursor:pointer;font-weight:600;font-size:.82rem;">Delivery status ${waiting.length ? `<small style="color:#fde68a;">· ${waiting.length} need attention</small>` : '<small style="color:#86efac;">· all delivered</small>'}</summary>
+        ${DEST.filter((d) => summary[d.id]).map((d) => { const c = summary[d.id]; return `<div style="font-size:.8rem;margin:3px 0;"><b>${esc(d.label)}</b>: ${c.delivered || 0} delivered · ${c.pending || 0} waiting to retry · ${c.failed || 0} failed</div>`; }).join('')}
+        ${waiting.map((i) => `<div style="font-size:.78rem;margin:4px 0;padding:4px 6px;border-radius:6px;background:rgba(255,255,255,.04);">
+            <b>${esc(i.label)}</b> · ${i.status === 'failed' ? '<span style="color:#fca5a5;">failed</span>' : '<span style="color:#fde68a;">waiting</span>'} · ${esc(i.attempts)} tr${i.attempts === 1 ? 'y' : 'ies'}<br>
+            <span style="color:#aaa;">${esc(i.last_error || '')}</span><br>
+            <button type="button" class="btn btn-secondary btn-sm" data-retry="${esc(i.id)}" style="margin-top:3px;">Retry now</button></div>`).join('')}
+      </details>`;
+    box.querySelectorAll('[data-retry]').forEach((btn) => btn.onclick = async () => {
+      btn.disabled = true; btn.textContent = 'Retrying…';
+      try { await api('POST', `/api/deliveries/${encodeURIComponent(btn.dataset.retry)}/retry`); } catch (e) { window.alert(e.message); }
+      this.ixRenderDeliveries(layout, box);
+    });
   };
 
   const origWidget = Editor.renderLayoutWidgetProps;
@@ -139,46 +459,68 @@
     this.ixRenderFieldBinding(layout, w);
   };
 
+  /* Per-widget: one "saves to" line for each destination saved on the layout. */
   Editor.ixRenderFieldBinding = async function (layout, w, force) {
     const body = document.getElementById('ix-field-body');
     if (!body) return;
     let info;
     try { info = await IX.binding(layout.id, force); } catch (e) { body.innerHTML = `<small style="color:#fca5a5;">${esc(e.message)}</small>`; return; }
     if (!document.body.contains(body) || this.selectedWidget !== w) return;
-    if (!info.table) {
-      body.innerHTML = '<small class="tpl-field-help" style="color:#888;">This layout isn\'t saving to a data table yet. Click an empty spot on the canvas and choose a table under “Data capture”.</small>';
-      return;
-    }
-    const fields = (info.fields || []).filter((f) => f.hidden_in_version == null);
-    const current = (w.props || {}).data_field_id || '';
-    const usedElsewhere = new Set((layout.widgets || []).filter((x) => x !== w && x.props && x.props.data_field_id).map((x) => x.props.data_field_id));
+    const dests = orderDests(info.destinations || ['data']);
     const summary = document.getElementById('ix-field-summary');
-    const f = fields.find((x) => x.id === current);
-    if (summary) summary.textContent = f ? f.label : 'not saved';
-    body.innerHTML = `
-      <div class="prop-group"><label>Field in “${esc(info.table.name)}”</label>
-        <select id="ix-field" style="${inputStyle}">
-          <option value="">— Not saved (goes to “New data”) —</option>
-          ${fields.map((x) => `<option value="${esc(x.id)}" ${x.id === current ? 'selected' : ''}>${esc(x.label)} · ${esc(x.type)}${usedElsewhere.has(x.id) ? ' (used by another widget)' : ''}</option>`).join('')}
-        </select>
-      </div>
-      ${current && !f ? '<div style="color:#fde68a;font-size:.8rem;">⚠ The field this widget saved to is hidden or gone. Pick another one.</div>' : ''}
-      <button type="button" class="btn btn-secondary btn-sm" id="ix-add-field" style="width:100%;">＋ Add a field for this</button>`;
-    body.querySelector('#ix-field').onchange = (e) => {
-      w.props = w.props || {};
-      if (e.target.value) w.props.data_field_id = e.target.value; else delete w.props.data_field_id;
+    const parts = [];
+    const used = (dest) => new Set((layout.widgets || []).filter((x) => x !== w && mapOf(x, dest)).map((x) => mapOf(x, dest)));
+    const labels = [];
+    if (dests.includes('data')) {
+      if (!info.table) parts.push('<small class="tpl-field-help" style="color:#888;display:block;">Data collection: choose a table under “Send data to” (above) to save this widget into a field.</small>');
+      else {
+        const fields = ((info.data && info.data.fields) || info.fields || []).filter((f) => f.hidden_in_version == null);
+        const cur = mapOf(w, 'data'), usedHere = used('data'), f = fields.find((x) => x.id === cur);
+        labels.push(f ? f.label : '');
+        parts.push(`<div class="prop-group"><label>${dests.length > 1 ? 'Data collection · ' : ''}Field in “${esc(info.table.name)}”</label>
+          <select data-map="data" style="${inputStyle}"><option value="">— Not saved (goes to “New data”) —</option>
+          ${fields.map((x) => `<option value="${esc(x.id)}" ${x.id === cur ? 'selected' : ''}>${esc(x.label)} · ${esc(x.type)}${usedHere.has(x.id) ? ' (used by another widget)' : ''}</option>`).join('')}</select>
+          ${cur && !f ? '<div style="color:#fde68a;font-size:.8rem;">⚠ The field this widget saved to is hidden or gone. Pick another one.</div>' : ''}
+          <button type="button" class="btn btn-secondary btn-sm" id="ix-add-field" style="width:100%;margin-top:4px;">＋ Add a field for this</button></div>`);
+      }
+    }
+    if (dests.includes('esign')) {
+      if (!info.esign_form) parts.push('<small class="tpl-field-help" style="color:#888;display:block;">E-signature form: pick the form under “Send data to” (above) to map this widget.</small>');
+      else {
+        const fields = (info.esign && info.esign.fields) || [];
+        const cur = mapOf(w, 'esign'), usedHere = used('esign'), f = fields.find((x) => x.id === cur);
+        labels.push(f ? f.label : '');
+        const group = (title, list) => list.length ? `<optgroup label="${esc(title)}">${list.map((x) => `<option value="${esc(x.id)}" ${x.id === cur ? 'selected' : ''}>${esc(x.label)}${x.required ? ' *' : ''} · ${esc(x.esign_type)}${usedHere.has(x.id) ? ' (used by another widget)' : ''}</option>`).join('')}</optgroup>` : '';
+        parts.push(`<div class="prop-group"><label>${dests.length > 1 ? 'E-signature form · ' : ''}Field on “${esc(info.esign_form.name)}”</label>
+          <select data-map="esign" style="${inputStyle}"><option value="">— Not mapped (ignored) —</option>
+          ${group('Form fields', fields.filter((x) => x.id.startsWith('f.')))}${group('Row added per submission', fields.filter((x) => x.id.startsWith('r.')))}${group('Who is submitting', fields.filter((x) => x.id.startsWith('$')))}</select>
+          ${cur && !f ? '<div style="color:#fde68a;font-size:.8rem;">⚠ This widget is mapped to a field that is not on the form any more. Pick another one.</div>' : ''}
+          ${cur === '$pin' && w.type === 'textbox' ? '<small class="tpl-field-help" style="display:block;color:#888;">The PIN box hides what is typed and is never stored with the entry.</small>' : ''}
+          <small class="tpl-field-help" style="display:block;color:#888;">* required for the entry to be accepted.</small></div>`);
+      }
+    }
+    if (dests.includes('google')) {
+      const g = (info.binding && info.binding.google) || {};
+      const col = (g.columns || []).find((c) => c.widget_id === w.id);
+      labels.push(col ? col.header : '');
+      parts.push(`<div class="prop-group"><label>Google apps</label><div style="font-size:.82rem;">${col ? `Goes to column “${esc(col.header)}”` : 'Not sent to the sheet'}</div><small class="tpl-field-help" style="display:block;color:#888;">Choose the columns under “Send data to” (above).</small></div>`);
+    }
+    if (summary) summary.textContent = labels.filter(Boolean).join(' · ') || 'not saved';
+    body.innerHTML = parts.join('') || '<small class="tpl-field-help" style="color:#888;">Choose where this layout sends its data under “Send data to”.</small>';
+    body.querySelectorAll('[data-map]').forEach((sel) => sel.onchange = (e) => {
+      setMap(w, sel.dataset.map, e.target.value, dests);
       this.saveCurrent({ silent: true });
-      if (summary) summary.textContent = e.target.value ? (fields.find((x) => x.id === e.target.value) || {}).label || '' : 'not saved';
-    };
-    body.querySelector('#ix-add-field').onclick = async () => {
+      this.ixRenderFieldBinding(layout, w);
+    });
+    const add = body.querySelector('#ix-add-field');
+    if (add) add.onclick = async () => {
       const label = window.prompt('Field label', (w.props && w.props.label) || 'New field');
       if (label == null || !label.trim()) return;
       const t = IX.fieldTypeFor(w);
       try {
         const res = await api('POST', `/api/data/tables/${encodeURIComponent(info.table.id)}/fields`, { label: label.trim(), type: t.type, config: t.config });
         const field = res.field || (res.fields || []).slice(-1)[0];
-        w.props = w.props || {};
-        if (field && field.id) w.props.data_field_id = field.id;
+        if (field && field.id) setMap(w, 'data', field.id, dests);
         await this.saveCurrent({ silent: true });
         await IX.binding(layout.id, true);
         this.ixRenderFieldBinding(layout, w);

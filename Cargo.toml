@@ -1,6 +1,6 @@
 [package]
 name = "screentra-cast"
-version = "0.1.13"
+version = "0.1.14"
 default-run = "screentra-cast"
 edition = "2021"
 
@@ -16,11 +16,12 @@ serde = { version = "1", features = ["derive"] }
 # Phase 4: correctly rounded float parsing.  Provider answers are serialized by the add-on and parsed again by the
 # gateway; the default fast parser can move a value by 1 ULP on that second parse (e.g. -96.71214699999999 -> -96.712147).
 serde_json = { version = "1", features = ["float_roundtrip"] }
-lru = "0.11"
 
 # Database
 tokio-postgres = "0.7"
-rusqlite = { version = "0.32", features = ["bundled"] }
+deadpool-postgres = { version = "0.15", default-features = false, features = ["rt_tokio_1"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+webpki-roots = "1"
 chrono = "0.4"
 
 
@@ -36,7 +37,7 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 futures-util = "0.3"
 flate2 = "1"
 tar = "0.4"
-zip = { version = "0.6", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 url = "2"
 urlencoding = "2"
 
@@ -54,7 +55,7 @@ uuid = { version = "1", features = ["v4"] }
 
 # TLS (HTTPS support, optional)
 axum-server = { version = "0.8", features = ["tls-rustls"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "ring", "std"] }
 rcgen = "0.13"
 
 [[bin]]

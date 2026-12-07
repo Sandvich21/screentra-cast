@@ -52,7 +52,11 @@ try {
   assert.match(updater, /ssl\.create_default_context\(cafile=str\(ca_file\)\)/);
   assert.match(updater, /openssl\", \"pkeyutl\", \"-verify/);
   assert.match(updater, /expected_path: str/);
-  assert.match(updater, /same_origin\(server, str\(manifest\.get\("artifact_url"\)/);
+  // 0.1.13: the artifact URL is joined onto the server first (the server answers with root-relative
+  // paths) and the joined URL must stay on the server's origin and on the expected path.
+  assert.match(updater, /artifact_url = urllib\.parse\.urljoin\(server \+ '\/', str\(manifest\.get\('artifact_url'/);
+  assert.match(updater, /if not same_origin\(server, artifact_url\) or urllib\.parse\.urlparse\(artifact_url\)\.path != expected_path:/);
+  assert.match(updater, /if not same_origin\(server, signature_url\)/);
   assert.match(updater, /DIGEST_FILE/);
 
   const api = fs.readFileSync(path.join(root, 'src/api.rs'), 'utf8');
@@ -60,7 +64,7 @@ try {
   assert.match(api, /\/api\/clients\/\{id\}\/update-check/);
   assert.match(api, /async fn get_client_update_check/);
   assert.match(api, /require_client_command_token\(&repository, &id, &headers\)/);
-  assert.match(middleware, /ends_with\("\/update-check"\)/);
+  assert.match(middleware, /is_client_resource_path\(path, &\["update-check"\]\)/);
 } finally {
   fs.rmSync(tempDir, {recursive: true, force: true});
 }
