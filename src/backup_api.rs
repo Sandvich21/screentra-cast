@@ -689,8 +689,48 @@ struct ShareHelperResponse {
     error: Option<String>,
 }
 
-async fn run_share_helper(request: &ShareHelperRequest<'_>) -> Result<ShareHelperResponse, String> {
-    let payload = serde_json::to_vec(request).map_err(|_| "share request could not be prepared".to_string())?;
+/// Root-owned socket in front of the share helper (systemd `screentra-cast-share-helper.socket`,
+/// one helper instance per connection). The server unit runs with NoNewPrivileges, which makes
+/// `sudo` impossible, so the socket is the supported path; `sudo -n` is only a fallback for
+/// development installs without the socket.
+const SOFTWARE_BACKUP_SHARE_HELPER_SOCKET: &str = "/run/screentra-cast-share-helper.sock";
+const SHARE_HELPER_MAX_RESPONSE: usize = 64 * 1024;
+
+fn share_helper_socket_path() -> PathBuf {
+    std::env::var("SIGNAGE_SHARE_HELPER_SOCKET")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(SOFTWARE_BACKUP_SHARE_HELPER_SOCKET))
+}
+
+async fn share_helper_exchange_socket(socket: &StdPath, payload: &[u8]) -> Result<(bool, Vec<u8>), String> {
+    let exchange = async {
+        let mut stream = tokio::net::UnixStream::connect(socket)
+            .await
+            .map_err(|_| "server share helper is not available".to_string())?;
+        stream
+            .write_all(payload)
+            .await
+            .map_err(|_| "server share helper request failed".to_string())?;
+        stream
+            .shutdown()
+            .await
+            .map_err(|_| "server share helper request failed".to_string())?;
+        let mut output = Vec::new();
+        (&mut stream)
+            .take(SHARE_HELPER_MAX_RESPONSE as u64 + 1)
+            .read_to_end(&mut output)
+            .await
+            .map_err(|_| "server share helper failed".to_string())?;
+        Ok::<_, String>((true, output))
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(120), exchange)
+        .await
+        .map_err(|_| "server share helper timed out".to_string())?
+}
+
+async fn share_helper_exchange_sudo(payload: &[u8]) -> Result<(bool, Vec<u8>), String> {
     let mut child = Command::new("sudo")
         .args(["-n", SOFTWARE_BACKUP_SHARE_HELPER])
         .stdin(Stdio::piped())
@@ -700,7 +740,7 @@ async fn run_share_helper(request: &ShareHelperRequest<'_>) -> Result<ShareHelpe
         .map_err(|_| "server share helper is not available".to_string())?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
-            .write_all(&payload)
+            .write_all(payload)
             .await
             .map_err(|_| "server share helper request failed".to_string())?;
     }
@@ -708,12 +748,16 @@ async fn run_share_helper(request: &ShareHelperRequest<'_>) -> Result<ShareHelpe
         .await
         .map_err(|_| "server share helper timed out".to_string())?
         .map_err(|_| "server share helper failed".to_string())?;
-    if output.stdout.len() > 64 * 1024 {
+    Ok((output.status.success(), output.stdout))
+}
+
+fn parse_share_helper_output(success: bool, stdout: &[u8]) -> Result<ShareHelperResponse, String> {
+    if stdout.len() > SHARE_HELPER_MAX_RESPONSE {
         return Err("server share helper returned an invalid response".to_string());
     }
-    let response: ShareHelperResponse = serde_json::from_slice(&output.stdout)
+    let response: ShareHelperResponse = serde_json::from_slice(stdout)
         .map_err(|_| "server share helper returned an invalid response".to_string())?;
-    if !output.status.success() || !response.ok {
+    if !success || !response.ok {
         // The helper deliberately returns only a generic, credential-free
         // error. Do not relay command output or mount details to the UI.
         return Err(response
@@ -721,6 +765,17 @@ async fn run_share_helper(request: &ShareHelperRequest<'_>) -> Result<ShareHelpe
             .unwrap_or_else(|| "server share operation failed".to_string()));
     }
     Ok(response)
+}
+
+async fn run_share_helper(request: &ShareHelperRequest<'_>) -> Result<ShareHelperResponse, String> {
+    let payload = serde_json::to_vec(request).map_err(|_| "share request could not be prepared".to_string())?;
+    let socket = share_helper_socket_path();
+    let (success, stdout) = if socket.exists() {
+        share_helper_exchange_socket(&socket, &payload).await?
+    } else {
+        share_helper_exchange_sudo(&payload).await?
+    };
+    parse_share_helper_output(success, &stdout)
 }
 
 fn path_is_mounted(path: &StdPath) -> bool {
@@ -1836,6 +1891,43 @@ pub async fn download_backup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn share_helper_requests_go_through_the_root_socket() {
+        let dir = std::env::temp_dir().join(format!("screentra-share-sock-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("helper.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            stream.read_to_end(&mut request).await.unwrap();
+            stream
+                .write_all(br#"{"ok": true, "mounted": true, "mount_path": "/mnt/screentra-cast-backups/software", "error": null}"#)
+                .await
+                .unwrap();
+            request
+        });
+        let payload = serde_json::to_vec(&ShareHelperRequest {
+            operation: "status", kind: None, server: None, remote_path: None, username: None, password: None, domain: None,
+        })
+        .unwrap();
+        let (success, stdout) = share_helper_exchange_socket(&socket, &payload).await.unwrap();
+        let response = parse_share_helper_output(success, &stdout).unwrap();
+        assert!(response.mounted);
+        assert_eq!(response.mount_path.as_deref(), Some(SOFTWARE_BACKUP_MANAGED_MOUNT_PATH));
+        let received = server.await.unwrap();
+        assert_eq!(received, payload, "the helper must receive the JSON request and EOF");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn share_helper_errors_stay_generic() {
+        let failed = br#"{"ok": false, "mounted": false, "mount_path": null, "error": "mount failed"}"#;
+        assert_eq!(parse_share_helper_output(true, failed).err().as_deref(), Some("mount failed"));
+        assert!(parse_share_helper_output(true, b"not json").is_err());
+        assert!(parse_share_helper_output(true, &vec![b' '; SHARE_HELPER_MAX_RESPONSE + 1]).is_err());
+    }
     use axum::{
         body::to_bytes,
         http::{Request, StatusCode},
