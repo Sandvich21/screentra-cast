@@ -596,6 +596,19 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
     }
 
     #[tokio::test]
+    async fn get_registered_client_reads_one_row_and_matches_the_list() {
+        let db = crate::test_db::store().await;
+        sql(&db, "INSERT INTO clients (id, name, address, last_seen) VALUES ('one', 'One', '10.0.0.1', '2026-10-01T00:00:00Z'), ('two', 'Two', '10.0.0.2', '2026-10-02T00:00:00Z')").await;
+
+        let two = db.get_registered_client("two").await.expect("get").expect("client two");
+        let listed = db.list_registered_clients().await.expect("list");
+        let from_list = listed.iter().find(|row| row.0 == "two").expect("listed");
+        assert_eq!((&two.0, &two.1, &two.2, &two.13), (&from_list.0, &from_list.1, &from_list.2, &from_list.13));
+        assert_eq!(two.1, "Two");
+        assert!(db.get_registered_client("missing").await.expect("get").is_none());
+    }
+
+    #[tokio::test]
     async fn list_news_feeds_is_bounded() {
         let db = crate::test_db::store().await;
         sql(&db, "INSERT INTO news_feeds (url) SELECT format('https://example.invalid/feed-%s.xml', lpad(i::text, 4, '0')) FROM generate_series(0, 4096) AS g(i)").await;

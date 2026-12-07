@@ -2457,53 +2457,27 @@ impl PostgresStore {
         Ok(())
     }
 
-    pub async fn list_registered_clients(
-        &self,
-    ) -> Result<
-        Vec<(
-            String, String, String, String, Option<String>, Option<i64>, Option<f32>, Option<i64>, Option<i64>,
-            Option<i64>, Option<i64>, Option<String>, Option<String>, String, i64, Option<String>, Option<String>,
-            Option<i64>, Option<i64>, Option<String>, Option<String>, i64,
-        )>,
-        String,
-    > {
+    pub async fn list_registered_clients(&self) -> Result<Vec<RegisteredClientTuple>, String> {
         self.db().await?
             .query(
                 "SELECT id, name, address, role, version, uptime_seconds, cpu_usage, memory_used, memory_total, disk_used, disk_total, active_layout_id, assigned_layout_id, last_seen, enrolled, last_command_result, last_command_at, max_displays, installer_detected_max_displays, touch_binding, theme, is_virtual FROM clients ORDER BY last_seen DESC LIMIT 10000",
                 &[],
             )
             .await
-            .map(|rows| {
-                rows.into_iter()
-                    .map(|row| {
-                        (
-                            row.get(0),
-                            row.get(1),
-                            row.get(2),
-                            row.get(3),
-                            row.get(4),
-                            row.get(5),
-                            row.get::<_, Option<f64>>(6).map(|value| value as f32),
-                            row.get(7),
-                            row.get(8),
-                            row.get(9),
-                            row.get(10),
-                            row.get(11),
-                            row.get(12),
-                            row.get(13),
-                            if row.get::<_, bool>(14) { 1 } else { 0 },
-                            row.get(15),
-                            row.get(16),
-                            row.get::<_, Option<i32>>(17).map(|value| value as i64),
-                            row.get::<_, Option<i32>>(18).map(|value| value as i64),
-                            row.get(19),
-                            row.get(20),
-                            if row.get::<_, bool>(21) { 1 } else { 0 },
-                        )
-                    })
-                    .collect()
-            })
+            .map(|rows| rows.iter().map(registered_client_tuple).collect())
             .map_err(|error| format!("list registered clients: {error}"))
+    }
+
+    /// One registered client by id (registration answers with it; it used to load every client to find one).
+    pub async fn get_registered_client(&self, id: &str) -> Result<Option<RegisteredClientTuple>, String> {
+        self.db().await?
+            .query_opt(
+                "SELECT id, name, address, role, version, uptime_seconds, cpu_usage, memory_used, memory_total, disk_used, disk_total, active_layout_id, assigned_layout_id, last_seen, enrolled, last_command_result, last_command_at, max_displays, installer_detected_max_displays, touch_binding, theme, is_virtual FROM clients WHERE id = $1",
+                &[&id],
+            )
+            .await
+            .map(|row| row.as_ref().map(registered_client_tuple))
+            .map_err(|error| format!("get registered client: {error}"))
     }
 
     pub async fn registered_clients_round_trip_probe(&self) -> Result<(), String> {
@@ -3359,3 +3333,36 @@ mod tests {
 #[cfg(test)]
 #[path = "postgres_repository_tests.rs"]
 mod repository_tests;
+
+pub type RegisteredClientTuple = (
+    String, String, String, String, Option<String>, Option<i64>, Option<f32>, Option<i64>, Option<i64>,
+    Option<i64>, Option<i64>, Option<String>, Option<String>, String, i64, Option<String>, Option<String>,
+    Option<i64>, Option<i64>, Option<String>, Option<String>, i64,
+);
+
+fn registered_client_tuple(row: &tokio_postgres::Row) -> RegisteredClientTuple {
+    (
+        row.get(0),
+        row.get(1),
+        row.get(2),
+        row.get(3),
+        row.get(4),
+        row.get(5),
+        row.get::<_, Option<f64>>(6).map(|value| value as f32),
+        row.get(7),
+        row.get(8),
+        row.get(9),
+        row.get(10),
+        row.get(11),
+        row.get(12),
+        row.get(13),
+        if row.get::<_, bool>(14) { 1 } else { 0 },
+        row.get(15),
+        row.get(16),
+        row.get::<_, Option<i32>>(17).map(|value| value as i64),
+        row.get::<_, Option<i32>>(18).map(|value| value as i64),
+        row.get(19),
+        row.get(20),
+        if row.get::<_, bool>(21) { 1 } else { 0 },
+    )
+}

@@ -171,16 +171,18 @@ impl FromRef<RuntimeState> for backup_api::BackupMetadataRepository {
     }
 }
 
-type RegisteredClientRow = (
-    String, String, String, String, Option<String>, Option<i64>, Option<f32>, Option<i64>, Option<i64>,
-    Option<i64>, Option<i64>, Option<String>, Option<String>, String, i64, Option<String>, Option<String>,
-    Option<i64>, Option<i64>, Option<String>, Option<String>, i64,
-);
+type RegisteredClientRow = crate::postgres::RegisteredClientTuple;
 
 impl ClientRepository {
     async fn list_registered_clients(&self) -> Result<Vec<RegisteredClientRow>, String> {
         match self {
             Self::Postgres(db) => db.list_registered_clients().await,
+        }
+    }
+
+    async fn get_registered_client(&self, id: &str) -> Result<Option<RegisteredClientRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_registered_client(id).await,
         }
     }
 
@@ -9370,13 +9372,13 @@ async fn register_client(
         }
     }
 
-    let rows = repository
-        .list_registered_clients()
+    let row = repository
+        .get_registered_client(&id)
         .await
         .map_err(|_| internal_server_error())?;
-    load_registered_clients_from_rows(rows)
+    load_registered_clients_from_rows(row.into_iter().collect())
         .into_iter()
-        .find(|c| c.id == id)
+        .next()
         .map(AxumJson)
         .ok_or((
             StatusCode::INTERNAL_SERVER_ERROR,
