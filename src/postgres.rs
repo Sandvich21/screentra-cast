@@ -3087,8 +3087,11 @@ impl PostgresStore {
                 .await
                 .map_err(|error| format!("register client display: {error}"))?;
         }
+        // Commit through the Transaction handle: a raw "COMMIT" leaves the handle thinking it is
+        // still open, so its Drop sent a ROLLBACK and PostgreSQL logged "there is no transaction in
+        // progress" on every heartbeat.
         transaction
-            .batch_execute("COMMIT")
+            .commit()
             .await
             .map_err(|error| format!("commit client registration: {error}"))
     }
