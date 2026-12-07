@@ -33,7 +33,11 @@ const MAX_SIGNED_PAYLOAD_BYTES: usize = 8 * 1024;
 const PLAYER_CAPABILITY_TTL_SECS: u64 = 3600;
 #[derive(Clone)]
 pub struct AuthState {
+    /// Signs every new token (random, from `crate::signing_key`).
     key: Vec<u8>,
+    /// Also accepted when verifying: the previous or legacy password-derived key during the
+    /// migration grace period (see `crate::signing_key`).
+    accepted_keys: Arc<Vec<Vec<u8>>>,
     ttl: Duration,
     revoked: Arc<RwLock<HashSet<String>>>,
     login_limiter: Arc<RateLimiter>,
@@ -307,16 +311,25 @@ impl AuthState {
                  deployment."
             );
         }
+        // The pre-0.1.14 key, derived from the admin password. Only ever used to verify tokens
+        // issued before the upgrade, during the migration grace period.
         let mut mac =
             HmacSha256::new_from_slice(key_input.as_bytes()).expect("HMAC accepts any key length");
         mac.update(b"ripley-signage/v1");
-        let key = mac.finalize().into_bytes().to_vec();
+        let legacy_key = mac.finalize().into_bytes().to_vec();
+        let keys = crate::signing_key::load(legacy_key);
+        log::info!(
+            "auth: token-signing key from {} ({} older key(s) accepted during migration)",
+            keys.source,
+            keys.accepted.len()
+        );
         let ttl = std::env::var("SIGNAGE_SESSION_TTL_SECONDS")
             .ok()
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(15 * 60); // default 15 minutes
         AuthState {
-            key,
+            key: keys.current,
+            accepted_keys: Arc::new(keys.accepted),
             ttl: Duration::from_secs(ttl),
             revoked: Arc::new(RwLock::new(HashSet::new())),
             login_limiter: Arc::new(RateLimiter::new()),
@@ -416,10 +429,16 @@ impl AuthState {
             return None;
         }
         let sig_bytes: Vec<u8> = URL_SAFE_NO_PAD.decode(sig.as_bytes()).ok()?;
-        let mut mac = HmacSha256::new_from_slice(&self.key).ok()?;
-        mac.update(&payload_bytes);
-        let expected = mac.finalize().into_bytes();
-        if expected.ct_eq(&sig_bytes).unwrap_u8() != 1 {
+        let valid = std::iter::once(&self.key)
+            .chain(self.accepted_keys.iter())
+            .any(|key| {
+                let Ok(mut mac) = HmacSha256::new_from_slice(key) else {
+                    return false;
+                };
+                mac.update(&payload_bytes);
+                mac.finalize().into_bytes().ct_eq(&sig_bytes).unwrap_u8() == 1
+            });
+        if !valid {
             return None;
         }
         serde_json::from_slice(&payload_bytes).ok()
@@ -1682,11 +1701,29 @@ mod tests {
     fn test_state() -> AuthState {
         AuthState {
             key: vec![1; 32],
+            accepted_keys: Arc::new(Vec::new()),
             ttl: Duration::from_secs(60),
             revoked: Arc::new(RwLock::new(HashSet::new())),
             login_limiter: Arc::new(RateLimiter::new()),
             repository: Arc::new(Mutex::new(None)),
         }
+    }
+
+    #[test]
+    fn tokens_signed_with_an_accepted_older_key_still_verify() {
+        let legacy = AuthState { key: vec![9; 32], ..test_state() };
+        let migrated = AuthState { accepted_keys: Arc::new(vec![vec![9; 32]]), ..test_state() };
+        let stranger = AuthState { key: vec![7; 32], ..test_state() };
+        let old_capability = legacy.issue_player_capability("player-1", 0);
+        assert!(migrated.verify_player_capability(&old_capability, "player-1", Some(0)));
+        assert!(!stranger.verify_player_capability(&old_capability, "player-1", Some(0)));
+        // New tokens are signed with the new key only.
+        let new_capability = migrated.issue_player_capability("player-1", 0);
+        assert!(!legacy.verify_player_capability(&new_capability, "player-1", Some(0)));
+        assert!(migrated.verify(&migrated.issue_for("admin", "admin")));
+        assert!(migrated.verify(&legacy.issue_for("admin", "admin")));
+        let after_grace = AuthState { accepted_keys: Arc::new(Vec::new()), ..migrated.clone() };
+        assert!(!after_grace.verify_player_capability(&old_capability, "player-1", Some(0)));
     }
 
     #[test]
@@ -1789,6 +1826,7 @@ mod tests {
     fn ttl_seconds_reflects_constructor() {
         let s = AuthState {
             key: vec![2; 32],
+            accepted_keys: Arc::new(Vec::new()),
             ttl: Duration::from_secs(123),
             revoked: Arc::new(RwLock::new(HashSet::new())),
             login_limiter: Arc::new(RateLimiter::new()),

@@ -26,6 +26,7 @@ mod player_boot;
 mod postgres;
 mod rate_limit;
 mod schedule;
+mod signing_key;
 mod safe_archive;
 mod screenshot;
 mod system;
@@ -118,6 +119,20 @@ async fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--rotate-signing-key") {
+        // Run as the service user (it must own the key file), then restart the service.
+        match crate::signing_key::rotate() {
+            Ok(path) => println!(
+                "new token-signing key written to {}; the old key stays valid for SIGNAGE_LEGACY_TOKEN_GRACE_HOURS. Restart the service to use it.",
+                path.display()
+            ),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let Some(index) = args.iter().position(|arg| arg == "--build-update-bundle") {
         let destination = args.get(index + 1).cloned().unwrap_or_else(|| {
             eprintln!("--build-update-bundle requires an output path");
