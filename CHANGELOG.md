@@ -12,6 +12,7 @@ Cleanup release. Notes (draft): [`docs/release-notes/2026-12-07-0.1.17.md`](docs
 - **ISO installer:** the completion gate and `grub-install --bootloader-id` used the EFI directory `Screentra Cast` unquoted, so bash split it at the space. The gate always failed on a real install, and grub got a stray `Cast` argument.
 - **Nightly bundle manifest** now records `git_commit` and `build_time` (the workflow passes `SIGNAGE_GIT_COMMIT`/`SIGNAGE_BUILD_TIME` to `--build-update-bundle` and checks them).
 - No compiler warnings left in the server's bin and test builds.
+- **Backups of servers with hard-linked files can be restored again.** `tar` wrote hard-link entries (for example from rollback snapshots made with `cp -al`), and restore rejected the whole archive. Backups now store those files as regular files (`--hard-dereference`).
 
 ### Security
 
