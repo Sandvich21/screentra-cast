@@ -35,7 +35,9 @@
   }
 
   function show(name) {
-    ['et-formview', 'et-signview', 'et-resultview', 'et-layoutframe'].forEach((id) => { $(id).hidden = id !== (name === 'layout' ? 'et-layoutframe' : name === 'form' ? 'et-formview' : name === 'sign' ? 'et-signview' : 'et-resultview'); });
+    const active = name === 'empty' ? null : name === 'layout' ? 'et-layoutframe' : name === 'form' ? 'et-formview' : name === 'sign' ? 'et-signview' : 'et-resultview';
+    ['et-formview', 'et-signview', 'et-resultview', 'et-layoutframe'].forEach((id) => { $(id).hidden = id !== active; });
+    $('et-emptyview').hidden = name !== 'empty';
   }
 
   function applySize() {
@@ -48,6 +50,7 @@
     screen.style.height = sz.h + 'px';
     screen.style.transform = 'scale(' + scale + ')';
     $('et-formview').classList.toggle('et-phone', !!sz.phone);
+    screen.classList.toggle('et-center-stage', sz.id === 'fullhd' || sz.id === 'hd');
     if (S.layoutId && $('et-layoutframe') && !$('et-layoutframe').hidden) layoutFrame();
   }
 
@@ -82,6 +85,7 @@
 
   function openForm() {
     const def = currentDef();
+    if (!def) { show('empty'); return; }
     S.role = S.role || firstRole(def);
     $('et-title').textContent = (def.name || 'Form') + ' (test)';
     document.title = 'TEST: ' + (def.name || 'Form');
@@ -178,6 +182,7 @@
   }
 
   function reset() {
+    if (!currentDef()) return;
     S.previous = null; S.role = null; S.form = null; S.pad = null;
     $('et-signer-name').value = ''; $('et-signer-code').value = '';
     $('et-pdf').removeAttribute('src');
@@ -210,7 +215,7 @@
     else if (S.info && S.info.draft && S.info.draft.unpublished) S.source = 'draft';
     else S.source = 'published';
     paintSources();
-    if (!currentDef()) { flash('Open this page from a form’s Test form button.', true); return; }
+    if (!currentDef()) { show('empty'); applySize(); return; }
     openForm();
   }
   boot();
