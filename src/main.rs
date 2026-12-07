@@ -6,6 +6,7 @@ mod addons;
 mod addon_capabilities;
 mod auth;
 mod backup_api;
+mod backup_crypto;
 mod records;
 mod destinations;
 mod display;
