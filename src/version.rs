@@ -524,9 +524,10 @@ pub fn restart_service(service: &str, kind: &str) -> Result<(), String> {
             log::warn!(
                 "restarting {service} by exiting with status {RESTART_EXIT_CODE}; systemd (Restart=) starts the new binary"
             );
+            // Answer the HTTP request first, then drain in-flight requests (crate::shutdown) and exit with 75.
             std::thread::spawn(|| {
                 std::thread::sleep(RESTART_EXIT_DELAY);
-                std::process::exit(RESTART_EXIT_CODE);
+                crate::shutdown::request(RESTART_EXIT_CODE);
             });
             Ok(())
         }

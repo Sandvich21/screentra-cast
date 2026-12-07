@@ -26,6 +26,7 @@ mod player_boot;
 mod postgres;
 mod rate_limit;
 mod schedule;
+mod shutdown;
 mod signing_key;
 mod safe_archive;
 mod screenshot;
@@ -862,6 +863,8 @@ async fn main() {
         eprintln!("FATAL: {error}");
         std::process::exit(2);
     });
+    // From here on SIGTERM/SIGINT drain the listeners instead of killing in-flight requests.
+    shutdown::install_signal_handlers();
     let rustls_config_3005 = rustls_config.clone();
     let router_3005 = router(state_for_3005);
     if !secondary_tls {
@@ -874,7 +877,10 @@ async fn main() {
         };
         tokio::spawn(async move {
             log::info!("Secondary HTTP server starting on :3005");
-            if let Err(error) = axum::serve(listener_3005, router_3005.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
+            if let Err(error) = axum::serve(listener_3005, router_3005.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                .with_graceful_shutdown(shutdown::requested())
+                .await
+            {
                 log::error!("Secondary HTTP server stopped: {error}");
             }
         });
@@ -882,6 +888,7 @@ async fn main() {
         tokio::spawn(async move {
             log::info!("Secondary HTTPS server starting on :3005");
             if let Err(error) = axum_server::bind_rustls(addr_3005, rustls_config_3005)
+                .handle(shutdown::axum_server_handle())
                 .serve(router_3005.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await
             {
@@ -903,7 +910,10 @@ async fn main() {
                 return;
             }
         };
-        if let Err(error) = axum::serve(listener, app_router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
+        if let Err(error) = axum::serve(listener, app_router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .with_graceful_shutdown(shutdown::requested())
+            .await
+        {
             eprintln!("FATAL: HTTP server stopped: {error}");
         }
     } else {
@@ -918,11 +928,17 @@ async fn main() {
             tls_mode
         );
         if let Err(error) = axum_server::bind_rustls(addr, rustls_config)
+            .handle(shutdown::axum_server_handle())
             .serve(app_router.clone().into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await
         {
             eprintln!("FATAL: HTTPS server stopped: {error}");
         }
+    }
+    if shutdown::is_requested() {
+        let code = shutdown::exit_code_requested();
+        log::info!("listeners drained; exiting with status {code}");
+        std::process::exit(code);
     }
 }
 
