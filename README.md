@@ -242,6 +242,25 @@ with `tools/migrate_sqlite_to_postgres.py` (see `--help`; `--dry-run` inspects
 the file without writing anything), then set `SIGNAGE_REPOSITORY_BACKEND=postgres`
 and `SIGNAGE_DATABASE_URL`.
 
+### Server settings added in the hardening release
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SIGNAGE_DATABASE_POOL_SIZE` | `16` (1–256) | PostgreSQL connections in the pool. Dropped connections are replaced automatically. |
+| `SIGNAGE_TRUSTED_PROXIES` | none | Comma-separated CIDRs of reverse proxies whose `X-Forwarded-For` is believed. Without it, rate limits use the socket peer address. The old `SIGNAGE_TRUSTED_PROXY=1` trusts loopback only. |
+| `SIGNAGE_METRICS_ALLOW` | none | Comma-separated CIDRs that may scrape `/metrics` without signing in. Loopback is always allowed; anyone else needs an admin session. |
+| `SIGNAGE_SIGNING_KEY_FILE` | `$SIGNAGE_DATA_DIR/signing.key` | Token-signing key (32 random bytes, mode 0600), created on first start. Rotate with `screentra-cast --rotate-signing-key`. See `docs/runbooks/token-signing-key.md`. |
+| `SIGNAGE_LEGACY_TOKEN_GRACE_HOURS` | `168` | How long tokens signed with the old password-derived key (or the previous key after a rotation) keep working. |
+| `SIGNAGE_ALLOW_UPDATE_DOWNGRADE` | off | Set to `1` to install a signed update bundle older than the running release. |
+| `SIGNAGE_SHARE_HELPER_SOCKET` | `/run/screentra-cast-share-helper.sock` | Root helper socket used to mount backup shares (the server unit runs with `NoNewPrivileges`, so `sudo` cannot work). |
+
+Existing servers that mount SMB/NFS backup shares need the helper socket once (the installer does this for new
+installs): install `screentra-cast-share-helper.socket` and `screentra-cast-share-helper@.service` as written by
+`static/install/screentra-cast-server-install.sh`, run `systemctl enable --now screentra-cast-share-helper.socket`,
+and remove `/etc/sudoers.d/screentra-cast-share-helper`.
+
+The server drains in-flight requests for up to 10 seconds on `SIGTERM` and before an in-app restart.
+
 The release server binary is produced at:
 
 ```text
