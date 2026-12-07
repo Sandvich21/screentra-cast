@@ -39,7 +39,10 @@ impl Policy {
     }
 }
 
+/// Failed admin logins per (source address, account).
 pub const POLICY_AUTH_LOGIN: Policy = Policy::new(5, Duration::from_secs(300));
+/// All admin login attempts per source address, across accounts.
+pub const POLICY_AUTH_LOGIN_IP: Policy = Policy::new(30, Duration::from_secs(300));
 pub const POLICY_FILES: Policy = Policy::new(60, Duration::from_secs(60));
 pub const POLICY_REGISTER: Policy = Policy::new(120, Duration::from_secs(60));
 /// Per-IP cap for authenticated client-control mutations. This is deliberately
@@ -54,6 +57,9 @@ pub const POLICY_INTERACTIVE_SUBMIT: Policy = Policy::new(60, Duration::from_sec
 /// Calendar proxy requests are public player traffic and must not become an
 /// unbounded outbound-fetch relay.
 pub const POLICY_ICS_PROXY: Policy = Policy::new(30, Duration::from_secs(300));
+/// `/api/log` is open to players (and so to anyone on the network); cap how
+/// many lines one source can write into the server journal.
+pub const POLICY_CLIENT_LOG: Policy = Policy::new(120, Duration::from_secs(60));
 
 /// Maximum number of accepted commands in one burst per client/action.
 pub const CLIENT_COMMAND_BURST_LIMIT: i64 = 10;
@@ -101,6 +107,11 @@ pub fn check(state: &mut BucketState, key: &str, policy: Policy, now: Instant) -
     Decision::Allow
 }
 
+/// Bucket count at which idle buckets are pruned.
+const MAX_TRACKED_KEYS: usize = 10_000;
+/// Buckets idle this long are expired under every policy (the longest window is 5 minutes).
+const STALE_BUCKET_AGE: Duration = Duration::from_secs(3600);
+
 /// Thin wrapper that holds the mutex state and exposes a thread-safe check.
 #[derive(Debug, Default)]
 pub struct RateLimiter {
@@ -117,6 +128,11 @@ impl RateLimiter {
     pub fn check(&self, key: &str, policy: Policy) -> Decision {
         let now = Instant::now();
         let mut state = self.state.lock().expect("rate-limit mutex poisoned");
+        // Keys are per source address (and per account for logins), so drop
+        // long-idle buckets before the map can grow without bound.
+        if state.len() >= MAX_TRACKED_KEYS {
+            state.retain(|_, (window_start, _)| now.duration_since(*window_start) < STALE_BUCKET_AGE);
+        }
         check(&mut state, key, policy, now)
     }
 
@@ -164,6 +180,11 @@ impl RateLimiter {
     #[allow(dead_code)]
     pub fn check_at(&self, key: &str, policy: Policy, now: Instant) -> Decision {
         let mut state = self.state.lock().expect("rate-limit mutex poisoned");
+        // Keys are per source address (and per account for logins), so drop
+        // long-idle buckets before the map can grow without bound.
+        if state.len() >= MAX_TRACKED_KEYS {
+            state.retain(|_, (window_start, _)| now.duration_since(*window_start) < STALE_BUCKET_AGE);
+        }
         check(&mut state, key, policy, now)
     }
 }

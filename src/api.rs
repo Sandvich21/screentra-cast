@@ -12169,10 +12169,12 @@ async fn rate_limit_files_layer(
         ("data_submit", crate::rate_limit::POLICY_INTERACTIVE_SUBMIT)
     } else if path == "/api/ics-proxy" {
         ("ics_proxy", crate::rate_limit::POLICY_ICS_PROXY)
+    } else if path == "/api/log" {
+        ("client_log", crate::rate_limit::POLICY_CLIENT_LOG)
     } else {
         return next.run(req).await;
     };
-    let ip = crate::auth::client_ip(req.headers());
+    let ip = crate::auth::client_ip(req.headers(), crate::auth::peer_addr(req.extensions()));
     match layer_state
         .limiter
         .check(&format!("{}:{}", bucket, ip), policy)

@@ -174,9 +174,7 @@ pub fn clean_pin(raw: &str) -> Result<String, OpError> {
 }
 
 fn client_ip(headers: &HeaderMap, conn: Option<&ConnectInfo<std::net::SocketAddr>>) -> String {
-    let ip = crate::auth::client_ip(headers);
-    if ip != "unknown" { return ip; }
-    conn.map(|c| c.0.ip().to_string()).unwrap_or(ip)
+    crate::auth::client_ip(headers, conn.map(|c| c.0.ip()))
 }
 
 fn user_agent(headers: &HeaderMap) -> String {

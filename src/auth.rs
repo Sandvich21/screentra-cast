@@ -1,7 +1,7 @@
 // HMAC-signed token + session cookie auth for the signage admin UI.
 use crate::records::UserRecord;
 use crate::postgres::PostgresStore;
-use crate::rate_limit::{Decision, RateLimiter, POLICY_AUTH_LOGIN};
+use crate::rate_limit::{Decision, RateLimiter, POLICY_AUTH_LOGIN, POLICY_AUTH_LOGIN_IP};
 use argon2::{
     password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
     Argon2,
@@ -980,6 +980,7 @@ mod csrf_tests {
 pub async fn login(
     State(state): State<AuthAppState>,
     headers: HeaderMap,
+    conn: Option<axum::Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(body): Json<LoginRequest>,
 ) -> Result<Response, (StatusCode, String)> {
     // Rate-limit by client IP. We deliberately use the socket peer identity
@@ -988,12 +989,17 @@ pub async fn login(
     // CSRF check: reject cross-origin POSTs to /api/auth/login.
     csrf_check_login(&headers)?;
 
-    let ip = client_ip(&headers);
+    let ip = client_ip(&headers, conn.as_ref().map(|info| info.0 .0.ip()));
     let auth = &state.auth;
-    match auth
-        .login_limiter()
-        .check(&format!("login:{}", ip), POLICY_AUTH_LOGIN)
-    {
+    // Failed attempts are limited per account and source address, so one
+    // device guessing passwords cannot lock every administrator out; a looser
+    // per-address bucket stops one source from spraying many accounts.
+    let account_key = login_limit_key(&ip, body.username.as_deref());
+    let decision = match auth.login_limiter().check(&format!("login-ip:{ip}"), POLICY_AUTH_LOGIN_IP) {
+        Decision::Allow => auth.login_limiter().check(&account_key, POLICY_AUTH_LOGIN),
+        deny => deny,
+    };
+    match decision {
         Decision::Allow => {}
         Decision::Deny { retry_after_secs } => {
             log::warn!(
@@ -1037,7 +1043,7 @@ pub async fn login(
     };
     // Evict the successful attempt from the rate limiter so it does not
     // count against the 5-attempt failed-login budget.
-    auth.login_limiter().evict(&format!("login:{}", ip));
+    auth.login_limiter().evict(&account_key);
 
     log::info!(
         "auth: successful login from ip={} user={} role={}",
@@ -1548,39 +1554,123 @@ pub fn extract_step_up_token(headers: &HeaderMap) -> Option<String> {
 #[allow(dead_code)]
 pub struct AuthUser;
 
-/// Resolve the client IP from request headers. Behavior depends on the
-/// `SIGNAGE_TRUSTED_PROXY` env var:
+/// Rate-limit key for failed logins: one bucket per source address and account.
+pub fn login_limit_key(ip: &str, username: Option<&str>) -> String {
+    let account = username.unwrap_or("").trim().to_lowercase();
+    let account = if account.is_empty() { "admin".to_string() } else { account };
+    format!("login:{ip}:{account}")
+}
+
+/// One trusted reverse-proxy address or network (`10.0.0.0/8`, `::1`, ...).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TrustedNet {
+    addr: std::net::IpAddr,
+    prefix: u8,
+}
+
+impl TrustedNet {
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        let (addr, prefix) = match value.split_once('/') {
+            Some((addr, prefix)) => (addr.trim(), Some(prefix.trim().parse::<u8>().ok()?)),
+            None => (value, None),
+        };
+        let addr: std::net::IpAddr = addr.parse().ok()?;
+        let max = if addr.is_ipv4() { 32 } else { 128 };
+        let prefix = prefix.unwrap_or(max);
+        (prefix <= max).then_some(Self { addr, prefix })
+    }
+
+    pub fn contains(&self, ip: std::net::IpAddr) -> bool {
+        use std::net::IpAddr;
+        let ip = match ip {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(IpAddr::V6(v6)),
+            other => other,
+        };
+        match (self.addr, ip) {
+            (IpAddr::V4(net), IpAddr::V4(ip)) => {
+                let mask = if self.prefix == 0 { 0 } else { u32::MAX << (32 - u32::from(self.prefix)) };
+                (u32::from(net) & mask) == (u32::from(ip) & mask)
+            }
+            (IpAddr::V6(net), IpAddr::V6(ip)) => {
+                let mask = if self.prefix == 0 { 0 } else { u128::MAX << (128 - u32::from(self.prefix)) };
+                (u128::from(net) & mask) == (u128::from(ip) & mask)
+            }
+            _ => false,
+        }
+    }
+}
+
+/// Trusted reverse proxies from the environment.
 ///
-/// - `SIGNAGE_TRUSTED_PROXY=1` (default off): honors `X-Real-IP` /
-///   `X-Forwarded-For`. Operators MUST set this when running behind a
-///   reverse proxy that strips/forwards these headers; otherwise rate-limit
-///   can be bypassed by setting them in a direct request.
-/// - Otherwise (default): ignores both headers and falls through to
-///   "unknown". Rate-limit key collisions on "unknown" are acceptable on a
-///   LAN-only deployment; if you expose the server to the internet, set
-///   `SIGNAGE_TRUSTED_PROXY=1` AND terminate TLS at a reverse proxy that
-///   drops client-set `X-Real-IP` / `X-Forwarded-For` headers.
-pub fn client_ip(headers: &HeaderMap) -> String {
-    let trust_proxy = matches!(
+/// - `SIGNAGE_TRUSTED_PROXIES`: comma-separated IPs or CIDR networks whose
+///   `X-Forwarded-For` / `X-Real-IP` headers are believed.
+/// - `SIGNAGE_TRUSTED_PROXY=1` (legacy switch): trusts a proxy on the same host
+///   (127.0.0.1 and ::1) only. It no longer makes the headers trusted from anyone.
+pub fn trusted_proxies_from_env() -> Vec<TrustedNet> {
+    let mut nets: Vec<TrustedNet> = std::env::var("SIGNAGE_TRUSTED_PROXIES")
+        .ok()
+        .map(|value| value.split(',').filter_map(TrustedNet::parse).collect())
+        .unwrap_or_default();
+    if matches!(
         std::env::var("SIGNAGE_TRUSTED_PROXY").ok().as_deref(),
         Some("1") | Some("true") | Some("yes")
-    );
-    if !trust_proxy {
+    ) {
+        nets.extend(["127.0.0.0/8", "::1"].iter().filter_map(|net| TrustedNet::parse(net)));
+    }
+    nets
+}
+
+/// The address a request really came from, for rate limits and audit logs.
+///
+/// The TCP peer address is used unless the peer is a configured trusted proxy;
+/// only then are `X-Forwarded-For` (right-most address that is not itself a
+/// trusted proxy) and `X-Real-IP` consulted. `peer` is `None` only when the
+/// server runs without connect info (unit tests), giving "unknown".
+pub fn resolve_client_ip(
+    headers: &HeaderMap,
+    peer: Option<std::net::IpAddr>,
+    trusted: &[TrustedNet],
+) -> String {
+    let Some(peer) = peer else {
         return "unknown".to_string();
+    };
+    let is_trusted = |ip: std::net::IpAddr| trusted.iter().any(|net| net.contains(ip));
+    if !is_trusted(peer) {
+        return peer.to_string();
     }
-    if let Some(v) = headers.get("x-real-ip") {
-        if let Ok(s) = v.to_str() {
-            return s.to_string();
+    if let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        let hops: Vec<std::net::IpAddr> = forwarded
+            .split(',')
+            .filter_map(|hop| hop.trim().parse::<std::net::IpAddr>().ok())
+            .collect();
+        if let Some(client) = hops.iter().rev().find(|ip| !is_trusted(**ip)) {
+            return client.to_string();
+        }
+        if let Some(first) = hops.first() {
+            return first.to_string();
         }
     }
-    if let Some(v) = headers.get("x-forwarded-for") {
-        if let Ok(s) = v.to_str() {
-            if let Some(first) = s.split(',').next() {
-                return first.trim().to_string();
-            }
-        }
+    if let Some(real) = headers
+        .get("x-real-ip")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<std::net::IpAddr>().ok())
+    {
+        return real.to_string();
     }
-    "unknown".to_string()
+    peer.to_string()
+}
+
+/// [`resolve_client_ip`] with the trusted proxies from the environment.
+pub fn client_ip(headers: &HeaderMap, peer: Option<std::net::IpAddr>) -> String {
+    resolve_client_ip(headers, peer, &trusted_proxies_from_env())
+}
+
+/// The TCP peer address recorded by `into_make_service_with_connect_info`, if any.
+pub fn peer_addr(extensions: &axum::http::Extensions) -> Option<std::net::IpAddr> {
+    extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0.ip())
 }
 
 #[cfg(test)]
@@ -1731,47 +1821,82 @@ mod tests {
         assert_eq!(extract_token(&h).as_deref(), Some("cookie-tok"));
     }
 
-    #[test]
-    fn client_ip_ignores_headers_when_trusted_proxy_disabled() {
-        let _guard = crate::PROCESS_ENV_TEST_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap();
-        // Make sure the gate is closed by default in tests
-        std::env::remove_var("SIGNAGE_TRUSTED_PROXY");
+    fn ip(value: &str) -> Option<std::net::IpAddr> {
+        Some(value.parse().unwrap())
+    }
+
+    fn spoofed_headers() -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert("x-real-ip", HeaderValue::from_static("1.2.3.4"));
         headers.insert("x-forwarded-for", HeaderValue::from_static("5.6.7.8"));
-        let ip = client_ip(&headers);
-        assert_eq!(
-            ip, "unknown",
-            "headers should be ignored when SIGNAGE_TRUSTED_PROXY is unset"
-        );
+        headers
     }
 
     #[test]
-    fn client_ip_honors_headers_when_trusted_proxy_enabled() {
-        let _guard = crate::PROCESS_ENV_TEST_LOCK
-            .get_or_init(|| std::sync::Mutex::new(()))
-            .lock()
-            .unwrap();
-        std::env::set_var("SIGNAGE_TRUSTED_PROXY", "1");
+    fn client_ip_uses_the_socket_peer_and_ignores_headers_without_trusted_proxies() {
+        assert_eq!(resolve_client_ip(&spoofed_headers(), ip("192.168.1.20"), &[]), "192.168.1.20");
+        assert_eq!(resolve_client_ip(&HeaderMap::new(), None, &[]), "unknown");
+    }
+
+    #[test]
+    fn client_ip_ignores_forwarded_headers_from_untrusted_peers() {
+        let trusted = [TrustedNet::parse("10.0.0.0/8").unwrap()];
+        assert_eq!(resolve_client_ip(&spoofed_headers(), ip("192.168.1.20"), &trusted), "192.168.1.20");
+    }
+
+    #[test]
+    fn client_ip_honors_forwarded_headers_from_trusted_proxies() {
+        let trusted = [TrustedNet::parse("10.0.0.0/8").unwrap(), TrustedNet::parse("::1").unwrap()];
+        assert_eq!(resolve_client_ip(&spoofed_headers(), ip("10.1.2.3"), &trusted), "5.6.7.8");
+        // Right-most untrusted hop wins, so a client cannot prepend a fake address.
         let mut headers = HeaderMap::new();
-        headers.insert("x-real-ip", HeaderValue::from_static("1.2.3.4"));
-        assert_eq!(client_ip(&headers), "1.2.3.4");
-        std::env::remove_var("SIGNAGE_TRUSTED_PROXY");
+        headers.insert("x-forwarded-for", HeaderValue::from_static("9.9.9.9, 203.0.113.7, 10.0.0.2"));
+        assert_eq!(resolve_client_ip(&headers, ip("10.1.2.3"), &trusted), "203.0.113.7");
+        let mut headers = HeaderMap::new();
+        headers.insert("x-real-ip", HeaderValue::from_static("203.0.113.9"));
+        assert_eq!(resolve_client_ip(&headers, ip("::1"), &trusted), "203.0.113.9");
+        assert_eq!(resolve_client_ip(&HeaderMap::new(), ip("10.1.2.3"), &trusted), "10.1.2.3");
     }
 
     #[test]
-    fn client_ip_falls_back_to_unknown_when_proxy_enabled_but_no_headers() {
+    fn failed_logins_lock_one_account_from_one_address_only() {
+        let limiter = RateLimiter::new();
+        let attacker = login_limit_key("192.168.1.50", Some("Admin"));
+        for _ in 0..POLICY_AUTH_LOGIN.max_requests {
+            assert_eq!(limiter.check(&attacker, POLICY_AUTH_LOGIN), Decision::Allow);
+        }
+        assert!(matches!(limiter.check(&attacker, POLICY_AUTH_LOGIN), Decision::Deny { .. }));
+        // Same account from the admin's own workstation, and another account from the
+        // attacker's address, are unaffected.
+        assert_eq!(limiter.check(&login_limit_key("192.168.1.10", Some("admin")), POLICY_AUTH_LOGIN), Decision::Allow);
+        assert_eq!(limiter.check(&login_limit_key("192.168.1.50", Some("tech")), POLICY_AUTH_LOGIN), Decision::Allow);
+        // Usernames are case-insensitive and an empty name is the env admin.
+        assert_eq!(login_limit_key("1.2.3.4", Some(" ADMIN ")), login_limit_key("1.2.3.4", None));
+    }
+
+    #[test]
+    fn trusted_net_matching() {
+        let net = TrustedNet::parse("192.168.0.0/16").unwrap();
+        assert!(net.contains("192.168.44.1".parse().unwrap()));
+        assert!(net.contains("::ffff:192.168.44.1".parse().unwrap()));
+        assert!(!net.contains("192.169.0.1".parse().unwrap()));
+        assert!(TrustedNet::parse("fd00::/8").unwrap().contains("fd12::1".parse().unwrap()));
+        assert!(TrustedNet::parse("10.0.0.0/33").is_none());
+        assert!(TrustedNet::parse("nonsense").is_none());
+    }
+
+    #[test]
+    fn legacy_trusted_proxy_switch_trusts_only_loopback() {
         let _guard = crate::PROCESS_ENV_TEST_LOCK
             .get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap();
+        std::env::remove_var("SIGNAGE_TRUSTED_PROXIES");
         std::env::set_var("SIGNAGE_TRUSTED_PROXY", "1");
-        let headers = HeaderMap::new();
-        assert_eq!(client_ip(&headers), "unknown");
+        assert_eq!(client_ip(&spoofed_headers(), ip("127.0.0.1")), "5.6.7.8");
+        assert_eq!(client_ip(&spoofed_headers(), ip("192.168.1.20")), "192.168.1.20");
         std::env::remove_var("SIGNAGE_TRUSTED_PROXY");
+        assert_eq!(client_ip(&spoofed_headers(), ip("127.0.0.1")), "127.0.0.1");
     }
 
     #[test]

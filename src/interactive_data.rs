@@ -2602,6 +2602,7 @@ pub(crate) async fn submit_handler(
     State(repo): State<ClientRepository>,
     Extension(auth): Extension<crate::auth::AuthState>,
     headers: HeaderMap,
+    conn: Option<Extension<axum::extract::ConnectInfo<std::net::SocketAddr>>>,
     Json(p): Json<SubmitPayload>,
 ) -> Response {
     let unauthorized = |msg: &str| (StatusCode::UNAUTHORIZED, Json(json!({"error": msg}))).into_response();
@@ -2623,7 +2624,7 @@ pub(crate) async fn submit_handler(
             true
         }
     };
-    let address = crate::auth::client_ip(&headers);
+    let address = crate::auth::client_ip(&headers, conn.as_ref().map(|info| info.0 .0.ip()));
     match submit_record(&repo, p, verified, Some(&address)).await {
         Ok(SubmitOutcome::Saved(v)) => (StatusCode::OK, Json(v)).into_response(),
         Ok(SubmitOutcome::Duplicate(v)) => (StatusCode::OK, Json(v)).into_response(),
