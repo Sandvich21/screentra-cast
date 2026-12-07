@@ -11,4 +11,4 @@ into the Screentra Cast core (`src/esign_bridge`): System → Add-ons → Signed
   are refused with "signing unavailable" (PINs are never stored).
 * Cannot be enabled while the built-in E-Signatures add-on (`screentra.esign`) is on, and vice versa.
 
-See `docs/esign-bridge.md` in the Screentra Cast repository.
+See `docs/esign/bridge.md` in the Screentra Cast repository.

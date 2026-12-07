@@ -530,8 +530,26 @@ pub async fn run_due(repo: &ClientRepository, limit: i64) -> usize {
     }
 }
 
+/// One pass over the queue at a time in this process. `claim` leases a row by moving `next_attempt_at`
+/// forward; the e-sign bridge's "send waiting entries now" resets `next_attempt_at`, which would also
+/// release a lease the worker holds right now and send that entry twice. Both take this lock.
+static RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Like `run_due`, but a database error reading the due rows is returned instead of looking like "nothing due".
 pub async fn try_run_due(repo: &ClientRepository, limit: i64) -> Result<usize, String> {
+    let _pass = RUN_LOCK.lock().await;
+    run_due_locked(repo, limit).await
+}
+
+/// Bring every waiting e-sign bridge entry forward and send it now (the bridge monitor on recovery, and the
+/// admin's "send waiting entries now"). Never while another pass holds a lease.
+pub(crate) async fn drain_bridge_now(repo: &ClientRepository, limit: i64) -> Result<usize, String> {
+    let _pass = RUN_LOCK.lock().await;
+    x(repo, "UPDATE layout_deliveries SET next_attempt_at = NULL WHERE destination = 'esign' AND status = 'pending' AND payload_json LIKE '%\"bridge\":true%'", &[]).await?;
+    run_due_locked(repo, limit).await
+}
+
+async fn run_due_locked(repo: &ClientRepository, limit: i64) -> Result<usize, String> {
     let rows = q(repo, &format!("SELECT {DELIVERY_COLS} FROM layout_deliveries WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1) ORDER BY created_at LIMIT ?2"), &[DVal::t(ts()), DVal::i(limit)]).await?;
     let mut ran = 0;
     for r in rows {

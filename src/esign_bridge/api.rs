@@ -187,7 +187,7 @@ async fn kiosks_handler(State(repo): State<ClientRepository>) -> Response {
 /// Signage never runs it itself (no Docker socket); an admin runs the commands as root.
 async fn local_deploy_handler() -> Response {
     Json(json!({
-        "doc": "docs/esign-bridge.md (Running e-sign on this host) and the e-sign repository's docs/quick-start.md",
+        "doc": "docs/esign/bridge.md (I don't have an e-sign server) and the e-sign repository's docs/quick-start.md",
         "requirements": ["Debian 12/13 or Ubuntu 22.04+", "Docker Engine with the compose plugin (official Docker repository)", "2 GB RAM (the image build needs ~1.5 GB once), 5 GB disk"],
         "commands": [
             "sudo git clone https://github.com/Sandvich21/screentra-esign.git /opt/screentra-esign",

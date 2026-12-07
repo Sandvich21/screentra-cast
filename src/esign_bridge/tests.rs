@@ -42,6 +42,8 @@ struct Fake {
     forge: Arc<AtomicBool>,
     replay: Arc<AtomicBool>,
     entry_posts: Arc<AtomicUsize>,
+    /// Answer entries slowly (an e-sign that is still warming up), to make overlapping queue passes overlap.
+    slow: Arc<AtomicBool>,
 }
 
 fn deny(status: StatusCode, msg: &str) -> Response { (status, Json(json!({"error": msg}))).into_response() }
@@ -133,6 +135,7 @@ async fn binding_check(Json(b): Json<Value>) -> Response {
 
 async fn entries_route(AxState(f): AxState<Fake>, Json(b): Json<Value>) -> Response {
     f.entry_posts.fetch_add(1, Ordering::SeqCst);
+    if f.slow.load(Ordering::SeqCst) { tokio::time::sleep(std::time::Duration::from_millis(300)).await; }
     let e = &b["entry"];
     let id = e["id"].as_str().unwrap_or("").to_string();
     if b["capture"]["schema_version"] != json!(7) { return deny(StatusCode::CONFLICT, "The binding is damaged; republish the layout"); }
@@ -161,7 +164,7 @@ async fn verify_route(body: Bytes) -> Json<Value> {
 async fn start_fake() -> (Fake, String) {
     let f = Fake {
         key: Arc::new(PeerKey::generate().unwrap()), other_key: Arc::new(PeerKey::generate().unwrap()),
-        st: Arc::new(Mutex::new(FakeState::default())), down: Default::default(), forge: Default::default(), replay: Default::default(), entry_posts: Default::default(),
+        st: Arc::new(Mutex::new(FakeState::default())), down: Default::default(), forge: Default::default(), replay: Default::default(), entry_posts: Default::default(), slow: Default::default(),
     };
     f.st.lock().unwrap().codes.insert("GOODCODE1234".into());
     let app = Router::new()
@@ -455,6 +458,34 @@ async fn outage_queues_anonymous_entries_refuses_pin_entries_and_the_queue_drain
     assert!(available(&repo).await);
     // Now the PIN entry goes straight through.
     assert!(submit(&repo, &p).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_recovery_drain_and_the_worker_never_send_the_same_entry_twice() {
+    let (repo, fake, _url) = paired().await;
+    let (layout, rev, _) = publish(&repo, "anonymous").await;
+    fake.down.store(true, Ordering::SeqCst);
+    let mut ids = vec![];
+    for n in 0..3 {
+        let a = entry(&layout, rev, json!({"f.employee": format!("Visitor {n}")}));
+        assert!(submit(&repo, &a).await.expect("kept").0);
+        ids.push(a.id.clone());
+    }
+    fake.down.store(false, Ordering::SeqCst);
+    fake.slow.store(true, Ordering::SeqCst);
+    let before = fake.entry_posts.load(Ordering::SeqCst);
+    // The worker's pass (the rows are due) and two recovery drains at the same moment (seen live on ts2:
+    // both run on 30-second timers started together).
+    x_due_now(&repo).await;
+    let (a, b, c) = tokio::join!(crate::destinations::try_run_due(&repo, 25), drain_now(&repo), drain_now(&repo));
+    assert_eq!(a.unwrap() + b.unwrap() + c.unwrap(), 3);
+    assert_eq!(fake.entry_posts.load(Ordering::SeqCst) - before, 3, "each kept entry is sent once");
+    for id in &ids { assert_eq!(delivery(&repo, id).await.unwrap().0, "delivered"); }
+    assert_eq!(fake.st.lock().unwrap().entries.len(), 3);
+}
+
+async fn x_due_now(repo: &ClientRepository) {
+    let _ = x(repo, "UPDATE layout_deliveries SET next_attempt_at = NULL WHERE status = 'pending'", &[]).await;
 }
 
 #[tokio::test]

@@ -548,8 +548,7 @@ pub async fn unpair(repo: &ClientRepository) -> Result<(), String> {
 
 /// Bring every waiting bridge entry forward (after e-sign comes back) and send what is due.
 pub async fn drain_now(repo: &ClientRepository) -> Result<usize, String> {
-    x(repo, "UPDATE layout_deliveries SET next_attempt_at = NULL WHERE destination = 'esign' AND status = 'pending' AND payload_json LIKE '%\"bridge\":true%'", &[]).await?;
-    crate::destinations::try_run_due(repo, 100).await
+    crate::destinations::drain_bridge_now(repo, 100).await
 }
 
 pub async fn queue_counts(repo: &ClientRepository) -> Value {

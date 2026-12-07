@@ -1,4 +1,4 @@
-//! The signed HTTP client for the e-sign bridge API (`docs/esign-bridge.md`, the
+//! The signed HTTP client for the e-sign bridge API (`docs/esign/bridge.md`, the
 //! e-sign server's `docs/bridge-api.md`).
 //!
 //! * Every request is signed with this server's Ed25519 key (canonical string
