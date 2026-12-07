@@ -3145,7 +3145,8 @@ pub(crate) fn disallowed_proxy_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn validate_proxy_url(url: &str) -> Result<(String, u16, std::net::IpAddr), String> {
+/// Syntax and host-name checks for an ICS proxy URL. Returns the lower-cased host and port.
+fn parse_proxy_target(url: &str) -> Result<(String, u16), String> {
     if url.len() > 2048 || url.chars().any(|character| character.is_control()) {
         return Err("Invalid url".to_string());
     }
@@ -3169,22 +3170,39 @@ fn validate_proxy_url(url: &str) -> Result<(String, u16, std::net::IpAddr), Stri
         return Err("Disallowed url host".to_string());
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<std::net::IpAddr> =
-        std::net::ToSocketAddrs::to_socket_addrs(&(host_lower.as_str(), port))
-            .map_err(|e| format!("dns resolve failed: {}", e))?
-            .map(|sa| sa.ip())
-            .collect();
+    Ok((host_lower, port))
+}
+
+/// Reject the target when any resolved address is private, loopback or otherwise internal, and
+/// pin the request to the first address (prevents DNS rebinding between validation and fetch).
+fn pin_proxy_target(
+    host: String,
+    port: u16,
+    addrs: &[std::net::IpAddr],
+) -> Result<(String, u16, std::net::IpAddr), String> {
     if addrs.is_empty() {
         return Err("dns resolve returned no addresses".to_string());
     }
-    for ip in &addrs {
+    for ip in addrs {
         if disallowed_proxy_ip(*ip) {
             return Err("Disallowed url host".to_string());
         }
     }
-    // Pin the request to the address validated above. This prevents a DNS
-    // rebinding between validation and reqwest's later resolver lookup.
-    Ok((host_lower, port, addrs[0]))
+    Ok((host, port, addrs[0]))
+}
+
+/// Validate an ICS proxy URL, resolving its host with the async resolver (no blocking DNS
+/// lookup on a runtime worker thread).
+async fn validate_proxy_url(url: &str) -> Result<(String, u16, std::net::IpAddr), String> {
+    let (host, port) = parse_proxy_target(url)?;
+    // IPv6 literals arrive bracketed from host_str(); lookup_host wants them bare.
+    let lookup_host_name = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let addrs: Vec<std::net::IpAddr> = tokio::net::lookup_host((lookup_host_name.as_str(), port))
+        .await
+        .map_err(|e| format!("dns resolve failed: {}", e))?
+        .map(|sa| sa.ip())
+        .collect();
+    pin_proxy_target(host, port, &addrs)
 }
 
 
@@ -3213,7 +3231,7 @@ async fn ics_proxy(
     let url = calendar_source_url(&layout, &params.widget_id)
         .ok_or((StatusCode::NOT_FOUND, "Calendar source not found".to_string()))?;
 
-    let (resolved_host, resolved_port, resolved_ip) = validate_proxy_url(&url).map_err(|reason| {
+    let (resolved_host, resolved_port, resolved_ip) = validate_proxy_url(&url).await.map_err(|reason| {
         log::warn!("proxy URL rejected: {reason}");
         let status =
             if reason.starts_with("dns resolve") || reason == "dns resolve returned no addresses" {
@@ -10942,7 +10960,28 @@ mod tests {
     }
 }
 
+/// Offline stand-in for the resolver: IP literals resolve to themselves and names to a public
+/// documentation-range address, so these tests do not depend on live DNS.
+fn validate_offline(url: &str) -> Result<(String, u16, std::net::IpAddr), String> {
+    let (host, port) = parse_proxy_target(url)?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let ip = bare
+        .parse::<std::net::IpAddr>()
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 215, 14)));
+    pin_proxy_target(host, port, &[ip])
+}
+
 #[test]
+fn pin_proxy_target_rejects_names_that_resolve_to_private_addresses() {
+    let private = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5));
+    let public = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 215, 14));
+    assert!(pin_proxy_target("cal.example".into(), 443, &[public, private]).is_err());
+    assert!(pin_proxy_target("cal.example".into(), 443, &[]).is_err());
+    assert_eq!(pin_proxy_target("cal.example".into(), 443, &[public]).unwrap().2, public);
+}
+
+#[test
+]
 fn validate_proxy_url_rejects_disallowed_schemes() {
     for bad in [
         "file:///etc/passwd",
@@ -10951,7 +10990,7 @@ fn validate_proxy_url_rejects_disallowed_schemes() {
         "javascript:alert(1)",
         "https://user:password@example.com/cal.ics",
     ] {
-        assert!(validate_proxy_url(bad).is_err(), "should reject {:?}", bad);
+        assert!(validate_offline(bad).is_err(), "should reject {:?}", bad);
     }
 }
 
@@ -10963,7 +11002,7 @@ fn validate_proxy_url_rejects_localhost_aliases() {
         "http://x.localhost/cal.ics",
         "http://printer.local/cal.ics",
     ] {
-        let r = validate_proxy_url(bad);
+        let r = validate_offline(bad);
         assert!(r.is_err(), "should reject {:?}, got {:?}", bad, r);
     }
 }
@@ -10976,7 +11015,7 @@ fn validate_proxy_url_rejects_loopback_ip_literals() {
         "http://[::1]/cal.ics",
         "http://[::]/cal.ics",
     ] {
-        let r = validate_proxy_url(bad);
+        let r = validate_offline(bad);
         assert!(r.is_err(), "should reject {:?}, got {:?}", bad, r);
     }
 }
@@ -10992,7 +11031,7 @@ fn validate_proxy_url_rejects_private_ip_literals() {
         "http://[fd00::1]/cal.ics",
         "http://[fe80::1]/cal.ics",
     ] {
-        let r = validate_proxy_url(bad);
+        let r = validate_offline(bad);
         assert!(r.is_err(), "should reject {:?}, got {:?}", bad, r);
     }
 }
@@ -11000,20 +11039,20 @@ fn validate_proxy_url_rejects_private_ip_literals() {
 #[test]
 fn validate_proxy_url_rejects_malformed() {
     for bad in ["", "not a url", "http://"] {
-        assert!(validate_proxy_url(bad).is_err(), "should reject {:?}", bad);
+        assert!(validate_offline(bad).is_err(), "should reject {:?}", bad);
     }
 }
 
 #[test]
 fn validate_proxy_url_rejects_oversized_and_control_input() {
-    assert!(validate_proxy_url(&format!("https://example.com/{}", "x".repeat(2048))).is_err());
-    assert!(validate_proxy_url("https://example.com/cal.ics\n").is_err());
+    assert!(validate_offline(&format!("https://example.com/{}", "x".repeat(2048))).is_err());
+    assert!(validate_offline("https://example.com/cal.ics\n").is_err());
 }
 #[test]
 fn validate_proxy_url_accepts_public_http_https() {
-    // These must not resolve to private/loopback ranges. Use example.com.
+    // Hermetic: the offline resolver maps names to a public address.
     for ok in ["https://example.com/cal.ics", "http://example.com/cal.ics"] {
-        let r = validate_proxy_url(ok);
+        let r = validate_offline(ok);
         assert!(r.is_ok(), "should accept {:?}, got {:?}", ok, r);
     }
 }
