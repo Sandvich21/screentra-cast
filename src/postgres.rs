@@ -292,7 +292,7 @@ impl PostgresStore {
                 &[&addon_id, &storage_key],
             )
             .await
-            .map(|row| row.map(|row| row.get(0)))
+            .and_then(|row| row.map(|row| row.try_get(0)).transpose())
             .map_err(|error| format!("get addon storage: {error}"))
     }
 
@@ -346,7 +346,7 @@ impl PostgresStore {
         self.db().await?
             .query_one("SELECT file_path FROM backups WHERE id = $1", &[&id])
             .await
-            .map(|row| row.get(0))
+            .and_then(|row| row.try_get(0))
             .map_err(|error| format!("get backup path: {error}"))
     }
 
@@ -361,12 +361,12 @@ impl PostgresStore {
             .map_err(|error| format!("list backups: {error}"))?;
         rows.into_iter()
             .map(|row| {
-                let size: i64 = row.get(4);
+                let size: i64 = row.try_get(4).map_err(|error| format!("read column 4: {error}"))?;
                 Ok(Backup {
-                    id: row.get(0),
-                    name: row.get(1),
-                    created_at: row.get(2),
-                    file_path: row.get(3),
+                    id: row.try_get(0).map_err(|error| format!("read column 0: {error}"))?,
+                    name: row.try_get(1).map_err(|error| format!("read column 1: {error}"))?,
+                    created_at: row.try_get(2).map_err(|error| format!("read column 2: {error}"))?,
+                    file_path: row.try_get(3).map_err(|error| format!("read column 3: {error}"))?,
                     size_bytes: u64::try_from(size).map_err(|_| "negative backup size".to_string())?,
                 })
             })
@@ -390,7 +390,7 @@ impl PostgresStore {
                 &[&username],
             )
             .await
-            .map(|row| row.map(|row| (row.get(0), row.get(1), row.get(2))))
+            .and_then(|row| row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?))).transpose())
             .map_err(|error| format!("find active user: {error}"))
     }
 
@@ -436,7 +436,7 @@ impl PostgresStore {
                 &[&username],
             )
             .await
-            .map(|row| row.map(|row| row.get(0)))
+            .and_then(|row| row.map(|row| row.try_get(0)).transpose())
             .map_err(|error| format!("get password hash: {error}"))
     }
 
@@ -494,7 +494,7 @@ impl PostgresStore {
                 &[&google_sub],
             )
             .await
-            .map(|row| row.map(|row| (row.get(0), row.get(1))))
+            .and_then(|row| row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?))).transpose())
             .map_err(|error| format!("find Google user: {error}"))
     }
 
@@ -636,7 +636,7 @@ impl PostgresStore {
         self.db().await?
             .query_opt("SELECT is_virtual FROM clients WHERE id=$1", &[&client_id])
             .await
-            .map(|row| row.map(|row| row.get::<_, bool>(0)))
+            .and_then(|row| row.map(|row| row.try_get(0)).transpose())
             .map_err(|error| format!("get client virtual flag: {error}"))
     }
 
@@ -672,7 +672,7 @@ impl PostgresStore {
         self.db().await?
             .query_opt("SELECT name,is_virtual FROM clients WHERE id=$1 AND is_virtual=true", &[&id])
             .await
-            .map(|row| row.map(|row| (row.get(0), row.get(1))))
+            .and_then(|row| row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?))).transpose())
             .map_err(|error| format!("get virtual client: {error}"))
     }
 
@@ -688,7 +688,7 @@ impl PostgresStore {
         self.db().await?
             .query_one("SELECT is_virtual FROM clients WHERE id=$1", &[&id])
             .await
-            .map(|row| row.get(0))
+            .and_then(|row| row.try_get(0))
             .map_err(|error| format!("get virtual client flag: {error}"))
     }
 
@@ -806,7 +806,7 @@ impl PostgresStore {
                 &[&token, &now],
             )
             .await
-            .map(|row| row.map(|row| row.get(0)))
+            .and_then(|row| row.map(|row| row.try_get(0)).transpose())
             .map_err(|error| format!("check session state: {error}"))
     }
 
@@ -1415,7 +1415,7 @@ impl PostgresStore {
         self.db().await?
             .query_one("SELECT EXISTS(SELECT 1 FROM clients WHERE id=$1)", &[&client_id])
             .await
-            .map(|row| row.get(0))
+            .and_then(|row| row.try_get(0))
             .map_err(|error| format!("check client existence: {error}"))
     }
 
@@ -1505,7 +1505,7 @@ impl PostgresStore {
     }
 
     pub async fn get_display_assignment(&self, display: &str) -> Result<Option<DisplayAssignment>, String> {
-        self.db().await?.query_opt("SELECT display,layout_id FROM display_state WHERE display=$1", &[&display]).await.map(|row| row.map(|row| DisplayAssignment { display: row.get(0), layout_id: row.get(1) })).map_err(|error| format!("get display assignment: {error}"))
+        self.db().await?.query_opt("SELECT display,layout_id FROM display_state WHERE display=$1", &[&display]).await.and_then(|row| row.map(|row| Ok(DisplayAssignment { display: row.try_get(0)?, layout_id: row.try_get(1)? })).transpose()).map_err(|error| format!("get display assignment: {error}"))
     }
 
     pub async fn set_display_assignment(&self, display: &str, layout_id: Option<&str>) -> Result<(), String> {
@@ -1537,7 +1537,7 @@ impl PostgresStore {
     }
 
     pub async fn count_active_admins(&self) -> Result<i64, String> {
-        self.db().await?.query_one("SELECT count(*) FROM users WHERE role='admin' AND active=true", &[]).await.map(|row| row.get(0)).map_err(|error| format!("count active admins: {error}"))
+        self.db().await?.query_one("SELECT count(*) FROM users WHERE role='admin' AND active=true", &[]).await.and_then(|row| row.try_get(0)).map_err(|error| format!("count active admins: {error}"))
     }
 
     pub async fn create_user(&self, id: &str, username: &str, display_name: &str, role: &str, password_hash: &str, active: bool, now: &str) -> Result<(), String> {
@@ -1632,7 +1632,7 @@ impl PostgresStore {
     }
 
     pub async fn get_refresh_epoch(&self) -> Result<i64, String> {
-        self.db().await?.query_one("SELECT epoch FROM refresh_state WHERE id=1", &[]).await.map(|row| row.get(0)).map_err(|error| format!("get refresh epoch: {error}"))
+        self.db().await?.query_one("SELECT epoch FROM refresh_state WHERE id=1", &[]).await.and_then(|row| row.try_get(0)).map_err(|error| format!("get refresh epoch: {error}"))
     }
 
     pub async fn bump_refresh_epoch(&self) -> Result<i64, String> {
@@ -1685,7 +1685,7 @@ impl PostgresStore {
     }
 
     pub async fn count_interactive_submissions(&self, status_filter: Option<&str>) -> Result<i64, String> {
-        self.db().await?.query_one("SELECT count(*) FROM interactive_submissions WHERE ($1::text IS NULL OR google_sync_status=$1)", &[&status_filter]).await.map(|row| row.get(0)).map_err(|error| format!("count interactive submissions: {error}"))
+        self.db().await?.query_one("SELECT count(*) FROM interactive_submissions WHERE ($1::text IS NULL OR google_sync_status=$1)", &[&status_filter]).await.and_then(|row| row.try_get(0)).map_err(|error| format!("count interactive submissions: {error}"))
     }
 
     pub async fn delete_interactive_submissions(&self, ids: &[i64]) -> Result<usize, String> {
@@ -1745,7 +1745,7 @@ impl PostgresStore {
         self.db().await?
             .query_opt("SELECT active FROM schedule_runtime_state WHERE schedule_id=$1", &[&id])
             .await
-            .map(|row| row.map(|row| row.get(0)))
+            .and_then(|row| row.map(|row| row.try_get(0)).transpose())
             .map_err(|error| format!("get schedule runtime state: {error}"))
     }
 
@@ -1777,7 +1777,7 @@ impl PostgresStore {
     }
 
     pub async fn log_schedule_run(&self, schedule_id: &str, action: &str, target: &str, success: bool, message: Option<&str>, occurred_at: &str) -> Result<i64, String> {
-        self.db().await?.query_one("INSERT INTO schedule_runs (schedule_id,action,target,success,message,occurred_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id", &[&schedule_id,&action,&target,&success,&message,&occurred_at]).await.map(|row| row.get(0)).map_err(|error| format!("log schedule run: {error}"))
+        self.db().await?.query_one("INSERT INTO schedule_runs (schedule_id,action,target,success,message,occurred_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id", &[&schedule_id,&action,&target,&success,&message,&occurred_at]).await.and_then(|row| row.try_get(0)).map_err(|error| format!("log schedule run: {error}"))
     }
     pub async fn list_schedule_runs(&self, limit: i64) -> Result<Vec<ScheduleRun>, String> {
         let limit = limit.clamp(1, 500);
@@ -1813,7 +1813,7 @@ impl PostgresStore {
                 &[&actor, &role, &event_type, &target, &outcome, &detail, &occurred_at],
             )
             .await
-            .map(|row| row.get(0))
+            .and_then(|row| row.try_get(0))
             .map_err(|error| format!("record audit event: {error}"))
     }
 
@@ -1884,7 +1884,7 @@ impl PostgresStore {
     }
 
     pub async fn get_template(&self, id: &str) -> Result<Option<String>, String> {
-        self.db().await?.query_opt("SELECT layout_json FROM templates WHERE id=$1", &[&id]).await.map(|row| row.map(|row| row.get(0))).map_err(|error| format!("get template: {error}"))
+        self.db().await?.query_opt("SELECT layout_json FROM templates WHERE id=$1", &[&id]).await.and_then(|row| row.map(|row| row.try_get(0)).transpose()).map_err(|error| format!("get template: {error}"))
     }
 
     pub async fn save_template(&self, id: &str, name: &str, category: &str, is_builtin: bool, layout_json: &str, created_at: &str) -> Result<(), String> {
@@ -2252,8 +2252,8 @@ impl PostgresStore {
     pub async fn list_layout_revisions(&self, layout_id: &str) -> Result<Vec<LayoutRevision>, String> {
         let rows = self.db().await?.query("SELECT revision, snapshot, created_at, published_by FROM layout_revisions WHERE layout_id=$1 ORDER BY revision DESC LIMIT 1000", &[&layout_id]).await.map_err(|error| format!("list layout revisions: {error}"))?;
         rows.into_iter().map(|row| {
-            let snapshot: String = row.get(1);
-            Ok(LayoutRevision { layout_id: layout_id.to_string(), revision: row.get(0), snapshot: serde_json::from_str(&snapshot).map_err(|error| format!("decode layout revision: {error}"))?, created_at: row.get(2), published_by: row.get(3) })
+            let snapshot: String = row.try_get(1).map_err(|error| format!("read column 1: {error}"))?;
+            Ok(LayoutRevision { layout_id: layout_id.to_string(), revision: row.try_get(0).map_err(|error| format!("read column 0: {error}"))?, snapshot: serde_json::from_str(&snapshot).map_err(|error| format!("decode layout revision: {error}"))?, created_at: row.try_get(2).map_err(|error| format!("read column 2: {error}"))?, published_by: row.try_get(3).map_err(|error| format!("read column 3: {error}"))? })
         }).collect()
     }
 
@@ -2292,7 +2292,7 @@ impl PostgresStore {
         self.db().await?
             .query_opt("SELECT id, name, parent_id, created_at, updated_at FROM layout_folders WHERE id=$1", &[&id])
             .await
-            .map(|row| row.map(|row| LayoutFolder { id: row.get(0), name: row.get(1), parent_id: row.get(2), created_at: row.get(3), updated_at: row.get(4) }))
+            .and_then(|row| row.map(|row| Ok(LayoutFolder { id: row.try_get(0)?, name: row.try_get(1)?, parent_id: row.try_get(2)?, created_at: row.try_get(3)?, updated_at: row.try_get(4)? })).transpose())
             .map_err(|error| format!("get layout folder: {error}"))
     }
 
@@ -2374,7 +2374,7 @@ impl PostgresStore {
         self.db().await?
             .query_opt("SELECT url, title, headlines_json, last_fetched_at, last_error, etag, last_modified FROM news_feeds WHERE url=$1", &[&url])
             .await
-            .map(|row| row.map(|row| NewsFeed { url: row.get(0), title: row.get(1), headlines_json: row.get(2), last_fetched_at: row.get(3), last_error: row.get(4), etag: row.get(5), last_modified: row.get(6) }))
+            .and_then(|row| row.map(|row| Ok(NewsFeed { url: row.try_get(0)?, title: row.try_get(1)?, headlines_json: row.try_get(2)?, last_fetched_at: row.try_get(3)?, last_error: row.try_get(4)?, etag: row.try_get(5)?, last_modified: row.try_get(6)? })).transpose())
             .map_err(|error| format!("get news feed: {error}"))
     }
 
@@ -2609,7 +2609,7 @@ impl PostgresStore {
                 &[&threshold_secs],
             )
             .await
-            .map(|row| row.get(0))
+            .and_then(|row| row.try_get(0))
             .map_err(|error| format!("count stale clients: {error}"))
     }
 
