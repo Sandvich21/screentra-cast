@@ -349,24 +349,34 @@ async fn apply_repository_power_action(
     {
         Ok(()) => {
             let detail = format!("action={command}");
-            let _ = repository.record_audit_event(
-                Some("scheduler"),
-                Some("service"),
-                "client_command_persist",
-                Some(target),
-                "success",
-                Some(&detail),
-                now_rfc,
-            );
-            let _ = repository.record_audit_event(
-                Some("scheduler"),
-                Some("service"),
-                "client_command_create",
-                Some(target),
-                "success",
-                Some(&detail),
-                now_rfc,
-            );
+            if let Err(error) = repository
+                .record_audit_event(
+                    Some("scheduler"),
+                    Some("service"),
+                    "client_command_persist",
+                    Some(target),
+                    "success",
+                    Some(&detail),
+                    now_rfc,
+                )
+                .await
+            {
+                log::warn!("scheduler: audit event client_command_persist for {target} not recorded: {error}");
+            }
+            if let Err(error) = repository
+                .record_audit_event(
+                    Some("scheduler"),
+                    Some("service"),
+                    "client_command_create",
+                    Some(target),
+                    "success",
+                    Some(&detail),
+                    now_rfc,
+                )
+                .await
+            {
+                log::warn!("scheduler: audit event client_command_create for {target} not recorded: {error}");
+            }
             let message = format!("queued {command} via {method}");
             let _ = repository
                 .log_schedule_run(
@@ -1067,5 +1077,30 @@ mod tests {
         tick(&db, t2).await.expect("tick 2");
         let a2 = db.get_display_assignment("CycleDisplay").await.unwrap();
         assert_eq!(a2.unwrap().layout_id.as_deref(), Some("layout-B"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_power_action_records_both_audit_events() {
+        let db = fresh_db().await;
+        insert_layout(&db, "layout-A").await;
+        db.client_for_tests()
+            .batch_execute(
+                "INSERT INTO clients (id, name, address, last_seen) VALUES ('power-client', 'Power client', '127.0.0.1', '2026-09-14T00:00:00Z')",
+            )
+            .await
+            .expect("insert client");
+        let mut sched = active_schedule("power", "TestDisplay", "layout-A");
+        sched.action = "power_off".to_string();
+        sched.target_client = Some("power-client".to_string());
+        db.create_schedule(&sched).await.expect("create_schedule");
+        tick(&db, monday_afternoon()).await.expect("tick");
+        let events = db.list_audit_events(50).await.expect("audit events");
+        let kinds: Vec<&str> = events
+            .iter()
+            .filter(|event| event.actor.as_deref() == Some("scheduler"))
+            .map(|event| event.event_type.as_str())
+            .collect();
+        assert!(kinds.contains(&"client_command_persist"), "{kinds:?}");
+        assert!(kinds.contains(&"client_command_create"), "{kinds:?}");
     }
 }
