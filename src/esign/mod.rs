@@ -815,7 +815,7 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
     }
     if countersign {} else { events.push(render::Event { at: display_time_short(&signed_at), text: if p.unsigned.is_some() { format!("Submitted ({identity_method}); no signature required; sealed as revision {revision}") } else { format!("Identity confirmed ({identity_method}); consent accepted; signed and sealed as revision {revision}") } }); }
     let pdf_date = format!("D:{}Z", signed_at.format("%Y%m%d%H%M%S"));
-    let pdf_bytes = render::render(&render::RenderInput {
+    let pdf_bytes = render::render_off_async(&render::RenderInput {
         def: &def, data: &computed.data, doc_id: &doc_id, revision, title: &title, template_version: tpl_version,
         signer_name: &signer.name, signer_code: &signer.code, signature: &signature, signed_at_display: &display_time(&signed_at),
         pdf_date: &pdf_date, consent_text: &consent_text, audit: audit_rows, events, content_sha256: &content_sha,
@@ -824,10 +824,12 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         roles: content.get("roles").and_then(Value::as_array).map(|roles| roles.iter().map(render::RoleBlock::from_state).collect()).unwrap_or_default(),
         signer_external: signer.external,
     });
-    let pdf_sha = seal::sha256_hex(&pdf_bytes);
-    let sig = key.sign(&seal::seal_message(&doc_id, revision, &content_sha, &pdf_sha));
+    let (pdf_sha, sig, pdf_b64) = render::off_async(|| {
+        let pdf_sha = seal::sha256_hex(&pdf_bytes);
+        let sig = key.sign(&seal::seal_message(&doc_id, revision, &content_sha, &pdf_sha));
+        (pdf_sha, sig, base64::engine::general_purpose::STANDARD.encode(&pdf_bytes))
+    });
     let (period, amount) = summary_values(&def, &computed.data);
-    let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(&pdf_bytes);
     let doc_status = if next_role.is_some() { "in_progress" } else { "signed" };
     let mut stmts = Vec::new();
     match existing {
@@ -905,9 +907,10 @@ fn action_label(a: &str) -> &str {
 async fn verify_revision(repo: &ClientRepository, doc: &str, rev: i64, pdf_override: Option<&[u8]>) -> Result<Value, OpError> {
     let rows = q(repo, "SELECT content_json, content_sha256, pdf_sha256, pdf_b64, seal_key, seal_sig, signed_at, signer_id FROM esign_revisions WHERE document_id = ?1 AND revision = ?2", &[DVal::t(doc), DVal::i(rev)]).await?;
     let r = rows.first().ok_or_else(|| OpError::NotFound("Revision not found".into()))?;
-    let stored_pdf = base64::engine::general_purpose::STANDARD.decode(r[3].s()).unwrap_or_default();
-    let pdf = pdf_override.unwrap_or(&stored_pdf);
-    let pdf_sha = seal::sha256_hex(pdf);
+    let pdf_sha = render::off_async(|| match pdf_override {
+        Some(pdf) => seal::sha256_hex(pdf),
+        None => seal::sha256_hex(&base64::engine::general_purpose::STANDARD.decode(r[3].s()).unwrap_or_default()),
+    });
     let content_ok = seal::sha256_hex(r[0].s().as_bytes()) == r[1].s();
     let file_ok = pdf_sha == r[2].s();
     let key = q(repo, "SELECT public_b64 FROM esign_keys WHERE fingerprint = ?1", &[DVal::t(r[4].s())]).await?;
@@ -1491,7 +1494,7 @@ pub async fn verify_bytes(repo: &ClientRepository, bytes: &[u8]) -> Result<Value
     if bytes.len() < 8 || !bytes.starts_with(b"%PDF-") {
         return Ok(json!({"valid": false, "reason": "This is not a PDF file."}));
     }
-    let sha = seal::sha256_hex(bytes);
+    let sha = render::off_async(|| seal::sha256_hex(bytes));
     let rows = q(repo, "SELECT document_id, revision FROM esign_revisions WHERE pdf_sha256 = ?1", &[DVal::t(&sha)]).await?;
     match rows.first() {
         None => Ok(json!({"valid": false, "pdf_sha256": sha, "reason": "No sealed document on this server matches this file exactly. It was changed after signing, re-saved by another program, or signed elsewhere."})),

@@ -240,6 +240,21 @@ fn kv_rows(d: &mut Doc, rows: &[(String, String)], label_w: f64, size: f64) {
     }
 }
 
+/// Run CPU-heavy work (PDF rendering, hashing and sealing) without stalling an async worker: on the multi-threaded
+/// runtime the worker hands its other tasks to the pool first (`block_in_place`), so the borrowed render inputs can
+/// stay borrowed. On a current-thread runtime (unit tests) or outside tokio it simply runs inline.
+pub fn off_async<R>(f: impl FnOnce() -> R) -> R {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
+    }
+}
+
+/// `render` through `off_async`; use this from request handlers.
+pub fn render_off_async(inp: &RenderInput) -> Vec<u8> {
+    off_async(|| render(inp))
+}
+
 pub fn render(inp: &RenderInput) -> Vec<u8> {
     let mut d = Doc { pages: vec![Page::default()], y: M };
     let def = inp.def;

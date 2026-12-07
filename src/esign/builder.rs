@@ -56,7 +56,7 @@ pub(super) async fn preview_handler(Json(p): Json<PreviewPayload>) -> Response {
     };
     let now_utc = Utc::now();
     let title = format!("{} (preview)", def.name);
-    let bytes = render::render(&render::RenderInput {
+    let bytes = render::render_off_async(&render::RenderInput {
         def, data: &data, doc_id: "preview", revision: 1, title: &title, template_version: 0,
         signer_name: "Sample Signer", signer_code: "E000", signature: &json!({}),
         signed_at_display: &display_time(&now_utc), pdf_date: &format!("D:{}Z", now_utc.format("%Y%m%d%H%M%S")),

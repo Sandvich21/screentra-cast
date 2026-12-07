@@ -196,7 +196,7 @@ pub(super) async fn sign_handler(State(repo): State<ClientRepository>, Json(p): 
     let status = if next_role.is_some() { "in_progress" } else { "signed" };
     let title = format!("{} (test)", def.name);
     let blocks: Vec<render::RoleBlock> = if def.multi_role() { roles.iter().map(render::RoleBlock::from_state).collect() } else { vec![] };
-    let bytes = render::render(&render::RenderInput {
+    let bytes = render::render_off_async(&render::RenderInput {
         def, data: &computed.data, doc_id: "TEST", revision: (stage as i64) + 1, title: &title, template_version: r.version,
         signer_name: &name, signer_code: &code, signature: &signature,
         signed_at_display: &signed_at_display, pdf_date: &format!("D:{}Z", now_utc.format("%Y%m%d%H%M%S")),
@@ -354,7 +354,7 @@ pub(crate) async fn esign_dry_run(repo: &ClientRepository, p: &SubmitPayload, ca
     let now_utc = Utc::now();
     let title = format!("{} (test)", def.name);
     let signed_at_display = display_time(&now_utc);
-    let bytes = render::render(&render::RenderInput {
+    let bytes = render::render_off_async(&render::RenderInput {
         def: &def, data: &computed.data, doc_id: "TEST", revision: 1, title: &title, template_version: pinned,
         signer_name: &signer_name, signer_code: &signer_code, signature: &json!({"type": "none", "identity": "test"}),
         signed_at_display: &signed_at_display, pdf_date: &format!("D:{}Z", now_utc.format("%Y%m%d%H%M%S")),

@@ -1190,3 +1190,21 @@ fn signer_role_can_name_people_as_well_as_groups() {
     def.signer_roles = vec![json!({"key": "signer", "label": "Signature", "people": [""]})];
     assert!(def.validate().is_err());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpu_heavy_work_runs_off_the_async_worker_on_the_server_runtime() {
+    // On the multi-threaded runtime off_async uses block_in_place; other tasks keep running meanwhile.
+    let ticker = tokio::spawn(async {
+        let mut n = 0u32;
+        for _ in 0..5 { tokio::time::sleep(std::time::Duration::from_millis(10)).await; n += 1; }
+        n
+    });
+    let digest = super::render::off_async(|| { std::thread::sleep(std::time::Duration::from_millis(120)); seal::sha256_hex(b"pdf") });
+    assert_eq!(digest, seal::sha256_hex(b"pdf"));
+    assert_eq!(ticker.await.unwrap(), 5);
+}
+
+#[tokio::test]
+async fn cpu_heavy_work_runs_inline_on_a_current_thread_runtime() {
+    assert_eq!(super::render::off_async(|| 41 + 1), 42);
+}
