@@ -172,13 +172,8 @@ fn templates_have_valid_fields() {
 }
 
 #[tokio::test]
-async fn sqlite_schema_versions_round_trip() {
-    let path = std::env::temp_dir()
-        .join(format!("ix-test-{}.db", uuid::Uuid::new_v4()))
-        .to_string_lossy()
-        .into_owned();
-    let db = crate::db::Database::open(&path).unwrap();
-    let repo = ClientRepository::Sqlite(std::sync::Arc::new(db));
+async fn schema_versions_round_trip() {
+    let repo = crate::test_db::repo().await;
     let (table, fields) = create_table(
         &repo,
         NewTable {
@@ -244,17 +239,11 @@ async fn sqlite_schema_versions_round_trip() {
             .schema_version,
         2
     );
-    let _ = std::fs::remove_file(path);
 }
 
 #[tokio::test]
 async fn legacy_sync_is_idempotent_and_preserves_data() {
-    let path = std::env::temp_dir()
-        .join(format!("ix-test-{}.db", uuid::Uuid::new_v4()))
-        .to_string_lossy()
-        .into_owned();
-    let db = crate::db::Database::open(&path).unwrap();
-    let repo = ClientRepository::Sqlite(std::sync::Arc::new(db));
+    let repo = crate::test_db::repo().await;
     let old = "2020-01-01T00:00:00Z";
     for (layout, wid, key, payload) in [
         ("form-a", "w1", Some("name"), "\"Ada\""),
@@ -326,16 +315,10 @@ async fn legacy_sync_is_idempotent_and_preserves_data() {
             .unwrap(),
         before
     );
-    let _ = std::fs::remove_file(path);
 }
 
-fn temp_repo() -> (ClientRepository, String) {
-    let path = std::env::temp_dir()
-        .join(format!("ix-test-{}.db", uuid::Uuid::new_v4()))
-        .to_string_lossy()
-        .into_owned();
-    let db = crate::db::Database::open(&path).unwrap();
-    (ClientRepository::Sqlite(std::sync::Arc::new(db)), path)
+async fn temp_repo() -> ClientRepository {
+    crate::test_db::repo().await
 }
 
 fn submit(id: &str, layout_id: &str, revision: Option<i64>, values: Value) -> SubmitPayload {
@@ -359,7 +342,7 @@ fn submit(id: &str, layout_id: &str, revision: Option<i64>, values: Value) -> Su
 /// what the live revision validates against.
 #[tokio::test]
 async fn publish_pin_and_atomic_submit_round_trip() {
-    let (repo, path) = temp_repo();
+    let repo = temp_repo().await;
     let (table, fields) = create_table(
         &repo,
         NewTable {
@@ -557,7 +540,6 @@ async fn publish_pin_and_atomic_submit_round_trip() {
         "{header}"
     );
     assert!(csv.contains("Bob"));
-    let _ = std::fs::remove_file(path);
 }
 
 #[test]

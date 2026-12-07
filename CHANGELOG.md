@@ -1,5 +1,22 @@
 # Changelog
 
+## [Unreleased]
+
+### Removed
+
+- **SQLite backend.** PostgreSQL is the only supported database. The `rusqlite` dependency (and the bundled `libsqlite3-sys` it pulled in) is gone, along with the SQLite schema and its legacy migrations, the SQLite-only scheduler loop, the unused UDP discovery listener, the unused SQLite state-bundle export/import, and `POST /api/system/maintenance/vacuum` (SQLite VACUUM; it already answered 501 on PostgreSQL servers). `SIGNAGE_REPOSITORY_BACKEND` may be unset or `postgres`; `sqlite` now stops the server at start-up with a pointer to `tools/migrate_sqlite_to_postgres.py`, which stays as an offline import tool for old installs. The legacy `install-server.sh` developer installer no longer installs `sqlite3` and requires `SIGNAGE_DATABASE_URL`.
+
+### Fixed
+
+- Backups on installer-configured servers: `pg_dump`/`psql` were given the connection from `SIGNAGE_DATABASE_URL`, which only worked for `postgres://` URLs; the installer writes the libpq `key=value` form, so creating or restoring a backup failed. Both forms work now.
+- The restore dry run no longer warns that `data/signage.db` is missing; `contains_core_database` now reports whether the archive has `data/postgresql.sql`.
+- The version page shows the PostgreSQL database (name and host, never credentials) instead of a `signage.db` path.
+- PostgreSQL now enforces the same 10,000-item bounds as the old SQLite code for scene assignments and layout-set entry replacement, and the schedule-run history has a stable newest-first order.
+
+### Tests
+
+- Every Rust test that used an in-memory or temporary SQLite database now runs on PostgreSQL. `tools/test-postgres.sh` runs the suite against a throwaway cluster; CI can set `TEST_DATABASE_URL` instead. The SQLite repository tests were ported to `src/postgres_repository_tests.rs`, and the scheduler tests now drive the production repository scheduler.
+
 ## [v0.1.13] — 2026-12-06
 
 First stable release since [v0.1.8](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.8). Ships the code tested as `v0.1.13-rc.4`.

@@ -384,14 +384,6 @@ pub struct WidgetPreset {
     pub assets: Vec<WidgetPresetAsset>,
 }
 
-impl WidgetPreset {
-    /// Attach assets to a preset that was loaded from the db.
-    /// The db layer builds a `WidgetPreset` without assets, then calls this to merge.
-    pub fn into_preset_with_assets(mut self, assets: Vec<WidgetPresetAsset>) -> WidgetPreset {
-        self.assets = assets;
-        self
-    }
-}
 /// One row from the `schedule_runs` audit log. Written by the
 /// scheduler every time a schedule fires. The `target` field is
 /// the display name for `switch_layout` actions, or the target

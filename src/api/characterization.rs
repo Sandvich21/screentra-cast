@@ -45,8 +45,8 @@ const WIRE_TYPES: &[(&str, &str)] = &[
     ("Keyboard", "keyboard"),
 ];
 
-#[test]
-fn golden_widget_type_wire_strings_and_layout_round_trip() {
+#[tokio::test]
+async fn golden_widget_type_wire_strings_and_layout_round_trip() {
     let mut wire = Vec::new();
     let mut widgets = Vec::new();
     for (index, (_, expected)) in WIRE_TYPES.iter().enumerate() {
@@ -72,18 +72,18 @@ fn golden_widget_type_wire_strings_and_layout_round_trip() {
     let db_pairs: Vec<Value> = WIRE_TYPES
         .iter()
         .map(|(_, wire)| {
-            let ty = Database::widget_type_from_db_str(wire);
+            let ty = crate::widget_registry::widget_type_from_wire(wire);
             json!([wire, serde_json::to_value(&ty).unwrap()])
         })
         .collect();
-    let unknown_falls_back_to_text = serde_json::to_value(Database::widget_type_from_db_str("not-a-type")).unwrap();
-    let hyphenless = serde_json::to_value(Database::widget_type_from_db_str("checkboxlist")).unwrap();
+    let unknown_falls_back_to_text = serde_json::to_value(crate::widget_registry::widget_type_from_wire("not-a-type")).unwrap();
+    let hyphenless = serde_json::to_value(crate::widget_registry::widget_type_from_wire("checkboxlist")).unwrap();
 
-    // Real storage round trip through the in-memory SQLite backend.
-    let db = Database::open(":memory:").expect("open in-memory database");
+    // Real storage round trip through the PostgreSQL store.
+    let db = crate::test_db::store().await;
     let layout = camera_layout(widgets);
-    db.save_layout(&layout).expect("save layout");
-    let loaded = db.get_layout(&layout.id).expect("load layout").expect("layout exists");
+    db.save_layout(&layout).await.expect("save layout");
+    let loaded = db.get_layout(&layout.id).await.expect("load layout").expect("layout exists");
     let mut loaded_widgets = serde_json::to_value(&loaded.widgets).unwrap();
     let mut original_widgets = serde_json::to_value(&layout.widgets).unwrap();
     for value in [&mut loaded_widgets, &mut original_widgets] {
@@ -206,11 +206,11 @@ async fn startup_migration_rewrites_stored_layouts_once() {
     use crate::addon_runtime::camera::CameraRegistry;
     let data = std::env::temp_dir().join(format!("p6-startup-migration-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()));
     let reg = CameraRegistry::open(&data);
-    let db = Database::open(":memory:").expect("db");
+    let db = crate::test_db::store().await;
     let mut layout = camera_layout(vec![widget("dock", WidgetType::Camera, json!({"_addon_type": "rtsp-stream", "stream_url": "rtsp://cam.local/s"}))]);
     layout.id = "layout-startup".into();
-    db.save_layout(&layout).unwrap();
-    let repository = ClientRepository::Sqlite(std::sync::Arc::new(db));
+    db.save_layout(&layout).await.unwrap();
+    let repository = ClientRepository::Postgres(db);
     let report = addon_camera::migrate_legacy_camera_widgets_into(&repository, &reg).await.unwrap();
     assert_eq!((report.layouts, report.migrated, report.refused), (1, 1, 0));
     let stored = repository.get_layout("layout-startup").await.unwrap().unwrap();
@@ -225,7 +225,7 @@ async fn startup_migration_rewrites_stored_layouts_once() {
 
 #[tokio::test]
 async fn startup_migration_normalizes_mixed_layout_geometry_text_and_clock() {
-    let db = Database::open(":memory:").expect("db");
+    let db = crate::test_db::store().await;
     let layout: Layout = serde_json::from_value(json!({
         "id": "rc-mixed", "name": "RC test",
         "widgets": [
@@ -235,8 +235,8 @@ async fn startup_migration_normalizes_mixed_layout_geometry_text_and_clock() {
             {"id": "w-weather", "widget_type": "weather", "x": 0.63, "y": 0.83, "w": 41.52, "h": 99.17, "z": 1, "props": {"units": "imperial"}}
         ]
     })).unwrap();
-    db.save_layout(&layout).unwrap();
-    let repository = ClientRepository::Sqlite(std::sync::Arc::new(db));
+    db.save_layout(&layout).await.unwrap();
+    let repository = ClientRepository::Postgres(db);
     assert_eq!(super::migrate_layout_representation(&repository).await.unwrap(), 1);
     let stored = repository.get_layout("rc-mixed").await.unwrap().unwrap();
     let by_id = |id: &str| stored.widgets.iter().find(|w| w.id == id).unwrap().clone();

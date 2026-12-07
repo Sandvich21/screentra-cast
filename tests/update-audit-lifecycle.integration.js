@@ -17,7 +17,6 @@ assertIncludes(api, '"bundle file missing"', 'missing bundle audit');
 assertIncludes(api, '"bundle field read failed"', 'bundle staging/read failure audit');
 assertIncludes(api, 'audit_update_export_failure(&state, &principal, "bundle export failed")', 'export failure audit');
 assertIncludes(api, 'authenticated_audit_listing_reads_bounded_update_failure_events', 'authenticated audit listing test');
-assertIncludes(api, 'disposable_sqlite_invalid_update_failure_is_audited', 'disposable SQLite update failure test');
 assertIncludes(api, 'assert_eq!(result.0[0].detail.as_deref(), Some("bundle file missing"))', 'sanitized audit detail assertion');
 assertIncludes(api, 'postgres_authenticated_audit_listing_matches_sqlite_sanitization', 'disposable PostgreSQL audit test');
 assertIncludes(postgres, 'filter(|c| !c.is_control())', 'PostgreSQL audit control-character sanitization');

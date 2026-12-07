@@ -1,5 +1,5 @@
 // HMAC-signed token + session cookie auth for the signage admin UI.
-use crate::db::{Database, UserRecord};
+use crate::records::UserRecord;
 use crate::postgres::PostgresStore;
 use crate::rate_limit::{Decision, RateLimiter, POLICY_AUTH_LOGIN};
 use argon2::{
@@ -53,11 +53,9 @@ enum SessionState {
     MissingOrExpired,
 }
 
-/// Backend-neutral authentication repository. SQLite remains the default
-/// adapter while PostgreSQL is introduced behind the same async boundary.
+/// Authentication repository (PostgreSQL).
 #[derive(Clone)]
 pub enum AuthRepository {
-    Sqlite(Arc<Database>),
     Postgres(Arc<PostgresStore>),
 }
 
@@ -67,14 +65,12 @@ impl AuthRepository {
         username: &str,
     ) -> Result<Option<(String, String, String)>, String> {
         match self {
-            Self::Sqlite(db) => db.find_active_user_credentials(username),
             Self::Postgres(db) => db.find_active_user_credentials(username).await,
         }
     }
 
     async fn record_user_login(&self, username: &str, now: &str) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.record_user_login(username, now),
             Self::Postgres(db) => db.record_user_login(username, now).await,
         }
     }
@@ -84,14 +80,12 @@ impl AuthRepository {
         username: &str,
     ) -> Result<Option<(String, String, String, bool, Option<String>)>, String> {
         match self {
-            Self::Sqlite(db) => db.get_user_account(username),
             Self::Postgres(db) => db.get_user_account(username).await,
         }
     }
 
     async fn get_active_password_hash(&self, username: &str) -> Result<Option<String>, String> {
         match self {
-            Self::Sqlite(db) => db.get_active_password_hash(username),
             Self::Postgres(db) => db.get_active_password_hash(username).await,
         }
     }
@@ -103,14 +97,12 @@ impl AuthRepository {
         now: &str,
     ) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.update_user_password(username, password_hash, now),
             Self::Postgres(db) => db.update_user_password(username, password_hash, now).await,
         }
     }
 
     async fn clear_google_binding(&self, username: &str, now: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.clear_google_binding(username, now),
             Self::Postgres(db) => db.clear_google_binding(username, now).await,
         }
     }
@@ -123,7 +115,6 @@ impl AuthRepository {
         now: &str,
     ) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.bind_google_account(username, google_sub, google_email, now),
             Self::Postgres(db) => {
                 db.bind_google_account(username, google_sub, google_email, now)
                     .await
@@ -136,20 +127,12 @@ impl AuthRepository {
         google_sub: &str,
     ) -> Result<Option<(String, String)>, String> {
         match self {
-            Self::Sqlite(db) => db.find_active_google_user(google_sub),
             Self::Postgres(db) => db.find_active_google_user(google_sub).await,
         }
     }
 
     async fn session_state(&self, token: &str) -> Result<SessionState, String> {
         match self {
-            Self::Sqlite(db) => db
-                .session_state(token)
-                .map(|state| match state {
-                    Some(true) => SessionState::Revoked,
-                    Some(false) => SessionState::Active,
-                    None => SessionState::MissingOrExpired,
-                }),
             Self::Postgres(db) => db.session_state(token).await.map(|state| match state {
                 Some(true) => SessionState::Revoked,
                 Some(false) => SessionState::Active,
@@ -160,10 +143,6 @@ impl AuthRepository {
 
     async fn revoke_session(&self, token: &str) -> Result<u64, String> {
         match self {
-            Self::Sqlite(db) => {
-                db.revoke_session(token);
-                Ok(1)
-            }
             Self::Postgres(db) => db.revoke_session(token).await,
         }
     }
@@ -173,7 +152,6 @@ impl AuthRepository {
         token: &str,
     ) -> Result<Option<(String, Option<String>, Option<bool>)>, String> {
         match self {
-            Self::Sqlite(db) => db.session_principal(token),
             Self::Postgres(db) => db.session_principal(token).await,
         }
     }
@@ -185,35 +163,30 @@ impl AuthRepository {
         expires_at: i64,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.create_session(token, username, expires_at),
             Self::Postgres(db) => db.create_session(token, username, expires_at).await,
         }
     }
 
     pub(crate) async fn purge_expired_sessions(&self) -> Result<u64, String> {
         match self {
-            Self::Sqlite(db) => db.purge_expired_sessions().map(|count| count as u64),
             Self::Postgres(db) => db.purge_expired_sessions().await,
         }
     }
 
     pub(crate) async fn list_users(&self) -> Result<Vec<UserRecord>, String> {
         match self {
-            Self::Sqlite(db) => db.list_users(),
             Self::Postgres(db) => db.list_users().await,
         }
     }
 
     pub(crate) async fn get_user(&self, id: &str) -> Result<Option<UserRecord>, String> {
         match self {
-            Self::Sqlite(db) => db.get_user(id),
             Self::Postgres(db) => db.get_user(id).await,
         }
     }
 
     pub(crate) async fn count_active_admins(&self) -> Result<i64, String> {
         match self {
-            Self::Sqlite(db) => db.count_active_admins(),
             Self::Postgres(db) => db.count_active_admins().await,
         }
     }
@@ -229,15 +202,6 @@ impl AuthRepository {
         occurred_at: &str,
     ) -> Result<i64, String> {
         match self {
-            Self::Sqlite(db) => db.record_audit_event(
-                Some(actor),
-                Some(role),
-                event_type,
-                Some(target),
-                outcome,
-                Some(detail),
-                occurred_at,
-            ),
             Self::Postgres(db) => db
                 .record_audit_event(
                     Some(actor),
@@ -263,7 +227,6 @@ impl AuthRepository {
         now: &str,
     ) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.create_user(id, username, display_name, role, password_hash, active, now),
             Self::Postgres(db) => db.create_user(id, username, display_name, role, password_hash, active, now).await,
         }
     }
@@ -277,7 +240,6 @@ impl AuthRepository {
         now: &str,
     ) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.create_initial_admin(id, username, display_name, password_hash, now),
             Self::Postgres(db) => db
                 .create_initial_admin(id, username, display_name, password_hash, now)
                 .await,
@@ -295,14 +257,12 @@ impl AuthRepository {
         now: &str,
     ) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.update_user(id, username, display_name, role, password_hash, active, now),
             Self::Postgres(db) => db.update_user(id, username, display_name, role, password_hash, active, now).await,
         }
     }
 
     pub(crate) async fn delete_user_record(&self, id: &str) -> Result<bool, String> {
         match self {
-            Self::Sqlite(db) => db.delete_user(id),
             Self::Postgres(db) => db.delete_user_record(id).await,
         }
     }

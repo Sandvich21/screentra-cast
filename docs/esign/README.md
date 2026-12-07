@@ -208,7 +208,7 @@ Kiosk routes (`/api/esign/kiosk/...`) authenticate with the `X-Esign-Kiosk` key 
 
 Tables: `esign_templates`, `esign_template_versions`, `esign_signers`, `esign_kiosks`, `esign_sessions`,
 `esign_documents`, `esign_revisions`, `esign_keys`, `esign_audit`, `esign_drafts`, `esign_layout_entries`.
-The Postgres migrations are `migrations/postgres/0010_esign.sql` and `0011_esign_drafts.sql`; SQLite uses the same SQL with INTEGER.
+The PostgreSQL migrations are `migrations/postgres/0010_esign.sql` through `0013_esign_phase2.sql` (PostgreSQL is the only supported database).
 The add-on doesn't touch the other tables.
 
 ## Libraries and licenses
@@ -232,7 +232,7 @@ The PDF writer, the expression evaluator and the signature pad were written for 
 ## Tests
 
 * Rust (`src/esign/tests.rs`, 24 tests) covers the evaluator, both templates, rule checks, link validation, PDF structure and determinism, the seal, the key file, the signature, PIN and card rules, and append-only code.
-  It also covers full HTTP flows on SQLite: kiosk sign, wrong totals refused, verify and tamper, correction, lockout, idle timeout, revoked kiosk, CSV safety, console signing, and template versions.
+  It also covers full HTTP flows on PostgreSQL (run with `tools/test-postgres.sh`): kiosk sign, wrong totals refused, verify and tamper, correction, lockout, idle timeout, revoked kiosk, CSV safety, console signing, and template versions.
   The middleware test `esign_routes_are_admin_only_except_the_kiosk` is also new.
 * Add-on, builder and layout tests: gating (routes 404 when off, data kept, manifest page allowlist), builder rules, duplicate/versions/archive/preview, weekly drafts from layout rows with replay idempotency and kiosk signing (including a stale draft version), anonymous no-signature entries sealed once, kiosk identity, groups, finalize/discard, and publish-time mapping checks.
 * Phase 2 (`src/esign/tests_p2.rs`, `src/oidc.rs`): roles and merging, countersign order, portal isolation and CSRF, Google identity matching, SMTP settings and a test send to a local sink, single-use emailed links, and outsider entries that count only after confirmation.
