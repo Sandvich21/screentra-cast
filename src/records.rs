@@ -42,9 +42,6 @@ pub struct ClientRegistration {
     pub client_auth_token_hash: Option<String>,
 }
 
-/// `display_key`, `gpu`, `gpu_driver` and `drm_device` are sent by players but not yet
-/// written by the PostgreSQL `register_client` (only the removed SQLite code stored them).
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ClientDisplayRegistration {
     pub display_index: i64,

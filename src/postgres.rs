@@ -3067,7 +3067,7 @@ impl PostgresStore {
             let display_index = display.display_index as i32;
             let width = display.width.map(|value| value as i32);
             let height = display.height.map(|value| value as i32);
-            let display_params: [&(dyn ToSql + Sync); 10] = [
+            let display_params: [&(dyn ToSql + Sync); 14] = [
                 &client.id,
                 &display_index,
                 &display.connector,
@@ -3078,10 +3078,14 @@ impl PostgresStore {
                 &enabled,
                 &client.last_seen,
                 &display.last_error,
+                &display.display_key,
+                &display.gpu,
+                &display.gpu_driver,
+                &display.drm_device,
             ];
             transaction
                 .execute(
-                    "INSERT INTO client_displays (client_id, display_index, connector, label, width, height, refresh_rate, enabled, last_seen, last_error) VALUES ($1,$2,$3,$4,$5,$6,$7,COALESCE($8,true),$9,$10) ON CONFLICT (client_id, display_index) DO UPDATE SET connector=EXCLUDED.connector, label=EXCLUDED.label, width=COALESCE(EXCLUDED.width,client_displays.width), height=COALESCE(EXCLUDED.height,client_displays.height), refresh_rate=COALESCE(EXCLUDED.refresh_rate,client_displays.refresh_rate), enabled=COALESCE(EXCLUDED.enabled,client_displays.enabled), last_seen=EXCLUDED.last_seen, last_error=EXCLUDED.last_error",
+                    "INSERT INTO client_displays (client_id, display_index, connector, label, width, height, refresh_rate, enabled, last_seen, last_error, display_key, gpu, gpu_driver, drm_device) VALUES ($1,$2,$3,$4,$5,$6,$7,COALESCE($8,true),$9,$10,$11::text,$12::text,$13::text,$14::text) ON CONFLICT (client_id, display_index) DO UPDATE SET connector=EXCLUDED.connector, label=EXCLUDED.label, width=COALESCE(EXCLUDED.width,client_displays.width), height=COALESCE(EXCLUDED.height,client_displays.height), refresh_rate=COALESCE(EXCLUDED.refresh_rate,client_displays.refresh_rate), enabled=COALESCE(EXCLUDED.enabled,client_displays.enabled), last_seen=EXCLUDED.last_seen, last_error=EXCLUDED.last_error, display_key=COALESCE(EXCLUDED.display_key,client_displays.display_key), gpu=COALESCE(EXCLUDED.gpu,client_displays.gpu), gpu_driver=COALESCE(EXCLUDED.gpu_driver,client_displays.gpu_driver), drm_device=COALESCE(EXCLUDED.drm_device,client_displays.drm_device)",
                     &display_params,
                 )
                 .await

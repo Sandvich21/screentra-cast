@@ -733,3 +733,36 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             .expect("list interactive submissions");
         assert_eq!(rows.len(), 10_000);
     }
+
+    #[tokio::test]
+    async fn register_client_persists_display_identity_and_keeps_it_when_omitted() {
+        let db = crate::test_db::store().await;
+        let client = ClientRegistration {
+            id: "gpu-client".into(), name: "GPU client".into(), address: "127.0.0.1".into(), role: "player".into(),
+            version: None, uptime_seconds: None, cpu_usage: None, cpu_temp: None, memory_used: None, memory_total: None,
+            disk_used: None, disk_total: None, active_layout_id: None, last_seen: "2026-12-07T00:00:00Z".into(),
+            last_command_result: None, last_command_at: None, installer_detected_max_displays: None,
+            touch_binding: None, theme: None, max_displays: None, client_auth_token_hash: None,
+        };
+        let mut display = ClientDisplayRegistration {
+            display_index: 0, connector: Some("HDMI-A-1".into()), label: Some("Lobby".into()), width: Some(1920),
+            height: Some(1080), refresh_rate: Some(60.0), enabled: Some(true), last_error: None,
+            display_key: Some("edid:abc123".into()), gpu: Some("Intel UHD 630".into()),
+            gpu_driver: Some("i915".into()), drm_device: Some("/dev/dri/card0".into()),
+        };
+        db.register_client(&client, std::slice::from_ref(&display)).await.expect("first registration");
+        let (_, _, displays) = db.list_client_displays("gpu-client").await.expect("list displays");
+        assert_eq!(displays[0].display_key.as_deref(), Some("edid:abc123"));
+        assert_eq!(displays[0].gpu.as_deref(), Some("Intel UHD 630"));
+        assert_eq!(displays[0].gpu_driver.as_deref(), Some("i915"));
+        assert_eq!(displays[0].drm_device.as_deref(), Some("/dev/dri/card0"));
+        // An older player that does not send the identity fields must not erase them.
+        display.display_key = None;
+        display.gpu = None;
+        display.gpu_driver = None;
+        display.drm_device = None;
+        db.register_client(&client, std::slice::from_ref(&display)).await.expect("second registration");
+        let (_, _, displays) = db.list_client_displays("gpu-client").await.expect("list displays");
+        assert_eq!(displays[0].display_key.as_deref(), Some("edid:abc123"));
+        assert_eq!(displays[0].drm_device.as_deref(), Some("/dev/dri/card0"));
+    }
