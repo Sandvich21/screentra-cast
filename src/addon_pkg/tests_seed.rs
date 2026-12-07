@@ -156,3 +156,55 @@ fn seeding_refuses_a_package_signed_by_the_migrated_legacy_key() {
     assert_eq!(report.skipped[0].1, "tier_not_allowed");
     assert!(store.list().unwrap().is_empty());
 }
+
+#[test]
+fn seeding_replaces_an_installed_copy_whose_compat_window_no_longer_covers_the_server() {
+    // .25 had weather/traffic/camera installed with max_server_version 0.1.14 (exclusive). The 0.1.16 seed shipped
+    // the same version numbers with a wider window, so seeding skipped them ("already installed at the same or a newer
+    // version") and the stale copies stayed. A newer seed version must replace them, keep them enabled, and keep
+    // the admin's grant source.
+    let (key, trust, store, dir) = seed_setup();
+    let path = dir.join("screentra.weather.scpkg");
+    let mut old = template("screentra.weather", "0.1.14");
+    old.compat.min_server_version = Some("0.1.12".into());
+    old.compat.max_server_version = Some("0.1.14".into());
+    std::fs::write(&path, archive_with(old, &files(), &key)).unwrap();
+    let first = seed(&store, &trust, &config(true, &dir), "0.1.13", now());
+    assert_eq!(first.installed.len(), 1, "{:?}", first.skipped);
+
+    // Same version, wider window: skipped (this is the bug the version bump fixes).
+    let mut same = template("screentra.weather", "0.1.14");
+    same.compat.min_server_version = Some("0.1.12".into());
+    same.compat.max_server_version = Some("0.1.18".into());
+    std::fs::write(&path, archive_with(same, &files(), &key)).unwrap();
+    let skipped = seed(&store, &trust, &config(true, &dir), "0.1.17", now());
+    assert!(skipped.installed.is_empty());
+    assert_eq!(store.state("screentra.weather").unwrap().unwrap().current, "0.1.14");
+
+    // Bumped version: replaces the stale copy on the newer server.
+    let mut new = template("screentra.weather", "0.1.17");
+    new.compat.min_server_version = Some("0.1.12".into());
+    new.compat.max_server_version = Some("0.1.18".into());
+    std::fs::write(&path, archive_with(new, &files(), &key)).unwrap();
+    let report = seed(&store, &trust, &config(true, &dir), "0.1.17", now());
+    assert_eq!(report.installed, ["screentra.weather.scpkg"], "{:?}", report.skipped);
+    let state = store.state("screentra.weather").unwrap().unwrap();
+    assert_eq!(state.current, "0.1.17");
+    assert!(state.enabled && state.is_active());
+    assert_eq!(state.current_record().unwrap().grant.as_ref().unwrap().source, "seed");
+}
+
+#[test]
+fn bundled_first_party_seed_versions_are_at_least_the_server_version() {
+    // Seeding only replaces an installed copy with a strictly newer version, so each release that changes a seed
+    // package (compat window included) must bump it. Keep the bundled versions in step with the core.
+    use super::semver::Version;
+    let server = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in ["screentra-weather", "screentra-traffic", "screentra-camera"] {
+        let path = root.join(format!("addon-packages/{name}/package/manifest.json"));
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let version = Version::parse(v["version"].as_str().unwrap()).unwrap();
+        assert!(version >= server, "{name} version {version:?} is older than server {server:?}; bump it with the release");
+    }
+}

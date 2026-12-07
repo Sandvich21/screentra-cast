@@ -2,14 +2,14 @@
   "schema_version": 2,
   "id": "screentra.traffic",
   "name": "Traffic",
-  "version": "0.1.13",
+  "version": "0.1.17",
   "description": "First-party traffic add-on (Phase 4): the 23 public and keyed traffic feeds the core used to fetch, as a sandboxed WASM provider, plus the traffic widget frame and the Google Static Maps snippet. Bundled with and pinned to the core release.",
   "publisher": {
     "name": "Screentra Cast"
   },
   "compat": {
     "min_server_version": "0.1.12",
-    "max_server_version": "0.1.17",
+    "max_server_version": "0.1.18",
     "host_api": "1"
   },
   "components": [
