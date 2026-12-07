@@ -698,12 +698,28 @@ async fn role_recipients(repo: &ClientRepository, def: &Definition, role: &str) 
 }
 
 /// Email signing links for `role` on `doc`. Returns the addresses written to.
+/// May a signing link for `role` go to this address? A step limited to a
+/// fixed email, groups or people only goes to someone it allows; an open
+/// step ("anyone") may go to anyone the admin names, outsiders included.
+async fn may_receive(repo: &ClientRepository, def: &Definition, role: &str, email: &str) -> Result<bool, OpError> {
+    let fixed = def.role_email(role);
+    if fixed.is_none() && def.role_people(role).is_empty() && def.role_groups(role).is_empty() { return Ok(true); }
+    if fixed.as_deref().map(|f| f.eq_ignore_ascii_case(email)).unwrap_or(false) { return Ok(true); }
+    let rows = q(repo, &format!("SELECT {SIGNER_COLS} FROM esign_signers WHERE LOWER(email) = ?1 AND active = 1 AND (kind IS NULL OR kind <> 'external')"), &[DVal::t(email.to_ascii_lowercase())]).await?;
+    Ok(rows.iter().map(|r| signer_from(r)).any(|s| s.may_sign_role(def, role)))
+}
+
 pub async fn notify_role(repo: &ClientRepository, doc: &str, role: &str, to: Option<&str>, by: &str, headers: Option<&HeaderMap>) -> Result<Vec<String>, Response> {
     let s = portal_settings(repo).await.map_err(|e| e.into_response())?;
     if to.is_none() && !s.notify_next { return Ok(vec![]); }
     let d = one_document(repo, doc).await.map_err(|e| e.into_response())?.ok_or_else(|| deny(StatusCode::NOT_FOUND, "Document not found"))?;
     if d["next_role"].as_str() != Some(role) { return Err(deny(StatusCode::CONFLICT, "The document is not waiting for that role")); }
     let def = document_definition(repo, &d).await.map_err(|e| e.into_response())?.ok_or_else(|| deny(StatusCode::NOT_FOUND, "Form not found"))?;
+    if let Some(e) = to {
+        if !may_receive(repo, &def, role, e).await.map_err(|e| e.into_response())? {
+            return Err(deny(StatusCode::FORBIDDEN, &format!("{e} is not allowed to sign as {}. Add them to this step in the form, or leave the address blank.", def.role_label(role))));
+        }
+    }
     let recipients = match to { Some(e) => vec![e.to_string()], None => role_recipients(repo, &def, role).await.map_err(|e| e.into_response())? };
     if recipients.is_empty() {
         audit(repo, by, "link_not_sent", Some(doc), None, None, None, json!({"role": role, "reason": "nobody to email for this role"})).await;

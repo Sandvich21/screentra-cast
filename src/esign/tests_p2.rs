@@ -233,6 +233,8 @@ async fn emailed_link_lets_the_next_role_sign_once() {
     assert_eq!(s1.status, StatusCode::OK, "{:?}", s1.body);
     let doc = s1.body["document_id"].as_str().unwrap().to_string();
     let body = wait_for_mail(&sink, "buyer@supplier.example", 1).await;
+    let stranger = send(&repo, "POST", &format!("/api/esign/documents/{doc}/send-link"), Some(json!({"email": "someone@else.example"})), &[]).await;
+    assert_eq!(stranger.status, StatusCode::FORBIDDEN, "a step with a fixed address only goes there");
     assert!(body.contains("as Buyer") && body.contains("https://signage.example.test/esign/#link="), "{body}");
     let token = token_in(&body);
     let stored = q(&repo, "SELECT token_hash FROM esign_links", &[]).await.unwrap();
