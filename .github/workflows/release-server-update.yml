@@ -8,7 +8,11 @@ permissions:
   contents: write
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   server-update:
+    needs: ci
     runs-on: ubuntu-latest
     steps:
       - name: Check out the published release
@@ -53,7 +57,7 @@ jobs:
         env:
           SIGNAGE_GIT_COMMIT: ${{ github.sha }}
           SIGNAGE_BUILD_TIME: ${{ github.event.release.published_at }}
-        run: cargo build --release
+        run: cargo build --release --locked
 
       - name: Build add-on helpers
         run: |
@@ -115,7 +119,7 @@ jobs:
           SIGNAGE_GIT_COMMIT: ${{ github.sha }}
           SIGNAGE_BUILD_TIME: ${{ github.event.release.published_at }}
         run: |
-          cargo run --release -- --build-update-bundle "$RUNNER_TEMP/screentra-cast-server-update.tar.gz" > "$RUNNER_TEMP/update-manifest.json"
+          cargo run --release --locked -- --build-update-bundle "$RUNNER_TEMP/screentra-cast-server-update.tar.gz" > "$RUNNER_TEMP/update-manifest.json"
           test -s "$RUNNER_TEMP/screentra-cast-server-update.tar.gz"
           tar -tzf "$RUNNER_TEMP/screentra-cast-server-update.tar.gz" | grep -E '/(manifest.json|manifest.sig|signage|static/index.html)$'
           tar -tzf "$RUNNER_TEMP/screentra-cast-server-update.tar.gz" | grep -q '/static/install/screentra-cast-signage-ca.crt' && {

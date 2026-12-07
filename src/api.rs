@@ -3,9 +3,9 @@ use crate::addons::{AddonError, AddonManifest, AddonRecord, AddonWidgetRegistrat
 use crate::records::{ClientDisplayRegistration, ClientRegistration};
 use crate::display::detect_displays;
 use crate::models::{
-    AddLayoutSetEntry, CreateLayoutSet, CreateLayoutSetItem, DisplayAssignment, DisplayInfo, DisplayMode, DisplayState,
+    CreateLayoutSet, CreateLayoutSetItem, DisplayAssignment, DisplayInfo, DisplayMode, DisplayState,
     Layout, LayoutFolder, LayoutSetEntry, LayoutSetSummary, LayoutSetWithItems, SystemStatus, TemplateMeta,
-    UpdateLayoutSet, UpdateLayoutSetEntry, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType,
+    UpdateLayoutSet, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType,
 };
 use crate::schedule::ScheduleEntry;
 use crate::system::get_system_status;
@@ -19,7 +19,7 @@ use axum::{
 };
 use chrono::Utc;
 use futures_util::StreamExt;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use std::collections::HashMap;
@@ -171,16 +171,18 @@ impl FromRef<RuntimeState> for backup_api::BackupMetadataRepository {
     }
 }
 
-type RegisteredClientRow = (
-    String, String, String, String, Option<String>, Option<i64>, Option<f32>, Option<i64>, Option<i64>,
-    Option<i64>, Option<i64>, Option<String>, Option<String>, String, i64, Option<String>, Option<String>,
-    Option<i64>, Option<i64>, Option<String>, Option<String>, i64,
-);
+type RegisteredClientRow = crate::postgres::RegisteredClientTuple;
 
 impl ClientRepository {
     async fn list_registered_clients(&self) -> Result<Vec<RegisteredClientRow>, String> {
         match self {
             Self::Postgres(db) => db.list_registered_clients().await,
+        }
+    }
+
+    async fn get_registered_client(&self, id: &str) -> Result<Option<RegisteredClientRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_registered_client(id).await,
         }
     }
 
@@ -577,15 +579,6 @@ impl ClientRepository {
         }
     }
 
-    async fn list_widget_preset_assets(
-        &self,
-        preset_id: &str,
-    ) -> Result<Vec<WidgetPresetAsset>, String> {
-        match self {
-            Self::Postgres(db) => db.list_widget_preset_assets(preset_id).await,
-        }
-    }
-
     async fn upsert_widget_preset_asset(&self, asset: &WidgetPresetAsset) -> Result<(), String> {
         match self {
             Self::Postgres(db) => db.upsert_widget_preset_asset(asset).await,
@@ -804,12 +797,6 @@ impl ClientRepository {
             }
         }
 
-        async fn set_client_display_blacklist(&self, client_id: &str, keys: &[String]) -> Result<bool, String> {
-            match self {
-                Self::Postgres(db) => db.set_client_display_blacklist(client_id, keys).await,
-            }
-        }
-
     async fn list_client_displays(
         &self,
         client_id: &str,
@@ -867,32 +854,6 @@ impl ClientRepository {
     async fn delete_layout_set(&self, id: &str) -> Result<(), String> {
         match self {
             Self::Postgres(db) => db.delete_layout_set(id).await,
-        }
-    }
-
-    async fn add_layout_set_entry(
-        &self,
-        layout_set_id: &str,
-        entry: &AddLayoutSetEntry,
-    ) -> Result<(), String> {
-        match self {
-            Self::Postgres(db) => db.add_layout_set_entry(layout_set_id, entry).await,
-        }
-    }
-
-    async fn update_layout_set_entry(
-        &self,
-        entry_id: &str,
-        update: &UpdateLayoutSetEntry,
-    ) -> Result<(), String> {
-        match self {
-            Self::Postgres(db) => db.update_layout_set_entry(entry_id, update).await,
-        }
-    }
-
-    async fn delete_layout_set_entry(&self, entry_id: &str) -> Result<(), String> {
-        match self {
-            Self::Postgres(db) => db.delete_layout_set_entry(entry_id).await,
         }
     }
 
@@ -3145,7 +3106,8 @@ pub(crate) fn disallowed_proxy_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-fn validate_proxy_url(url: &str) -> Result<(String, u16, std::net::IpAddr), String> {
+/// Syntax and host-name checks for an ICS proxy URL. Returns the lower-cased host and port.
+fn parse_proxy_target(url: &str) -> Result<(String, u16), String> {
     if url.len() > 2048 || url.chars().any(|character| character.is_control()) {
         return Err("Invalid url".to_string());
     }
@@ -3169,22 +3131,39 @@ fn validate_proxy_url(url: &str) -> Result<(String, u16, std::net::IpAddr), Stri
         return Err("Disallowed url host".to_string());
     }
     let port = parsed.port_or_known_default().unwrap_or(443);
-    let addrs: Vec<std::net::IpAddr> =
-        std::net::ToSocketAddrs::to_socket_addrs(&(host_lower.as_str(), port))
-            .map_err(|e| format!("dns resolve failed: {}", e))?
-            .map(|sa| sa.ip())
-            .collect();
+    Ok((host_lower, port))
+}
+
+/// Reject the target when any resolved address is private, loopback or otherwise internal, and
+/// pin the request to the first address (prevents DNS rebinding between validation and fetch).
+fn pin_proxy_target(
+    host: String,
+    port: u16,
+    addrs: &[std::net::IpAddr],
+) -> Result<(String, u16, std::net::IpAddr), String> {
     if addrs.is_empty() {
         return Err("dns resolve returned no addresses".to_string());
     }
-    for ip in &addrs {
+    for ip in addrs {
         if disallowed_proxy_ip(*ip) {
             return Err("Disallowed url host".to_string());
         }
     }
-    // Pin the request to the address validated above. This prevents a DNS
-    // rebinding between validation and reqwest's later resolver lookup.
-    Ok((host_lower, port, addrs[0]))
+    Ok((host, port, addrs[0]))
+}
+
+/// Validate an ICS proxy URL, resolving its host with the async resolver (no blocking DNS
+/// lookup on a runtime worker thread).
+async fn validate_proxy_url(url: &str) -> Result<(String, u16, std::net::IpAddr), String> {
+    let (host, port) = parse_proxy_target(url)?;
+    // IPv6 literals arrive bracketed from host_str(); lookup_host wants them bare.
+    let lookup_host_name = host.trim_start_matches('[').trim_end_matches(']').to_string();
+    let addrs: Vec<std::net::IpAddr> = tokio::net::lookup_host((lookup_host_name.as_str(), port))
+        .await
+        .map_err(|e| format!("dns resolve failed: {}", e))?
+        .map(|sa| sa.ip())
+        .collect();
+    pin_proxy_target(host, port, &addrs)
 }
 
 
@@ -3213,7 +3192,7 @@ async fn ics_proxy(
     let url = calendar_source_url(&layout, &params.widget_id)
         .ok_or((StatusCode::NOT_FOUND, "Calendar source not found".to_string()))?;
 
-    let (resolved_host, resolved_port, resolved_ip) = validate_proxy_url(&url).map_err(|reason| {
+    let (resolved_host, resolved_port, resolved_ip) = validate_proxy_url(&url).await.map_err(|reason| {
         log::warn!("proxy URL rejected: {reason}");
         let status =
             if reason.starts_with("dns resolve") || reason == "dns resolve returned no addresses" {
@@ -4650,70 +4629,6 @@ async fn delete_layout_set(
     }
 }
 
-async fn add_layout_set_entry(
-    State(repository): State<ClientRepository>,
-    Path(layout_set_id): Path<String>,
-    Json(payload): Json<AddLayoutSetEntry>,
-) -> Result<Json<LayoutSetWithItems>, StatusCode> {
-    validate_layout_set_id(&layout_set_id)?;
-    if payload.layout_id.trim().is_empty() || payload.layout_id.len() > 128 {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if payload.interval_secs.is_some_and(|seconds| seconds == 0 || seconds > 86_400) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    repository
-        .add_layout_set_entry(&layout_set_id, &payload)
-        .await
-        .map_err(|e| {
-            eprintln!("add_layout_set_entry error: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    match repository.get_layout_set(&layout_set_id).await {
-        Ok(Some(s)) => Ok(Json(s)),
-        Ok(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-        Err(e) => {
-            eprintln!("get_layout_set error: {e}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
-}
-
-async fn update_layout_set_entry(
-    State(repository): State<ClientRepository>,
-    Path((layout_set_id, entry_id)): Path<(String, String)>,
-    Json(payload): Json<UpdateLayoutSetEntry>,
-) -> StatusCode {
-    if validate_layout_set_id(&layout_set_id).is_err()
-        || validate_layout_set_id(&entry_id).is_err()
-    {
-        return StatusCode::BAD_REQUEST;
-    }
-    match repository.update_layout_set_entry(&entry_id, &payload).await {
-        Ok(()) => StatusCode::NO_CONTENT,
-        Err(e) => {
-            eprintln!("update_layout_set_entry error: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-    }
-}
-
-async fn delete_layout_set_entry(
-    State(repository): State<ClientRepository>,
-    Path((layout_set_id, entry_id)): Path<(String, String)>,
-) -> StatusCode {
-    if validate_layout_set_id(&layout_set_id).is_err()
-        || validate_layout_set_id(&entry_id).is_err()
-    {
-        return StatusCode::BAD_REQUEST;
-    }
-    if repository.delete_layout_set_entry(&entry_id).await.is_ok() {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
-    }
-}
-
 async fn replace_layout_set_entries(
     State(repository): State<ClientRepository>,
     Path(layout_set_id): Path<String>,
@@ -5425,29 +5340,6 @@ fn read_bounded_file(path: &StdPath, maximum_bytes: usize) -> Result<Vec<u8>, St
     Ok(bytes)
 }
 
-async fn read_response_json_limited<T: DeserializeOwned>(
-    response: reqwest::Response,
-    maximum_bytes: usize,
-    label: &str,
-) -> Result<T, String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > maximum_bytes as u64)
-    {
-        return Err(format!("{label} exceeds response size limit"));
-    }
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("{label}: {error}"))?;
-        if bytes.len().saturating_add(chunk.len()) > maximum_bytes {
-            return Err(format!("{label} exceeds response size limit"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).map_err(|error| format!("{label}: {error}"))
-}
-
 async fn read_bounded_async_file(path: &StdPath, maximum_bytes: u64) -> Result<Vec<u8>, String> {
     let metadata = tokio::fs::symlink_metadata(path)
         .await
@@ -5921,19 +5813,19 @@ async fn reset_default_widget_presets(
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     // Read the default templates from the static file
     let path = std::path::Path::new("static/default-templates.json");
-    let raw = String::from_utf8(read_bounded_file(path, 1024 * 1024).map_err(|e| {
+    let raw = String::from_utf8(read_bounded_file(path, 1024 * 1024).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Unable to read default templates".to_string(),
         )
     })?)
-    .map_err(|e| {
+    .map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Unable to read default templates".to_string(),
         )
     })?;
-    let arr: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(|e| {
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Unable to parse default templates".to_string(),
@@ -7356,6 +7248,7 @@ fn validate_client_command_for_client(
     validate_client_service_payload(action, payload)
 }
 
+#[cfg(test)]
 fn validate_client_command(
     action: &str,
     payload: Option<&serde_json::Value>,
@@ -9352,13 +9245,13 @@ async fn register_client(
         }
     }
 
-    let rows = repository
-        .list_registered_clients()
+    let row = repository
+        .get_registered_client(&id)
         .await
         .map_err(|_| internal_server_error())?;
-    load_registered_clients_from_rows(rows)
+    load_registered_clients_from_rows(row.into_iter().collect())
         .into_iter()
-        .find(|c| c.id == id)
+        .next()
         .map(AxumJson)
         .ok_or((
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -9871,8 +9764,6 @@ mod tests {
         let update_span = &source[update_start..update_start + update_end_offset];
         assert!(!update_span.contains(".unwrap()"), "update_scene reload must handle missing rows");
     }
-
-    use super::*;
 
     #[test]
     fn player_log_messages_are_bounded_by_bytes() {
@@ -10942,7 +10833,29 @@ mod tests {
     }
 }
 
+#[cfg(test)]
+/// Offline stand-in for the resolver: IP literals resolve to themselves and names to a public
+/// documentation-range address, so these tests do not depend on live DNS.
+fn validate_offline(url: &str) -> Result<(String, u16, std::net::IpAddr), String> {
+    let (host, port) = parse_proxy_target(url)?;
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let ip = bare
+        .parse::<std::net::IpAddr>()
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 215, 14)));
+    pin_proxy_target(host, port, &[ip])
+}
+
 #[test]
+fn pin_proxy_target_rejects_names_that_resolve_to_private_addresses() {
+    let private = std::net::IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 5));
+    let public = std::net::IpAddr::V4(std::net::Ipv4Addr::new(93, 184, 215, 14));
+    assert!(pin_proxy_target("cal.example".into(), 443, &[public, private]).is_err());
+    assert!(pin_proxy_target("cal.example".into(), 443, &[]).is_err());
+    assert_eq!(pin_proxy_target("cal.example".into(), 443, &[public]).unwrap().2, public);
+}
+
+#[test
+]
 fn validate_proxy_url_rejects_disallowed_schemes() {
     for bad in [
         "file:///etc/passwd",
@@ -10951,7 +10864,7 @@ fn validate_proxy_url_rejects_disallowed_schemes() {
         "javascript:alert(1)",
         "https://user:password@example.com/cal.ics",
     ] {
-        assert!(validate_proxy_url(bad).is_err(), "should reject {:?}", bad);
+        assert!(validate_offline(bad).is_err(), "should reject {:?}", bad);
     }
 }
 
@@ -10963,7 +10876,7 @@ fn validate_proxy_url_rejects_localhost_aliases() {
         "http://x.localhost/cal.ics",
         "http://printer.local/cal.ics",
     ] {
-        let r = validate_proxy_url(bad);
+        let r = validate_offline(bad);
         assert!(r.is_err(), "should reject {:?}, got {:?}", bad, r);
     }
 }
@@ -10976,7 +10889,7 @@ fn validate_proxy_url_rejects_loopback_ip_literals() {
         "http://[::1]/cal.ics",
         "http://[::]/cal.ics",
     ] {
-        let r = validate_proxy_url(bad);
+        let r = validate_offline(bad);
         assert!(r.is_err(), "should reject {:?}, got {:?}", bad, r);
     }
 }
@@ -10992,7 +10905,7 @@ fn validate_proxy_url_rejects_private_ip_literals() {
         "http://[fd00::1]/cal.ics",
         "http://[fe80::1]/cal.ics",
     ] {
-        let r = validate_proxy_url(bad);
+        let r = validate_offline(bad);
         assert!(r.is_err(), "should reject {:?}, got {:?}", bad, r);
     }
 }
@@ -11000,20 +10913,20 @@ fn validate_proxy_url_rejects_private_ip_literals() {
 #[test]
 fn validate_proxy_url_rejects_malformed() {
     for bad in ["", "not a url", "http://"] {
-        assert!(validate_proxy_url(bad).is_err(), "should reject {:?}", bad);
+        assert!(validate_offline(bad).is_err(), "should reject {:?}", bad);
     }
 }
 
 #[test]
 fn validate_proxy_url_rejects_oversized_and_control_input() {
-    assert!(validate_proxy_url(&format!("https://example.com/{}", "x".repeat(2048))).is_err());
-    assert!(validate_proxy_url("https://example.com/cal.ics\n").is_err());
+    assert!(validate_offline(&format!("https://example.com/{}", "x".repeat(2048))).is_err());
+    assert!(validate_offline("https://example.com/cal.ics\n").is_err());
 }
 #[test]
 fn validate_proxy_url_accepts_public_http_https() {
-    // These must not resolve to private/loopback ranges. Use example.com.
+    // Hermetic: the offline resolver maps names to a public address.
     for ok in ["https://example.com/cal.ics", "http://example.com/cal.ics"] {
-        let r = validate_proxy_url(ok);
+        let r = validate_offline(ok);
         assert!(r.is_ok(), "should accept {:?}, got {:?}", ok, r);
     }
 }
@@ -12130,10 +12043,12 @@ async fn rate_limit_files_layer(
         ("data_submit", crate::rate_limit::POLICY_INTERACTIVE_SUBMIT)
     } else if path == "/api/ics-proxy" {
         ("ics_proxy", crate::rate_limit::POLICY_ICS_PROXY)
+    } else if path == "/api/log" {
+        ("client_log", crate::rate_limit::POLICY_CLIENT_LOG)
     } else {
         return next.run(req).await;
     };
-    let ip = crate::auth::client_ip(req.headers());
+    let ip = crate::auth::client_ip(req.headers(), crate::auth::peer_addr(req.extensions()));
     match layer_state
         .limiter
         .check(&format!("{}:{}", bucket, ip), policy)
@@ -12192,7 +12107,32 @@ async fn csp_layer(req: axum::extract::Request, next: axum::middleware::Next) ->
         axum::http::header::X_FRAME_OPTIONS,
         axum::http::HeaderValue::from_static("SAMEORIGIN"),
     );
+    // Browsers must not guess a script or HTML type for uploads or JSON. (frame-src stays https: because the
+    // webpage widget embeds operator-chosen sites; HSTS is not sent because most installs use self-signed
+    // certificates, where it would turn a bypassable certificate warning into a hard lock-out.)
+    resp.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
     resp
+}
+
+#[cfg(test)]
+mod security_header_tests {
+    use axum::{body::Body, http::Request, routing::get, Router};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn every_response_carries_csp_frame_and_nosniff_headers() {
+        let app = Router::new()
+            .route("/x", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(super::csp_layer));
+        let resp = app.oneshot(Request::get("/x").body(Body::empty()).unwrap()).await.unwrap();
+        let h = resp.headers();
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["x-frame-options"], "SAMEORIGIN");
+        assert!(h["content-security-policy"].to_str().unwrap().contains("object-src 'none'"));
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -13381,13 +13321,6 @@ async fn set_virtual_client_layout(
         "client_id": id,
         "assigned_layout_id": req.layout_id,
     })))
-}
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\"", "&quot;")
-        .replace("\'", "&#39;")
 }
 
 

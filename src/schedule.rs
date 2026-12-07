@@ -303,6 +303,18 @@ async fn apply_repository_display_settings_action(
         schedule.brightness,
         schedule.contrast,
     );
+    // The API validates new schedules, but rows written before that validation (or edited in
+    // the database) must not queue a DDC command at an empty or wrong target.
+    if target.is_empty()
+        || schedule.control_method.as_deref() != Some("ddc")
+        || (schedule.brightness.is_none() && schedule.contrast.is_none())
+    {
+        let message = "display_settings schedules require a target client, DDC/CI, and brightness or contrast";
+        let _ = repository
+            .log_schedule_run(&schedule.id, &command, target, false, Some(message), now_rfc)
+            .await;
+        return Ok(());
+    }
     let payload_json = payload.to_string();
     let result = repository
         .queue_client_command(target, &command, Some(&payload_json), now_rfc, Some("scheduler"))
@@ -349,24 +361,34 @@ async fn apply_repository_power_action(
     {
         Ok(()) => {
             let detail = format!("action={command}");
-            let _ = repository.record_audit_event(
-                Some("scheduler"),
-                Some("service"),
-                "client_command_persist",
-                Some(target),
-                "success",
-                Some(&detail),
-                now_rfc,
-            );
-            let _ = repository.record_audit_event(
-                Some("scheduler"),
-                Some("service"),
-                "client_command_create",
-                Some(target),
-                "success",
-                Some(&detail),
-                now_rfc,
-            );
+            if let Err(error) = repository
+                .record_audit_event(
+                    Some("scheduler"),
+                    Some("service"),
+                    "client_command_persist",
+                    Some(target),
+                    "success",
+                    Some(&detail),
+                    now_rfc,
+                )
+                .await
+            {
+                log::warn!("scheduler: audit event client_command_persist for {target} not recorded: {error}");
+            }
+            if let Err(error) = repository
+                .record_audit_event(
+                    Some("scheduler"),
+                    Some("service"),
+                    "client_command_create",
+                    Some(target),
+                    "success",
+                    Some(&detail),
+                    now_rfc,
+                )
+                .await
+            {
+                log::warn!("scheduler: audit event client_command_create for {target} not recorded: {error}");
+            }
             let message = format!("queued {command} via {method}");
             let _ = repository
                 .log_schedule_run(
@@ -1067,5 +1089,59 @@ mod tests {
         tick(&db, t2).await.expect("tick 2");
         let a2 = db.get_display_assignment("CycleDisplay").await.unwrap();
         assert_eq!(a2.unwrap().layout_id.as_deref(), Some("layout-B"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_power_action_records_both_audit_events() {
+        let db = fresh_db().await;
+        insert_layout(&db, "layout-A").await;
+        db.client_for_tests().await
+            .batch_execute(
+                "INSERT INTO clients (id, name, address, last_seen) VALUES ('power-client', 'Power client', '127.0.0.1', '2026-09-14T00:00:00Z')",
+            )
+            .await
+            .expect("insert client");
+        let mut sched = active_schedule("power", "TestDisplay", "layout-A");
+        sched.action = "power_off".to_string();
+        sched.target_client = Some("power-client".to_string());
+        db.create_schedule(&sched).await.expect("create_schedule");
+        tick(&db, monday_afternoon()).await.expect("tick");
+        let events = db.list_audit_events(50).await.expect("audit events");
+        let kinds: Vec<&str> = events
+            .iter()
+            .filter(|event| event.actor.as_deref() == Some("scheduler"))
+            .map(|event| event.event_type.as_str())
+            .collect();
+        assert!(kinds.contains(&"client_command_persist"), "{kinds:?}");
+        assert!(kinds.contains(&"client_command_create"), "{kinds:?}");
+    }
+
+    #[tokio::test]
+    async fn scheduler_refuses_invalid_display_settings_rows() {
+        let db = fresh_db().await;
+        insert_layout(&db, "layout-A").await;
+        db.client_for_tests().await
+            .batch_execute(
+                "INSERT INTO clients (id, name, address, last_seen) VALUES ('ddc-client', 'DDC client', '127.0.0.1', '2026-09-14T00:00:00Z')",
+            )
+            .await
+            .expect("insert client");
+        let mut sched = active_schedule("ddc-bad", "TestDisplay", "layout-A");
+        sched.action = "display_settings".to_string();
+        sched.target_client = Some("ddc-client".to_string());
+        sched.control_method = Some("cec".to_string());
+        sched.brightness = Some(40);
+        db.create_schedule(&sched).await.expect("create_schedule");
+        tick(&db, monday_afternoon()).await.expect("tick");
+        let runs = db.list_schedule_runs(10).await.expect("runs");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!(!runs[0].success);
+        let queued: i64 = db
+            .client_for_tests().await
+            .query_one("SELECT count(*) FROM client_commands WHERE client_id='ddc-client'", &[])
+            .await
+            .expect("count")
+            .get(0);
+        assert_eq!(queued, 0);
     }
 }

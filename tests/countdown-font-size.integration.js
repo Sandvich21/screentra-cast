@@ -24,8 +24,8 @@ assert.match(editorSource, /this\.editorFontCss\(Math\.max\(8, Math\.min\(160/);
 const context = {
   console,
   URLSearchParams,
-  window: { location: { pathname: '/preview.html', search: '' } },
-  location: { pathname: '/preview.html', search: '' },
+  window: { location: { pathname: '/preview.html', search: '', hash: '' } },
+  location: { pathname: '/preview.html', search: '', hash: '' },
   document: { documentElement: { dataset: {} }, querySelector: () => null, getElementById: () => null },
   ripleyWeatherIconSvg: () => '<svg></svg>',
   ripleyWeatherIconDescription: () => 'sample',

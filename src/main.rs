@@ -26,12 +26,11 @@ mod player_boot;
 mod postgres;
 mod rate_limit;
 mod schedule;
+mod shutdown;
+mod signing_key;
 mod safe_archive;
 mod screenshot;
 mod system;
-mod trusted_service_credentials;
-mod trusted_service_database;
-mod trusted_service_gateway;
 mod version;
 #[cfg(test)]
 mod test_db;
@@ -98,10 +97,10 @@ pub(crate) static PROCESS_ENV_TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()
 #[tokio::main]
 async fn main() {
     crate::version::mark_process_start();
-    // rustls 0.23+ requires a process-level crypto provider. We use ring.
+    // rustls 0.23+ requires a process-level crypto provider. We use aws-lc-rs (ring is deprecated in rustls and has no post-quantum key exchange).
     // Both reqwest (rustls-tls) and our direct axum-server dep share this
     // installation, so we set it once at startup.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     // Lightweight CLI probe used by the Version Manager update importer to
@@ -118,6 +117,20 @@ async fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--rotate-signing-key") {
+        // Run as the service user (it must own the key file), then restart the service.
+        match crate::signing_key::rotate() {
+            Ok(path) => println!(
+                "new token-signing key written to {}; the old key stays valid for SIGNAGE_LEGACY_TOKEN_GRACE_HOURS. Restart the service to use it.",
+                path.display()
+            ),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     if let Some(index) = args.iter().position(|arg| arg == "--build-update-bundle") {
         let destination = args.get(index + 1).cloned().unwrap_or_else(|| {
             eprintln!("--build-update-bundle requires an output path");
@@ -847,6 +860,8 @@ async fn main() {
         eprintln!("FATAL: {error}");
         std::process::exit(2);
     });
+    // From here on SIGTERM/SIGINT drain the listeners instead of killing in-flight requests.
+    shutdown::install_signal_handlers();
     let rustls_config_3005 = rustls_config.clone();
     let router_3005 = router(state_for_3005);
     if !secondary_tls {
@@ -859,7 +874,10 @@ async fn main() {
         };
         tokio::spawn(async move {
             log::info!("Secondary HTTP server starting on :3005");
-            if let Err(error) = axum::serve(listener_3005, router_3005.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
+            if let Err(error) = axum::serve(listener_3005, router_3005.into_make_service_with_connect_info::<std::net::SocketAddr>())
+                .with_graceful_shutdown(shutdown::requested())
+                .await
+            {
                 log::error!("Secondary HTTP server stopped: {error}");
             }
         });
@@ -867,6 +885,7 @@ async fn main() {
         tokio::spawn(async move {
             log::info!("Secondary HTTPS server starting on :3005");
             if let Err(error) = axum_server::bind_rustls(addr_3005, rustls_config_3005)
+                .handle(shutdown::axum_server_handle())
                 .serve(router_3005.into_make_service_with_connect_info::<std::net::SocketAddr>())
                 .await
             {
@@ -888,7 +907,10 @@ async fn main() {
                 return;
             }
         };
-        if let Err(error) = axum::serve(listener, app_router.into_make_service_with_connect_info::<std::net::SocketAddr>()).await {
+        if let Err(error) = axum::serve(listener, app_router.into_make_service_with_connect_info::<std::net::SocketAddr>())
+            .with_graceful_shutdown(shutdown::requested())
+            .await
+        {
             eprintln!("FATAL: HTTP server stopped: {error}");
         }
     } else {
@@ -903,11 +925,17 @@ async fn main() {
             tls_mode
         );
         if let Err(error) = axum_server::bind_rustls(addr, rustls_config)
+            .handle(shutdown::axum_server_handle())
             .serve(app_router.clone().into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await
         {
             eprintln!("FATAL: HTTPS server stopped: {error}");
         }
+    }
+    if shutdown::is_requested() {
+        let code = shutdown::exit_code_requested();
+        log::info!("listeners drained; exiting with status {code}");
+        std::process::exit(code);
     }
 }
 

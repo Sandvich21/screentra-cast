@@ -9,12 +9,17 @@ assert(match, `${file}: PLAYER_HTML not found`);
 const scriptMatch = match[1].match(/<script>([\s\S]*?)<\/script>/);
 assert(scriptMatch, `${file}: cached player script not found`);
 
+// The cached player hides past events, so the event must stay in the future whenever the test runs
+// (a fixed 2026-11-07 date made this test start failing once that day passed).
+const tomorrow = new Date(Date.now() + 24 * 60 * 60 * 1000);
+const pad = (n) => String(n).padStart(2, '0');
+const dtstart = `${tomorrow.getFullYear()}${pad(tomorrow.getMonth() + 1)}${pad(tomorrow.getDate())}T090000`;
 const ics = [
   'BEGIN:VCALENDAR',
   'VERSION:2.0',
   'BEGIN:VEVENT',
   'UID:calendar-test-1',
-  'DTSTART:20261107T090000',
+  `DTSTART:${dtstart}`,
   'SUMMARY:Calendar retry event',
   'LOCATION:Test room',
   'END:VEVENT',

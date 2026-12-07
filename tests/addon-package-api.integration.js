@@ -10,17 +10,20 @@ const source = fs.readFileSync(path.join(__dirname, '..', 'static', 'js', 'api.j
 const calls = [];
 const fakeFetch = async (input, init = {}) => {
   calls.push({ input, method: init.method || 'GET', body: init.body });
-  return { ok: true, json: async () => ({ ok: true }), text: async () => '' };
+  // api.js reads JSON bodies through a bounded stream reader, so answer with a real Response.
+  return new Response(JSON.stringify({ ok: true }), { status: 200, headers: { 'Content-Type': 'application/json' } });
 };
 const window = {
   fetch: fakeFetch,
-  location: { href: 'https://localhost/' },
+  location: { href: 'https://localhost/', origin: 'https://localhost' },
   localStorage: { getItem: () => null },
 };
 const context = {
   window,
   fetch: fakeFetch,
   Headers,
+  Response,
+  TextDecoder,
   URL,
   FormData,
   Blob,

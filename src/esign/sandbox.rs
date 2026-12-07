@@ -63,6 +63,7 @@ async fn resolve(repo: &ClientRepository, p: &TestPayload) -> Result<Resolved, R
     Ok(Resolved { id: t.id, version: t.version, def: t.def })
 }
 
+#[cfg(test)]
 fn counts_sql() -> &'static str {
     "SELECT
         (SELECT COUNT(*) FROM esign_documents),
@@ -79,6 +80,7 @@ fn counts_sql() -> &'static str {
         (SELECT COALESCE(SUM(failed_attempts), 0) FROM esign_signers)"
 }
 
+#[cfg(test)]
 /// Snapshot of every table a real fill would write, used by tests.
 pub async fn record_counts(repo: &ClientRepository) -> Result<Vec<i64>, OpError> {
     let rows = q(repo, counts_sql(), &[]).await?;
@@ -153,7 +155,7 @@ pub(super) async fn sign_handler(State(repo): State<ClientRepository>, Json(p): 
     let prev_roles: Vec<Value> = p.previous.as_ref().and_then(|c| c.get("roles")).and_then(Value::as_array).cloned().unwrap_or_default();
     if def.multi_role() {
         // Must sign in order: every earlier step already signed, this one not yet.
-        for (i, k) in keys.iter().enumerate() {
+        for (i, _) in keys.iter().enumerate() {
             let signed = prev_roles.get(i).and_then(|x| x.get("status")).and_then(Value::as_str) == Some("signed");
             if i < stage && !signed { return deny(StatusCode::CONFLICT, "The earlier signature steps must be signed first"); }
             if i == stage && signed { return deny(StatusCode::CONFLICT, "This step is already signed in this test"); }
@@ -231,7 +233,7 @@ async fn peek_identity(repo: &ClientRepository, code: &str, pin: &str) -> Result
     let signer = rows.first().map(|r| signer_from(r)).filter(|s| s.active && !s.external);
     let generic = "Employee code or PIN is not right";
     let Some(signer) = signer else {
-        let _ = crate::auth::verify_password(pin, dummy_hash());
+        let _ = crate::auth::verify_password_off_thread(pin, dummy_hash()).await;
         return Err(layout::field_errors(generic, vec![layout::fe("$code", "Employee code", generic)]));
     };
     if let Some(until) = signer.locked_until.as_deref().and_then(parse_time) {
@@ -239,7 +241,10 @@ async fn peek_identity(repo: &ClientRepository, code: &str, pin: &str) -> Result
             return Err(deny(StatusCode::TOO_MANY_REQUESTS, "This person is locked out. The test does not change that."));
         }
     }
-    let ok = signer.pin_hash.as_deref().map(|h| crate::auth::verify_password(pin, h)).unwrap_or_else(|| { let _ = crate::auth::verify_password(pin, dummy_hash()); false });
+    let ok = match signer.pin_hash.as_deref() {
+        Some(h) => crate::auth::verify_password_off_thread(pin, h).await,
+        None => { let _ = crate::auth::verify_password_off_thread(pin, dummy_hash()).await; false }
+    };
     if !ok {
         return Err(layout::field_errors(generic, vec![layout::fe("$pin", "PIN", generic)]));
     }

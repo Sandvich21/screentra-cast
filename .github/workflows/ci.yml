@@ -1,0 +1,100 @@
+name: CI
+
+# Runs on every push and pull request, and is called by the nightly and release workflows so nothing is
+# signed or published from a tree whose tests fail.
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust tests (PostgreSQL), clippy, add-on host
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Install PostgreSQL and tools the tests use
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends postgresql postgresql-contrib openssl
+          # tools/test-postgres.sh starts its own throwaway cluster; the packaged one is not needed.
+          sudo systemctl stop postgresql || true
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (locked)
+        run: cargo build --locked --all-targets
+
+      - name: Server tests against a throwaway PostgreSQL
+        run: tools/test-postgres.sh cargo test --locked --bin screentra-cast
+
+      - name: Add-on host tests
+        run: cargo test --locked --manifest-path addon-host/Cargo.toml
+
+      - name: Clippy
+        # Correctness lints fail the build; style lints are reported only.
+        run: cargo clippy --locked --all-targets -- -D clippy::correctness
+
+  audit:
+    name: cargo audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - name: Server dependencies
+        # Fails on vulnerabilities; "unmaintained" notices (chrono, RUSTSEC-2026-0543) are reported only.
+        run: cargo audit
+      - name: Add-on host dependencies
+        run: cargo audit --file addon-host/Cargo.lock
+
+  python:
+    name: Python tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python -m pip install pytest
+      # iso/tests (installer contract) has pre-existing failures and is not gated yet.
+      - run: python -m pytest -q tests
+
+  js:
+    name: JavaScript integration tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run every tests/*.integration.js
+        run: |
+          set -uo pipefail
+          failed=0
+          for t in tests/*.integration.js; do
+            if timeout 120 node "$t" > "$RUNNER_TEMP/out.txt" 2>&1; then
+              echo "PASS $t"
+            else
+              echo "FAIL $t"; cat "$RUNNER_TEMP/out.txt"; failed=$((failed + 1))
+            fi
+          done
+          echo "failed=$failed"
+          test "$failed" -eq 0

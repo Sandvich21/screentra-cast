@@ -4,12 +4,14 @@ const path = require('path');
 const vm = require('vm');
 
 const playerSource = fs.readFileSync(path.join(__dirname, '..', 'static', 'js', 'player.js'), 'utf8');
+const stubFetch = () => Promise.resolve({ ok: false, status: 404, json: async () => ({}) });
 const context = {
   console,
-  fetch: () => Promise.resolve({ ok: false, json: async () => ({}) }),
+  fetch: stubFetch,
   URLSearchParams,
-  window: { location: { pathname: '/preview.html', search: '' } },
-  location: { pathname: '/preview.html', search: '' },
+  Headers,
+  window: { location: { pathname: '/preview.html', search: '', hash: '' }, fetch: stubFetch },
+  location: { pathname: '/preview.html', search: '', hash: '' },
   document: { documentElement: { dataset: {} }, querySelector: () => null, getElementById: () => null },
   ripleyWeatherIconSvg: () => '<svg></svg>',
   ripleyWeatherIconDescription: () => 'sample',

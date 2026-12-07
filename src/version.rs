@@ -26,9 +26,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use uuid::Uuid;
-fn signage_data_dir() -> String {
-    std::env::var("SIGNAGE_DATA_DIR").unwrap_or_else(|_| "/home/board/data".to_string())
-}
 
 fn bounded_command_status(
     mut command: Command,
@@ -195,7 +192,6 @@ fn bounded_command_stdout(
 }
 
 const MAX_UPDATE_MANIFEST_BYTES: usize = 64 * 1024;
-const MAX_LAST_UPDATE_FAILED_BYTES: usize = 64 * 1024;
 
 fn read_bounded_file(path: &Path, maximum: usize) -> Result<Vec<u8>, String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| format!("read metadata: {error}"))?;
@@ -285,6 +281,7 @@ impl SemVer {
         Some(SemVer { major, minor, patch, pre })
     }
 
+    #[cfg(test)]
     pub fn is_prerelease(&self) -> bool {
         !self.pre.is_empty()
     }
@@ -363,33 +360,6 @@ pub struct VersionInfo {
     pub static_dir: String,
     pub backups_dir: String,
     pub uploads_dir: String,
-}
-
-/// Collect version + system info. Called by `GET /api/version`.
-pub fn collect_version_info() -> VersionInfo {
-    let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("unknown"));
-    let install_dir = exe
-        .parent()
-        .map(|p| p.to_string_lossy().to_string())
-        .unwrap_or_else(|| ".".to_string());
-
-    let local_share = signage_data_dir();
-
-    VersionInfo {
-        version: VERSION.to_string(),
-        release_tag: release_tag().to_string(),
-        pkg_name: PKG_NAME.to_string(),
-        build_time: BUILD_TIME.to_string(),
-        git_commit: GIT_COMMIT.to_string(),
-        uptime_seconds: uptime_seconds(),
-        process_uptime_seconds: process_uptime_seconds(),
-        binary_path: exe.to_string_lossy().to_string(),
-        install_dir,
-        database_path: crate::postgres::describe_configured_database(),
-        static_dir: static_dir_path().to_string_lossy().to_string(),
-        backups_dir: format!("{}/backups", install_dir_for_static()),
-        uploads_dir: format!("{}/uploads", local_share),
-    }
 }
 
 pub fn configured_service() -> (String, &'static str) {
@@ -524,9 +494,10 @@ pub fn restart_service(service: &str, kind: &str) -> Result<(), String> {
             log::warn!(
                 "restarting {service} by exiting with status {RESTART_EXIT_CODE}; systemd (Restart=) starts the new binary"
             );
+            // Answer the HTTP request first, then drain in-flight requests (crate::shutdown) and exit with 75.
             std::thread::spawn(|| {
                 std::thread::sleep(RESTART_EXIT_DELAY);
-                std::process::exit(RESTART_EXIT_CODE);
+                crate::shutdown::request(RESTART_EXIT_CODE);
             });
             Ok(())
         }
@@ -634,47 +605,6 @@ pub fn process_uptime_seconds() -> u64 {
 }
 
 // ── State export/import (for migration to a new device) ──
-
-/// Copy backup metadata entries while excluding large archive payloads.
-fn copy_backup_index_entries(src: &Path, dst: &Path) -> Result<(), String> {
-    copy_backup_index_entries_bounded(src, dst, 10_000)
-}
-
-fn copy_backup_index_entries_bounded(
-    src: &Path,
-    dst: &Path,
-    maximum_entries: usize,
-) -> Result<(), String> {
-    let entries = fs::read_dir(src).map_err(|e| format!("read backups: {e}"))?;
-    for (scanned_entries, entry) in entries.enumerate() {
-        if scanned_entries >= maximum_entries {
-            return Err("backup directory contains too many entries".to_string());
-        }
-        let entry = entry.map_err(|e| format!("read backup entry: {e}"))?;
-        let from = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if name_str.ends_with(".tar.gz") {
-            continue;
-        }
-        let to = dst.join(&name);
-        let metadata = fs::symlink_metadata(&from)
-            .map_err(|e| format!("stat backup entry {}: {e}", from.display()))?;
-        if metadata.file_type().is_symlink() {
-            return Err(format!("backup entry is a symlink: {}", from.display()));
-        }
-        if metadata.is_dir() {
-            copy_dir_recursive(&from, &to)
-                .map_err(|e| format!("copy backup directory {}: {e}", from.display()))?;
-        } else if metadata.is_file() {
-            fs::copy(&from, &to)
-                .map_err(|e| format!("copy backup file {}: {e}", from.display()))?;
-        } else {
-            return Err(format!("unsupported backup entry: {}", from.display()));
-        }
-    }
-    Ok(())
-}
 
 // ── Update Bundle export/import (for upgrading the application) ──
 
@@ -1428,34 +1358,25 @@ pub fn rollback_previous_update() -> Result<RollbackResult, String> {
     })
 }
 
-fn validate_archive_member_name(name: &str) -> Result<(), String> {
-    let normalized = name.replace('\\', "/");
-    if normalized.is_empty()
-        || normalized.starts_with('/')
-        || normalized.starts_with("//")
-        || normalized.as_bytes().get(1) == Some(&b':')
-        || normalized.chars().any(|c| c.is_control())
-    {
-        return Err(format!("unsafe archive member path: {name:?}"));
-    }
-    if normalized.split('/').any(|part| part == "..") {
-        return Err(format!("archive member escapes staging directory: {name:?}"));
-    }
-    Ok(())
-}
-
-fn validate_archive_entry_type(kind: char) -> Result<(), String> {
-    if matches!(kind, '-' | 'd') {
-        Ok(())
-    } else {
-        Err(format!("archive contains unsupported special entry type: {kind}"))
-    }
-}
-
 fn validate_update_archive(src: &Path) -> Result<(), String> {
     safe_archive::inspect_tar_gz(src)
         .map(|_| ())
         .map_err(|error| format!("unsafe archive: {error}"))
+}
+
+/// Refuse a bundle whose release is older than `installed`. The bundle's exact `release_tag` is used
+/// when present (it is covered by the manifest signature), otherwise its Cargo `version`.
+fn check_not_downgrade(release_tag: &str, version: &str, installed: &SemVer, allow_downgrade: bool) -> Result<(), String> {
+    let offered = if release_tag.trim().is_empty() { version } else { release_tag };
+    let Some(offered_version) = SemVer::parse(offered) else {
+        return Err(format!("update bundle has an unreadable version {offered:?}; refusing it"));
+    };
+    if offered_version < *installed && !allow_downgrade {
+        return Err(format!(
+            "update bundle {offered} is older than the installed release; refusing the downgrade (set SIGNAGE_ALLOW_UPDATE_DOWNGRADE=1 to allow it, or use Rollback)"
+        ));
+    }
+    Ok(())
 }
 
 /// Apply an update bundle to this instance. The flow:
@@ -1526,6 +1447,17 @@ pub fn import_update_bundle(src: &Path, force_skip_rollback: bool) -> Result<Upd
     ) {
         let _ = fs::remove_dir_all(&stage);
         return Err(format!("update bundle signature rejected: {e}"));
+    }
+
+    // A signed but older release must not be installed by accident (or by someone replaying an old
+    // signed bundle): refuse anything older than what is running unless explicitly allowed.
+    let allow_downgrade = matches!(
+        std::env::var("SIGNAGE_ALLOW_UPDATE_DOWNGRADE").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
+    if let Err(e) = check_not_downgrade(&manifest.release_tag, &manifest.version, &installed_release(), allow_downgrade) {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(e);
     }
 
     let actual_static_sha256 = sha256_of_directory(&extracted.join("static"))?;
@@ -2159,12 +2091,6 @@ pub fn clear_last_update_failed(install_dir: &str) {
     let _ = fs::remove_file(&path);
 }
 
-pub fn read_last_update_failed(install_dir: &str) -> Option<serde_json::Value> {
-    let path = std::path::PathBuf::from(install_dir).join("LAST_UPDATE_FAILED.json");
-    let bytes = read_bounded_file(&path, MAX_LAST_UPDATE_FAILED_BYTES).ok()?;
-    serde_json::from_slice::<serde_json::Value>(&bytes).ok()
-}
-
 #[cfg(test)]
 mod update_swap_tests {
     use super::*;
@@ -2247,44 +2173,12 @@ mod update_swap_tests {
     }
 
     #[test]
-    fn backup_index_copy_bounds_scanned_entries() {
-        let root = std::env::temp_dir().join(format!("screentra-backup-entry-limit-{}", Uuid::new_v4()));
-        let src = root.join("src");
-        let dst = root.join("dst");
-        fs::create_dir_all(&src).unwrap();
-        fs::create_dir_all(&dst).unwrap();
-        fs::write(src.join("a.json"), b"a").unwrap();
-        fs::write(src.join("b.json"), b"b").unwrap();
-        fs::write(src.join("c.json"), b"c").unwrap();
-        let error = copy_backup_index_entries_bounded(&src, &dst, 2).unwrap_err();
-        assert!(error.contains("backup directory contains too many entries"));
-        let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
     fn bounded_file_reader_rejects_oversized_files() {
         let path = std::env::temp_dir().join(format!("screentra-version-bound-{}", Uuid::new_v4()));
         fs::write(&path, vec![b'x'; 17]).unwrap();
         assert!(read_bounded_file(&path, 16).is_err());
         assert_eq!(read_bounded_file(&path, 17).unwrap().len(), 17);
         let _ = fs::remove_file(path);
-    }
-
-    #[test]
-    fn archive_member_validation_rejects_traversal_and_absolute_paths() {
-        assert!(validate_archive_member_name("bundle/static/index.html").is_ok());
-        assert!(validate_archive_member_name("bundle/../outside").is_err());
-        assert!(validate_archive_member_name("/etc/screentra-cast.env").is_err());
-        assert!(validate_archive_member_name("bundle\\..\\outside").is_err());
-    }
-
-    #[test]
-    fn archive_member_validation_rejects_special_file_types() {
-        assert!(validate_archive_entry_type('-').is_ok());
-        assert!(validate_archive_entry_type('d').is_ok());
-        assert!(validate_archive_entry_type('l').is_err());
-        assert!(validate_archive_entry_type('h').is_err());
-        assert!(validate_archive_entry_type('p').is_err());
     }
 
     #[test]
@@ -2670,47 +2564,14 @@ mod update_swap_tests {
     }
 
     #[test]
-    fn last_update_failed_round_trip() {
-        let root = std::env::temp_dir().join(format!(
-            "ripley-lastfail-{}",
-            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let install_str = root.to_string_lossy().to_string();
-        assert!(read_last_update_failed(&install_str).is_none());
-        let m = UpdateManifest {
-            version: "0.3.0".to_string(),
-            pkg_name: "signage".to_string(),
-            build_time: chrono::Utc::now().to_rfc3339(),
-            git_commit: "abc1234".to_string(),
-            release_tag: String::new(),
-            source_binary_path: "/tmp/x".to_string(),
-            source_install_dir: "/tmp/y".to_string(),
-            binary_sha256: "deadbeef".to_string(),
-            binary_size_bytes: 100,
-            static_sha256: "deadbeef".to_string(),
-            has_binary: true,
-            has_static: true,
-            has_changelog: false,
-            has_addon_seed: false,
-            addon_seed_sha256: String::new(),
-            helpers: Default::default(),
-            runtime_dependencies: RuntimeDeps::default(),
-            exported_at: chrono::Utc::now().to_rfc3339(),
-        };
-        write_last_update_failed(
-            &install_str,
-            &m,
-            "static swap failed",
-            "/tmp/a.bak",
-            "/tmp/static.bak",
-        );
-        let v = read_last_update_failed(&install_str).expect("present after write");
-        assert_eq!(v["git_commit"], "abc1234");
-        assert_eq!(v["error"], "static swap failed");
-        clear_last_update_failed(&install_str);
-        assert!(read_last_update_failed(&install_str).is_none());
-        let _ = fs::remove_dir_all(&root);
+    fn update_bundles_older_than_the_installed_release_are_refused() {
+        let installed = SemVer::parse("v0.1.13").unwrap();
+        assert!(check_not_downgrade("v0.1.13-rc.4", "0.1.13", &installed, false).is_err());
+        assert!(check_not_downgrade("v0.1.13-rc.4", "0.1.13", &installed, true).is_ok());
+        assert!(check_not_downgrade("v0.1.13", "0.1.13", &installed, false).is_ok(), "re-installing the same release is allowed");
+        assert!(check_not_downgrade("v0.1.14-rc.1", "0.1.14", &installed, false).is_ok());
+        assert!(check_not_downgrade("", "0.1.12", &installed, false).is_err(), "falls back to the Cargo version");
+        assert!(check_not_downgrade("", "garbage", &installed, true).is_err());
     }
 
     #[test]

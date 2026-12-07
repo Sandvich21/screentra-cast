@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use uuid::Uuid;
@@ -945,10 +945,13 @@ pub(crate) fn validate_trusted_service_image_digest(digest: &str) -> Result<(), 
     Ok(())
 }
 
+/// The only gateway socket a trusted-service launch profile may name.
+const TRUSTED_SERVICE_GATEWAY_SOCKET_PATH: &str = "/run/screentra/gateway.sock";
+
 pub(crate) fn validate_trusted_service_launch_profile(
     profile: &TrustedServiceLaunchProfile,
 ) -> Result<(), AddonError> {
-    if profile.gateway_socket_path != crate::trusted_service_gateway::GATEWAY_SOCKET_PATH
+    if profile.gateway_socket_path != TRUSTED_SERVICE_GATEWAY_SOCKET_PATH
         || !profile.rootless
         || !profile.non_root
         || !profile.network_disabled

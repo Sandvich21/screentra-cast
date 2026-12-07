@@ -7,11 +7,11 @@ use crate::schedule::ScheduleEntry;
 
 /// Run literal SQL on the store's own connection.
 async fn sql(db: &PostgresStore, statements: &str) {
-    db.client.batch_execute(statements).await.expect("test SQL");
+    db.db().await.expect("test connection").batch_execute(statements).await.expect("test SQL");
 }
 
 async fn count(db: &PostgresStore, query: &str) -> i64 {
-    db.client.query_one(query, &[]).await.expect("test count").get(0)
+    db.db().await.expect("test connection").query_one(query, &[]).await.expect("test count").get(0)
 }
 
     #[tokio::test]
@@ -350,7 +350,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         db.record_user_login("Admin.User", "2026-09-24T01:02:03Z").await
             .expect("record login");
         let row = db
-            .client
+            .db().await.expect("test connection")
             .query_one("SELECT last_login_at, updated_at FROM users WHERE id=$1", &[&"user-1"])
             .await
             .expect("read login timestamps");
@@ -552,11 +552,11 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             data_capture: None,
         };
         let snapshot = serde_json::to_string(&layout).expect("encode snapshot");
-        db.client
+        db.db().await.expect("test connection")
             .execute("INSERT INTO layouts (id, name, created_at, updated_at) VALUES ($1, $2, $3, $3)", &[&layout.id, &layout.name, &layout.created_at])
             .await
             .expect("insert layout");
-        db.client
+        db.db().await.expect("test connection")
             .execute("INSERT INTO layout_revisions (layout_id, revision, snapshot, created_at) SELECT $1, i, $2, '2026-10-01T00:00:00Z' FROM generate_series(1, 1001) AS g(i)", &[&layout.id, &snapshot])
             .await
             .expect("insert revisions");
@@ -593,6 +593,30 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
 
         let clients = db.list_registered_clients().await.expect("list clients");
         assert_eq!(clients.len(), 10_000);
+    }
+
+    #[tokio::test]
+    async fn get_registered_client_reads_one_row_and_matches_the_list() {
+        let db = crate::test_db::store().await;
+        sql(&db, "INSERT INTO clients (id, name, address, last_seen) VALUES ('one', 'One', '10.0.0.1', '2026-10-01T00:00:00Z'), ('two', 'Two', '10.0.0.2', '2026-10-02T00:00:00Z')").await;
+
+        let two = db.get_registered_client("two").await.expect("get").expect("client two");
+        let listed = db.list_registered_clients().await.expect("list");
+        let from_list = listed.iter().find(|row| row.0 == "two").expect("listed");
+        assert_eq!((&two.0, &two.1, &two.2, &two.13), (&from_list.0, &from_list.1, &from_list.2, &from_list.13));
+        assert_eq!(two.1, "Two");
+        assert!(db.get_registered_client("missing").await.expect("get").is_none());
+    }
+
+    #[tokio::test]
+    async fn signer_email_lookups_have_a_lowercase_index() {
+        let db = crate::test_db::store().await;
+        let row = db.db().await.unwrap()
+            .query_one("SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_esign_signers_email_lower'", &[])
+            .await
+            .expect("index exists");
+        let def: String = row.get(0);
+        assert!(def.contains("lower(email)"), "{def}");
     }
 
     #[tokio::test]
@@ -732,4 +756,90 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             .list_interactive_submissions(i64::MAX, None, None, None).await
             .expect("list interactive submissions");
         assert_eq!(rows.len(), 10_000);
+    }
+
+    #[tokio::test]
+    async fn register_client_persists_display_identity_and_keeps_it_when_omitted() {
+        let db = crate::test_db::store().await;
+        let client = ClientRegistration {
+            id: "gpu-client".into(), name: "GPU client".into(), address: "127.0.0.1".into(), role: "player".into(),
+            version: None, uptime_seconds: None, cpu_usage: None, cpu_temp: None, memory_used: None, memory_total: None,
+            disk_used: None, disk_total: None, active_layout_id: None, last_seen: "2026-12-07T00:00:00Z".into(),
+            last_command_result: None, last_command_at: None, installer_detected_max_displays: None,
+            touch_binding: None, theme: None, max_displays: None, client_auth_token_hash: None,
+        };
+        let mut display = ClientDisplayRegistration {
+            display_index: 0, connector: Some("HDMI-A-1".into()), label: Some("Lobby".into()), width: Some(1920),
+            height: Some(1080), refresh_rate: Some(60.0), enabled: Some(true), last_error: None,
+            display_key: Some("edid:abc123".into()), gpu: Some("Intel UHD 630".into()),
+            gpu_driver: Some("i915".into()), drm_device: Some("/dev/dri/card0".into()),
+        };
+        db.register_client(&client, std::slice::from_ref(&display)).await.expect("first registration");
+        let (_, _, displays) = db.list_client_displays("gpu-client").await.expect("list displays");
+        assert_eq!(displays[0].display_key.as_deref(), Some("edid:abc123"));
+        assert_eq!(displays[0].gpu.as_deref(), Some("Intel UHD 630"));
+        assert_eq!(displays[0].gpu_driver.as_deref(), Some("i915"));
+        assert_eq!(displays[0].drm_device.as_deref(), Some("/dev/dri/card0"));
+        // An older player that does not send the identity fields must not erase them.
+        display.display_key = None;
+        display.gpu = None;
+        display.gpu_driver = None;
+        display.drm_device = None;
+        db.register_client(&client, std::slice::from_ref(&display)).await.expect("second registration");
+        let (_, _, displays) = db.list_client_displays("gpu-client").await.expect("list displays");
+        assert_eq!(displays[0].display_key.as_deref(), Some("edid:abc123"));
+        assert_eq!(displays[0].drm_device.as_deref(), Some("/dev/dri/card0"));
+    }
+
+    #[tokio::test]
+    async fn unknown_widget_type_falls_back_to_text_instead_of_breaking_the_layout() {
+        let db = crate::test_db::store().await;
+        sql(&db, "INSERT INTO layouts (id,name,interactive,page_type,timing_mode,duration,shuffle,canvas_orientation,items,created_at,updated_at) VALUES ('odd-layout','Odd',false,'single','global',15,false,'landscape','[]','2026-12-07T00:00:00Z','2026-12-07T00:00:00Z');
+             INSERT INTO widgets (id,layout_id,widget_type,x,y,w,h,z,props) VALUES
+               ('w-known','odd-layout','clock',1,1,10,10,1,'{}'),
+               ('w-legacy','odd-layout','checkboxlist',1,1,10,10,2,'{}'),
+               ('w-future','odd-layout','hologram',1,1,10,10,3,'{\"text\":\"hi\"}')").await;
+        let layout = db.get_layout("odd-layout").await.expect("layout must still load").expect("layout exists");
+        assert_eq!(layout.widgets.len(), 3);
+        assert_eq!(layout.widgets[0].widget_type, WidgetType::Clock);
+        assert_eq!(layout.widgets[1].widget_type, WidgetType::CheckboxList);
+        assert_eq!(layout.widgets[2].widget_type, WidgetType::Text);
+        assert_eq!(layout.widgets[2].props["unknown_widget_type"], "hologram");
+        assert_eq!(layout.widgets[2].props["text"], "hi");
+        assert!(db.list_layouts().await.expect("list layouts").iter().any(|item| item.id == "odd-layout"));
+    }
+
+    #[tokio::test]
+    async fn store_recovers_after_its_connections_are_killed() {
+        let db = crate::test_db::store().await;
+        db.create_user("u1", "first", "First", "admin", "hash", true, "2026-12-07T00:00:00Z").await.expect("create user");
+        // Simulate a PostgreSQL restart / dropped link: terminate every backend of this database
+        // from an independent connection.
+        let killer = crate::test_db::store().await;
+        let killer_conn = killer.db().await.expect("killer connection");
+        let target_db: String = db.db().await.expect("conn").query_one("SELECT current_database()", &[]).await.expect("db name").get(0);
+        killer_conn
+            .execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND pid<>pg_backend_pid()", &[&target_db])
+            .await
+            .expect("terminate backends");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The pool drops the dead connections and opens fresh ones.
+        let mut recovered = false;
+        for _ in 0..3 {
+            if db.list_users().await.map(|users| users.len() == 1).unwrap_or(false) {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "store did not recover after its connections were terminated");
+        assert_eq!(count(&db, "SELECT count(*) FROM users").await, 1);
+    }
+
+    #[test]
+    fn pool_size_is_bounded() {
+        assert_eq!(super::pool_size_from(None), super::DEFAULT_POOL_SIZE);
+        assert_eq!(super::pool_size_from(Some("4".into())), 4);
+        assert_eq!(super::pool_size_from(Some("0".into())), super::DEFAULT_POOL_SIZE);
+        assert_eq!(super::pool_size_from(Some("9999".into())), super::DEFAULT_POOL_SIZE);
+        assert_eq!(super::pool_size_from(Some("x".into())), super::DEFAULT_POOL_SIZE);
     }

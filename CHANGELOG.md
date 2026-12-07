@@ -2,8 +2,37 @@
 
 ## [Unreleased]
 
+### Security
+
+- Rate limits key on the socket peer address; `X-Forwarded-For` is only read from `SIGNAGE_TRUSTED_PROXIES`. Admin login lockout is per account and address (5 per 5 minutes) with a separate per-address cap, so one person can no longer lock every admin out. `/api/log` is rate limited (120 per minute per address).
+- Player capabilities, step-up and other signed tokens use a random key in the data directory (`signing.key`, 0600) instead of the SHA-256 of the admin password. Tokens signed with the old key keep working for `SIGNAGE_LEGACY_TOKEN_GRACE_HOURS` (default 7 days). `--rotate-signing-key` rotates it.
+- `/metrics` answers loopback, `SIGNAGE_METRICS_ALLOW` and admin sessions only.
+- The dashboard sends its bearer token only to same-origin requests.
+- Signed update bundles older than the installed release are refused unless `SIGNAGE_ALLOW_UPDATE_DOWNGRADE=1`.
+- The ICS proxy pins the resolved address, so a name that resolves to a private address is refused at connect time.
+- `X-Content-Type-Options: nosniff` on every response.
+- Dependencies updated; `cargo audit` reports no vulnerabilities (zip 9, rustls, rustls-webpki, webpki-roots, url, ctutils). `lru` removed.
+
+### Fixed
+
+- PostgreSQL uses a connection pool and reconnects after the database restarts; transactions no longer open a new connection each.
+- Client registration stores `display_key`, `gpu`, `gpu_driver` and `drm_device`, and commits through the transaction handle (no more "there is no transaction in progress" warnings).
+- A layout with a widget type this server does not know loads, with the widget shown as text, instead of failing.
+- The scheduler checks `display_settings` rows before running them and awaits its power-command audit events.
+- Backup shares mount through a root-owned socket-activated helper; `sudo` never worked under `NoNewPrivileges`.
+- The e-sign destinations worker logs database errors and backs off instead of treating them as an empty queue.
+- Graceful shutdown on `SIGTERM` and in-app restarts.
+- Client registration reads one row instead of every client; signer email lookups use a `LOWER(email)` index (migration 0015); Argon2 checks run off the async workers.
+
+### CI
+
+- New `ci.yml`: Rust tests on a throwaway PostgreSQL, add-on host tests, clippy, `cargo audit`, pytest and the JS integration tests. Nightly and release builds use `--locked` and run only after CI passes. Nightly bundles are signed with `SCREENTRA_CAST_NIGHTLY_UPDATE_SIGNING_KEY`; see `docs/runbooks/ci-and-signing-keys.md`.
+- The JS suite is green: stale tests fixed, `update-audit-lifecycle` (removed update-bundle APIs) deleted.
+
 ### Removed
 
+- Dead code: the unused trusted-service gateway/credentials/database modules and about 940 further lines the compiler flagged as unused; `static/music.html`, the add-on widget preview test page, a duplicate share-helper copy and two one-off scripts.
+- Settings: remove the leftover **update test** collapsible on the System page. The Version Manager (check, update, revert) is unchanged.
 - **SQLite backend.** PostgreSQL is the only supported database. The `rusqlite` dependency (and the bundled `libsqlite3-sys` it pulled in) is gone, along with the SQLite schema and its legacy migrations, the SQLite-only scheduler loop, the unused UDP discovery listener, the unused SQLite state-bundle export/import, and `POST /api/system/maintenance/vacuum` (SQLite VACUUM; it already answered 501 on PostgreSQL servers). `SIGNAGE_REPOSITORY_BACKEND` may be unset or `postgres`; `sqlite` now stops the server at start-up with a pointer to `tools/migrate_sqlite_to_postgres.py`, which stays as an offline import tool for old installs. The legacy `install-server.sh` developer installer no longer installs `sqlite3` and requires `SIGNAGE_DATABASE_URL`.
 
 ### Fixed
