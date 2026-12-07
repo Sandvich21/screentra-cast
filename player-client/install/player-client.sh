@@ -126,7 +126,8 @@ SERVICE="$SYSTEMD_USER_DIR/screentra-client-heartbeat.service"
 RENDER_SERVICE="$SYSTEMD_USER_DIR/screentra-client-renderer@.service"
 KIOSK_SERVICE="$SYSTEMD_USER_DIR/screentra-kiosk-browser@.service"
 SYSTEMD_KIOSK_UNIT="/etc/systemd/system/screentra-cast-kiosk@.service"
-INSTALLER_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+# BASH_SOURCE is empty when the installer is piped into bash or run with bash -c; fall back to $0 (".").
+INSTALLER_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]:-$0}")" && pwd)"
 MAX_SERVER_URL_BYTES=2048
 
 read_bounded_file() {

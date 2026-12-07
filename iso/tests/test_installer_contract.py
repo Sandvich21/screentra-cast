@@ -325,3 +325,14 @@ finish
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class InstallerSourceLocation(unittest.TestCase):
+    def test_prefix_runs_without_bash_source(self):
+        # Piped into bash (curl ... | bash) or bash -c: BASH_SOURCE is empty and set -u must not abort the installer.
+        prefix = PAYLOAD.read_text().split('is_ssh_session() {', 1)[0]
+        self.assertIn('${BASH_SOURCE[0]:-$0}', prefix)
+        result = subprocess.run(['bash', '-eu'], input='set -o pipefail; shopt -s inherit_errexit\n' + prefix + '\nprintf "%s" "$INSTALLER_DIR"',
+                                text=True, capture_output=True, env=os.environ.copy())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('unbound variable', result.stderr)
