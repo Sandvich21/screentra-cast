@@ -14,6 +14,7 @@ Cleanup release. Notes (draft): [`docs/release-notes/2026-12-07-0.1.17.md`](docs
 - No compiler warnings left in the server's bin and test builds.
 - **Backups of servers with hard-linked files can be restored again.** `tar` wrote hard-link entries (for example from rollback snapshots made with `cp -al`), and restore rejected the whole archive. Backups now store those files as regular files (`--hard-dereference`).
 - **Restore keeps directory permissions.** Restored private directories (add-on storage, e-sign PDFs) came back `0755`, after which the server refused add-on storage as insecure. Extraction now applies the archived directory modes.
+- **Restore keeps local backups.** Restores used to leave the local backup files in the `data.pre-restore-*` copy; the backups directory now moves to the restored data directory.
 
 ### Security
 
