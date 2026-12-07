@@ -808,6 +808,26 @@ async fn builder_duplicate_versions_archive_and_preview() {
 
 // Layouts → forms
 
+#[tokio::test]
+async fn starter_layout_endpoint_maps_the_form_and_its_rows() {
+    let repo = test_repo();
+    ensure_templates(&repo).await.unwrap();
+    let t = load_template(&repo, "timesheet").await.unwrap().unwrap();
+    let r = send(&repo, "POST", &format!("/api/esign/templates/{}/layout", t.id), Some(json!({"name": "Crew entry", "binding": {"mode": "append_row", "section": "entries", "period": "week", "identity": "pin", "signature_required": true}})), &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["binding"]["esign"]["mode"], json!("append_row"));
+    assert_eq!(r.body["binding"]["esign"]["section"], json!("entries"));
+    let id = r.body["layout"]["id"].as_str().unwrap().to_string();
+    let l = repo.get_layout(&id).await.unwrap().unwrap();
+    let mapped: Vec<String> = l.widgets.iter().filter_map(|w| w.props.get("data_field_id").and_then(Value::as_str).map(str::to_string)).collect();
+    for k in ["r.time_in", "r.time_out", "$code", "$pin"] { assert!(mapped.contains(&k.to_string()), "{k} missing from {mapped:?}"); }
+    assert!(!mapped.contains(&"f.week_start".to_string()), "the period fills the week, so no widget for it");
+    // Without a binding object: a new form per submission.
+    let r2 = send(&repo, "POST", &format!("/api/esign/templates/{}/layout", t.id), Some(json!({})), &[]).await;
+    assert_eq!(r2.status, StatusCode::OK, "{:?}", r2.body);
+    assert_eq!(r2.body["binding"]["esign"]["mode"], json!("entry"));
+}
+
 async fn publish_bound_layout(repo: &ClientRepository, template: &str, binding: Value) -> (String, i64) {
     ensure_templates(repo).await.unwrap();
     let t = load_template(repo, template).await.unwrap().unwrap();

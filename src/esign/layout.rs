@@ -630,7 +630,7 @@ pub(super) async fn kiosk_draft_handler(State(repo): State<ClientRepository>, he
 
 #[derive(Debug, Deserialize)]
 pub(super) struct StarterLayoutPayload {
-    #[serde(flatten)]
+    #[serde(default)]
     binding: EsignBindingInput,
     #[serde(default)]
     name: Option<String>,
@@ -644,6 +644,12 @@ struct EsignBindingInput {
     #[serde(default = "d_identity")] identity: String,
     #[serde(default = "yes")] signature_required: bool,
     #[serde(default = "d_anchor")] period_anchor: String,
+}
+
+impl Default for EsignBindingInput {
+    fn default() -> Self {
+        Self { mode: d_mode(), section: None, period: d_period(), identity: d_identity(), signature_required: true, period_anchor: d_anchor() }
+    }
 }
 
 /// A ready-to-edit interactive layout whose widgets are mapped to the form:
