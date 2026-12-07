@@ -31,9 +31,6 @@ mod signing_key;
 mod safe_archive;
 mod screenshot;
 mod system;
-mod trusted_service_credentials;
-mod trusted_service_database;
-mod trusted_service_gateway;
 mod version;
 #[cfg(test)]
 mod test_db;

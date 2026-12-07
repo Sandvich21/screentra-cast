@@ -31,10 +31,15 @@ Regenerate a golden only on purpose: `GOLDEN_UPDATE=1 cargo test`.
   local-AI / capability-admission / supervisor planning).
 - Design-only documents moved to `docs/archive/`.
 
+### Removed later (fix/audit-hardening)
+The gateway frame codec/session guards, the credentials ledger and the database
+contract types (`trusted_service_gateway.rs`, `trusted_service_credentials.rs`,
+`trusted_service_database.rs`, 2,701 lines) were only reached from their own
+tests; they are deleted. Recover them from git history if execution is ever built.
+
 ### Kept on purpose
 Manifest validators, the declarative and signed-package install path, execution
-approvals (store, records, step-up), the gateway frame codec/session guards, the
-credentials ledger and database contract types, the four admission scripts that
+approvals (store, records, step-up), the four admission scripts that
 are embedded in the signed player installer, and every DB table/migration.
 
 ### Compatibility shims (remove no earlier than two releases from now)
