@@ -55,7 +55,7 @@ jobs:
           tail -n 40 "$RUNNER_TEMP/addon-host.log"
           if [ "$rc" -ne 0 ]; then
             # Surface the failing tests in the run's annotations (visible without downloading logs).
-            summary=$(grep -E '^test .*FAILED|panicked at|^error' "$RUNNER_TEMP/addon-host.log" | head -15 | cut -c1-220 | sed ':a;N;$!ba;s/\n/%0A/g')
+            summary=$(grep -E -A2 '^test .*FAILED|panicked at|^error' "$RUNNER_TEMP/addon-host.log" | head -20 | cut -c1-220 | sed ':a;N;$!ba;s/\n/%0A/g')
             echo "::error title=add-on host tests failed::${summary}"
           fi
           exit $rc
