@@ -638,6 +638,15 @@ pub fn hash_password(password: &str) -> String {
         .to_string()
 }
 
+/// `verify_password` on the blocking pool: Argon2 takes tens of milliseconds of CPU, which would otherwise stall an
+/// async worker thread (and every request queued on it) for each login, step-up or PIN check.
+pub async fn verify_password_off_thread(password: &str, stored: &str) -> bool {
+    let (password, stored) = (password.to_owned(), stored.to_owned());
+    tokio::task::spawn_blocking(move || verify_password(&password, &stored))
+        .await
+        .unwrap_or(false)
+}
+
 pub fn verify_password(password: &str, stored: &str) -> bool {
     if let Ok(parsed) = PasswordHash::new(stored) {
         return Argon2::default()
@@ -679,7 +688,7 @@ async fn authenticate_db_user(
         .await
         .ok()
         .flatten()?;
-    if !verify_password(password, &row.2) {
+    if !verify_password_off_thread(password, &row.2).await {
         return None;
     }
     let now = chrono::Utc::now().to_rfc3339();
@@ -1202,7 +1211,7 @@ pub async fn step_up(
         }
     };
     let valid = if let Some(hash) = stored_hash.as_deref() {
-        verify_password(&body.password, hash)
+        verify_password_off_thread(&body.password, hash).await
     } else {
         let legacy_admin = if principal.username.eq_ignore_ascii_case("admin") {
             state
@@ -1365,7 +1374,7 @@ pub async fn change_password(
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?
         .ok_or((StatusCode::NOT_FOUND, "User not found".to_string()))?;
-    if !verify_password(&body.current_password, &stored) {
+    if !verify_password_off_thread(&body.current_password, &stored).await {
         return Err((
             StatusCode::UNAUTHORIZED,
             "Current password is incorrect".to_string(),
@@ -1968,6 +1977,13 @@ mod tests {
     fn malformed_password_hashes_fail_closed() {
         assert!(!verify_password("password", "sha256:not-a-valid-record"));
         assert!(!verify_password("password", "not-a-password-hash"));
+    }
+
+    #[tokio::test]
+    async fn off_thread_verification_matches_the_blocking_one() {
+        let hash = hash_password("pin-1234");
+        assert!(verify_password_off_thread("pin-1234", &hash).await);
+        assert!(!verify_password_off_thread("pin-9999", &hash).await);
     }
 
     #[test]

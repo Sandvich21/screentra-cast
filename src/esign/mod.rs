@@ -375,7 +375,7 @@ pub async fn verify_identity(repo: &ClientRepository, who: &Identifier, pin: &st
     let signer = rows.first().map(|r| signer_from(r));
     let generic = "Employee code or PIN is not right".to_string();
     let Some(signer) = signer.filter(|s| s.active) else {
-        let _ = crate::auth::verify_password(pin, dummy_hash());
+        let _ = crate::auth::verify_password_off_thread(pin, dummy_hash()).await;
         audit(repo, origin, "identify_failed", None, None, Some(origin), Some(ip), json!({"method": who.method(), "reason": "unknown"})).await;
         return Err((StatusCode::UNAUTHORIZED, generic));
     };
@@ -385,7 +385,10 @@ pub async fn verify_identity(repo: &ClientRepository, who: &Identifier, pin: &st
             return Err((StatusCode::TOO_MANY_REQUESTS, "Too many wrong PINs. Try again in a few minutes or ask an administrator.".into()));
         }
     }
-    let ok = signer.pin_hash.as_deref().map(|h| crate::auth::verify_password(pin, h)).unwrap_or_else(|| { let _ = crate::auth::verify_password(pin, dummy_hash()); false });
+    let ok = match signer.pin_hash.as_deref() {
+        Some(h) => crate::auth::verify_password_off_thread(pin, h).await,
+        None => { let _ = crate::auth::verify_password_off_thread(pin, dummy_hash()).await; false }
+    };
     if !ok {
         let failed = signer.failed + 1;
         let (failed, locked) = if failed >= MAX_PIN_FAILURES { (0, Some((Utc::now() + chrono::Duration::seconds(LOCKOUT_SECONDS)).to_rfc3339())) } else { (failed, None) };

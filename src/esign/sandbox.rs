@@ -231,7 +231,7 @@ async fn peek_identity(repo: &ClientRepository, code: &str, pin: &str) -> Result
     let signer = rows.first().map(|r| signer_from(r)).filter(|s| s.active && !s.external);
     let generic = "Employee code or PIN is not right";
     let Some(signer) = signer else {
-        let _ = crate::auth::verify_password(pin, dummy_hash());
+        let _ = crate::auth::verify_password_off_thread(pin, dummy_hash()).await;
         return Err(layout::field_errors(generic, vec![layout::fe("$code", "Employee code", generic)]));
     };
     if let Some(until) = signer.locked_until.as_deref().and_then(parse_time) {
@@ -239,7 +239,10 @@ async fn peek_identity(repo: &ClientRepository, code: &str, pin: &str) -> Result
             return Err(deny(StatusCode::TOO_MANY_REQUESTS, "This person is locked out. The test does not change that."));
         }
     }
-    let ok = signer.pin_hash.as_deref().map(|h| crate::auth::verify_password(pin, h)).unwrap_or_else(|| { let _ = crate::auth::verify_password(pin, dummy_hash()); false });
+    let ok = match signer.pin_hash.as_deref() {
+        Some(h) => crate::auth::verify_password_off_thread(pin, h).await,
+        None => { let _ = crate::auth::verify_password_off_thread(pin, dummy_hash()).await; false }
+    };
     if !ok {
         return Err(layout::field_errors(generic, vec![layout::fe("$pin", "PIN", generic)]));
     }
