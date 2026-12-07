@@ -92,28 +92,6 @@ const DRAFTS_SQL: &str = include_str!("../../migrations/postgres/0011_esign_draf
 const TEMPLATE_DRAFTS_SQL: &str = include_str!("../../migrations/postgres/0012_esign_template_drafts.sql");
 const PHASE2_SQL: &str = include_str!("../../migrations/postgres/0013_esign_phase2.sql");
 
-pub fn ensure_sqlite_schema(db: &crate::db::Database) -> Result<(), String> {
-    db.data_batch(&SCHEMA_SQL.replace("BIGINT", "INTEGER"))?;
-    let shared = DRAFTS_SQL.split("-- @postgres-only").next().unwrap_or(DRAFTS_SQL);
-    db.data_batch(&shared.replace("BIGINT", "INTEGER"))?;
-    db.data_batch(&TEMPLATE_DRAFTS_SQL.replace("BIGINT", "INTEGER"))?;
-    let shared = PHASE2_SQL.split("-- @postgres-only").next().unwrap_or(PHASE2_SQL);
-    db.data_batch(&shared.replace("BIGINT", "INTEGER"))?;
-    for (table, column) in [("esign_signers", "groups_json"), ("esign_kiosks", "client_id"), ("esign_signers", "kind")] {
-        let exists = db
-            .data_query(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), &[DVal::t(column)])?
-            .first()
-            .and_then(|row| row.first())
-            .and_then(DVal::int)
-            .unwrap_or(0)
-            > 0;
-        if !exists {
-            db.data_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))?;
-        }
-    }
-    Ok(())
-}
-
 pub const POSTGRES_MIGRATION: &str = SCHEMA_SQL;
 pub const POSTGRES_MIGRATION_DRAFTS: &str = DRAFTS_SQL;
 pub const POSTGRES_MIGRATION_TEMPLATE_DRAFTS: &str = TEMPLATE_DRAFTS_SQL;

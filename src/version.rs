@@ -12,7 +12,6 @@
 // new binary, swaps them into place atomically, then restarts. If the
 // new binary fails to start, it auto-rolls back to the previous one.
 
-use crate::db::Database;
 use crate::safe_archive;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
@@ -386,7 +385,7 @@ pub fn collect_version_info() -> VersionInfo {
         process_uptime_seconds: process_uptime_seconds(),
         binary_path: exe.to_string_lossy().to_string(),
         install_dir,
-        database_path: format!("{}/signage.db", local_share),
+        database_path: crate::postgres::describe_configured_database(),
         static_dir: static_dir_path().to_string_lossy().to_string(),
         backups_dir: format!("{}/backups", install_dir_for_static()),
         uploads_dir: format!("{}/uploads", local_share),
@@ -674,151 +673,6 @@ fn copy_backup_index_entries_bounded(
             return Err(format!("unsupported backup entry: {}", from.display()));
         }
     }
-    Ok(())
-}
-
-/// Bundle the entire app state into a tarball at the given destination path.
-/// Includes: database, uploaded files, backups, static/.
-pub fn export_state_bundle(dest: &Path) -> Result<(), String> {
-    let local_share = signage_data_dir();
-    let install_dir = install_dir_for_static();
-
-    // Create a temp staging directory (in the install dir to avoid /tmp being a tmpfs).
-    let stage = std::path::PathBuf::from(install_dir_for_static())
-        .join(format!(".signage-export-{}", Uuid::new_v4()));
-    fs::create_dir_all(&stage).map_err(|e| format!("create staging dir: {}", e))?;
-
-    // 1. Copy the database
-    let db_src = format!("{}/signage.db", local_share);
-    if Path::new(&db_src).exists() {
-        fs::copy(&db_src, stage.join("signage.db")).map_err(|e| format!("copy db: {}", e))?;
-    }
-
-    // 2. Copy uploads (user-uploaded files: music, images, etc.)
-    let uploads_src = format!("{}/uploads", local_share);
-    if Path::new(&uploads_src).exists() {
-        copy_dir_recursive(Path::new(&uploads_src), &stage.join("uploads"))
-            .map_err(|e| format!("copy uploads: {}", e))?;
-    }
-
-    // 3. Copy backups INDEX only (skip the .tar.gz files which can be huge)
-    let backups_src = format!("{}/backups", install_dir);
-    let backups_dst = stage.join("backups");
-    fs::create_dir_all(&backups_dst).ok();
-    if Path::new(&backups_src).exists() {
-        copy_backup_index_entries(Path::new(&backups_src), &backups_dst)?;
-    }
-
-    // 4. Add a manifest with version info
-    let info = collect_version_info();
-    let manifest = serde_json::to_string_pretty(&info).unwrap_or_default();
-    fs::write(stage.join("manifest.json"), manifest)
-        .map_err(|e| format!("write manifest: {}", e))?;
-
-    // 5. Tar it all up
-    let mut tar_command = Command::new("tar");
-    let stage_parent = stage
-        .parent()
-        .ok_or_else(|| "staging directory has no parent".to_string())?;
-    tar_command
-        .arg("-czf")
-        .arg(dest)
-        .arg("-C")
-        .arg(stage_parent)
-        .arg(stage.file_name().unwrap());
-    let tar_status = bounded_command_status(tar_command, Duration::from_secs(10 * 60));
-    match tar_status {
-        Ok(s) if s.success() => {
-            // Best-effort cleanup
-            let _ = fs::remove_dir_all(&stage);
-            Ok(())
-        }
-        Ok(s) => Err(format!("tar exited with {:?}", s.code())),
-        Err(e) => Err(format!("failed to run tar: {}", e)),
-    }
-}
-
-/// Restore the state from a tarball produced by `export_state_bundle`.
-/// WARNING: this OVERWRITES the current database, uploads, and backups.
-pub fn import_state_bundle(src: &Path) -> Result<(), String> {
-    if !src.exists() {
-        return Err(format!("Source tarball not found: {}", src.display()));
-    }
-
-    let local_share = signage_data_dir();
-    let install_dir = install_dir_for_static();
-
-    // Create a temp extraction directory
-    let stage = std::path::PathBuf::from(install_dir_for_static())
-        .join(format!(".signage-import-{}", Uuid::new_v4()));
-    fs::create_dir_all(&stage).map_err(|e| format!("create staging dir: {}", e))?;
-
-    if let Err(error) = safe_archive::extract_tar_gz(src, &stage, 0) {
-        let _ = fs::remove_dir_all(&stage);
-        return Err(format!("safe archive extraction failed: {error}"));
-    }
-
-    // 2. Find the actual extracted subdirectory (tar -C creates a subdir matching the original name)
-    let mut extracted = None;
-    if let Ok(entries) = fs::read_dir(&stage) {
-        for entry in entries.flatten() {
-            if entry.path().is_dir() {
-                extracted = Some(entry.path());
-                break;
-            }
-        }
-    }
-    let extracted = extracted.ok_or_else(|| "no extracted directory found".to_string())?;
-
-    // 3. Restore the database
-    let db_src = extracted.join("signage.db");
-    if db_src.exists() {
-        fs::create_dir_all(&local_share).ok();
-        // Back up the current DB first (in case something goes wrong)
-        let db_dest = format!("{}/signage.db", local_share);
-        if Path::new(&db_dest).exists() {
-            let backup_path = format!("{}/signage.db.before-import", local_share);
-            let _ = fs::copy(&db_dest, &backup_path);
-        }
-        fs::copy(&db_src, &db_dest).map_err(|e| format!("restore db: {e}"))?;
-        // Sanitize the freshly-restored DB: drop any leftover legacy Phase 3
-        // tables that may be in the bundle. The migration's idempotent DROPs
-        // would handle this on next startup, but sanitizing here means the
-        // next restart doesn't have to touch the dead data, and the export
-        // immediately after an import never re-bundles the legacy tables.
-        // Best-effort: log on failure but don't abort the import.
-        if let Err(e) = Database::sanitize_imported_db(Path::new(&db_dest)) {
-            log::warn!(
-                "import sanitizer could not clean {}: {} (will be cleaned at next startup)",
-                db_dest,
-                e
-            );
-        }
-    }
-
-    // 4. Restore uploads
-    let uploads_src = extracted.join("uploads");
-    if uploads_src.exists() {
-        let dest = format!("{}/uploads", local_share);
-        let _ = fs::create_dir_all(&dest);
-        // Remove existing uploads and replace
-        let _ = fs::remove_dir_all(&dest);
-        copy_dir_recursive(&uploads_src, Path::new(&dest))
-            .map_err(|e| format!("restore uploads: {}", e))?;
-    }
-
-    // 5. Restore backups
-    let backups_src = extracted.join("backups");
-    if backups_src.exists() {
-        let dest = format!("{}/backups", install_dir);
-        let _ = fs::create_dir_all(&dest);
-        let _ = fs::remove_dir_all(&dest);
-        copy_dir_recursive(&backups_src, Path::new(&dest))
-            .map_err(|e| format!("restore backups: {}", e))?;
-    }
-
-    // 6. Cleanup
-    let _ = fs::remove_dir_all(&stage);
     Ok(())
 }
 

@@ -51,7 +51,7 @@ fn roles_validate_and_merge_only_the_roles_own_values() {
 
 #[tokio::test]
 async fn multi_role_form_signs_in_order_and_countersigns() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let (key, ada) = setup(&repo).await;
     let tid = create_form(&repo, overtime_def(json!({"key": "supervisor", "label": "Supervisor", "people": ["E200"]}))).await;
     let h = [("x-esign-kiosk", key.as_str()), ("x-esign-session", ada.as_str())];
@@ -102,7 +102,7 @@ fn cookie_from(r: &Resp, name: &str) -> String {
 
 #[tokio::test]
 async fn portal_sign_in_sees_only_own_work_and_needs_the_csrf_header() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let (key, ada) = setup(&repo).await;
     let tid = create_form(&repo, overtime_def(json!({"key": "supervisor", "label": "Supervisor", "people": ["E200"]}))).await;
     let s1 = send(&repo, "POST", "/api/esign/kiosk/documents", Some(json!({"template_id": tid, "values": {"fields": {"hours": 2}}, "signature": typed("Ada Lovelace"), "consent": true})), &[("x-esign-kiosk", key.as_str()), ("x-esign-session", ada.as_str())]).await;
@@ -148,7 +148,7 @@ async fn portal_sign_in_sees_only_own_work_and_needs_the_csrf_header() {
 
 #[tokio::test]
 async fn google_identity_is_the_verified_email_matched_to_people() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     setup(&repo).await;
     let sid = send(&repo, "GET", "/api/esign/signers", None, &[]).await.body["signers"].as_array().unwrap().iter().find(|s| s["code"] == json!("E200")).unwrap()["id"].as_str().unwrap().to_string();
     assert_eq!(send(&repo, "PATCH", &format!("/api/esign/signers/{sid}"), Some(json!({"email": "Grace@Example.org"})), &[]).await.status, StatusCode::OK);
@@ -208,7 +208,7 @@ fn token_in(body: &str) -> String {
 
 #[tokio::test]
 async fn smtp_settings_send_a_test_and_hide_the_password() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let sink = mail_setup(&repo).await;
     let g = send(&repo, "GET", "/api/esign/settings/smtp", None, &[]).await;
     assert_eq!(g.body["smtp"]["host"], json!("127.0.0.1"));
@@ -225,7 +225,7 @@ async fn smtp_settings_send_a_test_and_hide_the_password() {
 
 #[tokio::test]
 async fn emailed_link_lets_the_next_role_sign_once() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let sink = mail_setup(&repo).await;
     let (key, ada) = setup(&repo).await;
     let tid = create_form(&repo, overtime_def(json!({"key": "supervisor", "label": "Buyer", "email": "buyer@supplier.example"}))).await;
@@ -269,7 +269,7 @@ async fn emailed_link_lets_the_next_role_sign_once() {
 
 #[tokio::test]
 async fn outsider_entries_count_only_after_the_emailed_confirmation() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let sink = mail_setup(&repo).await;
     let (layout_id, rev) = publish_bound_layout(&repo, "requisition", json!({"mode": "entry", "section": "items", "identity": "external", "signature_required": false})).await;
     let vals = |email: &str| json!({"$name": "Eve Visitor", "$email": email, "f.department": "Lobby", "r.description": "Chair", "r.qty": 2, "r.unit_price": 10});
@@ -313,7 +313,7 @@ async fn outsider_entries_count_only_after_the_emailed_confirmation() {
 
 #[tokio::test]
 async fn outsider_entry_that_needs_a_signature_is_signed_through_the_same_link() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let sink = mail_setup(&repo).await;
     let (layout_id, rev) = publish_bound_layout(&repo, "requisition", json!({"mode": "entry", "section": "items", "identity": "external", "signature_required": true})).await;
     let vals = json!({"$name": "Sam Vendor", "$email": "sam@vendor.example", "f.department": "Lobby", "r.description": "Desk", "r.qty": 1, "r.unit_price": 99});
@@ -351,7 +351,7 @@ fn layout_req_values() -> Value {
 
 #[tokio::test]
 async fn test_form_sandbox_never_writes_real_records() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let (key, ada) = setup(&repo).await;
     let tid = create_form(&repo, overtime_def(json!({"key": "supervisor", "label": "Supervisor", "people": ["E200"]}))).await;
 
@@ -484,7 +484,7 @@ async fn test_form_sandbox_never_writes_real_records() {
 
 #[tokio::test]
 async fn test_form_layout_pin_validates_without_storing() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let (_key, _) = setup(&repo).await;
     let (layout_id, rev) = publish_bound_layout(&repo, "requisition", json!({"mode": "entry", "identity": "pin", "signature_required": true})).await;
     let before = counts(&repo).await;

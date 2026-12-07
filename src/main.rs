@@ -6,7 +6,7 @@ mod addons;
 mod addon_capabilities;
 mod auth;
 mod backup_api;
-mod db;
+mod records;
 mod destinations;
 mod display;
 mod esign;
@@ -33,14 +33,14 @@ mod trusted_service_credentials;
 mod trusted_service_database;
 mod trusted_service_gateway;
 mod version;
+#[cfg(test)]
+mod test_db;
 mod widget_registry;
 
 use crate::api::{
-    configured_repository_backend, router, ClientRepository, RepositoryBackend, RuntimeState,
+    configured_repository_backend, router, ClientRepository, RuntimeState,
 };
-use crate::db::Database;
 use std::io::Read;
-use std::sync::Arc;
 
 const MAX_HOSTNAME_BYTES: usize = 4096;
 
@@ -57,10 +57,6 @@ fn self_signed_certificate_names() -> Vec<String> {
 fn ensure_data_dir(path: &std::path::Path) -> Result<(), String> {
     std::fs::create_dir_all(path)
         .map_err(|error| format!("failed to create data directory: {error}"))
-}
-
-fn open_sqlite_database(path: &str) -> Result<Database, String> {
-    Database::open(path).map_err(|error| format!("failed to open database: {error}"))
 }
 
 fn validate_tls_env_pair(cert: Option<&str>, key: Option<&str>) -> Result<(), String> {
@@ -668,22 +664,11 @@ async fn main() {
         }
     }
 
-    let repository_backend = configured_repository_backend().unwrap_or_else(|error| {
+    if let Err(error) = configured_repository_backend() {
         eprintln!("FATAL: {error}");
         std::process::exit(1);
-    });
-    let runtime_state = match repository_backend {
-        RepositoryBackend::Postgres => RuntimeState::from_env(None).await,
-        RepositoryBackend::Sqlite => {
-            let db_path = format!("{}/signage.db", data_dir);
-            let database = open_sqlite_database(&db_path).unwrap_or_else(|error| {
-                eprintln!("FATAL: failed to open database: {error}");
-                std::process::exit(1);
-            });
-            RuntimeState::from_env(Some(Arc::new(database))).await
-        }
     }
-    .unwrap_or_else(|error| {
+    let runtime_state = RuntimeState::from_env().await.unwrap_or_else(|error| {
         eprintln!("FATAL: failed to initialize repository backend: {error}");
         std::process::exit(1);
     });
@@ -1096,13 +1081,6 @@ mod startup_tests {
         let result = std::panic::catch_unwind(|| {
             super::ensure_data_dir(std::path::Path::new("/dev/null/screentra-data"))
         });
-        assert!(result.is_ok());
-        assert!(result.unwrap().is_err());
-    }
-
-    #[test]
-    fn invalid_sqlite_database_returns_an_error_without_panicking() {
-        let result = std::panic::catch_unwind(|| super::open_sqlite_database("/dev/null"));
         assert!(result.is_ok());
         assert!(result.unwrap().is_err());
     }

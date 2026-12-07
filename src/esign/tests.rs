@@ -1,5 +1,6 @@
 //! E-sign add-on tests: evaluator, templates and calculations, links, the
-//! PDF writer, the seal, and the HTTP flow on a scratch SQLite database.
+//! PDF writer, the seal, and the HTTP flow on a scratch PostgreSQL database
+//! (`crate::test_db`; run with `tools/test-postgres.sh`).
 
 use super::expr::{self, Val};
 use super::template::{self, Definition};
@@ -333,7 +334,7 @@ fn revisions_and_audit_are_append_only_in_code() {
     }
 }
 
-// ── HTTP flow on SQLite ─────────────────────────────────────────────────────
+// ── HTTP flow on PostgreSQL ─────────────────────────────────────────────────────
 
 fn init_key() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -343,10 +344,9 @@ fn init_key() {
     });
 }
 
-pub(super) fn test_repo() -> ClientRepository {
+pub(super) async fn test_repo() -> ClientRepository {
     init_key();
-    let path = std::env::temp_dir().join(format!("esign-test-{}.db", Uuid::new_v4())).to_string_lossy().into_owned();
-    ClientRepository::Sqlite(std::sync::Arc::new(crate::db::Database::open(&path).unwrap()))
+    crate::test_db::repo().await
 }
 
 thread_local! {
@@ -412,7 +412,7 @@ async fn template_id(repo: &ClientRepository, key: &str, kind: &str) -> String {
 
 #[tokio::test]
 async fn kiosk_signing_flow_seals_verifies_and_revises() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let (key, token) = setup(&repo).await;
     let ts = template_id(&repo, &key, "timesheet").await;
     let h = [("x-esign-kiosk", key.as_str()), ("x-esign-session", token.as_str()), ("user-agent", "KioskTest/1.0")];
@@ -508,7 +508,7 @@ async fn kiosk_signing_flow_seals_verifies_and_revises() {
 
 #[tokio::test]
 async fn requisition_export_csv_is_formula_safe_and_links_survive() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let (key, token) = setup(&repo).await;
     let rq = template_id(&repo, &key, "requisition").await;
     let h = [("x-esign-kiosk", key.as_str()), ("x-esign-session", token.as_str())];
@@ -530,7 +530,7 @@ async fn requisition_export_csv_is_formula_safe_and_links_survive() {
 
 #[tokio::test]
 async fn pin_lockout_idle_timeout_and_revoked_kiosk() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let (key, token) = setup(&repo).await;
     let kh = [("x-esign-kiosk", key.as_str())];
     // Unknown person and wrong PIN look the same.
@@ -576,7 +576,7 @@ async fn pin_lockout_idle_timeout_and_revoked_kiosk() {
 
 #[tokio::test]
 async fn admin_console_signing_uses_its_own_session_origin() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let (key, kiosk_token) = setup(&repo).await;
     let ts = template_id(&repo, &key, "timesheet").await;
     // A kiosk session cannot be used from the admin console.
@@ -600,7 +600,7 @@ async fn admin_console_signing_uses_its_own_session_origin() {
 
 #[tokio::test]
 async fn custom_templates_are_validated_and_versioned() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let mut def = tpl("requisition");
     def.kind = "tooling".into();
     def.name = "Tool request".into();
@@ -671,7 +671,7 @@ fn parity_fixture_is_current() {
 
 #[tokio::test]
 async fn addon_gate_hides_routes_and_keeps_data() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let (key, _token) = setup(&repo).await;
     assert_eq!(send(&repo, "GET", "/esign-kiosk.html", None, &[]).await.status, StatusCode::OK);
     gate::force_for_test(Some(false));
@@ -734,7 +734,7 @@ fn builder_field_rules_signature_choices_and_groups() {
 
 #[tokio::test]
 async fn builder_duplicate_versions_archive_and_preview() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let (key, token) = setup(&repo).await;
     let h = [("x-esign-kiosk", key.as_str()), ("x-esign-session", token.as_str())];
     let ts = template_id(&repo, &key, "timesheet").await;
@@ -810,7 +810,7 @@ async fn builder_duplicate_versions_archive_and_preview() {
 
 #[tokio::test]
 async fn starter_layout_endpoint_maps_the_form_and_its_rows() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     ensure_templates(&repo).await.unwrap();
     let t = load_template(&repo, "timesheet").await.unwrap().unwrap();
     let r = send(&repo, "POST", &format!("/api/esign/templates/{}/layout", t.id), Some(json!({"name": "Crew entry", "binding": {"mode": "append_row", "section": "entries", "period": "week", "identity": "pin", "signature_required": true}})), &[]).await;
@@ -876,7 +876,7 @@ pub(super) async fn submit_entry(repo: &ClientRepository, p: &crate::interactive
 
 #[tokio::test]
 async fn layout_rows_build_a_weekly_draft_idempotently_and_sign_at_the_kiosk() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let (key, token) = setup(&repo).await;
     let (layout_id, rev) = publish_bound_layout(&repo, "timesheet", json!({"mode": "append_row", "section": "entries", "period": "week", "identity": "pin"})).await;
     let row = |time_in: &str, time_out: &str| json!({"$code": "E100", "$pin": "4821", "r.time_in": time_in, "r.time_out": time_out, "r.break_min": 30, "r.task": "WO-77"});
@@ -956,7 +956,7 @@ async fn layout_rows_build_a_weekly_draft_idempotently_and_sign_at_the_kiosk() {
 
 #[tokio::test]
 async fn anonymous_entries_without_signature_are_sealed_once() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     setup(&repo).await;
     let (layout_id, rev) = publish_bound_layout(&repo, "requisition", json!({"mode": "entry", "section": "items", "identity": "anonymous", "signature_required": false})).await;
     let p = entry(&layout_id, rev, "lobby-1", "2026-12-08T14:00:00Z", json!({"f.department": "Front desk", "r.description": "Printer paper", "r.link": "https://supplier.example/paper", "r.qty": 3, "r.unit_price": 12.49, "f.tax_rate": 7}));
@@ -986,7 +986,7 @@ async fn anonymous_entries_without_signature_are_sealed_once() {
 
 #[tokio::test]
 async fn kiosk_identity_groups_finalize_discard_and_gate() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     let (key, token) = setup(&repo).await;
     let kid = send(&repo, "GET", "/api/esign/kiosks", None, &[]).await.body["kiosks"][0]["id"].as_str().unwrap().to_string();
     assert_eq!(send(&repo, "PUT", &format!("/api/esign/kiosks/{kid}"), Some(json!({"client_id": "display-2"})), &[]).await.status, StatusCode::OK);
@@ -1052,7 +1052,7 @@ async fn kiosk_identity_groups_finalize_discard_and_gate() {
 
 #[tokio::test]
 async fn layout_binding_report_flags_missing_and_unknown_fields() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     setup(&repo).await;
     ensure_templates(&repo).await.unwrap();
     let t = load_template(&repo, "requisition").await.unwrap().unwrap();
@@ -1077,7 +1077,7 @@ async fn layout_binding_report_flags_missing_and_unknown_fields() {
 
 #[tokio::test]
 async fn template_drafts_save_publish_and_hide_new_forms_until_published() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     ensure_templates(&repo).await.unwrap();
     let mut def = tpl("requisition");
     def.kind = "tooling".into();

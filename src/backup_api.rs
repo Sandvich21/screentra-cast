@@ -1,9 +1,8 @@
-use crate::db::Database;
 use crate::models::Backup;
 use crate::safe_archive;
 use crate::version::configured_service;
 use axum::{
-    extract::{FromRef, Json, Multipart, Path, Query, State},
+    extract::{Json, Multipart, Path, Query, State},
     http::{Response, StatusCode},
     response::Json as AxumJson,
 };
@@ -20,51 +19,81 @@ const MAX_BACKUP_UPLOAD_BYTES: u64 = 1 << 30;
 
 #[derive(Clone)]
 pub enum BackupMetadataRepository {
-    Sqlite(std::sync::Arc<Database>),
     Postgres(std::sync::Arc<crate::postgres::PostgresStore>),
 }
 
 pub type AppState = BackupMetadataRepository;
 
-impl FromRef<crate::api::AppState> for BackupMetadataRepository {
-    fn from_ref(state: &crate::api::AppState) -> Self {
-        Self::Sqlite(std::sync::Arc::clone(state))
-    }
-}
-
 impl BackupMetadataRepository {
     async fn list_backups(&self) -> Result<Vec<Backup>, String> {
         match self {
-            Self::Sqlite(db) => db.list_backups(),
             Self::Postgres(store) => store.list_backups().await,
         }
     }
 
     async fn insert_backup(&self, backup: &Backup) -> Result<(), String> {
         match self {
-            Self::Sqlite(db) => db.insert_backup(backup),
             Self::Postgres(store) => store.insert_backup(backup).await,
         }
     }
 
     async fn get_backup_file_path(&self, id: &str) -> Result<String, String> {
         match self {
-            Self::Sqlite(db) => db.get_backup_file_path(id),
             Self::Postgres(store) => store.get_backup_file_path(id).await,
         }
     }
 
     async fn delete_backup(&self, id: &str) -> Result<u64, String> {
         match self {
-            Self::Sqlite(db) => db.delete_backup(id),
             Self::Postgres(store) => store.delete_backup(id).await,
         }
     }
 }
 
+/// libpq `key=value` connection strings (the installer writes
+/// `host=/var/run/postgresql dbname=screentra_cast user=board`).
+fn postgres_tool_environment_from_key_value(
+    connection: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let config = connection
+        .parse::<tokio_postgres::Config>()
+        .map_err(|_| "Invalid PostgreSQL connection string".to_string())?;
+    let host = match config.get_hosts().first() {
+        Some(tokio_postgres::config::Host::Tcp(name)) if !name.is_empty() => name.clone(),
+        #[cfg(unix)]
+        Some(tokio_postgres::config::Host::Unix(path)) => path.to_string_lossy().into_owned(),
+        _ => return Err("PostgreSQL connection string must include a host".to_string()),
+    };
+    let database = config
+        .get_dbname()
+        .filter(|database| !database.is_empty())
+        .ok_or_else(|| "PostgreSQL connection string must include a database name".to_string())?;
+    let mut environment = vec![
+        ("PGHOST".to_string(), host),
+        (
+            "PGPORT".to_string(),
+            config.get_ports().first().copied().unwrap_or(5432).to_string(),
+        ),
+        ("PGDATABASE".to_string(), database.to_string()),
+    ];
+    if let Some(user) = config.get_user().filter(|user| !user.is_empty()) {
+        environment.push(("PGUSER".to_string(), user.to_string()));
+    }
+    if let Some(password) = config.get_password() {
+        let password = String::from_utf8(password.to_vec())
+            .map_err(|_| "PostgreSQL password is not valid UTF-8".to_string())?;
+        environment.push(("PGPASSWORD".to_string(), password));
+    }
+    Ok(environment)
+}
+
 fn postgres_tool_environment_from_url(
     database_url: &str,
 ) -> Result<Vec<(String, String)>, String> {
+    let trimmed = database_url.trim();
+    if !trimmed.contains("://") && trimmed.contains('=') {
+        return postgres_tool_environment_from_key_value(trimmed);
+    }
     let parsed = url::Url::parse(database_url).map_err(|_| "Invalid PostgreSQL database URL".to_string())?;
     if parsed.scheme() != "postgres" && parsed.scheme() != "postgresql" {
         return Err("PostgreSQL database URL is required".to_string());
@@ -286,7 +315,7 @@ pub async fn create_backup(
         .parent()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
-    let postgres_dump_path = if matches!(&db, BackupMetadataRepository::Postgres(_)) {
+    let postgres_dump_path = {
         let parent = StdPath::new(&data_dir).parent().ok_or((
             StatusCode::INTERNAL_SERVER_ERROR,
             "Internal server error".to_string(),
@@ -299,8 +328,6 @@ pub async fn create_backup(
             )
         })?;
         Some(path)
-    } else {
-        None
     };
 
     // Exclude pre-transform paths: `./<install_basename>/target` etc.
@@ -1282,7 +1309,6 @@ pub async fn restore_backup(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "/opt/digital-signage".to_string());
     let data_dir = signage_data_dir();
-    let postgres_backend = matches!(&db, BackupMetadataRepository::Postgres(_));
     let (service_name, service_kind) = configured_service();
 
     let top = match tar_top_level_entries(&backup_file_path) {
@@ -1298,14 +1324,6 @@ pub async fn restore_backup(
             (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
         })?;
 
-    let contains_core_database = safe_archive::archive_contains_path(
-        StdPath::new(&backup_file_path),
-        StdPath::new("data/signage.db"),
-    )
-    .map_err(|error| {
-        log::warn!("backup archive inspection failed: {error}");
-        (StatusCode::BAD_REQUEST, "Invalid backup archive".to_string())
-    })?;
     let contains_postgresql_dump = safe_archive::archive_contains_path(
         StdPath::new(&backup_file_path),
         StdPath::new("data/postgresql.sql"),
@@ -1334,12 +1352,7 @@ pub async fn restore_backup(
         warnings
             .push("tarball has no `data/` top-level — data dir will not be restored".to_string());
     }
-    if !contains_core_database {
-        warnings.push(
-            "tarball has no `data/signage.db` — addon storage cannot be restored".to_string(),
-        );
-    }
-    if postgres_backend && !contains_postgresql_dump {
+    if !contains_postgresql_dump {
         warnings.push(
             "tarball has no `data/postgresql.sql` — PostgreSQL data cannot be restored".to_string(),
         );
@@ -1357,7 +1370,9 @@ pub async fn restore_backup(
         service_kind,
         backup_sha256: sha.clone(),
         tarball_top_level_entries: top,
-        contains_core_database,
+        // The core database is the PostgreSQL dump (older SQLite-era archives carried
+        // data/signage.db instead and cannot be restored by this server).
+        contains_core_database: contains_postgresql_dump,
         contains_postgresql_dump,
         contains_trusted_service_staging,
         would_extract_to_install: would_app,
@@ -1427,7 +1442,7 @@ pub async fn restore_backup(
         ));
     }
 
-    let postgres_dump_path = if postgres_backend {
+    let postgres_dump_path = {
         let path = StdPath::new(&staging_root).join("data/postgresql.sql");
         if !path.is_file() {
             let _ = fs::remove_dir_all(&staging_root);
@@ -1442,10 +1457,8 @@ pub async fn restore_backup(
             return Err((StatusCode::BAD_REQUEST, "Invalid PostgreSQL dump".to_string()));
         }
         Some(path)
-    } else {
-        None
     };
-    let postgres_rollback_path = if postgres_backend {
+    let postgres_rollback_path = {
         let path = StdPath::new(&staging_parent)
             .join(format!("screentra-postgres-rollback-{ts}.sql"));
         if let Err(error) = create_postgres_dump(&path).await {
@@ -1458,8 +1471,6 @@ pub async fn restore_backup(
             ));
         }
         Some(path)
-    } else {
-        None
     };
 
     // Move existing install/data aside so the swap is atomic.
@@ -1548,19 +1559,17 @@ pub async fn restore_backup(
         }
     }
 
-    if postgres_backend {
-        let restored_backup = Backup {
-            id: id.clone(),
-            name: format!("Restored backup {}", &restored_at[..16]),
-            created_at: restored_at.clone(),
-            file_path: backup_file_path.clone(),
-            size_bytes: fs::metadata(&backup_file_path)
-                .map(|metadata| metadata.len())
-                .unwrap_or_default(),
-        };
-        if let Err(error) = db.insert_backup(&restored_backup).await {
-            warnings.push(format!("backup metadata re-registration failed: {error}"));
-        }
+    let restored_backup = Backup {
+        id: id.clone(),
+        name: format!("Restored backup {}", &restored_at[..16]),
+        created_at: restored_at.clone(),
+        file_path: backup_file_path.clone(),
+        size_bytes: fs::metadata(&backup_file_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or_default(),
+    };
+    if let Err(error) = db.insert_backup(&restored_backup).await {
+        warnings.push(format!("backup metadata re-registration failed: {error}"));
     }
 
     // Staging dir should now be empty (we moved app/ and data/ out).
@@ -1574,13 +1583,8 @@ pub async fn restore_backup(
         warnings.push(format!("service restart failed: {}", e));
     }
 
-    let post_sha = if postgres_backend {
-        String::new()
-    } else {
-        sha256_file(&format!("{}/signage.db", data_dir))
-            .await
-            .unwrap_or_default()
-    };
+    // The data lives in PostgreSQL (restored from data/postgresql.sql), not in a file to hash.
+    let post_sha = String::new();
 
     let result = RestoreResult {
         status: "restored",
@@ -1647,7 +1651,6 @@ pub async fn upload_backup(
     State(db): State<AppState>,
     mut multipart: Multipart,
 ) -> Result<axum::http::StatusCode, (StatusCode, String)> {
-    let postgres_backend = matches!(&db, BackupMetadataRepository::Postgres(_));
     let backup_dir = checked_backup_dir(true)
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
 
@@ -1734,16 +1737,14 @@ pub async fn upload_backup(
             ));
         }
 
-        if postgres_backend {
-            validate_postgres_archive(StdPath::new(&probe_path)).map_err(|error| {
-                let _ = fs::remove_file(&probe_path);
-                log::warn!("uploaded PostgreSQL backup failed validation: {error}");
-                (
-                    StatusCode::BAD_REQUEST,
-                    "Uploaded PostgreSQL backup is missing or invalid".to_string(),
-                )
-            })?;
-        }
+        validate_postgres_archive(StdPath::new(&probe_path)).map_err(|error| {
+            let _ = fs::remove_file(&probe_path);
+            log::warn!("uploaded PostgreSQL backup failed validation: {error}");
+            (
+                StatusCode::BAD_REQUEST,
+                "Uploaded PostgreSQL backup is missing or invalid".to_string(),
+            )
+        })?;
 
         if let Err(error) = fs::rename(&probe_path, &full_path) {
             let _ = fs::remove_file(&probe_path);
@@ -1854,6 +1855,47 @@ mod tests {
             uuid::Uuid::new_v4()
         ))
     }
+
+    /// A new, empty PostgreSQL database (see `crate::test_db`) that the backup handlers' pg_dump
+    /// and psql use through `SIGNAGE_DATABASE_URL` until this guard is dropped. Callers hold
+    /// `PROCESS_ENV_TEST_LOCK`.
+    struct BackupDatabase {
+        store: std::sync::Arc<crate::postgres::PostgresStore>,
+        url: String,
+        old_url: Option<std::ffi::OsString>,
+    }
+
+    impl BackupDatabase {
+        async fn new() -> Self {
+            let url = crate::test_db::fresh_url().await;
+            let store = std::sync::Arc::new(
+                crate::postgres::PostgresStore::connect_url(&url).await.expect("open backup test store"),
+            );
+            let old_url = std::env::var_os("SIGNAGE_DATABASE_URL");
+            unsafe { std::env::set_var("SIGNAGE_DATABASE_URL", &url); }
+            Self { store, url, old_url }
+        }
+
+        fn repository(&self) -> BackupMetadataRepository {
+            BackupMetadataRepository::Postgres(self.store.clone())
+        }
+
+        /// A new connection, for reading after a restore replaced the tables.
+        async fn reopen(&self) -> crate::postgres::PostgresStore {
+            crate::postgres::PostgresStore::connect_url(&self.url).await.expect("reopen backup test store")
+        }
+    }
+
+    impl Drop for BackupDatabase {
+        fn drop(&mut self) {
+            match self.old_url.take() {
+                Some(value) => unsafe { std::env::set_var("SIGNAGE_DATABASE_URL", value) },
+                None => unsafe { std::env::remove_var("SIGNAGE_DATABASE_URL") },
+            }
+        }
+    }
+
+    const TEST_DUMP: &[u8] = b"-- PostgreSQL database dump\nCREATE TABLE IF NOT EXISTS restore_marker (value text);\nINSERT INTO restore_marker VALUES ('restored');\n";
 
     fn append_test_file(builder: &mut Builder<GzEncoder<std::fs::File>>, path: &str, data: &[u8]) {
         let mut header = tar::Header::new_gnu();
@@ -2023,6 +2065,27 @@ mod tests {
     }
 
     #[test]
+    fn postgres_tool_environment_accepts_installer_key_value_strings() {
+        let socket = postgres_tool_environment_from_url(
+            "host=/var/run/postgresql dbname=screentra_cast user=board",
+        )
+        .unwrap();
+        assert!(socket.contains(&("PGHOST".to_string(), "/var/run/postgresql".to_string())));
+        assert!(socket.contains(&("PGPORT".to_string(), "5432".to_string())));
+        assert!(socket.contains(&("PGDATABASE".to_string(), "screentra_cast".to_string())));
+        assert!(socket.contains(&("PGUSER".to_string(), "board".to_string())));
+        assert!(!socket.iter().any(|(key, _)| key == "PGPASSWORD"));
+        let tcp = postgres_tool_environment_from_url(
+            "host=127.0.0.1 port=55432 user=postgres password='p w' dbname=t_1",
+        )
+        .unwrap();
+        assert!(tcp.contains(&("PGPORT".to_string(), "55432".to_string())));
+        assert!(tcp.contains(&("PGPASSWORD".to_string(), "p w".to_string())));
+        assert!(postgres_tool_environment_from_url("host=/var/run/postgresql user=board").is_err());
+        assert!(postgres_tool_environment_from_url("dbname=screentra_cast").is_err());
+    }
+
+    #[test]
     fn postgres_tool_environment_rejects_non_postgres_or_incomplete_urls() {
         assert!(postgres_tool_environment_from_url("sqlite:///tmp/signage.db").is_err());
         assert!(postgres_tool_environment_from_url("postgresql://user@/signage").is_err());
@@ -2092,22 +2155,25 @@ mod tests {
         std::fs::create_dir_all(&install_dir).unwrap();
         std::fs::create_dir_all(data_dir.join("trusted-services/example.weather")).unwrap();
         std::fs::write(install_dir.join("server"), b"server binary").unwrap();
-        std::fs::write(data_dir.join("signage.db"), b"sqlite with addon_storage").unwrap();
         std::fs::write(
             data_dir.join("trusted-services/example.weather/manifest.json"),
             b"staged manifest",
         )
         .unwrap();
 
-        let db_path = parent.join("metadata.db");
-        let db = crate::db::Database::open(db_path.to_str().unwrap()).unwrap();
+        let database = BackupDatabase::new().await;
+        database
+            .store
+            .set_addon_storage("example.weather", "settings", "{\"units\":\"metric\"}", "2026-10-15T00:00:00Z")
+            .await
+            .unwrap();
         let old_cwd = std::env::current_dir().unwrap();
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
         std::env::set_current_dir(&install_dir).unwrap();
         unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &data_dir); }
         let app = Router::new()
             .route("/api/backups", post(create_backup))
-            .with_state(BackupMetadataRepository::Sqlite(std::sync::Arc::new(db)));
+            .with_state(database.repository());
         let response = app
             .oneshot(
                 Request::builder()
@@ -2135,7 +2201,12 @@ mod tests {
         #[cfg(unix)]
         assert_eq!(std::fs::metadata(archive_path).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(safe_archive::archive_contains_path(archive_path, std::path::Path::new("app/server")).unwrap());
-        assert!(safe_archive::archive_contains_path(archive_path, std::path::Path::new("data/signage.db")).unwrap());
+        assert!(safe_archive::archive_contains_path(archive_path, std::path::Path::new("data/postgresql.sql")).unwrap());
+        assert!(!safe_archive::archive_contains_path(archive_path, std::path::Path::new("data/signage.db")).unwrap());
+        let extracted = parent.join("extracted");
+        safe_archive::extract_tar_gz(archive_path, &extracted, 0).unwrap();
+        let dump = std::fs::read_to_string(extracted.join("data/postgresql.sql")).unwrap();
+        assert!(dump.contains("addon_storage") && dump.contains("example.weather"), "dump carries addon storage");
         assert!(safe_archive::archive_contains_path_prefix(
             archive_path,
             std::path::Path::new("data/trusted-services"),
@@ -2154,23 +2225,24 @@ mod tests {
         let parent = test_root("upload");
         let data_dir = parent.join("data");
         std::fs::create_dir_all(data_dir.join("backups")).unwrap();
-        std::fs::write(data_dir.join("signage.db"), b"existing database").unwrap();
+        std::fs::write(data_dir.join("existing.txt"), b"existing data").unwrap();
         let archive_path = parent.join("source.tar.gz");
         let archive_file = std::fs::File::create(&archive_path).unwrap();
         let encoder = GzEncoder::new(archive_file, Compression::default());
         let mut builder = Builder::new(encoder);
         append_test_file(&mut builder, "app/server", b"uploaded server");
-        append_test_file(&mut builder, "data/signage.db", b"uploaded database");
+        append_test_file(&mut builder, "data/existing.txt", b"uploaded data");
+        append_test_file(&mut builder, "data/postgresql.sql", TEST_DUMP);
         builder.into_inner().unwrap().finish().unwrap();
         let archive_bytes = std::fs::read(&archive_path).unwrap();
 
-        let db_path = parent.join("metadata.db");
-        let db = std::sync::Arc::new(crate::db::Database::open(db_path.to_str().unwrap()).unwrap());
+        let database = BackupDatabase::new().await;
+        let db = database.store.clone();
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
         unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &data_dir); }
         let app = Router::new()
             .route("/api/backups/upload", put(upload_backup))
-            .with_state(BackupMetadataRepository::Sqlite(db.clone()));
+            .with_state(database.repository());
         let boundary = "backup-upload-boundary";
         let mut body = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"uploaded.tar.gz\"\r\nContent-Type: application/gzip\r\n\r\n"
@@ -2212,8 +2284,17 @@ mod tests {
         }
 
         assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(std::fs::read(data_dir.join("signage.db")).unwrap(), b"existing database");
-        let backups = db.list_backups().unwrap();
+        assert_eq!(std::fs::read(data_dir.join("existing.txt")).unwrap(), b"existing data");
+        assert_eq!(
+            db.client_for_tests()
+                .query_one("SELECT to_regclass('restore_marker') IS NULL", &[])
+                .await
+                .unwrap()
+                .get::<_, bool>(0),
+            true,
+            "upload must not restore the dump"
+        );
+        let backups = db.list_backups().await.unwrap();
         assert_eq!(backups.len(), 2);
         assert!(std::path::Path::new(&backups[0].file_path).is_file());
         assert!(std::path::Path::new(&backups[1].file_path).is_file());
@@ -2238,13 +2319,13 @@ mod tests {
         let data_dir = parent.join("data");
         let backup_dir = data_dir.join("backups");
         std::fs::create_dir_all(&backup_dir).unwrap();
-        let db_path = parent.join("metadata.db");
-        let db = std::sync::Arc::new(crate::db::Database::open(db_path.to_str().unwrap()).unwrap());
+        let database = BackupDatabase::new().await;
+        let db = database.store.clone();
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
         unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &data_dir); }
         let app = Router::new()
             .route("/api/backups/upload", put(upload_backup))
-            .with_state(BackupMetadataRepository::Sqlite(db.clone()));
+            .with_state(database.repository());
         let boundary = "invalid-backup-boundary";
         let body = format!(
             "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"invalid.tar.gz\"\r\nContent-Type: application/gzip\r\n\r\nnot a tarball\r\n--{boundary}--\r\n"
@@ -2270,7 +2351,7 @@ mod tests {
         }
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
-        assert!(db.list_backups().unwrap().is_empty());
+        assert!(db.list_backups().await.unwrap().is_empty());
         assert!(std::fs::read_dir(&backup_dir).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(parent);
     }
@@ -2287,14 +2368,15 @@ mod tests {
         std::fs::create_dir_all(&install_dir).unwrap();
         std::fs::create_dir_all(data_dir.join("backups")).unwrap();
         std::fs::write(install_dir.join("old.txt"), b"old install").unwrap();
-        std::fs::write(data_dir.join("signage.db"), b"old database").unwrap();
+        std::fs::write(data_dir.join("notes.txt"), b"old data").unwrap();
 
         let archive_path = data_dir.join("backups/backup.tar.gz");
         let archive_file = std::fs::File::create(&archive_path).unwrap();
         let encoder = GzEncoder::new(archive_file, Compression::default());
         let mut builder = Builder::new(encoder);
         append_test_file(&mut builder, "app/restored.txt", b"restored install");
-        append_test_file(&mut builder, "data/signage.db", b"restored database");
+        append_test_file(&mut builder, "data/notes.txt", b"restored data");
+        append_test_file(&mut builder, "data/postgresql.sql", TEST_DUMP);
         append_test_file(
             &mut builder,
             "data/trusted-services/example.weather/manifest.json",
@@ -2302,15 +2384,15 @@ mod tests {
         );
         builder.into_inner().unwrap().finish().unwrap();
 
-        let db_path = parent.join("metadata.db");
-        let db = crate::db::Database::open(db_path.to_str().unwrap()).unwrap();
-        db.insert_backup(&crate::models::Backup {
+        let database = BackupDatabase::new().await;
+        database.store.insert_backup(&crate::models::Backup {
             id: "confirmed".to_string(),
             name: "Confirmed".to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             file_path: archive_path.to_string_lossy().to_string(),
             size_bytes: std::fs::metadata(&archive_path).unwrap().len(),
         })
+        .await
         .unwrap();
 
         let old_cwd = std::env::current_dir().unwrap();
@@ -2325,7 +2407,7 @@ mod tests {
         }
         let app = Router::new()
             .route("/api/backups/{id}", put(restore_backup))
-            .with_state(BackupMetadataRepository::Sqlite(std::sync::Arc::new(db)));
+            .with_state(database.repository());
         let response = app
             .oneshot(
                 Request::builder()
@@ -2360,7 +2442,15 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["status"], "restored");
         assert_eq!(std::fs::read(install_dir.join("restored.txt")).unwrap(), b"restored install");
-        assert_eq!(std::fs::read(data_dir.join("signage.db")).unwrap(), b"restored database");
+        assert_eq!(std::fs::read(data_dir.join("notes.txt")).unwrap(), b"restored data");
+        let restored = database.reopen().await;
+        let marker: String = restored
+            .client_for_tests()
+            .query_one("SELECT value FROM restore_marker", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(marker, "restored", "the PostgreSQL dump was restored");
         assert_eq!(
             std::fs::read(data_dir.join("trusted-services/example.weather/manifest.json")).unwrap(),
             b"restored manifest"
@@ -2414,17 +2504,19 @@ mod tests {
         )
         .unwrap();
 
-        let signage_db_path = data_dir.join("signage.db");
-        let signage_db = crate::db::Database::open(signage_db_path.to_str().unwrap()).unwrap();
-        signage_db
+        let database = BackupDatabase::new().await;
+        database
+            .store
             .set_addon_storage(
                 "example.weather",
                 "settings",
                 "{\"units\":\"metric\"}",
                 "2026-10-15T00:00:00Z",
             )
+            .await
             .unwrap();
-        signage_db
+        database
+            .store
             .record_audit_event(
                 Some("trusted-service"),
                 Some("service"),
@@ -2434,13 +2526,8 @@ mod tests {
                 Some("activation_instance=activation-1;operation=put"),
                 "2026-10-15T00:00:01Z",
             )
+            .await
             .unwrap();
-        drop(signage_db);
-
-        let metadata_db_path = parent.join("metadata.db");
-        let metadata_db = std::sync::Arc::new(
-            crate::db::Database::open(metadata_db_path.to_str().unwrap()).unwrap(),
-        );
         let old_cwd = std::env::current_dir().unwrap();
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
         let old_service_name = std::env::var_os("SIGNAGE_SERVICE_NAME");
@@ -2454,7 +2541,7 @@ mod tests {
 
         let create_app = Router::new()
             .route("/api/backups", post(create_backup))
-            .with_state(BackupMetadataRepository::Sqlite(metadata_db.clone()));
+            .with_state(database.repository());
         let create_response = create_app
             .oneshot(
                 Request::builder()
@@ -2470,11 +2557,12 @@ mod tests {
             serde_json::from_slice(&to_bytes(create_response.into_body(), 1024 * 1024).await.unwrap())
                 .unwrap();
 
-        let mutated_db = crate::db::Database::open(signage_db_path.to_str().unwrap()).unwrap();
-        mutated_db
+        database
+            .store
             .delete_addon_storage_namespace("example.weather")
+            .await
             .unwrap();
-        drop(mutated_db);
+        assert_eq!(database.store.get_addon_storage("example.weather", "settings").await.unwrap(), None);
         std::fs::write(trusted_dir.join("manifest.json"), b"mutated manifest").unwrap();
         std::fs::remove_file(trusted_dir.join("manifest.sig")).unwrap();
         std::fs::remove_file(trusted_dir.join("image.sig")).unwrap();
@@ -2483,7 +2571,7 @@ mod tests {
 
         let restore_app = Router::new()
             .route("/api/backups/{id}", put(restore_backup))
-            .with_state(BackupMetadataRepository::Sqlite(metadata_db));
+            .with_state(database.repository());
         let restore_response = restore_app
             .oneshot(
                 Request::builder()
@@ -2520,13 +2608,14 @@ mod tests {
             "body={}",
             String::from_utf8_lossy(&restore_body)
         );
-        let restored_db = crate::db::Database::open(signage_db_path.to_str().unwrap()).unwrap();
+        let restored_db = database.reopen().await;
         let storage = restored_db
             .get_addon_storage("example.weather", "settings")
+            .await
             .unwrap()
             .unwrap();
         assert_eq!(storage, "{\"units\":\"metric\"}");
-        let audit_events = restored_db.list_audit_events(10).unwrap();
+        let audit_events = restored_db.list_audit_events(10).await.unwrap();
         assert!(audit_events.iter().any(|event| {
             event.event_type == "trusted_service_database"
                 && event.target.as_deref() == Some("example.weather")
@@ -2574,7 +2663,7 @@ mod tests {
         let encoder = GzEncoder::new(archive_file, Compression::default());
         let mut builder = Builder::new(encoder);
         append_test_file(&mut builder, "app/server", b"binary");
-        append_test_file(&mut builder, "data/signage.db", b"sqlite");
+        append_test_file(&mut builder, "data/postgresql.sql", TEST_DUMP);
         append_test_file(
             &mut builder,
             "data/trusted-services/example.weather/manifest.json",
@@ -2582,15 +2671,15 @@ mod tests {
         );
         builder.into_inner().unwrap().finish().unwrap();
 
-        let db_path = root.join("metadata.db");
-        let db = crate::db::Database::open(db_path.to_str().unwrap()).unwrap();
-        db.insert_backup(&crate::models::Backup {
+        let database = BackupDatabase::new().await;
+        database.store.insert_backup(&crate::models::Backup {
             id: "dry-run".to_string(),
             name: "Dry run".to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
             file_path: archive_path.to_string_lossy().to_string(),
             size_bytes: std::fs::metadata(&archive_path).unwrap().len(),
         })
+        .await
         .unwrap();
 
         let old_cwd = std::env::current_dir().unwrap();
@@ -2601,7 +2690,7 @@ mod tests {
         }
         let app = Router::new()
             .route("/api/backups/{id}", put(restore_backup))
-            .with_state(BackupMetadataRepository::Sqlite(std::sync::Arc::new(db)));
+            .with_state(database.repository());
         let response = app
             .oneshot(
                 Request::builder()
@@ -2617,7 +2706,7 @@ mod tests {
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["status"], "dry_run");
         assert_eq!(payload["report"]["contains_core_database"], true);
-        assert_eq!(payload["report"]["contains_postgresql_dump"], false);
+        assert_eq!(payload["report"]["contains_postgresql_dump"], true);
         assert_eq!(payload["report"]["contains_trusted_service_staging"], true);
         assert_eq!(payload["report"]["warnings"].as_array().unwrap().len(), 0);
 

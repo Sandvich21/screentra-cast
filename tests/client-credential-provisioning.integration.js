@@ -3,7 +3,6 @@ const path = require('path');
 
 const root = path.resolve(__dirname, '..');
 const api = fs.readFileSync(path.join(root, 'src/api.rs'), 'utf8');
-const db = fs.readFileSync(path.join(root, 'src/db.rs'), 'utf8');
 const postgres = fs.readFileSync(path.join(root, 'src/postgres.rs'), 'utf8');
 const migration = fs.readFileSync(path.join(root, 'migrations/postgres/0001_initial.sql'), 'utf8');
 const installer = fs.readFileSync(path.join(root, 'static/install/player-client.sh'), 'utf8');
@@ -31,9 +30,8 @@ assertIncludes(api, 'Sha256', 'server token hashing');
 assertIncludes(api, 'client authentication token required', 'registration authentication rejection');
 assertIncludes(api, 'ConstantTimeEq', 'constant-time token comparison');
 assertIncludes(api, 'get_client_auth_token_hash', 'server token lookup');
-assertIncludes(db, 'client_auth_token_hash TEXT', 'SQLite client credential column');
-assertIncludes(db, 'COALESCE(excluded.client_auth_token_hash, client_auth_token_hash)', 'SQLite credential preservation');
 assertIncludes(postgres, 'client_auth_token_hash', 'PostgreSQL credential wiring');
+assertIncludes(postgres, 'client_auth_token_hash=COALESCE(EXCLUDED.client_auth_token_hash, clients.client_auth_token_hash)', 'PostgreSQL credential preservation');
 assertIncludes(migration, 'client_auth_token_hash text', 'PostgreSQL client credential column');
 assertIncludes(installer, 'client-auth-token', 'persistent client credential path');
 assertIncludes(installer, 'secrets.token_urlsafe', 'client credential generation');

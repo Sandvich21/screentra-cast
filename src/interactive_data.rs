@@ -3,8 +3,8 @@
 //! A table is metadata (`data_tables`, `data_fields`, `data_table_versions`)
 //! and every submission is one JSON record in `data_records`, keyed by the
 //! immutable field keys. No SQL is ever built from user input: identifiers are
-//! fixed in this file and every value is a bound parameter. The same SQL runs
-//! on SQLite and PostgreSQL (`?N` placeholders, TEXT and BIGINT columns).
+//! fixed in this file and every value is a bound parameter. Statements are written
+//! with `?N` placeholders (rewritten to `$N` for PostgreSQL) over TEXT and BIGINT columns.
 //!
 //! Versioning: every schema change writes a full field list to
 //! `data_table_versions`. Publishing a layout pins the bound table's schema
@@ -86,24 +86,6 @@ impl DVal {
     }
     pub fn s(&self) -> String { self.text().unwrap_or_default() }
 
-    pub fn to_sqlite(&self) -> rusqlite::types::Value {
-        use rusqlite::types::Value as V;
-        match self {
-            Self::Int(Some(n)) => V::Integer(*n),
-            Self::Text(Some(s)) => V::Text(s.clone()),
-            _ => V::Null,
-        }
-    }
-    pub fn from_sqlite(value: rusqlite::types::ValueRef<'_>) -> Self {
-        use rusqlite::types::ValueRef as R;
-        match value {
-            R::Null => Self::Text(None),
-            R::Integer(n) => Self::Int(Some(n)),
-            R::Real(f) => Self::Text(Some(f.to_string())),
-            R::Text(t) => Self::Text(Some(String::from_utf8_lossy(t).into_owned())),
-            R::Blob(b) => Self::Text(Some(String::from_utf8_lossy(b).into_owned())),
-        }
-    }
     pub fn to_postgres(&self) -> Box<dyn tokio_postgres::types::ToSql + Sync + Send> {
         match self {
             Self::Int(v) => Box::new(*v),
@@ -157,54 +139,20 @@ pub fn to_postgres_placeholders(sql: &str) -> String {
     out
 }
 
-const SCHEMA_SQL: &str = include_str!("../migrations/postgres/0009_interactive_data.sql");
 pub(crate) const DESTINATIONS_SQL: &str = include_str!("../migrations/postgres/0014_layout_destinations.sql");
-
-fn shared_schema_sql() -> String {
-    let shared = SCHEMA_SQL.split("-- @postgres-only").next().unwrap_or(SCHEMA_SQL);
-    shared.replace("BIGINT", "INTEGER")
-}
-
-pub fn ensure_sqlite_schema(db: &crate::db::Database) -> Result<(), String> {
-    db.data_batch(&shared_schema_sql())?;
-    db.data_batch(&DESTINATIONS_SQL.replace("BIGINT", "INTEGER"))?;
-    for (table, column, ty) in [
-        ("layout_revisions", "note", "TEXT"),
-        ("layout_revisions", "restored_from", "INTEGER"),
-        ("layout_revisions", "data_table_id", "TEXT"),
-        ("layout_revisions", "data_schema_version", "INTEGER"),
-        ("interactive_submissions", "field_key", "TEXT"),
-        ("interactive_submissions", "link_id", "TEXT"),
-    ] {
-        let exists = db
-            .data_query(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), &[DVal::t(column)])?
-            .first()
-            .and_then(|row| row.first())
-            .and_then(DVal::int)
-            .unwrap_or(0)
-            > 0;
-        if !exists {
-            db.data_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
-        }
-    }
-    Ok(())
-}
 
 pub(crate) async fn q(repo: &ClientRepository, sql: &str, params: &[DVal]) -> Result<Vec<Vec<DVal>>, String> {
     match repo {
-        ClientRepository::Sqlite(db) => db.data_query(sql, params),
         ClientRepository::Postgres(store) => store.data_query(sql, params).await,
     }
 }
 pub(crate) async fn x(repo: &ClientRepository, sql: &str, params: &[DVal]) -> Result<u64, String> {
     match repo {
-        ClientRepository::Sqlite(db) => db.data_exec(sql, params),
         ClientRepository::Postgres(store) => store.data_exec(sql, params).await,
     }
 }
 pub(crate) async fn tx(repo: &ClientRepository, statements: &[DStmt]) -> Result<Vec<u64>, TxError> {
     match repo {
-        ClientRepository::Sqlite(db) => db.data_tx(statements),
         ClientRepository::Postgres(store) => store.data_tx(statements).await,
     }
 }

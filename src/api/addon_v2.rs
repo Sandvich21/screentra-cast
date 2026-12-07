@@ -458,7 +458,7 @@ mod tests {
         let _lock = crate::PROCESS_ENV_TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
         let signer = key();
         let _env = isolate(&[trust_key(&signer, Tier::ThirdParty, &["acme"])]);
-        let state = RuntimeState::sqlite(Arc::new(Database::open(":memory:").unwrap()));
+        let state = crate::test_db::runtime_state().await;
         let admin = app("admin", state.clone());
         let operator = app("operator", state.clone());
         let v1 = archive("acme.http", "1.0.0", &signer);
@@ -536,7 +536,7 @@ mod tests {
         let _lock = crate::PROCESS_ENV_TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
         let signer = key();
         let _env = isolate(&[trust_key(&signer, Tier::ThirdParty, &["acme"])]);
-        let state = RuntimeState::sqlite(Arc::new(Database::open(":memory:").unwrap()));
+        let state = crate::test_db::runtime_state().await;
         let admin = app("admin", state.clone());
         let operator = app("operator", state.clone());
         let manifest: crate::addon_pkg::manifest::PackageManifest = serde_json::from_value(serde_json::json!({
@@ -588,7 +588,7 @@ mod tests {
     async fn v2_routes_do_not_touch_disk_when_unused() {
         let _lock = crate::PROCESS_ENV_TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
         let env = isolate(&[]);
-        let state = RuntimeState::sqlite(Arc::new(Database::open(":memory:").unwrap()));
+        let state = crate::test_db::runtime_state().await;
         let admin = app("admin", state);
         let (status, body) = call(&admin, "GET", "/api/addons/_v2", None).await;
         assert_eq!(status, StatusCode::OK);

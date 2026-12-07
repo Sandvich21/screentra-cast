@@ -562,58 +562,6 @@ pub fn collect_news_feed_urls(layouts: &[crate::models::Layout]) -> Vec<(String,
     out
 }
 
-/// Refresh all feeds that are older than `max_age_secs`. Called by the
-/// maintenance loop. Returns a count of feeds that were updated.
-pub fn refresh_stale_feeds(
-    db: &crate::db::Database,
-    http_client: Option<&reqwest::blocking::Client>,
-    max_age_secs: i64,
-) -> Result<usize, String> {
-    let stale = db.get_news_feeds_needing_refresh(max_age_secs)?;
-    if stale.is_empty() {
-        return Ok(0);
-    }
-    // If we didn't get a client, build one (used by the maintenance loop
-    // which keeps a single client alive for its lifetime).
-    let owned_client;
-    let client = match http_client {
-        Some(c) => c,
-        None => {
-            owned_client = reqwest::blocking::Client::builder()
-                .user_agent(USER_AGENT)
-                .timeout(FETCH_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .map_err(|e| format!("client build: {e}"))?;
-            &owned_client
-        }
-    };
-    let mut updated = 0;
-    for feed in stale {
-        match fetch_one(db, client, &feed) {
-            Ok(true) => updated += 1,
-            Ok(false) => {}
-            Err(e) => {
-                eprintln!("news: refresh {} failed: {e}", feed.url);
-                let _ = db.record_news_feed_error(&feed.url, &e);
-            }
-        }
-    }
-    Ok(updated)
-}
-
-/// Public wrapper around the private `fetch_one` so the API layer
-/// can re-fetch a single feed by id without going through the
-/// staleness filter. Returns `true` if the feed was actually
-/// updated, `false` if the server returned 304 Not Modified.
-pub fn fetch_one_with_client(
-    db: &crate::db::Database,
-    client: &reqwest::blocking::Client,
-    feed: &NewsFeed,
-) -> Result<bool, String> {
-    fetch_one(db, client, feed)
-}
-
 /// Result of fetching one cached feed without choosing a storage backend.
 #[derive(Debug, Clone)]
 pub struct CachedFeedUpdate {
@@ -625,7 +573,7 @@ pub struct CachedFeedUpdate {
 }
 
 /// Fetch one feed using a caller-provided blocking client. Storage is left
-/// to the caller so SQLite and PostgreSQL repositories can share this path.
+/// to the caller (the PostgreSQL client repository).
 pub fn fetch_one_update_with_client(
     client: &reqwest::blocking::Client,
     feed: &NewsFeed,
@@ -694,27 +642,6 @@ pub fn fetch_one_update_with_client(
         new_last_modified,
         not_modified: false,
     })
-}
-
-fn fetch_one(
-    db: &crate::db::Database,
-    client: &reqwest::blocking::Client,
-    feed: &NewsFeed,
-) -> Result<bool, String> {
-    let update = fetch_one_update_with_client(client, feed)?;
-    let now = chrono::Utc::now().to_rfc3339();
-    if update.not_modified {
-        db.mark_news_feed_fetched(&feed.url, &now)?;
-        return Ok(false);
-    }
-    db.upsert_news_feed(
-        &feed.url,
-        &update.title,
-        &update.headlines_json,
-        update.new_etag.as_deref(),
-        update.new_last_modified.as_deref(),
-    )?;
-    Ok(true)
 }
 
 #[cfg(test)]

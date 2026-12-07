@@ -95,7 +95,7 @@ fn textbox(id: &str, label: &str, dest: Value) -> Value {
 
 /// A layout with five boxes that can feed a table, the requisition form and a sheet.
 async fn fixture(dests: &[&str], google_columns: bool) -> Fx {
-    let repo = test_repo();
+    let repo = test_repo().await;
     ensure_templates(&repo).await.unwrap();
     let (table, fields) = idata::create_table(&repo, NewTable {
         name: "Front desk log", description: None, source: "test", template_id: None, pii_level: None, slug: None, id: None,
@@ -372,7 +372,7 @@ async fn publishing_keeps_the_old_shape_for_one_destination_and_lists_several() 
 
 #[tokio::test]
 async fn old_bindings_move_to_the_matching_destination() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     ensure_templates(&repo).await.unwrap();
     let t = load_template(&repo, "requisition").await.unwrap().unwrap();
     let eb: layout::EsignBinding = serde_json::from_value(json!({"template_id": t.id})).unwrap();
@@ -425,7 +425,7 @@ async fn test_mode_describes_every_destination_and_writes_nothing() {
 
 #[tokio::test]
 async fn test_mode_of_a_single_form_layout_is_what_it_was() {
-    let repo = test_repo();
+    let repo = test_repo().await;
     setup(&repo).await;
     let (layout_id, rev) = publish_bound_layout(&repo, "requisition", json!({"mode": "entry", "section": "items", "identity": "anonymous", "signature_required": false})).await;
     let p = entry(&layout_id, rev, "lobby-1", "2026-12-08T14:00:00Z", json!({"f.department": "Front desk", "r.description": "Printer paper", "r.qty": 3, "r.unit_price": 12.49}));

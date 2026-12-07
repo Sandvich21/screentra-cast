@@ -191,7 +191,7 @@ The following packages are sufficient for a Debian 13 amd64 build host:
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
-  git build-essential cmake pkg-config libssl-dev libsqlite3-dev libpq-dev \
+  git build-essential cmake pkg-config libssl-dev libpq-dev postgresql \
   nodejs npm python3
 ```
 
@@ -211,12 +211,36 @@ git clone https://github.com/Sandvich21/screentra-cast.git
 cd screentra-cast
 
 cargo build --release
-cargo test --release
+tools/test-postgres.sh cargo test --release
 python3 -B -m py_compile tools/*.py player-client/scripts/*.py iso/tests/*.py
 
 while IFS= read -r file; do node --check "$file"; done < <(git ls-files '*.js')
 while IFS= read -r file; do bash -n "$file"; done < <(git ls-files '*.sh')
 ```
+
+### Database and tests
+
+PostgreSQL is the only supported database. The server reads
+`SIGNAGE_DATABASE_URL` (libpq `key=value` form such as
+`host=/var/run/postgresql dbname=screentra_cast user=board`, or a
+`postgres://` URL) and applies the migrations in `migrations/postgres/` at
+start-up. `SIGNAGE_REPOSITORY_BACKEND` may be left unset or set to `postgres`;
+the old `sqlite` value is refused at start-up.
+
+The Rust tests need a PostgreSQL server they can create databases on.
+`tools/test-postgres.sh` starts a throwaway cluster (`initdb` from the
+`postgresql` package) on port 55432, sets `TEST_DATABASE_URL`, runs the given
+command (default `cargo test --bin screentra-cast`), and deletes the cluster
+afterwards. Each test clones its own empty database from a migrated template,
+so tests run in parallel. In CI, point `TEST_DATABASE_URL` at a Postgres
+service (a role with `CREATEDB`) and the script runs the command directly. The
+backup tests also call `pg_dump` and `psql` from `/usr/bin`.
+
+Servers installed before PostgreSQL became the default kept their data in
+`data/signage.db`. Current releases cannot open that file: import a copy of it
+with `tools/migrate_sqlite_to_postgres.py` (see `--help`; `--dry-run` inspects
+the file without writing anything), then set `SIGNAGE_REPOSITORY_BACKEND=postgres`
+and `SIGNAGE_DATABASE_URL`.
 
 The release server binary is produced at:
 
@@ -305,10 +329,10 @@ for the gated client-delivery phase; no custom client code is loaded yet.
 
 Core-owned namespaced addon storage is available through the authenticated admin
 boundary at `GET|PUT|DELETE /api/addons/{addon_id}/storage/{storage_key}`. Values
-are JSON text bounded to 64 KiB, keys are bounded to 128 bytes, and both SQLite
-and PostgreSQL use the same namespace/key contract with upsert and delete
-semantics. This API does not expose raw SQL, arbitrary table creation, the main
-SQLite file, credentials, or unrelated core tables; trusted server containers
+are JSON text bounded to 64 KiB, keys are bounded to 128 bytes, and storage
+uses a namespace/key contract with upsert and delete semantics. This API does
+not expose raw SQL, arbitrary table creation, the core database, credentials,
+or unrelated core tables; trusted server containers
 remain disabled until their separate capability and isolation runtime exists.
 
 Unsigned executable server code and client JavaScript are rejected. A signed

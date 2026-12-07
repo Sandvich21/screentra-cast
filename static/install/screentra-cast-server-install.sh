@@ -470,7 +470,7 @@ if [ "$FRESH_INSTALL" = "true" ]; then
     env_lines[SIGNAGE_REPOSITORY_BACKEND]="postgres"
     env_lines[SIGNAGE_DATABASE_URL]="host=/var/run/postgresql dbname=$POSTGRES_DB user=$BOARD_USER"
 elif [ "${env_lines[SIGNAGE_REPOSITORY_BACKEND]:-}" != "postgres" ]; then
-    log "FATAL: Existing installation is not PostgreSQL-backed. Refusing to silently abandon its SQLite database. Migrate it first, then rerun the installer."
+    log "FATAL: Existing installation is not PostgreSQL-backed (SIGNAGE_REPOSITORY_BACKEND is not 'postgres'). This server version has no SQLite support. Migrate the old SQLite database with tools/migrate_sqlite_to_postgres.py first, then rerun the installer."
     exit 1
 elif [ -z "${env_lines[SIGNAGE_DATABASE_URL]:-}" ]; then
     log "FATAL: Existing PostgreSQL installation is missing SIGNAGE_DATABASE_URL."

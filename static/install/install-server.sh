@@ -1,4 +1,8 @@
 #!/usr/bin/env bash
+# Legacy developer installer (user service, HTTP only). It does not provision
+# PostgreSQL: point SIGNAGE_DATABASE_URL at an existing database, or use
+# static/install/screentra-cast-server-install.sh, which installs and
+# configures PostgreSQL for production servers.
 set -euo pipefail
 INSTALL_DIR="${RIPLEY_SERVER_DIR:-$HOME/ripley-kiosk}"
 START_SERVICE="${RIPLEY_START_SERVER:-1}"
@@ -35,7 +39,6 @@ install_pkg(){
 
 install_pkg curl      curl wget
 install_pkg rsync     rsync
-install_pkg sqlite3   sqlite3
 install_pkg ffmpeg    ffmpeg
 
 # Install or build binary
@@ -68,9 +71,17 @@ ENV_DIR="$HOME/.config/ripley-kiosk"
 ENV_FILE="$ENV_DIR/server.env"
 mkdir -p "$ENV_DIR"
 if [ ! -f "$ENV_FILE" ]; then
+  if [ -z "${SIGNAGE_DATABASE_URL:-}" ]; then
+    echo "SIGNAGE_DATABASE_URL is required (PostgreSQL is the only supported database)," >&2
+    echo "for example: SIGNAGE_DATABASE_URL='host=/var/run/postgresql dbname=screentra_cast user=$USER'" >&2
+    echo "Production servers: use static/install/screentra-cast-server-install.sh instead." >&2
+    exit 1
+  fi
   log "Writing server env at $ENV_FILE"
   cat > "$ENV_FILE" <<EOF
 SIGNAGE_TLS=0
+SIGNAGE_REPOSITORY_BACKEND=postgres
+SIGNAGE_DATABASE_URL=${SIGNAGE_DATABASE_URL}
 SIGNAGE_ADMIN_PASSWORD=${SIGNAGE_ADMIN_PASSWORD:-change-me-now}
 RUST_LOG=info
 EOF

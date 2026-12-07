@@ -1,14 +1,12 @@
-//! PostgreSQL connection and migration bootstrap for the server runtime.
+//! PostgreSQL repository: connection, schema migrations and every query the server runs.
 //!
-//! The normal server path still opens SQLite until the repository backend is
-//! replaced. The explicit `--postgres-schema` probe gives deployment tooling a
-//! safe way to validate configuration and initialize the PostgreSQL schema
-//! without changing the current default runtime.
+//! PostgreSQL is the only supported database. `SIGNAGE_DATABASE_URL` names the database; tests use
+//! `TEST_DATABASE_URL` and one throwaway database per test (see `crate::test_db`).
 
-use crate::db::UserRecord;
+use crate::records::UserRecord;
 use crate::schedule::ScheduleEntry;
 use crate::models::{AddLayoutSetEntry, Backup, DisplayAssignment, DisplayState, Layout, LayoutFolder, LayoutRevision, LayoutSetEntry, LayoutSetSummary, LayoutSetWithItems, NewsFeed, ScheduleRun, AuditEvent, TemplateMeta, UpdateLayoutSetEntry, Widget, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType};
-use crate::db::{ClientAdminUser, ClientDisplayRecord, ClientDisplayRegistration, ClientRegistration};
+use crate::records::{ClientAdminUser, ClientDisplayRecord, ClientDisplayRegistration, ClientRegistration};
 use tokio_postgres::types::ToSql;
 use tokio_postgres::{Client, NoTls};
 use uuid::Uuid;
@@ -38,13 +36,41 @@ fn database_url_from(value: Option<String>) -> Result<String, String> {
     Ok(value)
 }
 
+/// Where the server's data lives, for the version page: `PostgreSQL <dbname> on <host>[:port]`.
+/// Never includes the user name or password.
+pub fn describe_configured_database() -> String {
+    match configured_database_url() {
+        Ok(url) => describe_database_url(&url),
+        Err(_) => "PostgreSQL (SIGNAGE_DATABASE_URL not set)".to_string(),
+    }
+}
+
+fn describe_database_url(url: &str) -> String {
+    let Ok(config) = url.parse::<tokio_postgres::Config>() else {
+        return "PostgreSQL (unparseable SIGNAGE_DATABASE_URL)".to_string();
+    };
+    let dbname = config.get_dbname().unwrap_or("(default database)");
+    let host = config
+        .get_hosts()
+        .first()
+        .map(|host| match host {
+            tokio_postgres::config::Host::Tcp(name) => name.clone(),
+            #[cfg(unix)]
+            tokio_postgres::config::Host::Unix(path) => path.display().to_string(),
+        })
+        .unwrap_or_else(|| "localhost".to_string());
+    match config.get_ports().first() {
+        Some(port) if *port != 5432 => format!("PostgreSQL {dbname} on {host}:{port}"),
+        _ => format!("PostgreSQL {dbname} on {host}"),
+    }
+}
+
 fn persisted_layout_id(layout_id: &str) -> Option<&str> {
     (!layout_id.trim().is_empty()).then_some(layout_id)
 }
 
-async fn connect() -> Result<Client, String> {
-    let url = configured_database_url()?;
-    let (client, connection) = tokio_postgres::connect(&url, NoTls)
+async fn connect_url(url: &str) -> Result<Client, String> {
+    let (client, connection) = tokio_postgres::connect(url, NoTls)
         .await
         .map_err(|error| format!("PostgreSQL connection failed: {error}"))?;
     tokio::spawn(async move {
@@ -57,6 +83,8 @@ async fn connect() -> Result<Client, String> {
 
 pub struct PostgresStore {
     client: Client,
+    /// Connection string this store was opened with; transactions open their own connection to it.
+    url: String,
 }
 
 impl PostgresStore {
@@ -97,12 +125,18 @@ impl PostgresStore {
             .map_err(|error| format!("data exec: {error}"))
     }
 
+    /// The store's own connection, for test assertions in other modules.
+    #[cfg(test)]
+    pub(crate) fn client_for_tests(&self) -> &Client {
+        &self.client
+    }
+
     pub(crate) async fn data_tx(
         &self,
         statements: &[crate::interactive_data::DStmt],
     ) -> Result<Vec<u64>, crate::interactive_data::TxError> {
         use crate::interactive_data::TxError;
-        let mut client = connect().await.map_err(TxError::Other)?;
+        let mut client = connect_url(&self.url).await.map_err(TxError::Other)?;
         let tx = client
             .transaction()
             .await
@@ -126,8 +160,14 @@ impl PostgresStore {
         Ok(counts)
     }
 
+    /// Connect to the database named by `SIGNAGE_DATABASE_URL`.
     pub async fn connect() -> Result<Self, String> {
-        let store = Self { client: connect().await? };
+        Self::connect_url(&configured_database_url()?).await
+    }
+
+    /// Connect to an explicit database (tests use one database per test).
+    pub async fn connect_url(url: &str) -> Result<Self, String> {
+        let store = Self { client: connect_url(url).await?, url: url.to_string() };
         store
             .client
             .batch_execute(
@@ -503,7 +543,7 @@ impl PostgresStore {
         if client_ids.len() > MAX_TABLE_ROWS as usize {
             return Err("too many client ids".to_string());
         }
-        let mut transaction_client = connect().await?;
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -565,7 +605,7 @@ impl PostgresStore {
     }
 
     pub async fn create_virtual_client(&self, id: &str, name: &str) -> Result<(), String> {
-        let mut transaction_client = connect().await?;
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -866,7 +906,10 @@ impl PostgresStore {
         client_id: &str,
         assignments: &[(i64, Option<String>)],
     ) -> Result<usize, String> {
-        let mut transaction_client = connect().await?;
+        if assignments.len() > MAX_TABLE_ROWS as usize {
+            return Err("too many scene assignments".to_string());
+        }
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -946,7 +989,10 @@ impl PostgresStore {
         assignments: &[(i64, Option<String>)],
         update: bool,
     ) -> Result<bool, String> {
-        let mut transaction_client = connect().await?;
+        if assignments.len() > MAX_TABLE_ROWS as usize {
+            return Err("too many scene assignments".to_string());
+        }
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -1001,7 +1047,7 @@ impl PostgresStore {
     }
 
     pub async fn delete_scene(&self, scene_id: &str) -> Result<usize, String> {
-        let mut transaction_client = connect().await?;
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -1084,7 +1130,7 @@ impl PostgresStore {
     ) -> Result<(), String> {
         let burst_limit = crate::rate_limit::CLIENT_COMMAND_BURST_LIMIT;
         // `$7` is used in PostgreSQL as a double-precision interval multiplier.
-        // Keep the policy constant integral for SQLite and cooldown messages, but
+        // Keep the policy constant integral for cooldown messages, but
         // bind the PostgreSQL parameter as f64 so tokio-postgres accepts float8.
         let cooldown_secs = crate::rate_limit::CLIENT_COMMAND_BURST_COOLDOWN_SECS as f64;
         let payload_param = payload.map(str::to_owned);
@@ -1470,7 +1516,7 @@ impl PostgresStore {
         password_hash: &str,
         now: &str,
     ) -> Result<bool, String> {
-        let mut transaction_client = connect().await?;
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -1699,7 +1745,7 @@ impl PostgresStore {
     }
     pub async fn list_schedule_runs(&self, limit: i64) -> Result<Vec<ScheduleRun>, String> {
         let limit = limit.clamp(1, 500);
-        self.client.query("SELECT id,schedule_id,action,target,success,message,occurred_at FROM schedule_runs ORDER BY occurred_at DESC LIMIT $1", &[&limit]).await.map(|rows| rows.into_iter().map(|row| ScheduleRun { id: row.get(0), schedule_id: row.get(1), action: row.get(2), target: row.get(3), success: row.get(4), message: row.get(5), occurred_at: row.get(6) }).collect()).map_err(|error| format!("list schedule runs: {error}"))
+        self.client.query("SELECT id,schedule_id,action,target,success,message,occurred_at FROM schedule_runs ORDER BY occurred_at DESC, id DESC LIMIT $1", &[&limit]).await.map(|rows| rows.into_iter().map(|row| ScheduleRun { id: row.get(0), schedule_id: row.get(1), action: row.get(2), target: row.get(3), success: row.get(4), message: row.get(5), occurred_at: row.get(6) }).collect()).map_err(|error| format!("list schedule runs: {error}"))
     }
     pub async fn record_audit_event(
         &self,
@@ -1898,7 +1944,7 @@ impl PostgresStore {
     }
 
     pub async fn create_layout_set(&self, set: &LayoutSetWithItems) -> Result<(), String> {
-        let mut transaction_client = connect().await?;
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -1929,7 +1975,7 @@ impl PostgresStore {
     }
 
     pub async fn update_layout_set(&self, set: &LayoutSetWithItems) -> Result<(), String> {
-        let mut transaction_client = connect().await?;
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -2028,7 +2074,7 @@ impl PostgresStore {
     }
 
     pub async fn add_layout_set_entry(&self, layout_set_id: &str, entry: &AddLayoutSetEntry) -> Result<(), String> {
-        let mut transaction_client = connect().await?;
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client.transaction().await.map_err(|error| format!("begin layout set entry add: {error}"))?;
         let id = Uuid::new_v4().to_string();
         let position = entry.position as i32;
@@ -2044,7 +2090,7 @@ impl PostgresStore {
     }
 
     pub async fn update_layout_set_entry(&self, entry_id: &str, update: &UpdateLayoutSetEntry) -> Result<(), String> {
-        let mut transaction_client = connect().await?;
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client.transaction().await.map_err(|error| format!("begin layout set entry update: {error}"))?;
         if let Some(position) = update.position {
             transaction.execute("UPDATE layout_set_entries SET order_index=$1 WHERE id=$2", &[&(position as i32), &entry_id]).await.map_err(|error| format!("update layout set entry position: {error}"))?;
@@ -2061,7 +2107,10 @@ impl PostgresStore {
     }
 
     pub async fn replace_layout_set_entries(&self, layout_set_id: &str, entries: Vec<LayoutSetEntry>) -> Result<(), String> {
-        let mut transaction_client = connect().await?;
+        if entries.len() > MAX_TABLE_ROWS as usize {
+            return Err("too many layout set entries".to_string());
+        }
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client.transaction().await.map_err(|error| format!("begin layout set entry replacement: {error}"))?;
         transaction.execute("DELETE FROM layout_set_entries WHERE layout_set_id=$1", &[&layout_set_id]).await.map_err(|error| format!("delete replaced layout set entries: {error}"))?;
         for item in &entries {
@@ -2619,7 +2668,7 @@ impl PostgresStore {
     }
 
     pub async fn delete_client(&self, client_id: &str) -> Result<bool, String> {
-        let mut transaction_client = connect().await?;
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -2652,7 +2701,7 @@ impl PostgresStore {
     }
 
     pub async fn delete_virtual_client(&self, client_id: &str) -> Result<bool, String> {
-        let mut transaction_client = connect().await?;
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -2788,7 +2837,7 @@ impl PostgresStore {
         client_id: &str,
         keys: &[String],
     ) -> Result<bool, String> {
-        let mut connection = connect().await?;
+        let mut connection = connect_url(&self.url).await?;
         let transaction = connection
             .transaction()
             .await
@@ -2932,7 +2981,7 @@ impl PostgresStore {
         client: &ClientRegistration,
         displays: &[ClientDisplayRegistration],
     ) -> Result<(), String> {
-        let mut transaction_client = connect().await?;
+        let mut transaction_client = connect_url(&self.url).await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -3141,7 +3190,12 @@ impl PostgresStore {
 }
 
 pub async fn apply_initial_schema() -> Result<(), String> {
-    let mut client = connect().await?;
+    apply_initial_schema_at(&configured_database_url()?).await
+}
+
+/// Create or upgrade the schema in the database at `url`.
+pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
+    let mut client = connect_url(url).await?;
     client
         .batch_execute("CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
         .await
@@ -3195,7 +3249,18 @@ pub async fn apply_initial_schema() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{database_url_from, persisted_layout_id};
+    use super::{database_url_from, describe_database_url, persisted_layout_id};
+
+    #[test]
+    fn database_description_hides_credentials() {
+        assert_eq!(
+            describe_database_url("host=/var/run/postgresql dbname=screentra_cast user=board password=secret"),
+            "PostgreSQL screentra_cast on /var/run/postgresql"
+        );
+        let described = describe_database_url("postgres://board:secret@db.example:6543/screentra");
+        assert_eq!(described, "PostgreSQL screentra on db.example:6543");
+        assert!(!described.contains("secret") && !describe_database_url("garbage=").contains("secret"));
+    }
 
     #[test]
     fn database_url_requires_a_nonempty_value() {
@@ -3231,3 +3296,7 @@ mod tests {
     }
 
 }
+
+#[cfg(test)]
+#[path = "postgres_repository_tests.rs"]
+mod repository_tests;
