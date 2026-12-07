@@ -100,6 +100,59 @@ Signing checks the draft version, so rows that arrive while someone is signing a
 * **Lists and export:** document list with filters (kind, person, date range), per-person timesheet summary, PDF download per revision, and CSV export per form type (one line per row item).
   Cells that start with `= + - @` are neutralised.
 
+## Phase 2: staff portal, Google sign-in, email, signature steps, outsiders
+
+### Staff portal (`/esign/`)
+People open `/esign/` on their own phone or computer and sign in with Google or with their employee code and PIN.
+They see only their own work: forms waiting for their signature, drafts from displays that are theirs to check and sign, forms they may start, and what they signed.
+Signing records how the person was identified: `google:<email>`, `portal:code+pin`, `email-link:<email>`, or the kiosk as before.
+The session cookie `esign_portal` is HttpOnly and SameSite=Lax, and Secure on HTTPS. It ends after 30 idle minutes or 12 hours.
+Every POST needs the header `X-Esign-Portal: 1` (CSRF guard).
+
+### Google sign-in (OpenID Connect)
+This replaces the old userinfo flow for admin sign-in and binding, and also serves the portal.
+* Uses the authorization-code flow with PKCE (S256), a nonce, and a one-time `state`. The state is bound to the browser by the `screentra_oidc` cookie (10 min, HttpOnly).
+* Verifies the ID token signature against Google's JWKS (RS256, cached), plus `iss`, `aud`, `azp`, `exp`, `iat` and `nonce`.
+* Uses an email only when `email_verified` is true.
+* Can limit sign-in to some domains with `SIGNAGE_GOOGLE_ALLOWED_DOMAINS`, matched on `hd` or the email domain.
+* Fixes the redirect URI from `SIGNAGE_PUBLIC_URL` instead of the request's Host header.
+* Settings: `SIGNAGE_GOOGLE_CLIENT_ID`, `SIGNAGE_GOOGLE_CLIENT_SECRET`, `SIGNAGE_PUBLIC_URL` (required), and `SIGNAGE_GOOGLE_ALLOWED_DOMAINS` (optional).
+  In Google Cloud Console, create an OAuth client of type "Web application" with these two authorized redirect URIs:
+  `{SIGNAGE_PUBLIC_URL}/api/auth/google/callback` and `{SIGNAGE_PUBLIC_URL}/api/esign/portal/google/callback`.
+  Google needs a real host name over HTTPS. A bare IP address is refused (only `localhost` is allowed).
+* A portal sign-in matches the verified email to a person in People. You can also turn on automatic creation of people for chosen domains.
+* Tests (`src/oidc.rs`) run against a mock Google token and JWKS server. They cover a bad signature, wrong audience, wrong issuer, expired token, wrong nonce, unverified email, disallowed domain, a reused state, and a missing browser binding.
+
+### Email
+Configure it under Settings → Email: SMTP host, port, STARTTLS/TLS/none, user, password, and sender.
+* The password is stored in `smtp-password` next to the seal key (mode 0600) and is never returned by the API.
+* AUTH without TLS is refused except to localhost.
+* Use "Send test email" to check the settings. Sent mail and failures are listed (`esign_mail_log`).
+* Emailed links have the form `/esign/#link=<token>`. Only the SHA-256 of the token is stored, and each token is single-use with an expiry.
+  Signing links last 7 days and confirmation links 48 hours. A failed signature gives the use back.
+
+### Signature steps (countersigning)
+A form can have up to 4 signer roles (Form settings → "Then signed by"). Each field or table can be marked "Filled in by" a role.
+* Step 1 fills its own fields and signs. The document is then `in_progress` and waits for the next role.
+* The next role signs on the portal, or through an emailed link sent automatically (Staff portal → "Email the next person") or with "Email signing link" in the document drawer.
+* A role is limited to its fixed email, its groups or its people. Nobody signs two steps of the same document.
+* Every step creates a new sealed revision. The PDF prints one signature block per role, and unsigned blocks read "Waiting for this signature".
+* Once anyone countersigns, the first signer can no longer correct the document.
+* Forms with several steps can't also use a Signature field.
+
+### People outside the organization (display layouts)
+A layout entry binding can use the identity "Person outside the organization (name + email)". The display asks for name and email.
+* The entry is stored as *pending* only. It doesn't count anywhere until the person opens the link emailed to them (48 hours, single use).
+* Opening the link turns the entry into a sealed record, or into a draft that they then sign through the same link.
+* Outsiders get an external person record (code `X-…`). They never get a PIN, the portal or kiosk access.
+* Limits: entries per display per hour (default 10) and per email per hour (default 3), set under Settings → Staff portal.
+* A display never shows earlier entries or other people's data. The submit response carries only status and ids.
+
+### When to use which
+* **Kiosk or display layouts:** shared screens, many people, quick entries (maintenance logs, sign-in sheets), and visitors or contractors who confirm by email.
+* **Staff portal:** anything personal (timesheets, requests), and any approval or countersign step.
+  Google sign-in tells you who signed without managing PINs, provided each person's Google email is on file in People.
+
 ## Admin UI
 
 **E-Signatures** in the sidebar (only while the add-on is on), admin only. Four tabs under a short title and subtitle:
@@ -174,6 +227,7 @@ The PDF writer, the expression evaluator and the signature pad were written for 
   It also covers full HTTP flows on SQLite: kiosk sign, wrong totals refused, verify and tamper, correction, lockout, idle timeout, revoked kiosk, CSV safety, console signing, and template versions.
   The middleware test `esign_routes_are_admin_only_except_the_kiosk` is also new.
 * Add-on, builder and layout tests: gating (routes 404 when off, data kept, manifest page allowlist), builder rules, duplicate/versions/archive/preview, weekly drafts from layout rows with replay idempotency and kiosk signing (including a stale draft version), anonymous no-signature entries sealed once, kiosk identity, groups, finalize/discard, and publish-time mapping checks.
+* Phase 2 (`src/esign/tests_p2.rs`, `src/oidc.rs`): roles and merging, countersign order, portal isolation and CSRF, Google identity matching, SMTP settings and a test send to a local sink, single-use emailed links, and outsider entries that count only after confirmation.
 * JS (`tests/esign-builder.integration.js`) checks the builder's key and formula rules.
 * JS (`tests/esign-expr.integration.js`) checks that the browser evaluator matches the server on `tests/fixtures/esign-parity.json`, which a Rust test generates (rerun with `ESIGN_UPDATE_FIXTURE=1` after changing the templates or the evaluator).
 
@@ -184,10 +238,10 @@ The PDF writer, the expression evaluator and the signature pad were written for 
   So product links in the admin document view show the URL but aren't clickable there. They are clickable in the sealed PDF and present in the CSV.
   The add-on doesn't override that guard.
 * Records aren't mirrored into interactive-data tables. Use the CSV export or the API.
-* One signer role per form (no countersigning yet).
 * The PIN typed on a display sits in that display's offline spool until it is sent (never stored on the server).
 * "Person signed in at the kiosk" needs a kiosk linked to the display, and uses the kiosk session active when the entry was collected.
 * Anonymous drafts that need a signature can be signed only in the admin console, not from a kiosk's "My forms to sign".
-* Phase 2, emailed signing links: the session origin `link:<id>` is reserved. Phase 3, uploading arbitrary PDFs to sign, isn't started.
-* There's no approval workflow (for example, a supervisor countersigning) yet.
+* Phase 3, uploading arbitrary PDFs to sign, isn't started.
+* Google sign-in is tested only against a mock Google. A real test needs your own OAuth client and a host name over HTTPS.
+* The kiosk fills step 1 of multi-step forms only. Later steps sign on the portal or by email.
 * Seal keys can't be rotated from the UI. To rotate one, replace the key file; old keys stay in `esign_keys`.
