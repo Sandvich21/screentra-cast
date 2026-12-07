@@ -80,6 +80,10 @@ jobs:
         run: cargo audit
       - name: Add-on host dependencies
         run: cargo audit --file addon-host/Cargo.lock
+      - name: Weather provider dependencies
+        run: cargo audit --file addon-packages/screentra-weather/provider/Cargo.lock
+      - name: Traffic provider dependencies
+        run: cargo audit --file addon-packages/screentra-traffic/provider/Cargo.lock
 
   python:
     name: Python tests
