@@ -2,6 +2,15 @@
 
 ## [Unreleased]
 
+## [v0.1.14-rc.1] — 2026-12-07
+
+Release candidate (prerelease). Merges the e-sign forms add-on with its destinations work, the SQLite removal and the audit hardening on top of 0.1.13. Notes: [`docs/release-notes/2026-12-07-0.1.14-rc.1.md`](docs/release-notes/2026-12-07-0.1.14-rc.1.md).
+
+### Added
+
+- **E-signature forms add-on** (`screentra.esign` 0.2.0, ships disabled; turn it on under System › Add-ons): form builder, kiosk and staff-portal signing, multi-step signatures, emailed signing links, Google sign-in, sealed PDFs with an audit page, and a **Test form** preview. See `docs/esign/README.md`. Migrations 0010–0013.
+- **Send data to…** destinations for interactive layouts: a layout's submissions can fan out to the data table, e-sign and Google Sheets, with per-widget mappings, delivery status, retries and a test mode. See `docs/destinations.md`. Migration 0014.
+
 ### Security
 
 - Rate limits key on the socket peer address; `X-Forwarded-For` is only read from `SIGNAGE_TRUSTED_PROXIES`. Admin login lockout is per account and address (5 per 5 minutes) with a separate per-address cap, so one person can no longer lock every admin out. `/api/log` is rate limited (120 per minute per address).
@@ -23,6 +32,10 @@
 - The e-sign destinations worker logs database errors and backs off instead of treating them as an empty queue.
 - Graceful shutdown on `SIGTERM` and in-app restarts.
 - Client registration reads one row instead of every client; signer email lookups use a `LOWER(email)` index (migration 0015); Argon2 checks run off the async workers.
+- Backups on installer-configured servers: `pg_dump`/`psql` were given the connection from `SIGNAGE_DATABASE_URL`, which only worked for `postgres://` URLs; the installer writes the libpq `key=value` form, so creating or restoring a backup failed. Both forms work now.
+- The restore dry run no longer warns that `data/signage.db` is missing; `contains_core_database` now reports whether the archive has `data/postgresql.sql`.
+- The version page shows the PostgreSQL database (name and host, never credentials) instead of a `signage.db` path.
+- PostgreSQL now enforces the same 10,000-item bounds as the old SQLite code for scene assignments and layout-set entry replacement, and the schedule-run history has a stable newest-first order.
 
 ### CI
 
@@ -34,13 +47,6 @@
 - Dead code: the unused trusted-service gateway/credentials/database modules and about 940 further lines the compiler flagged as unused; `static/music.html`, the add-on widget preview test page, a duplicate share-helper copy and two one-off scripts.
 - Settings: remove the leftover **update test** collapsible on the System page. The Version Manager (check, update, revert) is unchanged.
 - **SQLite backend.** PostgreSQL is the only supported database. The `rusqlite` dependency (and the bundled `libsqlite3-sys` it pulled in) is gone, along with the SQLite schema and its legacy migrations, the SQLite-only scheduler loop, the unused UDP discovery listener, the unused SQLite state-bundle export/import, and `POST /api/system/maintenance/vacuum` (SQLite VACUUM; it already answered 501 on PostgreSQL servers). `SIGNAGE_REPOSITORY_BACKEND` may be unset or `postgres`; `sqlite` now stops the server at start-up with a pointer to `tools/migrate_sqlite_to_postgres.py`, which stays as an offline import tool for old installs. The legacy `install-server.sh` developer installer no longer installs `sqlite3` and requires `SIGNAGE_DATABASE_URL`.
-
-### Fixed
-
-- Backups on installer-configured servers: `pg_dump`/`psql` were given the connection from `SIGNAGE_DATABASE_URL`, which only worked for `postgres://` URLs; the installer writes the libpq `key=value` form, so creating or restoring a backup failed. Both forms work now.
-- The restore dry run no longer warns that `data/signage.db` is missing; `contains_core_database` now reports whether the archive has `data/postgresql.sql`.
-- The version page shows the PostgreSQL database (name and host, never credentials) instead of a `signage.db` path.
-- PostgreSQL now enforces the same 10,000-item bounds as the old SQLite code for scene assignments and layout-set entry replacement, and the schedule-run history has a stable newest-first order.
 
 ### Tests
 
