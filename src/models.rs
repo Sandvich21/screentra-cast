@@ -139,27 +139,6 @@ pub struct LayoutFolder {
     pub updated_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LayoutSet {
-    pub id: String,
-    pub name: String,
-    pub shuffle: bool,
-    pub dwell_secs: u32,
-    pub items: Vec<LayoutSetItem>,
-    pub created_at: String,
-    pub updated_at: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct LayoutSetItem {
-    pub id: String,
-    pub layout_id: String,
-    pub position: u32,
-    /// Per-item interval override. Defaults to the layout set's `dwell_secs` when 0.
-    #[serde(default)]
-    pub interval_secs: u32,
-}
-
 /// Database-level layout set entry (normalized storage).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayoutSetEntry {

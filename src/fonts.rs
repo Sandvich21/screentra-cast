@@ -656,121 +656,6 @@ pub fn preview_cached_weight(family_id: &str) -> Option<u32> {
     None
 }
 
-/// Download one weight of a family from Google Fonts and save to the
-/// preview cache. Returns the URL the picker should reference.
-///
-/// We hit `https://fonts.googleapis.com/css2?family=<id>:wght@<w>`
-/// with a modern browser User-Agent so Google returns woff2 (not
-/// the larger TTF it serves to curl/UA-less clients). The CSS body
-/// contains one or more @font-face rules; we extract the latin
-/// subset's woff2 URL and download that.
-///
-/// The Google Fonts CSS API requires a real browser UA; using curl
-/// defaults makes Google return TTF.
-pub async fn ensure_preview_cached(
-    family_id: &str,
-    style: &str,
-    weight: u32,
-) -> Result<String, String> {
-    let path = preview_cache_path(family_id, weight)?;
-    if path.exists() {
-        return Ok(preview_cache_url(family_id, weight));
-    }
-    // Resolve the proper-case family name from the catalog. Google
-    // Fonts is case-sensitive: `family=roboto` returns 400 while
-    // `family=Roboto` returns 200. The catalog uses lowercase id
-    // slugs (e.g. "open-sans") that must be mapped to the display
-    // name (e.g. "Open Sans") before hitting Google's CSS API.
-    let family_name = match get_cached_catalog().await {
-        Ok(entries) => entries
-            .iter()
-            .find(|e| e.id == family_id)
-            .map(|e| e.family.clone())
-            .unwrap_or_else(|| family_id.to_string()),
-        Err(_) => family_id.to_string(),
-    };
-    // The Google Fonts CSS2 API takes a URL-encoded family name.
-    // Spaces become +, special chars become %XX.
-    let url = format!(
-        "https://fonts.googleapis.com/css2?family={}{}&display=swap",
-        urlencode_google_family(&family_name),
-        preview_axis_suffix(&style, weight)
-    );
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(15))
-        .redirect(reqwest::redirect::Policy::none())
-        .user_agent(
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36              (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-        )
-        .build()
-        .map_err(|e| format!("client build failed: {e}"))?;
-    let css_resp = client
-        .get(&url)
-        .send()
-        .await
-        .map_err(|e| format!("css fetch failed: {e}"))?;
-    if !css_resp.status().is_success() {
-        return Err(format!(
-            "Google Fonts CSS returned HTTP {} for {}",
-            css_resp.status(),
-            family_id
-        ));
-    }
-    let css = String::from_utf8(read_response_body_limited(css_resp, MAX_FONT_CSS_BYTES).await?)
-        .map_err(|e| format!("css read failed: {e}"))?;
-    // Extract the latin (U+0000-00FF) subset's woff2 URL. If
-    // multiple subsets are present we pick the latin one because
-    // the preview text ("The quick brown fox 123") only uses
-    // basic Latin glyphs. Fall back to the first woff2 URL we
-    // find if the latin subset isn't there.
-    let woff2_url = extract_latin_woff2(&css)
-        .or_else(|| extract_first_woff2(&css))
-        .ok_or_else(|| {
-            format!(
-                "no woff2 url found in Google Fonts CSS for {}",
-                family_id
-            )
-        })?;
-    if !is_allowed_google_font_asset_url(&woff2_url) {
-        return Err("invalid Google Fonts asset URL".to_string());
-    }
-    let woff2_resp = client
-        .get(&woff2_url)
-        .send()
-        .await
-        .map_err(|e| format!("woff2 fetch failed: {e}"))?;
-    if !woff2_resp.status().is_success() {
-        return Err(format!(
-            "woff2 download returned HTTP {} for {}",
-            woff2_resp.status(),
-            family_id
-        ));
-    }
-    let bytes = read_response_body_limited(woff2_resp, MAX_WOFF2_BYTES).await?;
-    if bytes.len() < 100 {
-        return Err(format!(
-            "woff2 for {} is suspiciously small ({} bytes)",
-            family_id,
-            bytes.len()
-        ));
-    }
-    if bytes.len() > 200_000 {
-        return Err(format!(
-            "woff2 for {} is too large ({} bytes)",
-            family_id,
-            bytes.len()
-        ));
-    }
-    // Write atomically: write to .tmp, then rename. Prevents a
-    // partial file from being served if the process dies mid-write.
-    let tmp = path.with_extension("woff2.tmp");
-    std::fs::write(&tmp, &bytes)
-        .map_err(|e| format!("woff2 write failed: {e}"))?;
-    std::fs::rename(&tmp, &path)
-        .map_err(|e| format!("woff2 rename failed: {e}"))?;
-    Ok(preview_cache_url(family_id, weight))
-}
-
 fn is_allowed_google_font_asset_url(value: &str) -> bool {
     let Ok(parsed) = url::Url::parse(value) else {
         return false;
@@ -901,15 +786,6 @@ pub fn preview_cache_failed(family_id: &str) -> bool {
         return p.exists();
     }
     false
-}
-
-/// Clear the failure marker (used when a previously-failed
-/// family is re-attempted after a catalog refresh).
-pub fn clear_failure_marker(family_id: &str) {
-    if let Ok(dir) = preview_cache_dir() {
-        let p = dir.join(format!("{}.failed", family_id));
-        let _ = std::fs::remove_file(&p);
-    }
 }
 
 /// Cache every subset Google Fonts ships for one family + weight.
@@ -1108,26 +984,6 @@ fn variant_to_weight(v: &str) -> Option<u32> {
     }
 }
 
-/// Pick the (style, weight) for a preview, preferring a non-italic
-/// weight closest to 400. Falls back to italic 400 if the family
-/// is italic-only (e.g. Molle). Returns ("normal", 400) if the
-/// variant list is empty / unparseable.
-///
-/// The Google Fonts CSS2 API axis syntax is:
-///   family=<name>:wght@<weight>            -- normal style
-///   family=<name>:ital,wght@<style>,<weight> -- italic style
-/// (or, equivalently, both axes together when both are needed).
-///
-/// We expose two accessors: `pick_preview_weight` for back-compat
-/// (just the numeric weight, used by the Installed tab tests) and
-/// `pick_preview_style_and_weight` for the cache loop. The cache
-/// loop's italic handling lives here so the picker URL syntax
-/// matches what Google returns.
-fn pick_preview_weight(variants: &[String]) -> u32 {
-    let (_style, weight) = pick_preview_style_and_weight(variants);
-    weight
-}
-
 fn pick_preview_style_and_weight(variants: &[String]) -> (String, u32) {
     let target: u32 = 400;
     // Parse each variant into (is_italic, weight).
@@ -1191,47 +1047,6 @@ mod pick_preview_weight_tests {
 
     fn vs(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
-    }
-
-    #[test]
-    fn picks_400_when_available() {
-        // Has 400 directly.
-        assert_eq!(pick_preview_weight(&vs(&["regular", "500", "700"])), 400);
-    }
-
-    #[test]
-    fn picks_closest_to_400_when_no_400() {
-        // Sunflower has only 300/500/700 -> closest to 400 is 500.
-        assert_eq!(pick_preview_weight(&vs(&["300", "500", "700"])), 500);
-    }
-
-    #[test]
-    fn picks_400_from_italics() {
-        // Many families list "400italic" but no plain 400.
-        // We strip italic and pick 400 (closest match = 0 diff).
-        assert_eq!(pick_preview_weight(&vs(&["regularitalic", "500italic"])), 400);
-    }
-
-    #[test]
-    fn falls_back_to_400_for_empty_input() {
-        assert_eq!(pick_preview_weight(&vs(&[])), 400);
-    }
-
-    #[test]
-    fn falls_back_to_400_for_garbage_input() {
-        // Unparseable strings get skipped, then we fall back to 400.
-        assert_eq!(pick_preview_weight(&vs(&["??", "##"])), 400);
-    }
-
-    #[test]
-    fn handles_real_google_variants() {
-        // Real catalog entries from gwfh.mranftl.com:
-        // Sunflower: ["300", "500", "700"] -> 500
-        // Roboto:    ["100", "200", "300", "regular", "500", ...] -> 400
-        // Exile:     ["regular"] -> 400
-        assert_eq!(pick_preview_weight(&vs(&["300", "500", "700"])), 500);
-        assert_eq!(pick_preview_weight(&vs(&["100", "200", "300", "regular", "500", "700"])), 400);
-        assert_eq!(pick_preview_weight(&vs(&["regular"])), 400);
     }
 
     // pick_preview_style_and_weight: italic handling.
@@ -1432,23 +1247,6 @@ mod preview_subset_path_tests {
         let url = preview_subset_url("roboto", 400, "latin");
         assert_eq!(url, "/uploads/google-fonts-cache/roboto-400-latin.woff2");
     }
-}
-
-/// Pull the woff2 URL out of the @font-face block whose
-/// `unicode-range` covers U+0000-00FF (basic Latin). The CSS
-/// Google serves has one @font-face per subset; latin is what
-/// the preview text uses.
-fn extract_latin_woff2(css: &str) -> Option<String> {
-    // Split into @font-face blocks.
-    for block in css.split("@font-face") {
-        if !block.contains("U+0000-00FF") {
-            continue;
-        }
-        if let Some(url) = extract_first_woff2(block) {
-            return Some(url);
-        }
-    }
-    None
 }
 
 /// Find the first `url(https://...woff2)` in a CSS block.
@@ -1928,56 +1726,6 @@ mod tests {
     #[test]
     fn extract_first_woff2_returns_none_when_missing() {
         assert_eq!(extract_first_woff2("no url here"), None);
-    }
-
-    #[test]
-    fn extract_latin_woff2_picks_latin_subset() {
-        // Real-world Google Fonts CSS shape: multiple @font-face
-        // blocks per family, one per subset.
-        let css = r#"
-@font-face {
-  font-family: 'Roboto';
-  font-style: normal;
-  font-weight: 400;
-  src: url(https://fonts.gstatic.com/cyrillic.woff2) format('woff2');
-  unicode-range: U+0400-04FF;
-}
-@font-face {
-  font-family: 'Roboto';
-  font-style: normal;
-  font-weight: 400;
-  src: url(https://fonts.gstatic.com/latin.woff2) format('woff2');
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153;
-}
-"#;
-        assert_eq!(
-            extract_latin_woff2(css),
-            Some("https://fonts.gstatic.com/latin.woff2".to_string())
-        );
-    }
-
-    #[test]
-    fn extract_latin_woff2_returns_none_when_no_latin_subset() {
-        // The latin-only fallback is handled by the caller
-        // (ensure_preview_cached) chaining extract_first_woff2.
-        // The helper itself only returns Some for an actual
-        // latin subset block.
-        let css = r#"
-@font-face {
-  font-family: 'Noto Sans JP';
-  src: url(https://fonts.gstatic.com/jp.woff2) format('woff2');
-  unicode-range: U+3000-30FF;
-}
-"#;
-        assert_eq!(extract_latin_woff2(css), None);
-        // And the chain (extract_latin_woff2 + extract_first_woff2)
-        // recovers the URL:
-        let recovered = extract_latin_woff2(css)
-            .or_else(|| extract_first_woff2(css));
-        assert_eq!(
-            recovered,
-            Some("https://fonts.gstatic.com/jp.woff2".to_string())
-        );
     }
 
     #[test]

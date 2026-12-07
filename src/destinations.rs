@@ -494,6 +494,7 @@ async fn settle(repo: &ClientRepository, d: &Delivery, outcome: Attempt) -> &'st
     }
 }
 
+#[cfg(test)]
 pub async fn run_due(repo: &ClientRepository, limit: i64) -> usize {
     match try_run_due(repo, limit).await {
         Ok(ran) => ran,

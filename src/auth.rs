@@ -50,13 +50,6 @@ pub struct AuthAppState {
     pub repository: AuthRepository,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionState {
-    Active,
-    Revoked,
-    MissingOrExpired,
-}
-
 /// Authentication repository (PostgreSQL).
 #[derive(Clone)]
 pub enum AuthRepository {
@@ -132,16 +125,6 @@ impl AuthRepository {
     ) -> Result<Option<(String, String)>, String> {
         match self {
             Self::Postgres(db) => db.find_active_google_user(google_sub).await,
-        }
-    }
-
-    async fn session_state(&self, token: &str) -> Result<SessionState, String> {
-        match self {
-            Self::Postgres(db) => db.session_state(token).await.map(|state| match state {
-                Some(true) => SessionState::Revoked,
-                Some(false) => SessionState::Active,
-                None => SessionState::MissingOrExpired,
-            }),
         }
     }
 

@@ -66,20 +66,6 @@ pub const CLIENT_COMMAND_BURST_LIMIT: i64 = 10;
 /// Cooldown applied after a burst is consumed.
 pub const CLIENT_COMMAND_BURST_COOLDOWN_SECS: i64 = 300;
 
-/// Legacy per-action spacing retained for callers that need the action-specific
-/// safety interval. The durable command queue uses the burst policy above.
-pub fn client_command_cooldown_secs(action: &str) -> u64 {
-    match action {
-        "restart_client" | "restart_kiosk" | "restart_renderer" | "update_client"
-        | "reboot" | "reboot_client" => 300,
-        "ddc_set" | "display_power" | "cec_send" | "ir_send" | "audio_set_default" | "audio_set_volume" => 10,
-        "bluetooth_power" | "bluetooth_pair" | "bluetooth_remove" => 30,
-        "reload_layout" | "refresh_cache" => 10,
-        "set_display_count" | "set_touch_binding" => 60,
-        _ => 15,
-    }
-}
-
 /// Pure function: given the current state, the key, the policy, and the
 /// current time, return the new state and the decision. This is the testable
 /// core of the rate limiter.

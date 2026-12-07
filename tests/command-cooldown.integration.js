@@ -14,15 +14,9 @@ function expect(condition, message) {
   if (!condition) throw new Error(message);
 }
 
-for (const action of ['restart_client', 'restart_kiosk', 'restart_renderer', 'update_client', 'reboot']) {
-  expect(rateLimit.includes(`"${action}"`), `missing long cooldown action: ${action}`);
-}
-for (const action of ['ddc_set', 'cec_send', 'ir_send', 'audio_set_volume', 'bluetooth_power']) {
-  expect(rateLimit.includes(`"${action}"`), `missing hardware cooldown action: ${action}`);
-}
-expect(rateLimit.includes('"reload_layout" | "refresh_cache" => 10'), 'missing short refresh cooldown');
-expect(rateLimit.includes('"set_display_count" | "set_touch_binding" => 60'), 'missing display-control cooldown');
-expect(rateLimit.includes('_ => 15'), 'missing default cooldown');
+// The durable command queue uses one burst policy (the per-action spacing table was never called and is gone).
+expect(/pub const CLIENT_COMMAND_BURST_COOLDOWN_SECS: i64 = \d+;/.test(rateLimit), 'missing burst cooldown constant');
+expect(postgres.includes('crate::rate_limit::CLIENT_COMMAND_BURST_COOLDOWN_SECS'), 'PostgreSQL queue must apply the burst cooldown');
 expect(postgresSchema.includes('CREATE TABLE IF NOT EXISTS client_command_cooldowns'), 'missing PostgreSQL cooldown table');
 expect(postgres.includes('WITH eligible AS'), 'PostgreSQL queue must reserve cooldown atomically');
 expect(postgres.includes('client_command_cooldowns.burst_started_at::timestamptz'), 'PostgreSQL cooldown must compare persisted timestamps');

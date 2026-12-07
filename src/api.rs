@@ -3,9 +3,9 @@ use crate::addons::{AddonError, AddonManifest, AddonRecord, AddonWidgetRegistrat
 use crate::records::{ClientDisplayRegistration, ClientRegistration};
 use crate::display::detect_displays;
 use crate::models::{
-    AddLayoutSetEntry, CreateLayoutSet, CreateLayoutSetItem, DisplayAssignment, DisplayInfo, DisplayMode, DisplayState,
+    CreateLayoutSet, CreateLayoutSetItem, DisplayAssignment, DisplayInfo, DisplayMode, DisplayState,
     Layout, LayoutFolder, LayoutSetEntry, LayoutSetSummary, LayoutSetWithItems, SystemStatus, TemplateMeta,
-    UpdateLayoutSet, UpdateLayoutSetEntry, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType,
+    UpdateLayoutSet, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType,
 };
 use crate::schedule::ScheduleEntry;
 use crate::system::get_system_status;
@@ -19,7 +19,7 @@ use axum::{
 };
 use chrono::Utc;
 use futures_util::StreamExt;
-use serde::{de::DeserializeOwned, Deserialize, Serialize};
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use std::collections::HashMap;
@@ -579,15 +579,6 @@ impl ClientRepository {
         }
     }
 
-    async fn list_widget_preset_assets(
-        &self,
-        preset_id: &str,
-    ) -> Result<Vec<WidgetPresetAsset>, String> {
-        match self {
-            Self::Postgres(db) => db.list_widget_preset_assets(preset_id).await,
-        }
-    }
-
     async fn upsert_widget_preset_asset(&self, asset: &WidgetPresetAsset) -> Result<(), String> {
         match self {
             Self::Postgres(db) => db.upsert_widget_preset_asset(asset).await,
@@ -806,12 +797,6 @@ impl ClientRepository {
             }
         }
 
-        async fn set_client_display_blacklist(&self, client_id: &str, keys: &[String]) -> Result<bool, String> {
-            match self {
-                Self::Postgres(db) => db.set_client_display_blacklist(client_id, keys).await,
-            }
-        }
-
     async fn list_client_displays(
         &self,
         client_id: &str,
@@ -869,32 +854,6 @@ impl ClientRepository {
     async fn delete_layout_set(&self, id: &str) -> Result<(), String> {
         match self {
             Self::Postgres(db) => db.delete_layout_set(id).await,
-        }
-    }
-
-    async fn add_layout_set_entry(
-        &self,
-        layout_set_id: &str,
-        entry: &AddLayoutSetEntry,
-    ) -> Result<(), String> {
-        match self {
-            Self::Postgres(db) => db.add_layout_set_entry(layout_set_id, entry).await,
-        }
-    }
-
-    async fn update_layout_set_entry(
-        &self,
-        entry_id: &str,
-        update: &UpdateLayoutSetEntry,
-    ) -> Result<(), String> {
-        match self {
-            Self::Postgres(db) => db.update_layout_set_entry(entry_id, update).await,
-        }
-    }
-
-    async fn delete_layout_set_entry(&self, entry_id: &str) -> Result<(), String> {
-        match self {
-            Self::Postgres(db) => db.delete_layout_set_entry(entry_id).await,
         }
     }
 
@@ -4670,70 +4629,6 @@ async fn delete_layout_set(
     }
 }
 
-async fn add_layout_set_entry(
-    State(repository): State<ClientRepository>,
-    Path(layout_set_id): Path<String>,
-    Json(payload): Json<AddLayoutSetEntry>,
-) -> Result<Json<LayoutSetWithItems>, StatusCode> {
-    validate_layout_set_id(&layout_set_id)?;
-    if payload.layout_id.trim().is_empty() || payload.layout_id.len() > 128 {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    if payload.interval_secs.is_some_and(|seconds| seconds == 0 || seconds > 86_400) {
-        return Err(StatusCode::BAD_REQUEST);
-    }
-    repository
-        .add_layout_set_entry(&layout_set_id, &payload)
-        .await
-        .map_err(|e| {
-            eprintln!("add_layout_set_entry error: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?;
-    match repository.get_layout_set(&layout_set_id).await {
-        Ok(Some(s)) => Ok(Json(s)),
-        Ok(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
-        Err(e) => {
-            eprintln!("get_layout_set error: {e}");
-            Err(StatusCode::INTERNAL_SERVER_ERROR)
-        }
-    }
-}
-
-async fn update_layout_set_entry(
-    State(repository): State<ClientRepository>,
-    Path((layout_set_id, entry_id)): Path<(String, String)>,
-    Json(payload): Json<UpdateLayoutSetEntry>,
-) -> StatusCode {
-    if validate_layout_set_id(&layout_set_id).is_err()
-        || validate_layout_set_id(&entry_id).is_err()
-    {
-        return StatusCode::BAD_REQUEST;
-    }
-    match repository.update_layout_set_entry(&entry_id, &payload).await {
-        Ok(()) => StatusCode::NO_CONTENT,
-        Err(e) => {
-            eprintln!("update_layout_set_entry error: {e}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        }
-    }
-}
-
-async fn delete_layout_set_entry(
-    State(repository): State<ClientRepository>,
-    Path((layout_set_id, entry_id)): Path<(String, String)>,
-) -> StatusCode {
-    if validate_layout_set_id(&layout_set_id).is_err()
-        || validate_layout_set_id(&entry_id).is_err()
-    {
-        return StatusCode::BAD_REQUEST;
-    }
-    if repository.delete_layout_set_entry(&entry_id).await.is_ok() {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::NOT_FOUND
-    }
-}
-
 async fn replace_layout_set_entries(
     State(repository): State<ClientRepository>,
     Path(layout_set_id): Path<String>,
@@ -5445,29 +5340,6 @@ fn read_bounded_file(path: &StdPath, maximum_bytes: usize) -> Result<Vec<u8>, St
     Ok(bytes)
 }
 
-async fn read_response_json_limited<T: DeserializeOwned>(
-    response: reqwest::Response,
-    maximum_bytes: usize,
-    label: &str,
-) -> Result<T, String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > maximum_bytes as u64)
-    {
-        return Err(format!("{label} exceeds response size limit"));
-    }
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("{label}: {error}"))?;
-        if bytes.len().saturating_add(chunk.len()) > maximum_bytes {
-            return Err(format!("{label} exceeds response size limit"));
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).map_err(|error| format!("{label}: {error}"))
-}
-
 async fn read_bounded_async_file(path: &StdPath, maximum_bytes: u64) -> Result<Vec<u8>, String> {
     let metadata = tokio::fs::symlink_metadata(path)
         .await
@@ -5941,19 +5813,19 @@ async fn reset_default_widget_presets(
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     // Read the default templates from the static file
     let path = std::path::Path::new("static/default-templates.json");
-    let raw = String::from_utf8(read_bounded_file(path, 1024 * 1024).map_err(|e| {
+    let raw = String::from_utf8(read_bounded_file(path, 1024 * 1024).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Unable to read default templates".to_string(),
         )
     })?)
-    .map_err(|e| {
+    .map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Unable to read default templates".to_string(),
         )
     })?;
-    let arr: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(|e| {
+    let arr: Vec<serde_json::Value> = serde_json::from_str(&raw).map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Unable to parse default templates".to_string(),
@@ -7376,6 +7248,7 @@ fn validate_client_command_for_client(
     validate_client_service_payload(action, payload)
 }
 
+#[cfg(test)]
 fn validate_client_command(
     action: &str,
     payload: Option<&serde_json::Value>,
@@ -9892,8 +9765,6 @@ mod tests {
         assert!(!update_span.contains(".unwrap()"), "update_scene reload must handle missing rows");
     }
 
-    use super::*;
-
     #[test]
     fn player_log_messages_are_bounded_by_bytes() {
         let message = "x".repeat(MAX_PLAYER_LOG_MESSAGE_BYTES + 1);
@@ -10962,6 +10833,7 @@ mod tests {
     }
 }
 
+#[cfg(test)]
 /// Offline stand-in for the resolver: IP literals resolve to themselves and names to a public
 /// documentation-range address, so these tests do not depend on live DNS.
 fn validate_offline(url: &str) -> Result<(String, u16, std::net::IpAddr), String> {
@@ -13449,13 +13321,6 @@ async fn set_virtual_client_layout(
         "client_id": id,
         "assigned_layout_id": req.layout_id,
     })))
-}
-fn esc(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace("<", "&lt;")
-        .replace(">", "&gt;")
-        .replace("\"", "&quot;")
-        .replace("\'", "&#39;")
 }
 
 

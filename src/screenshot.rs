@@ -104,15 +104,6 @@ impl ScreenshotStore {
         }
     }
 
-    pub async fn get_with_timestamp(&self, client_id: &str, display: u32) -> Option<(CachedScreenshot, u64)> {
-        let store = self.inner.read().await;
-        store.get(client_id).and_then(|d| {
-            d.get(&display).map(|s| {
-                let elapsed = s.timestamp.elapsed().as_secs();
-                (s.clone(), elapsed)
-            })
-        })
-    }
 }
 
 #[derive(Debug, Deserialize)]

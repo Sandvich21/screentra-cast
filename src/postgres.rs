@@ -295,40 +295,6 @@ impl PostgresStore {
             .map_err(|error| format!("get addon storage: {error}"))
     }
 
-    pub async fn list_addon_storage(
-        &self,
-        addon_id: &str,
-        prefix: &str,
-        limit: u32,
-    ) -> Result<Vec<(String, String)>, String> {
-        crate::addons::validate_addon_storage_namespace(addon_id)?;
-        if prefix.len() > crate::addons::MAX_ADDON_STORAGE_KEY_BYTES
-            || prefix.chars().any(|ch| ch.is_control() || ch == '/')
-        {
-            return Err("Invalid addon storage key prefix".to_string());
-        }
-        if limit == 0 || limit > 1_000 {
-            return Err("Invalid addon storage list limit".to_string());
-        }
-        let pattern = format!(
-            "{}%",
-            prefix
-                .replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-        );
-        self.db().await?
-            .query(
-                "SELECT storage_key, value_json FROM addon_storage
-                 WHERE addon_id = $1 AND storage_key LIKE $2 ESCAPE '\\'
-                 ORDER BY storage_key LIMIT $3",
-                &[&addon_id, &pattern, &(limit as i64)],
-            )
-            .await
-            .map(|rows| rows.into_iter().map(|row| (row.get(0), row.get(1))).collect())
-            .map_err(|error| format!("list addon storage: {error}"))
-    }
-
     pub async fn delete_addon_storage(&self, addon_id: &str, storage_key: &str) -> Result<bool, String> {
         crate::addons::validate_addon_storage_namespace(addon_id)?;
         crate::addons::validate_addon_storage_key(storage_key)?;
@@ -1975,10 +1941,6 @@ impl PostgresStore {
         Ok(())
     }
 
-    pub async fn list_widget_preset_assets(&self, preset_id: &str) -> Result<Vec<WidgetPresetAsset>, String> {
-        self.db().await?.query("SELECT id,kind,key,url FROM widget_preset_assets WHERE preset_id=$1 ORDER BY kind,key LIMIT 4096", &[&preset_id]).await.map(|rows| rows.into_iter().map(|row| WidgetPresetAsset { id: row.get(0), preset_id: preset_id.to_string(), kind: row.get(1), key: row.get(2), url: row.get(3) }).collect()).map_err(|error| format!("list widget preset assets: {error}"))
-    }
-
     pub async fn upsert_widget_preset_asset(&self, asset: &WidgetPresetAsset) -> Result<(), String> {
         self.db().await?.execute("INSERT INTO widget_preset_assets (id,preset_id,kind,key,url) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO UPDATE SET kind=EXCLUDED.kind,key=EXCLUDED.key,url=EXCLUDED.url", &[&asset.id, &asset.preset_id, &asset.kind, &asset.key, &asset.url]).await.map(|_| ()).map_err(|error| format!("upsert widget preset asset: {error}"))
     }
@@ -2171,10 +2133,6 @@ impl PostgresStore {
         Ok(())
     }
 
-    pub async fn delete_layout_set_entry(&self, entry_id: &str) -> Result<(), String> {
-        self.db().await?.execute("DELETE FROM layout_set_entries WHERE id=$1", &[&entry_id]).await.map(|_| ()).map_err(|error| format!("delete layout set entry: {error}"))
-    }
-
     pub async fn replace_layout_set_entries(&self, layout_set_id: &str, entries: Vec<LayoutSetEntry>) -> Result<(), String> {
         if entries.len() > MAX_TABLE_ROWS as usize {
             return Err("too many layout set entries".to_string());
@@ -2361,18 +2319,6 @@ impl PostgresStore {
         }
         if self.db().await?.execute("DELETE FROM layout_folders WHERE id=$1", &[&id]).await.map_err(|error| format!("delete layout folder: {error}"))? == 0 {
             return Err("Folder not found".into());
-        }
-        Ok(())
-    }
-
-    pub async fn move_layout_to_folder(&self, layout_id: &str, folder_id: Option<&str>) -> Result<(), String> {
-        if let Some(folder_id) = folder_id {
-            if !self.db().await?.query_one("SELECT EXISTS(SELECT 1 FROM layout_folders WHERE id=$1)", &[&folder_id]).await.map_err(|error| format!("validate layout folder: {error}"))?.get::<_, bool>(0) {
-                return Err("Folder not found".into());
-            }
-        }
-        if self.db().await?.execute("UPDATE layouts SET folder_id=$2, updated_at=$3 WHERE id=$1", &[&layout_id, &folder_id, &chrono::Utc::now().to_rfc3339()]).await.map_err(|error| format!("move layout to folder: {error}"))? == 0 {
-            return Err("Layout not found".into());
         }
         Ok(())
     }
@@ -2884,47 +2830,6 @@ impl PostgresStore {
             .await
             .map(|rows| rows.into_iter().map(|row| row.get(0)).collect())
             .map_err(|error| format!("list client display blacklist: {error}"))
-    }
-
-    pub async fn set_client_display_blacklist(
-        &self,
-        client_id: &str,
-        keys: &[String],
-    ) -> Result<bool, String> {
-        let mut connection = self.db().await?;
-        let transaction = connection
-            .transaction()
-            .await
-            .map_err(|error| format!("begin client display blacklist: {error}"))?;
-        let exists = transaction
-            .query_opt("SELECT 1 FROM clients WHERE id=$1", &[&client_id])
-            .await
-            .map_err(|error| format!("check client display blacklist owner: {error}"))?
-            .is_some();
-        if !exists {
-            return Ok(false);
-        }
-        transaction
-            .execute(
-                "DELETE FROM client_display_blacklist WHERE client_id=$1",
-                &[&client_id],
-            )
-            .await
-            .map_err(|error| format!("clear client display blacklist: {error}"))?;
-        for key in keys.iter().take(256) {
-            transaction
-                .execute(
-                    "INSERT INTO client_display_blacklist (client_id, display_key) VALUES ($1,$2)",
-                    &[&client_id, key],
-                )
-                .await
-                .map_err(|error| format!("save client display blacklist: {error}"))?;
-        }
-        transaction
-            .commit()
-            .await
-            .map_err(|error| format!("commit client display blacklist: {error}"))?;
-        Ok(true)
     }
 
     pub async fn list_client_admin_users(
