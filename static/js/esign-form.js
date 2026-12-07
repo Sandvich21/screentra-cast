@@ -287,5 +287,27 @@
     };
   }
 
-  window.EsignForm = { render, signaturePad, esc };
+  /* The part of a form one signature step fills in. Step 1 (the first role)
+   * also keeps calculations and totals that use only its own values; later
+   * steps get just their own fields and tables (the server recalculates). */
+  function forRole(def, role) {
+    const roles = def.signer_roles || [];
+    if (roles.length < 2) return def;
+    const first = roles[0].key, who = (x) => x.role || first;
+    const mine = (x) => who(x) === role;
+    const d = JSON.parse(JSON.stringify(def));
+    const dropped = new Set();
+    d.fields = (d.fields || []).filter((f) => { const keep = f.type !== 'signature' && (role === first ? (f.type === 'calc' || mine(f)) : (f.type !== 'calc' && mine(f))); if (!keep) dropped.add(f.key); return keep; });
+    d.sections = (d.sections || []).filter((s) => { const keep = mine(s); if (!keep) dropped.add(s.key); return keep; });
+    const uses = (expr) => String(expr || '').split(/[^A-Za-z0-9_]+/).some((w) => dropped.has(w));
+    if (role === first) {
+      let again = true;
+      while (again) { again = false; d.fields = d.fields.filter((f) => { if (f.type === 'calc' && uses(f.expr)) { dropped.add(f.key); again = true; return false; } return true; }); }
+      d.totals = (d.totals || []).filter((t) => !uses(t.expr));
+    } else { d.totals = []; for (const s of d.sections) s.group_totals = []; d.checks = []; }
+    if (role !== first) d.description = '';
+    return d;
+  }
+
+  window.EsignForm = { render, signaturePad, esc, forRole };
 })();

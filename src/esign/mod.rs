@@ -1338,7 +1338,8 @@ async fn compute_core(repo: &ClientRepository, p: &ComputePayload) -> Response {
         Some(v) => match template_version(repo, &t.id, v).await { Ok(Some(d)) => d, Ok(None) => return deny(StatusCode::NOT_FOUND, "That form version is missing"), Err(e) => return e.into_response() },
         None => t.def.clone(),
     };
-    match template::compute(&def, &p.values) {
+    // A form with several signature steps is first filled by step 1 only.
+    match template::compute(&def.for_stage(0), &p.values) {
         Ok(c) => Json(json!({"ok": true, "data": c.data, "mismatches": c.mismatches})).into_response(),
         Err(errors) => (StatusCode::OK, Json(json!({"ok": false, "errors": errors}))).into_response(),
     }

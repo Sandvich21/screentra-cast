@@ -79,6 +79,10 @@ impl EsignBinding {
         if self.section.is_none() && self.mode == "append_row" {
             self.section = t.def.sections.first().map(|s| s.key.clone());
         }
+        // A single entry of a form that needs at least one table row carries that row.
+        if self.section.is_none() && self.mode == "entry" {
+            self.section = t.def.sections.iter().find(|s| s.min_rows > 0).map(|s| s.key.clone());
+        }
         if let Some(sk) = &self.section {
             if t.def.section(sk).is_none() { return Err(format!("The form has no table '{sk}'")); }
         }

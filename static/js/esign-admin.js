@@ -8,7 +8,7 @@
   'use strict';
   const F = window.EsignForm, X = window.EsignExpr, esc = F.esc;
   const TABS = [['inbox', 'Inbox'], ['forms', 'Forms'], ['people', 'People'], ['settings', 'Settings']];
-  const SETTINGS = [['devices', 'Devices'], ['verify', 'Verify a PDF'], ['audit', 'Audit log'], ['seal', 'Seal key']];
+  const SETTINGS = [['devices', 'Devices'], ['portal', 'Staff portal'], ['email', 'Email'], ['verify', 'Verify a PDF'], ['audit', 'Audit log'], ['seal', 'Seal key']];
   const S = {
     tab: 'inbox', settings: 'devices', view: null, from: 'inbox', templates: [], signers: [], status: null,
     inbox: { chip: 'all', q: '', from: '', to: '', tsView: 'person' }, items: [], openId: null, fillTemplate: null,
@@ -86,25 +86,27 @@
   }
 
   // ── Inbox ────────────────────────────────────────────────────────────────
-  const STATUS = { waiting: ['Waiting for signature', 'warn'], ready: ['Ready to finalize', 'info'], signed: ['Signed', 'ok'] };
+  const STATUS = { waiting: ['Waiting for signature', 'warn'], ready: ['Ready to finalize', 'info'], signed: ['Signed', 'ok'], countersign: ['Waiting for next signature', 'warn'], unconfirmed: ['Email not confirmed', 'info'] };
   const pill = (st) => `<span class="es-pill es-pill-${STATUS[st][1]}">${STATUS[st][0]}</span>`;
 
   async function loadItems() {
-    const [d, dr, t, sg] = await Promise.all([
+    const [d, dr, t, sg, pe] = await Promise.all([
       api('GET', '/api/esign/documents?limit=1000'), api('GET', '/api/esign/drafts?status=open'),
-      api('GET', '/api/esign/templates'), api('GET', '/api/esign/signers')]);
+      api('GET', '/api/esign/templates'), api('GET', '/api/esign/signers'), api('GET', '/api/esign/pending').catch(() => ({ pending: [] }))]);
     S.templates = (t.templates || []).filter((x) => !x.archived);
     S.signers = sg.signers || [];
     const tname = (id, kind) => { const x = (t.templates || []).find((y) => y.id === id); return x ? x.name : kindLabel(kind); };
     const docs = (d.documents || []).map((x) => ({
-      type: 'doc', id: x.id, status: 'signed', kind: x.kind, form: tname(x.template_id, x.kind), person: x.signer.name, code: realCode(x.signer.code),
+      type: 'doc', id: x.id, status: x.status === 'in_progress' ? 'countersign' : 'signed', kind: x.kind, form: tname(x.template_id, x.kind), person: x.signer.name, code: realCode(x.signer.code),
       date: x.updated_at, period: x.period || '', total: x.amount || '', title: x.title, rev: x.current_revision, signerId: x.signer.id || x.signer_id }));
     const drs = (dr.drafts || []).map((x) => ({
       type: 'draft', id: x.id, status: x.signature_required ? 'waiting' : 'ready', kind: x.kind, form: x.template_name || kindLabel(x.kind),
       person: x.signer.anonymous ? 'Anyone' : x.signer.name || '', code: realCode(x.signer.code), date: x.updated_at, period: x.period || '',
       total: x.entries ? `${x.entries} ${x.entries === 1 ? 'entry' : 'entries'}` : '', title: x.title }));
-    S.items = docs.concat(drs).sort((a, b) => String(b.date).localeCompare(String(a.date)));
-    S.waiting = drs.length;
+    const pend = (pe.pending || []).filter((x) => x.status === 'pending').map((x) => ({
+      type: 'pending', id: x.id, status: 'unconfirmed', kind: '', form: x.form || '', person: `${x.name} <${x.email}>`, code: '', date: x.created_at, period: '', total: '', title: x.form || '' }));
+    S.items = docs.concat(drs, pend).sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    S.waiting = drs.length + docs.filter((x) => x.status === 'countersign').length;
   }
 
   function chipsFor() {
@@ -225,7 +227,7 @@
     wrap.querySelector('[data-x]').addEventListener('click', closeDrawer);
     document.addEventListener('keydown', drawerKey);
     const body = wrap.querySelector('.es-drawer-body');
-    (type === 'doc' ? docDetail : draftDetail)(body, id).catch((e) => { body.innerHTML = `<button type="button" class="es-x" data-close aria-label="Close">×</button><p class="es-err">${esc(e.message)}</p>`; body.querySelector('[data-close]').addEventListener('click', closeDrawer); });
+    (type === 'doc' ? docDetail : type === 'pending' ? pendingDetail : draftDetail)(body, id).catch((e) => { body.innerHTML = `<button type="button" class="es-x" data-close aria-label="Close">×</button><p class="es-err">${esc(e.message)}</p>`; body.querySelector('[data-close]').addEventListener('click', closeDrawer); });
   }
   const closeBtn = '<button type="button" class="es-x" data-close aria-label="Close">×</button>';
 
@@ -235,10 +237,11 @@
     box.innerHTML = `
       ${closeBtn}
       <div class="es-dhead"><div class="es-small es-muted">${esc(d.definition ? d.definition.name : kindLabel(doc.kind))}</div><h3 class="es-h3">${esc(doc.title)}</h3>
-        <div>${pill('signed')} <span class="es-small es-muted">by ${esc(doc.signer.name)}${realCode(doc.signer.code) ? ` (${esc(doc.signer.code)})` : ''} · ${fmtTime(latest && latest.signed_at)}${d.revisions.length > 1 ? ` · revision ${esc(doc.current_revision)}` : ''}</span></div></div>
+        <div>${pill(doc.status === 'in_progress' ? 'countersign' : 'signed')} <span class="es-small es-muted">by ${esc(doc.signer.name)}${realCode(doc.signer.code) ? ` (${esc(doc.signer.code)})` : ''} · ${fmtTime(latest && latest.signed_at)}${d.revisions.length > 1 ? ` · revision ${esc(doc.current_revision)}` : ''}</span></div></div>
       <div class="es-row es-dactions"><button type="button" class="es-btn es-btn-primary" data-pdf="${esc(latest.revision)}">Download PDF</button>
         <button type="button" class="es-btn es-btn-ghost" data-check="${esc(latest.revision)}">Check seal</button>
         <button type="button" class="es-btn es-btn-ghost" data-correct>Correct it…</button><span data-check-out="${esc(latest.revision)}"></span></div>
+      ${rolesHtml(latest, doc)}
       <div id="es-doc-form" class="es-dform"></div>
       <details class="es-fold"${d.revisions.length > 1 ? ' open' : ''}><summary>Revisions (${d.revisions.length})</summary>
         <table class="es-table es-list"><thead><tr><th>Rev.</th><th>Signed</th><th>Reason</th><th></th></tr></thead><tbody>
@@ -255,7 +258,33 @@
       try { const v = await api('GET', `/api/esign/documents/${encodeURIComponent(id)}/revisions/${b.dataset.check}/verify`); out.innerHTML = v.valid ? '<span class="es-pill es-pill-ok">Seal is valid</span>' : '<span class="es-pill es-pill-bad">SEAL BROKEN</span>'; }
       catch (e) { out.innerHTML = `<span class="es-pill es-pill-bad">${esc(e.message)}</span>`; }
     }));
+    const sl = box.querySelector('#es-sendlink');
+    if (sl) sl.addEventListener('submit', async (ev) => {
+      ev.preventDefault(); const out = box.querySelector('#es-sendlink-out');
+      try { const r = await api('POST', `/api/esign/documents/${encodeURIComponent(id)}/send-link`, { email: box.querySelector('#es-sendlink-to').value.trim() || undefined }); out.innerHTML = `<span class="es-pill es-pill-ok">Sent to ${esc(r.sent.join(', '))}</span>`; }
+      catch (e) { out.innerHTML = `<span class="es-err">${esc(e.message)}</span>`; }
+    });
+    const countersigned = (latest.roles || []).slice(1).some((r) => r && r.status === 'signed');
+    if (countersigned) box.querySelector('[data-correct]').hidden = true;
     box.querySelector('[data-correct]').addEventListener('click', () => startFill({ from: 'inbox', editing: { id: doc.id, title: doc.title, signer: doc.signer, values: latest.data, template_id: doc.template_id, definition: d.definition } }));
+  }
+
+  function rolesHtml(latest, doc) {
+    const roles = (latest && latest.roles) || [];
+    if (!roles.length) return '';
+    const next = roles.find((r) => r.status !== 'signed');
+    return `<div class="es-card es-steps"><div class="es-label">Signatures</div><ol class="es-steplist">${roles.map((r) => `<li class="${r.status === 'signed' ? 'es-step-done' : r === next ? 'es-step-next' : ''}"><b>${esc(r.label)}</b> ${r.status === 'signed' ? `<span class="es-small">${esc(r.signer && r.signer.name)}${r.signer && r.signer.external ? ' (outside)' : ''} · ${fmtTime(r.signed_at)} · <span class="es-muted">${esc(String(r.identity_method || '').replace(/^portal:/, 'portal ').replace(/^email-link:/, 'emailed link to '))}</span></span>` : r === next ? '<span class="es-pill es-pill-warn">Waiting</span>' : '<span class="es-small es-muted">Later</span>'}</li>`).join('')}</ol>
+      ${next && doc.status === 'in_progress' ? `<form class="es-row" id="es-sendlink" autocomplete="off"><input class="es-input" id="es-sendlink-to" type="email" placeholder="Email (blank: the step's people or address)" style="flex:1;min-width:200px"><button class="es-btn es-btn-primary" type="submit">Email signing link</button></form><div id="es-sendlink-out" class="es-small"></div><p class="es-small es-muted">The link works once and expires in 7 days. Staff can also sign it on the staff portal.</p>` : ''}</div>`;
+  }
+
+  async function pendingDetail(box, id) {
+    const all = await api('GET', '/api/esign/pending');
+    const x = (all.pending || []).find((p) => p.id === id);
+    if (!x) throw new Error('Entry not found');
+    box.innerHTML = `${closeBtn}<div class="es-dhead"><div class="es-small es-muted">${esc(x.form || '')}</div><h3 class="es-h3">Entry from ${esc(x.name)}</h3><div>${pill('unconfirmed')}</div></div>
+      <dl class="es-dl"><dt>Email</dt><dd>${esc(x.email)}</dd><dt>Entered</dt><dd>${fmtTime(x.created_at)} on display <span class="es-mono es-small">${esc(x.client_id)}</span></dd></dl>
+      <p class="es-small es-muted">Someone outside the organization sent this from a display. It is not a draft or a record until they open the link emailed to this address (valid 48 hours). Entries that are never confirmed are ignored.</p>`;
+    box.querySelector('[data-close]').addEventListener('click', closeDrawer);
   }
 
   async function draftDetail(box, id) {
@@ -393,8 +422,8 @@
     const person = (s) => `
       <div class="es-person${s.active ? '' : ' es-person-off'}" data-p="${esc(s.id)}">
         <div class="es-avatar" aria-hidden="true">${esc(initials(s.name))}</div>
-        <div class="es-person-main"><div><b>${esc(s.name)}</b> <span class="es-muted es-small es-mono">${esc(s.code)}</span>${s.active ? '' : ' <span class="es-pill">Inactive</span>'}${s.locked_until ? ' <span class="es-pill es-pill-bad">Locked</span>' : ''}${s.has_pin ? '' : ' <span class="es-pill es-pill-warn">No PIN</span>'}</div>
-          <div class="es-small es-muted">${esc(s.email || 'No email')}${s.has_card ? ' · badge card assigned' : ''}</div>
+        <div class="es-person-main"><div><b>${esc(s.name)}</b> <span class="es-muted es-small es-mono">${esc(s.code)}</span>${s.active ? '' : ' <span class="es-pill">Inactive</span>'}${s.locked_until ? ' <span class="es-pill es-pill-bad">Locked</span>' : ''}${s.external ? ' <span class="es-pill es-pill-info">Outside the organization</span>' : s.has_pin ? '' : ' <span class="es-pill es-pill-warn">No PIN</span>'}</div>
+          <div class="es-small es-muted">${esc(s.email || 'No email')}${s.email && !s.external ? ' · can sign in to the staff portal with Google' : ''}${s.has_card ? ' · badge card assigned' : ''}</div>
           <div class="es-chips-ro">${(s.groups || []).map((g) => `<span class="es-chip">${esc(g)}</span>`).join('') || '<span class="es-small es-muted">No groups</span>'}</div></div>
         <div class="es-person-actions">${s.locked_until ? `<button type="button" class="es-btn es-btn-ghost" data-unlock="${esc(s.id)}">Unlock</button>` : ''}<button type="button" class="es-btn es-btn-ghost" data-pin="${esc(s.id)}">Reset PIN</button><button type="button" class="es-btn es-btn-ghost" data-edit="${esc(s.id)}">Edit</button></div>
       </div>`;
@@ -411,7 +440,7 @@
         <div class="es-grid2">
           <label class="es-field"><span class="es-label">Full name</span><input class="es-input" name="name" value="${esc(s.name || '')}" required></label>
           <label class="es-field"><span class="es-label">Employee code</span><input class="es-input" name="code" value="${esc(s.code || '')}" ${isNew ? 'required' : 'disabled'}></label>
-          <label class="es-field"><span class="es-label">Email <span class="es-muted">(optional)</span></span><input class="es-input" name="email" value="${esc(s.email || '')}"></label>
+          <label class="es-field"><span class="es-label">Email <span class="es-muted">(optional; their Google sign-in and signing links)</span></span><input class="es-input" name="email" type="email" value="${esc(s.email || '')}"></label>
           ${isNew ? '<label class="es-field"><span class="es-label">PIN (4–8 digits)</span><input class="es-input" name="pin" type="password" inputmode="numeric" autocomplete="new-password" required></label>' : `<label class="es-field"><span class="es-label">Badge card <span class="es-muted">(optional, readers not tested)</span></span><input class="es-input" name="card" placeholder="${s.has_card ? 'Assigned. Type a new number to replace it' : 'Card number'}"></label>`}
         </div>
         <div class="es-field"><span class="es-label">Groups</span><div id="es-ge-${esc(s.id || 'new')}"></div></div>
@@ -529,8 +558,70 @@
     p.querySelectorAll('[data-s]').forEach((b) => b.addEventListener('click', () => { S.settings = b.dataset.s; settings(p); }));
     const box = p.querySelector('#es-set');
     box.innerHTML = '<p class="es-muted">Loading…</p>';
-    try { await ({ devices, verify, audit, seal })[S.settings](box); } catch (e) { box.innerHTML = `<p class="es-err">${esc(e.message)}</p>`; }
+    try { await ({ devices, verify, audit, seal, email: emailSettings, portal: portalSettings })[S.settings](box); } catch (e) { box.innerHTML = `<p class="es-err">${esc(e.message)}</p>`; }
   }
+  async function emailSettings(p) {
+    const d = await api('GET', '/api/esign/settings/smtp');
+    const m = d.smtp || {};
+    p.innerHTML = `<form class="es-card es-pform" id="es-smtp" autocomplete="off"><h3 class="es-h3">Email (SMTP)</h3>
+      <p class="es-small es-muted">Used to email signing links and to ask people outside the organization to confirm their entries. Nothing is emailed until this is set up.</p>
+      <div class="es-grid2">
+        <label class="es-field"><span class="es-label">Mail server</span><input class="es-input" name="host" value="${esc(m.host || '')}" placeholder="smtp.example.com" required></label>
+        <label class="es-field"><span class="es-label">Port</span><input class="es-input" name="port" type="number" min="1" max="65535" value="${esc(m.port || 587)}"></label>
+        <label class="es-field"><span class="es-label">Security</span><select class="es-input" name="security">${[['starttls', 'STARTTLS (port 587)'], ['tls', 'TLS (port 465)'], ['none', 'None (local relay only)']].map(([v, l]) => `<option value="${v}"${(m.security || 'starttls') === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>
+        <label class="es-field"><span class="es-label">User name <span class="es-muted">(optional)</span></span><input class="es-input" name="username" value="${esc(m.username || '')}" autocomplete="off"></label>
+        <label class="es-field"><span class="es-label">Password</span><input class="es-input" name="password" type="password" autocomplete="new-password" placeholder="${d.has_password ? 'Saved. Leave blank to keep it' : 'Not set'}"></label>
+        <label class="es-field"><span class="es-label">Send from</span><input class="es-input" name="from_email" type="email" value="${esc(m.from_email || '')}" placeholder="forms@example.com" required></label>
+        <label class="es-field"><span class="es-label">Sender name</span><input class="es-input" name="from_name" value="${esc(m.from_name || '')}" maxlength="80"></label>
+      </div>
+      ${d.has_password ? '<label class="esb-check"><input type="checkbox" name="clearpw"> Remove the saved password</label>' : ''}
+      <div class="es-row es-row-end"><button class="es-btn es-btn-primary" type="submit">Save</button></div>
+      <p class="es-small es-muted">The password is stored on the server in a file only the server can read, and is never shown again.</p></form>
+      <form class="es-card es-row" id="es-smtp-test" autocomplete="off"><input class="es-input" type="email" id="es-smtp-to" placeholder="Send a test to…" style="flex:1;min-width:200px" required><button class="es-btn es-btn-ghost" type="submit"${d.configured ? '' : ' disabled'}>Send test email</button><span id="es-smtp-out" class="es-small"></span></form>
+      <details class="es-fold"${(d.log || []).length ? ' open' : ''}><summary>Recently sent (${(d.log || []).length})</summary><table class="es-table es-list"><thead><tr><th>When</th><th>To</th><th>Subject</th><th>Result</th></tr></thead><tbody>${(d.log || []).map((l) => `<tr><td>${fmtTime(l.at)}</td><td>${esc(l.to)}</td><td>${esc(l.subject)}</td><td>${l.status === 'sent' ? '<span class="es-pill es-pill-ok">Sent</span>' : `<span class="es-pill es-pill-bad">Failed</span> <span class="es-small">${esc(l.error || '')}</span>`}</td></tr>`).join('') || '<tr><td colspan="4" class="es-muted">Nothing sent yet.</td></tr>'}</tbody></table></details>`;
+    p.querySelector('#es-smtp').addEventListener('submit', async (ev) => {
+      ev.preventDefault(); const f = new FormData(ev.target);
+      const body = { host: f.get('host'), port: Number(f.get('port')) || 587, security: f.get('security'), username: f.get('username'), from_email: f.get('from_email'), from_name: f.get('from_name') };
+      if (f.get('password')) body.password = f.get('password'); else if (f.get('clearpw')) body.password = '';
+      try { await api('PUT', '/api/esign/settings/smtp', body); toast('Email settings saved'); emailSettings(p); } catch (e) { toast(e.message, 'bad'); }
+    });
+    p.querySelector('#es-smtp-test').addEventListener('submit', async (ev) => {
+      ev.preventDefault(); const out = p.querySelector('#es-smtp-out'); out.textContent = 'Sending…';
+      try { await api('POST', '/api/esign/settings/smtp/test', { to: p.querySelector('#es-smtp-to').value }); out.innerHTML = '<span class="es-pill es-pill-ok">Sent. Check the inbox.</span>'; }
+      catch (e) { out.innerHTML = `<span class="es-err">${esc(e.message)}</span>`; }
+    });
+  }
+
+  async function portalSettings(p) {
+    const d = await api('GET', '/api/esign/settings/portal');
+    const s = d.portal || {};
+    const portalUrl = `${d.effective_base_url || location.origin}/esign/`;
+    p.innerHTML = `<div class="es-card"><h3 class="es-h3">Staff portal</h3>
+      <p class="es-small es-muted">People sign in on their own phone or computer to fill in forms, sign drafts that came from displays, and approve forms waiting for them. They only ever see their own forms.</p>
+      <p><a class="es-link es-mono" href="${esc(portalUrl)}" target="_blank" rel="noopener">${esc(portalUrl)}</a></p></div>
+      <form class="es-card es-pform" id="es-portal" autocomplete="off">
+        <div class="es-label">How staff sign in</div>
+        <label class="esb-check"><input type="checkbox" name="google"${s.google ? ' checked' : ''}> With Google (their verified Google email must match their email in People)</label>
+        <label class="esb-check"><input type="checkbox" name="pin"${s.pin ? ' checked' : ''}> With employee code and PIN</label>
+        <label class="es-field"><span class="es-label">Add people automatically for these Google domains <span class="es-muted">(optional)</span></span><input class="es-input" name="domains" value="${esc((s.auto_create_domains || []).join(', '))}" placeholder="example.com"></label>
+        <label class="es-field"><span class="es-label">Address used in emailed links</span><input class="es-input" name="base_url" value="${esc(s.base_url || '')}" placeholder="${esc(d.effective_base_url || 'https://signage.example.com')}"></label>
+        <label class="esb-check"><input type="checkbox" name="notify_next"${s.notify_next ? ' checked' : ''}> Email the next person when a form needs another signature</label>
+        <div class="es-label" style="margin-top:12px">People outside the organization (display layouts)</div>
+        <div class="es-grid2"><label class="es-field"><span class="es-label">Entries per display per hour</span><input class="es-input" type="number" name="per_display" min="1" max="500" value="${esc(s.external_per_display_hour || 10)}"></label>
+        <label class="es-field"><span class="es-label">Entries per email address per hour</span><input class="es-input" type="number" name="per_email" min="1" max="50" value="${esc(s.external_per_email_hour || 3)}"></label></div>
+        <div class="es-row es-row-end"><button class="es-btn es-btn-primary" type="submit">Save</button></div></form>
+      <div class="es-card"><h3 class="es-h3">Google sign-in ${d.google_configured ? '<span class="es-pill es-pill-ok">Configured</span>' : '<span class="es-pill es-pill-warn">Not configured</span>'}</h3>
+        ${d.google_configured ? '' : `<p class="es-small">${esc(d.google_missing || '')}</p>`}
+        <p class="es-small es-muted">In Google Cloud Console create an OAuth client of type “Web application” and add these authorized redirect URIs:</p>
+        <ul class="es-small es-mono">${(d.google_redirect_uris || [`${location.origin}/api/auth/google/callback`, `${location.origin}/api/esign/portal/google/callback`]).map((u) => `<li>${esc(u)}</li>`).join('')}</ul>
+        <p class="es-small es-muted">Then set SIGNAGE_GOOGLE_CLIENT_ID, SIGNAGE_GOOGLE_CLIENT_SECRET and SIGNAGE_PUBLIC_URL (and optionally SIGNAGE_GOOGLE_ALLOWED_DOMAINS) in the server's environment and restart it.</p></div>`;
+    p.querySelector('#es-portal').addEventListener('submit', async (ev) => {
+      ev.preventDefault(); const f = new FormData(ev.target);
+      const body = { google: !!f.get('google'), pin: !!f.get('pin'), notify_next: !!f.get('notify_next'), base_url: f.get('base_url'), auto_create_domains: String(f.get('domains') || '').split(/[\s,;]+/).filter(Boolean), external_per_display_hour: Number(f.get('per_display')) || 10, external_per_email_hour: Number(f.get('per_email')) || 3 };
+      try { await api('PUT', '/api/esign/settings/portal', body); toast('Saved'); portalSettings(p); } catch (e) { toast(e.message, 'bad'); }
+    });
+  }
+
   async function seal(p) {
     const st = S.status || (S.status = await api('GET', '/api/esign/status'));
     p.innerHTML = `<div class="es-card"><h3 class="es-h3">Seal key</h3><p class="es-small es-muted">Every signed PDF is sealed with this server's key. Anyone can check a PDF against it under “Verify a PDF”; a PDF that was changed afterwards no longer matches.</p>

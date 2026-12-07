@@ -113,7 +113,9 @@
       fieldIssues(t, 'Total', { kind: 'total', item: t });
     }
     const roles = def.signer_roles || [];
-    for (const g of (roles[0] && roles[0].groups) || []) if (!GROUP_RE.test(g)) out.push(`Signer group "${g}" may only use letters, digits, spaces, - and _.`);
+    for (const r of roles) for (const g of r.groups || []) if (!GROUP_RE.test(g)) out.push(`Signer group "${g}" may only use letters, digits, spaces, - and _.`);
+    if (roles.length > 1 && (def.fields || []).some((f) => f.type === 'signature')) out.push('With more than one signature step, each step gets its own signature block: remove the Signature field.');
+    for (const r of roles.slice(1)) if (!String(r.label || '').trim()) out.push('Every signature step needs a name (e.g. “Supervisor approval”).');
     return out;
   }
 
@@ -131,7 +133,10 @@
     d.fields = (d.fields || []).map(field);
     d.totals = (d.totals || []).map(field);
     d.sections = (d.sections || []).map((s) => Object.assign(s, { columns: s.columns.map(field) }));
-    if (d.signer_roles && d.signer_roles[0]) { const r = d.signer_roles[0]; if (!(r.groups || []).length) delete r.groups; if (!(r.people || []).length) delete r.people; }
+    for (const r of d.signer_roles || []) { if (!(r.groups || []).length) delete r.groups; if (!(r.people || []).length) delete r.people; if (!r.email) delete r.email; }
+    const multi = (d.signer_roles || []).length > 1, keys = (d.signer_roles || []).map((r) => r.key);
+    for (const f of d.fields) if (!multi || !f.role || f.role === keys[0] || !keys.includes(f.role)) delete f.role;
+    for (const sct of d.sections) { if (!multi || !sct.role || sct.role === keys[0] || !keys.includes(sct.role)) delete sct.role; for (const c of sct.columns) delete c.role; }
     for (const k of ['period', 'amount', 'amount_format']) if (d.summary && !d.summary[k]) delete d.summary[k];
     return d;
   }
@@ -213,13 +218,13 @@
         <label class="es-field"><span class="es-label">Each submission</span><select class="es-input" id="esl-mode"><option value="entry">Creates a new form</option>${secs.length ? '<option value="append_row">Adds a row to the person\'s open form</option>' : ''}</select></label>
         <label class="es-field" id="esl-sec-wrap" hidden><span class="es-label">Table</span><select class="es-input" id="esl-sec">${secs.map((s) => `<option value="${esc(s.key)}">${esc(s.label)}</option>`).join('')}</select></label>
         <label class="es-field" id="esl-per-wrap" hidden><span class="es-label">One open form per</span><select class="es-input" id="esl-period"><option value="week">Week (Mon–Sun)</option><option value="day">Day</option><option value="month">Month</option><option value="none">Until signed</option></select></label>
-        <label class="es-field"><span class="es-label">Who is submitting</span><select class="es-input" id="esl-id"><option value="pin">Employee code + PIN on the layout</option><option value="kiosk">The person signed in at the linked kiosk</option><option value="anonymous">Anyone (no sign-in)</option></select></label>
+        <label class="es-field"><span class="es-label">Who is submitting</span><select class="es-input" id="esl-id"><option value="pin">Employee code + PIN on the layout</option><option value="kiosk">The person signed in at the linked kiosk</option><option value="anonymous">Anyone (no sign-in)</option><option value="external">Someone outside the organization (name + email, confirmed by email)</option></select></label>
         <label class="es-field"><span class="es-label">Signature</span><select class="es-input" id="esl-sig"><option value="1">Signed later at a kiosk or here</option><option value="0">No signature required</option></select></label>
       </div>
       <p class="es-err" id="esl-err"></p>
       <div class="es-row es-row-end"><button type="button" class="es-btn es-btn-ghost" id="esl-cancel">Cancel</button><button type="button" class="es-btn es-btn-primary" id="esl-go">Create layout</button></div></div>`;
     const $ = (s) => box.querySelector(s);
-    const sync = () => { const a = $('#esl-mode').value === 'append_row'; $('#esl-sec-wrap').hidden = !a; $('#esl-per-wrap').hidden = !a; if (a && $('#esl-id').value === 'anonymous') $('#esl-id').value = 'pin'; $('#esl-id').querySelector('[value="anonymous"]').disabled = a; };
+    const sync = () => { const a = $('#esl-mode').value === 'append_row'; $('#esl-sec-wrap').hidden = !a; $('#esl-per-wrap').hidden = !a; if (a && ['anonymous', 'external'].includes($('#esl-id').value)) $('#esl-id').value = 'pin'; $('#esl-id').querySelector('[value="anonymous"]').disabled = a; $('#esl-id').querySelector('[value="external"]').disabled = a; };
     $('#esl-mode').addEventListener('change', sync); sync();
     $('#esl-cancel').addEventListener('click', () => { box.innerHTML = ''; });
     $('#esl-go').addEventListener('click', async () => {
@@ -404,7 +409,8 @@
     box.innerHTML = `<div class="esb-paper">
       <div class="esb-doc-head esb-item" data-esb="form" tabindex="0" role="button" aria-label="Form settings"><h2 class="esb-doc-title">${esc(B.def.name || 'Untitled form')}</h2>${B.def.description ? '' : '<p class="es-desc es-muted">Add a description in the form settings…</p>'}</div>
       <div class="esb-form"></div>
-      <div class="esb-item esb-signblock" data-esb="signer" tabindex="0" role="button"><span class="es-label">${esc(sigLabel())}</span><span class="es-muted es-small">Signature, name, date and time are added when the form is signed.</span>${whoText() ? `<span class="es-small esb-who">${esc(whoText())}</span>` : ''}</div></div>`;
+      <div class="esb-item esb-signblock" data-esb="signer" tabindex="0" role="button"><span class="es-label">${esc(sigLabel())}</span><span class="es-muted es-small">Signature, name, date and time are added when the form is signed.</span>${whoText() ? `<span class="es-small esb-who">${esc(whoText())}</span>` : ''}</div>
+      ${B.def.signer_roles.slice(1).map((r, i) => `<div class="esb-item esb-signblock esb-signblock-next" data-esb="signer" tabindex="0" role="button"><span class="es-label">${i + 2}. ${esc(r.label || 'Next signature')}</span><span class="es-muted es-small">Signs after step ${i + 1}${r.email ? ` · emailed to ${esc(r.email)}` : ''}. Fills only the fields marked for this step.</span>${whoText(r) ? `<span class="es-small esb-who">${esc(whoText(r))}</span>` : ''}</div>`).join('')}</div>`;
     const formEl = $q(box, '.esb-form');
     try { B.preview = F.render(formEl, tidy(B.def), { values: keep }); }
     catch (e) { formEl.innerHTML = `<p class="es-err">${esc(e.message)}</p>`; B.preview = null; }
@@ -413,8 +419,8 @@
     box.scrollTop = scroll;
     refreshFormulas();
   }
-  function whoText() {
-    const r = B.def.signer_roles[0] || {};
+  function whoText(role) {
+    const r = role || B.def.signer_roles[0] || {};
     const g = (r.groups || []), pp = (r.people || []);
     if (!g.length && !pp.length) return '';
     return 'Signed by ' + [...g.map((x) => `the ${x} group`), ...pp.map((c) => (B.signers.find((s) => s.code.toLowerCase() === String(c).toLowerCase()) || { name: c }).name)].join(', ');
@@ -566,6 +572,7 @@
         <small class="es-help">Use field names with + − × ÷, e.g. <span class="es-mono">hours * rate</span>. Pick from the list so you don’t have to remember names.</small></div>` : ''}
       ${NUMERIC.includes(f.type) ? row('Show as', `<select class="es-input" data-p="format">${FORMATS.map(([v, l]) => `<option value="${v}"${(f.format || '') === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`) : ''}
       ${f.type !== 'calc' && f.type !== 'signature' ? `<label class="esb-check"><input type="checkbox" data-p="required"${f.required ? ' checked' : ''}> Must be filled in</label>` : ''}
+      ${!inTable && !isTotal && f.type !== 'calc' && f.type !== 'signature' && B.def.signer_roles.length > 1 ? roleSelect(f.role, 'data-p="role"') : ''}
       ${f.type !== 'signature' && !isTotal ? row('Help text', `<input class="es-input" data-p="help" value="${esc(f.help || '')}" maxlength="200" placeholder="Shown under the field">`) : ''}
       ${inTable ? row('Column width', `<select class="es-input" data-p="width">${[[1, 'Normal'], [2, 'Wide'], [3, 'Extra wide'], [0.5, 'Narrow']].map(([v, l]) => `<option value="${v}"${Number(f.width || 1) === v ? ' selected' : ''}>${l}</option>`).join('')}</select>`) : ''}
       <details class="es-fold esb-adv"><summary>Advanced</summary>
@@ -577,6 +584,7 @@
       el.addEventListener(ev, () => {
         const prop = el.dataset.p;
         if (prop === 'required') f.required = el.checked;
+        else if (prop === 'role') { if (el.value && el.value !== B.def.signer_roles[0].key) f.role = el.value; else delete f.role; changed(true); return; }
         else if (prop === 'options') { f.config = f.config || {}; f.config.options = el.value.split('\n').map((x) => x.trim()).filter(Boolean); }
         else if (prop === 'width') f.width = Number(el.value) || 1;
         else if (prop === 'key') { f.key = el.value.trim(); B.touchedKeys.add(f); }
@@ -617,11 +625,18 @@
     box.querySelectorAll('[data-insert-field],[data-insert-fn]').forEach(put);
   }
 
+  /** "Filled in by" for forms with several signature steps. */
+  function roleSelect(current, attr) {
+    const roles = B.def.signer_roles, first = roles[0].key;
+    return row('Filled in by', `<select class="es-input" ${attr}>${roles.map((r, i) => `<option value="${esc(r.key)}"${(current || first) === r.key ? ' selected' : ''}>${i + 1}. ${esc(r.label || r.key)}${i === 0 ? ' (the person who starts the form)' : ''}</option>`).join('')}</select>`, 'Only that person can enter or change it.');
+  }
+
   function sectionProps(box) {
     const sel = B.sel, s = sel.item;
     box.innerHTML = `
       <div class="esb-ptitle"><span class="esb-glyph">▦</span><div><b>Table</b><div class="es-small es-muted">Rows people add, like time entries or order lines</div></div></div>
       ${row('Table name', `<input class="es-input" data-sp="label" value="${esc(s.label)}" maxlength="120">`)}
+      ${B.def.signer_roles.length > 1 ? roleSelect(s.role, 'data-sprole') : ''}
       <div class="esb-pair">${row('Fewest rows', `<input class="es-input" type="number" min="0" max="200" data-sp="min_rows" value="${esc(s.min_rows || 0)}">`)}${row('Most rows', `<input class="es-input" type="number" min="1" max="200" data-sp="max_rows" value="${esc(s.max_rows || 20)}">`)}</div>
       <div class="esb-subhead">Columns</div>
       <ul class="esb-collist">${s.columns.map((c, i) => `<li><button type="button" class="esb-colbtn" data-col="${i}"><span class="esb-glyph">${esc(GLYPH[c.type] || '?')}</span>${esc(c.label)}</button></li>`).join('')}</ul>
@@ -632,6 +647,8 @@
       ${actionsRow(sel, 'table')}`;
     bindActions(box, sel);
     box.querySelectorAll('[data-col]').forEach((b) => b.addEventListener('click', () => select({ kind: 'column', item: s.columns[+b.dataset.col], section: s })));
+    const spr = box.querySelector('[data-sprole]');
+    if (spr) spr.addEventListener('change', () => { if (spr.value && spr.value !== B.def.signer_roles[0].key) s.role = spr.value; else delete s.role; changed(true); });
     box.querySelectorAll('[data-sp]').forEach((el) => el.addEventListener(el.type === 'number' ? 'change' : 'input', () => {
       const prop = el.dataset.sp;
       if (prop === 'min_rows' || prop === 'max_rows') s[prop] = Math.max(0, parseInt(el.value, 10) || 0);
@@ -696,6 +713,15 @@
         ${groups.length ? `<optgroup label="Groups">${groups.filter((g) => !(role.groups || []).includes(g)).map((g) => `<option value="g:${esc(g)}">${esc(g)} group</option>`).join('')}</optgroup>` : ''}
         ${B.signers.length ? `<optgroup label="People">${B.signers.filter((s) => !(role.people || []).some((c) => c.toLowerCase() === s.code.toLowerCase())).map((s) => `<option value="p:${esc(s.code)}">${esc(s.name)} (${esc(s.code)})</option>`).join('')}</optgroup>` : ''}</select>
       ${row('Signature label', `<input class="es-input" data-r="label" value="${esc(role.label || '')}" maxlength="80">`, 'Printed above the signature, e.g. “Employee signature”.')}
+      <div class="esb-subhead" id="esb-steps">Then signed by</div>
+      ${d.signer_roles.slice(1).map((r, i) => `<div class="esb-step" data-step="${i + 1}">
+        <div class="es-row"><b class="esb-stepn">${i + 2}.</b><input class="es-input" data-sr="label" value="${esc(r.label || '')}" maxlength="80" placeholder="e.g. Supervisor approval" aria-label="Step name"><button type="button" class="es-btn es-btn-ghost es-danger" data-srdel aria-label="Remove step">×</button></div>
+        <div class="esb-chipline">${[...(r.groups || []).map((g) => `<span class="es-chip">${esc(g)} group<button type="button" class="es-chip-x" data-srrm="g:${esc(g)}">×</button></span>`), ...(r.people || []).map((c) => `<span class="es-chip">${esc(pname(c))}<button type="button" class="es-chip-x" data-srrm="p:${esc(c)}">×</button></span>`)].join('') || '<span class="es-small es-muted">Anyone on staff, except whoever signed before</span>'}</div>
+        <select class="es-input" data-sradd><option value="">Limit to a group or person…</option>${groups.length ? `<optgroup label="Groups">${groups.map((g) => `<option value="g:${esc(g)}">${esc(g)} group</option>`).join('')}</optgroup>` : ''}${B.signers.length ? `<optgroup label="People">${B.signers.map((x) => `<option value="p:${esc(x.code)}">${esc(x.name)} (${esc(x.code)})</option>`).join('')}</optgroup>` : ''}</select>
+        <input class="es-input" data-sr="email" value="${esc(r.email || '')}" maxlength="254" placeholder="Or a fixed email, e.g. purchasing@company.com" aria-label="Email for this step">
+      </div>`).join('')}
+      ${d.signer_roles.length < 4 ? '<button type="button" class="es-btn es-btn-ghost" id="esb-addstep">+ Add a signature step</button>' : ''}
+      <p class="es-small es-muted">Each step signs in order and fills only its own fields (choose “Filled in by” on a field). The next person gets an email with a single-use link, or signs on the staff portal.</p>
       <details class="es-fold"${isDefaultConsent ? '' : ' open'}><summary>Consent wording${isDefaultConsent ? ' (standard)' : ' (edited)'}</summary>
         <textarea class="es-input" rows="5" data-d="consent_text" maxlength="2000">${esc(d.consent_text || '')}</textarea>
         <button type="button" class="es-btn es-btn-ghost" id="esb-consent-reset"${isDefaultConsent ? ' disabled' : ''}>Use the standard wording</button></details>
@@ -707,6 +733,34 @@
     box.querySelectorAll('[data-d]').forEach((el) => el.addEventListener('input', () => { d[el.dataset.d] = el.value; changed(false); }));
     box.querySelectorAll('[data-d="kind"]').forEach((el) => el.addEventListener('change', () => refreshProblems()));
     box.querySelectorAll('[data-r]').forEach((el) => el.addEventListener('input', () => { role.label = el.value; changed(false); }));
+    box.querySelectorAll('[data-step]').forEach((st) => {
+      const r = d.signer_roles[+st.dataset.step];
+      st.querySelectorAll('[data-sr]').forEach((el) => el.addEventListener('input', () => { r[el.dataset.sr] = el.value.trim() ? el.value : ''; changed(false); }));
+      st.querySelectorAll('[data-sr]').forEach((el) => el.addEventListener('change', () => changed(true)));
+      st.querySelector('[data-srdel]').addEventListener('click', () => {
+        d.signer_roles.splice(+st.dataset.step, 1);
+        for (const f of d.fields) if (f.role === r.key) delete f.role;
+        for (const x of d.sections) if (x.role === r.key) delete x.role;
+        changed(true); drawProps();
+      });
+      st.querySelector('[data-sradd]').addEventListener('change', (e) => {
+        const [k, ...v] = e.target.value.split(':'); const val = v.join(':'); if (!val) return;
+        if (k === 'g') r.groups = [...new Set((r.groups || []).concat(val))]; else r.people = [...new Set((r.people || []).concat(val))];
+        changed(true); drawProps();
+      });
+      st.querySelectorAll('[data-srrm]').forEach((b) => b.addEventListener('click', () => {
+        const [k, ...v] = b.dataset.srrm.split(':'); const val = v.join(':');
+        if (k === 'g') r.groups = (r.groups || []).filter((x) => x !== val); else r.people = (r.people || []).filter((x) => x !== val);
+        changed(true); drawProps();
+      }));
+    });
+    const addStep = box.querySelector('#esb-addstep');
+    if (addStep) addStep.addEventListener('click', () => {
+      const used = d.signer_roles.map((r) => r.key); let n = d.signer_roles.length + 1; while (used.includes('step' + n)) n++;
+      d.signer_roles.push({ key: 'step' + n, label: d.signer_roles.length === 1 ? 'Supervisor approval' : 'Next signature' });
+      d.fields = d.fields.filter((f) => f.type !== 'signature');
+      changed(true); drawProps();
+    });
     box.querySelectorAll('[data-sum]').forEach((el) => el.addEventListener('change', () => { d.summary[el.dataset.sum] = el.value || undefined; changed(false); }));
     $q(box, '#esb-consent-reset').addEventListener('click', () => { d.consent_text = DEFAULT_CONSENT; changed(true); drawProps(); });
     $q(box, '#esb-addwho').addEventListener('change', (e) => {

@@ -108,7 +108,7 @@
             <div style="flex:1;"><label>Period field shows</label><select id="ix-esanchor" style="${inputStyle}">${opt('start', eb ? eb.period_anchor : 'start', 'First day')}${opt('end', eb ? eb.period_anchor : 'start', 'Last day')}</select></div>
           </div>
         </div>
-        <div class="prop-group"><label>Who is submitting</label><select id="ix-esid" style="${inputStyle}">${opt('pin', eb ? eb.identity : 'pin', 'Employee code + PIN widgets')}${opt('kiosk', eb ? eb.identity : 'pin', 'Person signed in at the linked kiosk')}${opt('anonymous', eb ? eb.identity : 'pin', 'Anyone (no sign-in)')}</select></div>
+        <div class="prop-group"><label>Who is submitting</label><select id="ix-esid" style="${inputStyle}">${opt('pin', eb ? eb.identity : 'pin', 'Employee code + PIN widgets')}${opt('kiosk', eb ? eb.identity : 'pin', 'Person signed in at the linked kiosk')}${opt('anonymous', eb ? eb.identity : 'pin', 'Anyone (no sign-in)')}${opt('external', eb ? eb.identity : 'pin', 'Outside person (name + email, confirmed by email)')}</select></div>
         <div class="prop-group"><label>Signature</label><select id="ix-essig" style="${inputStyle}">${opt('1', eb && eb.signature_required === false ? '0' : '1', 'Signed later at a kiosk or in the admin')}${opt('0', eb && eb.signature_required === false ? '0' : '1', 'No signature required (sealed right away)')}</select></div>
         ${info.esign_form ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 8px;">${bound} of ${formWidgets.length} form widget${formWidgets.length === 1 ? '' : 's'} mapped. Select a widget to map it to a form field. Entries become drafts under E-Signatures › Drafts.</small>` : ''}
       </div>` : ''}
@@ -155,7 +155,9 @@
       body.querySelector('#ix-es-append').hidden = !append;
       const anon = body.querySelector('#ix-esid option[value="anonymous"]');
       anon.disabled = append;
-      if (append && body.querySelector('#ix-esid').value === 'anonymous') body.querySelector('#ix-esid').value = 'pin';
+      const ext = body.querySelector('#ix-esid option[value="external"]');
+      if (ext) ext.disabled = append;
+      if (append && ['anonymous', 'external'].includes(body.querySelector('#ix-esid').value)) body.querySelector('#ix-esid').value = 'pin';
     };
     if (esMode) { esMode.onchange = syncMode; syncMode(); }
     const esf = body.querySelector('#ix-esf');

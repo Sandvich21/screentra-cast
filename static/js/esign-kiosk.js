@@ -149,7 +149,9 @@
 
   // ── Form ─────────────────────────────────────────────────────────────────
   function openForm(values) {
-    const def = S.template.definition;
+    // Forms with several signature steps: the kiosk fills step 1 only; later steps sign on the staff portal or by email.
+    const full = S.template.definition;
+    const def = F.forRole(full, ((full.signer_roles || [])[0] || {}).key);
     $('es-form-title').textContent = def.name + (S.editing ? ' (correction)' : S.draft ? ' (from a display)' : '');
     $('es-correction').hidden = !S.editing;
     S.form = F.render($('es-form'), def, { values, kiosk: true });
