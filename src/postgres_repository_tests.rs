@@ -766,3 +766,21 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         assert_eq!(displays[0].display_key.as_deref(), Some("edid:abc123"));
         assert_eq!(displays[0].drm_device.as_deref(), Some("/dev/dri/card0"));
     }
+
+    #[tokio::test]
+    async fn unknown_widget_type_falls_back_to_text_instead_of_breaking_the_layout() {
+        let db = crate::test_db::store().await;
+        sql(&db, "INSERT INTO layouts (id,name,interactive,page_type,timing_mode,duration,shuffle,canvas_orientation,items,created_at,updated_at) VALUES ('odd-layout','Odd',false,'single','global',15,false,'landscape','[]','2026-12-07T00:00:00Z','2026-12-07T00:00:00Z');
+             INSERT INTO widgets (id,layout_id,widget_type,x,y,w,h,z,props) VALUES
+               ('w-known','odd-layout','clock',1,1,10,10,1,'{}'),
+               ('w-legacy','odd-layout','checkboxlist',1,1,10,10,2,'{}'),
+               ('w-future','odd-layout','hologram',1,1,10,10,3,'{\"text\":\"hi\"}')").await;
+        let layout = db.get_layout("odd-layout").await.expect("layout must still load").expect("layout exists");
+        assert_eq!(layout.widgets.len(), 3);
+        assert_eq!(layout.widgets[0].widget_type, WidgetType::Clock);
+        assert_eq!(layout.widgets[1].widget_type, WidgetType::CheckboxList);
+        assert_eq!(layout.widgets[2].widget_type, WidgetType::Text);
+        assert_eq!(layout.widgets[2].props["unknown_widget_type"], "hologram");
+        assert_eq!(layout.widgets[2].props["text"], "hi");
+        assert!(db.list_layouts().await.expect("list layouts").iter().any(|item| item.id == "odd-layout"));
+    }

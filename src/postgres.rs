@@ -2154,11 +2154,22 @@ impl PostgresStore {
     }
     async fn load_layout_widgets(&self, layout_id: &str) -> Result<Vec<crate::models::Widget>, String> {
         let rows = self.client.query("SELECT id, widget_type, x, y, w, h, z, props FROM widgets WHERE layout_id=$1 ORDER BY z ASC, id ASC LIMIT 10000", &[&layout_id]).await.map_err(|error| format!("load layout widgets: {error}"))?;
-        rows.into_iter().map(|row| {
-            let widget_type: String = row.get(1);
-            let props: serde_json::Value = serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(7)).unwrap_or(serde_json::Value::Object(Default::default()));
-            serde_json::from_value(serde_json::json!({"id": row.get::<_, String>(0), "type": widget_type, "x": row.get::<_, f64>(2), "y": row.get::<_, f64>(3), "w": row.get::<_, f64>(4), "h": row.get::<_, f64>(5), "z": row.get::<_, i32>(6), "props": props})).map_err(|error| format!("decode layout widget: {error}"))
-        }).collect()
+        Ok(rows.into_iter().map(|row| {
+            let id: String = row.get(0);
+            let wire: String = row.get(1);
+            let mut props: serde_json::Value = serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(7)).unwrap_or(serde_json::Value::Object(Default::default()));
+            // An unknown stored type (e.g. from a newer server or a removed add-on) must not make the
+            // whole layout unreadable: fall back to a Text widget, as the old SQLite layer did, and keep
+            // the original type in the props so nothing is lost.
+            let widget_type = crate::widget_registry::widget_type_from_wire(&wire);
+            if crate::widget_registry::resolve(&wire).is_none() {
+                log::warn!("layout {layout_id}: widget {id} has unknown type {wire:?}; showing it as text");
+                if let Some(map) = props.as_object_mut() {
+                    map.entry("unknown_widget_type").or_insert_with(|| serde_json::Value::String(wire.clone()));
+                }
+            }
+            crate::models::Widget { id, widget_type, x: row.get::<_, f64>(2) as f32, y: row.get::<_, f64>(3) as f32, w: row.get::<_, f64>(4) as f32, h: row.get::<_, f64>(5) as f32, z: row.get(6), props }
+        }).collect())
     }
 
     fn layout_from_row(row: &tokio_postgres::Row) -> Result<Layout, String> {
