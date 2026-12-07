@@ -71,7 +71,7 @@ Signing checks the draft version, so rows that arrive while someone is signing a
   In the PDF they're blue, clickable URI links.
 * **Identity**
   * Each person (a *signer*) has an employee code and a 4–8 digit PIN, hashed with argon2id. PINs like 1111 and 1234 are refused.
-  * Five wrong PINs lock the person out for 5 minutes (an admin can unlock them). On top of that there's a rate limit of 12 tries per minute per kiosk and per IP address.
+  * Five wrong PINs lock the person out for 5 minutes. Each further lockout within 24 hours doubles the time (10, 20, 40 minutes, ... up to 24 hours), counted from the audit log; an admin unlock or a PIN reset starts the count over. On top of that there's a rate limit of 12 tries per minute per kiosk and per IP address.
   * **Card identify step (untested):** a USB NFC reader that types the card UID like a keyboard can be enrolled per signer. The kiosk detects a burst of fast keystrokes ending in Enter and still asks for the PIN.
     This has **not been tested with real hardware**.
 * **Kiosk** (`/esign-kiosk.html#k=<kiosk key>`)

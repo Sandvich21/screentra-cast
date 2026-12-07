@@ -66,6 +66,49 @@ pub const DEFAULT_KIOSK_IDLE_SECONDS: i64 = 60;
 pub const ADMIN_SESSION_IDLE_SECONDS: i64 = 300;
 pub const MAX_PIN_FAILURES: i64 = 5;
 pub const LOCKOUT_SECONDS: i64 = 300;
+/// Repeated lockouts escalate: each lockout within `LOCKOUT_ESCALATION_WINDOW_SECONDS` (since the last admin
+/// unlock) doubles the next one, up to `MAX_LOCKOUT_SECONDS`.
+pub const LOCKOUT_ESCALATION_WINDOW_SECONDS: i64 = 24 * 3600;
+pub const MAX_LOCKOUT_SECONDS: i64 = 24 * 3600;
+
+/// Lockout length after `prior_lockouts` earlier lockouts in the escalation window: 5 min, 10, 20, ... capped at 24 h.
+pub fn lockout_seconds(prior_lockouts: u32) -> i64 {
+    LOCKOUT_SECONDS.saturating_mul(1i64 << prior_lockouts.min(20)).min(MAX_LOCKOUT_SECONDS)
+}
+
+/// Earlier lockouts of this signer in the escalation window that came after the last admin unlock. Read from the
+/// audit log, so no schema change is needed.
+async fn recent_lockouts(repo: &ClientRepository, signer_id: &str) -> u32 {
+    let cutoff = Utc::now() - chrono::Duration::seconds(LOCKOUT_ESCALATION_WINDOW_SECONDS);
+    let rows = match q(
+        repo,
+        "SELECT at, action, detail_json FROM esign_audit WHERE signer_id = ?1 AND action IN ('identify_lockout', 'signer_updated') ORDER BY at DESC LIMIT 200",
+        &[DVal::t(signer_id)],
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("esign lockout history read failed: {e:?}");
+            return 0;
+        }
+    };
+    let mut count = 0u32;
+    for r in &rows {
+        let Some(at) = r[0].text().as_deref().and_then(parse_time) else { continue };
+        if at < cutoff { break; }
+        match r[1].s().as_str() {
+            "identify_lockout" => count += 1,
+            _ => {
+                let unlocked = r[2].text().and_then(|d| serde_json::from_str::<Value>(&d).ok())
+                    .and_then(|d| d.get("changed").and_then(Value::as_array).map(|c| c.iter().any(|v| v == "unlock" || v == "pin")))
+                    .unwrap_or(false);
+                if unlocked { break; }
+            }
+        }
+    }
+    count
+}
 const IDENTIFY_PER_MINUTE: usize = 12;
 const MAX_SIGN_BODY: usize = 512 * 1024;
 const MAX_VERIFY_BODY: usize = 20 * 1024 * 1024;
@@ -382,7 +425,7 @@ pub async fn verify_identity(repo: &ClientRepository, who: &Identifier, pin: &st
     if let Some(until) = signer.locked_until.as_deref().and_then(parse_time) {
         if until > Utc::now() {
             audit(repo, origin, "identify_locked", None, Some(&signer.id), Some(origin), Some(ip), json!({"method": who.method()})).await;
-            return Err((StatusCode::TOO_MANY_REQUESTS, "Too many wrong PINs. Try again in a few minutes or ask an administrator.".into()));
+            return Err((StatusCode::TOO_MANY_REQUESTS, "Too many wrong PINs. Try again later or ask an administrator.".into()));
         }
     }
     let ok = match signer.pin_hash.as_deref() {
@@ -391,9 +434,16 @@ pub async fn verify_identity(repo: &ClientRepository, who: &Identifier, pin: &st
     };
     if !ok {
         let failed = signer.failed + 1;
-        let (failed, locked) = if failed >= MAX_PIN_FAILURES { (0, Some((Utc::now() + chrono::Duration::seconds(LOCKOUT_SECONDS)).to_rfc3339())) } else { (failed, None) };
+        let (failed, locked, lock_seconds) = if failed >= MAX_PIN_FAILURES {
+            let seconds = lockout_seconds(recent_lockouts(repo, &signer.id).await);
+            (0, Some((Utc::now() + chrono::Duration::seconds(seconds)).to_rfc3339()), Some(seconds))
+        } else {
+            (failed, None, None)
+        };
         let _ = x(repo, "UPDATE esign_signers SET failed_attempts = ?1, locked_until = ?2 WHERE id = ?3", &[DVal::i(failed), DVal::ot(locked.as_deref()), DVal::t(&signer.id)]).await;
-        audit(repo, origin, if locked.is_some() { "identify_lockout" } else { "identify_failed" }, None, Some(&signer.id), Some(origin), Some(ip), json!({"method": who.method(), "reason": "pin"})).await;
+        let mut detail = json!({"method": who.method(), "reason": "pin"});
+        if let Some(seconds) = lock_seconds { detail["lockout_seconds"] = json!(seconds); }
+        audit(repo, origin, if locked.is_some() { "identify_lockout" } else { "identify_failed" }, None, Some(&signer.id), Some(origin), Some(ip), detail).await;
         return Err((StatusCode::UNAUTHORIZED, generic));
     }
     if signer.failed > 0 {

@@ -528,6 +528,58 @@ async fn requisition_export_csv_is_formula_safe_and_links_survive() {
     assert_eq!(missing.status, StatusCode::BAD_REQUEST);
 }
 
+#[test]
+fn lockout_length_doubles_and_caps() {
+    assert_eq!(super::lockout_seconds(0), 300);
+    assert_eq!(super::lockout_seconds(1), 600);
+    assert_eq!(super::lockout_seconds(3), 2400);
+    assert_eq!(super::lockout_seconds(9), super::MAX_LOCKOUT_SECONDS);
+    assert_eq!(super::lockout_seconds(u32::MAX), super::MAX_LOCKOUT_SECONDS);
+}
+
+#[tokio::test]
+async fn repeated_pin_lockouts_escalate_until_an_admin_unlocks() {
+    let repo = test_repo().await;
+    let _ = setup(&repo).await;
+    let id = q(&repo, "SELECT id FROM esign_signers WHERE code = 'E200'", &[]).await.unwrap()[0][0].s();
+    let lock_len = |repo: ClientRepository| async move {
+        let rows = q(&repo, "SELECT locked_until FROM esign_signers WHERE code = 'E200'", &[]).await.unwrap();
+        let until = super::parse_time(&rows[0][0].text().expect("locked")).unwrap();
+        (until - Utc::now()).num_seconds()
+    };
+    let lock_out = || async {
+        for _ in 0..5 {
+            // Call identify directly: the HTTP route's per-address rate limit would stop a test this long.
+            let _ = super::identify(&repo, Identifier::Code("E200".into()), "0001", "kiosk:test", 60, "127.0.0.1").await;
+        }
+    };
+    let expire = || async {
+        // Let the current lockout lapse without an admin unlock.
+        x(&repo, "UPDATE esign_signers SET locked_until = ?1 WHERE code = 'E200'", &[DVal::t((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339())]).await.unwrap();
+    };
+    lock_out().await;
+    let first = lock_len(repo.clone()).await;
+    assert!((290..=300).contains(&first), "first lockout is 5 minutes: {first}");
+    expire().await;
+    lock_out().await;
+    let second = lock_len(repo.clone()).await;
+    assert!((590..=600).contains(&second), "second lockout doubles: {second}");
+    expire().await;
+    lock_out().await;
+    let third = lock_len(repo.clone()).await;
+    assert!((1190..=1200).contains(&third), "third lockout doubles again: {third}");
+    let audit = q(&repo, "SELECT detail_json FROM esign_audit WHERE signer_id = ?1 AND action = 'identify_lockout' ORDER BY at", &[DVal::t(&id)]).await.unwrap();
+    assert_eq!(audit.len(), 3);
+    assert!(audit[2][0].s().contains("\"lockout_seconds\":1200"), "{}", audit[2][0].s());
+
+    // An admin unlock resets the escalation.
+    let unlock = send(&repo, "PATCH", &format!("/api/esign/signers/{id}"), Some(json!({"unlock": true})), &[]).await;
+    assert_eq!(unlock.body["locked_until"], Value::Null);
+    lock_out().await;
+    let after_unlock = lock_len(repo.clone()).await;
+    assert!((290..=300).contains(&after_unlock), "escalation resets after an admin unlock: {after_unlock}");
+}
+
 #[tokio::test]
 async fn pin_lockout_idle_timeout_and_revoked_kiosk() {
     let repo = test_repo().await;
