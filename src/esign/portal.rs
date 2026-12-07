@@ -395,9 +395,9 @@ pub(super) async fn document_handler(State(repo): State<ClientRepository>, heade
 }
 
 async fn pdf_response(repo: &ClientRepository, id: &str, actor: &str) -> Result<Response, OpError> {
-    let rows = q(repo, "SELECT revision, pdf_b64 FROM esign_revisions WHERE document_id = ?1 ORDER BY revision DESC LIMIT 1", &[DVal::t(id)]).await?;
+    let rows = q(repo, "SELECT revision, pdf_b64, pdf_path FROM esign_revisions WHERE document_id = ?1 ORDER BY revision DESC LIMIT 1", &[DVal::t(id)]).await?;
     let r = rows.first().ok_or_else(|| OpError::NotFound("Document not found".into()))?;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(r[1].s()).map_err(|e| OpError::Internal(e.to_string()))?;
+    let bytes = super::pdfstore::load(r[2].text(), r[1].text()).map_err(OpError::Internal)?;
     audit(repo, actor, "pdf_downloaded", Some(id), None, None, None, json!({"revision": r[0].int()})).await;
     Ok(([(header::CONTENT_TYPE, "application/pdf"), (header::CONTENT_DISPOSITION, "inline; filename=\"document.pdf\""), (header::CACHE_CONTROL, "no-store")], bytes).into_response())
 }

@@ -286,6 +286,11 @@ pub async fn create_backup(
     let now = Utc::now().to_rfc3339();
     let safe_ts = now.replace(':', "-");
     let name = format!("Backup {}", &now[..16]);
+    // Optional encryption (backup_crypto); a configured but unusable key fails the backup instead of writing plaintext.
+    let encryption_key = crate::backup_crypto::configured_key().map_err(|error| {
+        log::error!("backup encryption key unusable: {error}");
+        (StatusCode::INTERNAL_SERVER_ERROR, "The backup encryption key is not usable; see the server log".to_string())
+    })?;
 
     let data_dir = signage_data_dir();
     let app_root =
@@ -335,6 +340,10 @@ pub async fn create_backup(
     let mut cmd = Command::new("tar");
     cmd.arg("-czf")
         .arg(&full_path)
+        // Store hard-linked files as regular files. Restore (safe_archive) rejects link entries, and install trees
+        // with hard-linked copies (rollback snapshots made with `cp -al`) otherwise produce backups that cannot be
+        // restored.
+        .arg("--hard-dereference")
         .arg(format!("--exclude=./{}/target", install_basename))
         .arg(format!("--exclude=./{}/.git", install_basename))
         .arg(format!("--exclude=./{}/server-run.log", install_basename))
@@ -397,6 +406,27 @@ pub async fn create_backup(
         let _ = fs::remove_file(&full_path);
         return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
     }
+
+    let full_path = match encryption_key {
+        None => full_path,
+        Some(key) => {
+            let encrypted_path = format!("{full_path}{}", crate::backup_crypto::ENCRYPTED_SUFFIX);
+            let (src, dst) = (PathBuf::from(&full_path), PathBuf::from(&encrypted_path));
+            let result = tokio::task::spawn_blocking(move || crate::backup_crypto::encrypt_file(&key, &src, &dst)).await;
+            let _ = fs::remove_file(&full_path);
+            if !matches!(result, Ok(Ok(()))) {
+                log::error!("backup encryption failed: {result:?}");
+                let _ = fs::remove_file(&encrypted_path);
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, "Backup encryption failed".to_string()));
+            }
+            if let Err(error) = restrict_backup_file(StdPath::new(&encrypted_path)) {
+                log::error!("restrict encrypted backup permissions failed: {error}");
+                let _ = fs::remove_file(&encrypted_path);
+                return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+            }
+            encrypted_path
+        }
+    };
 
     let size = match fs::metadata(&full_path) {
         Ok(metadata) => metadata.len(),
@@ -1185,6 +1215,45 @@ struct RestoreResult {
     restored_at: String,
 }
 
+/// For an encrypted backup (backup_crypto), decrypt it to a private temporary file in the backup directory and return
+/// that path plus a guard that deletes it; plain archives are returned as they are.
+async fn plaintext_archive(
+    path: &str,
+) -> Result<(String, Option<crate::backup_crypto::TempPlaintext>), (StatusCode, String)> {
+    let encrypted = crate::backup_crypto::is_encrypted(StdPath::new(path)).map_err(|error| {
+        log::warn!("backup inspection failed: {error}");
+        (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
+    })?;
+    if !encrypted {
+        return Ok((path.to_string(), None));
+    }
+    let key = match crate::backup_crypto::configured_key() {
+        Ok(Some(key)) => key,
+        Ok(None) => {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                format!("This backup is encrypted. Set {} to its key file to use it.", crate::backup_crypto::KEY_FILE_ENV),
+            ))
+        }
+        Err(error) => {
+            log::error!("backup encryption key unusable: {error}");
+            return Err((StatusCode::INTERNAL_SERVER_ERROR, "The backup encryption key is not usable; see the server log".to_string()));
+        }
+    };
+    let dir = StdPath::new(path).parent().unwrap_or_else(|| StdPath::new(".")).to_path_buf();
+    let tmp = dir.join(format!(".decrypted-{}.tar.gz", Uuid::new_v4()));
+    let guard = crate::backup_crypto::TempPlaintext(tmp.clone());
+    let src = PathBuf::from(path);
+    let result = tokio::task::spawn_blocking(move || crate::backup_crypto::decrypt_file(&key, &src, &tmp))
+        .await
+        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    if let Err(error) = result {
+        log::warn!("backup decryption failed: {error}");
+        return Err((StatusCode::BAD_REQUEST, format!("The encrypted backup could not be decrypted: {error}")));
+    }
+    Ok((guard.0.to_string_lossy().to_string(), Some(guard)))
+}
+
 fn tar_top_level_entries(tarball: &str) -> Result<Vec<String>, String> {
     safe_archive::inspect_tar_gz(StdPath::new(tarball))
 }
@@ -1366,7 +1435,10 @@ pub async fn restore_backup(
     let data_dir = signage_data_dir();
     let (service_name, service_kind) = configured_service();
 
-    let top = match tar_top_level_entries(&backup_file_path) {
+    // Encrypted backups are inspected and extracted from a decrypted temporary copy that is deleted on return.
+    let (archive_path, plaintext_guard) = plaintext_archive(&backup_file_path).await?;
+
+    let top = match tar_top_level_entries(&archive_path) {
         Ok(top) => top,
         Err(error) => {
             log::warn!("backup archive inspection failed: {error}");
@@ -1380,7 +1452,7 @@ pub async fn restore_backup(
         })?;
 
     let contains_postgresql_dump = safe_archive::archive_contains_path(
-        StdPath::new(&backup_file_path),
+        StdPath::new(&archive_path),
         StdPath::new("data/postgresql.sql"),
     )
     .map_err(|error| {
@@ -1388,7 +1460,7 @@ pub async fn restore_backup(
         (StatusCode::BAD_REQUEST, "Invalid backup archive".to_string())
     })?;
     let contains_trusted_service_staging = safe_archive::archive_contains_path_prefix(
-        StdPath::new(&backup_file_path),
+        StdPath::new(&archive_path),
         StdPath::new("data/trusted-services"),
     )
     .map_err(|error| {
@@ -1484,10 +1556,12 @@ pub async fn restore_backup(
     }
 
     let extract_result = safe_archive::extract_tar_gz(
-        StdPath::new(&backup_file_path),
+        StdPath::new(&archive_path),
         StdPath::new(&staging_root),
         0,
     );
+    // The decrypted copy lives under the data directory, which is swapped below; delete it now.
+    drop(plaintext_guard);
     if let Err(error) = extract_result {
         log::warn!("backup restore archive rejected: {error}");
         let _ = fs::remove_dir_all(&staging_root);
@@ -1611,6 +1685,16 @@ pub async fn restore_backup(
     if let Some(rollback_path) = postgres_rollback_path.as_ref() {
         if let Err(error) = fs::remove_file(rollback_path) {
             warnings.push(format!("could not remove PostgreSQL rollback dump: {error}"));
+        }
+    }
+
+    // Local backups live in data/backups, which backups exclude. Carry them over from the swapped-out data directory
+    // so they (including the one just restored) stay listed and usable after the restore.
+    let old_backups = StdPath::new(&pre_restore_data).join("backups");
+    let new_backups = StdPath::new(&data_dir).join("backups");
+    if old_backups.is_dir() && fs::symlink_metadata(&new_backups).is_err() {
+        if let Err(error) = fs::rename(&old_backups, &new_backups) {
+            warnings.push(format!("could not carry local backups over to the restored data directory: {error}"));
         }
     }
 
@@ -1774,9 +1858,18 @@ pub async fn upload_backup(
             return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
         }
 
+        // An encrypted upload is checked through a decrypted temporary copy; the encrypted file is what gets kept.
+        let (check_path, _plaintext_guard) = match plaintext_archive(&probe_path).await {
+            Ok(v) => v,
+            Err(error) => {
+                let _ = fs::remove_file(&probe_path);
+                return Err(error);
+            }
+        };
+
         // Verify it parses as a tarball with `app/` and/or `data/` at top
         // before saving. Reject anything else.
-        let top = match tar_top_level_entries(&probe_path) {
+        let top = match tar_top_level_entries(&check_path) {
             Ok(t) => t,
             Err(error) => {
                 let _ = fs::remove_file(&probe_path);
@@ -1792,7 +1885,7 @@ pub async fn upload_backup(
             ));
         }
 
-        validate_postgres_archive(StdPath::new(&probe_path)).map_err(|error| {
+        validate_postgres_archive(StdPath::new(&check_path)).map_err(|error| {
             let _ = fs::remove_file(&probe_path);
             log::warn!("uploaded PostgreSQL backup failed validation: {error}");
             (
@@ -1877,7 +1970,10 @@ pub async fn download_backup(
     let body = axum::body::Body::from_stream(stream);
 
     let response = Response::builder()
-        .header("Content-Type", "application/gzip")
+        .header(
+            "Content-Type",
+            if header_filename.ends_with(crate::backup_crypto::ENCRYPTED_SUFFIX) { "application/octet-stream" } else { "application/gzip" },
+        )
         .header(
             "Content-Disposition",
             format!("attachment; filename=\"{}\"", header_filename),
@@ -2738,6 +2834,128 @@ mod tests {
         let restore_payload: serde_json::Value = serde_json::from_slice(&restore_body).unwrap();
         let pre_restore_dir = restore_payload["result"]["pre_restore_dir"].as_str().unwrap();
         let _ = std::fs::remove_dir_all(pre_restore_dir);
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[tokio::test]
+    async fn encrypted_backup_round_trips_and_needs_its_key() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let parent = test_root("encrypted-round-trip");
+        let install_dir = parent.join("install");
+        let data_dir = parent.join("data");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::create_dir_all(data_dir.join("trusted-services")).unwrap();
+        std::fs::create_dir_all(data_dir.join("esign/pdfs")).unwrap();
+        std::fs::write(install_dir.join("server"), b"original server").unwrap();
+        std::fs::write(data_dir.join("esign/pdfs/sealed.pdf"), b"%PDF-1.7 sealed").unwrap();
+        // A hard-linked copy (as rollback snapshots made with `cp -al` leave behind) must not make the backup
+        // unrestorable.
+        std::fs::hard_link(data_dir.join("esign/pdfs/sealed.pdf"), install_dir.join("sealed-link.pdf")).unwrap();
+        std::fs::set_permissions(data_dir.join("esign/pdfs"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let key_file = parent.join("backup.key");
+        std::fs::write(&key_file, "11".repeat(32)).unwrap();
+        std::fs::set_permissions(&key_file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+
+        let database = BackupDatabase::new().await;
+        database.store.set_addon_storage("example.weather", "settings", "{\"units\":\"metric\"}", "2026-10-15T00:00:00Z").await.unwrap();
+        let old_cwd = std::env::current_dir().unwrap();
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = ["SIGNAGE_DATA_DIR", "SIGNAGE_SERVICE_NAME", "SIGNAGE_SERVICE_KIND", crate::backup_crypto::KEY_FILE_ENV]
+            .into_iter()
+            .map(|k| (k, std::env::var_os(k)))
+            .collect();
+        std::env::set_current_dir(&install_dir).unwrap();
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
+            std::env::set_var("SIGNAGE_SERVICE_NAME", "screentra-cast-test-no-such.service");
+            std::env::set_var("SIGNAGE_SERVICE_KIND", "user");
+            std::env::set_var(crate::backup_crypto::KEY_FILE_ENV, &key_file);
+        }
+        let app = Router::new()
+            .route("/api/backups", post(create_backup))
+            .route("/api/backups/{id}", put(restore_backup))
+            .with_state(database.repository());
+        let call = |method: &str, uri: String| {
+            let app = app.clone();
+            let req = Request::builder().method(method).uri(uri).body(axum::body::Body::empty()).unwrap();
+            async move {
+                let r = app.oneshot(req).await.unwrap();
+                let status = r.status();
+                (status, to_bytes(r.into_body(), 1024 * 1024).await.unwrap())
+            }
+        };
+
+        let (status, body) = call("POST", "/api/backups".into()).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let backup: crate::models::Backup = serde_json::from_slice(&body).unwrap();
+        assert!(backup.file_path.ends_with(".tar.gz.enc"), "{}", backup.file_path);
+        assert!(crate::backup_crypto::is_encrypted(std::path::Path::new(&backup.file_path)).unwrap());
+        let backup_dir = data_dir.join("backups");
+        let names: Vec<String> = std::fs::read_dir(&backup_dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
+        assert!(names.iter().all(|n| n.ends_with(".enc")), "no plaintext archive is left: {names:?}");
+
+        // Without the key the backup cannot be used.
+        unsafe { std::env::remove_var(crate::backup_crypto::KEY_FILE_ENV); }
+        let (status, body) = call("PUT", format!("/api/backups/{}?dry_run=true", backup.id)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&body).contains("encrypted"));
+        // With a different key it is refused too.
+        let other = parent.join("other.key");
+        std::fs::write(&other, "22".repeat(32)).unwrap();
+        std::fs::set_permissions(&other, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        unsafe { std::env::set_var(crate::backup_crypto::KEY_FILE_ENV, &other); }
+        let (status, body) = call("PUT", format!("/api/backups/{}?dry_run=true", backup.id)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(String::from_utf8_lossy(&body).contains("different key"));
+
+        // With the key: dry run sees the payload, and a confirmed restore brings the data back.
+        unsafe { std::env::set_var(crate::backup_crypto::KEY_FILE_ENV, &key_file); }
+        let (status, body) = call("PUT", format!("/api/backups/{}?dry_run=true", backup.id)).await;
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let dry: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(dry["report"]["contains_postgresql_dump"], serde_json::json!(true), "{dry}");
+        database.store.delete_addon_storage_namespace("example.weather").await.unwrap();
+        std::fs::remove_file(data_dir.join("esign/pdfs/sealed.pdf")).unwrap();
+        let (status, body) = call("PUT", format!("/api/backups/{}?confirm=true", backup.id)).await;
+
+        std::env::set_current_dir(old_cwd).unwrap();
+        for (k, v) in saved {
+            unsafe {
+                match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) }
+            }
+        }
+        assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
+        let restored_db = database.reopen().await;
+        assert_eq!(restored_db.get_addon_storage("example.weather", "settings").await.unwrap().as_deref(), Some("{\"units\":\"metric\"}"));
+        assert_eq!(std::fs::read(data_dir.join("esign/pdfs/sealed.pdf")).unwrap(), b"%PDF-1.7 sealed");
+        assert_eq!(std::fs::read(install_dir.join("sealed-link.pdf")).unwrap(), b"%PDF-1.7 sealed");
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(data_dir.join("esign/pdfs")).unwrap().permissions()) & 0o777,
+            0o700,
+            "private directories stay private after a restore"
+        );
+        assert!(std::path::Path::new(&backup.file_path).is_file(), "local backups survive the restore");
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let pre_restore_dir = payload["result"]["pre_restore_dir"].as_str().unwrap().to_string();
+        // No decrypted copy is left anywhere.
+        for dir in [data_dir.join("backups"), std::path::PathBuf::from(format!("{}/backups", data_dir.display()))] {
+            if let Ok(entries) = std::fs::read_dir(&dir) {
+                for e in entries {
+                    let n = e.unwrap().file_name().to_string_lossy().to_string();
+                    assert!(!n.starts_with(".decrypted-"), "{n} left in {}", dir.display());
+                }
+            }
+        }
+        let pre_data = std::path::PathBuf::from(pre_restore_dir.replace("install.pre-restore", "data.pre-restore"));
+        if let Ok(entries) = std::fs::read_dir(pre_data.join("backups")) {
+            for e in entries {
+                let n = e.unwrap().file_name().to_string_lossy().to_string();
+                assert!(!n.starts_with(".decrypted-"), "{n} left in the pre-restore data");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&pre_restore_dir);
         let _ = std::fs::remove_dir_all(parent);
     }
 

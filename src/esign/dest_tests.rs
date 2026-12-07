@@ -19,6 +19,7 @@ fn write_sa() -> std::path::PathBuf {
 }
 
 #[derive(Clone, Debug)]
+#[allow(dead_code)] // `method` is kept for debugging failed assertions (Debug output).
 struct Hit { method: String, path: String, auth: String, body: String, ok: bool }
 
 struct Mock { hits: Arc<Mutex<Vec<Hit>>>, fail: Arc<AtomicUsize> }

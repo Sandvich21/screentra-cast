@@ -149,10 +149,10 @@ def build(source: Path, install_dir: Path, output: Path) -> dict[str, object]:
     result = {
         "ok": True,
         "path": str(output),
-        "url": "/install/ripley-signage-server-bundle.tar.gz",
+        "url": "/install/screentra-cast-installers.tar.gz",
         "size_bytes": output.stat().st_size,
         "sha256": sha256(output),
-        "bootstrap_url": "/install/ripley-signage-server-bundle-install.sh",
+        "bootstrap_url": "/install/screentra-cast-server-install.sh",
     }
     output.with_suffix(output.suffix + ".json").write_text(
         json.dumps(result, indent=2) + "\n", encoding="utf-8"
@@ -171,7 +171,7 @@ def main() -> int:
     source = args.repo.expanduser().resolve()
     if not source.is_dir():
         source = install_dir
-    output = args.out.expanduser().resolve() if args.out else install_dir / "static/install/ripley-signage-server-bundle.tar.gz"
+    output = args.out.expanduser().resolve() if args.out else install_dir / "static/install/screentra-cast-installers.tar.gz"
     build(source, install_dir, output)
     return 0
 

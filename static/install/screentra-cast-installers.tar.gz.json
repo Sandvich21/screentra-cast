@@ -1,8 +1,8 @@
 {
   "ok": true,
   "path": "/home/tech/screentra-cast/static/install/screentra-cast-installers.tar.gz",
-  "url": "/install/ripley-signage-server-bundle.tar.gz",
+  "url": "/install/screentra-cast-installers.tar.gz",
   "size_bytes": 10155144,
   "sha256": "fc1567e58b4ad2dad515d7904533399cb39ff7de977081737eb6353fc4147ebb",
-  "bootstrap_url": "/install/ripley-signage-server-bundle-install.sh"
+  "bootstrap_url": "/install/screentra-cast-server-install.sh"
 }

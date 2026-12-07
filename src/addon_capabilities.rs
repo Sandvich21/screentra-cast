@@ -67,6 +67,9 @@ pub struct AddonCapabilityRequest {
     pub network: Option<NetworkAllowRule>,
 }
 
+// Container capability policy model: exercised by this module's tests; the container runtime that would call it
+// is not wired yet, so these items are unused in the server binary.
+#[allow(dead_code)]
 impl AddonCapabilityRequest {
     pub fn host_api_read(target: ExecutionTarget, resource: &str) -> Self {
         Self {
@@ -353,6 +356,9 @@ pub struct AddonApprovalRecord {
     pub revoked_at: Option<String>,
 }
 
+// Container capability policy model: exercised by this module's tests; the container runtime that would call it
+// is not wired yet, so these items are unused in the server binary.
+#[allow(dead_code)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApprovalError {
     InvalidAddonId,
@@ -394,6 +400,9 @@ pub enum ApprovalError {
     NotApproved,
 }
 
+// Container capability policy model: exercised by this module's tests; the container runtime that would call it
+// is not wired yet, so these items are unused in the server binary.
+#[allow(dead_code)]
 impl AddonApprovalRecord {
     pub fn pending(
         addon_id: &str,

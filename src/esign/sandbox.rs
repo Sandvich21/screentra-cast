@@ -39,7 +39,6 @@ struct TestSigner {
 }
 
 struct Resolved {
-    id: String,
     version: i64,
     def: Definition,
 }
@@ -48,7 +47,7 @@ async fn resolve(repo: &ClientRepository, p: &TestPayload) -> Result<Resolved, R
     if p.source.as_deref() == Some("definition") || (p.definition.is_some() && p.template_id.is_none()) {
         let def = p.definition.clone().ok_or_else(|| deny(StatusCode::BAD_REQUEST, "Send the form definition to test"))?;
         def.validate().map_err(|e| deny(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
-        return Ok(Resolved { id: "definition".into(), version: 0, def });
+        return Ok(Resolved { version: 0, def });
     }
     let tid = p.template_id.as_deref().ok_or_else(|| deny(StatusCode::BAD_REQUEST, "Which form?"))?;
     let t = load_template(repo, tid).await.map_err(|e| e.into_response())?.ok_or_else(|| deny(StatusCode::NOT_FOUND, "Form not found"))?;
@@ -58,9 +57,9 @@ async fn resolve(repo: &ClientRepository, p: &TestPayload) -> Result<Resolved, R
         let body = rows.first().and_then(|r| r[0].text()).ok_or_else(|| deny(StatusCode::NOT_FOUND, "This form has no saved draft"))?;
         let def: Definition = serde_json::from_str(&body).map_err(|e| OpError::Internal(e.to_string()).into_response())?;
         def.validate().map_err(|e| deny(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
-        return Ok(Resolved { id: t.id, version: t.version, def });
+        return Ok(Resolved { version: t.version, def });
     }
-    Ok(Resolved { id: t.id, version: t.version, def: t.def })
+    Ok(Resolved { version: t.version, def: t.def })
 }
 
 #[cfg(test)]
@@ -197,7 +196,7 @@ pub(super) async fn sign_handler(State(repo): State<ClientRepository>, Json(p): 
     let status = if next_role.is_some() { "in_progress" } else { "signed" };
     let title = format!("{} (test)", def.name);
     let blocks: Vec<render::RoleBlock> = if def.multi_role() { roles.iter().map(render::RoleBlock::from_state).collect() } else { vec![] };
-    let bytes = render::render(&render::RenderInput {
+    let bytes = render::render_off_async(&render::RenderInput {
         def, data: &computed.data, doc_id: "TEST", revision: (stage as i64) + 1, title: &title, template_version: r.version,
         signer_name: &name, signer_code: &code, signature: &signature,
         signed_at_display: &signed_at_display, pdf_date: &format!("D:{}Z", now_utc.format("%Y%m%d%H%M%S")),
@@ -355,7 +354,7 @@ pub(crate) async fn esign_dry_run(repo: &ClientRepository, p: &SubmitPayload, ca
     let now_utc = Utc::now();
     let title = format!("{} (test)", def.name);
     let signed_at_display = display_time(&now_utc);
-    let bytes = render::render(&render::RenderInput {
+    let bytes = render::render_off_async(&render::RenderInput {
         def: &def, data: &computed.data, doc_id: "TEST", revision: 1, title: &title, template_version: pinned,
         signer_name: &signer_name, signer_code: &signer_code, signature: &json!({"type": "none", "identity": "test"}),
         signed_at_display: &signed_at_display, pdf_date: &format!("D:{}Z", now_utc.format("%Y%m%d%H%M%S")),

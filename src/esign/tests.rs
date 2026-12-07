@@ -528,6 +528,58 @@ async fn requisition_export_csv_is_formula_safe_and_links_survive() {
     assert_eq!(missing.status, StatusCode::BAD_REQUEST);
 }
 
+#[test]
+fn lockout_length_doubles_and_caps() {
+    assert_eq!(super::lockout_seconds(0), 300);
+    assert_eq!(super::lockout_seconds(1), 600);
+    assert_eq!(super::lockout_seconds(3), 2400);
+    assert_eq!(super::lockout_seconds(9), super::MAX_LOCKOUT_SECONDS);
+    assert_eq!(super::lockout_seconds(u32::MAX), super::MAX_LOCKOUT_SECONDS);
+}
+
+#[tokio::test]
+async fn repeated_pin_lockouts_escalate_until_an_admin_unlocks() {
+    let repo = test_repo().await;
+    let _ = setup(&repo).await;
+    let id = q(&repo, "SELECT id FROM esign_signers WHERE code = 'E200'", &[]).await.unwrap()[0][0].s();
+    let lock_len = |repo: ClientRepository| async move {
+        let rows = q(&repo, "SELECT locked_until FROM esign_signers WHERE code = 'E200'", &[]).await.unwrap();
+        let until = super::parse_time(&rows[0][0].text().expect("locked")).unwrap();
+        (until - Utc::now()).num_seconds()
+    };
+    let lock_out = || async {
+        for _ in 0..5 {
+            // Call identify directly: the HTTP route's per-address rate limit would stop a test this long.
+            let _ = super::identify(&repo, Identifier::Code("E200".into()), "0001", "kiosk:test", 60, "127.0.0.1").await;
+        }
+    };
+    let expire = || async {
+        // Let the current lockout lapse without an admin unlock.
+        x(&repo, "UPDATE esign_signers SET locked_until = ?1 WHERE code = 'E200'", &[DVal::t((Utc::now() - chrono::Duration::seconds(1)).to_rfc3339())]).await.unwrap();
+    };
+    lock_out().await;
+    let first = lock_len(repo.clone()).await;
+    assert!((290..=300).contains(&first), "first lockout is 5 minutes: {first}");
+    expire().await;
+    lock_out().await;
+    let second = lock_len(repo.clone()).await;
+    assert!((590..=600).contains(&second), "second lockout doubles: {second}");
+    expire().await;
+    lock_out().await;
+    let third = lock_len(repo.clone()).await;
+    assert!((1190..=1200).contains(&third), "third lockout doubles again: {third}");
+    let audit = q(&repo, "SELECT detail_json FROM esign_audit WHERE signer_id = ?1 AND action = 'identify_lockout' ORDER BY at", &[DVal::t(&id)]).await.unwrap();
+    assert_eq!(audit.len(), 3);
+    assert!(audit[2][0].s().contains("\"lockout_seconds\":1200"), "{}", audit[2][0].s());
+
+    // An admin unlock resets the escalation.
+    let unlock = send(&repo, "PATCH", &format!("/api/esign/signers/{id}"), Some(json!({"unlock": true})), &[]).await;
+    assert_eq!(unlock.body["locked_until"], Value::Null);
+    lock_out().await;
+    let after_unlock = lock_len(repo.clone()).await;
+    assert!((290..=300).contains(&after_unlock), "escalation resets after an admin unlock: {after_unlock}");
+}
+
 #[tokio::test]
 async fn pin_lockout_idle_timeout_and_revoked_kiosk() {
     let repo = test_repo().await;
@@ -1137,4 +1189,77 @@ fn signer_role_can_name_people_as_well_as_groups() {
     assert!(def.validate().is_ok());
     def.signer_roles = vec![json!({"key": "signer", "label": "Signature", "people": [""]})];
     assert!(def.validate().is_err());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cpu_heavy_work_runs_off_the_async_worker_on_the_server_runtime() {
+    // On the multi-threaded runtime off_async uses block_in_place; other tasks keep running meanwhile.
+    let ticker = tokio::spawn(async {
+        let mut n = 0u32;
+        for _ in 0..5 { tokio::time::sleep(std::time::Duration::from_millis(10)).await; n += 1; }
+        n
+    });
+    let digest = super::render::off_async(|| { std::thread::sleep(std::time::Duration::from_millis(120)); seal::sha256_hex(b"pdf") });
+    assert_eq!(digest, seal::sha256_hex(b"pdf"));
+    assert_eq!(ticker.await.unwrap(), 5);
+}
+
+#[tokio::test]
+async fn cpu_heavy_work_runs_inline_on_a_current_thread_runtime() {
+    assert_eq!(super::render::off_async(|| 41 + 1), 42);
+}
+
+#[tokio::test]
+async fn sealed_pdfs_are_files_and_pre_017_database_copies_stay_readable() {
+    use base64::Engine;
+    let repo = test_repo().await;
+    let (key, token) = setup(&repo).await;
+    let ts = template_id(&repo, &key, "timesheet").await;
+    let h = [("x-esign-kiosk", key.as_str()), ("x-esign-session", token.as_str()), ("user-agent", "KioskTest/1.0")];
+    let mut values = timesheet_values();
+    values["fields"]["total_hours"] = json!(51);
+    let ok = send(&repo, "POST", "/api/esign/kiosk/documents", Some(json!({"template_id": ts, "values": values, "signature": drawn(), "consent": true})), &h).await;
+    assert_eq!(ok.status, StatusCode::OK, "{:?}", ok.body);
+    let doc = ok.body["document_id"].as_str().unwrap().to_string();
+
+    // New revisions: the PDF is a <sha>.pdf file and the row holds only its name.
+    let row = q(&repo, "SELECT pdf_path, pdf_b64, pdf_sha256 FROM esign_revisions WHERE document_id = ?1 AND revision = 1", &[DVal::t(&doc)]).await.unwrap();
+    let (name, b64, sha) = (row[0][0].text().expect("pdf_path set"), row[0][1].text(), row[0][2].s());
+    assert_eq!(name, format!("{sha}.pdf"));
+    assert!(b64.is_none(), "no database copy for new revisions");
+    let file = super::pdfstore::pdf_dir().join(&name);
+    let on_disk = std::fs::read(&file).expect("PDF file written");
+    assert_eq!(seal::sha256_hex(&on_disk), sha);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let pdf = send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/pdf"), None, &[]).await;
+    assert_eq!(pdf.status, StatusCode::OK);
+    assert_eq!(pdf.bytes, on_disk);
+    assert_eq!(send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/verify"), None, &[]).await.body["valid"], json!(true));
+
+    // A row as written before 0.1.17 (pdf_b64, no pdf_path) still downloads and verifies.
+    x(&repo, "UPDATE esign_revisions SET pdf_b64 = ?1, pdf_path = NULL WHERE document_id = ?2 AND revision = 1",
+      &[DVal::t(base64::engine::general_purpose::STANDARD.encode(&on_disk)), DVal::t(&doc)]).await.unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let legacy = send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/pdf"), None, &[]).await;
+    assert_eq!(legacy.status, StatusCode::OK);
+    assert_eq!(legacy.bytes, on_disk);
+    assert_eq!(send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/verify"), None, &[]).await.body["valid"], json!(true));
+
+    // A missing file shows up as a failed file check, not a crash.
+    x(&repo, "UPDATE esign_revisions SET pdf_b64 = NULL, pdf_path = ?1 WHERE document_id = ?2 AND revision = 1", &[DVal::t(&name), DVal::t(&doc)]).await.unwrap();
+    let missing = send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/verify"), None, &[]).await;
+    assert_eq!(missing.body["valid"], json!(false));
+    assert_eq!(missing.body["checks"]["file_hash"], json!(false));
+    assert_eq!(send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/pdf"), None, &[]).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[test]
+fn pdf_store_rejects_bad_names() {
+    assert!(super::pdfstore::store("../etc/passwd", b"x").is_err());
+    assert!(super::pdfstore::load(Some("../../etc/passwd".into()), None).is_err());
+    assert!(super::pdfstore::load(Some(format!("{}.pdf", "A".repeat(64))), None).is_err());
 }

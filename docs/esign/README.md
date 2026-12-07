@@ -71,7 +71,7 @@ Signing checks the draft version, so rows that arrive while someone is signing a
   In the PDF they're blue, clickable URI links.
 * **Identity**
   * Each person (a *signer*) has an employee code and a 4–8 digit PIN, hashed with argon2id. PINs like 1111 and 1234 are refused.
-  * Five wrong PINs lock the person out for 5 minutes (an admin can unlock them). On top of that there's a rate limit of 12 tries per minute per kiosk and per IP address.
+  * Five wrong PINs lock the person out for 5 minutes. Each further lockout within 24 hours doubles the time (10, 20, 40 minutes, ... up to 24 hours), counted from the audit log; an admin unlock or a PIN reset starts the count over. On top of that there's a rate limit of 12 tries per minute per kiosk and per IP address.
   * **Card identify step (untested):** a USB NFC reader that types the card UID like a keyboard can be enrolled per signer. The kiosk detects a burst of fast keystrokes ending in Enter and still asks for the PIN.
     This has **not been tested with real hardware**.
 * **Kiosk** (`/esign-kiosk.html#k=<kiosk key>`)
@@ -208,7 +208,15 @@ Kiosk routes (`/api/esign/kiosk/...`) authenticate with the `X-Esign-Kiosk` key 
 
 Tables: `esign_templates`, `esign_template_versions`, `esign_signers`, `esign_kiosks`, `esign_sessions`,
 `esign_documents`, `esign_revisions`, `esign_keys`, `esign_audit`, `esign_drafts`, `esign_layout_entries`.
-The PostgreSQL migrations are `migrations/postgres/0010_esign.sql` through `0013_esign_phase2.sql` (PostgreSQL is the only supported database).
+The PostgreSQL migrations are `migrations/postgres/0010_esign.sql` through `0013_esign_phase2.sql`, plus `0015_esign_signer_email_lower.sql` and `0016_esign_pdf_files.sql` (PostgreSQL is the only supported database).
+
+**Sealed PDF files (0.1.17).** New revisions store the sealed PDF as `<pdf_sha256>.pdf` (mode 0600) in
+`$SCREENTRA_ESIGN_PDF_DIR`, or by default in `pdfs/` next to the seal key (`$SIGNAGE_DATA_DIR/esign/pdfs`). The row
+keeps the file name in `pdf_path` and leaves `pdf_b64` empty. Revisions written before 0.1.17 keep their `pdf_b64`
+copy and are read from it; nothing is rewritten, so revisions stay append-only. Server backups archive the whole data
+directory, so the default location is backed up and restored with the database dump. If you point
+`SCREENTRA_ESIGN_PDF_DIR` or `SCREENTRA_ESIGN_KEY_PATH` outside the data directory, back that directory up yourself.
+A missing or changed file shows up in verification as a failed file-hash check.
 The add-on doesn't touch the other tables.
 
 ## Libraries and licenses

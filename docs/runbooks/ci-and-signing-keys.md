@@ -37,3 +37,22 @@ install nightlies sets `SCREENTRA_CAST_UPDATE_VERIFY_KEY=/etc/screentra-cast/nig
 
 The release workflow keeps using `SCREENTRA_CAST_SERVER_UPDATE_SIGNING_KEY`. The add-on and client-update keys are
 unchanged in both workflows: the add-on key is the one built into the binary, and players pin one client-update key.
+
+## The committed player installer stays on its last signed stamp
+
+`static/install/player-client.sh` and its copy under `player-client/static/install/` are committed together with
+`player-client.sh.sig`, a detached Ed25519 signature made with the client-update key. Players pin that key and refuse an
+installer whose signature does not verify, and `tests/client-update-signature.integration.py` checks the committed pair.
+
+Re-running `player-client/scripts/build-installer.py` in a checkout changes the version stamp (and picks up any player
+source changes since the last signing), which invalidates the committed `.sig`. The client-update private key exists
+only as the `SCREENTRA_CAST_CLIENT_UPDATE_SIGNING_KEY` Actions secret, so the stamp is not refreshed by hand. As of
+0.1.17 the committed copy still carries the 0.1.13 stamp; this is expected.
+
+What ships is always current: the release and nightly workflows regenerate the installer from the player sources,
+stamp it from `release-tag.txt`, sign it, verify it, and put that pair in the server update bundle and the
+player-client bundle. Only a server run straight from a git checkout serves the older committed installer.
+
+To refresh the committed pair, a maintainer with the client-update key runs `build-installer.py`, copies the output to
+`static/install/player-client.sh`, signs both with `openssl pkeyutl -sign -rawin`, and commits the installer and
+`.sig` together.

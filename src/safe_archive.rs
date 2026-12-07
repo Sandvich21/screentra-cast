@@ -225,6 +225,9 @@ pub fn extract_tar_gz(
     }
 
     let mut archive = open_archive(path)?;
+    // Directory permissions from the archive, applied after every entry is written (as tar does), so a private
+    // directory (0700, e.g. add-on storage or e-sign PDFs) comes back private instead of 0755.
+    let mut directory_modes: Vec<(PathBuf, u32)> = Vec::new();
     for (index, entry) in archive
         .entries()
         .map_err(|error| format!("read archive entries: {error}"))?
@@ -292,12 +295,33 @@ pub fn extract_tar_gz(
                 fs::create_dir(&output)
                     .map_err(|error| format!("create extracted directory: {error}"))?;
             }
+            if let Ok(mode) = entry.header().mode() {
+                directory_modes.push((output, mode));
+            }
         } else {
             entry
                 .unpack(&output)
                 .map_err(|error| format!("extract {}: {error}", path.display()))?;
         }
     }
+    apply_directory_modes(directory_modes)
+}
+
+/// Permission bits only (no setuid/setgid/sticky), and the owner always keeps rwx so the server can still manage,
+/// roll back or delete what it extracted.
+#[cfg(unix)]
+fn apply_directory_modes(modes: Vec<(PathBuf, u32)>) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    for (dir, mode) in modes.into_iter().rev() {
+        let safe = (mode & 0o777) | 0o700;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(safe))
+            .map_err(|error| format!("set permissions on {}: {error}", dir.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn apply_directory_modes(_modes: Vec<(PathBuf, u32)>) -> Result<(), String> {
     Ok(())
 }
 
@@ -312,6 +336,36 @@ mod tests {
             "screentra-safe-archive-{label}-{}",
             uuid::Uuid::new_v4()
         ))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extraction_keeps_private_directory_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let archive = make_archive("dir-modes", |builder| {
+            for (path, mode) in [("data/", 0o755), ("data/private/", 0o700), ("data/odd/", 0o4555)] {
+                let mut header = tar::Header::new_gnu();
+                header.set_entry_type(tar::EntryType::Directory);
+                header.set_mode(mode);
+                header.set_size(0);
+                header.set_cksum();
+                builder.append_data(&mut header, path, io::empty()).unwrap();
+            }
+            let mut header = tar::Header::new_gnu();
+            header.set_mode(0o600);
+            header.set_size(2);
+            header.set_cksum();
+            builder.append_data(&mut header, "data/private/key", &b"k1"[..]).unwrap();
+        });
+        let destination = archive_path("dir-modes-out");
+        extract_tar_gz(&archive, &destination, 0).unwrap();
+        let mode = |p: &str| fs::metadata(destination.join(p)).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode("data"), 0o755);
+        assert_eq!(mode("data/private"), 0o700);
+        assert_eq!(mode("data/odd"), 0o755, "no setuid, and the owner keeps rwx");
+        assert_eq!(mode("data/private/key"), 0o600);
+        let _ = fs::remove_dir_all(destination);
+        let _ = fs::remove_file(archive);
     }
 
     #[test]

@@ -129,7 +129,7 @@ fn phase4_golden(key: &str) -> Value {
 fn the_bundled_manifest_parses_and_declares_the_cores_feeds_only() {
     let m = traffic_manifest();
     assert_eq!(m.id, TRAFFIC);
-    assert_eq!(m.version, SERVER, "the bundled add-on is pinned to the core release");
+    assert_eq!(m.version, env!("CARGO_PKG_VERSION"), "the bundled add-on is pinned to the core release");
     let channels = crate::addon_pkg::channels::parse_channels(&m.capabilities).unwrap();
     let mut egress = 0;
     for c in &channels {

@@ -406,6 +406,7 @@ pub fn configured_service() -> (String, &'static str) {
 /// (`Restart=on-failure`) restart on any non-zero exit, so they honor it too.
 pub const RESTART_EXIT_CODE: i32 = 75;
 /// Delay before the process exits, so the HTTP response that reports the successful update is flushed first.
+#[cfg(not(test))]
 const RESTART_EXIT_DELAY: Duration = Duration::from_millis(2500);
 
 /// How the server gets restarted after an update or rollback.
@@ -463,6 +464,7 @@ pub fn choose_restart_plan(kind: &str, supervision: Option<&ServiceSupervision>,
     }
 }
 
+#[cfg(not(test))]
 fn query_supervision(service: &str) -> Option<ServiceSupervision> {
     let mut command = Command::new("systemctl");
     command

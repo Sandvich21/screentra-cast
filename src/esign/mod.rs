@@ -30,6 +30,7 @@ pub mod portal;
 pub mod gate;
 pub mod layout;
 mod pdf;
+pub mod pdfstore;
 mod render;
 pub mod seal;
 pub mod template;
@@ -66,6 +67,49 @@ pub const DEFAULT_KIOSK_IDLE_SECONDS: i64 = 60;
 pub const ADMIN_SESSION_IDLE_SECONDS: i64 = 300;
 pub const MAX_PIN_FAILURES: i64 = 5;
 pub const LOCKOUT_SECONDS: i64 = 300;
+/// Repeated lockouts escalate: each lockout within `LOCKOUT_ESCALATION_WINDOW_SECONDS` (since the last admin
+/// unlock) doubles the next one, up to `MAX_LOCKOUT_SECONDS`.
+pub const LOCKOUT_ESCALATION_WINDOW_SECONDS: i64 = 24 * 3600;
+pub const MAX_LOCKOUT_SECONDS: i64 = 24 * 3600;
+
+/// Lockout length after `prior_lockouts` earlier lockouts in the escalation window: 5 min, 10, 20, ... capped at 24 h.
+pub fn lockout_seconds(prior_lockouts: u32) -> i64 {
+    LOCKOUT_SECONDS.saturating_mul(1i64 << prior_lockouts.min(20)).min(MAX_LOCKOUT_SECONDS)
+}
+
+/// Earlier lockouts of this signer in the escalation window that came after the last admin unlock. Read from the
+/// audit log, so no schema change is needed.
+async fn recent_lockouts(repo: &ClientRepository, signer_id: &str) -> u32 {
+    let cutoff = Utc::now() - chrono::Duration::seconds(LOCKOUT_ESCALATION_WINDOW_SECONDS);
+    let rows = match q(
+        repo,
+        "SELECT at, action, detail_json FROM esign_audit WHERE signer_id = ?1 AND action IN ('identify_lockout', 'signer_updated') ORDER BY at DESC LIMIT 200",
+        &[DVal::t(signer_id)],
+    )
+    .await
+    {
+        Ok(rows) => rows,
+        Err(e) => {
+            log::warn!("esign lockout history read failed: {e:?}");
+            return 0;
+        }
+    };
+    let mut count = 0u32;
+    for r in &rows {
+        let Some(at) = r[0].text().as_deref().and_then(parse_time) else { continue };
+        if at < cutoff { break; }
+        match r[1].s().as_str() {
+            "identify_lockout" => count += 1,
+            _ => {
+                let unlocked = r[2].text().and_then(|d| serde_json::from_str::<Value>(&d).ok())
+                    .and_then(|d| d.get("changed").and_then(Value::as_array).map(|c| c.iter().any(|v| v == "unlock" || v == "pin")))
+                    .unwrap_or(false);
+                if unlocked { break; }
+            }
+        }
+    }
+    count
+}
 const IDENTIFY_PER_MINUTE: usize = 12;
 const MAX_SIGN_BODY: usize = 512 * 1024;
 const MAX_VERIFY_BODY: usize = 20 * 1024 * 1024;
@@ -382,7 +426,7 @@ pub async fn verify_identity(repo: &ClientRepository, who: &Identifier, pin: &st
     if let Some(until) = signer.locked_until.as_deref().and_then(parse_time) {
         if until > Utc::now() {
             audit(repo, origin, "identify_locked", None, Some(&signer.id), Some(origin), Some(ip), json!({"method": who.method()})).await;
-            return Err((StatusCode::TOO_MANY_REQUESTS, "Too many wrong PINs. Try again in a few minutes or ask an administrator.".into()));
+            return Err((StatusCode::TOO_MANY_REQUESTS, "Too many wrong PINs. Try again later or ask an administrator.".into()));
         }
     }
     let ok = match signer.pin_hash.as_deref() {
@@ -391,9 +435,16 @@ pub async fn verify_identity(repo: &ClientRepository, who: &Identifier, pin: &st
     };
     if !ok {
         let failed = signer.failed + 1;
-        let (failed, locked) = if failed >= MAX_PIN_FAILURES { (0, Some((Utc::now() + chrono::Duration::seconds(LOCKOUT_SECONDS)).to_rfc3339())) } else { (failed, None) };
+        let (failed, locked, lock_seconds) = if failed >= MAX_PIN_FAILURES {
+            let seconds = lockout_seconds(recent_lockouts(repo, &signer.id).await);
+            (0, Some((Utc::now() + chrono::Duration::seconds(seconds)).to_rfc3339()), Some(seconds))
+        } else {
+            (failed, None, None)
+        };
         let _ = x(repo, "UPDATE esign_signers SET failed_attempts = ?1, locked_until = ?2 WHERE id = ?3", &[DVal::i(failed), DVal::ot(locked.as_deref()), DVal::t(&signer.id)]).await;
-        audit(repo, origin, if locked.is_some() { "identify_lockout" } else { "identify_failed" }, None, Some(&signer.id), Some(origin), Some(ip), json!({"method": who.method(), "reason": "pin"})).await;
+        let mut detail = json!({"method": who.method(), "reason": "pin"});
+        if let Some(seconds) = lock_seconds { detail["lockout_seconds"] = json!(seconds); }
+        audit(repo, origin, if locked.is_some() { "identify_lockout" } else { "identify_failed" }, None, Some(&signer.id), Some(origin), Some(ip), detail).await;
         return Err((StatusCode::UNAUTHORIZED, generic));
     }
     if signer.failed > 0 {
@@ -765,7 +816,7 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
     }
     if countersign {} else { events.push(render::Event { at: display_time_short(&signed_at), text: if p.unsigned.is_some() { format!("Submitted ({identity_method}); no signature required; sealed as revision {revision}") } else { format!("Identity confirmed ({identity_method}); consent accepted; signed and sealed as revision {revision}") } }); }
     let pdf_date = format!("D:{}Z", signed_at.format("%Y%m%d%H%M%S"));
-    let pdf_bytes = render::render(&render::RenderInput {
+    let pdf_bytes = render::render_off_async(&render::RenderInput {
         def: &def, data: &computed.data, doc_id: &doc_id, revision, title: &title, template_version: tpl_version,
         signer_name: &signer.name, signer_code: &signer.code, signature: &signature, signed_at_display: &display_time(&signed_at),
         pdf_date: &pdf_date, consent_text: &consent_text, audit: audit_rows, events, content_sha256: &content_sha,
@@ -774,10 +825,15 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         roles: content.get("roles").and_then(Value::as_array).map(|roles| roles.iter().map(render::RoleBlock::from_state).collect()).unwrap_or_default(),
         signer_external: signer.external,
     });
-    let pdf_sha = seal::sha256_hex(&pdf_bytes);
-    let sig = key.sign(&seal::seal_message(&doc_id, revision, &content_sha, &pdf_sha));
+    let (pdf_sha, sig, pdf_path) = render::off_async(|| {
+        let pdf_sha = seal::sha256_hex(&pdf_bytes);
+        let sig = key.sign(&seal::seal_message(&doc_id, revision, &content_sha, &pdf_sha));
+        // The file is written before the row; a failed insert leaves a harmless content-addressed file.
+        let path = pdfstore::store(&pdf_sha, &pdf_bytes);
+        (pdf_sha, sig, path)
+    });
+    let pdf_path = pdf_path.map_err(|e| OpError::Internal(format!("store sealed PDF: {e}")).into_response())?;
     let (period, amount) = summary_values(&def, &computed.data);
-    let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(&pdf_bytes);
     let doc_status = if next_role.is_some() { "in_progress" } else { "signed" };
     let mut stmts = Vec::new();
     match existing {
@@ -797,8 +853,8 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         ));
     }
     stmts.push(st(
-        "INSERT INTO esign_revisions (document_id, revision, template_version, content_json, content_sha256, pdf_sha256, pdf_b64, seal_alg, seal_key, seal_sig, signer_id, signed_at, client_ip, user_agent, origin, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-        vec![DVal::t(&doc_id), DVal::i(revision), DVal::i(tpl_version), DVal::t(&content_json), DVal::t(&content_sha), DVal::t(&pdf_sha), DVal::t(&pdf_b64), DVal::t(seal::SEAL_ALG), DVal::t(&key.fingerprint), DVal::t(&sig), DVal::t(&signer.id), DVal::t(&signed_at_s), DVal::t(ctx.ip), DVal::t(ctx.user_agent), DVal::t(ctx.origin), DVal::ot(reason.as_deref())],
+        "INSERT INTO esign_revisions (document_id, revision, template_version, content_json, content_sha256, pdf_sha256, pdf_path, seal_alg, seal_key, seal_sig, signer_id, signed_at, client_ip, user_agent, origin, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        vec![DVal::t(&doc_id), DVal::i(revision), DVal::i(tpl_version), DVal::t(&content_json), DVal::t(&content_sha), DVal::t(&pdf_sha), DVal::t(&pdf_path), DVal::t(seal::SEAL_ALG), DVal::t(&key.fingerprint), DVal::t(&sig), DVal::t(&signer.id), DVal::t(&signed_at_s), DVal::t(ctx.ip), DVal::t(ctx.user_agent), DVal::t(ctx.origin), DVal::ot(reason.as_deref())],
     ));
     if let Some(d) = &draft {
         stmts.push(st_expect(
@@ -853,11 +909,13 @@ fn action_label(a: &str) -> &str {
 
 /// Check stored hashes, the server signature and the canonical content.
 async fn verify_revision(repo: &ClientRepository, doc: &str, rev: i64, pdf_override: Option<&[u8]>) -> Result<Value, OpError> {
-    let rows = q(repo, "SELECT content_json, content_sha256, pdf_sha256, pdf_b64, seal_key, seal_sig, signed_at, signer_id FROM esign_revisions WHERE document_id = ?1 AND revision = ?2", &[DVal::t(doc), DVal::i(rev)]).await?;
+    let rows = q(repo, "SELECT content_json, content_sha256, pdf_sha256, pdf_b64, seal_key, seal_sig, signed_at, signer_id, pdf_path FROM esign_revisions WHERE document_id = ?1 AND revision = ?2", &[DVal::t(doc), DVal::i(rev)]).await?;
     let r = rows.first().ok_or_else(|| OpError::NotFound("Revision not found".into()))?;
-    let stored_pdf = base64::engine::general_purpose::STANDARD.decode(r[3].s()).unwrap_or_default();
-    let pdf = pdf_override.unwrap_or(&stored_pdf);
-    let pdf_sha = seal::sha256_hex(pdf);
+    let pdf_sha = render::off_async(|| match pdf_override {
+        Some(pdf) => seal::sha256_hex(pdf),
+        // A missing or unreadable file hashes as empty, so the file check fails instead of erroring.
+        None => seal::sha256_hex(&pdfstore::load(r[8].text(), r[3].text()).unwrap_or_else(|e| { log::warn!("esign verify: {e}"); Vec::new() })),
+    });
     let content_ok = seal::sha256_hex(r[0].s().as_bytes()) == r[1].s();
     let file_ok = pdf_sha == r[2].s();
     let key = q(repo, "SELECT public_b64 FROM esign_keys WHERE fingerprint = ?1", &[DVal::t(r[4].s())]).await?;
@@ -1420,9 +1478,9 @@ fn safe_filename(s: &str) -> String {
 }
 
 async fn pdf_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path((id, rev)): Path<(String, i64)>) -> Result<Response, OpError> {
-    let rows = q(&repo, "SELECT r.pdf_b64, d.title FROM esign_revisions r JOIN esign_documents d ON d.id = r.document_id WHERE r.document_id = ?1 AND r.revision = ?2", &[DVal::t(&id), DVal::i(rev)]).await?;
+    let rows = q(&repo, "SELECT r.pdf_b64, d.title, r.pdf_path FROM esign_revisions r JOIN esign_documents d ON d.id = r.document_id WHERE r.document_id = ?1 AND r.revision = ?2", &[DVal::t(&id), DVal::i(rev)]).await?;
     let r = rows.first().ok_or_else(|| OpError::NotFound("Revision not found".into()))?;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(r[0].s()).map_err(|e| OpError::Internal(e.to_string()))?;
+    let bytes = pdfstore::load(r[2].text(), r[0].text()).map_err(OpError::Internal)?;
     audit(&repo, &principal.username, "pdf_downloaded", Some(&id), None, None, None, json!({"revision": rev})).await;
     let name = format!("{}-rev{rev}.pdf", safe_filename(&r[1].s()));
     Ok((
@@ -1441,7 +1499,7 @@ pub async fn verify_bytes(repo: &ClientRepository, bytes: &[u8]) -> Result<Value
     if bytes.len() < 8 || !bytes.starts_with(b"%PDF-") {
         return Ok(json!({"valid": false, "reason": "This is not a PDF file."}));
     }
-    let sha = seal::sha256_hex(bytes);
+    let sha = render::off_async(|| seal::sha256_hex(bytes));
     let rows = q(repo, "SELECT document_id, revision FROM esign_revisions WHERE pdf_sha256 = ?1", &[DVal::t(&sha)]).await?;
     match rows.first() {
         None => Ok(json!({"valid": false, "pdf_sha256": sha, "reason": "No sealed document on this server matches this file exactly. It was changed after signing, re-saved by another program, or signed elsewhere."})),
