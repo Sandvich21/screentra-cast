@@ -371,7 +371,7 @@ pub async fn submit(repo: &ClientRepository, p: &SubmitPayload, revision: i64, c
         },
         _ => by_pin(code.clone(), pin.clone()).await?,
     };
-    if method != "anonymous" && !signer.may_sign(&def.signer_groups()) {
+    if method != "anonymous" && !signer.may_sign_def(&def) {
         return Err(field_errors("You are not on the list of people who fill in this form", vec![fe("_form", "Identity", "You are not on the list of people who fill in this form")]));
     }
 

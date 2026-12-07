@@ -17,17 +17,18 @@ Layout submissions bound to a form get 503, so displays keep them in their offli
 
 ## Form builder (Forms tab)
 
-* Create, edit, duplicate, archive and restore forms. The weekly timesheet and purchase requisition are editable starting points.
+* Forms are cards (name, version, last edited). Each has **Fill**, **Edit**, **Make a layout**, **Duplicate** and **Archive**. Create, edit, duplicate, archive and restore forms. The weekly timesheet and purchase requisition are editable starting points.
 * Field types: text, long text, number, whole number, date, time, email, choice, checkbox, hyperlink, formula and signature (where the signature block goes; one per form).
 * Tables with typed columns, row limits, subtotals by group and row checks. Totals and form checks use the same formula language.
 * Formula editor:
   * Insert-field picker lists only the names the server accepts at that position: fields above, columns to the left, `table.column` in totals.
   * Syntax and reference errors show live.
   * Shows the value calculated from the fill preview.
-* Required fields, signer role label, and signer groups (who may sign; set a person's groups on the Signers tab).
-* Live fill preview, and a PDF preview rendered by the server (`POST /templates/preview` returns a short-lived `/preview/<random>.pdf`).
-* Saving makes a new version (`esign_template_versions`). Signed documents and open drafts stay on the version they started with. A Versions panel shows the signed revisions per version.
-* A JSON view to copy a form between servers.
+* Required fields, signature label, and **Who signs**: groups and/or named people (chips). Set a person's groups on the People tab. In the form this is the signer role's `groups` and `people` (employee codes); empty means anyone with an active code and PIN.
+* The editor has three panes: a field palette (click or drag), the form drawn as people will fill it (click a part to select it, drag its grip or use the arrows to reorder), and a properties panel for the selected part. Keys are generated from labels and live under *Advanced*.
+* A PDF preview rendered by the server opens from the **Preview PDF** button (`POST /templates/preview` returns a short-lived `/preview/<random>.pdf`).
+* **Save** stores your changes as an unpublished draft (`esign_template_drafts`, `PUT /templates/{id}/draft`); kiosks, layouts and filling only ever use published versions. A brand-new form is saved hidden until its first **Publish**. **Publish** validates the form and makes the next version (`esign_template_versions`; the first publish of a new form is version 1). Signed documents and open drafts stay on the version they started with. *Discard unpublished changes* (`DELETE /templates/{id}/draft`) returns to the published version, and removes a form that was never published.
+* The ⋯ menu has the version history (with signed revisions per version) and an Advanced JSON editor to copy a form between servers.
 * **Make a layout** creates an interactive layout already mapped to the form.
 
 ## Interactive layouts → forms
@@ -36,7 +37,7 @@ In the layout editor, **Data capture › Send submissions to › An e-sign form*
 
 * **Each submission** either creates a new form, or adds a row to the person's open form for the week, day or month. Weeks run Monday to Sunday.
   The form's period field gets the first or last day of the period.
-* **Who is submitting:** employee code and PIN widgets, the person signed in at the kiosk linked to that display (Kiosks › Edit › Next to display), or anyone.
+* **Who is submitting:** employee code and PIN widgets, the person signed in on the device linked to that display (Settings › Devices › Edit › Linked display), or anyone.
 * **Signature:** signed later (the entry becomes a draft), or not required (sealed right away, or finalized by an admin for row-per-entry forms).
 * Map each widget to a form field (`f.<field>`), a column of the added row (`r.<column>`), or `$code` / `$pin`.
   The PIN box is masked on the display and never stored. Publishing checks the mapping: unknown fields and unmapped required fields block publish.
@@ -101,7 +102,12 @@ Signing checks the draft version, so rows that arrive while someone is signing a
 
 ## Admin UI
 
-**E-Signatures** in the sidebar (only while the add-on is on), admin only. Tabs: Documents, Drafts, Timesheets, Fill & sign, Forms, Signers, Kiosks, Verify a PDF, Audit log.
+**E-Signatures** in the sidebar (only while the add-on is on), admin only. Four tabs under a short title and subtitle:
+
+* **Inbox:** three overview cards (Waiting for signature, Recently signed, Fill out a form), then one list that merges signed documents, unsigned drafts and timesheets. Filter chips (All, Waiting, Signed, Timesheets, Requisitions, plus one per custom form type), a search box and a date range narrow it. Timesheets also has a *By person* summary. Click a row to open a side panel with its form, status, and actions: download PDF, check seal, correct it (new revision), sign here, finalize without a signature, discard, and the revisions and history. CSV export per form type is in the *Export CSV* menu. *Fill out a form* (also on each form card) is the console fill-and-sign flow.
+* **Forms:** cards and the builder above.
+* **People:** the people who can sign, with their groups as chips; add, edit, reset PIN, unlock, deactivate, badge card.
+* **Settings:** Devices (kiosk links), Verify a PDF, Audit log and the seal key details.
 
 ## API
 
@@ -115,6 +121,7 @@ All routes are under `/api/esign`. Admin routes need the admin role. Capability 
 | POST | `/templates/preview` | PDF preview of an unsaved definition, returns a 10-minute URL |
 | POST | `/templates/{id}/duplicate` | copy as a new form |
 | GET | `/templates/{id}/versions` | versions and signed revisions per version |
+| PUT, DELETE | `/templates/{id}/draft` | save or discard unpublished edits (Save vs Publish); a new form is created hidden with `unpublished: true` |
 | POST | `/templates/{id}/layout` | create an interactive layout mapped to the form |
 | GET/POST | `/drafts`, `/drafts/{id}`, `/drafts/{id}/finalize`, `/drafts/{id}/discard` | layout drafts |
 | GET/POST | `/signers` | list / add a person (code, name, PIN, optional card UID) |

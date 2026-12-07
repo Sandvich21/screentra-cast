@@ -155,6 +155,12 @@ impl Definition {
             .map(|g| g.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
     }
 
+    /// People (by employee code) allowed to sign this form, besides the groups.
+    pub fn signer_people(&self) -> Vec<String> {
+        self.signer_roles.first().and_then(|r| r.get("people")).and_then(Value::as_array)
+            .map(|g| g.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+    }
+
     /// The label printed over the signature ("Signed by", "Employee signature").
     pub fn signature_label(&self) -> String {
         self.fields.iter().find(|f| f.field_type == "signature").map(|f| f.label.clone())
@@ -176,6 +182,12 @@ impl Definition {
                 let list = g.as_array().ok_or("Signer groups must be a list")?;
                 if list.len() > 20 || list.iter().any(|v| v.as_str().map(|s| !valid_group(s)).unwrap_or(true)) {
                     return Err("Signer groups must be short names (letters, digits, spaces, - and _)".into());
+                }
+            }
+            if let Some(g) = r.get("people") {
+                let list = g.as_array().ok_or("Signer people must be a list of employee codes")?;
+                if list.len() > 50 || list.iter().any(|v| v.as_str().map(|s| s.trim().is_empty() || s.len() > 40 || s.chars().any(char::is_control)).unwrap_or(true)) {
+                    return Err("Signer people must be employee codes (up to 50)".into());
                 }
             }
         }

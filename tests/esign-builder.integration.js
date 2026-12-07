@@ -84,4 +84,18 @@ assert.equal(c.fields.total, 55);
 assert.equal(Object.prototype.hasOwnProperty.call(c.fields, 'sig'), false);
 assert.deepEqual(Array.from(c.errors), []);
 
+// Who signs: people (by code) are kept, empty lists are dropped.
+const who = JSON.parse(JSON.stringify(def));
+who.signer_roles[0].groups = []; who.signer_roles[0].people = ['E100'];
+const tw = B.tidy(who);
+assert.equal(tw.signer_roles[0].groups, undefined);
+assert.deepEqual(Array.from(tw.signer_roles[0].people), ['E100']);
+who.signer_roles[0].people = [];
+assert.equal(B.tidy(who).signer_roles[0].people, undefined);
+
+// The builder source exposes Save and Publish, not the old single "Save new version" button.
+const src = require('fs').readFileSync(require('path').join(__dirname, '..', 'static/js/esign-builder.js'), 'utf8');
+assert.ok(/id="esb-save"[^>]*>Save</.test(src) && /id="esb-publish"[^>]*>Publish</.test(src), 'Save and Publish buttons');
+assert.ok(!/Save new version/.test(src), 'old button label is gone');
+
 console.log('esign-builder: ok');

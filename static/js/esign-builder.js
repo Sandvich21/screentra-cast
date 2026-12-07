@@ -1,9 +1,14 @@
-/* E-sign form builder (Forms tab of the E-Signatures page). Edits a template
- * definition visually: header fields, repeating tables with typed columns,
- * calculated fields with a checked formula editor, totals, checks, signer
- * role and groups. Shows a live fill preview and a PDF preview. Saving makes
- * a new template version on the server; documents already signed keep the
- * version they were signed with. */
+/* E-sign form builder (Forms tab of the E-Signatures page).
+ *
+ * List: one card per form (Fill / Edit / Make a layout / Duplicate / Archive).
+ * Editor: three panes. Left, a palette of field types (click or drag to add).
+ * Middle, the form drawn the way people will fill it in; click a part to select
+ * it, drag the grip or use the arrows to reorder. Right, the properties of the
+ * selected part (label, type, required, help, formula editor with a field
+ * picker and live result, table columns).
+ * Save keeps your changes as a draft; Publish makes them the next version that
+ * kiosks and layouts use. Signed documents keep the version they were signed
+ * with. */
 (function () {
   'use strict';
   const F = window.EsignForm, X = window.EsignExpr, esc = F.esc;
@@ -17,7 +22,6 @@
   const GROUP_RE = /^[A-Za-z0-9 _-]{1,40}$/;
   const CONSENT = 'I agree to sign this document electronically. I confirm that the information above is true and complete to the best of my knowledge, that I am the person signed in, and that my electronic signature has the same effect as my handwritten signature.';
 
-  const B = { ctx: null, list: [], showArchived: false, tpl: null, def: null, preview: null, pdfTimer: null, dirty: false, touchedKeys: new WeakSet() };
 
   const clone = (v) => JSON.parse(JSON.stringify(v));
   function keyFrom(label, taken) {
@@ -127,55 +131,77 @@
     d.fields = (d.fields || []).map(field);
     d.totals = (d.totals || []).map(field);
     d.sections = (d.sections || []).map((s) => Object.assign(s, { columns: s.columns.map(field) }));
-    if (d.signer_roles && d.signer_roles[0] && !(d.signer_roles[0].groups || []).length) delete d.signer_roles[0].groups;
+    if (d.signer_roles && d.signer_roles[0]) { const r = d.signer_roles[0]; if (!(r.groups || []).length) delete r.groups; if (!(r.people || []).length) delete r.people; }
     for (const k of ['period', 'amount', 'amount_format']) if (d.summary && !d.summary[k]) delete d.summary[k];
     return d;
   }
 
-  // ── List ────────────────────────────────────────────────────────────────
+  // ── State ───────────────────────────────────────────────────────────────
+  const B = { ctx: null, list: [], showArchived: false, tpl: null, def: null, preview: null, dirty: false, touchedKeys: new WeakSet(), sel: { kind: 'form' }, signers: [], drag: null, functions: null, root: null };
+  const GLYPH = { text: 'Aa', long_text: '¶', number: '1.5', integer: '123', date: 'D', time: 'T', email: '@', select: '▾', bool: '☑', link: '↗', calc: 'ƒ', signature: '✍' };
+  const TYPE_HELP = { calc: 'Worked out from other fields', signature: 'Where the person signs', select: 'Pick one of your choices', link: 'A web address' };
+  const NUMERIC = ['number', 'integer', 'calc'];
+  const $q = (el, s) => el.querySelector(s);
+
+  const when = (s) => { if (!s) return ''; const d = new Date(s); return isNaN(d) ? '' : d.toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }); };
+  function describe(def) {
+    const nf = (def.fields || []).filter((f) => f.type !== 'signature').length, ns = (def.sections || []).length, nt = (def.totals || []).length;
+    const parts = [`${nf} field${nf === 1 ? '' : 's'}`];
+    if (ns) parts.push(`${ns} table${ns === 1 ? '' : 's'}`);
+    if (nt) parts.push(`${nt} total${nt === 1 ? '' : 's'}`);
+    return parts.join(' · ');
+  }
+  const unpublished = (t) => !!(t && t.draft && t.draft.unpublished);
+
+  // ── Forms list (cards) ──────────────────────────────────────────────────
   async function list(p) {
-    const t = await B.ctx.api('GET', '/api/esign/templates' + (B.showArchived ? '?archived=1' : ''));
-    B.list = (t.templates || []).filter((x) => B.showArchived || !x.archived);
+    B.root = p;
+    const [t, people] = await Promise.all([B.ctx.api('GET', '/api/esign/templates'), B.ctx.people ? B.ctx.people() : []]);
+    B.signers = people;
+    B.list = (t.templates || []).filter((x) => B.showArchived || !x.archived || unpublished(x));
     B.functions = t.functions || X.FUNCTIONS;
+    const badges = (x) => unpublished(x) ? '<span class="es-pill es-pill-info">Not published</span>'
+      : `<span class="es-pill es-pill-ok">Version ${esc(x.version)}</span>${x.draft ? ' <span class="es-pill es-pill-warn">Unpublished changes</span>' : ''}${x.archived ? ' <span class="es-pill">Archived</span>' : ''}${x.builtin ? ' <span class="es-pill">Starting point</span>' : ''}`;
     p.innerHTML = `
-      <div class="es-toolbar">
-        <p class="es-small es-muted" style="margin:0">Build the forms people fill in at a kiosk, here, or from an interactive layout. Saving a form makes a new version; signed documents keep the version they were signed with.</p>
-        <div class="es-row" style="margin-top:0"><label class="es-small"><input type="checkbox" id="esb-arch"${B.showArchived ? ' checked' : ''}> Show archived</label><button type="button" class="es-btn es-btn-primary" id="esb-new">+ New form</button></div>
-      </div>
-      <div class="es-tablewrap"><table class="es-table es-list"><thead><tr><th>Form</th><th>Type</th><th>Version</th><th>Contents</th><th></th></tr></thead><tbody>
-      ${B.list.map((x) => `<tr><td><b>${esc(x.name)}</b> ${x.builtin ? '<span class="es-badge">starting point</span>' : ''}${x.archived ? ' <span class="es-badge">archived</span>' : ''}<div class="es-muted es-small es-mono">${esc(x.slug)}</div></td><td>${esc(x.kind)}</td><td>v${esc(x.version)}</td>
-        <td class="es-small">${esc(summaryOf(x.definition))}</td>
-        <td class="esb-actions"><button type="button" class="es-btn es-btn-ghost" data-edit="${esc(x.id)}">Edit</button> <button type="button" class="es-btn es-btn-ghost" data-dup="${esc(x.id)}">Duplicate</button> <button type="button" class="es-btn es-btn-ghost" data-layout="${esc(x.id)}"${x.archived ? ' disabled' : ''}>Make a layout</button> <button type="button" class="es-btn es-btn-ghost" data-arch="${esc(x.id)}" data-to="${x.archived ? '0' : '1'}">${x.archived ? 'Restore' : 'Archive'}</button></td></tr>`).join('') || '<tr><td colspan="5" class="es-muted">No forms yet.</td></tr>'}
-      </tbody></table></div>
-      <div id="esb-layout-box"></div>`;
+      <div class="es-toolbar"><p class="es-small es-muted" style="margin:0;max-width:560px">The forms people fill in and sign. Fill one out here, make an interactive layout for a screen, or open it to change what it asks.</p>
+        <div class="es-row" style="margin-top:0"><label class="es-small es-muted"><input type="checkbox" id="esb-arch"${B.showArchived ? ' checked' : ''}> Show archived</label><button type="button" class="es-btn es-btn-primary" id="esb-new">+ New form</button></div></div>
+      <div class="esb-cards">${B.list.map((x) => {
+        const live = !x.archived && !unpublished(x);
+        const shown = x.draft && x.draft.definition ? x.draft.definition : x.definition;
+        return `<article class="es-card esb-formcard${x.archived ? ' esb-archived' : ''}" data-id="${esc(x.id)}">
+          <div class="esb-fc-top"><h3 class="es-h3">${esc((shown && shown.name) || x.name)}</h3><div class="esb-fc-badges">${badges(x)}</div></div>
+          <div class="es-small es-muted">${esc(kindName(x.kind))} · ${esc(describe(shown || x.definition))}</div>
+          <div class="es-small es-muted">Last edited ${esc(when(x.draft ? x.draft.updated_at : x.updated_at))}</div>
+          <div class="esb-fc-actions"><button type="button" class="es-btn es-btn-primary" data-fill="${esc(x.id)}"${live ? '' : ' disabled'}>Fill</button><button type="button" class="es-btn es-btn-ghost" data-edit="${esc(x.id)}">Edit</button><button type="button" class="es-btn es-btn-ghost" data-layout="${esc(x.id)}"${live ? '' : ' disabled'}>Make a layout</button><button type="button" class="es-btn es-btn-ghost" data-dup="${esc(x.id)}">Duplicate</button>${unpublished(x) ? `<button type="button" class="es-btn es-btn-ghost es-danger" data-discard="${esc(x.id)}">Delete</button>` : `<button type="button" class="es-btn es-btn-ghost" data-arch="${esc(x.id)}" data-to="${x.archived ? '0' : '1'}">${x.archived ? 'Restore' : 'Archive'}</button>`}</div>
+        </article>`; }).join('') || '<p class="es-muted es-empty">No forms yet.</p>'}</div>
+      <div id="esb-layout-box" class="esb-modalhost"></div>`;
     p.querySelector('#esb-arch').addEventListener('change', (e) => { B.showArchived = e.target.checked; list(p); });
     p.querySelector('#esb-new').addEventListener('click', () => edit(p, null));
-    p.querySelectorAll('[data-edit]').forEach((b) => b.addEventListener('click', () => edit(p, B.list.find((x) => x.id === b.dataset.edit))));
+    const byId = (id) => B.list.find((x) => x.id === id);
+    p.querySelectorAll('[data-fill]').forEach((b) => b.addEventListener('click', () => B.ctx.fill(b.dataset.fill)));
+    p.querySelectorAll('[data-edit]').forEach((b) => b.addEventListener('click', () => edit(p, byId(b.dataset.edit))));
     p.querySelectorAll('[data-dup]').forEach((b) => b.addEventListener('click', async () => {
-      const src = B.list.find((x) => x.id === b.dataset.dup);
+      const src = byId(b.dataset.dup);
       const name = prompt('Name for the copy:', `${src.name} (copy)`);
       if (name === null) return;
       try { const t2 = await B.ctx.api('POST', `/api/esign/templates/${encodeURIComponent(src.id)}/duplicate`, { name: name.trim() || undefined }); B.ctx.toast(`Created ${t2.name}`); edit(p, t2); }
       catch (e) { B.ctx.toast(e.message, 'bad'); }
     }));
     p.querySelectorAll('[data-arch]').forEach((b) => b.addEventListener('click', async () => {
-      const t2 = B.list.find((x) => x.id === b.dataset.arch);
+      const t2 = byId(b.dataset.arch);
       const archive = b.dataset.to === '1';
-      if (archive && !confirm(`Archive "${t2.name}"? Kiosks and layouts stop offering it. Signed documents and open drafts are kept.`)) return;
+      if (archive && !confirm(`Archive "${t2.name}"? Devices and layouts stop offering it. Signed documents and open drafts are kept.`)) return;
       try { await B.ctx.api('PUT', `/api/esign/templates/${encodeURIComponent(t2.id)}`, { definition: t2.definition, archived: archive }); B.ctx.toast(archive ? 'Archived' : 'Restored'); list(p); }
       catch (e) { B.ctx.toast(e.message, 'bad'); }
     }));
-    p.querySelectorAll('[data-layout]').forEach((b) => b.addEventListener('click', () => layoutDialog(p.querySelector('#esb-layout-box'), B.list.find((x) => x.id === b.dataset.layout))));
+    p.querySelectorAll('[data-discard]').forEach((b) => b.addEventListener('click', async () => {
+      const t2 = byId(b.dataset.discard);
+      if (!confirm(`Delete "${t2.name}"? It was never published.`)) return;
+      try { await B.ctx.api('DELETE', `/api/esign/templates/${encodeURIComponent(t2.id)}/draft`); B.ctx.toast('Deleted'); list(p); } catch (e) { B.ctx.toast(e.message, 'bad'); }
+    }));
+    p.querySelectorAll('[data-layout]').forEach((b) => b.addEventListener('click', () => layoutDialog(p.querySelector('#esb-layout-box'), byId(b.dataset.layout))));
   }
-
-  function summaryOf(def) {
-    const parts = (def.fields || []).filter((f) => f.type !== 'signature').map((f) => f.label);
-    for (const s of def.sections || []) parts.push(`${s.label} (table, ${s.columns.length} columns)`);
-    for (const t of def.totals || []) parts.push(`${t.label} (total)`);
-    if ((def.fields || []).some((f) => f.type === 'signature')) parts.push('signature');
-    const s = parts.join(', ');
-    return s.length > 160 ? s.slice(0, 157) + '…' : s;
-  }
+  const kindName = (k) => ({ timesheet: 'Timesheet', requisition: 'Requisition' })[k] || String(k || '').replace(/[-_]+/g, ' ').replace(/^./, (c) => c.toUpperCase());
 
   /* "Make a layout": creates an interactive layout already mapped to this form. */
   function layoutDialog(box, t) {
@@ -209,373 +235,616 @@
     box.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
   }
 
-  // ── Editor ──────────────────────────────────────────────────────────────
+  // ── Editor shell ────────────────────────────────────────────────────────
   async function edit(p, tpl) {
+    B.root = p;
     B.tpl = tpl;
-    B.def = tpl ? clone(tpl.definition) : blankDef();
+    const src = tpl && tpl.draft && tpl.draft.definition ? tpl.draft.definition : tpl ? tpl.definition : null;
+    B.def = src ? clone(src) : blankDef();
     if (!B.def.signer_roles || !B.def.signer_roles.length) B.def.signer_roles = [{ key: 'signer', label: 'Signed by' }];
-    B.def.summary = B.def.summary || {};
-    B.def.checks = B.def.checks || [];
-    B.dirty = false;
-    // Saved keys are referenced by layouts and documents: do not auto-rename them.
-    const mark = (f) => B.touchedKeys.add(f);
-    if (tpl) { (B.def.fields || []).forEach(mark); (B.def.totals || []).forEach(mark); (B.def.sections || []).forEach((s) => { mark(s); s.columns.forEach(mark); }); }
+    B.def.fields = B.def.fields || []; B.def.sections = B.def.sections || []; B.def.totals = B.def.totals || [];
+    B.def.summary = B.def.summary || {}; B.def.checks = B.def.checks || [];
+    B.dirty = false; B.preview = null; B.sel = { kind: 'form' }; B.touchedKeys = new WeakSet();
+    if (!B.signers.length && B.ctx.people) B.signers = await B.ctx.people();
+    if (!B.functions) { try { B.functions = (await B.ctx.api('GET', '/api/esign/templates')).functions; } catch (_) {} }
+    // Saved keys are referenced by layouts and documents: never auto-rename them.
+    if (tpl) { const mark = (f) => B.touchedKeys.add(f); B.def.fields.forEach(mark); B.def.totals.forEach(mark); B.def.sections.forEach((s) => { mark(s); s.columns.forEach(mark); }); }
     p.innerHTML = `
-      <div class="es-toolbar esb-top">
-        <div><h3 class="es-h3" style="margin:0">${tpl ? `Editing "${esc(tpl.name)}" <span class="es-muted">v${esc(tpl.version)}</span>` : 'New form'}</h3>
-          <div class="es-small es-muted">${tpl ? 'Saving creates the next version. Signed documents keep their version; open drafts stay on the version they started with.' : 'Saving creates version 1.'}</div></div>
-        <div class="es-row" style="margin-top:0"><button type="button" class="es-btn es-btn-ghost" id="esb-json">JSON…</button><button type="button" class="es-btn es-btn-ghost" id="esb-back">Back to forms</button><button type="button" class="es-btn es-btn-primary" id="esb-save">${tpl ? 'Save new version' : 'Create form'}</button></div>
+      <div class="esb-bar">
+        <button type="button" class="es-btn es-btn-ghost" id="esb-back">← Forms</button>
+        <input class="es-input esb-name" id="esb-name" value="${esc(B.def.name)}" maxlength="120" aria-label="Form name" placeholder="Form name">
+        <span class="esb-state" id="esb-state"></span>
+        <span class="esb-grow"></span>
+        <button type="button" class="es-btn es-btn-ghost" id="esb-pdf">Preview PDF</button>
+        <div class="esb-menuwrap"><button type="button" class="es-btn es-btn-ghost" id="esb-more" aria-haspopup="true" aria-label="More">⋯</button>
+          <div class="esb-menu" id="esb-menu" hidden>
+            ${tpl && !unpublished(tpl) ? '<button type="button" data-m="versions">Version history…</button>' : ''}
+            <button type="button" data-m="json">Advanced: edit as JSON…</button>
+            ${tpl && tpl.draft && !unpublished(tpl) ? '<button type="button" data-m="discard">Discard unpublished changes</button>' : ''}
+            ${tpl && unpublished(tpl) ? '<button type="button" data-m="discard">Delete this form</button>' : ''}
+          </div></div>
+        <button type="button" class="es-btn es-btn-ghost" id="esb-save">Save</button>
+        <button type="button" class="es-btn es-btn-primary" id="esb-publish">Publish</button>
       </div>
-      <div class="es-err" id="esb-problems"></div>
-      <div class="esb-split">
-        <div class="esb-edit" id="esb-edit"></div>
-        <div class="esb-side">
-          <div class="esb-tabs"><button type="button" class="es-tabbtn es-tabbtn-on" data-pv="fill">Fill preview</button><button type="button" class="es-tabbtn" data-pv="pdf">PDF preview</button>${tpl ? '<button type="button" class="es-tabbtn" data-pv="versions">Versions</button>' : ''}</div>
-          <div id="esb-pv-fill" class="esb-pv"></div>
-          <div id="esb-pv-pdf" class="esb-pv" hidden><div class="es-row" style="margin-top:0"><button type="button" class="es-btn es-btn-ghost" id="esb-pdf-go">Refresh PDF</button><span class="es-small es-muted">Uses what you typed in the fill preview.</span></div><p class="es-err" id="esb-pdf-err"></p><iframe id="esb-pdf" class="esb-pdf" title="PDF preview"></iframe></div>
-          <div id="esb-pv-versions" class="esb-pv" hidden></div>
-        </div>
+      <div class="esb-problems-wrap" id="esb-problems"></div>
+      <div class="esb-3">
+        <aside class="esb-pal" id="esb-pal" aria-label="Add a field"></aside>
+        <main class="esb-canvas" id="esb-canvas" aria-label="Form"></main>
+        <aside class="esb-props" id="esb-props" aria-label="Properties"></aside>
       </div>
-      <div id="esb-json-box"></div>`;
-    p.querySelector('#esb-back').addEventListener('click', () => { if (B.dirty && !confirm('Leave without saving?')) return; list(p); });
-    p.querySelector('#esb-save').addEventListener('click', () => save(p));
-    p.querySelector('#esb-json').addEventListener('click', () => jsonBox(p));
-    p.querySelectorAll('[data-pv]').forEach((b) => b.addEventListener('click', () => {
-      p.querySelectorAll('[data-pv]').forEach((x) => x.classList.toggle('es-tabbtn-on', x === b));
-      for (const k of ['fill', 'pdf', 'versions']) { const el = p.querySelector('#esb-pv-' + k); if (el) el.hidden = k !== b.dataset.pv; }
-      if (b.dataset.pv === 'pdf') pdfPreview(p);
-      if (b.dataset.pv === 'versions') versions(p);
+      <div id="esb-modal" class="esb-modalhost"></div>`;
+    $q(p, '#esb-back').addEventListener('click', () => { if (B.dirty && !confirm('Leave without saving your changes?')) return; list(p); });
+    $q(p, '#esb-name').addEventListener('input', (e) => { B.def.name = e.target.value; changed(false); const h = $q(p, '.esb-doc-title'); if (h) h.textContent = B.def.name || 'Untitled form'; });
+    $q(p, '#esb-save').addEventListener('click', () => save(p, false));
+    $q(p, '#esb-publish').addEventListener('click', () => save(p, true));
+    $q(p, '#esb-pdf').addEventListener('click', () => pdfDrawer(p));
+    const menu = $q(p, '#esb-menu');
+    $q(p, '#esb-more').addEventListener('click', (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; });
+    document.addEventListener('click', function close(e) { if (!document.body.contains(menu)) { document.removeEventListener('click', close); return; } if (!menu.contains(e.target)) menu.hidden = true; });
+    menu.querySelectorAll('[data-m]').forEach((b) => b.addEventListener('click', () => { menu.hidden = true; ({ versions: () => versionsDrawer(p), json: () => jsonBox(p), discard: () => discardDraft(p) })[b.dataset.m](); }));
+    drawPalette(); drawCanvas(); drawProps(); updateState();
+  }
+
+  function updateState() {
+    const el = $q(B.root, '#esb-state'); if (!el) return;
+    const t = B.tpl;
+    let text, cls = '';
+    if (B.dirty) { text = 'Unsaved changes'; cls = 'warn'; }
+    else if (!t) { text = 'New form · not saved yet'; cls = 'info'; }
+    else if (unpublished(t)) { text = 'Saved · not published yet'; cls = 'info'; }
+    else if (t.draft) { text = `Draft saved · version ${t.version} is live`; cls = 'info'; }
+    else { text = `Published · version ${t.version}`; cls = 'ok'; }
+    el.className = `esb-state es-pill es-pill-${cls || 'ok'}`; el.textContent = text;
+  }
+  function changed(redraw) {
+    B.dirty = true; updateState();
+    if (redraw) { drawCanvas(); drawProps(); } else { clearTimeout(changed._t); changed._t = setTimeout(() => { drawCanvas(); refreshFormulas(); }, 160); }
+    refreshProblems();
+  }
+  function refreshProblems() {
+    const probs = problems(B.def);
+    const pb = $q(B.root, '#esb-problems'); if (!pb) return;
+    pb.innerHTML = probs.length ? `<div class="esb-problems"><b>To fix before you publish:</b><ul>${probs.slice(0, 6).map((x) => `<li>${esc(x)}</li>`).join('')}${probs.length > 6 ? `<li>…and ${probs.length - 6} more</li>` : ''}</ul></div>` : '';
+  }
+
+  // ── Palette (left) ──────────────────────────────────────────────────────
+  function addTarget() {
+    const s = B.sel;
+    if (s.kind === 'section') return s.item;
+    if (s.kind === 'column') return s.section;
+    return null;
+  }
+  function drawPalette() {
+    const pal = $q(B.root, '#esb-pal');
+    const tgt = addTarget();
+    const hasSig = B.def.fields.some((f) => f.type === 'signature');
+    pal.innerHTML = `
+      <h4 class="esb-ph">${tgt ? `Add a column to “${esc(tgt.label)}”` : 'Add a field'}</h4>
+      <p class="es-small es-muted esb-pnote">Click, or drag onto the form.${tgt ? ' <button type="button" class="esb-linkbtn" id="esb-to-form">Add to the form instead</button>' : ''}</p>
+      <div class="esb-ptypes">${TYPES.filter(([t]) => !(tgt && t === 'signature')).map(([t, l]) => `<button type="button" class="esb-ptype" draggable="true" data-add="${t}" title="${esc(TYPE_HELP[t] || l)}"${t === 'signature' && hasSig ? ' disabled' : ''}><span class="esb-glyph">${esc(GLYPH[t])}</span>${esc(l)}</button>`).join('')}</div>
+      <h4 class="esb-ph">Add a block</h4>
+      <div class="esb-ptypes">
+        <button type="button" class="esb-ptype" draggable="true" data-addsec title="A table where people add rows, like time entries or order lines"${B.def.sections.length >= 4 ? ' disabled' : ''}><span class="esb-glyph">▦</span>Table</button>
+        <button type="button" class="esb-ptype" draggable="true" data-addtotal title="A formula over the whole form, like a grand total"><span class="esb-glyph">Σ</span>Total</button></div>`;
+    const toForm = $q(pal, '#esb-to-form'); if (toForm) toForm.addEventListener('click', () => select({ kind: 'form' }));
+    pal.querySelectorAll('[data-add]').forEach((b) => {
+      b.addEventListener('click', () => addField(b.dataset.add));
+      b.addEventListener('dragstart', (e) => { B.drag = { add: b.dataset.add }; e.dataTransfer.setData('text/plain', 'esb'); e.dataTransfer.effectAllowed = 'copy'; });
+      b.addEventListener('dragend', clearDrop);
+    });
+    const sec = $q(pal, '[data-addsec]'), tot = $q(pal, '[data-addtotal]');
+    sec.addEventListener('click', () => addSection()); tot.addEventListener('click', () => addTotal());
+    sec.addEventListener('dragstart', (e) => { B.drag = { addSection: true }; e.dataTransfer.setData('text/plain', 'esb'); });
+    tot.addEventListener('dragstart', (e) => { B.drag = { addTotal: true }; e.dataTransfer.setData('text/plain', 'esb'); });
+    [sec, tot].forEach((b) => b.addEventListener('dragend', clearDrop));
+  }
+
+  // ── Adding, moving and removing ─────────────────────────────────────────
+  function listOf(ref) {
+    if (ref.kind === 'field') return B.def.fields;
+    if (ref.kind === 'total') return B.def.totals;
+    if (ref.kind === 'section') return B.def.sections;
+    return ref.section.columns;
+  }
+  function insertAt(list, item, near, after) {
+    let i = near ? list.indexOf(near) : -1;
+    if (i < 0) list.push(item); else list.splice(after ? i + 1 : i, 0, item);
+  }
+  function addField(type, near, after, section) {
+    const tgt = section || addTarget();
+    if (type === 'signature' && B.def.fields.some((f) => f.type === 'signature')) { B.ctx.toast('A form has one signature field', 'bad'); return; }
+    if (tgt) {
+      const f = newField(type, tgt.columns.map((c) => c.key), true);
+      const nearCol = near || (B.sel.kind === 'column' && B.sel.section === tgt ? B.sel.item : null);
+      insertAt(tgt.columns, f, nearCol, near ? after : true);
+      B.sel = { kind: 'column', item: f, section: tgt };
+    } else {
+      const f = newField(type, allKeys(B.def), false);
+      const nearF = near || (B.sel.kind === 'field' ? B.sel.item : null);
+      insertAt(B.def.fields, f, nearF, near ? after : true);
+      B.sel = { kind: 'field', item: f };
+    }
+    changed(true); drawPalette(); focusLabel();
+  }
+  function addSection(near, after) {
+    if (B.def.sections.length >= 4) return;
+    const s = { key: keyFrom('Lines', allKeys(B.def)), label: 'Lines', min_rows: 0, max_rows: 20, columns: [newField('text', [], true)] };
+    insertAt(B.def.sections, s, near, after);
+    B.sel = { kind: 'section', item: s }; changed(true); drawPalette(); focusLabel();
+  }
+  function addTotal(near, after) {
+    const f = newField('calc', allKeys(B.def), false); f.label = 'Total'; f.key = keyFrom('Total', allKeys(B.def));
+    const first = B.def.sections[0];
+    const num = first && first.columns.find((c) => NUMERIC.includes(c.type));
+    f.expr = num ? `SUM(${first.key}.${num.key})` : '0';
+    insertAt(B.def.totals, f, near, after);
+    B.sel = { kind: 'total', item: f }; changed(true); drawPalette(); focusLabel();
+  }
+  function focusLabel() { const el = $q(B.root, '#esb-props [data-p="label"]'); if (el) { el.focus(); el.select(); } }
+  function moveItem(ref, delta) {
+    const l = listOf(ref), i = l.indexOf(ref.item), j = i + delta;
+    if (i < 0 || j < 0 || j >= l.length) return;
+    [l[i], l[j]] = [l[j], l[i]]; changed(true);
+  }
+  function removeItem(ref) {
+    const label = ref.item.label || ref.item.key;
+    const what = ref.kind === 'section' ? `the table “${label}” and its columns` : `“${label}”`;
+    if (!confirm(`Remove ${what}? Formulas or layouts that use it must be updated.`)) return;
+    const l = listOf(ref); l.splice(l.indexOf(ref.item), 1);
+    B.sel = ref.kind === 'column' ? { kind: 'section', item: ref.section } : { kind: 'form' };
+    changed(true); drawPalette();
+  }
+
+  // ── Canvas (middle): the real form, decorated ───────────────────────────
+  function sigLabel() { const s = B.def.fields.find((f) => f.type === 'signature'); return s ? s.label : ((B.def.signer_roles[0] || {}).label || 'Signature'); }
+  function drawCanvas() {
+    const box = $q(B.root, '#esb-canvas'); if (!box) return;
+    const keep = B.preview && B.preview.rawValues ? B.preview.rawValues() : undefined;
+    const scroll = box.scrollTop;
+    box.innerHTML = `<div class="esb-paper">
+      <div class="esb-doc-head esb-item" data-esb="form" tabindex="0" role="button" aria-label="Form settings"><h2 class="esb-doc-title">${esc(B.def.name || 'Untitled form')}</h2>${B.def.description ? '' : '<p class="es-desc es-muted">Add a description in the form settings…</p>'}</div>
+      <div class="esb-form"></div>
+      <div class="esb-item esb-signblock" data-esb="signer" tabindex="0" role="button"><span class="es-label">${esc(sigLabel())}</span><span class="es-muted es-small">Signature, name, date and time are added when the form is signed.</span>${whoText() ? `<span class="es-small esb-who">${esc(whoText())}</span>` : ''}</div></div>`;
+    const formEl = $q(box, '.esb-form');
+    try { B.preview = F.render(formEl, tidy(B.def), { values: keep }); }
+    catch (e) { formEl.innerHTML = `<p class="es-err">${esc(e.message)}</p>`; B.preview = null; }
+    formEl.addEventListener('input', refreshFormulas); formEl.addEventListener('change', refreshFormulas);
+    decorate(box);
+    box.scrollTop = scroll;
+    refreshFormulas();
+  }
+  function whoText() {
+    const r = B.def.signer_roles[0] || {};
+    const g = (r.groups || []), pp = (r.people || []);
+    if (!g.length && !pp.length) return '';
+    return 'Signed by ' + [...g.map((x) => `the ${x} group`), ...pp.map((c) => (B.signers.find((s) => s.code.toLowerCase() === String(c).toLowerCase()) || { name: c }).name)].join(', ');
+  }
+
+  function refOf(el) { return el._ref; }
+  function decorate(box) {
+    const formEl = $q(box, '.esb-form');
+    const mark = (el, ref, grip) => {
+      el._ref = ref; el.dataset.esb = ref.kind; el.classList.add('esb-item'); el.tabIndex = 0;
+      el.addEventListener('click', (e) => { if (e.target.closest('.esb-grip')) return; e.stopPropagation(); select(ref, true); });
+      if (grip !== false) {
+        const g = document.createElement('span'); g.className = 'esb-grip'; g.draggable = true; g.title = 'Drag to move'; g.textContent = '⋮⋮'; el.prepend(g);
+        g.addEventListener('dragstart', (e) => { B.drag = { ref }; e.dataTransfer.setData('text/plain', 'esb'); e.dataTransfer.effectAllowed = 'move'; try { e.dataTransfer.setDragImage(el, 10, 10); } catch (_) {} });
+        g.addEventListener('dragend', clearDrop);
+      }
+      return el;
+    };
+    const fieldsEl = $q(formEl, '.es-fields');
+    const kids = fieldsEl ? [...fieldsEl.children].filter((c) => c.classList.contains('es-field')) : [];
+    B.def.fields.forEach((f, i) => { if (kids[i]) { const el = mark(kids[i], { kind: 'field', item: f }); dropTarget(el, (d) => d.add || (d.ref && d.ref.kind === 'field'), (d, after) => dropOn('field', f, d, after)); } });
+    if (fieldsEl) dropTarget(fieldsEl, (d) => d.add || (d.ref && d.ref.kind === 'field'), (d) => dropOn('field', null, d, true), true);
+    dropTarget(formEl, (d) => d.addSection || d.addTotal || (d.ref && (d.ref.kind === 'section' || d.ref.kind === 'total')), (d) => dropOn(d.ref ? d.ref.kind : d.addSection ? 'section' : 'total', null, d, true), true);
+    formEl.querySelectorAll('section.es-section').forEach((el, si) => {
+      const s = B.def.sections[si]; if (!s) return;
+      const head = $q(el, '.es-h3');
+      const sref = { kind: 'section', item: s };
+      el._ref = sref; el.classList.add('esb-item', 'esb-sec'); el.dataset.esb = 'section';
+      el.addEventListener('click', (e) => { if (e.target.closest('th[data-col]')) return; e.stopPropagation(); select(sref, true); });
+      const g = document.createElement('span'); g.className = 'esb-grip'; g.draggable = true; g.title = 'Drag to move the table'; g.textContent = '⋮⋮'; head.prepend(g);
+      g.addEventListener('dragstart', (e) => { B.drag = { ref: sref }; e.dataTransfer.setData('text/plain', 'esb'); try { e.dataTransfer.setDragImage(el, 10, 10); } catch (_) {} });
+      g.addEventListener('dragend', clearDrop);
+      dropTarget(el, (d) => (d.ref && d.ref.kind === 'section') || d.addSection || (d.add && d.add !== 'signature'), (d, after) => (d.ref && d.ref.kind === 'section') || d.addSection ? dropOn('section', s, d, after) : dropOn('column', null, d, true, s), false, 'y');
+      [...el.querySelectorAll('thead th')].slice(0, s.columns.length).forEach((th, ci) => {
+        const c = s.columns[ci];
+        mark(th, { kind: 'column', item: c, section: s }); th.dataset.col = '1';
+        dropTarget(th, (d) => (d.add && d.add !== 'signature') || (d.ref && d.ref.kind === 'column' && d.ref.section === s), (d, after) => dropOn('column', c, d, after, s), false, 'x');
+      });
+    });
+    formEl.querySelectorAll('.es-totals .es-total').forEach((el, ti) => {
+      const t = B.def.totals[ti]; if (!t) return;
+      mark(el, { kind: 'total', item: t });
+      dropTarget(el, (d) => d.addTotal || (d.ref && d.ref.kind === 'total'), (d, after) => dropOn('total', t, d, after), false, 'y');
+    });
+    box.querySelectorAll('[data-esb="form"],[data-esb="signer"]').forEach((el) => { const ref = { kind: el.dataset.esb === 'form' ? 'form' : 'form', focus: el.dataset.esb }; el.addEventListener('click', () => select({ kind: 'form' }, true, ref.focus)); });
+    // An empty form still needs somewhere to drop.
+    if (!B.def.fields.length && !B.def.sections.length) formEl.insertAdjacentHTML('afterbegin', '<p class="es-muted esb-empty">This form is empty. Click a field type on the left, or drag one here.</p>');
+    markSel();
+  }
+
+  function markSel() {
+    const box = $q(B.root, '#esb-canvas'); if (!box) return;
+    box.querySelectorAll('.esb-item').forEach((el) => {
+      const r = el._ref; const s = B.sel;
+      const on = r ? (s.item === r.item && s.kind === r.kind) : (el.dataset.esb === 'form' && s.kind === 'form');
+      el.classList.toggle('esb-selected', !!on);
+    });
+  }
+  function select(ref, scroll, focus) {
+    B.sel = ref; markSel(); drawProps(focus); drawPalette();
+  }
+
+  // Drag and drop ---------------------------------------------------------
+  function clearDrop() { B.drag = null; document.querySelectorAll('.esb-drop-before,.esb-drop-after,.esb-drop-in').forEach((e) => e.classList.remove('esb-drop-before', 'esb-drop-after', 'esb-drop-in')); }
+  function dropTarget(el, accept, onDrop, container, axis) {
+    const side = (e) => {
+      const r = el.getBoundingClientRect();
+      const useX = axis ? axis === 'x' : (r.width < (el.parentElement ? el.parentElement.getBoundingClientRect().width : r.width) * 0.7);
+      return useX ? e.clientX > r.left + r.width / 2 : e.clientY > r.top + r.height / 2;
+    };
+    el.addEventListener('dragover', (e) => {
+      if (!B.drag || !accept(B.drag)) return;
+      e.preventDefault(); e.stopPropagation(); e.dataTransfer.dropEffect = B.drag.ref ? 'move' : 'copy';
+      document.querySelectorAll('.esb-drop-before,.esb-drop-after,.esb-drop-in').forEach((x) => x.classList.remove('esb-drop-before', 'esb-drop-after', 'esb-drop-in'));
+      if (container) el.classList.add('esb-drop-in'); else el.classList.add(side(e) ? 'esb-drop-after' : 'esb-drop-before');
+    });
+    el.addEventListener('drop', (e) => {
+      if (!B.drag || !accept(B.drag)) return;
+      e.preventDefault(); e.stopPropagation();
+      const d = B.drag, after = container ? true : side(e);
+      clearDrop(); onDrop(d, after);
+    });
+  }
+  function dropOn(kind, near, d, after, section) {
+    if (d.ref) {
+      const ref = d.ref;
+      if (ref.item === near) return;
+      const l = listOf(ref); l.splice(l.indexOf(ref.item), 1);
+      insertAt(l, ref.item, near, after);
+      B.sel = ref; changed(true); return;
+    }
+    if (d.add) {
+      if (kind === 'column') {
+        const sec = section;
+        const f = newField(d.add, sec.columns.map((c) => c.key), true);
+        insertAt(sec.columns, f, near, after); B.sel = { kind: 'column', item: f, section: sec };
+      } else {
+        if (d.add === 'signature' && B.def.fields.some((f) => f.type === 'signature')) { B.ctx.toast('A form has one signature field', 'bad'); return; }
+        const f = newField(d.add, allKeys(B.def), false); insertAt(B.def.fields, f, near, after); B.sel = { kind: 'field', item: f };
+      }
+      changed(true); drawPalette(); focusLabel(); return;
+    }
+    if (d.addSection) { addSection(near, after); return; }
+    if (d.addTotal) addTotal(near, after);
+  }
+
+  // ── Properties (right) ──────────────────────────────────────────────────
+  const row = (label, inner, help) => `<label class="es-field esb-pf"><span class="es-label">${label}</span>${inner}${help ? `<small class="es-help">${help}</small>` : ''}</label>`;
+  function drawProps(focus) {
+    const box = $q(B.root, '#esb-props'); if (!box) return;
+    const s = B.sel;
+    if (s.kind === 'form') formProps(box, focus);
+    else if (s.kind === 'section') sectionProps(box);
+    else itemProps(box);
+    refreshFormulas();
+  }
+
+  function whereOf(sel) {
+    if (sel.kind === 'column') return { kind: 'column', item: sel.item, section: sel.section };
+    return { kind: sel.kind, item: sel.item };
+  }
+  function actionsRow(sel, what) {
+    const l = listOf(sel), i = l.indexOf(sel.item);
+    const horiz = sel.kind === 'column';
+    return `<div class="esb-pactions"><button type="button" class="es-btn es-btn-ghost" data-act="up"${i <= 0 ? ' disabled' : ''}>${horiz ? '← Move left' : '↑ Move up'}</button><button type="button" class="es-btn es-btn-ghost" data-act="down"${i >= l.length - 1 ? ' disabled' : ''}>${horiz ? 'Move right →' : '↓ Move down'}</button><button type="button" class="es-btn es-btn-ghost es-danger" data-act="del">Remove ${what}</button></div>`;
+  }
+  function bindActions(box, sel) {
+    box.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', () => {
+      if (b.dataset.act === 'del') removeItem(sel); else moveItem(sel, b.dataset.act === 'up' ? -1 : 1);
     }));
-    p.querySelector('#esb-pdf-go').addEventListener('click', () => pdfPreview(p));
-    drawEditor(p);
   }
 
-  function changed(p, redraw) {
-    B.dirty = true;
-    if (redraw) drawEditor(p); else { refreshFormulas(p); livePreview(p); }
-  }
-
-  function fieldRow(f, path, where, opts) {
-    const types = TYPES.filter(([t]) => !(opts.table && t === 'signature') && !(opts.total && t !== 'calc'));
-    const names = f.type === 'calc' ? namesFor(B.def, where) : [];
-    return `<div class="esb-field" data-path="${esc(path)}">
-      <div class="esb-field-row">
-        <span class="esb-move"><button type="button" class="esb-icon" data-act="up" title="Move up" aria-label="Move up">↑</button><button type="button" class="esb-icon" data-act="down" title="Move down" aria-label="Move down">↓</button></span>
-        <input class="es-input esb-label" data-prop="label" value="${esc(f.label)}" placeholder="Label" aria-label="Label" maxlength="120">
-        ${opts.total ? '<span class="es-badge">formula</span>' : `<select class="es-input esb-type" data-prop="type" aria-label="Type">${types.map(([t, l]) => `<option value="${t}"${t === f.type ? ' selected' : ''}>${l}</option>`).join('')}</select>`}
-        ${f.type !== 'calc' && f.type !== 'signature' ? `<label class="es-small esb-req"><input type="checkbox" data-prop="required"${f.required ? ' checked' : ''}> Required</label>` : ''}
-        <button type="button" class="esb-icon esb-del" data-act="del" title="Remove" aria-label="Remove">✕</button>
-      </div>
-      <div class="esb-field-more">
-        <label class="es-small">Key <input class="es-input es-mono esb-key" data-prop="key" value="${esc(f.key)}" maxlength="40" aria-label="Key"></label>
-        ${f.type === 'select' ? `<label class="es-small esb-grow">Choices (one per line)<textarea class="es-input" rows="2" data-prop="options">${esc(((f.config && f.config.options) || []).join('\n'))}</textarea></label>` : ''}
-        ${['number', 'integer', 'calc'].includes(f.type) ? `<label class="es-small">Show as <select class="es-input" data-prop="format">${FORMATS.map(([v, l]) => `<option value="${v}"${(f.format || '') === v ? ' selected' : ''}>${l}</option>`).join('')}</select></label>` : ''}
-        ${opts.table ? `<label class="es-small">Width <input class="es-input" type="number" min="0.5" max="6" step="0.5" data-prop="width" value="${esc(f.width || 1)}" style="width:70px"></label>` : ''}
-        ${f.type !== 'signature' && f.type !== 'calc' ? `<label class="es-small esb-grow">Help text <input class="es-input" data-prop="help" value="${esc(f.help || '')}" maxlength="200"></label>` : ''}
-      </div>
-      ${f.type === 'calc' ? `<div class="esb-formula">
-        <label class="es-small esb-grow">Formula <input class="es-input es-mono" data-prop="expr" value="${esc(f.expr || '')}" spellcheck="false" autocomplete="off" aria-label="Formula for ${esc(f.label)}"></label>
-        <label class="es-small">Insert <select class="es-input" data-insert><option value="">Field…</option>${names.map((n) => `<option value="${esc(n.name)}">${esc(n.label)} · ${esc(n.name)}</option>`).join('')}<option disabled>──────</option>${(B.functions || X.FUNCTIONS).map((fn) => `<option value="${fn}(">${fn}()</option>`).join('')}</select></label>
-        <div class="esb-result" data-result="${esc(path)}"></div>
-      </div>` : ''}
-    </div>`;
-  }
-
-  function drawEditor(p) {
-    const d = B.def;
-    const role = d.signer_roles[0];
-    const box = p.querySelector('#esb-edit');
-    const sectionHtml = (s, si) => `<div class="es-card esb-section" data-section="${si}">
-        <div class="esb-field-row"><span class="esb-move"><button type="button" class="esb-icon" data-sact="up" data-si="${si}" aria-label="Move table up">↑</button><button type="button" class="esb-icon" data-sact="down" data-si="${si}" aria-label="Move table down">↓</button></span>
-          <input class="es-input esb-label" data-sprop="label" data-si="${si}" value="${esc(s.label)}" aria-label="Table name">
-          <label class="es-small">Key <input class="es-input es-mono esb-key" data-sprop="key" data-si="${si}" value="${esc(s.key)}" maxlength="40"></label>
-          <label class="es-small">Rows <input class="es-input" type="number" min="0" max="200" data-sprop="min_rows" data-si="${si}" value="${esc(s.min_rows || 0)}" style="width:64px"> to <input class="es-input" type="number" min="1" max="200" data-sprop="max_rows" data-si="${si}" value="${esc(s.max_rows || 20)}" style="width:70px"></label>
-          <button type="button" class="esb-icon esb-del" data-sact="del" data-si="${si}" aria-label="Remove table">✕</button></div>
-        <div class="esb-cols">${s.columns.map((c, ci) => fieldRow(c, `s.${si}.${ci}`, { kind: 'column', item: c, section: s }, { table: true })).join('')}</div>
-        <div class="esb-palette"><span class="es-small es-muted">Add column:</span>${TYPES.filter(([t]) => t !== 'signature').map(([t, l]) => `<button type="button" class="es-btn es-btn-ghost esb-add" data-add-col="${si}" data-type="${t}">${l}</button>`).join('')}</div>
-        ${groupTotalsHtml(s, si)}
-        ${checksHtml(s.checks || [], `sc.${si}`, 'Row checks (every row must pass)')}
-      </div>`;
+  function itemProps(box) {
+    const sel = B.sel, f = sel.item;
+    const inTable = sel.kind === 'column', isTotal = sel.kind === 'total';
+    const types = TYPES.filter(([t]) => !(inTable && t === 'signature') && !(isTotal && t !== 'calc'));
+    const names = f.type === 'calc' ? namesFor(B.def, whereOf(sel)) : [];
+    const what = isTotal ? 'total' : inTable ? 'column' : f.type === 'signature' ? 'signature' : 'field';
     box.innerHTML = `
-      <div class="es-card"><h3 class="es-h3">Form</h3><div class="esb-grid">
-        <label class="es-field"><span class="es-label">Name</span><input class="es-input" data-dprop="name" value="${esc(d.name)}" maxlength="120"></label>
-        <label class="es-field"><span class="es-label">Form type (key)</span><input class="es-input es-mono" data-dprop="kind" value="${esc(d.kind)}" maxlength="40"><small class="es-help">"timesheet" also lists it under Timesheets.</small></label>
-        <label class="es-field es-wide"><span class="es-label">Description shown above the form</span><input class="es-input" data-dprop="description" value="${esc(d.description || '')}" maxlength="500"></label>
-        <label class="es-field"><span class="es-label">Signature label</span><input class="es-input" data-rprop="label" value="${esc(role.label || '')}" maxlength="80"></label>
-        <label class="es-field"><span class="es-label">Who may sign (groups, comma separated)</span><input class="es-input" data-rprop="groups" value="${esc((role.groups || []).join(', '))}" placeholder="Anyone active"><small class="es-help">Set a person's groups on the Signers tab.</small></label>
-        <label class="es-field es-wide"><span class="es-label">Consent text</span><textarea class="es-input" rows="2" data-dprop="consent_text" maxlength="2000">${esc(d.consent_text || '')}</textarea></label>
-      </div></div>
-      <div class="es-card"><h3 class="es-h3">Fields</h3>
-        <div class="esb-fields">${(d.fields || []).map((f, i) => fieldRow(f, `f.${i}`, { kind: 'field', item: f }, {})).join('') || '<p class="es-muted es-small">No fields yet.</p>'}</div>
-        <div class="esb-palette"><span class="es-small es-muted">Add field:</span>${TYPES.map(([t, l]) => `<button type="button" class="es-btn es-btn-ghost esb-add" data-add-field="${t}">${l}</button>`).join('')}</div>
-      </div>
-      <h3 class="es-h3">Tables (repeating rows)</h3>
-      ${(d.sections || []).map(sectionHtml).join('')}
-      <button type="button" class="es-btn es-btn-ghost" id="esb-add-sec"${(d.sections || []).length >= 4 ? ' disabled' : ''}>+ Add table</button>
-      <div class="es-card"><h3 class="es-h3">Totals</h3><p class="es-small es-muted">Formulas over the whole form, e.g. <span class="es-mono">SUM(lines.amount)</span>.</p>
-        <div class="esb-totals">${(d.totals || []).map((t, i) => fieldRow(t, `t.${i}`, { kind: 'total', item: t }, { total: true })).join('')}</div>
-        <button type="button" class="es-btn es-btn-ghost esb-add" id="esb-add-total">+ Add total</button>
-        ${checksHtml(d.checks || [], 'fc', 'Form checks (must be true to sign)')}
-      </div>
-      <div class="es-card"><h3 class="es-h3">Document list columns</h3><div class="esb-grid">
-        <label class="es-field"><span class="es-label">Period field</span><select class="es-input" data-sumprop="period"><option value="">None</option>${(d.fields || []).filter((f) => ['date', 'text'].includes(f.type)).map((f) => `<option value="${esc(f.key)}"${d.summary.period === f.key ? ' selected' : ''}>${esc(f.label)}</option>`).join('')}</select><small class="es-help">Layout submissions fill this with the week, day or month.</small></label>
-        <label class="es-field"><span class="es-label">Amount field</span><select class="es-input" data-sumprop="amount"><option value="">None</option>${[...(d.fields || []), ...(d.totals || [])].filter((f) => ['number', 'integer', 'calc'].includes(f.type)).map((f) => `<option value="${esc(f.key)}"${d.summary.amount === f.key ? ' selected' : ''}>${esc(f.label)}</option>`).join('')}</select></label>
-      </div></div>`;
-    wire(p, box);
-    refreshFormulas(p);
-    livePreview(p, true);
-  }
-
-  function groupTotalsHtml(s, si) {
-    const cols = s.columns;
-    return `<div class="esb-sub"><div class="es-small"><b>Subtotals by group</b> <span class="es-muted">e.g. hours per job</span></div>
-      ${(s.group_totals || []).map((g, gi) => `<div class="esb-field-row" data-gt="${si}.${gi}">
-        <input class="es-input" data-gprop="label" value="${esc(g.label)}" placeholder="Label" style="max-width:180px">
-        <label class="es-small">Sum <select class="es-input" data-gprop="sum">${cols.map((c) => `<option value="${esc(c.key)}"${c.key === g.sum ? ' selected' : ''}>${esc(c.label)}</option>`).join('')}</select></label>
-        <label class="es-small">per <select class="es-input" data-gprop="group_by">${cols.map((c) => `<option value="${esc(c.key)}"${c.key === g.group_by ? ' selected' : ''}>${esc(c.label)}</option>`).join('')}</select></label>
-        <button type="button" class="esb-icon esb-del" data-gdel="${si}.${gi}" aria-label="Remove subtotal">✕</button></div>`).join('')}
-      <button type="button" class="es-btn es-btn-ghost esb-add" data-add-gt="${si}"${cols.length ? '' : ' disabled'}>+ Add subtotal</button></div>`;
-  }
-
-  function checksHtml(list, scope, title) {
-    return `<div class="esb-sub"><div class="es-small"><b>${esc(title)}</b></div>
-      ${list.map((c, i) => `<div class="esb-field-row" data-chk="${scope}.${i}"><input class="es-input es-mono" data-cprop="expr" value="${esc(c.expr)}" placeholder="e.g. total_hours <= 60" spellcheck="false"><input class="es-input" data-cprop="message" value="${esc(c.message)}" placeholder="Message when it fails"><button type="button" class="esb-icon esb-del" data-cdel="${scope}.${i}" aria-label="Remove check">✕</button><span class="es-err es-small" data-chk-err="${scope}.${i}"></span></div>`).join('')}
-      <button type="button" class="es-btn es-btn-ghost esb-add" data-add-chk="${scope}">+ Add check</button></div>`;
-  }
-
-  function locate(path) {
-    const [k, a, b] = path.split('.');
-    if (k === 'f') return { list: B.def.fields, i: +a };
-    if (k === 't') return { list: B.def.totals, i: +a };
-    return { list: B.def.sections[+a].columns, i: +b, section: B.def.sections[+a] };
-  }
-  function checkList(scope) {
-    if (scope === 'fc') return B.def.checks;
-    const s = B.def.sections[+scope.split('.')[1]]; s.checks = s.checks || []; return s.checks;
-  }
-
-  function wire(p, box) {
-    const d = B.def;
-    box.querySelectorAll('[data-dprop]').forEach((el) => el.addEventListener('input', () => { d[el.dataset.dprop] = el.value; changed(p); }));
-    box.querySelectorAll('[data-rprop]').forEach((el) => el.addEventListener('input', () => {
-      const r = d.signer_roles[0];
-      if (el.dataset.rprop === 'groups') r.groups = el.value.split(',').map((x) => x.trim()).filter(Boolean); else r.label = el.value;
-      changed(p);
-    }));
-    box.querySelectorAll('[data-sumprop]').forEach((el) => el.addEventListener('change', () => { d.summary[el.dataset.sumprop] = el.value || undefined; changed(p); }));
-    box.querySelectorAll('.esb-field').forEach((row) => {
-      const { list, i, section } = locate(row.dataset.path);
-      const f = list[i];
-      row.querySelectorAll('[data-prop]').forEach((el) => {
-        const ev = el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input';
-        el.addEventListener(ev, () => {
-          const prop = el.dataset.prop;
-          if (prop === 'required') f.required = el.checked;
-          else if (prop === 'options') { f.config = f.config || {}; f.config.options = el.value.split('\n').map((x) => x.trim()).filter(Boolean); }
-          else if (prop === 'width') f.width = Number(el.value) || 1;
-          else if (prop === 'key') { f.key = el.value.trim(); B.touchedKeys.add(f); }
-          else if (prop === 'type') {
-            const prev = f.type; f.type = el.value;
-            if (f.type === 'calc') { f.expr = f.expr || '0'; f.required = false; }
-            if (f.type === 'select' && !((f.config || {}).options || []).length) f.config = Object.assign({}, f.config, { options: ['Option 1', 'Option 2'] });
-            if (prev === 'calc') delete f.expr;
-            changed(p, true); return;
-          } else {
-            f[prop] = el.value;
-            if (prop === 'label' && !B.touchedKeys.has(f)) {
-              const taken = (section ? section.columns : allKeys(d)).filter((k) => k !== f.key);
-              f.key = keyFrom(el.value, taken);
-              const k = row.querySelector('[data-prop="key"]'); if (k) k.value = f.key;
-            }
+      <div class="esb-ptitle"><span class="esb-glyph">${esc(GLYPH[f.type] || '?')}</span><div><b>${esc(typeLabel(f.type))}${isTotal ? ' total' : inTable ? ' column' : ''}</b><div class="es-small es-muted">${inTable ? `In the table “${esc(sel.section.label)}”` : isTotal ? 'Shown under the form' : 'On the form'}</div></div></div>
+      ${row('Label', `<input class="es-input" data-p="label" value="${esc(f.label)}" maxlength="120">`)}
+      ${isTotal ? '' : row('Type', `<select class="es-input" data-p="type">${types.map(([t, l]) => `<option value="${t}"${t === f.type ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`)}
+      ${f.type === 'select' ? row('Choices', `<textarea class="es-input" rows="4" data-p="options" placeholder="One choice per line">${esc(((f.config && f.config.options) || []).join('\n'))}</textarea>`, 'One choice per line.') : ''}
+      ${f.type === 'calc' ? `<div class="esb-formula"><span class="es-label">Formula</span>
+        <input class="es-input es-mono" data-p="expr" value="${esc(f.expr || '')}" spellcheck="false" autocomplete="off" aria-label="Formula">
+        <div class="esb-pick"><select class="es-input" data-insert-field><option value="">Insert a field…</option>${names.map((n) => `<option value="${esc(n.name)}">${esc(n.label)}</option>`).join('')}</select>
+        <select class="es-input" data-insert-fn><option value="">Insert a function…</option>${(B.functions || X.FUNCTIONS).map((fn) => `<option value="${fn}(">${fn}()</option>`).join('')}</select></div>
+        <div class="esb-result" data-result></div>
+        <small class="es-help">Use field names with + − × ÷, e.g. <span class="es-mono">hours * rate</span>. Pick from the list so you don’t have to remember names.</small></div>` : ''}
+      ${NUMERIC.includes(f.type) ? row('Show as', `<select class="es-input" data-p="format">${FORMATS.map(([v, l]) => `<option value="${v}"${(f.format || '') === v ? ' selected' : ''}>${esc(l)}</option>`).join('')}</select>`) : ''}
+      ${f.type !== 'calc' && f.type !== 'signature' ? `<label class="esb-check"><input type="checkbox" data-p="required"${f.required ? ' checked' : ''}> Must be filled in</label>` : ''}
+      ${f.type !== 'signature' && !isTotal ? row('Help text', `<input class="es-input" data-p="help" value="${esc(f.help || '')}" maxlength="200" placeholder="Shown under the field">`) : ''}
+      ${inTable ? row('Column width', `<select class="es-input" data-p="width">${[[1, 'Normal'], [2, 'Wide'], [3, 'Extra wide'], [0.5, 'Narrow']].map(([v, l]) => `<option value="${v}"${Number(f.width || 1) === v ? ' selected' : ''}>${l}</option>`).join('')}</select>`) : ''}
+      <details class="es-fold esb-adv"><summary>Advanced</summary>
+        ${row('Key', `<input class="es-input es-mono" data-p="key" value="${esc(f.key)}" maxlength="40">`, 'The name formulas and interactive layouts use for this. It is made from the label until you edit it; change it only if you must, since layouts and formulas that use the old key stop working.')}</details>
+      ${actionsRow(sel, what)}`;
+    bindActions(box, sel);
+    box.querySelectorAll('[data-p]').forEach((el) => {
+      const ev = el.tagName === 'SELECT' || el.type === 'checkbox' ? 'change' : 'input';
+      el.addEventListener(ev, () => {
+        const prop = el.dataset.p;
+        if (prop === 'required') f.required = el.checked;
+        else if (prop === 'options') { f.config = f.config || {}; f.config.options = el.value.split('\n').map((x) => x.trim()).filter(Boolean); }
+        else if (prop === 'width') f.width = Number(el.value) || 1;
+        else if (prop === 'key') { f.key = el.value.trim(); B.touchedKeys.add(f); }
+        else if (prop === 'type') {
+          const prev = f.type; f.type = el.value;
+          if (f.type === 'calc') { f.expr = f.expr || '0'; f.required = false; if (!f.format) f.format = 'number'; }
+          if (f.type === 'select' && !((f.config || {}).options || []).length) f.config = Object.assign({}, f.config, { options: ['Option 1', 'Option 2'] });
+          if (prev === 'calc') delete f.expr;
+          changed(true); return;
+        } else {
+          f[prop] = el.value;
+          if (prop === 'label' && !B.touchedKeys.has(f)) {
+            const taken = (sel.kind === 'column' ? sel.section.columns : allKeys(B.def)).map((x) => x.key || x).filter((k) => k !== f.key);
+            f.key = keyFrom(el.value, taken);
+            const k = box.querySelector('[data-p="key"]'); if (k) k.value = f.key;
           }
-          changed(p, prop === 'format' ? false : false);
-        });
-      });
-      // Re-render after a key or label change so formula pickers show new names.
-      row.querySelectorAll('[data-prop="key"],[data-prop="label"]').forEach((el) => el.addEventListener('change', () => drawEditor(p)));
-      row.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', () => {
-        const act = b.dataset.act;
-        if (act === 'del') { if (!confirm(`Remove "${f.label}"? Formulas or layouts that use "${f.key}" must be updated.`)) return; list.splice(i, 1); }
-        if (act === 'up' && i > 0) [list[i - 1], list[i]] = [list[i], list[i - 1]];
-        if (act === 'down' && i < list.length - 1) [list[i + 1], list[i]] = [list[i], list[i + 1]];
-        changed(p, true);
-      }));
-      const ins = row.querySelector('[data-insert]');
-      if (ins) ins.addEventListener('change', () => {
-        const input = row.querySelector('[data-prop="expr"]');
-        const v = ins.value; ins.value = '';
-        if (!v) return;
-        const at = input.selectionStart == null ? input.value.length : input.selectionStart;
-        const end = input.selectionEnd == null ? at : input.selectionEnd;
-        const before = input.value.slice(0, at), after = input.value.slice(end);
-        const pad = before && !/[\s(,]$/.test(before) ? ' ' : '';
-        input.value = before + pad + v + (v.endsWith('(') ? ')' : '') + after;
-        const caret = (before + pad + v).length;
-        input.focus(); input.setSelectionRange(caret, caret);
-        f.expr = input.value; changed(p);
+        }
+        changed(false);
       });
     });
-    box.querySelectorAll('[data-add-field]').forEach((b) => b.addEventListener('click', () => {
-      const t = b.dataset.addField;
-      if (t === 'signature' && d.fields.some((f) => f.type === 'signature')) { B.ctx.toast('A form has one signature field', 'bad'); return; }
-      d.fields.push(newField(t, allKeys(d), false)); changed(p, true);
-    }));
-    box.querySelectorAll('[data-add-col]').forEach((b) => b.addEventListener('click', () => {
-      const s = d.sections[+b.dataset.addCol];
-      s.columns.push(newField(b.dataset.type, s.columns.map((c) => c.key), true)); changed(p, true);
-    }));
-    box.querySelector('#esb-add-sec').addEventListener('click', () => {
-      d.sections = d.sections || [];
-      d.sections.push({ key: keyFrom('Lines', allKeys(d)), label: 'Lines', min_rows: 0, max_rows: 20, columns: [newField('text', [], true)] });
-      changed(p, true);
+    box.querySelectorAll('[data-p="label"]').forEach((el) => el.addEventListener('change', () => { drawPalette(); }));
+    wireInsert(box, f);
+  }
+
+  function wireInsert(box, f) {
+    const input = box.querySelector('[data-p="expr"]'); if (!input) return;
+    const put = (sel) => sel.addEventListener('change', () => {
+      const v = sel.value; sel.value = ''; if (!v) return;
+      const at = input.selectionStart == null ? input.value.length : input.selectionStart;
+      const end = input.selectionEnd == null ? at : input.selectionEnd;
+      const before = input.value.slice(0, at), after = input.value.slice(end);
+      const pad = before && !/[\s(,]$/.test(before) ? ' ' : '';
+      input.value = before + pad + v + (v.endsWith('(') ? ')' : '') + after;
+      const caret = (before + pad + v).length;
+      input.focus(); input.setSelectionRange(caret, caret);
+      f.expr = input.value; changed(false);
     });
-    box.querySelector('#esb-add-total').addEventListener('click', () => {
-      d.totals = d.totals || [];
-      const f = newField('calc', allKeys(d), false); f.label = 'Total'; f.key = keyFrom('Total', allKeys(d));
-      const first = (d.sections || [])[0];
-      const num = first && first.columns.find((c) => ['number', 'integer', 'calc'].includes(c.type));
-      f.expr = num ? `SUM(${first.key}.${num.key})` : '0';
-      d.totals.push(f); changed(p, true);
-    });
-    box.querySelectorAll('[data-sprop]').forEach((el) => el.addEventListener(el.type === 'number' ? 'change' : 'input', () => {
-      const s = d.sections[+el.dataset.si], prop = el.dataset.sprop;
+    box.querySelectorAll('[data-insert-field],[data-insert-fn]').forEach(put);
+  }
+
+  function sectionProps(box) {
+    const sel = B.sel, s = sel.item;
+    box.innerHTML = `
+      <div class="esb-ptitle"><span class="esb-glyph">▦</span><div><b>Table</b><div class="es-small es-muted">Rows people add, like time entries or order lines</div></div></div>
+      ${row('Table name', `<input class="es-input" data-sp="label" value="${esc(s.label)}" maxlength="120">`)}
+      <div class="esb-pair">${row('Fewest rows', `<input class="es-input" type="number" min="0" max="200" data-sp="min_rows" value="${esc(s.min_rows || 0)}">`)}${row('Most rows', `<input class="es-input" type="number" min="1" max="200" data-sp="max_rows" value="${esc(s.max_rows || 20)}">`)}</div>
+      <div class="esb-subhead">Columns</div>
+      <ul class="esb-collist">${s.columns.map((c, i) => `<li><button type="button" class="esb-colbtn" data-col="${i}"><span class="esb-glyph">${esc(GLYPH[c.type] || '?')}</span>${esc(c.label)}</button></li>`).join('')}</ul>
+      <p class="es-small es-muted">Select a column on the form to edit it, or pick a field type on the left to add one.</p>
+      ${groupTotalsHtml(s)}
+      ${checksHtml(s.checks || [], 'sc', 'Row checks', 'Every row must pass, e.g. time_out > time_in.')}
+      <details class="es-fold esb-adv"><summary>Advanced</summary>${row('Key', `<input class="es-input es-mono" data-sp="key" value="${esc(s.key)}" maxlength="40">`, 'Used by formulas such as SUM(key.column) and by layouts.')}</details>
+      ${actionsRow(sel, 'table')}`;
+    bindActions(box, sel);
+    box.querySelectorAll('[data-col]').forEach((b) => b.addEventListener('click', () => select({ kind: 'column', item: s.columns[+b.dataset.col], section: s })));
+    box.querySelectorAll('[data-sp]').forEach((el) => el.addEventListener(el.type === 'number' ? 'change' : 'input', () => {
+      const prop = el.dataset.sp;
       if (prop === 'min_rows' || prop === 'max_rows') s[prop] = Math.max(0, parseInt(el.value, 10) || 0);
       else if (prop === 'key') { s.key = el.value.trim(); B.touchedKeys.add(s); }
-      else { s.label = el.value; if (!B.touchedKeys.has(s)) { s.key = keyFrom(el.value, allKeys(d).filter((k) => k !== s.key)); const k = el.closest('.esb-section').querySelector('[data-sprop="key"]'); if (k) k.value = s.key; } }
-      changed(p);
+      else { s.label = el.value; if (!B.touchedKeys.has(s)) { s.key = keyFrom(el.value, B.def.sections.concat(B.def.fields, B.def.totals).filter((x) => x !== s).map((x) => x.key)); const k = box.querySelector('[data-sp="key"]'); if (k) k.value = s.key; } }
+      changed(false);
     }));
-    box.querySelectorAll('[data-sprop="key"],[data-sprop="label"]').forEach((el) => el.addEventListener('change', () => drawEditor(p)));
-    box.querySelectorAll('[data-sact]').forEach((b) => b.addEventListener('click', () => {
-      const i = +b.dataset.si, l = d.sections;
-      if (b.dataset.sact === 'del') { if (!confirm(`Remove the table "${l[i].label}" and its columns?`)) return; l.splice(i, 1); }
-      if (b.dataset.sact === 'up' && i > 0) [l[i - 1], l[i]] = [l[i], l[i - 1]];
-      if (b.dataset.sact === 'down' && i < l.length - 1) [l[i + 1], l[i]] = [l[i], l[i + 1]];
-      changed(p, true);
-    }));
-    box.querySelectorAll('[data-add-gt]').forEach((b) => b.addEventListener('click', () => {
-      const s = d.sections[+b.dataset.addGt]; s.group_totals = s.group_totals || [];
-      const sum = s.columns.find((c) => ['number', 'integer', 'calc'].includes(c.type)) || s.columns[0];
-      const by = s.columns.find((c) => c !== sum && ['text', 'select'].includes(c.type)) || s.columns[0];
-      s.group_totals.push({ key: keyFrom(`${sum.key}_by_${by.key}`, allKeys(d).concat(s.group_totals.map((g) => g.key))), label: `${sum.label} by ${by.label}`, sum: sum.key, group_by: by.key, format: sum.format });
-      changed(p, true);
-    }));
-    box.querySelectorAll('[data-gt]').forEach((row) => {
-      const [si, gi] = row.dataset.gt.split('.').map(Number);
-      const g = d.sections[si].group_totals[gi];
-      row.querySelectorAll('[data-gprop]').forEach((el) => el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { g[el.dataset.gprop] = el.value; changed(p); }));
-    });
-    box.querySelectorAll('[data-gdel]').forEach((b) => b.addEventListener('click', () => { const [si, gi] = b.dataset.gdel.split('.').map(Number); d.sections[si].group_totals.splice(gi, 1); changed(p, true); }));
-    box.querySelectorAll('[data-add-chk]').forEach((b) => b.addEventListener('click', () => { checkList(b.dataset.addChk).push({ expr: '', message: '' }); changed(p, true); }));
-    box.querySelectorAll('[data-chk]').forEach((row) => {
-      const parts = row.dataset.chk.split('.'); const i = +parts.pop(); const c = checkList(parts.join('.'))[i];
-      row.querySelectorAll('[data-cprop]').forEach((el) => el.addEventListener('input', () => { c[el.dataset.cprop] = el.value; changed(p); }));
-    });
-    box.querySelectorAll('[data-cdel]').forEach((b) => b.addEventListener('click', () => { const parts = b.dataset.cdel.split('.'); const i = +parts.pop(); checkList(parts.join('.')).splice(i, 1); changed(p, true); }));
+    wireGroupTotals(box, s); wireChecks(box, () => (s.checks = s.checks || []));
   }
 
-  /* Formula status: syntax and reference errors, else the live value from the fill preview. */
-  function refreshFormulas(p) {
-    const d = B.def;
-    let computed = null;
-    try { computed = X.computeAll(d, B.preview ? B.preview.getValues() : { fields: {}, sections: {} }); } catch (_) { computed = null; }
-    p.querySelectorAll('[data-result]').forEach((el) => {
-      const path = el.dataset.result; const { list, i, section } = locate(path); const f = list[i];
-      if (!f) return;
-      const where = section ? { kind: 'column', item: f, section } : path[0] === 't' ? { kind: 'total', item: f } : { kind: 'field', item: f };
-      const r = checkFormula(d, f.expr, where);
-      if (r.error) { el.className = 'esb-result esb-result-bad'; el.textContent = r.error; return; }
-      let v;
-      if (!computed) v = undefined;
-      else if (section) { const rows = computed.sections[section.key] || []; v = rows.length ? rows[0][f.key] : undefined; }
-      else v = computed.fields[f.key];
-      const err = computed && computed.errors.find((e) => e.key === f.key || (section && e.key.startsWith(section.key + '.') && e.key.endsWith('.' + f.key)));
-      el.className = 'esb-result' + (err ? ' esb-result-bad' : ' esb-result-ok');
-      el.textContent = err ? err.message : `= ${v === undefined || v === null ? '(empty)' : X.display(v, f.format)}${section ? ' (first row of the preview)' : ''}`;
+  function groupTotalsHtml(s) {
+    const cols = s.columns;
+    return `<div class="esb-subhead">Subtotals by group</div><p class="es-small es-muted" style="margin-top:0">For example, hours per job.</p>
+      ${(s.group_totals || []).map((g, gi) => `<div class="esb-gt" data-gt="${gi}">
+        <input class="es-input" data-gprop="label" value="${esc(g.label)}" placeholder="Label">
+        <div class="esb-pair"><label class="es-small">Add up <select class="es-input" data-gprop="sum">${cols.map((c) => `<option value="${esc(c.key)}"${c.key === g.sum ? ' selected' : ''}>${esc(c.label)}</option>`).join('')}</select></label>
+        <label class="es-small">for each <select class="es-input" data-gprop="group_by">${cols.map((c) => `<option value="${esc(c.key)}"${c.key === g.group_by ? ' selected' : ''}>${esc(c.label)}</option>`).join('')}</select></label></div>
+        <button type="button" class="es-btn es-btn-ghost es-danger" data-gdel="${gi}">Remove</button></div>`).join('')}
+      <button type="button" class="es-btn es-btn-ghost" data-add-gt${cols.length ? '' : ' disabled'}>+ Add a subtotal</button>`;
+  }
+  function wireGroupTotals(box, s) {
+    const a = box.querySelector('[data-add-gt]');
+    if (a) a.addEventListener('click', () => {
+      s.group_totals = s.group_totals || [];
+      const sum = s.columns.find((c) => NUMERIC.includes(c.type)) || s.columns[0];
+      const by = s.columns.find((c) => c !== sum && ['text', 'select'].includes(c.type)) || s.columns[0];
+      s.group_totals.push({ key: keyFrom(`${sum.key}_by_${by.key}`, allKeys(B.def).concat(s.group_totals.map((g) => g.key))), label: `${sum.label} by ${by.label}`, sum: sum.key, group_by: by.key, format: sum.format });
+      changed(true);
     });
-    p.querySelectorAll('[data-chk-err]').forEach((el) => {
-      const parts = el.dataset.chkErr.split('.'); const i = +parts.pop(); const c = checkList(parts.join('.'))[i];
+    box.querySelectorAll('[data-gt]').forEach((r) => {
+      const g = s.group_totals[+r.dataset.gt];
+      r.querySelectorAll('[data-gprop]').forEach((el) => el.addEventListener(el.tagName === 'SELECT' ? 'change' : 'input', () => { g[el.dataset.gprop] = el.value; changed(false); }));
+    });
+    box.querySelectorAll('[data-gdel]').forEach((b) => b.addEventListener('click', () => { s.group_totals.splice(+b.dataset.gdel, 1); changed(true); }));
+  }
+
+  function checksHtml(list, scope, title, help) {
+    return `<div class="esb-subhead">${esc(title)}</div>${help ? `<p class="es-small es-muted" style="margin-top:0">${esc(help)}</p>` : ''}
+      ${list.map((c, i) => `<div class="esb-chk" data-chk="${i}"><input class="es-input es-mono" data-cprop="expr" value="${esc(c.expr)}" placeholder="e.g. total_hours <= 60" spellcheck="false"><input class="es-input" data-cprop="message" value="${esc(c.message)}" placeholder="Message when it fails"><div class="es-err es-small" data-chk-err="${i}"></div><button type="button" class="es-btn es-btn-ghost es-danger" data-cdel="${i}">Remove</button></div>`).join('')}
+      <button type="button" class="es-btn es-btn-ghost" data-add-chk>+ Add a check</button>`;
+  }
+  function wireChecks(box, get) {
+    const a = box.querySelector('[data-add-chk]'); if (a) a.addEventListener('click', () => { get().push({ expr: '', message: '' }); changed(true); });
+    box.querySelectorAll('[data-chk]').forEach((r) => { const c = get()[+r.dataset.chk]; r.querySelectorAll('[data-cprop]').forEach((el) => el.addEventListener('input', () => { c[el.dataset.cprop] = el.value; changed(false); })); });
+    box.querySelectorAll('[data-cdel]').forEach((b) => b.addEventListener('click', () => { get().splice(+b.dataset.cdel, 1); changed(true); }));
+  }
+
+  // Form settings: name, description, who signs, consent, list columns, checks
+  const DEFAULT_CONSENT = CONSENT;
+  function formProps(box, focus) {
+    const d = B.def, role = d.signer_roles[0];
+    const groups = [...new Set(B.signers.flatMap((s) => s.groups || []).concat(role.groups || []))].sort((a, b) => a.localeCompare(b));
+    const chip = (kind, v, label) => `<span class="es-chip esb-who-${kind}">${esc(label)}<button type="button" class="es-chip-x" data-rmwho="${kind}:${esc(v)}" aria-label="Remove ${esc(label)}">×</button></span>`;
+    const pname = (c) => { const s = B.signers.find((x) => x.code.toLowerCase() === String(c).toLowerCase()); return s ? `${s.name} (${s.code})` : c; };
+    const isDefaultConsent = (d.consent_text || '').trim() === DEFAULT_CONSENT;
+    box.innerHTML = `
+      <div class="esb-ptitle"><span class="esb-glyph">⚙</span><div><b>Form settings</b><div class="es-small es-muted">Select a field on the form to edit it</div></div></div>
+      ${row('Description', `<textarea class="es-input" rows="2" data-d="description" maxlength="500" placeholder="Shown above the form">${esc(d.description || '')}</textarea>`)}
+      <div class="esb-subhead" id="esb-who">Who signs</div>
+      <div class="esb-chipline">${[...(role.groups || []).map((g) => chip('g', g, `${g} group`)), ...(role.people || []).map((c) => chip('p', c, pname(c)))].join('') || '<span class="es-small es-muted">Anyone with an employee code and PIN</span>'}</div>
+      <select class="es-input" id="esb-addwho"><option value="">Limit to a group or person…</option>
+        ${groups.length ? `<optgroup label="Groups">${groups.filter((g) => !(role.groups || []).includes(g)).map((g) => `<option value="g:${esc(g)}">${esc(g)} group</option>`).join('')}</optgroup>` : ''}
+        ${B.signers.length ? `<optgroup label="People">${B.signers.filter((s) => !(role.people || []).some((c) => c.toLowerCase() === s.code.toLowerCase())).map((s) => `<option value="p:${esc(s.code)}">${esc(s.name)} (${esc(s.code)})</option>`).join('')}</optgroup>` : ''}</select>
+      ${row('Signature label', `<input class="es-input" data-r="label" value="${esc(role.label || '')}" maxlength="80">`, 'Printed above the signature, e.g. “Employee signature”.')}
+      <details class="es-fold"${isDefaultConsent ? '' : ' open'}><summary>Consent wording${isDefaultConsent ? ' (standard)' : ' (edited)'}</summary>
+        <textarea class="es-input" rows="5" data-d="consent_text" maxlength="2000">${esc(d.consent_text || '')}</textarea>
+        <button type="button" class="es-btn es-btn-ghost" id="esb-consent-reset"${isDefaultConsent ? ' disabled' : ''}>Use the standard wording</button></details>
+      <details class="es-fold"><summary>Checks before signing${(d.checks || []).length ? ` (${d.checks.length})` : ''}</summary>${checksHtml(d.checks || [], 'fc', 'Form checks', 'These must be true before the form can be signed.')}</details>
+      <details class="es-fold esb-adv"><summary>Advanced</summary>
+        ${row('Form type', `<input class="es-input es-mono" data-d="kind" value="${esc(d.kind)}" maxlength="40">`, '“timesheet” lists it under Timesheets in the Inbox; any other type gets its own filter.')}
+        ${row('Period field', `<select class="es-input" data-sum="period"><option value="">None</option>${d.fields.filter((f) => ['date', 'text'].includes(f.type)).map((f) => `<option value="${esc(f.key)}"${d.summary.period === f.key ? ' selected' : ''}>${esc(f.label)}</option>`).join('')}</select>`, 'Shown in the Inbox. Interactive layouts fill it with the week, day or month.')}
+        ${row('Amount field', `<select class="es-input" data-sum="amount"><option value="">None</option>${[...d.fields, ...d.totals].filter((f) => NUMERIC.includes(f.type)).map((f) => `<option value="${esc(f.key)}"${d.summary.amount === f.key ? ' selected' : ''}>${esc(f.label)}</option>`).join('')}</select>`, 'The total shown for this form in the Inbox.')}</details>`;
+    box.querySelectorAll('[data-d]').forEach((el) => el.addEventListener('input', () => { d[el.dataset.d] = el.value; changed(false); }));
+    box.querySelectorAll('[data-d="kind"]').forEach((el) => el.addEventListener('change', () => refreshProblems()));
+    box.querySelectorAll('[data-r]').forEach((el) => el.addEventListener('input', () => { role.label = el.value; changed(false); }));
+    box.querySelectorAll('[data-sum]').forEach((el) => el.addEventListener('change', () => { d.summary[el.dataset.sum] = el.value || undefined; changed(false); }));
+    $q(box, '#esb-consent-reset').addEventListener('click', () => { d.consent_text = DEFAULT_CONSENT; changed(true); drawProps(); });
+    $q(box, '#esb-addwho').addEventListener('change', (e) => {
+      const [k, ...v] = e.target.value.split(':'); const val = v.join(':'); if (!val) return;
+      if (k === 'g') role.groups = (role.groups || []).concat(val); else role.people = (role.people || []).concat(val);
+      changed(true);
+    });
+    box.querySelectorAll('[data-rmwho]').forEach((b) => b.addEventListener('click', () => {
+      const [k, ...v] = b.dataset.rmwho.split(':'); const val = v.join(':');
+      if (k === 'g') role.groups = (role.groups || []).filter((x) => x !== val); else role.people = (role.people || []).filter((x) => x !== val);
+      changed(true);
+    }));
+    wireChecks(box, () => d.checks);
+    if (focus === 'signer') { const w = $q(box, '#esb-who'); if (w) w.scrollIntoView({ block: 'start' }); }
+  }
+
+  /* Formula status: syntax and reference errors, else the live value from the form on the canvas. */
+  function refreshFormulas() {
+    const d = B.def, sel = B.sel;
+    const pb = B.root && B.root.querySelector('#esb-props'); if (!pb) return;
+    const out = pb.querySelector('[data-result]');
+    if (out && sel.item && sel.item.type === 'calc') {
+      const f = sel.item;
+      const r = checkFormula(d, f.expr, whereOf(sel));
+      if (r.error) { out.className = 'esb-result esb-result-bad'; out.textContent = r.error; }
+      else {
+        let computed = null;
+        try { computed = X.computeAll(d, B.preview ? B.preview.getValues() : { fields: {}, sections: {} }); } catch (_) {}
+        let v;
+        if (computed) { if (sel.kind === 'column') { const rows = computed.sections[sel.section.key] || []; v = rows.length ? rows[0][f.key] : undefined; } else v = computed.fields[f.key]; }
+        const err = computed && computed.errors.find((e) => e.key === f.key || (sel.section && e.key.startsWith(sel.section.key + '.') && e.key.endsWith('.' + f.key)));
+        out.className = 'esb-result' + (err ? ' esb-result-bad' : ' esb-result-ok');
+        out.textContent = err ? err.message : `Result now: ${v === undefined || v === null ? '(empty)' : X.display(v, f.format)}${sel.kind === 'column' ? ' (first row)' : ''}`;
+      }
+    }
+    pb.querySelectorAll('[data-chk-err]').forEach((el) => {
+      const scope = sel.kind === 'section' ? (sel.item.checks || []) : d.checks; const c = scope[+el.dataset.chkErr]; if (!c) return;
       if (!c.expr.trim()) { el.textContent = 'Enter a condition'; return; }
       try { X.parse(c.expr); el.textContent = c.message.trim() ? '' : 'Add a message'; } catch (e) { el.textContent = e.message; }
     });
-    const probs = problems(d);
-    const pb = p.querySelector('#esb-problems');
-    pb.innerHTML = probs.length ? `<ul class="esb-problems">${probs.slice(0, 8).map((x) => `<li>${esc(x)}</li>`).join('')}</ul>` : '';
   }
 
-  let previewTimer = null;
-  function livePreview(p, now) {
-    clearTimeout(previewTimer);
-    previewTimer = setTimeout(() => {
-      const box = p.querySelector('#esb-pv-fill');
-      if (!box) return;
-      const keep = B.preview ? B.preview.rawValues ? B.preview.rawValues() : B.preview.getValues() : undefined;
-      if (problems(B.def).some((x) => /key|Duplicate|needs at least one column|rows must/.test(x))) {
-        box.innerHTML = '<p class="es-muted es-small">Fix the problems above to see the preview.</p>'; B.preview = null; return;
-      }
-      try {
-        box.innerHTML = `<div class="esb-pv-title"><b>${esc(B.def.name)}</b>${B.def.description ? '' : ''}</div><div class="esb-pv-form"></div><div class="esb-pv-sig">${esc(sigLabel())}: <span class="es-muted">signature, name, date and time</span></div>`;
-        B.preview = F.render(box.querySelector('.esb-pv-form'), tidy(B.def), { values: keep });
-        box.querySelector('.esb-pv-form').addEventListener('input', () => refreshFormulas(p));
-        box.querySelector('.esb-pv-form').addEventListener('change', () => refreshFormulas(p));
-      } catch (e) { box.innerHTML = `<p class="es-err">${esc(e.message)}</p>`; B.preview = null; }
-      refreshFormulas(p);
-    }, now ? 0 : 300);
-  }
-  const sigLabel = () => { const s = (B.def.fields || []).find((f) => f.type === 'signature'); return s ? s.label : ((B.def.signer_roles[0] || {}).label || 'Signature'); };
-
-  async function pdfPreview(p) {
-    const err = p.querySelector('#esb-pdf-err'); err.textContent = '';
+  // ── Save, Publish, discard ──────────────────────────────────────────────
+  async function save(p, publish) {
     const probs = problems(B.def);
-    if (probs.length) { err.textContent = probs[0]; return; }
-    try {
-      const r = await B.ctx.api('POST', '/api/esign/templates/preview', { definition: tidy(B.def), values: B.preview ? B.preview.getValues() : {} });
-      p.querySelector('#esb-pdf').src = r.url;
-    } catch (e) { err.textContent = e.message; }
-  }
-
-  async function versions(p) {
-    const box = p.querySelector('#esb-pv-versions');
-    box.innerHTML = '<p class="es-muted">Loading…</p>';
-    try {
-      const v = await B.ctx.api('GET', `/api/esign/templates/${encodeURIComponent(B.tpl.id)}/versions`);
-      box.innerHTML = `<table class="es-table es-list"><thead><tr><th>Version</th><th>Saved</th><th>By</th><th class="es-r">Signed revisions</th></tr></thead><tbody>${(v.versions || []).map((x) => `<tr><td>v${esc(x.version)}${x.version === B.tpl.version ? ' <span class="es-badge es-badge-ok">current</span>' : ''}</td><td>${esc(new Date(x.created_at).toLocaleString())}</td><td>${esc(x.created_by || '')}</td><td class="es-r">${esc(x.signed_revisions)}</td></tr>`).join('')}</tbody></table><p class="es-small es-muted">Signed documents always show the version they were signed with.</p>`;
-    } catch (e) { box.innerHTML = `<p class="es-err">${esc(e.message)}</p>`; }
-  }
-
-  function jsonBox(p) {
-    const box = p.querySelector('#esb-json-box');
-    if (box.innerHTML) { box.innerHTML = ''; return; }
-    box.innerHTML = `<div class="es-card"><h3 class="es-h3">Definition (JSON)</h3><p class="es-small es-muted">For copying a form between servers. Apply replaces what is in the builder; nothing is saved until you save.</p>
-      <textarea class="es-input es-mono" rows="16" id="esb-json-text" spellcheck="false">${esc(JSON.stringify(tidy(B.def), null, 2))}</textarea>
-      <p class="es-err" id="esb-json-err"></p><div class="es-row es-row-end"><button type="button" class="es-btn es-btn-ghost" id="esb-json-close">Close</button><button type="button" class="es-btn es-btn-primary" id="esb-json-apply">Apply</button></div></div>`;
-    box.querySelector('#esb-json-close').addEventListener('click', () => { box.innerHTML = ''; });
-    box.querySelector('#esb-json-apply').addEventListener('click', () => {
-      try {
-        const d = JSON.parse(box.querySelector('#esb-json-text').value);
-        if (!d || typeof d !== 'object' || !Array.isArray(d.fields || [])) throw new Error('Not a form definition');
-        B.def = Object.assign(blankDef(), d); B.def.summary = B.def.summary || {}; B.def.checks = B.def.checks || [];
-        box.innerHTML = ''; changed(p, true);
-      } catch (e) { box.querySelector('#esb-json-err').textContent = e.message; }
-    });
-    box.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  }
-
-  async function save(p) {
-    const probs = problems(B.def);
-    if (probs.length) { refreshFormulas(p); B.ctx.toast(probs[0], 'bad'); return; }
+    if (publish && probs.length) { refreshProblems(); B.ctx.toast(probs[0], 'bad'); return; }
     const def = tidy(B.def);
     try {
       let t;
-      if (B.tpl) t = await B.ctx.api('PUT', `/api/esign/templates/${encodeURIComponent(B.tpl.id)}`, { definition: def });
-      else t = await B.ctx.api('POST', '/api/esign/templates', { definition: def });
-      const same = B.tpl && t.version === B.tpl.version;
-      B.ctx.toast(same ? 'No changes to save' : `Saved "${t.name}" as version ${t.version}`);
-      B.dirty = false;
-      await edit(p, t);
+      if (publish) {
+        if (B.tpl && !unpublished(B.tpl) && !confirm(`Publish this as version ${B.tpl.version + 1}? Devices and layouts start using it right away. Signed documents keep the version they were signed with.`)) return;
+        if (B.tpl) t = await B.ctx.api('PUT', `/api/esign/templates/${encodeURIComponent(B.tpl.id)}`, { definition: def });
+        else t = await B.ctx.api('POST', '/api/esign/templates', { definition: def });
+        B.ctx.toast(B.tpl && t.version === B.tpl.version && !unpublished(B.tpl) ? 'Nothing had changed' : `Published “${t.name}” · version ${t.version}`);
+      } else {
+        if (B.tpl) t = await B.ctx.api('PUT', `/api/esign/templates/${encodeURIComponent(B.tpl.id)}/draft`, { definition: def });
+        else {
+          if (probs.length) { refreshProblems(); B.ctx.toast(`A new form needs these fixed before it can be saved: ${probs[0]}`, 'bad'); return; }
+          t = await B.ctx.api('POST', '/api/esign/templates', { definition: def, unpublished: true });
+        }
+        B.ctx.toast('Saved. Publish when you want people to use it.');
+      }
+      B.tpl = t; B.dirty = false; updateState();
+      const keep = B.sel; // keep the same selection and values
+      B.touchedKeys = new WeakSet();
+      const mark = (f) => B.touchedKeys.add(f); B.def.fields.forEach(mark); B.def.totals.forEach(mark); B.def.sections.forEach((s) => { mark(s); s.columns.forEach(mark); });
+      B.sel = keep;
+      const menu = $q(p, '#esb-menu');
+      if (menu) { /* rebuild so the version-history entry appears after the first publish */ const keepDef = B.def, keepSel = B.sel, keepPrev = B.preview; await edit(p, t); B.def = keepDef; B.sel = keepSel; B.preview = keepPrev; B.dirty = false; drawCanvas(); drawProps(); updateState(); }
     } catch (e) {
-      p.querySelector('#esb-problems').innerHTML = `<ul class="esb-problems"><li>${esc(e.message)}</li></ul>`;
       B.ctx.toast(e.message, 'bad');
+      const pb = $q(p, '#esb-problems'); if (pb) pb.innerHTML = `<div class="esb-problems"><ul><li>${esc(e.message)}</li></ul></div>`;
     }
+  }
+
+  async function discardDraft(p) {
+    const t = B.tpl; if (!t) return;
+    const gone = unpublished(t);
+    if (!confirm(gone ? `Delete “${t.name}”? It was never published.` : 'Throw away your unpublished changes and go back to the published version?')) return;
+    try {
+      const r = await B.ctx.api('DELETE', `/api/esign/templates/${encodeURIComponent(t.id)}/draft`);
+      B.ctx.toast(r.form_deleted ? 'Deleted' : 'Changes discarded'); B.dirty = false;
+      if (r.form_deleted) list(p); else edit(p, await B.ctx.api('GET', `/api/esign/templates/${encodeURIComponent(t.id)}`));
+    } catch (e) { B.ctx.toast(e.message, 'bad'); }
+  }
+
+  // ── Drawers: PDF preview, version history ───────────────────────────────
+  function drawer(title, build) {
+    const old = document.getElementById('esb-drawer'); if (old) old.remove();
+    const wrap = document.createElement('div');
+    wrap.id = 'esb-drawer'; wrap.className = 'es-admin es-drawer-wrap';
+    wrap.innerHTML = `<div class="es-drawer-bg" data-x></div><aside class="es-drawer es-drawer-wide" role="dialog" aria-label="${esc(title)}"><div class="es-drawer-body"><button type="button" class="es-x" data-x aria-label="Close">×</button><h3 class="es-h3">${esc(title)}</h3><div data-body></div></div></aside>`;
+    document.body.appendChild(wrap);
+    const close = () => { wrap.remove(); document.removeEventListener('keydown', key); };
+    const key = (e) => { if (e.key === 'Escape') close(); };
+    document.addEventListener('keydown', key);
+    wrap.querySelectorAll('[data-x]').forEach((x) => x.addEventListener('click', close));
+    build(wrap.querySelector('[data-body]'));
+  }
+  function pdfDrawer() {
+    drawer('PDF preview', async (box) => {
+      const probs = problems(B.def);
+      if (probs.length) { box.innerHTML = `<p class="es-err">${esc(probs[0])}</p><p class="es-small es-muted">Fix this first to preview the PDF.</p>`; return; }
+      box.innerHTML = '<p class="es-muted">Building the preview…</p>';
+      try {
+        const r = await B.ctx.api('POST', '/api/esign/templates/preview', { definition: tidy(B.def), values: B.preview ? B.preview.getValues() : {} });
+        box.innerHTML = '<p class="es-small es-muted">Uses whatever you typed into the form on the canvas.</p><iframe class="esb-pdf" title="PDF preview"></iframe>';
+        box.querySelector('iframe').src = r.url;
+      } catch (e) { box.innerHTML = `<p class="es-err">${esc(e.message)}</p>`; }
+    });
+  }
+  function versionsDrawer() {
+    drawer('Version history', async (box) => {
+      box.innerHTML = '<p class="es-muted">Loading…</p>';
+      try {
+        const v = await B.ctx.api('GET', `/api/esign/templates/${encodeURIComponent(B.tpl.id)}/versions`);
+        box.innerHTML = `<table class="es-table es-list"><thead><tr><th>Version</th><th>Published</th><th>By</th><th class="es-r">Signed</th></tr></thead><tbody>${(v.versions || []).map((x) => `<tr><td>Version ${esc(x.version)}${x.version === B.tpl.version ? ' <span class="es-pill es-pill-ok">live</span>' : ''}</td><td>${esc(new Date(x.created_at).toLocaleString())}</td><td>${esc(x.created_by || '')}</td><td class="es-r">${esc(x.signed_revisions)}</td></tr>`).join('')}</tbody></table><p class="es-small es-muted">Signed documents always show the version they were signed with.</p>`;
+      } catch (e) { box.innerHTML = `<p class="es-err">${esc(e.message)}</p>`; }
+    });
+  }
+
+  function jsonBox(p) {
+    const box = $q(p, '#esb-modal');
+    box.innerHTML = `<div class="es-card"><h3 class="es-h3">Edit as JSON</h3><p class="es-small es-muted">For copying a form between servers or fine-tuning. Apply replaces what is in the builder; nothing is saved until you press Save.</p>
+      <textarea class="es-input es-mono" rows="16" id="esb-json-text" spellcheck="false">${esc(JSON.stringify(tidy(B.def), null, 2))}</textarea>
+      <p class="es-err" id="esb-json-err"></p><div class="es-row es-row-end"><button type="button" class="es-btn es-btn-ghost" id="esb-json-close">Close</button><button type="button" class="es-btn es-btn-primary" id="esb-json-apply">Apply</button></div></div>`;
+    $q(box, '#esb-json-close').addEventListener('click', () => { box.innerHTML = ''; });
+    $q(box, '#esb-json-apply').addEventListener('click', () => {
+      try {
+        const d = JSON.parse($q(box, '#esb-json-text').value);
+        if (!d || typeof d !== 'object' || !Array.isArray(d.fields || [])) throw new Error('Not a form definition');
+        B.def = Object.assign(blankDef(), d); B.def.summary = B.def.summary || {}; B.def.checks = B.def.checks || []; B.def.sections = B.def.sections || []; B.def.totals = B.def.totals || [];
+        if (!B.def.signer_roles || !B.def.signer_roles.length) B.def.signer_roles = [{ key: 'signer', label: 'Signed by' }];
+        B.sel = { kind: 'form' }; B.preview = null;
+        $q(p, '#esb-name').value = B.def.name || '';
+        box.innerHTML = ''; changed(true); drawPalette();
+      } catch (e) { $q(box, '#esb-json-err').textContent = e.message; }
+    });
   }
 
   window.EsignBuilder = {

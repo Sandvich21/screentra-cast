@@ -1072,3 +1072,69 @@ async fn layout_binding_report_flags_missing_and_unknown_fields() {
     assert!(errors.iter().any(|e| e.contains("turned off")));
     gate::force_for_test(None);
 }
+
+// ── Save vs Publish (template drafts) and signer people ─────────────────────
+
+#[tokio::test]
+async fn template_drafts_save_publish_and_hide_new_forms_until_published() {
+    let repo = test_repo();
+    ensure_templates(&repo).await.unwrap();
+    let mut def = tpl("requisition");
+    def.kind = "tooling".into();
+    def.name = "Tool request".into();
+    // A new form made in the builder starts hidden with an unpublished marker.
+    let r = send(&repo, "POST", "/api/esign/templates", Some(json!({"definition": def, "slug": "tool-request", "unpublished": true})), &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    let id = r.body["id"].as_str().unwrap().to_string();
+    assert_eq!(r.body["archived"], json!(true));
+    assert_eq!(r.body["draft"]["unpublished"], json!(true));
+    assert!(list_templates(&repo, false).await.unwrap().iter().all(|t| t.id != id), "kiosks must not be offered an unpublished form");
+    // Saving a draft leaves the published version alone.
+    let mut d2 = def.clone();
+    d2.description = "Work in progress".into();
+    let s = send(&repo, "PUT", &format!("/api/esign/templates/{id}/draft"), Some(json!({"definition": d2})), &[]).await;
+    assert_eq!(s.status, StatusCode::OK, "{:?}", s.body);
+    assert_eq!(s.body["version"], json!(1));
+    assert_eq!(s.body["draft"]["definition"]["description"], json!("Work in progress"));
+    assert_eq!(s.body["definition"]["description"], json!(def.description));
+    let junk = send(&repo, "PUT", &format!("/api/esign/templates/{id}/draft"), Some(json!({"definition": {"nope": 1}})), &[]).await;
+    assert_eq!(junk.status, StatusCode::BAD_REQUEST, "{:?}", junk.body);
+    // Publish = the normal update; it makes the next version, un-archives, and clears the draft.
+    let p = send(&repo, "PUT", &format!("/api/esign/templates/{id}"), Some(json!({"definition": d2, "archived": false})), &[]).await;
+    assert_eq!(p.status, StatusCode::OK, "{:?}", p.body);
+    assert_eq!(p.body["version"], json!(1), "the first publish of a new form is version 1");
+    assert_eq!(p.body["archived"], json!(false));
+    assert_eq!(p.body["definition"]["description"], json!("Work in progress"));
+    let again = send(&repo, "PUT", &format!("/api/esign/templates/{id}"), Some(json!({"definition": def})), &[]).await;
+    assert_eq!(again.body["version"], json!(2), "later publishes make new versions");
+    assert!(p.body["draft"].is_null());
+    assert!(list_templates(&repo, false).await.unwrap().iter().any(|t| t.id == id));
+    // Discarding edits on a published form keeps the form; discarding a never-published form removes it.
+    send(&repo, "PUT", &format!("/api/esign/templates/{id}/draft"), Some(json!({"definition": def})), &[]).await;
+    let dd = send(&repo, "DELETE", &format!("/api/esign/templates/{id}/draft"), None, &[]).await;
+    assert_eq!(dd.body["form_deleted"], json!(false));
+    assert!(send(&repo, "GET", &format!("/api/esign/templates/{id}"), None, &[]).await.body["draft"].is_null());
+    let mut other = def.clone();
+    other.name = "Never published".into();
+    let n = send(&repo, "POST", "/api/esign/templates", Some(json!({"definition": other, "slug": "never", "unpublished": true})), &[]).await;
+    let nid = n.body["id"].as_str().unwrap().to_string();
+    let gone = send(&repo, "DELETE", &format!("/api/esign/templates/{nid}/draft"), None, &[]).await;
+    assert_eq!(gone.body["form_deleted"], json!(true));
+    assert_eq!(send(&repo, "GET", &format!("/api/esign/templates/{nid}"), None, &[]).await.status, StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn signer_role_can_name_people_as_well_as_groups() {
+    let mut def = tpl("requisition");
+    let mk = |code: &str, groups: &[&str]| SignerRow { id: "s".into(), code: code.into(), name: "N".into(), email: None, pin_hash: None, has_card: false, active: true, failed: 0, locked_until: None, groups: groups.iter().map(|g| g.to_string()).collect() };
+    assert!(mk("E1", &[]).may_sign_def(&def), "no restriction: anyone");
+    def.signer_roles = vec![json!({"key": "signer", "label": "Signature", "groups": ["Leads"], "people": ["E9"]})];
+    assert!(mk("E1", &["leads"]).may_sign_def(&def));
+    assert!(mk("e9", &[]).may_sign_def(&def), "named person, any group");
+    assert!(!mk("E1", &["Crew"]).may_sign_def(&def));
+    def.signer_roles = vec![json!({"key": "signer", "label": "Signature", "people": ["E9"]})];
+    assert!(!mk("E1", &["Crew"]).may_sign_def(&def), "people-only form excludes everyone else");
+    assert!(def.validate().is_ok());
+    def.signer_roles = vec![json!({"key": "signer", "label": "Signature", "people": [""]})];
+    assert!(def.validate().is_err());
+}

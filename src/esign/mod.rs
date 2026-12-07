@@ -82,11 +82,13 @@ pub const LIBRARIES: &[(&str, &str, &str)] = &[
 
 const SCHEMA_SQL: &str = include_str!("../../migrations/postgres/0010_esign.sql");
 const DRAFTS_SQL: &str = include_str!("../../migrations/postgres/0011_esign_drafts.sql");
+const TEMPLATE_DRAFTS_SQL: &str = include_str!("../../migrations/postgres/0012_esign_template_drafts.sql");
 
 pub fn ensure_sqlite_schema(db: &crate::db::Database) -> Result<(), String> {
     db.data_batch(&SCHEMA_SQL.replace("BIGINT", "INTEGER"))?;
     let shared = DRAFTS_SQL.split("-- @postgres-only").next().unwrap_or(DRAFTS_SQL);
     db.data_batch(&shared.replace("BIGINT", "INTEGER"))?;
+    db.data_batch(&TEMPLATE_DRAFTS_SQL.replace("BIGINT", "INTEGER"))?;
     for (table, column) in [("esign_signers", "groups_json"), ("esign_kiosks", "client_id")] {
         let exists = db
             .data_query(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), &[DVal::t(column)])?
@@ -104,6 +106,7 @@ pub fn ensure_sqlite_schema(db: &crate::db::Database) -> Result<(), String> {
 
 pub const POSTGRES_MIGRATION: &str = SCHEMA_SQL;
 pub const POSTGRES_MIGRATION_DRAFTS: &str = DRAFTS_SQL;
+pub const POSTGRES_MIGRATION_TEMPLATE_DRAFTS: &str = TEMPLATE_DRAFTS_SQL;
 
 // ── Small helpers ───────────────────────────────────────────────────────────
 
@@ -308,6 +311,16 @@ impl SignerRow {
     /// May this person sign a form whose signer role is limited to `groups`?
     pub fn may_sign(&self, groups: &[String]) -> bool {
         groups.is_empty() || self.groups.iter().any(|g| groups.iter().any(|w| w.eq_ignore_ascii_case(g)))
+    }
+}
+
+impl SignerRow {
+    /// May this person sign this form? The form can name groups and/or people (by code); empty means anyone active.
+    pub fn may_sign_def(&self, def: &Definition) -> bool {
+        let people = def.signer_people();
+        let groups = def.signer_groups();
+        if groups.is_empty() && people.is_empty() { return true; }
+        people.iter().any(|c| c.eq_ignore_ascii_case(&self.code)) || self.may_sign(&groups) && !groups.is_empty()
     }
 }
 
@@ -605,7 +618,7 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
             (id.to_string(), cur + 1, t, ver, def, Some((cur, prev[1].s())), Some(r[3].s()))
         }
     };
-    if p.unsigned.is_none() && !signer.may_sign(&def.signer_groups()) {
+    if p.unsigned.is_none() && !signer.may_sign_def(&def) {
         return Err(deny(StatusCode::FORBIDDEN, "You are not on the list of people who sign this form"));
     }
     let reason = match existing {
@@ -791,6 +804,7 @@ where
         .route("/api/esign/templates", get(templates_handler).post(create_template_handler))
         .route("/api/esign/templates/preview", post(builder::preview_handler).layer(DefaultBodyLimit::max(MAX_SIGN_BODY)))
         .route("/api/esign/templates/{id}", get(template_handler).put(update_template_handler))
+        .route("/api/esign/templates/{id}/draft", axum::routing::put(put_template_draft_handler).delete(delete_template_draft_handler))
         .route("/api/esign/templates/{id}/duplicate", post(builder::duplicate_handler))
         .route("/api/esign/templates/{id}/versions", get(builder::versions_handler))
         .route("/api/esign/templates/{id}/layout", post(layout::starter_layout_handler))
@@ -857,19 +871,35 @@ async fn status_handler(State(repo): State<ClientRepository>) -> Result<Json<Val
     })))
 }
 
+/// Admin view of a template: adds when it was last edited and any unpublished edits.
+async fn admin_template_json(repo: &ClientRepository, t: &TemplateRow) -> Result<Value, OpError> {
+    let mut v = template_json(t);
+    let meta = q(repo, "SELECT t.updated_at, d.definition_json, d.unpublished, d.updated_at, d.updated_by FROM esign_templates t LEFT JOIN esign_template_drafts d ON d.template_id = t.id WHERE t.id = ?1", &[DVal::t(&t.id)]).await?;
+    if let Some(r) = meta.first() {
+        v["updated_at"] = json!(r[0].s());
+        v["draft"] = match r[1].text() {
+            Some(body) => json!({"definition": serde_json::from_str::<Value>(&body).unwrap_or(Value::Null), "unpublished": r[2].int().unwrap_or(0) == 1, "updated_at": r[3].text(), "updated_by": r[4].text()}),
+            None => Value::Null,
+        };
+    }
+    Ok(v)
+}
+
 async fn templates_handler(State(repo): State<ClientRepository>) -> Result<Json<Value>, OpError> {
     let list = list_templates(&repo, true).await?;
-    Ok(Json(json!({"templates": list.iter().map(template_json).collect::<Vec<_>>(), "field_types": template::FIELD_TYPES, "functions": expr::FUNCTIONS})))
+    let mut out = Vec::new();
+    for t in &list { out.push(admin_template_json(&repo, t).await?); }
+    Ok(Json(json!({"templates": out, "field_types": template::FIELD_TYPES, "functions": expr::FUNCTIONS})))
 }
 
 async fn template_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
     ensure_templates(&repo).await?;
     let t = load_template(&repo, &id).await?.ok_or_else(|| OpError::NotFound("Form not found".into()))?;
-    Ok(Json(template_json(&t)))
+    Ok(Json(admin_template_json(&repo, &t).await?))
 }
 
 #[derive(Debug, Deserialize)]
-struct TemplatePayload { definition: Definition, #[serde(default)] slug: Option<String>, #[serde(default)] archived: Option<bool> }
+struct TemplatePayload { definition: Definition, #[serde(default)] slug: Option<String>, #[serde(default)] archived: Option<bool>, #[serde(default)] unpublished: Option<bool> }
 
 async fn create_template_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Json(p): Json<TemplatePayload>) -> Result<Json<Value>, OpError> {
     p.definition.validate().map_err(OpError::Invalid)?;
@@ -884,9 +914,17 @@ async fn create_template_handler(State(repo): State<ClientRepository>, Extension
     tx(&repo, &[
         st("INSERT INTO esign_templates (id, slug, kind, name, version, definition_json, builtin, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, 1, ?5, 0, ?6, ?6)", vec![DVal::t(&id), DVal::t(&slug), DVal::t(&p.definition.kind), DVal::t(&p.definition.name), DVal::t(&body), DVal::t(&ts)]),
         st("INSERT INTO esign_template_versions (template_id, version, definition_json, created_at, created_by) VALUES (?1, 1, ?2, ?3, ?4)", vec![DVal::t(&id), DVal::t(&body), DVal::t(&ts), DVal::t(&principal.username)]),
-        audit_stmt(&principal.username, "template_created", None, None, None, None, &json!({"template": slug})),
+        audit_stmt(&principal.username, "template_created", None, None, None, None, &json!({"template": slug, "unpublished": p.unpublished})),
     ]).await.map_err(|e| tx_err(e, "Form"))?;
-    Ok(Json(template_json(&load_template(&repo, &id).await?.ok_or_else(|| OpError::Internal("template vanished".into()))?)))
+    if p.unpublished == Some(true) {
+        // A new form stays hidden (archived, with a draft marker) until the builder publishes it.
+        tx(&repo, &[
+            st("UPDATE esign_templates SET archived_at = ?1 WHERE id = ?2", vec![DVal::t(&ts), DVal::t(&id)]),
+            st("INSERT INTO esign_template_drafts (template_id, definition_json, unpublished, updated_at, updated_by) VALUES (?1, ?2, 1, ?3, ?4) ON CONFLICT (template_id) DO UPDATE SET definition_json = excluded.definition_json, unpublished = 1, updated_at = excluded.updated_at", vec![DVal::t(&id), DVal::t(&body), DVal::t(&ts), DVal::t(&principal.username)]),
+        ]).await.map_err(|e| tx_err(e, "Form"))?;
+    }
+    let created = load_template(&repo, &id).await?.ok_or_else(|| OpError::Internal("template vanished".into()))?;
+    Ok(Json(admin_template_json(&repo, &created).await?))
 }
 
 async fn update_template_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(p): Json<TemplatePayload>) -> Result<Json<Value>, OpError> {
@@ -896,7 +934,12 @@ async fn update_template_handler(State(repo): State<ClientRepository>, Extension
     let ts = now();
     let mut stmts = Vec::new();
     let mut version = t.version;
-    if p.definition != t.def {
+    // A form that was never published has no real version yet: publishing writes version 1 in place and un-hides it.
+    let never_published = q(&repo, "SELECT unpublished FROM esign_template_drafts WHERE template_id = ?1", &[DVal::t(&t.id)]).await?.first().and_then(|r| r[0].int()).unwrap_or(0) == 1;
+    if never_published {
+        stmts.push(st("UPDATE esign_templates SET definition_json = ?1, name = ?2, kind = ?3, updated_at = ?4, archived_at = NULL WHERE id = ?5", vec![DVal::t(&body), DVal::t(&p.definition.name), DVal::t(&p.definition.kind), DVal::t(&ts), DVal::t(&t.id)]));
+        stmts.push(st("UPDATE esign_template_versions SET definition_json = ?1 WHERE template_id = ?2 AND version = 1", vec![DVal::t(&body), DVal::t(&t.id)]));
+    } else if p.definition != t.def {
         version += 1;
         stmts.push(st_expect("UPDATE esign_templates SET version = ?1, definition_json = ?2, name = ?3, kind = ?4, updated_at = ?5 WHERE id = ?6 AND version = ?7", vec![DVal::i(version), DVal::t(&body), DVal::t(&p.definition.name), DVal::t(&p.definition.kind), DVal::t(&ts), DVal::t(&t.id), DVal::i(t.version)]));
         stmts.push(st("INSERT INTO esign_template_versions (template_id, version, definition_json, created_at, created_by) VALUES (?1, ?2, ?3, ?4, ?5)", vec![DVal::t(&t.id), DVal::i(version), DVal::t(&body), DVal::t(&ts), DVal::t(&principal.username)]));
@@ -904,9 +947,46 @@ async fn update_template_handler(State(repo): State<ClientRepository>, Extension
     if let Some(a) = p.archived {
         stmts.push(st("UPDATE esign_templates SET archived_at = ?1 WHERE id = ?2", vec![if a { DVal::t(&ts) } else { DVal::Text(None) }, DVal::t(&t.id)]));
     }
+    // Publishing (or archiving) replaces any unpublished edits.
+    stmts.push(st("DELETE FROM esign_template_drafts WHERE template_id = ?1", vec![DVal::t(&t.id)]));
     stmts.push(audit_stmt(&principal.username, "template_updated", None, None, None, None, &json!({"template": t.slug, "version": version, "archived": p.archived})));
     tx(&repo, &stmts).await.map_err(|e| tx_err(e, "Form"))?;
-    Ok(Json(template_json(&load_template(&repo, &t.id).await?.ok_or_else(|| OpError::Internal("template vanished".into()))?)))
+    let updated = load_template(&repo, &t.id).await?.ok_or_else(|| OpError::Internal("template vanished".into()))?;
+    Ok(Json(admin_template_json(&repo, &updated).await?))
+}
+
+#[derive(Debug, Deserialize)]
+struct TemplateDraftPayload { definition: Value }
+
+/// Save unpublished edits. Only the shape is checked here; Publish runs the full validation.
+async fn put_template_draft_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(p): Json<TemplateDraftPayload>) -> Result<Json<Value>, OpError> {
+    let t = load_template(&repo, &id).await?.ok_or_else(|| OpError::NotFound("Form not found".into()))?;
+    let def: Definition = serde_json::from_value(p.definition).map_err(|e| OpError::Invalid(format!("Not a form definition: {e}")))?;
+    let body = serde_json::to_string(&def).map_err(|e| OpError::Internal(e.to_string()))?;
+    if body.len() > 400_000 { return Err(OpError::Invalid("The form is too large".into())); }
+    let ts = now();
+    tx(&repo, &[
+        st("INSERT INTO esign_template_drafts (template_id, definition_json, unpublished, updated_at, updated_by) VALUES (?1, ?2, 0, ?3, ?4) ON CONFLICT (template_id) DO UPDATE SET definition_json = excluded.definition_json, updated_at = excluded.updated_at, updated_by = excluded.updated_by", vec![DVal::t(&t.id), DVal::t(&body), DVal::t(&ts), DVal::t(&principal.username)]),
+        audit_stmt(&principal.username, "template_draft_saved", None, None, None, None, &json!({"template": t.slug})),
+    ]).await.map_err(|e| tx_err(e, "Form"))?;
+    Ok(Json(admin_template_json(&repo, &t).await?))
+}
+
+/// Throw away unpublished edits (a never-published new form is deleted with them).
+async fn delete_template_draft_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
+    let t = load_template(&repo, &id).await?.ok_or_else(|| OpError::NotFound("Form not found".into()))?;
+    let meta = q(&repo, "SELECT unpublished FROM esign_template_drafts WHERE template_id = ?1", &[DVal::t(&t.id)]).await?;
+    let brand_new = meta.first().and_then(|r| r[0].int()).unwrap_or(0) == 1;
+    let used = q(&repo, "SELECT COUNT(*) FROM esign_documents WHERE template_id = ?1", &[DVal::t(&t.id)]).await?;
+    let has_docs = used.first().and_then(|r| r[0].int()).unwrap_or(0) > 0;
+    let mut stmts = vec![st("DELETE FROM esign_template_drafts WHERE template_id = ?1", vec![DVal::t(&t.id)])];
+    if brand_new && !has_docs && !t.builtin {
+        stmts.push(st("DELETE FROM esign_template_versions WHERE template_id = ?1", vec![DVal::t(&t.id)]));
+        stmts.push(st("DELETE FROM esign_templates WHERE id = ?1", vec![DVal::t(&t.id)]));
+    }
+    stmts.push(audit_stmt(&principal.username, "template_draft_discarded", None, None, None, None, &json!({"template": t.slug, "deleted_form": brand_new})));
+    tx(&repo, &stmts).await.map_err(|e| tx_err(e, "Form"))?;
+    Ok(Json(json!({"discarded": true, "form_deleted": brand_new && !has_docs && !t.builtin})))
 }
 
 async fn signers_handler(State(repo): State<ClientRepository>) -> Result<Json<Value>, OpError> {
