@@ -192,7 +192,7 @@
       formScreen({ kind: 'countersign', title: doc.title, docId: doc.id, role: v.sign_as, signAsLabel: v.sign_as_label, full: def, signerName: opts.signerName,
         def: F.forRole(def, v.sign_as), values: { fields: Object.fromEntries(keys.fields.map((k) => [k, (v.data.fields || {})[k]])), sections: {} },
         banner: `<b>${esc((doc.signer || {}).name || 'Someone')}</b> filled in and signed this form. Check it, fill in your part, then sign as <b>${esc(v.sign_as_label)}</b>.`,
-        readonlyHtml: `${stepsHtml(v.roles)}<div data-ro></div>`, readonlyDef: Object.assign({}, def, { description: '' }), readonlyValues: v.data });
+        readonlyHtml: `${stepsHtml(v.roles)}<div data-ro></div>`, readonlyDef: Object.assign({}, def, { description: '', fields: (def.fields || []).filter((f) => !keys.fields.includes(f.key)), sections: (def.sections || []).filter((x) => !keys.sections.includes(x.key)) }), readonlyValues: v.data });
       return;
     }
     $('ep-viewbody').innerHTML = `<h1 class="es-h1">${esc(doc.title)}</h1>
@@ -268,6 +268,7 @@
     if (S.cfg.signed_in && !err) return home();
     signinScreen(err || '');
   }
+  window.addEventListener('hashchange', () => { if (/[#&]link=/.test(location.hash)) location.reload(); });
   boot();
   window.EsignPortal = { state: S };
 })();
