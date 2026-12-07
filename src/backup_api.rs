@@ -87,7 +87,18 @@ fn postgres_tool_environment_from_key_value(
     Ok(environment)
 }
 
-fn postgres_tool_environment_from_url(
+pub(crate) fn postgres_tool_environment_from_url(
+    database_url: &str,
+) -> Result<Vec<(String, String)>, String> {
+    // TLS settings (sslmode, sslrootcert, sslcert, sslkey; connection string or server.env) go to pg_dump/psql as
+    // PGSSLMODE/PGSSLROOTCERT/PGSSLCERT/PGSSLKEY so backups and restores use the same protection as the server.
+    let (stripped, tls) = crate::db_tls::split_connection_string(database_url)?;
+    let mut environment = postgres_tool_environment_without_tls(&stripped)?;
+    environment.extend(tls.tool_environment());
+    Ok(environment)
+}
+
+fn postgres_tool_environment_without_tls(
     database_url: &str,
 ) -> Result<Vec<(String, String)>, String> {
     let trimmed = database_url.trim();

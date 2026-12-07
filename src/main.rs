@@ -8,6 +8,7 @@ mod auth;
 mod backup_api;
 mod backup_crypto;
 mod records;
+mod db_tls;
 mod destinations;
 mod display;
 mod esign;

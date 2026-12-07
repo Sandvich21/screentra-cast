@@ -46,6 +46,9 @@ jobs:
       - name: Server tests against a throwaway PostgreSQL
         run: tools/test-postgres.sh cargo test --locked --bin screentra-cast
 
+      - name: PostgreSQL TLS tests (TLS cluster with a throwaway CA; verify-full, verify-ca, client certificate, bad CA)
+        run: TEST_PG_TLS=1 TEST_PG_TLS_REQUIRED=1 TEST_PG_PORT=55433 tools/test-postgres.sh cargo test --locked --bin screentra-cast db_tls
+
       - name: Allow unprivileged user namespaces (the add-on host sandbox tests use them)
         # Ubuntu 24.04 runners restrict them through AppArmor; the sandbox tests need them to exercise the real thing.
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true

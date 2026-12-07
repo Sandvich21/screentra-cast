@@ -22,7 +22,7 @@ use crate::schedule::ScheduleEntry;
 use crate::models::{AddLayoutSetEntry, Backup, DisplayAssignment, DisplayState, Layout, LayoutFolder, LayoutRevision, LayoutSetEntry, LayoutSetSummary, LayoutSetWithItems, NewsFeed, ScheduleRun, AuditEvent, TemplateMeta, UpdateLayoutSetEntry, Widget, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType};
 use crate::records::{ClientAdminUser, ClientDisplayRecord, ClientDisplayRegistration, ClientRegistration};
 use tokio_postgres::types::ToSql;
-use tokio_postgres::{Client, NoTls};
+use tokio_postgres::Client;
 use uuid::Uuid;
 
 const MAX_TABLE_ROWS: u32 = 10_000;
@@ -100,12 +100,44 @@ fn remote_tcp_hosts(config: &tokio_postgres::Config) -> Vec<String> {
         .collect()
 }
 
+/// Startup warning for a non-local PostgreSQL host whose traffic is not encrypted or whose certificate is not checked.
+fn remote_connection_warning(remote: &[String], settings: &crate::db_tls::TlsSettings) -> Option<String> {
+    use crate::db_tls::SslMode;
+    if remote.is_empty() {
+        return None;
+    }
+    let hosts = remote.join(", ");
+    match settings.mode() {
+        SslMode::Disable => Some(format!(
+            "PostgreSQL host {hosts} is not local and the connection is not encrypted; set sslmode=verify-full with \
+             sslrootcert (SIGNAGE_DATABASE_SSLMODE / SIGNAGE_DATABASE_SSLROOTCERT), use a Unix socket or localhost, \
+             or tunnel the connection"
+        )),
+        SslMode::Prefer if settings.root_cert.is_none() => Some(format!(
+            "PostgreSQL host {hosts}: sslmode=prefer may fall back to plain text and does not check the server \
+             certificate; use sslmode=verify-full with sslrootcert"
+        )),
+        SslMode::Require if settings.root_cert.is_none() => Some(format!(
+            "PostgreSQL host {hosts}: sslmode=require encrypts but does not check the server certificate; use \
+             sslmode=verify-full with sslrootcert"
+        )),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn remote_connection_warning_for_tests(remote: &[String], settings: &crate::db_tls::TlsSettings) -> Option<String> {
+    remote_connection_warning(remote, settings)
+}
+
 fn persisted_layout_id(layout_id: &str) -> Option<&str> {
     (!layout_id.trim().is_empty()).then_some(layout_id)
 }
 
 async fn connect_url(url: &str) -> Result<Client, String> {
-    let (client, connection) = tokio_postgres::connect(url, NoTls)
+    let (config, connector, _) = crate::db_tls::config_and_connector(url)?;
+    let (client, connection) = config
+        .connect(connector)
         .await
         .map_err(|error| format!("PostgreSQL connection failed: {error}"))?;
     tokio::spawn(async move {
@@ -132,22 +164,19 @@ fn pool_size_from(value: Option<String>) -> usize {
         .unwrap_or(DEFAULT_POOL_SIZE)
 }
 
-fn build_pool(url: &str) -> Result<deadpool_postgres::Pool, String> {
+pub(crate) fn build_pool(url: &str) -> Result<deadpool_postgres::Pool, String> {
     use deadpool_postgres::{ManagerConfig, RecyclingMethod, Runtime, Timeouts};
-    let config: tokio_postgres::Config = url
-        .parse()
-        .map_err(|error| format!("invalid PostgreSQL connection string: {error}"))?;
+    let (config, connector, settings) = crate::db_tls::config_and_connector(url)?;
     let remote = remote_tcp_hosts(&config);
-    if !remote.is_empty() {
-        log::warn!(
-            "PostgreSQL host {} is not local and the connection is not encrypted (this build has no PostgreSQL TLS); \
-             use a Unix socket or localhost, or tunnel the connection",
-            remote.join(", ")
-        );
+    if let Some(warning) = remote_connection_warning(&remote, &settings) {
+        log::warn!("{warning}");
+    }
+    if connector.uses_tls() {
+        log::info!("PostgreSQL connections use TLS (sslmode={})", settings.mode().as_str());
     }
     let manager = deadpool_postgres::Manager::from_config(
         config,
-        NoTls,
+        connector,
         ManagerConfig { recycling_method: RecyclingMethod::Fast },
     );
     deadpool_postgres::Pool::builder(manager)
