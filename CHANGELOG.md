@@ -2,6 +2,40 @@
 
 ## [Unreleased]
 
+## [v0.1.17] — unreleased (draft, branch `release/0.1.17`)
+
+Cleanup release. Notes (draft): [`docs/release-notes/2026-12-07-0.1.17.md`](docs/release-notes/2026-12-07-0.1.17.md).
+
+### Fixed
+
+- **First-party add-ons replace stale installed copies.** Weather, traffic and camera are version `0.1.17` with `max_server_version` `0.1.18`. Seeding skips an installed copy whose version is the same or newer, so a server that already had them installed with an old compatibility window (for example `max_server_version` below 0.1.14) kept the copy it couldn't load. The version bump makes the seed replace them. A test covers the upgrade path, and another checks that bundled first-party versions are never older than the server.
+- **ISO installer:** the completion gate and `grub-install --bootloader-id` used the EFI directory `Screentra Cast` unquoted, so bash split it at the space. The gate always failed on a real install, and grub got a stray `Cast` argument.
+- **Nightly bundle manifest** now records `git_commit` and `build_time` (the workflow passes `SIGNAGE_GIT_COMMIT`/`SIGNAGE_BUILD_TIME` to `--build-update-bundle` and checks them).
+- No compiler warnings left in the server's bin and test builds.
+
+### Security
+
+- **Escalating e-sign PIN lockout.** Five wrong PINs still lock for 5 minutes. Each further lockout within 24 hours doubles that (10, 20, 40 minutes, ... capped at 24 hours) until an admin unlocks or resets the PIN. The count comes from the audit log, so there is no migration.
+- **Optional backup encryption.** With `SCREENTRA_BACKUP_ENCRYPTION_KEY_FILE` set, server backups are written as `*.tar.gz.enc` (chunked AES-256-GCM). Restore and upload decrypt transparently with the same key. Runbook: `docs/runbooks/backup-encryption.md`.
+
+### Changed
+
+- **Sealed e-sign PDFs are stored as files** (`<data>/esign/pdfs/<sha256>.pdf`, mode 0600) instead of base64 in `esign_revisions`. Migration 0016 adds `pdf_path` and makes `pdf_b64` nullable. Existing revisions keep their database copy and stay readable and verifiable, and nothing is rewritten. Backups already include the data directory.
+- PDF rendering, hashing and sealing run off the async workers (`block_in_place`), so a large form no longer stalls other requests on that worker.
+- **Static files:** text assets are gzipped when the client asks for it, and every static response carries `Cache-Control: no-cache`, so browsers revalidate (304) instead of running stale UI code after an update. `/install/` (installers and signatures) is always served byte for byte.
+- `postgres.rs`: 45 panicking `row.get` reads that already sat in an error-returning context now use `try_get`.
+- Removed the duplicate 10 MB `static/install/ripley-signage-server-bundle.tar.gz` (identical to `screentra-cast-installers.tar.gz`) and a stale, unreferenced kiosk unit. `docs/maintenance/duplicate-files.md` lists what stays on purpose.
+
+### CI and tests
+
+- `iso/tests` now gate CI. Nine contract tests for player-installer features that are not implemented yet (passwd-based home lookup, runtime path guard, offline mode) are skipped with their reasons (`iso/README.md`).
+- New tests: add-on seed upgrade path, lockout schedule and reset, PDF file storage and the legacy fallback, the backup encryption format (tamper, truncation, reorder, wrong key) and an HTTP encrypted backup round trip, and static compression and byte-exact installer serving.
+
+### Not in this release
+
+- PostgreSQL TLS: plan in `docs/plans/postgres-tls.md`.
+- The committed `static/install/player-client.sh` keeps its last signed stamp; re-stamping needs the client-update signing key (`docs/runbooks/ci-and-signing-keys.md`). The release workflow stamps and signs what ships.
+
 ## [v0.1.16] — 2026-12-07
 
 Patch release. Supersedes `v0.1.14` and `v0.1.15`, whose GitHub release builds failed and have no files. Same product as 0.1.14, plus the 0.1.15 compatibility and test fixes, and a `serde_json` 1.0.157 bump (RUSTSEC-2026-0649, RUSTSEC-2026-0650) in the add-on host and the weather and traffic providers. Notes: [`docs/release-notes/2026-12-07-0.1.16.md`](docs/release-notes/2026-12-07-0.1.16.md).
