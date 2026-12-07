@@ -1458,6 +1458,21 @@ fn validate_update_archive(src: &Path) -> Result<(), String> {
         .map_err(|error| format!("unsafe archive: {error}"))
 }
 
+/// Refuse a bundle whose release is older than `installed`. The bundle's exact `release_tag` is used
+/// when present (it is covered by the manifest signature), otherwise its Cargo `version`.
+fn check_not_downgrade(release_tag: &str, version: &str, installed: &SemVer, allow_downgrade: bool) -> Result<(), String> {
+    let offered = if release_tag.trim().is_empty() { version } else { release_tag };
+    let Some(offered_version) = SemVer::parse(offered) else {
+        return Err(format!("update bundle has an unreadable version {offered:?}; refusing it"));
+    };
+    if offered_version < *installed && !allow_downgrade {
+        return Err(format!(
+            "update bundle {offered} is older than the installed release; refusing the downgrade (set SIGNAGE_ALLOW_UPDATE_DOWNGRADE=1 to allow it, or use Rollback)"
+        ));
+    }
+    Ok(())
+}
+
 /// Apply an update bundle to this instance. The flow:
 ///   1. Extract to a staging dir
 ///   2. Verify manifest.json is present and valid
@@ -1526,6 +1541,17 @@ pub fn import_update_bundle(src: &Path, force_skip_rollback: bool) -> Result<Upd
     ) {
         let _ = fs::remove_dir_all(&stage);
         return Err(format!("update bundle signature rejected: {e}"));
+    }
+
+    // A signed but older release must not be installed by accident (or by someone replaying an old
+    // signed bundle): refuse anything older than what is running unless explicitly allowed.
+    let allow_downgrade = matches!(
+        std::env::var("SIGNAGE_ALLOW_UPDATE_DOWNGRADE").ok().as_deref(),
+        Some("1") | Some("true") | Some("yes")
+    );
+    if let Err(e) = check_not_downgrade(&manifest.release_tag, &manifest.version, &installed_release(), allow_downgrade) {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(e);
     }
 
     let actual_static_sha256 = sha256_of_directory(&extracted.join("static"))?;
@@ -2711,6 +2737,17 @@ mod update_swap_tests {
         clear_last_update_failed(&install_str);
         assert!(read_last_update_failed(&install_str).is_none());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_bundles_older_than_the_installed_release_are_refused() {
+        let installed = SemVer::parse("v0.1.13").unwrap();
+        assert!(check_not_downgrade("v0.1.13-rc.4", "0.1.13", &installed, false).is_err());
+        assert!(check_not_downgrade("v0.1.13-rc.4", "0.1.13", &installed, true).is_ok());
+        assert!(check_not_downgrade("v0.1.13", "0.1.13", &installed, false).is_ok(), "re-installing the same release is allowed");
+        assert!(check_not_downgrade("v0.1.14-rc.1", "0.1.14", &installed, false).is_ok());
+        assert!(check_not_downgrade("", "0.1.12", &installed, false).is_err(), "falls back to the Cargo version");
+        assert!(check_not_downgrade("", "garbage", &installed, true).is_err());
     }
 
     #[test]
