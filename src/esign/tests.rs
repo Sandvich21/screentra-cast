@@ -1208,3 +1208,58 @@ async fn cpu_heavy_work_runs_off_the_async_worker_on_the_server_runtime() {
 async fn cpu_heavy_work_runs_inline_on_a_current_thread_runtime() {
     assert_eq!(super::render::off_async(|| 41 + 1), 42);
 }
+
+#[tokio::test]
+async fn sealed_pdfs_are_files_and_pre_017_database_copies_stay_readable() {
+    use base64::Engine;
+    let repo = test_repo().await;
+    let (key, token) = setup(&repo).await;
+    let ts = template_id(&repo, &key, "timesheet").await;
+    let h = [("x-esign-kiosk", key.as_str()), ("x-esign-session", token.as_str()), ("user-agent", "KioskTest/1.0")];
+    let mut values = timesheet_values();
+    values["fields"]["total_hours"] = json!(51);
+    let ok = send(&repo, "POST", "/api/esign/kiosk/documents", Some(json!({"template_id": ts, "values": values, "signature": drawn(), "consent": true})), &h).await;
+    assert_eq!(ok.status, StatusCode::OK, "{:?}", ok.body);
+    let doc = ok.body["document_id"].as_str().unwrap().to_string();
+
+    // New revisions: the PDF is a <sha>.pdf file and the row holds only its name.
+    let row = q(&repo, "SELECT pdf_path, pdf_b64, pdf_sha256 FROM esign_revisions WHERE document_id = ?1 AND revision = 1", &[DVal::t(&doc)]).await.unwrap();
+    let (name, b64, sha) = (row[0][0].text().expect("pdf_path set"), row[0][1].text(), row[0][2].s());
+    assert_eq!(name, format!("{sha}.pdf"));
+    assert!(b64.is_none(), "no database copy for new revisions");
+    let file = super::pdfstore::pdf_dir().join(&name);
+    let on_disk = std::fs::read(&file).expect("PDF file written");
+    assert_eq!(seal::sha256_hex(&on_disk), sha);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+    let pdf = send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/pdf"), None, &[]).await;
+    assert_eq!(pdf.status, StatusCode::OK);
+    assert_eq!(pdf.bytes, on_disk);
+    assert_eq!(send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/verify"), None, &[]).await.body["valid"], json!(true));
+
+    // A row as written before 0.1.17 (pdf_b64, no pdf_path) still downloads and verifies.
+    x(&repo, "UPDATE esign_revisions SET pdf_b64 = ?1, pdf_path = NULL WHERE document_id = ?2 AND revision = 1",
+      &[DVal::t(base64::engine::general_purpose::STANDARD.encode(&on_disk)), DVal::t(&doc)]).await.unwrap();
+    std::fs::remove_file(&file).unwrap();
+    let legacy = send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/pdf"), None, &[]).await;
+    assert_eq!(legacy.status, StatusCode::OK);
+    assert_eq!(legacy.bytes, on_disk);
+    assert_eq!(send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/verify"), None, &[]).await.body["valid"], json!(true));
+
+    // A missing file shows up as a failed file check, not a crash.
+    x(&repo, "UPDATE esign_revisions SET pdf_b64 = NULL, pdf_path = ?1 WHERE document_id = ?2 AND revision = 1", &[DVal::t(&name), DVal::t(&doc)]).await.unwrap();
+    let missing = send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/verify"), None, &[]).await;
+    assert_eq!(missing.body["valid"], json!(false));
+    assert_eq!(missing.body["checks"]["file_hash"], json!(false));
+    assert_eq!(send(&repo, "GET", &format!("/api/esign/documents/{doc}/revisions/1/pdf"), None, &[]).await.status, StatusCode::INTERNAL_SERVER_ERROR);
+}
+
+#[test]
+fn pdf_store_rejects_bad_names() {
+    assert!(super::pdfstore::store("../etc/passwd", b"x").is_err());
+    assert!(super::pdfstore::load(Some("../../etc/passwd".into()), None).is_err());
+    assert!(super::pdfstore::load(Some(format!("{}.pdf", "A".repeat(64))), None).is_err());
+}

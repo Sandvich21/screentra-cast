@@ -30,6 +30,7 @@ pub mod portal;
 pub mod gate;
 pub mod layout;
 mod pdf;
+pub mod pdfstore;
 mod render;
 pub mod seal;
 pub mod template;
@@ -824,11 +825,14 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         roles: content.get("roles").and_then(Value::as_array).map(|roles| roles.iter().map(render::RoleBlock::from_state).collect()).unwrap_or_default(),
         signer_external: signer.external,
     });
-    let (pdf_sha, sig, pdf_b64) = render::off_async(|| {
+    let (pdf_sha, sig, pdf_path) = render::off_async(|| {
         let pdf_sha = seal::sha256_hex(&pdf_bytes);
         let sig = key.sign(&seal::seal_message(&doc_id, revision, &content_sha, &pdf_sha));
-        (pdf_sha, sig, base64::engine::general_purpose::STANDARD.encode(&pdf_bytes))
+        // The file is written before the row; a failed insert leaves a harmless content-addressed file.
+        let path = pdfstore::store(&pdf_sha, &pdf_bytes);
+        (pdf_sha, sig, path)
     });
+    let pdf_path = pdf_path.map_err(|e| OpError::Internal(format!("store sealed PDF: {e}")).into_response())?;
     let (period, amount) = summary_values(&def, &computed.data);
     let doc_status = if next_role.is_some() { "in_progress" } else { "signed" };
     let mut stmts = Vec::new();
@@ -849,8 +853,8 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         ));
     }
     stmts.push(st(
-        "INSERT INTO esign_revisions (document_id, revision, template_version, content_json, content_sha256, pdf_sha256, pdf_b64, seal_alg, seal_key, seal_sig, signer_id, signed_at, client_ip, user_agent, origin, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
-        vec![DVal::t(&doc_id), DVal::i(revision), DVal::i(tpl_version), DVal::t(&content_json), DVal::t(&content_sha), DVal::t(&pdf_sha), DVal::t(&pdf_b64), DVal::t(seal::SEAL_ALG), DVal::t(&key.fingerprint), DVal::t(&sig), DVal::t(&signer.id), DVal::t(&signed_at_s), DVal::t(ctx.ip), DVal::t(ctx.user_agent), DVal::t(ctx.origin), DVal::ot(reason.as_deref())],
+        "INSERT INTO esign_revisions (document_id, revision, template_version, content_json, content_sha256, pdf_sha256, pdf_path, seal_alg, seal_key, seal_sig, signer_id, signed_at, client_ip, user_agent, origin, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
+        vec![DVal::t(&doc_id), DVal::i(revision), DVal::i(tpl_version), DVal::t(&content_json), DVal::t(&content_sha), DVal::t(&pdf_sha), DVal::t(&pdf_path), DVal::t(seal::SEAL_ALG), DVal::t(&key.fingerprint), DVal::t(&sig), DVal::t(&signer.id), DVal::t(&signed_at_s), DVal::t(ctx.ip), DVal::t(ctx.user_agent), DVal::t(ctx.origin), DVal::ot(reason.as_deref())],
     ));
     if let Some(d) = &draft {
         stmts.push(st_expect(
@@ -905,11 +909,12 @@ fn action_label(a: &str) -> &str {
 
 /// Check stored hashes, the server signature and the canonical content.
 async fn verify_revision(repo: &ClientRepository, doc: &str, rev: i64, pdf_override: Option<&[u8]>) -> Result<Value, OpError> {
-    let rows = q(repo, "SELECT content_json, content_sha256, pdf_sha256, pdf_b64, seal_key, seal_sig, signed_at, signer_id FROM esign_revisions WHERE document_id = ?1 AND revision = ?2", &[DVal::t(doc), DVal::i(rev)]).await?;
+    let rows = q(repo, "SELECT content_json, content_sha256, pdf_sha256, pdf_b64, seal_key, seal_sig, signed_at, signer_id, pdf_path FROM esign_revisions WHERE document_id = ?1 AND revision = ?2", &[DVal::t(doc), DVal::i(rev)]).await?;
     let r = rows.first().ok_or_else(|| OpError::NotFound("Revision not found".into()))?;
     let pdf_sha = render::off_async(|| match pdf_override {
         Some(pdf) => seal::sha256_hex(pdf),
-        None => seal::sha256_hex(&base64::engine::general_purpose::STANDARD.decode(r[3].s()).unwrap_or_default()),
+        // A missing or unreadable file hashes as empty, so the file check fails instead of erroring.
+        None => seal::sha256_hex(&pdfstore::load(r[8].text(), r[3].text()).unwrap_or_else(|e| { log::warn!("esign verify: {e}"); Vec::new() })),
     });
     let content_ok = seal::sha256_hex(r[0].s().as_bytes()) == r[1].s();
     let file_ok = pdf_sha == r[2].s();
@@ -1473,9 +1478,9 @@ fn safe_filename(s: &str) -> String {
 }
 
 async fn pdf_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path((id, rev)): Path<(String, i64)>) -> Result<Response, OpError> {
-    let rows = q(&repo, "SELECT r.pdf_b64, d.title FROM esign_revisions r JOIN esign_documents d ON d.id = r.document_id WHERE r.document_id = ?1 AND r.revision = ?2", &[DVal::t(&id), DVal::i(rev)]).await?;
+    let rows = q(&repo, "SELECT r.pdf_b64, d.title, r.pdf_path FROM esign_revisions r JOIN esign_documents d ON d.id = r.document_id WHERE r.document_id = ?1 AND r.revision = ?2", &[DVal::t(&id), DVal::i(rev)]).await?;
     let r = rows.first().ok_or_else(|| OpError::NotFound("Revision not found".into()))?;
-    let bytes = base64::engine::general_purpose::STANDARD.decode(r[0].s()).map_err(|e| OpError::Internal(e.to_string()))?;
+    let bytes = pdfstore::load(r[2].text(), r[0].text()).map_err(OpError::Internal)?;
     audit(&repo, &principal.username, "pdf_downloaded", Some(&id), None, None, None, json!({"revision": rev})).await;
     let name = format!("{}-rev{rev}.pdf", safe_filename(&r[1].s()));
     Ok((

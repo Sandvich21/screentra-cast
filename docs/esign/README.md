@@ -208,7 +208,15 @@ Kiosk routes (`/api/esign/kiosk/...`) authenticate with the `X-Esign-Kiosk` key 
 
 Tables: `esign_templates`, `esign_template_versions`, `esign_signers`, `esign_kiosks`, `esign_sessions`,
 `esign_documents`, `esign_revisions`, `esign_keys`, `esign_audit`, `esign_drafts`, `esign_layout_entries`.
-The PostgreSQL migrations are `migrations/postgres/0010_esign.sql` through `0013_esign_phase2.sql` (PostgreSQL is the only supported database).
+The PostgreSQL migrations are `migrations/postgres/0010_esign.sql` through `0013_esign_phase2.sql`, plus `0015_esign_signer_email_lower.sql` and `0016_esign_pdf_files.sql` (PostgreSQL is the only supported database).
+
+**Sealed PDF files (0.1.17).** New revisions store the sealed PDF as `<pdf_sha256>.pdf` (mode 0600) in
+`$SCREENTRA_ESIGN_PDF_DIR`, or by default in `pdfs/` next to the seal key (`$SIGNAGE_DATA_DIR/esign/pdfs`). The row
+keeps the file name in `pdf_path` and leaves `pdf_b64` empty. Revisions written before 0.1.17 keep their `pdf_b64`
+copy and are read from it; nothing is rewritten, so revisions stay append-only. Server backups archive the whole data
+directory, so the default location is backed up and restored with the database dump. If you point
+`SCREENTRA_ESIGN_PDF_DIR` or `SCREENTRA_ESIGN_KEY_PATH` outside the data directory, back that directory up yourself.
+A missing or changed file shows up in verification as a failed file-hash check.
 The add-on doesn't touch the other tables.
 
 ## Libraries and licenses
