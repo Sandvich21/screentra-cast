@@ -1693,9 +1693,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/addon-assets/{id}/{digest}/{*path}",
             get(crate::addon_runtime::http::asset_handler),
         )
-        .fallback_service(
-            tower_http::services::ServeDir::new("static").append_index_html_on_directories(true),
-        )
+        .fallback_service(static_files_service())
         .layer(axum::middleware::from_fn(crate::api::csp_layer))
         .layer(axum::middleware::from_fn_with_state(
             metrics,
@@ -1703,6 +1701,93 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         ))
         .layer(axum::middleware::from_fn(restore_host_header))
         .with_state(runtime_state)
+}
+
+/// The `static/` tree: gzip for text-like files when the client asks for it, and `Cache-Control: no-cache` so browsers
+/// keep their copy but revalidate it (ServeDir answers `If-Modified-Since` with 304). File names are not fingerprinted,
+/// so a long max-age would keep old UI code after an update. Already-compressed and binary files (archives, PDFs,
+/// fonts, media) are sent as they are. `/install/` is never compressed: installers and their detached signatures are
+/// fetched by scripts and players that verify the exact bytes, and byte ranges must keep working for big downloads.
+fn static_files_service() -> axum::Router {
+    use tower_http::compression::predicate::{NotForContentType, Predicate, SizeAbove};
+    let no_cache = || {
+        tower_http::set_header::SetResponseHeaderLayer::if_not_present(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("no-cache"),
+        )
+    };
+    let compress_when = SizeAbove::new(1024)
+        .and(NotForContentType::IMAGES)
+        .and(NotForContentType::const_new("application/gzip"))
+        .and(NotForContentType::const_new("application/x-gzip"))
+        .and(NotForContentType::const_new("application/zip"))
+        .and(NotForContentType::const_new("application/octet-stream"))
+        .and(NotForContentType::const_new("application/pdf"))
+        .and(NotForContentType::const_new("application/wasm"))
+        .and(NotForContentType::const_new("font/"))
+        .and(NotForContentType::const_new("video/"))
+        .and(NotForContentType::const_new("audio/"));
+    let site = tower::ServiceBuilder::new()
+        .layer(no_cache())
+        .layer(tower_http::compression::CompressionLayer::new().gzip(true).compress_when(compress_when))
+        .service(tower_http::services::ServeDir::new("static").append_index_html_on_directories(true));
+    let install = tower::ServiceBuilder::new()
+        .layer(no_cache())
+        .service(tower_http::services::ServeDir::new("static/install"));
+    axum::Router::new().nest_service("/install", install).fallback_service(site)
+}
+
+#[cfg(test)]
+mod static_files_tests {
+    use super::static_files_service;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{header, Request, StatusCode};
+    use tower::ServiceExt;
+
+    async fn get(path: &str, headers: &[(header::HeaderName, &str)]) -> axum::response::Response {
+        let mut req = Request::builder().uri(path);
+        for (k, v) in headers {
+            req = req.header(k, *v);
+        }
+        static_files_service().oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn ui_files_are_gzipped_on_request_and_revalidated() {
+        let r = get("/js/app.js", &[(header::ACCEPT_ENCODING, "gzip")]).await;
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers()[header::CONTENT_ENCODING], "gzip");
+        assert_eq!(r.headers()[header::CACHE_CONTROL], "no-cache");
+        let last_modified = r.headers()[header::LAST_MODIFIED].to_str().unwrap().to_string();
+        let gz = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+        let mut plain = Vec::new();
+        std::io::Read::read_to_end(&mut flate2::read::GzDecoder::new(&gz[..]), &mut plain).unwrap();
+        assert_eq!(plain, std::fs::read("static/js/app.js").unwrap());
+        assert!(gz.len() < plain.len() / 2);
+
+        let identity = get("/js/app.js", &[]).await;
+        assert!(identity.headers().get(header::CONTENT_ENCODING).is_none());
+        let not_modified = get("/js/app.js", &[(header::IF_MODIFIED_SINCE, &last_modified)]).await;
+        assert_eq!(not_modified.status(), StatusCode::NOT_MODIFIED);
+        let index = get("/", &[(header::ACCEPT_ENCODING, "gzip")]).await;
+        assert_eq!(index.status(), StatusCode::OK);
+        assert_eq!(index.headers()[header::CACHE_CONTROL], "no-cache");
+    }
+
+    #[tokio::test]
+    async fn installers_and_signatures_are_served_byte_for_byte() {
+        for path in ["/install/player-client.sh", "/install/player-client.sh.sig", "/install/player-client-bundle.tar.gz"] {
+            let r = get(path, &[(header::ACCEPT_ENCODING, "gzip, br")]).await;
+            assert_eq!(r.status(), StatusCode::OK, "{path}");
+            assert!(r.headers().get(header::CONTENT_ENCODING).is_none(), "{path} must not be compressed");
+            assert_eq!(r.headers()[header::CACHE_CONTROL], "no-cache");
+            let body = to_bytes(r.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(&body[..], &std::fs::read(format!("static{path}")).unwrap()[..], "{path}");
+        }
+        let ranged = get("/install/player-client-bundle.tar.gz", &[(header::RANGE, "bytes=0-9"), (header::ACCEPT_ENCODING, "gzip")]).await;
+        assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(to_bytes(ranged.into_body(), usize::MAX).await.unwrap().len(), 10);
+    }
 }
 
 /// HTTP/2 carries the host in the `:authority` pseudo-header (the request URI), not in a `Host` header.  The CSRF
