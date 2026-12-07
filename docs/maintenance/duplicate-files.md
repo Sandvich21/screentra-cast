@@ -15,7 +15,7 @@ they now explain what to use instead.
 
 | Copies | Why |
 | --- | --- |
-| `static/install/player-client.sh`, `.sig`, `screentra-cast-client-update.pub` and the same files under `player-client/static/install/` | The player tree is the build output of `player-client/scripts/build-installer.py`; `static/install/` is what the server serves. Release and nightly workflows copy and sign them together, and many tests read one or both. See `docs/runbooks/ci-and-signing-keys.md`. |
+| `screentra-cast-client-update.pub` in `static/install/` and `player-client/static/install/` | The pinned client-update public key, served by the server and packed into the player bundle. The installer and `.sig` next to them are build outputs of `tools/stamp-player-installer.py` (git-ignored since 0.1.18). See `docs/runbooks/ci-and-signing-keys.md`. |
 | `static/assets/weather/meteocons/**` and `addon-packages/screentra-weather/package/web/meteocons/**` | The built-in weather widget uses the server copy; the add-on package must be self-contained and is hashed and signed as a unit. |
 | `static/js/addon-widget-sdk.js`, `addon-packages/screentra-weather/package/web/sdk.js`, `tests/fixtures/addon-widget-src/web/sdk.js` | The same reason: each package or fixture carries its own SDK copy so its digest does not depend on the server tree. |
 | `no-layout.html`, `touch-calibration.html`, `weather-icons.js`, `traffic-runtime.js`, `template-sdk.js` pairs | Same name, different content (player-side vs server-side or per-add-on versions); not duplicates. |

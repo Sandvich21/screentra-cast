@@ -37,11 +37,17 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Stamp the player installer and sign it with a throwaway key (release packaging dry run)
+        run: python3 tools/stamp-player-installer.py --ephemeral-key --bundle
+
       - name: Build (locked)
         run: cargo build --locked --all-targets
 
       - name: Server tests against a throwaway PostgreSQL
         run: tools/test-postgres.sh cargo test --locked --bin screentra-cast
+
+      - name: PostgreSQL TLS tests (TLS cluster with a throwaway CA; verify-full, verify-ca, client certificate, bad CA)
+        run: TEST_PG_TLS=1 TEST_PG_TLS_REQUIRED=1 TEST_PG_PORT=55433 tools/test-postgres.sh cargo test --locked --bin screentra-cast db_tls
 
       - name: Allow unprivileged user namespaces (the add-on host sandbox tests use them)
         # Ubuntu 24.04 runners restrict them through AppArmor; the sandbox tests need them to exercise the real thing.
@@ -61,6 +67,29 @@ jobs:
             echo "::warning title=add-on host tests failed (attempt $attempt)::${summary}"
           done
           exit 1
+
+      - name: Release packaging dry run (throwaway keys; nothing is published)
+        run: |
+          set -euo pipefail
+          python3 tests/client-update-signature.integration.py
+          umask 077
+          openssl genpkey -algorithm ed25519 -out "$RUNNER_TEMP/dry-run-server-update.key"
+          openssl pkey -in "$RUNNER_TEMP/dry-run-server-update.key" -pubout -out "$RUNNER_TEMP/dry-run-server-update.pub"
+          SCREENTRA_CAST_UPDATE_SIGNING_KEY="$RUNNER_TEMP/dry-run-server-update.key" \
+            target/debug/screentra-cast --build-update-bundle "$RUNNER_TEMP/dry-run-server-update.tar.gz" > /dev/null
+          mkdir -p "$RUNNER_TEMP/dry-run"
+          tar -xzf "$RUNNER_TEMP/dry-run-server-update.tar.gz" -C "$RUNNER_TEMP/dry-run"
+          BUNDLE_ROOT=$(find "$RUNNER_TEMP/dry-run" -mindepth 1 -maxdepth 1 -type d -print -quit)
+          openssl pkeyutl -verify -rawin -pubin -inkey "$RUNNER_TEMP/dry-run-server-update.pub" \
+            -sigfile "$BUNDLE_ROOT/manifest.sig" -in "$BUNDLE_ROOT/manifest.json"
+          # The server bundle must ship the freshly stamped and signed installer and player bundle.
+          for file in player-client.sh player-client.sh.sig player-client-bundle.tar.gz; do
+            cmp "static/install/$file" "$BUNDLE_ROOT/static/install/$file"
+          done
+          grep -q "RIPLEY_CLIENT_VERSION', '$(sed 's/^v//' release-tag.txt)'" "$BUNDLE_ROOT/static/install/player-client.sh"
+          # Generated outputs are git-ignored and the pinned client-update key is untouched.
+          git diff --exit-code
+          test -z "$(git status --porcelain)"
 
       - name: Clippy
         # Correctness lints fail the build; style lints are reported only.
@@ -94,7 +123,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install pytest
+      - name: Stamp the player installer and sign it with a throwaway key
+        run: python tools/stamp-player-installer.py --ephemeral-key --bundle
       - run: python -m pytest -q tests
+      - run: python tests/client-update-signature.integration.py
       # ISO installer contract. Tests for player-installer features that are not implemented yet are skipped with
       # their reason (iso/README.md); everything else gates.
       - run: python -m pytest -q -rs iso/tests
@@ -107,6 +139,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Stamp the player installer (a build output the tests read)
+        run: python3 tools/stamp-player-installer.py
       - name: Run every tests/*.integration.js
         run: |
           set -uo pipefail

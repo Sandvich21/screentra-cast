@@ -73,8 +73,13 @@ def ensure_generated_installer(repo: Path) -> Path:
     return generated
 
 
-def sign_installer(installer: Path, signature: Path, public_key: Path) -> None:
-    """Create the detached client-update signature and publish only its key."""
+def sign_installer(installer: Path, signature: Path, public_key: Path) -> bytes:
+    """Create the detached client-update signature and return the public key that verifies it.
+
+    `public_key` is the pinned key published next to the installer. When it already exists, the signing key must
+    match it (players verify against that pin); a throwaway dry-run key is only accepted with
+    SCREENTRA_CAST_ALLOW_UNPINNED_CLIENT_KEY=1, and then the pinned file is left untouched.
+    """
     signing_key = Path(os.environ.get(
         "SCREENTRA_CAST_CLIENT_UPDATE_SIGNING_KEY",
         "/home/tech/.config/screentra-cast/client-update-signing.key",
@@ -94,15 +99,24 @@ def sign_installer(installer: Path, signature: Path, public_key: Path) -> None:
         stderr=subprocess.PIPE,
         text=True,
     )
-    temporary = public_key.with_suffix(public_key.suffix + ".tmp")
-    subprocess.run(
-        ["openssl", "pkey", "-in", str(signing_key), "-pubout", "-out", str(temporary)],
+    derived = subprocess.run(
+        ["openssl", "pkey", "-in", str(signing_key), "-pubout"],
         check=True,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-    )
-    temporary.replace(public_key)
+    ).stdout
+    if public_key.is_file() and b"".join(public_key.read_bytes().split()) != b"".join(derived.split()):
+        if os.environ.get("SCREENTRA_CAST_ALLOW_UNPINNED_CLIENT_KEY") != "1":
+            raise SystemExit(
+                f"client-update signing key does not match the pinned public key {public_key}; "
+                "players would reject this installer"
+            )
+        return derived
+    if not public_key.is_file():
+        temporary = public_key.with_suffix(public_key.suffix + ".tmp")
+        temporary.write_bytes(derived)
+        temporary.replace(public_key)
+    return derived
 
 
 def build(repo: Path, install_dir: Path, output: Path) -> dict[str, object]:
@@ -138,7 +152,7 @@ def build(repo: Path, install_dir: Path, output: Path) -> dict[str, object]:
 
     signature = installer.with_name("player-client.sh.sig")
     public_key = installer.with_name("screentra-cast-client-update.pub")
-    sign_installer(installer, signature, public_key)
+    public_key_bytes = sign_installer(installer, signature, public_key)
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="screentra-cast-player-bundle-") as temp:
@@ -160,7 +174,7 @@ def build(repo: Path, install_dir: Path, output: Path) -> dict[str, object]:
             "sha256": sha256(payload_signature),
         })
         payload_public_key = root / "payload/install/screentra-cast-client-update.pub"
-        shutil.copy2(public_key, payload_public_key)
+        payload_public_key.write_bytes(public_key_bytes)
         files.append({
             "path": "payload/install/screentra-cast-client-update.pub",
             "size": payload_public_key.stat().st_size,

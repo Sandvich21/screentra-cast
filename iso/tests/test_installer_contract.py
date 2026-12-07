@@ -6,7 +6,9 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-PAYLOAD = ROOT / 'static/install/player-client.sh'
+# The installer source. build-installer.py only fills its embedded heredocs, so the shell around them is identical in
+# the generated installer.
+PAYLOAD = ROOT / 'player-client/install/player-client.sh'
 HELPER = ROOT / 'iso/installer-contract.sh'
 
 
@@ -15,16 +17,11 @@ def shell(code, env=None):
                           env=env or os.environ.copy())
 
 
-QUARANTINE_RUNTIME = ("player-client.sh does not implement this contract yet: it derives the player home from SCREENTRA_BOARD_USER (/home/<user>) or the caller's $HOME, not from getent passwd, and has no runtime path guard. Failing since the initial source snapshot; quarantined in 0.1.17 (see iso/README.md).")
-QUARANTINE_OFFLINE = ('player-client.sh has no offline install mode (SCREENTRA_INSTALL_MODE=offline / player_systemctl wrapper) yet. Failing since the initial source snapshot; quarantined in 0.1.17 (see iso/README.md).')
-
-
 class InstallerContract(unittest.TestCase):
     def helper(self, code):
         self.assertTrue(HELPER.exists(), 'isolated installer contract helper missing')
         return shell(f'source "{HELPER}"; ' + code)
 
-    @unittest.skip(QUARANTINE_RUNTIME)
     def test_payload_absent_home_and_root_paths(self):
         prefix = PAYLOAD.read_text().split('is_ssh_session() {', 1)[0]
         env = os.environ.copy()
@@ -35,14 +32,12 @@ class InstallerContract(unittest.TestCase):
         self.assertEqual(result.stdout.splitlines()[-2:],
                          ['/home/board/.local/bin', '/home/board/.config/systemd/user'])
 
-    @unittest.skip(QUARANTINE_RUNTIME)
     def test_caller_home_not_runtime_home(self):
         prefix = PAYLOAD.read_text().split('is_ssh_session() {', 1)[0]
         result = shell('HOME=/tmp/caller; ' + prefix + '\nprintf "%s" "$BIN_DIR"')
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stdout, '/home/board/.local/bin')
 
-    @unittest.skip(QUARANTINE_RUNTIME)
     def test_runtime_paths_use_passwd_home_for_root_and_nonroot(self):
         prefix = PAYLOAD.read_text().split('is_ssh_session() {', 1)[0]
         for uid, user in [('0', 'root'), ('1002', 'operator')]:
@@ -54,7 +49,6 @@ unset HOME USER LOGNAME
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(r.stdout.splitlines(), [f'/home/{user}', '/srv/board/.local/bin', '/srv/board/.config/systemd/user'])
 
-    @unittest.skip(QUARANTINE_RUNTIME)
     def test_runtime_rejects_unsafe_inputs_before_mutation(self):
         prefix = PAYLOAD.read_text().split('is_ssh_session() {', 1)[0]
         cases = [
@@ -78,14 +72,12 @@ unset HOME USER LOGNAME
                 self.assertNotEqual(r.returncode, 0, r.stdout)
                 self.assertNotIn('MUTATION_REACHED', r.stdout)
 
-    @unittest.skip(QUARANTINE_RUNTIME)
     def test_runtime_lookup_failure_does_not_create_account(self):
         prefix = PAYLOAD.read_text().split('is_ssh_session() {', 1)[0]
         r = shell('getent() { return 73; };\n' + prefix + '\nprintf MUTATION_REACHED')
         self.assertNotEqual(r.returncode, 0)
         self.assertNotIn('MUTATION_REACHED', r.stdout)
 
-    @unittest.skip(QUARANTINE_RUNTIME)
     def test_runtime_directory_rejects_symlink_escapes(self):
         text = PAYLOAD.read_text()
         self.assertTrue('validate_runtime_directory() {' in text, 'runtime path guard missing')
@@ -102,7 +94,6 @@ unset HOME USER LOGNAME
             r = shell('runtime_path_error() { exit 1; }; ' + fn + f'\nvalidate_runtime_directory "{root}/safe/new"')
             self.assertEqual(r.returncode, 0, r.stderr)
 
-    @unittest.skip(QUARANTINE_RUNTIME)
     def test_runtime_allows_generated_command_and_unit_links(self):
         text = PAYLOAD.read_text()
         fn = 'validate_runtime_directory() {' + text.split('validate_runtime_directory() {', 1)[1].split('\n}', 1)[0] + '\n}'
@@ -147,7 +138,6 @@ unset HOME USER LOGNAME
             self.assertEqual(r.returncode, 0, r.stderr)
             self.assertEqual(dst.stat().st_mode & 0o777, 0o644)
 
-    @unittest.skip(QUARANTINE_OFFLINE)
     def test_offline_systemctl_never_contacts_bus(self):
         text = PAYLOAD.read_text()
         self.assertIn('player_systemctl() {', text)
@@ -209,7 +199,6 @@ target_exec() {
                     self.assertEqual(r.returncode, 0, r.stderr)
                     self.assertTrue(marker.exists())
 
-    @unittest.skip(QUARANTINE_OFFLINE)
     def test_offline_bus_and_seat_helpers_skip_probes(self):
         text = PAYLOAD.read_text()
         for name in ('ensure_dbus', 'ensure_seat_daemon'):
@@ -336,3 +325,14 @@ finish
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class InstallerSourceLocation(unittest.TestCase):
+    def test_prefix_runs_without_bash_source(self):
+        # Piped into bash (curl ... | bash) or bash -c: BASH_SOURCE is empty and set -u must not abort the installer.
+        prefix = PAYLOAD.read_text().split('is_ssh_session() {', 1)[0]
+        self.assertIn('${BASH_SOURCE[0]:-$0}', prefix)
+        result = subprocess.run(['bash', '-eu'], input='set -o pipefail; shopt -s inherit_errexit\n' + prefix + '\nprintf "%s" "$INSTALLER_DIR"',
+                                text=True, capture_output=True, env=os.environ.copy())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn('unbound variable', result.stderr)

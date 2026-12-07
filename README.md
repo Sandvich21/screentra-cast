@@ -242,6 +242,14 @@ PostgreSQL is the only supported database. The server reads
 start-up. `SIGNAGE_REPOSITORY_BACKEND` may be left unset or set to `postgres`;
 the old `sqlite` value is refused at start-up.
 
+For a PostgreSQL server on another machine, turn on TLS with the libpq
+settings `sslmode`, `sslrootcert`, and optionally `sslcert`/`sslkey` in the
+connection string, or `SIGNAGE_DATABASE_SSLMODE`, `SIGNAGE_DATABASE_SSLROOTCERT`,
+`SIGNAGE_DATABASE_SSLCERT`, `SIGNAGE_DATABASE_SSLKEY` in `server.env`. Without
+them nothing changes (the installer's local Unix socket never uses TLS).
+Backups pass the same settings to `pg_dump`/`psql`. See
+`docs/runbooks/postgres-tls.md`.
+
 The Rust tests need a PostgreSQL server they can create databases on.
 `tools/test-postgres.sh` starts a throwaway cluster (`initdb` from the
 `postgresql` package) on port 55432, sets `TEST_DATABASE_URL`, runs the given
@@ -250,6 +258,10 @@ afterwards. Each test clones its own empty database from a migrated template,
 so tests run in parallel. In CI, point `TEST_DATABASE_URL` at a Postgres
 service (a role with `CREATEDB`) and the script runs the command directly. The
 backup tests also call `pg_dump` and `psql` from `/usr/bin`.
+`TEST_PG_TLS=1 tools/test-postgres.sh cargo test --bin screentra-cast db_tls`
+also turns on TLS in the throwaway cluster (test CA, server and client
+certificates) for the PostgreSQL TLS tests; CI runs them with
+`TEST_PG_TLS_REQUIRED=1` so they cannot be skipped.
 
 Servers installed before PostgreSQL became the default kept their data in
 `data/signage.db`. Current releases cannot open that file: import a copy of it

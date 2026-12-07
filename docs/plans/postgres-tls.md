@@ -1,6 +1,9 @@
 # Plan: TLS for remote PostgreSQL (audit item 23)
 
-Status: **not done in 0.1.17**. It is not a small change, so this is the plan.
+Status: **done in 0.1.18** (`src/db_tls.rs`; runbook `docs/runbooks/postgres-tls.md`). Differences from the plan:
+the connector is a small in-tree `MakeTlsConnect` on the existing `tokio-rustls`/`rustls` stack instead of the
+`tokio-postgres-rustls` crate (no new dependencies), `sslrootcert=system` uses the bundled webpki roots (no
+`rustls-native-certs`), and channel binding (`SCRAM-SHA-256-PLUS`) is not offered. The text below is the original plan.
 
 ## Today
 
