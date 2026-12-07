@@ -31,7 +31,7 @@ use serde_json::Map;
 
 pub const MODES: &[&str] = &["entry", "append_row"];
 pub const PERIODS: &[&str] = &["none", "day", "week", "month"];
-pub const IDENTITIES: &[&str] = &["pin", "kiosk", "anonymous"];
+pub const IDENTITIES: &[&str] = &["pin", "kiosk", "anonymous", "external"];
 const MAX_ATTEMPTS: usize = 4;
 
 fn d_mode() -> String { "entry".into() }
@@ -70,7 +70,10 @@ impl EsignBinding {
         self.template_id = t.id.clone();
         if !MODES.contains(&self.mode.as_str()) { return Err("Mode must be entry or append_row".into()); }
         if !PERIODS.contains(&self.period.as_str()) { return Err("Period must be none, day, week or month".into()); }
-        if !IDENTITIES.contains(&self.identity.as_str()) { return Err("Identity must be pin, kiosk or anonymous".into()); }
+        if !IDENTITIES.contains(&self.identity.as_str()) { return Err("Identity must be pin, kiosk, anonymous or external".into()); }
+        if self.identity == "external" && self.mode != "entry" {
+            return Err("People outside the organization send single entries (not rows added to a person's draft)".into());
+        }
         if !["start", "end"].contains(&self.period_anchor.as_str()) { return Err("Period anchor must be start or end".into()); }
         self.section = self.section.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
         if self.section.is_none() && self.mode == "append_row" {
@@ -109,6 +112,7 @@ impl EsignBinding {
         match self.identity.as_str() {
             "anonymous" => "entered anonymously on a display",
             "kiosk" => "person signed in at the linked kiosk",
+            "external" => "email address confirmed by a single-use link",
             _ => "identity confirmed by employee code and PIN on a display",
         }
     }
@@ -135,7 +139,10 @@ pub fn capture_fields(def: &Definition, b: &EsignBinding) -> Vec<Value> {
             out.push(json!({"id": key, "key": key, "label": format!("{} – {}", s.label, c.label), "type": input_type(&c.field_type), "required": c.required && c.field_type != "date", "config": if c.config.is_null() { json!({}) } else { c.config.clone() }, "default": c.default, "esign_type": c.field_type}));
         }
     }
-    if b.identity != "anonymous" {
+    if b.identity == "external" {
+        out.push(json!({"id": "$name", "key": "$name", "label": "Your name", "type": "text", "required": true, "config": {}, "default": null, "esign_type": "identity"}));
+        out.push(json!({"id": "$email", "key": "$email", "label": "Your email", "type": "email", "required": true, "config": {}, "default": null, "esign_type": "identity"}));
+    } else if b.identity != "anonymous" {
         let need = b.identity == "pin";
         out.push(json!({"id": "$code", "key": "$code", "label": "Employee code", "type": "text", "required": need, "config": {}, "default": null, "esign_type": "identity"}));
         out.push(json!({"id": "$pin", "key": "$pin", "label": "PIN", "type": "text", "required": need, "config": {"masked": true}, "default": null, "esign_type": "identity"}));
@@ -273,17 +280,17 @@ async fn kiosk_session_signer(repo: &ClientRepository, client_id: &str, at: &Dat
 
 // ── Submission from a player ────────────────────────────────────────────────
 
-fn field_errors(message: &str, errors: Vec<FieldError>) -> Response {
+pub(super) fn field_errors(message: &str, errors: Vec<FieldError>) -> Response {
     let general = errors.iter().find(|e| e.key == "_form").map(|e| e.message.clone());
     (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": general.unwrap_or_else(|| message.to_string()), "errors": errors}))).into_response()
 }
 
-fn fe(key: &str, label: &str, message: impl Into<String>) -> FieldError {
+pub(super) fn fe(key: &str, label: &str, message: impl Into<String>) -> FieldError {
     FieldError { key: key.into(), label: label.into(), message: message.into() }
 }
 
 /// Map calculation errors (form keys) back to the layout's keys.
-fn map_errors(errors: Vec<FieldError>, section: Option<&str>, row_index: Option<usize>, sent: &[String]) -> Vec<FieldError> {
+pub(super) fn map_errors(errors: Vec<FieldError>, section: Option<&str>, row_index: Option<usize>, sent: &[String]) -> Vec<FieldError> {
     errors.into_iter().map(|e| {
         let parts: Vec<&str> = e.key.split('.').collect();
         let mapped = match (parts.as_slice(), section, row_index) {
@@ -324,10 +331,13 @@ pub async fn submit(repo: &ClientRepository, p: &SubmitPayload, revision: i64, c
     let mut fields = Map::new();
     let mut row = Map::new();
     let (mut code, mut pin) = (None::<String>, None::<String>);
+    let (mut ext_name, mut ext_email) = (None::<String>, None::<String>);
     let mut sent: Vec<String> = capture.get("fields").and_then(Value::as_array).map(|f| f.iter().filter_map(|x| x["key"].as_str().map(str::to_string)).collect()).unwrap_or_default();
     for (k, v) in &p.values {
         if k == "$code" { code = v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); sent.push(k.clone()); continue; }
         if k == "$pin" { pin = v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); sent.push(k.clone()); continue; }
+        if k == "$name" { ext_name = v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()); sent.push(k.clone()); continue; }
+        if k == "$email" { ext_email = v.as_str().map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty()); sent.push(k.clone()); continue; }
         if let Some(f) = k.strip_prefix("f.") {
             if def.fields.iter().any(|d| d.key == f && d.field_type != "calc" && d.field_type != "signature") { fields.insert(f.to_string(), v.clone()); sent.push(k.clone()); }
         } else if let (Some(c), Some(s)) = (k.strip_prefix("r."), section.as_ref()) {
@@ -362,6 +372,13 @@ pub async fn submit(repo: &ClientRepository, p: &SubmitPayload, revision: i64, c
             }
         }
     };
+    if b.identity == "external" {
+        return super::portal::external_entry(repo, super::portal::ExternalEntry {
+            entry_id: &p.id, layout_id: &p.layout_id, layout_revision: revision, client_id: &p.client_id, display_index: p.display_index,
+            template: &t, def: &def, pinned, binding: &b, fields, row: if row_has_values { Some(row) } else { None }, section: section.as_ref().map(|s| s.key.clone()),
+            name: ext_name, email: ext_email, collected, ip: &ip, sent: &sent, table_id: &table_id,
+        }).await;
+    }
     let (signer, method): (SignerRow, &str) = match b.identity.as_str() {
         "anonymous" => (ensure_anonymous_signer(repo).await.map_err(internal)?, "anonymous"),
         "kiosk" => match kiosk_session_signer(repo, &p.client_id, &collected).await.map_err(internal)? {
@@ -526,13 +543,13 @@ pub async fn submit(repo: &ClientRepository, p: &SubmitPayload, revision: i64, c
 
 #[derive(Debug, Deserialize, Default)]
 pub(super) struct DraftQuery {
-    #[serde(default)] status: Option<String>,
-    #[serde(default)] template: Option<String>,
-    #[serde(default)] signer: Option<String>,
-    #[serde(default)] limit: Option<i64>,
+    #[serde(default)] pub(super) status: Option<String>,
+    #[serde(default)] pub(super) template: Option<String>,
+    #[serde(default)] pub(super) signer: Option<String>,
+    #[serde(default)] pub(super) limit: Option<i64>,
 }
 
-async fn list_drafts(repo: &ClientRepository, f: &DraftQuery, only_signer: Option<&str>) -> Result<Vec<Value>, OpError> {
+pub(super) async fn list_drafts(repo: &ClientRepository, f: &DraftQuery, only_signer: Option<&str>) -> Result<Vec<Value>, OpError> {
     let mut sql = "SELECT d.id, d.template_id, d.template_version, d.kind, d.title, d.signer_id, d.period, d.status, d.signature_required, d.source_layout_id, d.version, d.document_id, d.created_at, d.updated_at, s.display_name, s.code, t.name, l.name, (SELECT COUNT(*) FROM esign_layout_entries e WHERE e.draft_id = d.id) FROM esign_drafts d LEFT JOIN esign_signers s ON s.id = d.signer_id LEFT JOIN esign_templates t ON t.id = d.template_id LEFT JOIN layouts l ON l.id = d.source_layout_id WHERE 1 = 1".to_string();
     let mut params = Vec::new();
     let status = f.status.clone().unwrap_or_else(|| "open".into());
@@ -554,7 +571,7 @@ async fn list_drafts(repo: &ClientRepository, f: &DraftQuery, only_signer: Optio
     })).collect())
 }
 
-async fn draft_json(repo: &ClientRepository, d: &Draft) -> Result<Value, OpError> {
+pub(super) async fn draft_json(repo: &ClientRepository, d: &Draft) -> Result<Value, OpError> {
     let (t, def) = draft_definition(repo, d).await?;
     let signer = load_signer(repo, &d.signer_id).await?;
     // What still blocks signing (required values, minimum rows, form checks).

@@ -121,6 +121,24 @@ fn is_esign_kiosk_path(path: &str) -> bool {
     !rest.is_empty() && rest.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
+/// E-sign staff portal and emailed links: no admin session. Each handler
+/// requires its own credential (portal cookie session + X-Esign-Portal header
+/// on POST, or a single-use link token in X-Esign-Link).
+fn is_esign_portal_path(path: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "/api/esign/portal/config", "/api/esign/portal/pin", "/api/esign/portal/google/start", "/api/esign/portal/google/callback",
+        "/api/esign/portal/logout", "/api/esign/portal/me", "/api/esign/portal/compute", "/api/esign/portal/documents",
+        "/api/esign/link/info", "/api/esign/link/pdf", "/api/esign/link/confirm", "/api/esign/link/sign",
+    ];
+    if EXACT.contains(&path) { return true; }
+    let Some(rest) = path.strip_prefix("/api/esign/portal/") else { return false };
+    let parts: Vec<&str> = rest.split('/').collect();
+    let id_ok = |s: &str| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    matches!(parts.as_slice(),
+        ["templates", id] | ["drafts", id] | ["documents", id] if id_ok(id))
+        || matches!(parts.as_slice(), ["documents", id, "pdf"] | ["documents", id, "revisions"] if id_ok(id))
+}
+
 #[cfg(test)]
 pub(crate) fn tests_support_is_open(path: &str, method: &str) -> bool { is_open_path(path, method) }
 
@@ -167,6 +185,9 @@ fn is_open_path(path: &str, method: &str) -> bool {
     // key (X-Esign-Kiosk) and, for anything that reads or signs documents, a
     // signer session created by employee code + PIN.
     if is_esign_kiosk_path(path) && (method == "GET" || method == "POST") {
+        return true;
+    }
+    if is_esign_portal_path(path) && (method == "GET" || method == "POST") {
         return true;
     }
     // Builder PDF previews: an iframe cannot send the admin bearer token, so
@@ -784,6 +805,15 @@ mod authorization_tests {
         assert!(!is_open_path("/api/esign/kiosk/", "GET"));
         assert!(!is_open_path("/api/esign/kiosk/../signers", "GET"));
         assert!(!is_open_path("/api/esign/signers", "GET"));
+        assert!(is_open_path("/api/esign/portal/me", "GET"));
+        assert!(is_open_path("/api/esign/portal/documents/abc-1/revisions", "POST"));
+        assert!(is_open_path("/api/esign/link/sign", "POST"));
+        assert!(!is_open_path("/api/esign/portal/../signers", "GET"));
+        assert!(!is_open_path("/api/esign/portal/documents/abc/delete", "POST"));
+        assert!(!is_open_path("/api/esign/portal/me", "DELETE"));
+        assert!(!is_open_path("/api/esign/pending", "GET"));
+        assert!(!is_open_path("/api/esign/settings/smtp", "GET"));
+        assert!(!is_open_path("/api/esign/documents/d1/send-link", "POST"));
         assert!(!is_open_path("/api/esign/documents", "POST"));
         assert_eq!(required_capability("/api/esign/signers", "GET"), "esign_view");
         assert_eq!(required_capability("/api/esign/signers", "POST"), "esign_manage");

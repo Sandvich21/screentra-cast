@@ -218,7 +218,7 @@ fn sample_pdf(signature: Value) -> Vec<u8> {
         pdf_date: "D:20261206220000Z", consent_text: template::CONSENT_TEXT,
         audit: vec![render::AuditRow { label: "Client address".into(), value: "10.0.0.5".into() }],
         events: vec![render::Event { at: "2026-12-06".into(), text: "Signed (paren ) and \\ backslash".into() }],
-        content_sha256: &"ab".repeat(32), key_fingerprint: "SHA256:00", supersedes: None, preview: false,
+        content_sha256: &"ab".repeat(32), key_fingerprint: "SHA256:00", supersedes: None, preview: false, roles: vec![],
     })
 }
 
@@ -1126,7 +1126,7 @@ async fn template_drafts_save_publish_and_hide_new_forms_until_published() {
 #[test]
 fn signer_role_can_name_people_as_well_as_groups() {
     let mut def = tpl("requisition");
-    let mk = |code: &str, groups: &[&str]| SignerRow { id: "s".into(), code: code.into(), name: "N".into(), email: None, pin_hash: None, has_card: false, active: true, failed: 0, locked_until: None, groups: groups.iter().map(|g| g.to_string()).collect() };
+    let mk = |code: &str, groups: &[&str]| SignerRow { id: "s".into(), code: code.into(), name: "N".into(), email: None, pin_hash: None, has_card: false, active: true, failed: 0, locked_until: None, groups: groups.iter().map(|g| g.to_string()).collect(), external: false };
     assert!(mk("E1", &[]).may_sign_def(&def), "no restriction: anyone");
     def.signer_roles = vec![json!({"key": "signer", "label": "Signature", "groups": ["Leads"], "people": ["E9"]})];
     assert!(mk("E1", &["leads"]).may_sign_def(&def));

@@ -35,11 +35,35 @@ pub struct RenderInput<'a> {
     pub supersedes: Option<(i64, String)>,
     /// Builder preview: sample data, no seal, marked "PREVIEW".
     pub preview: bool,
+    /// Forms with several signer roles: one block per role, signed or waiting.
+    /// Empty: the single signer above.
+    pub roles: Vec<RoleBlock>,
+}
+
+/// One signer role's block on a multi-role form.
+pub struct RoleBlock { pub label: String, pub name: String, pub code: String, pub signature: Value, pub signed_at: String, pub signed: bool, pub external: bool }
+
+impl RoleBlock {
+    /// From an entry of the sealed content's `roles` list.
+    pub fn from_state(r: &Value) -> RoleBlock {
+        let s = |p: &str| r.pointer(p).and_then(Value::as_str).unwrap_or("").to_string();
+        let signed = s("/status") == "signed";
+        let at = r.get("signed_at").and_then(Value::as_str).and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
+            .map(|t| t.with_timezone(&chrono::Local).format("%b %-d, %Y %-I:%M %p %Z").to_string()).unwrap_or_default();
+        let mut signature = r.get("signature").cloned().unwrap_or(Value::Null);
+        if signed && signature.get("identity").is_none() {
+            if let Some(o) = signature.as_object_mut() {
+                o.insert("identity".into(), Value::String(super::identity_label(&s("/identity_method")).to_lowercase()));
+            }
+        }
+        RoleBlock { label: s("/label"), name: s("/signer/name"), code: s("/signer/code"), signature, signed_at: at, signed, external: r.pointer("/signer/external").and_then(Value::as_bool).unwrap_or(false) }
+    }
 }
 
 /// The stamp in the top-right corner.
 fn badge(inp: &RenderInput) -> &'static str {
     if inp.preview { "PREVIEW – NOT SIGNED" }
+    else if inp.roles.iter().any(|r| !r.signed) { "SIGNED IN PART – WAITING FOR SIGNATURES" }
     else if inp.signature.get("type").and_then(Value::as_str) == Some("none") { "SUBMITTED – NO SIGNATURE REQUIRED" }
     else { "ELECTRONICALLY SIGNED" }
 }
@@ -60,22 +84,43 @@ fn col_widths(cols: &[&FieldDef]) -> Vec<f64> {
 fn is_numeric(c: &FieldDef) -> bool { matches!(c.field_type.as_str(), "number" | "integer" | "calc") }
 
 fn signature_block(d: &mut Doc, inp: &RenderInput) {
+    if inp.roles.is_empty() {
+        let label = inp.def.signature_label();
+        return one_signature(d, inp, &label, inp.signer_name, inp.signer_code, inp.signature, inp.signed_at_display, false);
+    }
+    for r in &inp.roles {
+        if r.signed {
+            one_signature(d, inp, &r.label, &r.name, &r.code, &r.signature, &r.signed_at, r.external);
+        } else {
+            d.need(60.0);
+            let y0 = d.y + 8.0;
+            let p = d.page();
+            p.text(M, y0, 11.0, Font::Bold, &pdf::fit(&r.label, Font::Bold, 11.0, W));
+            p.stroke_rect(M, y0 + 18.0, 280.0, 30.0, 0.6, 0.6);
+            p.text_color(M + 10.0, y0 + 28.0, 10.0, Font::Oblique, if inp.preview { "Signature goes here" } else { "Waiting for this signature" }, (0.45, 0.45, 0.45));
+            d.y = y0 + 18.0 + 30.0 + 14.0;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn one_signature(d: &mut Doc, inp: &RenderInput, label: &str, signer_name: &str, signer_code: &str, signature: &Value, signed_at_display: &str, external: bool) {
     d.need(150.0);
     let y0 = d.y + 8.0;
     let p = d.page();
-    p.text(M, y0, 11.0, Font::Bold, &pdf::fit(&inp.def.signature_label(), Font::Bold, 11.0, W));
+    p.text(M, y0, 11.0, Font::Bold, &pdf::fit(label, Font::Bold, 11.0, W));
     let bx = M;
     let by = y0 + 18.0;
     let (bw, bh) = (280.0, 80.0);
     p.stroke_rect(bx, by, bw, bh, 0.6, 0.6);
-    match inp.signature.get("type").and_then(Value::as_str) {
+    match signature.get("type").and_then(Value::as_str) {
         Some("drawn") => {
-            let sw = inp.signature.get("width").and_then(Value::as_f64).unwrap_or(600.0).max(1.0);
-            let sh = inp.signature.get("height").and_then(Value::as_f64).unwrap_or(200.0).max(1.0);
+            let sw = signature.get("width").and_then(Value::as_f64).unwrap_or(600.0).max(1.0);
+            let sh = signature.get("height").and_then(Value::as_f64).unwrap_or(200.0).max(1.0);
             let scale = ((bw - 16.0) / sw).min((bh - 12.0) / sh);
             let ox = bx + (bw - sw * scale) / 2.0;
             let oy = by + (bh - sh * scale) / 2.0;
-            let paths: Vec<Vec<(f64, f64)>> = inp.signature.get("strokes").and_then(Value::as_array).map(|strokes| {
+            let paths: Vec<Vec<(f64, f64)>> = signature.get("strokes").and_then(Value::as_array).map(|strokes| {
                 strokes.iter().filter_map(Value::as_array).map(|pts| {
                     pts.iter().filter_map(|pt| {
                         let a = pt.as_array()?;
@@ -85,28 +130,28 @@ fn signature_block(d: &mut Doc, inp: &RenderInput) {
             }).unwrap_or_default();
             p.strokes(&paths, 1.4);
         }
-        Some("none") | None if inp.preview || inp.signature.get("type").and_then(Value::as_str) == Some("none") => {
+        Some("none") | None if inp.preview || signature.get("type").and_then(Value::as_str) == Some("none") => {
             let text = if inp.preview { "Signature goes here" } else { "No signature required" };
             p.text_color(bx + 10.0, by + 34.0, 12.0, Font::Oblique, text, (0.45, 0.45, 0.45));
         }
         _ => {
-            let text = inp.signature.get("text").and_then(Value::as_str).unwrap_or(inp.signer_name);
+            let text = signature.get("text").and_then(Value::as_str).unwrap_or(signer_name);
             let shown = pdf::fit(text, Font::Oblique, 26.0, bw - 20.0);
             p.text_color(bx + 10.0, by + 26.0, 26.0, Font::Oblique, &shown, (0.05, 0.1, 0.35));
         }
     }
     let tx = bx + bw + 16.0;
     let tw = W - bw - 16.0;
-    p.text(tx, by, 10.0, Font::Bold, &pdf::fit(inp.signer_name, Font::Bold, 10.0, tw));
+    p.text(tx, by, 10.0, Font::Bold, &pdf::fit(signer_name, Font::Bold, 10.0, tw));
     let mut ty = by + 14.0;
-    let none = inp.preview || inp.signature.get("type").and_then(Value::as_str) == Some("none");
-    let kind = match inp.signature.get("type").and_then(Value::as_str) { Some("drawn") => "Drawn signature", Some("none") => "Submitted without a signature", _ => "Typed signature" };
-    let identity = inp.signature.get("identity").and_then(Value::as_str).unwrap_or("identity confirmed by PIN");
+    let none = inp.preview || signature.get("type").and_then(Value::as_str) == Some("none");
+    let kind = match signature.get("type").and_then(Value::as_str) { Some("drawn") => "Drawn signature", Some("none") => "Submitted without a signature", _ => "Typed signature" };
+    let identity = signature.get("identity").and_then(Value::as_str).unwrap_or("identity confirmed by PIN");
     let lines: Vec<String> = if inp.preview {
         vec!["Preview of the form layout with sample data.".into(), "Nothing here is signed or sealed.".into()]
     } else { vec![
-        format!("Employee code: {}", inp.signer_code),
-        format!("{}: {}", if none { "Submitted" } else { "Signed" }, inp.signed_at_display),
+        if external { "Outside the organization (verified by email)".to_string() } else { format!("Employee code: {}", signer_code) },
+        format!("{}: {}", if none { "Submitted" } else { "Signed" }, signed_at_display),
         format!("{kind}, {identity}"),
         if none { "Sealed by the server; see the audit trail page.".to_string() } else { "Electronically signed; see the audit trail page.".to_string() },
     ] };

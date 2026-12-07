@@ -24,6 +24,8 @@
 
 mod builder;
 pub mod expr;
+pub mod mail;
+pub mod portal;
 pub mod gate;
 pub mod layout;
 mod pdf;
@@ -83,13 +85,16 @@ pub const LIBRARIES: &[(&str, &str, &str)] = &[
 const SCHEMA_SQL: &str = include_str!("../../migrations/postgres/0010_esign.sql");
 const DRAFTS_SQL: &str = include_str!("../../migrations/postgres/0011_esign_drafts.sql");
 const TEMPLATE_DRAFTS_SQL: &str = include_str!("../../migrations/postgres/0012_esign_template_drafts.sql");
+const PHASE2_SQL: &str = include_str!("../../migrations/postgres/0013_esign_phase2.sql");
 
 pub fn ensure_sqlite_schema(db: &crate::db::Database) -> Result<(), String> {
     db.data_batch(&SCHEMA_SQL.replace("BIGINT", "INTEGER"))?;
     let shared = DRAFTS_SQL.split("-- @postgres-only").next().unwrap_or(DRAFTS_SQL);
     db.data_batch(&shared.replace("BIGINT", "INTEGER"))?;
     db.data_batch(&TEMPLATE_DRAFTS_SQL.replace("BIGINT", "INTEGER"))?;
-    for (table, column) in [("esign_signers", "groups_json"), ("esign_kiosks", "client_id")] {
+    let shared = PHASE2_SQL.split("-- @postgres-only").next().unwrap_or(PHASE2_SQL);
+    db.data_batch(&shared.replace("BIGINT", "INTEGER"))?;
+    for (table, column) in [("esign_signers", "groups_json"), ("esign_kiosks", "client_id"), ("esign_signers", "kind")] {
         let exists = db
             .data_query(&format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"), &[DVal::t(column)])?
             .first()
@@ -107,6 +112,7 @@ pub fn ensure_sqlite_schema(db: &crate::db::Database) -> Result<(), String> {
 pub const POSTGRES_MIGRATION: &str = SCHEMA_SQL;
 pub const POSTGRES_MIGRATION_DRAFTS: &str = DRAFTS_SQL;
 pub const POSTGRES_MIGRATION_TEMPLATE_DRAFTS: &str = TEMPLATE_DRAFTS_SQL;
+pub const POSTGRES_MIGRATION_PHASE2: &str = PHASE2_SQL;
 
 // ── Small helpers ───────────────────────────────────────────────────────────
 
@@ -305,7 +311,7 @@ async fn list_templates(repo: &ClientRepository, include_archived: bool) -> Resu
 // ── Signers and sessions ────────────────────────────────────────────────────
 
 #[derive(Clone, Debug)]
-pub struct SignerRow { pub id: String, pub code: String, pub name: String, pub email: Option<String>, pub pin_hash: Option<String>, pub has_card: bool, pub active: bool, pub failed: i64, pub locked_until: Option<String>, pub groups: Vec<String> }
+pub struct SignerRow { pub id: String, pub code: String, pub name: String, pub email: Option<String>, pub pin_hash: Option<String>, pub has_card: bool, pub active: bool, pub failed: i64, pub locked_until: Option<String>, pub groups: Vec<String>, pub external: bool }
 
 impl SignerRow {
     /// May this person sign a form whose signer role is limited to `groups`?
@@ -320,23 +326,38 @@ impl SignerRow {
         let people = def.signer_people();
         let groups = def.signer_groups();
         if groups.is_empty() && people.is_empty() { return true; }
+        if self.external { return false; }
         people.iter().any(|c| c.eq_ignore_ascii_case(&self.code)) || self.may_sign(&groups) && !groups.is_empty()
+    }
+
+    /// May this person sign as `role`? A role with no groups, people or email is open to any active staff member.
+    /// People outside the organization only sign through an emailed link addressed to them.
+    pub fn may_sign_role(&self, def: &Definition, role: &str) -> bool {
+        let people = def.role_people(role);
+        let groups = def.role_groups(role);
+        let email = def.role_email(role);
+        if let (Some(want), Some(have)) = (&email, &self.email) {
+            if want.eq_ignore_ascii_case(have) { return true; }
+        }
+        if self.external { return false; }
+        if groups.is_empty() && people.is_empty() { return email.is_none(); }
+        people.iter().any(|c| c.eq_ignore_ascii_case(&self.code)) || !groups.is_empty() && self.may_sign(&groups)
     }
 }
 
-const SIGNER_COLS: &str = "id, code, display_name, email, pin_hash, card_hash, active, failed_attempts, locked_until, groups_json";
+const SIGNER_COLS: &str = "id, code, display_name, email, pin_hash, card_hash, active, failed_attempts, locked_until, groups_json, kind";
 
 /// System signer for anonymous layout entries (a requisition request from a
 /// lobby screen). It cannot sign in: it is inactive and has no PIN.
 pub const ANONYMOUS_SIGNER_ID: &str = "esign-anonymous";
 
 fn signer_from(r: &[DVal]) -> SignerRow {
-    SignerRow { id: r[0].s(), code: r[1].s(), name: r[2].s(), email: r[3].text(), pin_hash: r[4].text(), has_card: r[5].text().is_some(), active: r[6].int().unwrap_or(0) == 1, failed: r[7].int().unwrap_or(0), locked_until: r[8].text(), groups: r[9].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() }
+    SignerRow { id: r[0].s(), code: r[1].s(), name: r[2].s(), email: r[3].text(), pin_hash: r[4].text(), has_card: r[5].text().is_some(), active: r[6].int().unwrap_or(0) == 1, failed: r[7].int().unwrap_or(0), locked_until: r[8].text(), groups: r[9].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default(), external: r.get(10).and_then(DVal::text).as_deref() == Some("external") }
 }
 
 fn signer_json(s: &SignerRow) -> Value {
     let locked = s.locked_until.as_deref().and_then(parse_time).filter(|t| *t > Utc::now()).map(|t| t.to_rfc3339());
-    json!({"id": s.id, "code": s.code, "name": s.name, "email": s.email, "has_pin": s.pin_hash.is_some(), "has_card": s.has_card, "active": s.active, "locked_until": locked, "groups": s.groups})
+    json!({"id": s.id, "code": s.code, "name": s.name, "email": s.email, "has_pin": s.pin_hash.is_some(), "has_card": s.has_card, "active": s.active, "locked_until": locked, "groups": s.groups, "external": s.external})
 }
 
 async fn load_signer(repo: &ClientRepository, id: &str) -> Result<Option<SignerRow>, OpError> {
@@ -507,6 +528,14 @@ pub struct SignPayload {
     /// Server-side only: where the data came from (layout, display, entry ids).
     #[serde(skip)]
     pub source: Option<Value>,
+    /// Multi-role forms: the role this person signs as (e.g. "supervisor").
+    /// Missing means the first role.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Server-side only: an emailed link addressed to this person already
+    /// authorised them for `role` on this document.
+    #[serde(skip)]
+    pub role_authorized: bool,
 }
 
 /// Check and normalise a drawn or typed signature.
@@ -606,7 +635,7 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         Some(id) => {
             let rows = q(repo, "SELECT template_id, signer_id, current_revision, title FROM esign_documents WHERE id = ?1", &[DVal::t(id)]).await.map_err(|e| OpError::Internal(e).into_response())?;
             let r = rows.first().ok_or_else(|| deny(StatusCode::NOT_FOUND, "Document not found"))?;
-            if r[1].s() != signer.id {
+            if r[1].s() != signer.id && p.role.is_none() {
                 return Err(deny(StatusCode::FORBIDDEN, "Only the person who signed this document can sign a corrected revision"));
             }
             let cur = r[2].int().unwrap_or(1);
@@ -618,14 +647,47 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
             (id.to_string(), cur + 1, t, ver, def, Some((cur, prev[1].s())), Some(r[3].s()))
         }
     };
-    if p.unsigned.is_none() && !signer.may_sign_def(&def) {
+    // Signer roles: who signs at this stage, and what the document looked like before.
+    let stage_role = p.role.clone().filter(|_| def.multi_role()).unwrap_or_else(|| def.first_role());
+    let stage = def.role_index(&stage_role).ok_or_else(|| deny(StatusCode::BAD_REQUEST, "This form has no such signer role"))?;
+    let countersign = stage > 0;
+    let prev_content: Option<Value> = match existing {
+        Some(id) => q(repo, "SELECT content_json FROM esign_revisions WHERE document_id = ?1 AND revision = ?2", &[DVal::t(id), DVal::i(revision - 1)]).await
+            .map_err(|e| OpError::Internal(e).into_response())?.first().and_then(|r| serde_json::from_str(&r[0].s()).ok()),
+        None => None,
+    };
+    let prev_roles: Vec<Value> = prev_content.as_ref().and_then(|c| c.get("roles")).and_then(Value::as_array).cloned().unwrap_or_default();
+    let signed_role = |i: usize| prev_roles.get(i).and_then(|r| r.get("status")).and_then(Value::as_str) == Some("signed");
+    if countersign {
+        let Some(_) = existing else { return Err(deny(StatusCode::BAD_REQUEST, "Start the form as the first signer")) };
+        let next = (0..def.signer_roles.len()).find(|i| !signed_role(*i));
+        if next != Some(stage) {
+            return Err(deny(StatusCode::CONFLICT, &match next { Some(i) => format!("This document is waiting for: {}", def.role_label(&def.role_keys()[i])), None => "Every signature on this document is already in place".into() }));
+        }
+        if let Some(r) = prev_roles.iter().find(|r| r.get("status").and_then(Value::as_str) == Some("signed") && r.pointer("/signer/id").and_then(Value::as_str) == Some(signer.id.as_str())) {
+            return Err(deny(StatusCode::FORBIDDEN, &format!("You already signed this document as {}; someone else signs as {}", r.get("label").and_then(Value::as_str).unwrap_or("?"), def.role_label(&stage_role))));
+        }
+        if !p.role_authorized && !signer.may_sign_role(&def, &stage_role) {
+            return Err(deny(StatusCode::FORBIDDEN, &format!("You are not on the list of people who sign as {}", def.role_label(&stage_role))));
+        }
+    } else if existing.is_some() && (1..def.signer_roles.len()).any(signed_role) {
+        return Err(deny(StatusCode::CONFLICT, "This document already has a countersignature; it cannot be corrected"));
+    }
+    if p.unsigned.is_none() && !countersign && !p.role_authorized && !signer.may_sign_def(&def) {
         return Err(deny(StatusCode::FORBIDDEN, "You are not on the list of people who sign this form"));
     }
     let reason = match existing {
+        Some(_) if countersign => None,
         Some(_) => Some(p.reason.as_deref().map(|r| clean_text(r, 300, "Reason for the correction")).transpose().map_err(|e| e.into_response())?.ok_or_else(|| deny(StatusCode::BAD_REQUEST, "Say why this revision replaces the signed one"))?),
         None => None,
     };
-    let computed = match template::compute(&def, &p.values) {
+    let input = if def.multi_role() {
+        let prev_data = prev_content.as_ref().and_then(|c| c.get("data")).cloned().unwrap_or_else(|| json!({}));
+        def.merge_for_role(&prev_data, &p.values, &stage_role)
+    } else {
+        p.values.clone()
+    };
+    let computed = match template::compute(&def.for_stage(stage), &input) {
         Ok(c) => c,
         Err(errors) => return Err(unprocessable("Some fields need attention", &errors, &[])),
     };
@@ -661,6 +723,18 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         "reason": reason,
     });
     let mut content = content;
+    let mut next_role: Option<String> = None;
+    if def.multi_role() {
+        let mut roles: Vec<Value> = def.role_keys().iter().enumerate().map(|(i, k)| match prev_roles.get(i) {
+            Some(r) if r.get("key").and_then(Value::as_str) == Some(k) => r.clone(),
+            _ => json!({"key": k, "label": def.role_label(k), "status": "waiting"}),
+        }).collect();
+        roles[stage] = json!({"key": stage_role, "label": def.role_label(&stage_role), "status": "signed", "signer": {"id": signer.id, "code": signer.code, "name": signer.name, "email": signer.email, "external": signer.external}, "signature": signature, "identity_method": identity_method, "signed_at": signed_at_s, "revision": revision});
+        next_role = roles.iter().find(|r| r.get("status").and_then(Value::as_str) != Some("signed")).and_then(|r| r.get("key")).and_then(Value::as_str).map(str::to_string);
+        content["role"] = json!(stage_role);
+        content["roles"] = Value::Array(roles);
+        content["next_role"] = json!(next_role);
+    }
     if let Some(src) = &p.source { content["source"] = src.clone(); }
     if let Some(d) = &draft { content["draft_id"] = json!(d.id); }
     let content_json = seal::canonical_json(&content);
@@ -668,10 +742,10 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
     let mut audit_rows = vec![
         render::AuditRow { label: "Document".into(), value: format!("{doc_id} (revision {revision})") },
         render::AuditRow { label: "Form".into(), value: format!("{} ({}, template version {tpl_version})", def.name, tpl.slug) },
-        render::AuditRow { label: "Signer".into(), value: format!("{} – employee code {}", signer.name, signer.code) },
+        render::AuditRow { label: if countersign { format!("Signer ({})", def.role_label(&stage_role)) } else { "Signer".into() }, value: if signer.external { format!("{} – {} (outside the organization)", signer.name, signer.email.clone().unwrap_or_default()) } else { format!("{} – employee code {}", signer.name, signer.code) } },
         render::AuditRow { label: "Identity check".into(), value: identity_label(identity_method).to_string() },
         render::AuditRow { label: "Signed at".into(), value: display_time(&signed_at) },
-        render::AuditRow { label: "Signed on".into(), value: match ctx.kiosk_name { Some(k) => format!("Kiosk \"{k}\""), None => format!("Admin console ({})", ctx.actor) } },
+        render::AuditRow { label: "Signed on".into(), value: match ctx.kiosk_name { Some(k) => format!("Kiosk \"{k}\""), None if ctx.origin.starts_with("portal") => "Staff portal (own device)".to_string(), None if ctx.origin.starts_with("link") => "Emailed link".to_string(), None => format!("Admin console ({})", ctx.actor) } },
         render::AuditRow { label: "Client address".into(), value: ctx.ip.to_string() },
         render::AuditRow { label: "Browser".into(), value: if ctx.user_agent.is_empty() { "—".into() } else { ctx.user_agent.to_string() } },
         render::AuditRow { label: "Signature".into(), value: match signature["type"].as_str() { Some("drawn") => "Drawn on screen".into(), Some("none") => "Not required for this form entry".into(), _ => format!("Typed: {}", signature["text"].as_str().unwrap_or("")) } },
@@ -694,29 +768,48 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
     if let Some(d) = &draft {
         events.push(render::Event { at: parse_time(&d.created_at).map(|t| display_time_short(&t)).unwrap_or_default(), text: format!("Draft started from an interactive layout ({} entr{} since)", d.entries, if d.entries == 1 { "y" } else { "ies" }) });
     }
-    events.push(render::Event { at: display_time_short(&signed_at), text: if p.unsigned.is_some() { format!("Submitted ({identity_method}); no signature required; sealed as revision {revision}") } else { format!("Identity confirmed ({identity_method}); consent accepted; signed and sealed as revision {revision}") } });
+    for r in prev_roles.iter().filter(|r| r.get("status").and_then(Value::as_str) == Some("signed")) {
+        if r.get("key").and_then(Value::as_str) == Some(stage_role.as_str()) { continue; }
+        let at = r.get("signed_at").and_then(Value::as_str).and_then(parse_time).map(|t| display_time_short(&t)).unwrap_or_default();
+        events.push(render::Event { at, text: format!("{} signed as {} ({})", r.pointer("/signer/name").and_then(Value::as_str).unwrap_or("?"), r.get("label").and_then(Value::as_str).unwrap_or(""), r.get("identity_method").and_then(Value::as_str).unwrap_or("")) });
+    }
+    if countersign {
+        events.push(render::Event { at: display_time_short(&signed_at), text: format!("Countersigned as {} ({identity_method}); sealed as revision {revision}", def.role_label(&stage_role)) });
+    }
+    if let Some(n) = &next_role {
+        events.push(render::Event { at: display_time_short(&signed_at), text: format!("Waiting for: {}", def.role_label(n)) });
+    }
+    if countersign {} else { events.push(render::Event { at: display_time_short(&signed_at), text: if p.unsigned.is_some() { format!("Submitted ({identity_method}); no signature required; sealed as revision {revision}") } else { format!("Identity confirmed ({identity_method}); consent accepted; signed and sealed as revision {revision}") } }); }
     let pdf_date = format!("D:{}Z", signed_at.format("%Y%m%d%H%M%S"));
     let pdf_bytes = render::render(&render::RenderInput {
         def: &def, data: &computed.data, doc_id: &doc_id, revision, title: &title, template_version: tpl_version,
         signer_name: &signer.name, signer_code: &signer.code, signature: &signature, signed_at_display: &display_time(&signed_at),
         pdf_date: &pdf_date, consent_text: &consent_text, audit: audit_rows, events, content_sha256: &content_sha,
-        key_fingerprint: &key.fingerprint, supersedes: previous.as_ref().map(|(r, _)| (*r, reason.clone().unwrap_or_default())),
+        key_fingerprint: &key.fingerprint, supersedes: if countersign { None } else { previous.as_ref().map(|(r, _)| (*r, reason.clone().unwrap_or_default())) },
         preview: false,
+        roles: content.get("roles").and_then(Value::as_array).map(|roles| roles.iter().map(render::RoleBlock::from_state).collect()).unwrap_or_default(),
     });
     let pdf_sha = seal::sha256_hex(&pdf_bytes);
     let sig = key.sign(&seal::seal_message(&doc_id, revision, &content_sha, &pdf_sha));
     let (period, amount) = summary_values(&def, &computed.data);
     let pdf_b64 = base64::engine::general_purpose::STANDARD.encode(&pdf_bytes);
+    let doc_status = if next_role.is_some() { "in_progress" } else { "signed" };
     let mut stmts = Vec::new();
     match existing {
         None => stmts.push(st(
-            "INSERT INTO esign_documents (id, template_id, kind, title, signer_id, status, current_revision, period, amount, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, 'signed', 1, ?6, ?7, ?8, ?8)",
-            vec![DVal::t(&doc_id), DVal::t(&tpl.id), DVal::t(&def.kind), DVal::t(&title), DVal::t(&signer.id), DVal::ot(period.as_deref()), DVal::ot(amount.as_deref()), DVal::t(&signed_at_s)],
+            "INSERT INTO esign_documents (id, template_id, kind, title, signer_id, status, current_revision, period, amount, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?9, 1, ?6, ?7, ?8, ?8)",
+            vec![DVal::t(&doc_id), DVal::t(&tpl.id), DVal::t(&def.kind), DVal::t(&title), DVal::t(&signer.id), DVal::ot(period.as_deref()), DVal::ot(amount.as_deref()), DVal::t(&signed_at_s), DVal::t(doc_status)],
         )),
         Some(_) => stmts.push(st_expect(
-            "UPDATE esign_documents SET current_revision = ?1, period = ?2, amount = ?3, updated_at = ?4 WHERE id = ?5 AND current_revision = ?6",
-            vec![DVal::i(revision), DVal::ot(period.as_deref()), DVal::ot(amount.as_deref()), DVal::t(&signed_at_s), DVal::t(&doc_id), DVal::i(revision - 1)],
+            "UPDATE esign_documents SET current_revision = ?1, period = ?2, amount = ?3, updated_at = ?4, status = ?7 WHERE id = ?5 AND current_revision = ?6",
+            vec![DVal::i(revision), DVal::ot(period.as_deref()), DVal::ot(amount.as_deref()), DVal::t(&signed_at_s), DVal::t(&doc_id), DVal::i(revision - 1), DVal::t(doc_status)],
         )),
+    }
+    if def.multi_role() {
+        stmts.push(st(
+            "INSERT INTO esign_workflow (document_id, next_role, state_json, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (document_id) DO UPDATE SET next_role = ?2, state_json = ?3, updated_at = ?4",
+            vec![DVal::t(&doc_id), DVal::ot(next_role.as_deref()), DVal::t(content["roles"].to_string()), DVal::t(&signed_at_s)],
+        ));
     }
     stmts.push(st(
         "INSERT INTO esign_revisions (document_id, revision, template_version, content_json, content_sha256, pdf_sha256, pdf_b64, seal_alg, seal_key, seal_sig, signer_id, signed_at, client_ip, user_agent, origin, reason) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
@@ -729,13 +822,13 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         ));
         stmts.push(st("UPDATE esign_layout_entries SET document_id = ?1 WHERE draft_id = ?2", vec![DVal::t(&doc_id), DVal::t(&d.id)]));
     }
-    let action = match (existing.is_some(), p.unsigned.is_some()) { (true, _) => "revised", (false, true) => "submitted_unsigned", _ => "signed" };
-    stmts.push(audit_stmt(ctx.actor, action, Some(&doc_id), Some(&signer.id), Some(ctx.origin), Some(ctx.ip), &json!({"revision": revision, "content_sha256": content_sha, "pdf_sha256": pdf_sha, "template": tpl.slug, "identity_method": identity_method, "draft": draft.as_ref().map(|d| d.id.clone())})));
+    let action = match (existing.is_some(), p.unsigned.is_some()) { _ if countersign => "countersigned", (true, _) => "revised", (false, true) => "submitted_unsigned", _ => "signed" };
+    stmts.push(audit_stmt(ctx.actor, action, Some(&doc_id), Some(&signer.id), Some(ctx.origin), Some(ctx.ip), &json!({"revision": revision, "content_sha256": content_sha, "pdf_sha256": pdf_sha, "template": tpl.slug, "identity_method": identity_method, "draft": draft.as_ref().map(|d| d.id.clone()), "role": def.multi_role().then(|| stage_role.clone()), "next_role": next_role})));
     tx(repo, &stmts).await.map_err(|e| match (&e, &draft) {
         (TxError::Expectation(_), Some(_)) => deny(StatusCode::CONFLICT, "This draft changed while it was being signed; reload it and sign again"),
         _ => tx_err(e, "Document").into_response(),
     })?;
-    Ok(json!({"document_id": doc_id, "revision": revision, "title": title, "content_sha256": content_sha, "pdf_sha256": pdf_sha, "seal_key": key.fingerprint, "signed_at": signed_at_s, "data": computed.data}))
+    Ok(json!({"document_id": doc_id, "revision": revision, "title": title, "content_sha256": content_sha, "pdf_sha256": pdf_sha, "seal_key": key.fingerprint, "signed_at": signed_at_s, "data": computed.data, "status": doc_status, "next_role": next_role, "next_role_label": next_role.as_ref().map(|r| def.role_label(r))}))
 }
 
 fn identity_label(method: &str) -> &'static str {
@@ -744,6 +837,10 @@ fn identity_label(method: &str) -> &'static str {
         "layout:code+pin" => "Employee code and personal PIN, entered on a display",
         "layout:kiosk-session" => "Signed in at the e-sign kiosk linked to the display",
         "anonymous" => "None (anonymous entry from a display)",
+        m if m.starts_with("google:") => "Google account (verified email), staff portal",
+        m if m.starts_with("portal:") => "Employee code and personal PIN, staff portal",
+        m if m.starts_with("email-link:") => "Single-use link sent to the person's email",
+        m if m.starts_with("email-confirmed:") => "Email address confirmed by a single-use link",
         _ => "Employee code and personal PIN",
     }
 }
@@ -754,6 +851,9 @@ fn action_label(a: &str) -> &str {
         "submitted_unsigned" => "Submitted without a signature and sealed",
         "draft_entry" => "Entry added from an interactive layout",
         "revised" => "Corrected revision signed and sealed",
+        "countersigned" => "Countersigned and sealed",
+        "link_sent" => "Signing link emailed",
+        "link_opened" => "Emailed link opened",
         "pdf_downloaded" => "PDF downloaded",
         "verified" => "Seal verified",
         "exported" => "Included in a CSV export",
@@ -839,6 +939,32 @@ where
         .route("/api/esign/kiosk/documents/{id}/revisions", post(kiosk_revise_handler).layer(DefaultBodyLimit::max(MAX_SIGN_BODY)))
         .route("/api/esign/kiosk/drafts", get(layout::kiosk_drafts_handler))
         .route("/api/esign/kiosk/drafts/{id}", get(layout::kiosk_draft_handler))
+        .route("/api/esign/settings/smtp", get(mail::get_smtp_handler).put(mail::put_smtp_handler))
+        .route("/api/esign/settings/smtp/test", post(mail::test_smtp_handler))
+        .route("/api/esign/settings/portal", get(portal::get_settings_handler).put(portal::put_settings_handler))
+        .route("/api/esign/pending", get(portal::pending_list_handler))
+        .route("/api/esign/documents/{id}/send-link", post(portal::send_link_handler))
+        // Staff portal (own device): cookie session, see esign::portal.
+        .route("/esign", get(portal::portal_page_handler))
+        .route("/esign/", get(portal::portal_page_handler))
+        .route("/api/esign/portal/config", get(portal::config_handler))
+        .route("/api/esign/portal/pin", post(portal::pin_handler))
+        .route("/api/esign/portal/google/start", get(portal::google_start_handler))
+        .route("/api/esign/portal/google/callback", get(portal::google_callback_handler))
+        .route("/api/esign/portal/logout", post(portal::logout_handler))
+        .route("/api/esign/portal/me", get(portal::me_handler))
+        .route("/api/esign/portal/templates/{id}", get(portal::template_handler))
+        .route("/api/esign/portal/compute", post(portal::compute_handler))
+        .route("/api/esign/portal/drafts/{id}", get(portal::draft_handler))
+        .route("/api/esign/portal/documents", post(portal::sign_handler).layer(DefaultBodyLimit::max(MAX_SIGN_BODY)))
+        .route("/api/esign/portal/documents/{id}", get(portal::document_handler))
+        .route("/api/esign/portal/documents/{id}/pdf", get(portal::pdf_handler))
+        .route("/api/esign/portal/documents/{id}/revisions", post(portal::revise_handler).layer(DefaultBodyLimit::max(MAX_SIGN_BODY)))
+        // Emailed single-use links (token in the X-Esign-Link header).
+        .route("/api/esign/link/info", get(portal::link_info_handler))
+        .route("/api/esign/link/pdf", get(portal::link_pdf_handler))
+        .route("/api/esign/link/confirm", post(portal::link_confirm_handler))
+        .route("/api/esign/link/sign", post(portal::link_sign_handler).layer(DefaultBodyLimit::max(MAX_SIGN_BODY)))
         // Off unless the add-on is enabled; data is kept either way.
         .layer(axum::middleware::from_fn(gate::layer))
 }
@@ -1240,6 +1366,8 @@ pub struct DocQuery {
     #[serde(default)] pub to: Option<String>,
     #[serde(default)] pub q: Option<String>,
     #[serde(default)] pub limit: Option<i64>,
+    #[serde(default)] pub status: Option<String>,
+    #[serde(skip)] pub id: Option<String>,
 }
 
 fn bounded(v: &Option<String>, max: usize) -> Result<Option<String>, OpError> {
@@ -1252,11 +1380,13 @@ fn bounded(v: &Option<String>, max: usize) -> Result<Option<String>, OpError> {
 
 /// Documents with optional filters. Every filter is a bound parameter.
 async fn find_documents(repo: &ClientRepository, f: &DocQuery) -> Result<Vec<Value>, OpError> {
-    let mut sql = String::from("SELECT d.id, d.kind, d.title, d.signer_id, s.display_name, s.code, d.current_revision, d.period, d.amount, d.created_at, d.updated_at, d.template_id FROM esign_documents d JOIN esign_signers s ON s.id = d.signer_id WHERE 1 = 1");
+    let mut sql = String::from("SELECT d.id, d.kind, d.title, d.signer_id, s.display_name, s.code, d.current_revision, d.period, d.amount, d.created_at, d.updated_at, d.template_id, d.status, w.next_role FROM esign_documents d JOIN esign_signers s ON s.id = d.signer_id LEFT JOIN esign_workflow w ON w.document_id = d.id WHERE 1 = 1");
     let mut params = Vec::new();
     let mut add = |clause: &str, v: String, params: &mut Vec<DVal>| { params.push(DVal::t(v)); sql.push_str(&clause.replace("?", &format!("?{}", params.len()))); };
     if let Some(k) = bounded(&f.kind, 40)? { add(" AND d.kind = ?", k, &mut params); }
     if let Some(s) = bounded(&f.signer, 64)? { add(" AND d.signer_id = ?", s, &mut params); }
+    if let Some(s) = bounded(&f.id, 64)? { add(" AND d.id = ?", s, &mut params); }
+    if let Some(s) = bounded(&f.status, 20)? { add(" AND d.status = ?", s, &mut params); }
     if let Some(v) = bounded(&f.from, 10)? { add(" AND d.period >= ?", v, &mut params); }
     if let Some(v) = bounded(&f.to, 10)? { add(" AND d.period <= ?", v, &mut params); }
     if let Some(v) = bounded(&f.q, 80)? { add(" AND LOWER(d.title) LIKE ?", format!("%{}%", v.to_lowercase().replace(['%', '_'], "")), &mut params); }
@@ -1266,6 +1396,7 @@ async fn find_documents(repo: &ClientRepository, f: &DocQuery) -> Result<Vec<Val
     Ok(rows.iter().map(|r| json!({
         "id": r[0].s(), "kind": r[1].s(), "title": r[2].s(), "signer": {"id": r[3].s(), "name": r[4].s(), "code": r[5].s()},
         "current_revision": r[6].int(), "period": r[7].text(), "amount": r[8].text(), "created_at": r[9].s(), "updated_at": r[10].s(), "template_id": r[11].s(),
+        "status": r[12].s(), "next_role": r[13].text(),
     })).collect())
 }
 
@@ -1274,12 +1405,12 @@ async fn documents_handler(State(repo): State<ClientRepository>, Query(f): Query
 }
 
 async fn document_detail(repo: &ClientRepository, id: &str) -> Result<Value, OpError> {
-    let docs = find_documents(repo, &DocQuery { limit: Some(5000), ..Default::default() }).await?;
+    let docs = find_documents(repo, &DocQuery { id: Some(id.to_string()), limit: Some(1), ..Default::default() }).await?;
     let doc = docs.into_iter().find(|d| d["id"] == json!(id)).ok_or_else(|| OpError::NotFound("Document not found".into()))?;
     let revs = q(repo, "SELECT revision, template_version, content_json, content_sha256, pdf_sha256, seal_key, signed_at, origin, reason, client_ip FROM esign_revisions WHERE document_id = ?1 ORDER BY revision DESC", &[DVal::t(id)]).await?;
     let revisions: Vec<Value> = revs.iter().map(|r| {
         let content: Value = serde_json::from_str(&r[2].s()).unwrap_or(Value::Null);
-        json!({"revision": r[0].int(), "template_version": r[1].int(), "data": content["data"], "signature_type": content["signature"]["type"], "content_sha256": r[3].s(), "pdf_sha256": r[4].s(), "seal_key": r[5].s(), "signed_at": r[6].s(), "origin": r[7].s(), "reason": r[8].text(), "client_ip": r[9].text()})
+        json!({"revision": r[0].int(), "template_version": r[1].int(), "data": content["data"], "signature_type": content["signature"]["type"], "roles": content["roles"], "role": content["role"], "signer": content["signer"], "identity_method": content["identity_method"], "content_sha256": r[3].s(), "pdf_sha256": r[4].s(), "seal_key": r[5].s(), "signed_at": r[6].s(), "origin": r[7].s(), "reason": r[8].text(), "client_ip": r[9].text()})
     }).collect();
     let tpl_version = revisions.first().and_then(|r| r["template_version"].as_i64()).unwrap_or(1);
     let def = template_version(repo, doc["template_id"].as_str().unwrap_or(""), tpl_version).await?;

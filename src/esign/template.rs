@@ -40,6 +40,9 @@ pub struct FieldDef {
     /// Relative column width in the PDF and the kiosk grid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<f64>,
+    /// Signer role that fills this field (forms with several roles). None: the first role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -71,6 +74,9 @@ pub struct Section {
     pub checks: Vec<Check>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_totals: Vec<GroupTotal>,
+    /// Signer role that fills this table. None: the first role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
 }
 fn default_max_rows() -> usize { 50 }
 
@@ -146,8 +152,73 @@ fn check_field(f: &FieldDef, ctx: &str) -> Result<(), String> {
     Ok(())
 }
 
+pub const MAX_ROLES: usize = 4;
+
+fn str_list(v: Option<&Value>) -> Vec<String> {
+    v.and_then(Value::as_array).map(|g| g.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default()
+}
+
 impl Definition {
     pub fn section(&self, key: &str) -> Option<&Section> { self.sections.iter().find(|s| s.key == key) }
+
+    pub fn role_keys(&self) -> Vec<String> {
+        self.signer_roles.iter().map(|r| r.get("key").and_then(Value::as_str).unwrap_or("").to_string()).collect()
+    }
+    pub fn multi_role(&self) -> bool { self.signer_roles.len() > 1 }
+    pub fn first_role(&self) -> String { self.role_keys().into_iter().next().unwrap_or_else(|| "signer".into()) }
+    pub fn role(&self, key: &str) -> Option<&Value> { self.signer_roles.iter().find(|r| r.get("key").and_then(Value::as_str) == Some(key)) }
+    pub fn role_index(&self, key: &str) -> Option<usize> { self.role_keys().iter().position(|k| k == key) }
+    pub fn role_label(&self, key: &str) -> String {
+        self.role(key).and_then(|r| r.get("label")).and_then(Value::as_str).map(str::to_string).unwrap_or_else(|| key.to_string())
+    }
+    pub fn role_groups(&self, key: &str) -> Vec<String> { str_list(self.role(key).and_then(|r| r.get("groups"))) }
+    pub fn role_people(&self, key: &str) -> Vec<String> { str_list(self.role(key).and_then(|r| r.get("people"))) }
+    /// A fixed address the role is routed to (e.g. purchasing@...), if set.
+    pub fn role_email(&self, key: &str) -> Option<String> {
+        self.role(key).and_then(|r| r.get("email")).and_then(Value::as_str).map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty())
+    }
+    pub fn field_role<'a>(&'a self, f: &'a FieldDef) -> String { f.role.clone().unwrap_or_else(|| self.first_role()) }
+    pub fn section_role(&self, s: &Section) -> String { s.role.clone().unwrap_or_else(|| self.first_role()) }
+
+    /// The form as it is validated when role number `stage` (0-based) signs:
+    /// fields and tables of later roles are not required yet.
+    pub fn for_stage(&self, stage: usize) -> Definition {
+        if !self.multi_role() { return self.clone(); }
+        let keys = self.role_keys();
+        let later = |r: String| keys.iter().position(|k| *k == r).map(|i| i > stage).unwrap_or(false);
+        let mut d = self.clone();
+        let roles: Vec<String> = d.fields.iter().map(|f| self.field_role(f)).collect();
+        for (f, r) in d.fields.iter_mut().zip(roles) { if later(r) { f.required = false; } }
+        let sroles: Vec<String> = d.sections.iter().map(|s| self.section_role(s)).collect();
+        for (s, r) in d.sections.iter_mut().zip(sroles) {
+            if later(r) { s.min_rows = 0; for c in s.columns.iter_mut() { c.required = false; } }
+        }
+        d
+    }
+
+    /// Input for role `role`: its own fields and tables from `submitted`, every
+    /// other value from `previous` (the last sealed data). Calculated values are
+    /// dropped; the server works them out again.
+    pub fn merge_for_role(&self, previous: &Value, submitted: &Value, role: &str) -> Value {
+        let mut fields = Map::new();
+        for f in self.fields.iter().filter(|f| f.field_type != "calc" && f.field_type != "signature") {
+            let src = if self.field_role(f) == role { submitted } else { previous };
+            if let Some(v) = src.get("fields").and_then(|x| x.get(&f.key)) { fields.insert(f.key.clone(), v.clone()); }
+        }
+        let mut sections = Map::new();
+        for s in &self.sections {
+            let src = if self.section_role(s) == role { submitted } else { previous };
+            let rows: Vec<Value> = src.get("sections").and_then(|x| x.get(&s.key)).and_then(Value::as_array).map(|rows| rows.iter().map(|r| {
+                let mut o = Map::new();
+                for c in s.columns.iter().filter(|c| c.field_type != "calc") {
+                    if let Some(v) = r.get(&c.key) { o.insert(c.key.clone(), v.clone()); }
+                }
+                Value::Object(o)
+            }).collect()).unwrap_or_default();
+            sections.insert(s.key.clone(), Value::Array(rows));
+        }
+        json!({"fields": fields, "sections": sections})
+    }
 
     /// Signer groups allowed to sign this form (role 1). Empty: anyone active.
     pub fn signer_groups(&self) -> Vec<String> {
@@ -169,8 +240,19 @@ impl Definition {
     }
 
     fn validate_roles(&self) -> Result<(), String> {
-        if self.signer_roles.is_empty() || self.signer_roles.len() > 1 {
-            return Err("A form has exactly one signer role for now".into());
+        if self.signer_roles.is_empty() || self.signer_roles.len() > MAX_ROLES {
+            return Err(format!("A form has 1 to {MAX_ROLES} signer roles"));
+        }
+        let keys = self.role_keys();
+        if keys.iter().enumerate().any(|(i, k)| keys[..i].contains(k)) {
+            return Err("Signer role keys must be different".into());
+        }
+        let bad_role = |r: &Option<String>| r.as_ref().is_some_and(|k| !keys.contains(k));
+        if self.fields.iter().any(|f| bad_role(&f.role)) || self.sections.iter().any(|s| bad_role(&s.role) || s.columns.iter().any(|c| c.role.is_some())) {
+            return Err("A field or table names a signer role the form does not have (columns follow their table)".into());
+        }
+        if self.fields.iter().any(|f| f.field_type == "signature") && self.signer_roles.len() > 1 {
+            return Err("Forms with several signer roles print one signature block per role; remove the signature field".into());
         }
         for r in &self.signer_roles {
             let key = r.get("key").and_then(Value::as_str).unwrap_or("");
@@ -182,6 +264,12 @@ impl Definition {
                 let list = g.as_array().ok_or("Signer groups must be a list")?;
                 if list.len() > 20 || list.iter().any(|v| v.as_str().map(|s| !valid_group(s)).unwrap_or(true)) {
                     return Err("Signer groups must be short names (letters, digits, spaces, - and _)".into());
+                }
+            }
+            if let Some(e) = r.get("email").filter(|e| !e.is_null()) {
+                let e = e.as_str().ok_or("A role's email must be text")?;
+                if !e.is_empty() && (e.len() > 254 || !e.contains('@') || e.chars().any(|c| c.is_whitespace() || c.is_control())) {
+                    return Err(format!("Role '{label}': enter a valid email address or leave it empty"));
                 }
             }
             if let Some(g) = r.get("people") {
