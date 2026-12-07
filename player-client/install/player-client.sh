@@ -4,17 +4,109 @@ set -euo pipefail
 SERVER_URL="${SCREENTRA_SERVER_URL:-${RIPLEY_SERVER_URL:-}}"
 DISCOVERED_CA_B64=""
 DISCOVERED_SERVER_NAME=""
-INSTALL_DIR="${SCREENTRA_CLIENT_DIR:-/home/${SCREENTRA_BOARD_USER:-board}/.local/share/screentra-client}"
-# 0.1.13: helper links and user units belong to the player account, never /root/.local (the installer
-# usually runs as root through sudo).
-PLAYER_HOME="/home/${SCREENTRA_BOARD_USER:-board}"
-if [ "$(id -u)" = "0" ]; then
-    BIN_DIR="$PLAYER_HOME/.local/bin"
-    SYSTEMD_USER_DIR="$PLAYER_HOME/.config/systemd/user"
-else
-    BIN_DIR="$HOME/.local/bin"
-    SYSTEMD_USER_DIR="$HOME/.config/systemd/user"
+# online (default): a normal install on a running system. offline: the ISO installs into a chroot, so the installer
+# never talks to a service manager bus, never starts services and skips the first server check-in.
+SCREENTRA_INSTALL_MODE="${SCREENTRA_INSTALL_MODE:-online}"
+case "$SCREENTRA_INSTALL_MODE" in
+    online|offline) ;;
+    *) echo "ERROR: SCREENTRA_INSTALL_MODE must be online or offline, not '$SCREENTRA_INSTALL_MODE'." >&2; exit 1 ;;
+esac
+
+runtime_path_error() {
+    echo "ERROR: $*" >&2
+    echo "ERROR: nothing was changed." >&2
+    exit 1
+}
+
+# A runtime directory is unsafe when any part of its path is a symbolic link, or when it already contains a link
+# that leads outside the player install tree or the player's unit directory. The installer runs as root and writes
+# into these directories, so a planted link could redirect those writes into system files.
+validate_runtime_directory() {
+    local path="$1" current link resolved install_root unit_root
+    case "$path" in
+        /*) ;;
+        *) runtime_path_error "runtime path is not absolute: $path" ;;
+    esac
+    current="$path"
+    while [ -n "$current" ] && [ "$current" != "/" ]; do
+        if [ -L "$current" ]; then
+            runtime_path_error "runtime path $path goes through the symbolic link $current"
+        fi
+        current="${current%/*}"
+    done
+    if [ -d "$path" ]; then
+        install_root="$(readlink -m -- "${INSTALL_DIR:-/nonexistent/screentra-install}")"
+        unit_root="$(readlink -m -- "${SYSTEMD_USER_DIR:-/nonexistent/screentra-units}")"
+        while IFS= read -r -d '' link; do
+            resolved="$(readlink -m -- "$link")"
+            case "$resolved" in
+                "$install_root"/*|"$unit_root"/*|/usr/lib/systemd/user/*|/lib/systemd/user/*) ;;
+                *) runtime_path_error "runtime path $path contains the symbolic link $link, which leads to $resolved" ;;
+            esac
+        done < <(find "$path" -type l -print0 2>/dev/null)
+    fi
+}
+
+# The caller's HOME is only used for the caller's own tools. Fill it from passwd when the environment has none
+# (for example a systemd unit or `env -i`).
+if [ -z "${HOME:-}" ]; then
+    caller_lookup_status=0
+    caller_entry="$(getent passwd "$(id -un)")" || caller_lookup_status=$?
+    if [ "$caller_lookup_status" != 0 ] || [ -z "$caller_entry" ]; then
+        runtime_path_error "HOME is not set and the calling account has no passwd entry"
+    fi
+    HOME="$(printf '%s\n' "$caller_entry" | cut -d: -f6)"
+    export HOME
 fi
+
+# 0.1.18: every runtime path belongs to the player account and comes from its passwd entry, never from the caller's
+# HOME (the installer usually runs as root through sudo) and never from a guessed /home/<user>.
+PLAYER_USER="${SCREENTRA_BOARD_USER:-board}"
+case "$PLAYER_USER" in
+    root|[!a-z_]*|*[!a-z0-9_-]*) runtime_path_error "invalid player account name: '$PLAYER_USER'" ;;
+esac
+player_lookup_status=0
+PLAYER_ENTRY="$(getent passwd "$PLAYER_USER")" || player_lookup_status=$?
+case "$player_lookup_status" in
+    0)
+        PLAYER_UID="$(printf '%s\n' "$PLAYER_ENTRY" | cut -d: -f3)"
+        PLAYER_HOME="$(printf '%s\n' "$PLAYER_ENTRY" | cut -d: -f6)"
+        ;;
+    2)
+        # Not created yet; create_board_user makes it with this home.
+        PLAYER_UID=""
+        PLAYER_HOME="/home/$PLAYER_USER"
+        ;;
+    *)
+        runtime_path_error "could not look up the player account '$PLAYER_USER' (getent exit $player_lookup_status)"
+        ;;
+esac
+if [ "$PLAYER_UID" = "0" ]; then
+    runtime_path_error "the player account '$PLAYER_USER' has UID 0; the player must not run as root"
+fi
+case "$PLAYER_HOME" in
+    /*/*) ;;
+    *) runtime_path_error "unsafe home directory '$PLAYER_HOME' for the player account '$PLAYER_USER'" ;;
+esac
+case "$PLAYER_HOME" in
+    *//*|*/./*|*/../*|*/.|*/..|*/) runtime_path_error "home directory '$PLAYER_HOME' is not a normalized path" ;;
+esac
+if [ "${PLAYER_HOME##*/}" != "$PLAYER_USER" ]; then
+    runtime_path_error "home directory '$PLAYER_HOME' does not belong to the player account '$PLAYER_USER'"
+fi
+INSTALL_DIR="${SCREENTRA_CLIENT_DIR:-$PLAYER_HOME/.local/share/screentra-client}"
+case "$INSTALL_DIR" in
+    "$PLAYER_HOME"/*) ;;
+    *) runtime_path_error "install directory '$INSTALL_DIR' is not inside the player home $PLAYER_HOME" ;;
+esac
+case "$INSTALL_DIR/" in
+    *//*|*/./*|*/../*) runtime_path_error "install directory '$INSTALL_DIR' is not a normalized path" ;;
+esac
+BIN_DIR="$PLAYER_HOME/.local/bin"
+SYSTEMD_USER_DIR="$PLAYER_HOME/.config/systemd/user"
+validate_runtime_directory "$INSTALL_DIR"
+validate_runtime_directory "$BIN_DIR"
+validate_runtime_directory "$SYSTEMD_USER_DIR"
 CLIENT_ID_FILE="$INSTALL_DIR/client-id"
 HEARTBEAT="$INSTALL_DIR/screentra-client-heartbeat.py"
 RENDERER="$INSTALL_DIR/screentra-client-renderer.py"
@@ -183,6 +275,32 @@ run_privileged() {
     fi
 }
 
+# BEGIN SETUP SERVICE HELPER
+# System units go through player_systemctl. In offline mode (chroot) only enable/disable run, against the unit files
+# (`systemctl --root=/`), and nothing is started, stopped or reloaded.
+player_systemctl() {
+    if [ "${SCREENTRA_INSTALL_MODE:-online}" = offline ]; then
+        local action="${1:-}" unit units=()
+        case "$action" in
+            enable|disable)
+                shift
+                for unit in "$@"; do
+                    case "$unit" in
+                        --now) ;;
+                        *) units+=("$unit") ;;
+                    esac
+                done
+                if [ "${#units[@]}" -gt 0 ]; then
+                    run_privileged systemctl --root=/ "$action" "${units[@]}"
+                fi
+                ;;
+        esac
+        return 0
+    fi
+    run_privileged systemctl "$@"
+}
+# END SETUP SERVICE HELPER
+
 install_client_update_public_key() {
     local source="${SCREENTRA_CLIENT_UPDATE_PUBLIC_KEY_SOURCE:-$INSTALLER_DIR/screentra-cast-client-update.pub}"
     local target="/etc/screentra-cast/client-update-signing.pub"
@@ -250,8 +368,8 @@ PathExistsGlob=/run/screentra-cast/control/restart-kiosk@*
 [Install]
 WantedBy=multi-user.target
 EOF_CONTROL
-    run_privileged systemctl daemon-reload
-    run_privileged systemctl enable --now screentra-cast-kiosk-control.path || echo "WARNING: kiosk control path unit could not be enabled." >&2
+    player_systemctl daemon-reload
+    player_systemctl enable --now screentra-cast-kiosk-control.path || echo "WARNING: kiosk control path unit could not be enabled." >&2
 }
 
 install_screentra_cast_service() {
@@ -363,12 +481,12 @@ EOF_LOGROTATE_TIMER
     fi
     # Install and enable the systemd unit
     run_privileged install -m 0644 "$unit_src" /etc/systemd/system/screentra-cast-kiosk@.service
-    run_privileged systemctl daemon-reload
+    player_systemctl daemon-reload
     if [ -n "$logrotate_bin" ]; then
-        run_privileged systemctl enable --now screentra-cast-logrotate.timer >/dev/null 2>&1 \
+        player_systemctl enable --now screentra-cast-logrotate.timer >/dev/null 2>&1 \
             || echo "WARNING: could not enable screentra-cast-logrotate.timer; kiosk.log rotation falls back to the distro's daily logrotate."
     fi
-    if ! run_privileged systemctl enable --now screentra-cast-kiosk@0.service; then
+    if ! player_systemctl enable --now screentra-cast-kiosk@0.service; then
         echo "WARNING: could not start screentra-cast-kiosk@0.service from this session; it remains enabled for the next physical seat login."
     fi
     run_privileged rm -rf -- "$stage_dir"
@@ -580,14 +698,14 @@ Unit=screentra-client-updater.service
 WantedBy=multi-user.target
 EOF_UPDATER_PATH
     run_privileged chmod 0644 "$updater_unit" "$updater_path"
-    run_privileged systemctl daemon-reload
-    run_privileged systemctl enable --now screentra-client-updater.path
+    player_systemctl daemon-reload
+    player_systemctl enable --now screentra-client-updater.path
 }
 # ── Create the appliance board user ───────────────────────────────────────────
 # The board user runs the display compositor (sway) and renderer.
 create_board_user() {
-    local board_user="${SCREENTRA_BOARD_USER:-board}"
-    local board_home="/home/$board_user"
+    local board_user="$PLAYER_USER"
+    local board_home="$PLAYER_HOME"
     if id "$board_user" &>/dev/null; then
         echo "[board] user already exists"
     else
@@ -914,10 +1032,11 @@ install_gpu_telemetry_dependencies() {
 
 # Make sure dbus is up — required for logind and chromium.
 ensure_dbus() {
+    if [ "${SCREENTRA_INSTALL_MODE:-online}" = offline ]; then return 0; fi
     if pgrep -x dbus-daemon >/dev/null 2>&1; then return 0; fi
     if [ -x /run/dbus ]; then return 0; fi
     if command -v systemctl >/dev/null 2>&1; then
-        run_privileged systemctl enable --now dbus.service >/dev/null 2>&1 || true
+        player_systemctl enable --now dbus.service >/dev/null 2>&1 || true
     fi
 }
 
@@ -976,8 +1095,8 @@ install_screentra_ca_trust() {
         # installer is invoked through sudo, HOME points at /root, so writing
         # only the invoking user's NSS database leaves the board browser with
         # ERR_CERT_AUTHORITY_INVALID even though curl trusts the system CA.
-        local board_user="${SCREENTRA_BOARD_USER:-board}"
-        local board_home="/home/$board_user"
+        local board_user="$PLAYER_USER"
+        local board_home="$PLAYER_HOME"
         local nss_dir="$board_home/.pki/nssdb"
         if id "$board_user" >/dev/null 2>&1 && [ -d "$board_home" ]; then
             run_privileged install -d -o "$board_user" -g "$board_user" -m 0700 "$board_home/.pki" "$nss_dir"
@@ -1051,6 +1170,8 @@ ensure_user_groups() {
 }
 
 ensure_seat_daemon() {
+    # Offline (chroot) installs have no running seat to probe; the ISO enables seatd itself.
+    if [ "${SCREENTRA_INSTALL_MODE:-online}" = offline ]; then return 0; fi
     # Prefer logind (Debian default). Fall back to seatd.
     # Probe logind via loginctl rather than systemctl, because on Debian
     # systemd-logind is a D-Bus-activated daemon and 'systemctl is-active'
@@ -1061,7 +1182,7 @@ ensure_seat_daemon() {
     if [ "$seat_ok" = "1" ]; then return 0; fi
     # No seat daemon — try to start one. Prefer logind if installed.
     if [ -x /lib/systemd/systemd-logind ] || [ -x /usr/lib/systemd/systemd-logind ] || systemctl list-unit-files systemd-logind.service >/dev/null 2>&1; then
-        if run_privileged systemctl enable --now systemd-logind.service >/dev/null 2>&1; then
+        if player_systemctl enable --now systemd-logind.service >/dev/null 2>&1; then
             sleep 1
             if command -v loginctl >/dev/null 2>&1 && loginctl 2>/dev/null | grep -q . ; then
                 echo "Started systemd-logind for kiosk display takeover."
@@ -1070,7 +1191,7 @@ ensure_seat_daemon() {
         fi
     fi
     if command -v seatd >/dev/null 2>&1; then
-        if run_privileged systemctl enable --now seatd.service >/dev/null 2>&1; then
+        if player_systemctl enable --now seatd.service >/dev/null 2>&1; then
             sleep 1
             if pgrep -x seatd >/dev/null 2>&1; then
                 echo "Started seatd for kiosk display takeover."
@@ -1084,7 +1205,7 @@ ensure_seat_daemon() {
             read -r -p "No seat daemon running. Install seatd now? [Y/n] " ans < /dev/tty || ans="y"
             case "$ans" in [nN]*) echo "Skipped. Install logind or seatd before starting the kiosk browser."; return 0;; esac
         fi
-        if run_privileged apt-get install -y seatd >/dev/null 2>&1 && run_privileged systemctl enable --now seatd.service >/dev/null 2>&1; then
+        if run_privileged apt-get install -y seatd >/dev/null 2>&1 && player_systemctl enable --now seatd.service >/dev/null 2>&1; then
             sleep 1
             if pgrep -x seatd >/dev/null 2>&1; then
                 echo "Installed and started seatd."
@@ -7398,9 +7519,9 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 EOF_SYSTEM_HEARTBEAT
-run_privileged systemctl daemon-reload
-run_privileged systemctl enable screentra-client-heartbeat.service
-run_privileged systemctl restart screentra-client-heartbeat.service
+player_systemctl daemon-reload
+player_systemctl enable screentra-client-heartbeat.service
+player_systemctl restart screentra-client-heartbeat.service
 
 SYSTEM_ACTOR_UNIT="/etc/systemd/system/screentra-client-actor.service"
 run_privileged tee "$SYSTEM_ACTOR_UNIT" >/dev/null <<EOF_SYSTEM_ACTOR
@@ -7444,11 +7565,11 @@ WantedBy=multi-user.target
 EOF_SYSTEM_ACTOR
 
 # Remove the retired local admin dashboard from upgrades as well as fresh installs.
-run_privileged systemctl disable --now screentra-client-admin.service >/dev/null 2>&1 || true
+player_systemctl disable --now screentra-client-admin.service >/dev/null 2>&1 || true
 run_privileged rm -f /etc/systemd/system/screentra-client-admin.service
-run_privileged systemctl daemon-reload
-run_privileged systemctl enable screentra-client-actor.service
-run_privileged systemctl restart screentra-client-actor.service
+player_systemctl daemon-reload
+player_systemctl enable screentra-client-actor.service
+player_systemctl restart screentra-client-actor.service
 
 # Final ownership pass: generated helpers and service metadata must be
 # readable by the appliance runtime user.
@@ -7548,7 +7669,11 @@ fi
 # leave the complete appliance tree owned by the runtime user.
 run_privileged chown -R "${SCREENTRA_BOARD_USER:-board}:${SCREENTRA_BOARD_USER:-board}" "$INSTALL_DIR"
 
-"$HEARTBEAT" --once --server "$SERVER_URL" --client-id "$CLIENT_ID" --name "$CLIENT_NAME" --role "$ROLE" --version "$VERSION"
+if [ "$SCREENTRA_INSTALL_MODE" = offline ]; then
+    echo "Offline install: skipping the first check-in; the heartbeat service registers with $SERVER_URL on first boot."
+else
+    "$HEARTBEAT" --once --server "$SERVER_URL" --client-id "$CLIENT_ID" --name "$CLIENT_NAME" --role "$ROLE" --version "$VERSION"
+fi
 
 echo "Screentra player client installed."
 echo "Server: $SERVER_URL"

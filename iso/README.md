@@ -118,21 +118,20 @@ ISO build, disposable UEFI installation, disk-only reboot (normal and fallback
 EFI), SSH access, enrollment, native Wayland/DRM and persistent runtime checks
 remain required before physical installation.
 
-## Test status (0.1.17)
+## Test status
 
-`iso/tests/test_installer_contract.py` runs in CI. It had 20 failing cases (counting subtests) since the initial
-source snapshot:
+`iso/tests/test_installer_contract.py` runs in CI and passes in full (20 tests) since 0.1.18. The contract tests
+read the installer source `player-client/install/player-client.sh`; the generated installer only differs inside its
+embedded heredocs.
 
-- **Fixed (2 tests):** the completion gate (`verify_boot_files`) and `grub-install --bootloader-id` used the
-  unquoted EFI directory `Screentra Cast`, so bash split it at the space. `verify_boot_files` always failed on a real
-  install, and grub got a stray `Cast` argument. Both are quoted now.
-- **Quarantined (9 tests, skipped with a reason):** they describe player-installer behaviour that
-  `static/install/player-client.sh` does not have yet:
-  - home lookup through `getent passwd` instead of `/home/$SCREENTRA_BOARD_USER` or the caller's `$HOME`
-  - a runtime path guard that rejects unsafe users, homes and install directories (and symlink escapes) before
-    anything is changed
-  - an offline install mode (`SCREENTRA_INSTALL_MODE=offline`, a `player_systemctl` wrapper that never contacts the
-    user bus)
-
-  Implementing them changes the signed player installer. That needs its own release and a re-signed installer, so
-  it is left for a follow-up. Remove the `@unittest.skip` lines as each contract lands.
+- **0.1.17:** the completion gate (`verify_boot_files`) and `grub-install --bootloader-id` used the unquoted EFI
+  directory `Screentra Cast`, so bash split it at the space. Both are quoted now.
+- **0.1.18:** the nine tests quarantined in 0.1.17 pass. The player installer now
+  - takes the player home from `getent passwd` (an account that does not exist yet gets `/home/<user>`; any other
+    lookup failure stops the install) and never uses the caller's `$HOME` for runtime paths;
+  - refuses, before changing anything, a player account named `root` or with UID 0, an invalid account name, a home
+    that is not a normalized path ending in the account name, an install directory outside that home, and runtime
+    directories that pass through a symbolic link or contain links leading outside the player tree;
+  - has an offline mode (`SCREENTRA_INSTALL_MODE=offline`, which `iso/client-install.sh` already sets for the chroot
+    install): `player_systemctl` only enables or disables unit files with `systemctl --root=/`, never starts or
+    reloads anything, the D-Bus and seat probes are skipped, and the first server check-in waits for first boot.
