@@ -99,6 +99,7 @@ in that live boot. Remove the ISO and reboot; no automatic reboot is performed.
 bash -n iso/client-install.sh
 bash -n iso/installer-contract.sh
 bash -n iso/build-iso.sh
+python3 tools/stamp-player-installer.py >/dev/null  # the served installer is a build output
 bash -n static/install/player-client.sh
 python3 -m unittest discover -s iso/tests -v
 git diff --check

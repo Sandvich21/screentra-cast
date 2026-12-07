@@ -1,3 +1,8 @@
+"""Signed player installer contract.
+
+Run after a signed build: `tools/stamp-player-installer.py --ephemeral-key --bundle` (CI dry run) or the release
+workflow's `--sign-key ... --pinned-pub ... --bundle`. The installer, signature and bundle are build outputs.
+"""
 import json
 from pathlib import Path
 
@@ -25,7 +30,7 @@ compile(INSTALLER[actor_start:actor_end], "player-client-actor.update_client", "
 assert "signature" in BUNDLE_BUILDER
 
 signature = ROOT / "static/install/player-client.sh.sig"
-assert signature.is_file(), "signed player installer is missing"
+assert signature.is_file(), "signed player installer is missing; run tools/stamp-player-installer.py --ephemeral-key --bundle"
 assert signature.stat().st_size > 0
 
 manifest = json.loads((ROOT / "static/install/player-client-bundle.tar.gz.json").read_text())

@@ -92,24 +92,27 @@ jobs:
             "$RUNNER_TEMP/addon-signing.key" "$RUNNER_TEMP/addon-seed"
           rm -f "$RUNNER_TEMP/addon-signing.key"
 
-      - name: Regenerate and sign the served player installer
+      - name: Stamp, sign, and bundle the served player installer
         env:
           CLIENT_UPDATE_SIGNING_KEY: ${{ secrets.SCREENTRA_CAST_CLIENT_UPDATE_SIGNING_KEY }}
         run: |
           set -euo pipefail
-          # The server bundle serves static/install/player-client.sh(.sig) to clients, which verify it against the
-          # pinned client-update key; regenerate it from the player sources and sign it so it never ships stale.
-          python3 player-client/scripts/build-installer.py
-          cp player-client/static/install/player-client.sh static/install/player-client.sh
+          test -n "$CLIENT_UPDATE_SIGNING_KEY" || {
+            echo 'SCREENTRA_CAST_CLIENT_UPDATE_SIGNING_KEY is not configured' >&2
+            exit 1
+          }
+          # The served installer, its signature and the player bundle are build outputs (not committed). Stamp the
+          # installer from the player sources and release-tag.txt, sign it, refuse a key that players do not pin,
+          # and build static/install/player-client-bundle.tar.gz, so the server bundle below ships all of them fresh.
           umask 077
           printf '%s\n' "$CLIENT_UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/client-installer-signing.key"
-          openssl pkeyutl -sign -rawin -inkey "$RUNNER_TEMP/client-installer-signing.key" \
-            -in static/install/player-client.sh -out static/install/player-client.sh.sig
-          openssl pkey -in "$RUNNER_TEMP/client-installer-signing.key" -pubout -out "$RUNNER_TEMP/client-installer-signing.pub"
-          openssl pkeyutl -verify -rawin -pubin -inkey "$RUNNER_TEMP/client-installer-signing.pub" \
-            -sigfile static/install/player-client.sh.sig -in static/install/player-client.sh
-          cp static/install/player-client.sh.sig player-client/static/install/player-client.sh.sig
+          python3 tools/stamp-player-installer.py \
+            --sign-key "$RUNNER_TEMP/client-installer-signing.key" \
+            --pinned-pub static/install/screentra-cast-client-update.pub \
+            --bundle
           rm -f "$RUNNER_TEMP/client-installer-signing.key"
+          python3 tests/client-update-signature.integration.py
+          git diff --exit-code -- static player-client
 
       - name: Build and verify signed update bundle
         env:

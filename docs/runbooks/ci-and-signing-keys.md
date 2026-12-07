@@ -38,21 +38,24 @@ install nightlies sets `SCREENTRA_CAST_UPDATE_VERIFY_KEY=/etc/screentra-cast/nig
 The release workflow keeps using `SCREENTRA_CAST_SERVER_UPDATE_SIGNING_KEY`. The add-on and client-update keys are
 unchanged in both workflows: the add-on key is the one built into the binary, and players pin one client-update key.
 
-## The committed player installer stays on its last signed stamp
+## The player installer is stamped and signed at build time (0.1.18)
 
-`static/install/player-client.sh` and its copy under `player-client/static/install/` are committed together with
-`player-client.sh.sig`, a detached Ed25519 signature made with the client-update key. Players pin that key and refuse an
-installer whose signature does not verify, and `tests/client-update-signature.integration.py` checks the committed pair.
+The served installer (`static/install/player-client.sh`), its copy under `player-client/static/install/`, their
+detached `player-client.sh.sig`, and `static/install/player-client-bundle.tar.gz(.json)` are build outputs. They are
+git-ignored and never committed, so a checkout can no longer carry a stale stamp or a signature for old sources.
+`tools/stamp-player-installer.py` produces them:
 
-Re-running `player-client/scripts/build-installer.py` in a checkout changes the version stamp (and picks up any player
-source changes since the last signing), which invalidates the committed `.sig`. The client-update private key exists
-only as the `SCREENTRA_CAST_CLIENT_UPDATE_SIGNING_KEY` Actions secret, so the stamp is not refreshed by hand. As of
-0.1.17 the committed copy still carries the 0.1.13 stamp; this is expected.
+| Command | Used by | Result |
+| --- | --- | --- |
+| `tools/stamp-player-installer.py` | tests (`tests/conftest.py`), the JS test job, `iso/build-iso.sh`, local runs | Generated and stamped from `release-tag.txt`; unsigned. |
+| `tools/stamp-player-installer.py --ephemeral-key --bundle` | CI (Rust and Python jobs) | Signed with a throwaway key; player bundle built; a dry-run server update bundle is built and checked. Nothing is published. |
+| `tools/stamp-player-installer.py --sign-key KEY --pinned-pub static/install/screentra-cast-client-update.pub --bundle` | release and nightly workflows | Signed with the `SCREENTRA_CAST_CLIENT_UPDATE_SIGNING_KEY` secret; refuses a key that does not match the pinned public key; the server update bundle then ships the fresh installer, signature and player bundle. |
 
-What ships is always current: the release and nightly workflows regenerate the installer from the player sources,
-stamp it from `release-tag.txt`, sign it, verify it, and put that pair in the server update bundle and the
-player-client bundle. Only a server run straight from a git checkout serves the older committed installer.
+`tools/build-player-client-bundle.py` also refuses a signing key that does not match an existing pinned
+`screentra-cast-client-update.pub` (players would reject the installer) unless `SCREENTRA_CAST_ALLOW_UNPINNED_CLIENT_KEY=1`
+is set for a dry run, and it never overwrites the pinned key file. `tests/client-update-signature.integration.py`
+checks a signed build.
 
-To refresh the committed pair, a maintainer with the client-update key runs `build-installer.py`, copies the output to
-`static/install/player-client.sh`, signs both with `openssl pkeyutl -sign -rawin`, and commits the installer and
-`.sig` together.
+A server run straight from a git checkout serves an installer only after `tools/stamp-player-installer.py` has run,
+and that installer is unsigned unless it was signed with the client-update key; players refuse unsigned updates.
+Test servers deployed from a dev build (not a release bundle) are in the same position.

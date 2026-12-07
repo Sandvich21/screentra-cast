@@ -66,6 +66,8 @@ install -m 0755 "$ROOT_DIR/client-install.sh" config/includes.chroot/usr/local/s
 install -m 0644 "$ROOT_DIR/installer-contract.sh" config/includes.chroot/usr/local/sbin/installer-contract.sh
 install -m 0755 "$ROOT_DIR/role-setup.sh" config/includes.chroot/usr/local/sbin/screentra-cast-iso-setup
 install -m 0644 "$ROOT_DIR/screentra-cast-iso-setup.service" config/includes.chroot/etc/systemd/system/screentra-cast-iso-setup.service
+# The player installer is a build output (not committed): stamp it from the sources for this release.
+python3 "$PROJECT_DIR/tools/stamp-player-installer.py" >/dev/null
 install -m 0755 "$PROJECT_DIR/static/install/player-client.sh" config/includes.chroot/opt/screentra-cast/install/player-client.sh
 install -m 0755 "$PROJECT_DIR/static/install/screentra-cast-server-install.sh" config/includes.chroot/opt/screentra-cast/install/server-install.sh
 install -m 0755 "$PROJECT_DIR/static/install/screentra-cast-appliance-install.sh" config/includes.chroot/opt/screentra-cast/install/appliance-install.sh

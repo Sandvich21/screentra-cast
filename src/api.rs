@@ -1776,7 +1776,12 @@ mod static_files_tests {
 
     #[tokio::test]
     async fn installers_and_signatures_are_served_byte_for_byte() {
-        for path in ["/install/player-client.sh", "/install/player-client.sh.sig", "/install/player-client-bundle.tar.gz"] {
+        // The stamped player installer, its signature and the player bundle are build outputs
+        // (tools/stamp-player-installer.py; CI generates them before this test). Committed installers always exist.
+        let committed = ["/install/player-client-bundle-install.sh", "/install/screentra-cast-server-install.sh", "/install/screentra-cast-client-update.pub"];
+        let generated = ["/install/player-client.sh", "/install/player-client.sh.sig", "/install/player-client-bundle.tar.gz"];
+        let present = generated.into_iter().filter(|path| std::path::Path::new(&format!("static{path}")).is_file());
+        for path in committed.into_iter().chain(present) {
             let r = get(path, &[(header::ACCEPT_ENCODING, "gzip, br")]).await;
             assert_eq!(r.status(), StatusCode::OK, "{path}");
             assert!(r.headers().get(header::CONTENT_ENCODING).is_none(), "{path} must not be compressed");
@@ -1784,7 +1789,7 @@ mod static_files_tests {
             let body = to_bytes(r.into_body(), usize::MAX).await.unwrap();
             assert_eq!(&body[..], &std::fs::read(format!("static{path}")).unwrap()[..], "{path}");
         }
-        let ranged = get("/install/player-client-bundle.tar.gz", &[(header::RANGE, "bytes=0-9"), (header::ACCEPT_ENCODING, "gzip")]).await;
+        let ranged = get("/install/player-client-bundle-install.sh", &[(header::RANGE, "bytes=0-9"), (header::ACCEPT_ENCODING, "gzip")]).await;
         assert_eq!(ranged.status(), StatusCode::PARTIAL_CONTENT);
         assert_eq!(to_bytes(ranged.into_body(), usize::MAX).await.unwrap().len(), 10);
     }

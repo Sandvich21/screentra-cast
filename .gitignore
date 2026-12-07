@@ -25,3 +25,12 @@ player-client/**/*.db
 
 # Keep generated installer bundles that are small enough for source distribution.
 # Large release binaries, ISOs, and static archives belong in GitHub Releases.
+
+# Build outputs: the stamped (and, in release/nightly builds, signed) player installer and the player bundle.
+# tools/stamp-player-installer.py generates them; they are never committed, so they cannot go stale.
+/player-client/static/install/player-client.sh
+/player-client/static/install/player-client.sh.sig
+/static/install/player-client.sh
+/static/install/player-client.sh.sig
+/static/install/player-client-bundle.tar.gz
+/static/install/player-client-bundle.tar.gz.json
