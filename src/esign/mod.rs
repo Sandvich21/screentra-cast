@@ -35,6 +35,8 @@ pub mod template;
 mod widths;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_p2;
 
 use crate::api::ClientRepository;
 use crate::interactive_data::{q, tx, x, DStmt, DVal, FieldError, OpError, TxError};
@@ -788,6 +790,7 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         key_fingerprint: &key.fingerprint, supersedes: if countersign { None } else { previous.as_ref().map(|(r, _)| (*r, reason.clone().unwrap_or_default())) },
         preview: false,
         roles: content.get("roles").and_then(Value::as_array).map(|roles| roles.iter().map(render::RoleBlock::from_state).collect()).unwrap_or_default(),
+        signer_external: signer.external,
     });
     let pdf_sha = seal::sha256_hex(&pdf_bytes);
     let sig = key.sign(&seal::seal_message(&doc_id, revision, &content_sha, &pdf_sha));
@@ -828,7 +831,10 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         (TxError::Expectation(_), Some(_)) => deny(StatusCode::CONFLICT, "This draft changed while it was being signed; reload it and sign again"),
         _ => tx_err(e, "Document").into_response(),
     })?;
-    Ok(json!({"document_id": doc_id, "revision": revision, "title": title, "content_sha256": content_sha, "pdf_sha256": pdf_sha, "seal_key": key.fingerprint, "signed_at": signed_at_s, "data": computed.data, "status": doc_status, "next_role": next_role, "next_role_label": next_role.as_ref().map(|r| def.role_label(r))}))
+    let result = json!({"document_id": doc_id, "revision": revision, "title": title, "content_sha256": content_sha, "pdf_sha256": pdf_sha, "seal_key": key.fingerprint, "signed_at": signed_at_s, "data": computed.data, "status": doc_status, "next_role": next_role, "next_role_label": next_role.as_ref().map(|r| def.role_label(r))});
+    // A multi-role form moves on: email the next role (in the background).
+    portal::after_sign(repo, &result);
+    Ok(result)
 }
 
 fn identity_label(method: &str) -> &'static str {

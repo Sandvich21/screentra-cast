@@ -48,6 +48,7 @@ pub(super) async fn preview_handler(Json(p): Json<PreviewPayload>) -> Response {
         audit: vec![render::AuditRow { label: "Preview".into(), value: "Not a signed document. Nothing on this page is sealed.".into() }],
         events: vec![], content_sha256: "-", key_fingerprint: "-", supersedes: None, preview: true,
         roles: if def.multi_role() { def.role_keys().iter().map(|k| render::RoleBlock { label: def.role_label(k), name: String::new(), code: String::new(), signature: Value::Null, signed_at: String::new(), signed: false, external: false }).collect() } else { vec![] },
+        signer_external: false,
     });
     let name = format!("{}.pdf", random_token());
     {

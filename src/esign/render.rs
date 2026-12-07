@@ -38,6 +38,8 @@ pub struct RenderInput<'a> {
     /// Forms with several signer roles: one block per role, signed or waiting.
     /// Empty: the single signer above.
     pub roles: Vec<RoleBlock>,
+    /// The single signer is outside the organization (no employee code).
+    pub signer_external: bool,
 }
 
 /// One signer role's block on a multi-role form.
@@ -86,7 +88,7 @@ fn is_numeric(c: &FieldDef) -> bool { matches!(c.field_type.as_str(), "number" |
 fn signature_block(d: &mut Doc, inp: &RenderInput) {
     if inp.roles.is_empty() {
         let label = inp.def.signature_label();
-        return one_signature(d, inp, &label, inp.signer_name, inp.signer_code, inp.signature, inp.signed_at_display, false);
+        return one_signature(d, inp, &label, inp.signer_name, inp.signer_code, inp.signature, inp.signed_at_display, inp.signer_external);
     }
     for r in &inp.roles {
         if r.signed {

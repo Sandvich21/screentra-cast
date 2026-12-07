@@ -80,7 +80,7 @@ fn evaluator_rejects_unsafe_or_malformed_input() {
 
 fn tpl(kind: &str) -> Definition { template::builtin().into_iter().find(|(k, _)| k == kind).unwrap().1 }
 
-fn timesheet_values() -> Value {
+pub(super) fn timesheet_values() -> Value {
     json!({
         "fields": {"week_start": "2026-12-07", "department": "Maintenance"},
         "sections": {"entries": [
@@ -134,7 +134,7 @@ fn timesheet_checks_and_required_fields() {
     assert!(empty.iter().any(|e| e.key == "entries" && e.message.contains("at least 1")));
 }
 
-fn requisition_values() -> Value {
+pub(super) fn requisition_values() -> Value {
     json!({
         "fields": {"department": "Maintenance", "tax_rate": 7},
         "sections": {"items": [
@@ -218,11 +218,11 @@ fn sample_pdf(signature: Value) -> Vec<u8> {
         pdf_date: "D:20261206220000Z", consent_text: template::CONSENT_TEXT,
         audit: vec![render::AuditRow { label: "Client address".into(), value: "10.0.0.5".into() }],
         events: vec![render::Event { at: "2026-12-06".into(), text: "Signed (paren ) and \\ backslash".into() }],
-        content_sha256: &"ab".repeat(32), key_fingerprint: "SHA256:00", supersedes: None, preview: false, roles: vec![],
+        content_sha256: &"ab".repeat(32), key_fingerprint: "SHA256:00", supersedes: None, preview: false, roles: vec![], signer_external: false,
     })
 }
 
-fn drawn() -> Value { json!({"type": "drawn", "width": 600, "height": 200, "strokes": [[[10, 100], [80, 40], [150, 160], [220, 60], [300, 120]], [[320, 100], [420, 100], [500, 60]]]}) }
+pub(super) fn drawn() -> Value { json!({"type": "drawn", "width": 600, "height": 200, "strokes": [[[10, 100], [80, 40], [150, 160], [220, 60], [300, 120]], [[320, 100], [420, 100], [500, 60]]]}) }
 
 #[test]
 fn pdf_is_well_formed_flat_and_deterministic() {
@@ -343,7 +343,7 @@ fn init_key() {
     });
 }
 
-fn test_repo() -> ClientRepository {
+pub(super) fn test_repo() -> ClientRepository {
     init_key();
     let path = std::env::temp_dir().join(format!("esign-test-{}.db", Uuid::new_v4())).to_string_lossy().into_owned();
     ClientRepository::Sqlite(std::sync::Arc::new(crate::db::Database::open(&path).unwrap()))
@@ -358,16 +358,16 @@ thread_local! {
     };
 }
 
-fn app(repo: &ClientRepository) -> Router {
+pub(super) fn app(repo: &ClientRepository) -> Router {
     router::<ClientRepository>()
         .layer(Extension(crate::middleware::AuthenticatedPrincipal { username: "admin".into(), role: "admin".into() }))
         .layer(Extension(ConnectInfo(TEST_ADDR.with(|a| *a))))
         .with_state(repo.clone())
 }
 
-struct Resp { status: StatusCode, body: Value, bytes: Vec<u8>, headers: HeaderMap }
+pub(super) struct Resp { pub(super) status: StatusCode, pub(super) body: Value, pub(super) bytes: Vec<u8>, pub(super) headers: HeaderMap }
 
-async fn send(repo: &ClientRepository, method: &str, uri: &str, body: Option<Value>, headers: &[(&str, &str)]) -> Resp {
+pub(super) async fn send(repo: &ClientRepository, method: &str, uri: &str, body: Option<Value>, headers: &[(&str, &str)]) -> Resp {
     let mut b = Request::builder().method(method).uri(uri);
     for (k, v) in headers { b = b.header(*k, *v); }
     let req = match body {
@@ -377,7 +377,7 @@ async fn send(repo: &ClientRepository, method: &str, uri: &str, body: Option<Val
     raw(repo, req).await
 }
 
-async fn raw(repo: &ClientRepository, req: Request<Body>) -> Resp {
+pub(super) async fn raw(repo: &ClientRepository, req: Request<Body>) -> Resp {
     let res = app(repo).oneshot(req).await.unwrap();
     let status = res.status();
     let headers = res.headers().clone();
@@ -386,7 +386,7 @@ async fn raw(repo: &ClientRepository, req: Request<Body>) -> Resp {
     Resp { status, body, bytes, headers }
 }
 
-async fn setup(repo: &ClientRepository) -> (String, String) {
+pub(super) async fn setup(repo: &ClientRepository) -> (String, String) {
     for (code, name, pin) in [("E100", "Ada Lovelace", "4821"), ("E200", "Grace Hopper", "7395")] {
         let r = send(repo, "POST", "/api/esign/signers", Some(json!({"code": code, "name": name, "pin": pin, "email": "x@example.com"})), &[]).await;
         assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
@@ -828,7 +828,7 @@ async fn starter_layout_endpoint_maps_the_form_and_its_rows() {
     assert_eq!(r2.body["binding"]["esign"]["mode"], json!("entry"));
 }
 
-async fn publish_bound_layout(repo: &ClientRepository, template: &str, binding: Value) -> (String, i64) {
+pub(super) async fn publish_bound_layout(repo: &ClientRepository, template: &str, binding: Value) -> (String, i64) {
     ensure_templates(repo).await.unwrap();
     let t = load_template(repo, template).await.unwrap().unwrap();
     let mut b: layout::EsignBinding = serde_json::from_value(json!({"template_id": t.id})).unwrap();
@@ -854,14 +854,14 @@ async fn publish_bound_layout(repo: &ClientRepository, template: &str, binding: 
     (layout_id, rev)
 }
 
-fn entry(layout_id: &str, rev: i64, client: &str, at: &str, values: Value) -> crate::interactive_data::SubmitPayload {
+pub(super) fn entry(layout_id: &str, rev: i64, client: &str, at: &str, values: Value) -> crate::interactive_data::SubmitPayload {
     crate::interactive_data::SubmitPayload {
         id: Uuid::new_v4().to_string(), client_id: client.into(), display_index: Some(0), layout_id: layout_id.into(), layout_revision: Some(rev),
         values: values.as_object().cloned().unwrap(), collected_at: Some(at.into()), consent: None, session_id: None,
     }
 }
 
-async fn submit_entry(repo: &ClientRepository, p: &crate::interactive_data::SubmitPayload) -> Result<(bool, Value), (StatusCode, Value)> {
+pub(super) async fn submit_entry(repo: &ClientRepository, p: &crate::interactive_data::SubmitPayload) -> Result<(bool, Value), (StatusCode, Value)> {
     let clone = crate::interactive_data::SubmitPayload { id: p.id.clone(), client_id: p.client_id.clone(), display_index: p.display_index, layout_id: p.layout_id.clone(), layout_revision: p.layout_revision, values: p.values.clone(), collected_at: p.collected_at.clone(), consent: p.consent, session_id: p.session_id.clone() };
     match crate::interactive_data::submit_record(repo, clone, true, Some("10.0.0.9")).await {
         Ok(crate::interactive_data::SubmitOutcome::Saved(v)) => Ok((true, v)),

@@ -436,7 +436,7 @@ async fn portal_sign(repo: &ClientRepository, conn: Conn, headers: HeaderMap, p:
     let actor = format!("{} via portal", u.signer.code);
     let ctx = SignContext { origin: PORTAL_ORIGIN, actor: &actor, ip: &ip, user_agent: &ua, kiosk_name: None };
     match sign(repo, &ctx, &u.signer, &u.method, &p, existing.as_deref()).await {
-        Ok(v) => { after_sign(repo, &v); Json(v).into_response() }
+        Ok(v) => Json(v).into_response(),
         Err(r) => r,
     }
 }
@@ -663,7 +663,6 @@ pub(super) async fn link_sign_handler(State(repo): State<ClientRepository>, conn
             if let Some(pid) = pid {
                 let _ = x(&repo, "UPDATE esign_pending_entries SET status = 'signed', document_id = ?1 WHERE id = ?2", &[DVal::t(v["document_id"].as_str().unwrap_or("")), DVal::t(&pid)]).await;
             }
-            after_sign(&repo, &v);
             Json(v).into_response()
         }
         Err(r) => {
