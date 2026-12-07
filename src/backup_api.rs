@@ -340,6 +340,10 @@ pub async fn create_backup(
     let mut cmd = Command::new("tar");
     cmd.arg("-czf")
         .arg(&full_path)
+        // Store hard-linked files as regular files. Restore (safe_archive) rejects link entries, and install trees
+        // with hard-linked copies (rollback snapshots made with `cp -al`) otherwise produce backups that cannot be
+        // restored.
+        .arg("--hard-dereference")
         .arg(format!("--exclude=./{}/target", install_basename))
         .arg(format!("--exclude=./{}/.git", install_basename))
         .arg(format!("--exclude=./{}/server-run.log", install_basename))
@@ -2837,6 +2841,9 @@ mod tests {
         std::fs::create_dir_all(data_dir.join("esign/pdfs")).unwrap();
         std::fs::write(install_dir.join("server"), b"original server").unwrap();
         std::fs::write(data_dir.join("esign/pdfs/sealed.pdf"), b"%PDF-1.7 sealed").unwrap();
+        // A hard-linked copy (as rollback snapshots made with `cp -al` leave behind) must not make the backup
+        // unrestorable.
+        std::fs::hard_link(data_dir.join("esign/pdfs/sealed.pdf"), install_dir.join("sealed-link.pdf")).unwrap();
         let key_file = parent.join("backup.key");
         std::fs::write(&key_file, "11".repeat(32)).unwrap();
         std::fs::set_permissions(&key_file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
@@ -2912,6 +2919,7 @@ mod tests {
         let restored_db = database.reopen().await;
         assert_eq!(restored_db.get_addon_storage("example.weather", "settings").await.unwrap().as_deref(), Some("{\"units\":\"metric\"}"));
         assert_eq!(std::fs::read(data_dir.join("esign/pdfs/sealed.pdf")).unwrap(), b"%PDF-1.7 sealed");
+        assert_eq!(std::fs::read(install_dir.join("sealed-link.pdf")).unwrap(), b"%PDF-1.7 sealed");
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let pre_restore_dir = payload["result"]["pre_restore_dir"].as_str().unwrap().to_string();
         // No decrypted copy is left anywhere.
