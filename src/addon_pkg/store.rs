@@ -119,6 +119,10 @@ pub enum InstallKind {
     Skipped,
 }
 
+/// First-party packages that are seeded (installed and granted) but left **disabled**: the e-sign
+/// bridge must not compete with the built-in e-sign add-on until an administrator chooses it.
+pub const SEED_DISABLED: &[&str] = &["screentra.esign-bridge"];
+
 pub struct InstallOptions<'a> {
     pub server_version: &'a str,
     pub now: DateTime<Utc>,
@@ -451,7 +455,8 @@ impl PackageStore {
                 id: id.clone(),
                 current: version.clone(),
                 history: Vec::new(),
-                enabled: opts.seed,
+                // A seeded package starts enabled, except the ones that must be switched on deliberately.
+                enabled: opts.seed && !SEED_DISABLED.contains(&id.as_str()),
                 installed_at: now.clone(),
                 versions: BTreeMap::new(),
             },

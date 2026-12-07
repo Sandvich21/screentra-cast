@@ -157,7 +157,7 @@ fn first_party_seed_packages_accept_this_server_version() {
     use super::semver::Version;
     let server = Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for name in ["screentra-weather", "screentra-traffic", "screentra-camera"] {
+    for name in ["screentra-weather", "screentra-traffic", "screentra-camera", "screentra-esign-bridge"] {
         let path = root.join(format!("addon-packages/{name}/package/manifest.json"));
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
             .unwrap_or_else(|e| panic!("parse {path:?}: {e}"));

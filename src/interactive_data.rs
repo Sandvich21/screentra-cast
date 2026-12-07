@@ -1196,6 +1196,17 @@ async fn esign_report(repo: &ClientRepository, layout: &crate::models::Layout, e
     crate::esign::layout::report(repo, eb, &widgets, has_submit_button(layout)).await
 }
 
+/// The same report from a separate e-sign server, through the bridge.
+async fn esign_bridge_report(repo: &ClientRepository, layout: &crate::models::Layout, eb: &crate::esign::layout::EsignBinding) -> (Vec<String>, Vec<String>, Option<crate::esign_bridge::BridgeForm>) {
+    let widgets: Vec<(String, Option<String>)> = layout
+        .widgets
+        .iter()
+        .filter(|w| FORM_WIDGETS.contains(&widget_type_name(w).as_str()))
+        .map(|w| (w.props.get("label").and_then(Value::as_str).unwrap_or(&w.id).to_string(), widget_dest_field(w, "esign")))
+        .collect();
+    crate::esign_bridge::check_binding(repo, eb, &widgets, has_submit_button(layout)).await
+}
+
 /// Everything the editor and the publish step need to know about the
 /// destinations of one layout: a report per destination and the pieces that
 /// get pinned into the published capture.
@@ -1208,6 +1219,8 @@ pub(crate) struct DestParts {
     pub esign_errors: Vec<String>,
     pub esign_warnings: Vec<String>,
     pub esign: Option<(crate::esign::TemplateRow, Vec<Value>, crate::esign::layout::EsignBinding)>,
+    /// The e-sign destination is served by the bridge (a separate e-sign server).
+    pub esign_bridge: Option<crate::esign_bridge::BridgeForm>,
     pub google_errors: Vec<String>,
     pub google_warnings: Vec<String>,
     pub google: Option<crate::destinations::GoogleBinding>,
@@ -1226,10 +1239,17 @@ pub(crate) async fn destination_parts(repo: &ClientRepository, layout: &crate::m
     }
     if binding.has("esign") {
         if let Some(eb) = &binding.esign {
-            let (e, w, bound) = esign_report(repo, layout, eb).await;
-            parts.esign_errors = e;
-            parts.esign_warnings = w;
-            parts.esign = bound.map(|(t, f)| (t, f, eb.clone()));
+            if crate::esign_bridge::mode_active() {
+                let (e, w, bound) = esign_bridge_report(repo, layout, eb).await;
+                parts.esign_errors = e;
+                parts.esign_warnings = w;
+                parts.esign_bridge = bound;
+            } else {
+                let (e, w, bound) = esign_report(repo, layout, eb).await;
+                parts.esign_errors = e;
+                parts.esign_warnings = w;
+                parts.esign = bound.map(|(t, f)| (t, f, eb.clone()));
+            }
         }
     }
     if binding.has("google") {
@@ -1320,6 +1340,16 @@ pub(crate) async fn attach_data_capture(repo: &ClientRepository, layout: &mut cr
             "id": "esign", "kind": "esign", "table_id": format!("esign:{}", t.id), "table_name": t.name, "schema_version": t.version,
             "template_id": t.id, "esign": eb, "fields": fields, "consent_version": 1, "widget_keys": esign_widget_keys(layout, fields),
         })));
+    }
+    if let Some(bf) = &parts.esign_bridge {
+        // `bridge_capture` is e-sign's own pin of the form version; it is sent back with every entry.
+        let mut entry = common(json!({
+            "id": "esign", "kind": "esign", "via": "bridge", "table_id": format!("esign:{}", bf.id), "table_name": bf.name, "schema_version": bf.version,
+            "template_id": bf.id, "esign": bf.binding, "fields": bf.fields, "consent_version": 1, "widget_keys": esign_widget_keys(layout, &bf.fields),
+            "bridge_capture": bf.capture,
+        }));
+        entry["requires_live_esign"] = json!(crate::esign_bridge::needs_live_esign(&entry));
+        entries.push(entry);
     }
     if let Some(g) = &parts.google {
         entries.push(common(json!({
@@ -1707,6 +1737,9 @@ pub(crate) async fn submit_to_capture(repo: &ClientRepository, p: SubmitPayload,
     let bad = |code: StatusCode, msg: &str| (code, Json(json!({"error": msg}))).into_response();
     if capture.get("kind").and_then(Value::as_str) == Some("esign") {
         let _ = verified;
+        if capture.get("via").and_then(Value::as_str) == Some("bridge") {
+            return crate::destinations::bridge_submit(repo, p, revision, capture, client_address).await;
+        }
         return crate::esign::layout::submit(repo, &p, revision, capture, client_address).await;
     }
     let table_id = capture.get("table_id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -2555,15 +2588,20 @@ pub(crate) async fn legacy_sync_handler(State(repo): State<ClientRepository>) ->
 pub(crate) async fn get_binding_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
     let layout = repo.get_layout(&id).await?.ok_or_else(|| OpError::NotFound("Layout not found".into()))?;
     let binding = get_binding(&repo, &id).await?;
-    let esign_enabled = crate::esign::gate::enabled();
+    let esign_mode = crate::esign_bridge::esign_mode();
+    let esign_enabled = esign_mode != "off";
     let google = crate::destinations::google_status(&repo).await;
     let Some(b) = binding.clone() else {
         let (errors, warnings, _) = binding_report(&repo, &layout).await?;
-        return Ok(Json(json!({"binding": null, "destinations": ["data"], "table": null, "fields": [], "errors": errors, "warnings": warnings, "esign_enabled": esign_enabled, "google": google, "data": {"table": null, "fields": [], "errors": [], "warnings": []}, "esign": null})));
+        return Ok(Json(json!({"binding": null, "destinations": ["data"], "table": null, "fields": [], "errors": errors, "warnings": warnings, "esign_enabled": esign_enabled, "esign_mode": esign_mode, "google": google, "data": {"table": null, "fields": [], "errors": [], "warnings": []}, "esign": null})));
     };
     let parts = destination_parts(&repo, &layout, &b).await?;
     let (table, table_fields) = match &parts.data { Some((t, f)) => (json!(t), json!(f)), None => (Value::Null, json!([])) };
-    let (form, esign_fields) = match &parts.esign { Some((t, f, _)) => (json!({"id": t.id, "name": t.name, "version": t.version}), json!(f)), None => (Value::Null, json!([])) };
+    let (form, esign_fields) = match (&parts.esign, &parts.esign_bridge) {
+        (Some((t, f, _)), _) => (json!({"id": t.id, "name": t.name, "version": t.version}), json!(f)),
+        (None, Some(bf)) => (json!({"id": bf.id, "name": bf.name, "version": bf.version, "via": "bridge"}), json!(bf.fields)),
+        (None, None) => (Value::Null, json!([])),
+    };
     let mut errors = parts.data_errors.clone();
     errors.extend(parts.esign_errors.clone());
     errors.extend(parts.google_errors.clone());
@@ -2573,7 +2611,7 @@ pub(crate) async fn get_binding_handler(State(repo): State<ClientRepository>, Pa
     let legacy_fields = if parts.data.is_some() { table_fields.clone() } else { esign_fields.clone() };
     Ok(Json(json!({
         "binding": binding, "destinations": parts.dests, "table": table, "esign_form": form, "fields": legacy_fields,
-        "errors": errors, "warnings": warnings, "esign_enabled": esign_enabled, "google": google,
+        "errors": errors, "warnings": warnings, "esign_enabled": esign_enabled, "esign_mode": esign_mode, "google": google,
         "data": {"table": table, "fields": table_fields, "errors": parts.data_errors, "warnings": parts.data_warnings},
         "esign": {"form": form, "fields": esign_fields, "errors": parts.esign_errors, "warnings": parts.esign_warnings},
         "google_report": {"errors": parts.google_errors, "warnings": parts.google_warnings},
@@ -2584,10 +2622,13 @@ pub(crate) async fn put_binding_handler(State(repo): State<ClientRepository>, Ex
     let layout = repo.get_layout(&id).await?.ok_or_else(|| OpError::NotFound("Layout not found".into()))?;
     let mut binding = binding.clean().map_err(OpError::Invalid)?;
     if let Some(eb) = binding.esign.take() {
-        if !crate::esign::gate::enabled() {
-            return Err(OpError::Invalid("Turn on the E-signatures add-on (System > Add-ons) to send entries to a form".into()));
-        }
-        binding.esign = Some(eb.clean(&repo).await.map_err(OpError::Invalid)?);
+        binding.esign = Some(if crate::esign::gate::enabled() {
+            eb.clean(&repo).await.map_err(OpError::Invalid)?
+        } else if crate::esign_bridge::mode_active() {
+            crate::esign_bridge::clean_binding(&repo, eb).await.map_err(OpError::Invalid)?
+        } else {
+            return Err(OpError::Invalid("Turn on the E-signatures add-on or the E-sign bridge (System > Add-ons) to send entries to a form".into()));
+        });
     }
     if let Some(tid) = binding.table_id.as_deref() {
         table_or_404(&repo, tid).await?;

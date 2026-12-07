@@ -103,6 +103,9 @@
                 <li class="nav-link" data-page="esign" data-addon-page="esign" hidden>
                     <span class="nav-icon">✍️</span><span class="nav-text">E-Signatures</span>
                 </li>
+                <li class="nav-link" data-page="esign-bridge" data-addon-page="esign-bridge" hidden>
+                    <span class="nav-icon">🔗</span><span class="nav-text">E-sign bridge</span>
+                </li>
                 <li class="nav-link" data-page="widget-templates">
                     <span class="nav-icon">🎨</span><span class="nav-text">Widget Templates</span>
                 </li>
@@ -536,6 +539,9 @@
             </div>
 
             <!-- ── E-Signatures (add-on) ── -->
+            <div id="page-esign-bridge" class="page">
+                <div id="esign-bridge-root"></div>
+            </div>
             <div id="page-esign" class="page">
                 <div id="esign-root"></div>
             </div>
@@ -1023,6 +1029,8 @@
                             </div>
                         </div>
                         <div id="addons-list" class="backups-list"><p>Loading addons...</p></div>
+                        <div style="font-weight:600; margin:1rem 0 0.35rem;">Signed add-on packages</div>
+                        <div id="addons-v2-list" class="backups-list"><p>Loading packages...</p></div>
                         <div class="sys-card" style="padding:1rem 1.25rem; margin-top:1rem;">
                             <div style="font-weight:600; margin-bottom:0.35rem;">Executable add-on approval review</div>
                             <div style="font-size:0.8rem; color:var(--text-dim,#888); margin-bottom:0.75rem;">Execution is disabled. This review records administrator decisions only; it does not install packages, pull images, start containers, access camera/microphone/speaker devices, or enable local inference. Approvals are bound to the exact add-on version, artifact digest, targets, resources, and requested capabilities.</div>
@@ -1140,13 +1148,13 @@
 
     <script defer src="/js/auth.js?v=20261105130000-stepup-http-fix"></script>
     <script defer src="/js/traffic-runtime.js?v=20261011140500-manual-traffic-closure-classification"></script>
-    <script defer src="/js/api.js?v=20261207-same-origin-token"></script>
+    <script defer src="/js/api.js?v=20261207-eb1"></script>
     <script src="/js/filebrowser.js?v=1789404930"></script>
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
     <script src="/js/layout-model.js?v=20261206h-zoom-control"></script>
     <script src="/js/editor.js?v=20261206h-dest"></script>
-    <script src="/js/editor-data.js?v=20261206-dest2"></script>
+    <script src="/js/editor-data.js?v=20261207-eb1"></script>
     <script src="/js/widget-schemas.js?v=1789404930"></script>
     <script src="/js/widget-template-editor.js?v=1789404930"></script>
     <!-- Layout Picker Modal for Layout Sets -->
@@ -1170,7 +1178,8 @@
 <script defer src="/js/esign-form.js?v=20261206-es5"></script>
 <script defer src="/js/esign-builder.js?v=20261206-es5"></script>
 <script defer src="/js/esign-admin.js?v=20261206-es5"></script>
-<script defer src="/js/app.js?v=20261206-rc4-rollback"></script>
+<script defer src="/js/esign-bridge-admin.js?v=20261207-eb1"></script>
+<script defer src="/js/app.js?v=20261207-eb1"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>
 </body>

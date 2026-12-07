@@ -341,6 +341,11 @@ const App = {
             const addons = await API.listAddons();
             for (const a of addons || []) if (a.enabled) for (const pg of a.admin_pages || []) pages.add(pg.id);
         } catch (e) { /* no access to add-ons: keep add-on pages hidden */ }
+        try {
+            // v2 packages that switch on a core page (the e-sign bridge) while active.
+            const v2 = await API.listAddonsV2();
+            for (const a of (v2 && v2.addons) || []) if (a.active && a.admin_page) pages.add(a.admin_page);
+        } catch (e) { /* not an administrator: no package pages */ }
         window.AddonPages = pages;
         items.forEach((li) => {
             const on = pages.has(li.dataset.addonPage);
@@ -402,6 +407,7 @@ const App = {
                 if (page === 'system') this.loadSystemPage();
                 if (page === 'interactive-data' && window.DataTables) window.DataTables.load();
                 if (page === 'esign' && window.EsignAdmin) window.EsignAdmin.load();
+                if (page === 'esign-bridge' && window.EsignBridgeAdmin) window.EsignBridgeAdmin.load();
                 
             };
         });
@@ -1072,6 +1078,7 @@ const App = {
             const addons = await API.listAddons();
             if (!addons.length) {
                 container.innerHTML = '<p>No addons installed.</p>';
+                await this.loadAddonsV2();
                 return;
             }
             container.innerHTML = addons.map(addon => `
@@ -1122,6 +1129,39 @@ const App = {
             });
         } catch (e) {
             container.innerHTML = `<p>Error loading addons: ${esc(e.message)}</p>`;
+        }
+        await this.loadAddonsV2();
+    },
+    /** Signed v2 packages: enable / disable (install, update and removal stay on the API and CLI). */
+    async loadAddonsV2() {
+        const box = document.getElementById('addons-v2-list');
+        if (!box) return;
+        try {
+            const list = ((await API.listAddonsV2()) || {}).addons || [];
+            if (!list.length) { box.innerHTML = '<p>No signed packages installed.</p>'; return; }
+            box.innerHTML = list.map((a) => {
+                const rec = (a.versions || {})[a.current] || {};
+                const state = a.active ? 'Active' : a.enabled ? 'Enabled (not granted or revoked)' : 'Disabled';
+                const note = a.id === 'screentra.esign-bridge' ? ' · sends kiosk entries to a separate e-sign server (cannot be on together with the built-in E-Signatures add-on)' : '';
+                return `<div class="sys-card" style="display:flex; justify-content:space-between; align-items:center; gap:1rem; margin-bottom:0.5rem; padding:0.75rem 1rem;">
+                    <div style="display:flex; flex-direction:column; gap:0.25rem; min-width:0;">
+                        <div style="font-weight:bold;">${esc(a.id)} <span style="font-weight:normal; color:var(--text-dim);">v${esc(a.current)}</span></div>
+                        <div style="font-size:0.78rem; color:var(--text-dim);">${esc(state)} · ${esc(rec.tier || '')} · key ${esc(rec.key_id || '')}${a.admin_page ? ` · adds the ${esc(a.admin_page)} page` : ''}${esc(note)}</div>
+                    </div>
+                    <div><button class="btn btn-secondary btn-sm addon-v2-toggle" data-id="${esc(a.id)}" data-enabled="${a.enabled}">${a.enabled ? 'Disable' : 'Enable'}</button></div>
+                </div>`;
+            }).join('');
+            box.querySelectorAll('.addon-v2-toggle').forEach((btn) => {
+                btn.onclick = async () => {
+                    try {
+                        await API.setAddonV2Enabled(btn.dataset.id, btn.dataset.enabled !== 'true');
+                        await this.loadAddonsV2();
+                        await this.refreshAddonPages();
+                    } catch (e) { alert('Package update failed: ' + e.message); }
+                };
+            });
+        } catch (e) {
+            box.innerHTML = `<p style="color:var(--text-dim);">${esc(e.message)}</p>`;
         }
     },
     async loadAddonExecutionApprovals() {

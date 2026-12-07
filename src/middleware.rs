@@ -35,6 +35,8 @@ pub const OPEN_ROUTES: &[&str] = &[
     "/api/weather/forecast",
     "/api/traffic/events",
     "/api/traffic/map.png",
+    // E-sign bridge: kiosks ask whether signing is available (a bare boolean, nothing else).
+    "/api/esign-bridge/available",
     // Open download routes for anonymous installer access
     "/install/screentra-cast-installers.tar.gz",
     "/install/player-client.sh",
@@ -206,7 +208,7 @@ fn is_open_path(path: &str, method: &str) -> bool {
     if OPEN_ROUTES.contains(&path) {
         let public_method = match path {
             "/api/auth/login" | "/api/setup" | "/api/clients/register" | "/api/log" | "/api/interactive/submit" | "/api/data/submit" => method == "POST",
-            "/api/auth/status" | "/api/setup/status" | "/api/system" | "/api/system/time" | "/api/system/liveness" | "/api/system/readiness" | "/api/ics-proxy" | "/api/weather/forecast" | "/api/traffic/events" | "/api/traffic/map.png" | "/camera-stream.mjpeg" | "/install/screentra-cast-installers.tar.gz" | "/install/player-client.sh" | "/install/player-client.sh.sig" | "/install/player-client-bundle.tar.gz" | "/install/player-client-bundle-install.sh" | "/install/screentra-cast-signage-ca.crt" => method == "GET",
+            "/api/auth/status" | "/api/setup/status" | "/api/system" | "/api/system/time" | "/api/system/liveness" | "/api/system/readiness" | "/api/ics-proxy" | "/api/weather/forecast" | "/api/traffic/events" | "/api/traffic/map.png" | "/api/esign-bridge/available" | "/camera-stream.mjpeg" | "/install/screentra-cast-installers.tar.gz" | "/install/player-client.sh" | "/install/player-client.sh.sig" | "/install/player-client-bundle.tar.gz" | "/install/player-client-bundle-install.sh" | "/install/screentra-cast-signage-ca.crt" => method == "GET",
             _ => false,
         };
         if public_method {
@@ -463,6 +465,13 @@ fn required_capability(path: &str, method: &str) -> &'static str {
             || (path.starts_with("/api/esign/documents") && method == "POST")
         {
             return "esign_sign";
+        }
+        return if is_unsafe_method(method) { "esign_manage" } else { "esign_view" };
+    }
+    if path.starts_with("/api/esign-bridge/") {
+        // The layout editor lists the forms; everything else is the e-sign admin's.
+        if path.starts_with("/api/esign-bridge/templates") && method == "GET" {
+            return "manage_layouts";
         }
         return if is_unsafe_method(method) { "esign_manage" } else { "esign_view" };
     }
@@ -915,6 +924,16 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/data/tables/t1/records", "DELETE"), "data_delete");
         assert!(is_open_path("/api/data/submit", "POST"));
         assert!(!is_open_path("/api/data/submit", "GET"));
+        // E-sign bridge: kiosks may only read the availability boolean; everything else is the admin's.
+        assert!(is_open_path("/api/esign-bridge/available", "GET"));
+        assert!(!is_open_path("/api/esign-bridge/available", "POST"));
+        assert!(!is_open_path("/api/esign-bridge/status", "GET"));
+        assert!(!is_open_path("/api/esign-bridge/pair", "POST"));
+        assert_eq!(required_capability("/api/esign-bridge/pair", "POST"), "esign_manage");
+        assert_eq!(required_capability("/api/esign-bridge/status", "GET"), "esign_view");
+        assert_eq!(required_capability("/api/esign-bridge/templates", "GET"), "manage_layouts");
+        assert_eq!(required_capability("/api/esign-bridge/templates/x/starter-layout", "POST"), "esign_manage");
+        assert!(!role_has_capability("layout-manager", "esign_manage"));
         assert!(!is_open_path("/api/data/tables", "GET"));
         assert!(role_has_capability("layout-manager", "data_schema"));
         assert!(!role_has_capability("layout-manager", "data_delete"));

@@ -39,6 +39,8 @@ fn response_error(error: &PkgError) -> (StatusCode, String) {
 }
 
 async fn record(state: &RuntimeState, principal: &crate::middleware::AuthenticatedPrincipal, events: &[AuditEvent]) {
+    // Any package change may switch the e-sign bridge on or off.
+    crate::esign_bridge::invalidate();
     for event in events {
         audit_addon_event(state, principal, event.event_type, &event.target, event.outcome, &event.detail).await;
     }
@@ -47,6 +49,10 @@ async fn record(state: &RuntimeState, principal: &crate::middleware::Authenticat
 fn view(state: &AddonState) -> serde_json::Value {
     let mut value = serde_json::to_value(state).unwrap_or_default();
     value["active"] = serde_json::json!(state.is_active());
+    if state.id == crate::esign_bridge::ADDON_ID {
+        // The core page this package switches on (System > Add-ons shows it in the sidebar while active).
+        value["admin_page"] = serde_json::json!(crate::esign_bridge::ADMIN_PAGE);
+    }
     value
 }
 
@@ -226,6 +232,17 @@ async fn toggle(
     enable: bool,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     require_addon_storage_admin(&principal)?;
+    if enable && id == crate::esign_bridge::ADDON_ID {
+        // Only one implementation may serve the "E-signature form" destination.
+        crate::esign::gate::invalidate();
+        if crate::esign::gate::enabled() {
+            audit_addon_event(&state, &principal, "addon.enable", &id, "failure", "code=esign_conflict").await;
+            return Err((
+                StatusCode::CONFLICT,
+                "esign_conflict: turn off the built-in E-signatures add-on first; the E-sign bridge and the built-in add-on cannot both be on".to_string(),
+            ));
+        }
+    }
     if enable {
         prepare(&state, &principal).await?;
     }
@@ -234,6 +251,7 @@ async fn toggle(
     let result = tokio::task::spawn_blocking(move || crate::addon_pkg_host::store().set_enabled(&id, enable, now))
         .await
         .map_err(|_| internal_server_error())?;
+    crate::esign_bridge::invalidate();
     if !enable {
         // Take effect at once: kill provider helpers / service processes instead of waiting for the sweep.
         crate::addon_runtime::http::stop_addon(&stop_id).await;

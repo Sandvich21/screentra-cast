@@ -52,6 +52,28 @@ fn seeding_installs_first_party_packages_with_a_preapproved_grant() {
 }
 
 #[test]
+fn the_esign_bridge_is_seeded_granted_but_disabled_and_an_admin_enable_survives_updates() {
+    let (key, trust, store, dir) = seed_setup();
+    std::fs::write(dir.join("bridge.scpkg"), archive("screentra.esign-bridge", "1.0.0", &key)).unwrap();
+    let report = seed(&store, &trust, &config(true, &dir), SERVER, now());
+    assert_eq!(report.installed, ["bridge.scpkg"], "{:?}", report.skipped);
+    let state = store.state("screentra.esign-bridge").unwrap().unwrap();
+    assert!(!state.enabled && !state.is_active(), "the bridge must never switch itself on");
+    assert_eq!(state.current_record().unwrap().grant.as_ref().unwrap().source, "seed", "but it is pre-approved");
+    // An administrator turns it on; the next release's seed keeps that choice.
+    store.set_enabled("screentra.esign-bridge", true, now()).map_err(|f| f.error).unwrap();
+    std::fs::write(dir.join("bridge.scpkg"), archive("screentra.esign-bridge", "1.0.1", &key)).unwrap();
+    seed(&store, &trust, &config(true, &dir), SERVER, now());
+    let state = store.state("screentra.esign-bridge").unwrap().unwrap();
+    assert_eq!(state.current, "1.0.1");
+    assert!(state.enabled && state.is_active());
+    // Other first-party packages still start enabled.
+    std::fs::write(dir.join("weather.scpkg"), archive("screentra.weather", "1.0.0", &key)).unwrap();
+    seed(&store, &trust, &config(true, &dir), SERVER, now());
+    assert!(store.state("screentra.weather").unwrap().unwrap().enabled);
+}
+
+#[test]
 fn seeding_rejects_non_first_party_keys_and_bad_files_without_blocking_good_ones() {
     let (key, trust, store, dir) = seed_setup();
     let local = super::testkit::key();
@@ -201,7 +223,7 @@ fn bundled_first_party_seed_versions_are_at_least_the_server_version() {
     use super::semver::Version;
     let server = Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for name in ["screentra-weather", "screentra-traffic", "screentra-camera"] {
+    for name in ["screentra-weather", "screentra-traffic", "screentra-camera", "screentra-esign-bridge"] {
         let path = root.join(format!("addon-packages/{name}/package/manifest.json"));
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let version = Version::parse(v["version"].as_str().unwrap()).unwrap();

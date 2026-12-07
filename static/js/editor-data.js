@@ -28,9 +28,23 @@
       return data;
     },
     forms: null,
-    async formList(force) {
-      if (!force && this.forms) return this.forms;
-      try { const data = await api('GET', '/api/esign/templates'); this.forms = (data.templates || []).filter((t) => !t.archived); }
+    formsMode: null,
+    async formList(force, mode) {
+      if (!force && this.forms && this.formsMode === (mode || 'builtin')) return this.forms;
+      this.formsMode = mode || 'builtin';
+      try {
+        if (mode === 'bridge') {
+          // Forms live on the separate e-sign server; the editor needs each definition for its table sections.
+          const data = await api('GET', '/api/esign-bridge/templates');
+          const list = (data.templates || []).slice(0, 100);
+          this.forms = await Promise.all(list.map(async (t) => {
+            try { const d = await api('GET', `/api/esign-bridge/templates/${encodeURIComponent(t.id)}`); return { ...t, definition: d.definition || {} }; }
+            catch (_) { return { ...t, definition: {} }; }
+          }));
+        } else {
+          const data = await api('GET', '/api/esign/templates'); this.forms = (data.templates || []).filter((t) => !t.archived);
+        }
+      }
       catch (_) { this.forms = []; }
       return this.forms;
     },
@@ -65,7 +79,7 @@
    * destination gets its own settings section. */
   const DEST = [
     { id: 'data', label: 'Data collection', hint: 'Built-in data tables. No add-on needed (the default).' },
-    { id: 'esign', label: 'E-signature form', hint: 'Fills in a form from the E-Signatures add-on.' },
+    { id: 'esign', label: 'E-signature form', hint: 'Fills in a form from the E-Signatures add-on or, through the E-sign bridge, on a separate e-sign server.' },
     { id: 'google', label: 'Google apps', hint: 'Adds a row to a Google Sheet.' },
   ];
   const destLabel = (id) => (DEST.find((d) => d.id === id) || { label: id }).label;
@@ -133,7 +147,7 @@
     let info, tables, forms = [];
     try {
       [info, tables] = await Promise.all([IX.binding(layout.id, force), IX.tableList(force)]);
-      if (info.esign_enabled || (info.binding && info.binding.esign)) forms = await IX.formList(force);
+      if (info.esign_enabled || (info.binding && info.binding.esign)) forms = await IX.formList(force, info.esign_mode);
     } catch (e) { root.innerHTML = `<div class="ix-dest"><small style="color:#fca5a5;">Could not load data settings: ${esc(e.message)}</small></div>`; return; }
     if (!document.body.contains(root) || this.currentLayout !== layout) return;
     let D = this._ixDraft && this._ixDraft.layoutId === layout.id && !force ? this._ixDraft : null;
@@ -216,7 +230,8 @@
       const f = info.esign && info.esign.form;
       const mapped = formWidgets.filter((w) => mapOf(w, 'esign')).length;
       return sectionBox('esign', 'E-signature form', `
-        ${addonOn ? '' : '<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ The E-signatures add-on is off. Turn it on under System › Add-ons; until then entries wait on the display.</div>'}
+        ${addonOn ? '' : '<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ The E-signatures add-on (or the E-sign bridge) is off. Turn one on under System › Add-ons; until then entries wait on the display.</div>'}
+        ${info.esign_mode === 'bridge' ? '<small class="tpl-field-help" style="display:block;color:#888;margin:0 0 6px;">🔗 Forms come from the paired e-sign server (E-sign bridge). Code + PIN and kiosk entries need it reachable; anonymous and email entries wait in a queue while it is not.</small>' : ''}
         <div class="prop-group"><label>Form</label><select id="ix-esf" style="${inputStyle}"><option value="">— Pick a form —</option>${forms.map((t) => opt(t.id, eb.template_id, `${t.name} (v${t.version})`)).join('')}</select></div>
         <div class="prop-group"><label>Each submission</label><select id="ix-esmode" style="${inputStyle}">${opt('entry', eb.mode, 'Creates a new form')}${opt('append_row', eb.mode, 'Adds a row to the person’s open form')}</select></div>
         <div id="ix-es-append" ${eb.mode === 'append_row' ? '' : 'hidden'}>
@@ -228,7 +243,7 @@
         </div>
         <div class="prop-group"><label>Who is submitting</label><select id="ix-esid" style="${inputStyle}">${opt('pin', eb.identity, 'Employee code + PIN widgets')}${opt('kiosk', eb.identity, 'Person signed in at the linked kiosk')}${opt('anonymous', eb.identity, 'Anyone (no sign-in)')}${opt('external', eb.identity, 'Outside person (name + email, confirmed by email)')}</select></div>
         <div class="prop-group"><label>Signature</label><select id="ix-essig" style="${inputStyle}">${opt('1', eb.signature_required === false ? '0' : '1', 'Signed later at a kiosk or in the admin')}${opt('0', eb.signature_required === false ? '0' : '1', 'No signature required (sealed right away)')}</select></div>
-        ${f ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 6px;">${mapped} of ${formWidgets.length} form widget${formWidgets.length === 1 ? '' : 's'} mapped. Select a widget to map it to a form field. Entries become drafts under E-Signatures › Drafts.</small>` : ''}
+        ${f ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 6px;">${mapped} of ${formWidgets.length} form widget${formWidgets.length === 1 ? '' : 's'} mapped. Select a widget to map it to a form field. ${info.esign_mode === 'bridge' ? 'Entries become drafts on the e-sign server (see E-sign bridge › Entries).' : 'Entries become drafts under E-Signatures › Drafts.'}</small>` : ''}
         ${(info.esign && info.esign.errors || []).map((m) => `<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ ${esc(m)}</div>`).join('')}
         ${(info.esign && info.esign.warnings || []).slice(0, 3).map((m) => `<div style="color:#fde68a;font-size:.8rem;margin:4px 0;">⚠ ${esc(m)}</div>`).join('')}`);
     };

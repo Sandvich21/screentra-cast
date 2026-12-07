@@ -12,6 +12,7 @@ mod db_tls;
 mod destinations;
 mod display;
 mod esign;
+mod esign_bridge;
 mod discovery;
 mod fonts;
 mod layout_normalize;
@@ -711,6 +712,8 @@ async fn main() {
 
     // Sends layout entries that are waiting for a destination (a Google Sheet, mostly) and retries failures.
     crate::destinations::spawn_worker(runtime_state.client_repository());
+    // E-sign bridge health: pings the paired e-sign server and drains waiting entries when it comes back (idle while off).
+    crate::esign_bridge::spawn_monitor(runtime_state.client_repository());
 
     // Background task: periodic maintenance. Every 15 minutes:
     // purge expired sessions and count stale clients. Both calls

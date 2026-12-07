@@ -325,6 +325,20 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    /** v2 signed packages (.scpkg): weather, traffic, camera, e-sign bridge, ... (admin only). */
+    async listAddonsV2() {
+        const res = await fetch('/api/addons/_v2');
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch add-on packages');
+        return _readApiJsonBounded(res);
+    },
+
+    async setAddonV2Enabled(id, enabled) {
+        const action = enabled ? 'enable' : 'disable';
+        const res = await fetch(`/api/addons/_v2/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
+        if (!res.ok) throw new Error(await readApiError(res) || `Failed to ${action} add-on package`);
+        return _readApiJsonBounded(res);
+    },
+
     async listAddonExecutionApprovals() {
         const res = await fetch('/api/addons/execution/approvals');
         if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch addon execution approvals');

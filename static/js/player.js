@@ -1396,6 +1396,51 @@ function interactiveBanner(root, text) {
   setTimeout(function(){ if (banner.parentNode) banner.remove(); }, 6000);
 }
 
+// "Signing unavailable" (amber, distinct from a field error). With ms the notice goes away by itself; without, it
+// stays until interactiveSigningUnavailable(root, null) removes it (the availability poll below).
+function interactiveSigningUnavailable(root, text, ms) {
+  var existing = root.querySelector('.interactive-signing-unavailable');
+  if (!text) { if (existing) existing.remove(); return; }
+  var box = existing || document.createElement('div');
+  box.className = 'interactive-signing-unavailable';
+  box.setAttribute('role', 'alert');
+  box.textContent = '⚠ ' + text;
+  box.style.cssText = 'position:absolute;left:50%;top:3%;transform:translateX(-50%);z-index:65;max-width:90%;background:rgba(146,64,14,.96);color:#fff;font:700 clamp(13px,1.6vw,22px) system-ui,sans-serif;padding:.6em 1.2em;border-radius:12px;box-shadow:0 8px 24px rgba(0,0,0,.35);text-align:center;';
+  if (!existing) root.appendChild(box);
+  clearTimeout(box.__hideTimer);
+  if (ms) box.__hideTimer = setTimeout(function(){ if (box.parentNode && !box.__sticky) box.remove(); }, ms);
+  box.__sticky = !ms;
+}
+
+// Layouts sent through the e-sign bridge whose entries need e-sign live (code + PIN, kiosk sign-in) show a standing
+// "signing unavailable" notice while the server says e-sign cannot be reached (checked every 30 s; a bare boolean).
+function interactiveNeedsLiveEsign(layout) {
+  var c = layout && layout.data_capture;
+  if (!c) return false;
+  var list = Array.isArray(c.destinations) ? c.destinations : [c];
+  return list.some(function(e){ return e && e.via === 'bridge' && e.requires_live_esign === true; });
+}
+
+function bindEsignAvailability(root, layout) {
+  if (root.__esignAvailabilityCleanup) root.__esignAvailabilityCleanup();
+  if (!interactiveNeedsLiveEsign(layout)) return;
+  var stopped = false, timer = null;
+  async function check() {
+    if (stopped || !root.isConnected) return;
+    try {
+      var res = await playerFetch('/api/esign-bridge/available', {method:'GET'});
+      if (res.ok) {
+        var data = JSON.parse(await readPlayerTextBounded(res));
+        if (data && data.available === false) interactiveSigningUnavailable(root, 'Signing is unavailable right now: the e-signature server cannot be reached. Please try again later.');
+        else interactiveSigningUnavailable(root, null);
+      }
+    } catch (_e) { /* the signage server itself is unreachable: the offline spool handles that */ }
+    if (!stopped) timer = setTimeout(check, 30000);
+  }
+  check();
+  root.__esignAvailabilityCleanup = function(){ stopped = true; clearTimeout(timer); };
+}
+
 function interactiveResetForm(root) {
   interactiveClearErrors(root);
   root.querySelectorAll('[data-interactive-value="value"]').forEach(function(i){ i.value = ''; });
@@ -1523,6 +1568,12 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
   var data = {};
   try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (_e) {}
   if (res.ok) return {ok:true, data:data, queued: data && data.status === 'queued'};
+  if (res.status === 424 && data && data.code === 'signing_unavailable') {
+    // E-sign bridge: this entry needs the e-signature server right now (code + PIN or kiosk sign-in) and it cannot be
+    // reached. Nothing was stored (a PIN is never kept); the person keeps what they typed and can try again later.
+    root.__interactiveSubmitId = null;
+    return {ok:false, unavailable:true, message: data.error || 'Signing is unavailable right now. Please try again later.'};
+  }
   if (res.status === 422 || res.status === 409) {
     interactiveShowErrors(root, collected.nodes, data.errors);
     // A rejected record was not stored: the next attempt is a new record.
@@ -1590,6 +1641,7 @@ async function runInteractiveSubmit(clientId, layout, widgets, root) {
         interactiveBanner(root, (result.data && result.data.message) || 'Test only: nothing was stored.');
       } else { interactiveThankYou(root, layout.data_capture); interactiveResetForm(root); }
     }
+    else if (result.unavailable) interactiveSigningUnavailable(root, result.message, 10000);
     else interactiveBanner(root, result.message);
     return result;
   }
@@ -2057,6 +2109,7 @@ async function init() {
     var widgets = currentLayout.widgets || [];
     bindInteractiveKeyboardRuntime(root);
     bindInteractiveIdleReset(root, currentLayout);
+    bindEsignAvailability(root, currentLayout);
 
     // Buttons: switch to a target layout, or submit the form.
     root.querySelectorAll('.interactive-live-button').forEach(function(btn){

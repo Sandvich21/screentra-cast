@@ -120,7 +120,7 @@ jobs:
           BUNDLE_ROOT=$(find "$RUNNER_TEMP/verify-server" -mindepth 1 -maxdepth 1 -type d -print -quit)
           openssl pkeyutl -verify -rawin -pubin -inkey "$RUNNER_TEMP/server-update-signing.pub" \
             -sigfile "$BUNDLE_ROOT/manifest.sig" -in "$BUNDLE_ROOT/manifest.json"
-          # The bundle must carry the three signed first-party add-ons, and they must verify against the built-in key.
+          # The bundle must carry the four signed first-party add-ons (weather, traffic, camera, e-sign bridge), and they must verify against the built-in key.
           test -d "$BUNDLE_ROOT/addon-seed"
           python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m.get("git_commit") == sys.argv[2] and m.get("build_time") not in (None, "", "unknown"), ("manifest commit/build_time", m.get("git_commit"), m.get("build_time"))' "$BUNDLE_ROOT/manifest.json" "$GITHUB_SHA"
           python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m.get("has_addon_seed") is True and len(m.get("addon_seed_sha256", "")) == 64, "manifest does not record the add-on seed"' "$BUNDLE_ROOT/manifest.json"

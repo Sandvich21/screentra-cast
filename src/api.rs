@@ -1669,6 +1669,8 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         // E-sign forms add-on: its own namespace, tables and UI (src/esign).
         .merge(crate::esign::router())
+        // E-sign bridge (screentra.esign-bridge package): a separate e-sign server (src/esign_bridge).
+        .merge(crate::esign_bridge::api::router())
         .layer(axum::middleware::from_fn_with_state(
             rate_limit_state,
             crate::api::rate_limit_files_layer,
@@ -3040,6 +3042,16 @@ async fn set_addon_enabled_audited(
     enabled: bool,
 ) -> Result<AxumJson<AddonRecord>, (StatusCode, String)> {
     let event_type = if enabled { "addon.enable" } else { "addon.disable" };
+    if enabled && id == crate::esign::ADDON_ID {
+        crate::esign_bridge::invalidate();
+        if crate::esign_bridge::addon_active() {
+            audit_addon_event(state, principal, event_type, id, "failure", "code=esign_conflict").await;
+            return Err((
+                StatusCode::CONFLICT,
+                "esign_conflict: turn off the E-sign bridge add-on first; the built-in E-signatures add-on and the bridge cannot both be on".to_string(),
+            ));
+        }
+    }
     match crate::addons::set_enabled(id, enabled) {
         Ok(record) => {
             audit_addon_event(state, principal, event_type, id, "success", &format!("version={}", record.manifest.version)).await;
