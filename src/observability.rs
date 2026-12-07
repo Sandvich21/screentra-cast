@@ -30,8 +30,9 @@ struct MetricsInner {
     readiness_checks_total: AtomicU64,
 }
 
+/// Request id kept in the request extensions; its `Debug` output appears in traces.
 #[derive(Clone, Debug)]
-pub struct RequestId(pub String);
+pub struct RequestId(#[allow(dead_code)] pub String);
 
 impl Metrics {
     pub fn new() -> Self {

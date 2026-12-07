@@ -216,10 +216,14 @@ fn relay_hub(camera_id: &str, def: &CameraDef) -> Result<Arc<FrameHub>, (StatusC
     Ok(hub)
 }
 
-struct ViewerGuard(Arc<FrameHub>, tokio::sync::OwnedSemaphorePermit);
+/// Holds the viewer slot (`_permit`) for as long as the stream lives.
+struct ViewerGuard {
+    hub: Arc<FrameHub>,
+    _permit: tokio::sync::OwnedSemaphorePermit,
+}
 impl Drop for ViewerGuard {
     fn drop(&mut self) {
-        self.0.viewers.fetch_sub(1, Ordering::Relaxed);
+        self.hub.viewers.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -307,7 +311,7 @@ async fn serve(state: &RuntimeState, camera_id: &str, who: String, admin: bool, 
         Err((code, why)) => return Err(deny(&state, &who, &camera_id, code, &why).await),
     };
     hub.viewers.fetch_add(1, Ordering::Relaxed);
-    let guard = ViewerGuard(hub.clone(), permit);
+    let guard = ViewerGuard { hub: hub.clone(), _permit: permit };
     let mut rx = hub.subscribe();
     crate::addon_pkg_host::record_events(&state, &who, &[AuditEvent::success("addon.camera.stream", &format!("{CAMERA_ADDON}/{camera_id}"), if snapshot { "snapshot".into() } else { "stream opened".into() })]).await;
     if snapshot {

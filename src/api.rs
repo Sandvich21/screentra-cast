@@ -6968,8 +6968,9 @@ struct CommandRequest {
     action: String,
     #[serde(default)]
     payload: Option<serde_json::Value>,
-    #[serde(default)]
-    requested_by: Option<String>,
+    /// Accepted for compatibility with older UIs and ignored: the server records the authenticated user.
+    #[serde(default, rename = "requested_by")]
+    _requested_by: Option<String>,
 }
 
 #[derive(Debug, Serialize, Clone)]
@@ -7699,8 +7700,9 @@ struct BulkCommandRequest {
     action: String,
     #[serde(default)]
     payload: Option<serde_json::Value>,
-    #[serde(default)]
-    requested_by: Option<String>,
+    /// Accepted for compatibility with older UIs and ignored: the server records the authenticated user.
+    #[serde(default, rename = "requested_by")]
+    _requested_by: Option<String>,
 }
 
 const MAX_BULK_COMMAND_CLIENT_IDS: usize = 10_000;

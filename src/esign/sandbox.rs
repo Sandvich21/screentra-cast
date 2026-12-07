@@ -39,7 +39,6 @@ struct TestSigner {
 }
 
 struct Resolved {
-    id: String,
     version: i64,
     def: Definition,
 }
@@ -48,7 +47,7 @@ async fn resolve(repo: &ClientRepository, p: &TestPayload) -> Result<Resolved, R
     if p.source.as_deref() == Some("definition") || (p.definition.is_some() && p.template_id.is_none()) {
         let def = p.definition.clone().ok_or_else(|| deny(StatusCode::BAD_REQUEST, "Send the form definition to test"))?;
         def.validate().map_err(|e| deny(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
-        return Ok(Resolved { id: "definition".into(), version: 0, def });
+        return Ok(Resolved { version: 0, def });
     }
     let tid = p.template_id.as_deref().ok_or_else(|| deny(StatusCode::BAD_REQUEST, "Which form?"))?;
     let t = load_template(repo, tid).await.map_err(|e| e.into_response())?.ok_or_else(|| deny(StatusCode::NOT_FOUND, "Form not found"))?;
@@ -58,9 +57,9 @@ async fn resolve(repo: &ClientRepository, p: &TestPayload) -> Result<Resolved, R
         let body = rows.first().and_then(|r| r[0].text()).ok_or_else(|| deny(StatusCode::NOT_FOUND, "This form has no saved draft"))?;
         let def: Definition = serde_json::from_str(&body).map_err(|e| OpError::Internal(e.to_string()).into_response())?;
         def.validate().map_err(|e| deny(StatusCode::UNPROCESSABLE_ENTITY, &e))?;
-        return Ok(Resolved { id: t.id, version: t.version, def });
+        return Ok(Resolved { version: t.version, def });
     }
-    Ok(Resolved { id: t.id, version: t.version, def: t.def })
+    Ok(Resolved { version: t.version, def: t.def })
 }
 
 #[cfg(test)]
