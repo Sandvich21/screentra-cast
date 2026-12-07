@@ -24,7 +24,6 @@ pub const OPEN_ROUTES: &[&str] = &[
     "/api/system/time",
     "/api/system/liveness",
     "/api/system/readiness",
-    "/metrics",
     "/api/interactive/submit",
     // Interactive data submit: the handler itself requires a player
     // capability token or the enrolled client's credential.
@@ -142,6 +141,48 @@ fn is_esign_portal_path(path: &str) -> bool {
 #[cfg(test)]
 pub(crate) fn tests_support_is_open(path: &str, method: &str) -> bool { is_open_path(path, method) }
 
+/// `/metrics` is readable without a session only from this host (a local Prometheus) or from the
+/// addresses in `SIGNAGE_METRICS_ALLOW` (comma-separated IPs or CIDR networks); everyone else
+/// needs an admin session. It used to be open to the whole network.
+fn metrics_scrape_allowed(peer: Option<std::net::IpAddr>) -> bool {
+    let allow: Vec<crate::auth::TrustedNet> = std::env::var("SIGNAGE_METRICS_ALLOW")
+        .ok()
+        .map(|value| value.split(',').filter_map(crate::auth::TrustedNet::parse).collect())
+        .unwrap_or_default();
+    metrics_scrape_allowed_with(peer, &allow)
+}
+
+fn metrics_scrape_allowed_with(peer: Option<std::net::IpAddr>, allow: &[crate::auth::TrustedNet]) -> bool {
+    let Some(peer) = peer else {
+        return false;
+    };
+    let peer = match peer {
+        std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().map(std::net::IpAddr::V4).unwrap_or(std::net::IpAddr::V6(v6)),
+        other => other,
+    };
+    peer.is_loopback() || allow.iter().any(|net| net.contains(peer))
+}
+
+#[cfg(test)]
+mod metrics_access_tests {
+    use super::*;
+
+    #[test]
+    fn metrics_are_no_longer_an_open_route() {
+        assert!(!is_open_path("/metrics", "GET"));
+    }
+
+    #[test]
+    fn metrics_scrape_allowed_from_loopback_and_allow_list_only() {
+        let allow = [crate::auth::TrustedNet::parse("192.168.10.0/24").unwrap()];
+        assert!(metrics_scrape_allowed_with(Some("127.0.0.1".parse().unwrap()), &[]));
+        assert!(metrics_scrape_allowed_with(Some("::1".parse().unwrap()), &[]));
+        assert!(metrics_scrape_allowed_with(Some("192.168.10.7".parse().unwrap()), &allow));
+        assert!(!metrics_scrape_allowed_with(Some("192.168.11.7".parse().unwrap()), &allow));
+        assert!(!metrics_scrape_allowed_with(None, &allow));
+    }
+}
+
 fn is_esign_preview_path(path: &str) -> bool {
     let Some(file) = path.strip_prefix("/api/esign/preview/") else {
         return false;
@@ -158,13 +199,14 @@ fn is_open_path(path: &str, method: &str) -> bool {
         && !path.starts_with("/clients/")
         && !path.starts_with("/uploads/")
         && !path.starts_with("/install/")
+        && path != "/metrics"
     {
         return true;
     }
     if OPEN_ROUTES.contains(&path) {
         let public_method = match path {
             "/api/auth/login" | "/api/setup" | "/api/clients/register" | "/api/log" | "/api/interactive/submit" | "/api/data/submit" => method == "POST",
-            "/api/auth/status" | "/api/setup/status" | "/api/system" | "/api/system/time" | "/api/system/liveness" | "/api/system/readiness" | "/metrics" | "/api/ics-proxy" | "/api/weather/forecast" | "/api/traffic/events" | "/api/traffic/map.png" | "/camera-stream.mjpeg" | "/install/screentra-cast-installers.tar.gz" | "/install/player-client.sh" | "/install/player-client.sh.sig" | "/install/player-client-bundle.tar.gz" | "/install/player-client-bundle-install.sh" | "/install/screentra-cast-signage-ca.crt" => method == "GET",
+            "/api/auth/status" | "/api/setup/status" | "/api/system" | "/api/system/time" | "/api/system/liveness" | "/api/system/readiness" | "/api/ics-proxy" | "/api/weather/forecast" | "/api/traffic/events" | "/api/traffic/map.png" | "/camera-stream.mjpeg" | "/install/screentra-cast-installers.tar.gz" | "/install/player-client.sh" | "/install/player-client.sh.sig" | "/install/player-client-bundle.tar.gz" | "/install/player-client-bundle-install.sh" | "/install/screentra-cast-signage-ca.crt" => method == "GET",
             _ => false,
         };
         if public_method {
@@ -610,6 +652,12 @@ pub async fn require_auth(
     let path = req.uri().path().to_string();
     let method = req.method().clone();
     if is_open_path(&path, method.as_str()) {
+        return Ok(next.run(req).await);
+    }
+    if path == "/metrics"
+        && method == axum::http::Method::GET
+        && metrics_scrape_allowed(crate::auth::peer_addr(req.extensions()))
+    {
         return Ok(next.run(req).await);
     }
     let headers = req.headers();
