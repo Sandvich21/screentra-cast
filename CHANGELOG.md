@@ -2,9 +2,20 @@
 
 ## [Unreleased]
 
+## [v0.1.16] — 2026-12-07
+
+Patch release. Supersedes `v0.1.14` and `v0.1.15`, whose GitHub release builds failed and have no files. Same product as 0.1.14, plus the 0.1.15 compatibility and test fixes, and a `serde_json` 1.0.157 bump (RUSTSEC-2026-0649, RUSTSEC-2026-0650) in the add-on host and the weather and traffic providers. Notes: [`docs/release-notes/2026-12-07-0.1.16.md`](docs/release-notes/2026-12-07-0.1.16.md).
+
+### Fixed
+
+- Add-on host `serde_json` 1.0.154 → 1.0.157. The v0.1.15 release CI failed `cargo audit` on `addon-host/Cargo.lock` (RUSTSEC-2026-0649, RUSTSEC-2026-0650). The server lockfile already had 1.0.157.
+- Weather and traffic provider lockfiles had the same 1.0.154 advisories. Traffic's pin is now `=1.0.157` (same as the core). Both provider WASM binaries were rebuilt and `wasm.sha256` updated.
+- First-party weather, traffic and camera `max_server_version` is `0.1.17` (exclusive), so they accept core 0.1.16.
+- CI `cargo audit` now covers the weather and traffic provider lockfiles as well as the server and add-on host.
+
 ## [v0.1.15] — 2026-12-07
 
-Patch release. Supersedes `v0.1.14`, whose GitHub release build failed and has no files. Same product as 0.1.14, with a first-party add-on compatibility fix so the signed seed verifies against core 0.1.15, and a more reliable add-on CPU-limit test. Notes: [`docs/release-notes/2026-12-07-0.1.15.md`](docs/release-notes/2026-12-07-0.1.15.md).
+Superseded by `v0.1.16`. The GitHub release build failed and has no files. Patch release. Supersedes `v0.1.14`, whose GitHub release build failed and has no files. Same product as 0.1.14, with a first-party add-on compatibility fix so the signed seed verifies against core 0.1.15, and a more reliable add-on CPU-limit test. Notes: [`docs/release-notes/2026-12-07-0.1.15.md`](docs/release-notes/2026-12-07-0.1.15.md).
 
 ### Fixed
 
@@ -14,7 +25,7 @@ Patch release. Supersedes `v0.1.14`, whose GitHub release build failed and has n
 
 ## [v0.1.14] — 2026-12-07
 
-Superseded by `v0.1.15`. The GitHub release build failed and has no files. Stable release. Ships the code tested as `v0.1.14-rc.1` (plus CI fixes). Merges the e-sign forms add-on with its destinations work, the SQLite removal and the audit hardening on top of 0.1.13. Notes: [`docs/release-notes/2026-12-07-0.1.14.md`](docs/release-notes/2026-12-07-0.1.14.md).
+Superseded by `v0.1.16`. The GitHub release build failed and has no files. Stable release. Ships the code tested as `v0.1.14-rc.1` (plus CI fixes). Merges the e-sign forms add-on with its destinations work, the SQLite removal and the audit hardening on top of 0.1.13. Notes: [`docs/release-notes/2026-12-07-0.1.14.md`](docs/release-notes/2026-12-07-0.1.14.md).
 
 ### Added
 

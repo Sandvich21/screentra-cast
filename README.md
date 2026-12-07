@@ -11,8 +11,8 @@ updates.
 
 ## Current status
 
-- **Latest stable release:** [`v0.1.15`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.15)
-  (supersedes `v0.1.14`, whose GitHub release build failed and has no files; see [0.1.15](#0115) below). Notes: [`docs/release-notes/2026-12-07-0.1.15.md`](docs/release-notes/2026-12-07-0.1.15.md).
+- **Latest stable release:** [`v0.1.16`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.16)
+  (supersedes `v0.1.14` and `v0.1.15`, whose GitHub release builds failed and have no files; see [0.1.16](#0116) below). Notes: [`docs/release-notes/2026-12-07-0.1.16.md`](docs/release-notes/2026-12-07-0.1.16.md).
 - **Nightly:** [`nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly),
   rebuilt from `main`; untested, not for production
 - **Validated server platform:** Debian 13 amd64. Ubuntu Server amd64 with `apt`
@@ -20,9 +20,13 @@ updates.
 - **Appliance ISO:** not working yet (amd64/UEFI work in progress; not shipped in
   releases)
 
+## 0.1.16
+
+`v0.1.16` supersedes `v0.1.14` and `v0.1.15`. Those GitHub releases were published, but their builds failed and have no files; use 0.1.16. This patch is the 0.1.14 product plus the 0.1.15 compatibility and test fixes, a `serde_json` 1.0.157 bump in the add-on host and the weather and traffic providers, and `max_server_version` 0.1.17 (notes: [`docs/release-notes/2026-12-07-0.1.16.md`](docs/release-notes/2026-12-07-0.1.16.md)). Read "Before you update a server" in the notes first.
+
 ## 0.1.15
 
-`v0.1.15` supersedes `v0.1.14`. The 0.1.14 GitHub release was published, but its build failed and has no files; use 0.1.15. This patch is the 0.1.14 product plus a first-party add-on compatibility fix (`max_server_version` 0.1.16, exclusive) so the signed seed verifies against core 0.1.15, and a more reliable add-on CPU-limit test (notes: [`docs/release-notes/2026-12-07-0.1.15.md`](docs/release-notes/2026-12-07-0.1.15.md)). Read "Before you update a server" in the notes first.
+`v0.1.15` was superseded by `v0.1.16`; its GitHub release build failed and has no files. It would have superseded `v0.1.14` (also no files) with a first-party add-on compatibility fix (`max_server_version` 0.1.16, exclusive) and a more reliable add-on CPU-limit test (notes: [`docs/release-notes/2026-12-07-0.1.15.md`](docs/release-notes/2026-12-07-0.1.15.md)).
 
 ## 0.1.14
 
