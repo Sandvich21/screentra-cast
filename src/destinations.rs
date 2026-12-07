@@ -495,7 +495,18 @@ async fn settle(repo: &ClientRepository, d: &Delivery, outcome: Attempt) -> &'st
 }
 
 pub async fn run_due(repo: &ClientRepository, limit: i64) -> usize {
-    let rows = q(repo, &format!("SELECT {DELIVERY_COLS} FROM layout_deliveries WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1) ORDER BY created_at LIMIT ?2"), &[DVal::t(ts()), DVal::i(limit)]).await.unwrap_or_default();
+    match try_run_due(repo, limit).await {
+        Ok(ran) => ran,
+        Err(error) => {
+            log::warn!("destination worker: could not read due deliveries: {error}");
+            0
+        }
+    }
+}
+
+/// Like `run_due`, but a database error reading the due rows is returned instead of looking like "nothing due".
+pub async fn try_run_due(repo: &ClientRepository, limit: i64) -> Result<usize, String> {
+    let rows = q(repo, &format!("SELECT {DELIVERY_COLS} FROM layout_deliveries WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1) ORDER BY created_at LIMIT ?2"), &[DVal::t(ts()), DVal::i(limit)]).await?;
     let mut ran = 0;
     for r in rows {
         let d = delivery_from(&r);
@@ -503,14 +514,26 @@ pub async fn run_due(repo: &ClientRepository, limit: i64) -> usize {
         run_row(repo, &d).await;
         ran += 1;
     }
-    ran
+    Ok(ran)
+}
+
+/// Seconds the worker waits before its next pass: 30 normally, doubling after consecutive database errors (5 min cap).
+pub(crate) fn worker_delay_secs(consecutive_errors: u32) -> u64 {
+    (30u64 << consecutive_errors.min(4)).min(300)
 }
 
 pub fn spawn_worker(repo: ClientRepository) {
     tokio::spawn(async move {
+        let mut errors = 0u32;
         loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let _ = run_due(&repo, 25).await;
+            tokio::time::sleep(Duration::from_secs(worker_delay_secs(errors))).await;
+            match try_run_due(&repo, 25).await {
+                Ok(_) => errors = 0,
+                Err(error) => {
+                    errors = errors.saturating_add(1);
+                    log::warn!("destination worker: could not read due deliveries ({errors} in a row; next try in {}s): {error}", worker_delay_secs(errors));
+                }
+            }
         }
     });
 }

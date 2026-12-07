@@ -448,3 +448,16 @@ async fn singles_keep_working_through_the_fan_out_free_path() {
     assert!(matches!(idata::submit_record(repo, p, true, None).await.ok().unwrap(), SubmitOutcome::Duplicate(_)));
     assert_eq!(count(repo, "SELECT COUNT(*) FROM layout_deliveries").await, 0, "one table needs no delivery bookkeeping");
 }
+
+#[tokio::test]
+async fn the_worker_reports_database_errors_instead_of_seeing_nothing_due() {
+    let fx = fixture(&["data"], false).await;
+    let repo = &fx.repo;
+    assert_eq!(destinations::try_run_due(repo, 10).await, Ok(0));
+    idata::x(repo, "ALTER TABLE layout_deliveries RENAME TO layout_deliveries_gone", &[]).await.unwrap();
+    assert!(destinations::try_run_due(repo, 10).await.is_err(), "a broken query must not look like an empty queue");
+    assert_eq!(destinations::run_due(repo, 10).await, 0, "run_due logs and carries on");
+    assert_eq!(destinations::worker_delay_secs(0), 30);
+    assert_eq!(destinations::worker_delay_secs(1), 60);
+    assert_eq!(destinations::worker_delay_secs(9), 300, "backoff is capped");
+}
