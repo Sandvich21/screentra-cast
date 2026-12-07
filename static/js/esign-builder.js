@@ -441,12 +441,20 @@
     };
     const fieldsEl = $q(formEl, '.es-fields');
     const kids = fieldsEl ? [...fieldsEl.children].filter((c) => c.classList.contains('es-field')) : [];
+    const roles = B.def.signer_roles || [];
+    const stepTag = (x, el) => {
+      if (roles.length < 2 || !x.role || x.role === roles[0].key) return;
+      const i = roles.findIndex((r) => r.key === x.role); if (i < 1) return;
+      const t = document.createElement('span'); t.className = 'esb-steptag'; t.textContent = `Step ${i + 1}: ${roles[i].label || ''}`; (el.querySelector('.es-label') || el).append(t);
+    };
+    B.def.fields.forEach((f, i) => { if (kids[i]) stepTag(f, kids[i]); });
     B.def.fields.forEach((f, i) => { if (kids[i]) { const el = mark(kids[i], { kind: 'field', item: f }); dropTarget(el, (d) => d.add || (d.ref && d.ref.kind === 'field'), (d, after) => dropOn('field', f, d, after)); } });
     if (fieldsEl) dropTarget(fieldsEl, (d) => d.add || (d.ref && d.ref.kind === 'field'), (d) => dropOn('field', null, d, true), true);
     dropTarget(formEl, (d) => d.addSection || d.addTotal || (d.ref && (d.ref.kind === 'section' || d.ref.kind === 'total')), (d) => dropOn(d.ref ? d.ref.kind : d.addSection ? 'section' : 'total', null, d, true), true);
     formEl.querySelectorAll('section.es-section').forEach((el, si) => {
       const s = B.def.sections[si]; if (!s) return;
       const head = $q(el, '.es-h3');
+      stepTag(s, head);
       const sref = { kind: 'section', item: s };
       el._ref = sref; el.classList.add('esb-item', 'esb-sec'); el.dataset.esb = 'section';
       el.addEventListener('click', (e) => { if (e.target.closest('th[data-col]')) return; e.stopPropagation(); select(sref, true); });
