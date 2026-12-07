@@ -2,7 +2,38 @@
 
 ## [Unreleased]
 
-## [v0.1.17] — unreleased (draft, branch `release/0.1.17`)
+## [v0.1.18] — unreleased (draft, branch `release/0.1.18`)
+
+Notes (draft): [`docs/release-notes/2026-12-07-0.1.18.md`](docs/release-notes/2026-12-07-0.1.18.md).
+
+### Security
+
+- **TLS to PostgreSQL.** `sslmode` (`disable`, `prefer`, `require`, `verify-ca`, `verify-full`), `sslrootcert` (PEM or `system`) and optional `sslcert`/`sslkey`, in the connection string or as `SIGNAGE_DATABASE_SSL*` in `server.env`. The default is unchanged (`disable`; the installer's Unix socket never uses TLS). `require` and stronger never fall back to plain text, and a setting that cannot be loaded stops startup. Backups pass the same settings to `pg_dump`/`psql`. In-tree connector on the existing rustls stack, no new dependencies. Runbook: `docs/runbooks/postgres-tls.md`.
+- **The player installer is stamped and signed at build time.** The served installer, its signature and the player bundle are no longer committed (they had gone stale: 0.1.17 still served the 0.1.13 stamp from a checkout). `tools/stamp-player-installer.py` generates them; the release and nightly workflows sign with the client-update key and refuse a key that does not match the pinned public key, and the server update bundle now ships a freshly built `player-client-bundle.tar.gz`.
+
+### Fixed
+
+- **Player capability expiry.** The browser player's 1-hour capability is renewed 5 minutes before it ends while the screen is idle. Someone using the screen is not interrupted by the expiry redirect (bounded 5-minute grace), and a form submitted with an expired capability goes to the local renderer spool, which sends it with a fresh capability, instead of failing and being lost.
+- The heartbeat logs a clear message when the server rejects the client credential (for example after a reinstall on the same machine: delete the old entry on the Clients page).
+- **Player installer:** the player's home comes from the passwd database (`SCREENTRA_BOARD_USER`, default `board`), runtime paths are guarded against symlinks out of the install tree, and `SCREENTRA_INSTALL_MODE=offline` installs without starting services or checking in (for images). The nine quarantined ISO contract tests pass and are no longer skipped.
+
+### Changed
+
+- `postgres.rs` reads every column with checked `try_get` (275 reads; the rest of 0.1.17's panicking `row.get` calls). No behaviour change for valid rows; a type mismatch is now an error instead of a panic.
+- First-party add-ons (weather, traffic, camera) are version `0.1.18` with `max_server_version` `0.1.19` (exclusive).
+
+### CI and tests
+
+- CI stamps the installer, signs it with a throwaway key, and runs a release packaging dry run (player bundle and server update bundle with throwaway keys; nothing is published). Tests guard that the generated files stay out of git.
+- PostgreSQL TLS tests against a throwaway TLS cluster (`TEST_PG_TLS=1 tools/test-postgres.sh`): verify-full, verify-ca, require, prefer, disable, wrong CA, client certificate, the pool and `psql` with the backup environment.
+- Behavioural test for the player capability renewal.
+
+### Not in this release
+
+- `static/install/screentra-cast-installers.tar.gz` (legacy 10 MB installer archive, served at `/install/screentra-cast-installers.tar.gz`) still contains an old installer copy; replacing or dropping it is left for a later release.
+- No re-enrollment or compatibility work for players installed before this release; they are to be reinstalled with the current installer.
+
+## [v0.1.17] — 2026-12-07
 
 Cleanup release. Notes (draft): [`docs/release-notes/2026-12-07-0.1.17.md`](docs/release-notes/2026-12-07-0.1.17.md).
 
