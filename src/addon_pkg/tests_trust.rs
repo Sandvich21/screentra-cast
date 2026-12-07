@@ -152,6 +152,26 @@ fn third_party_keys_cannot_hold_the_wildcard_prefix() {
 }
 
 #[test]
+fn first_party_seed_packages_accept_this_server_version() {
+    // max_server_version is exclusive. The 0.1.14 release pack failed because the seed still said 0.1.14.
+    use super::semver::Version;
+    let server = Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version");
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in ["screentra-weather", "screentra-traffic", "screentra-camera"] {
+        let path = root.join(format!("addon-packages/{name}/package/manifest.json"));
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
+            .unwrap_or_else(|e| panic!("parse {path:?}: {e}"));
+        let max = v["compat"]["max_server_version"].as_str().unwrap_or("");
+        assert!(!max.is_empty(), "{name} must set max_server_version (exclusive) so a stale seed cannot ship");
+        let max_v = Version::parse(max).unwrap_or_else(|e| panic!("{name} max_server_version {max}: {e}"));
+        assert!(
+            server < max_v,
+            "{name} max_server_version {max} is exclusive and does not accept server {server:?}; bump it"
+        );
+    }
+}
+
+#[test]
 fn compatibility_uses_real_semver_including_release_candidates() {
     let (key, trust) = first_party();
     let build = |min: Option<&str>, max: Option<&str>| {

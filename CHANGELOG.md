@@ -2,9 +2,19 @@
 
 ## [Unreleased]
 
+## [v0.1.15] — 2026-12-07
+
+Patch release. Supersedes `v0.1.14`, whose GitHub release build failed and has no files. Same product as 0.1.14, with a first-party add-on compatibility fix so the signed seed verifies against core 0.1.15, and a more reliable add-on CPU-limit test. Notes: [`docs/release-notes/2026-12-07-0.1.15.md`](docs/release-notes/2026-12-07-0.1.15.md).
+
+### Fixed
+
+- First-party weather, traffic and camera packages set `max_server_version` to `0.1.16` (exclusive), so they accept core 0.1.15. The 0.1.14 seed used `0.1.14`, which the verifier treats as "older than 0.1.14", so the release pack step failed and `v0.1.14` has no assets.
+- CI and `tools/pack-first-party-addons.sh` check that first-party `max_server_version` is strictly newer than the server crate version.
+- The add-on host OS CPU-limit test uses the helper's hard fuel ceiling (`HARD_FUEL`), so fuel cannot run out before the 1-second rlimit on fast runners.
+
 ## [v0.1.14] — 2026-12-07
 
-Stable release. Ships the code tested as `v0.1.14-rc.1` (plus CI fixes). Merges the e-sign forms add-on with its destinations work, the SQLite removal and the audit hardening on top of 0.1.13. Notes: [`docs/release-notes/2026-12-07-0.1.14.md`](docs/release-notes/2026-12-07-0.1.14.md).
+Superseded by `v0.1.15`. The GitHub release build failed and has no files. Stable release. Ships the code tested as `v0.1.14-rc.1` (plus CI fixes). Merges the e-sign forms add-on with its destinations work, the SQLite removal and the audit hardening on top of 0.1.13. Notes: [`docs/release-notes/2026-12-07-0.1.14.md`](docs/release-notes/2026-12-07-0.1.14.md).
 
 ### Added
 

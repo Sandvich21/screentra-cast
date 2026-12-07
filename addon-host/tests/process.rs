@@ -200,13 +200,15 @@ fn fuel_stops_a_loop_and_the_helper_survives_to_answer_again() {
 
 #[test]
 fn the_os_cpu_limit_kills_a_helper_that_outruns_fuel() {
-    // Maximum fuel (clamped to the helper's hard ceiling) against a 1 s CPU rlimit: the kernel ends it.
+    // HARD_FUEL (addon-host/src/main.rs) against a 1 s CPU rlimit: the kernel ends it.
+    // 500M fuel ran out in under 1 s on fast GitHub runners, so the helper went idle and the test failed.
     let spin = r#"(module (memory (export "memory") 1)
       (func (export "abi_version") (result i32) i32.const 1)
       (func (export "alloc") (param i32) (result i32) i32.const 1024)
       (func (export "provide") (param i32 i32) (result i64) (loop $l (br $l)) i64.const 2))"#;
+    const HARD_FUEL: u64 = 2_000_000_000; // keep in lockstep with addon-host/src/main.rs
     let mut h = spawn(&["--cpu-seconds", "1"]);
-    assert_eq!(h.load(spin, json!({ "fuel": 500_000_000u64 }))["ok"], true);
+    assert_eq!(h.load(spin, json!({ "fuel": HARD_FUEL }))["ok"], true);
     h.send(json!({ "type": "call", "id": 1, "request": {} }));
     let status = h.wait_exit(Duration::from_secs(30));
     use std::os::unix::process::ExitStatusExt;

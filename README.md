@@ -11,14 +11,18 @@ updates.
 
 ## Current status
 
-- **Latest stable release:** [`v0.1.14`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.14)
-  (supersedes `v0.1.13`; see [0.1.14](#0114) below). Notes: [`docs/release-notes/2026-12-07-0.1.14.md`](docs/release-notes/2026-12-07-0.1.14.md).
+- **Latest stable release:** [`v0.1.15`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.15)
+  (supersedes `v0.1.14`, whose GitHub release build failed and has no files; see [0.1.15](#0115) below). Notes: [`docs/release-notes/2026-12-07-0.1.15.md`](docs/release-notes/2026-12-07-0.1.15.md).
 - **Nightly:** [`nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly),
   rebuilt from `main`; untested, not for production
 - **Validated server platform:** Debian 13 amd64. Ubuntu Server amd64 with `apt`
   and `systemd` is expected to work; validate it before production use.
 - **Appliance ISO:** not working yet (amd64/UEFI work in progress; not shipped in
   releases)
+
+## 0.1.15
+
+`v0.1.15` supersedes `v0.1.14`. The 0.1.14 GitHub release was published, but its build failed and has no files; use 0.1.15. This patch is the 0.1.14 product plus a first-party add-on compatibility fix (`max_server_version` 0.1.16, exclusive) so the signed seed verifies against core 0.1.15, and a more reliable add-on CPU-limit test (notes: [`docs/release-notes/2026-12-07-0.1.15.md`](docs/release-notes/2026-12-07-0.1.15.md)). Read "Before you update a server" in the notes first.
 
 ## 0.1.14
 

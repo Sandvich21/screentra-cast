@@ -14,6 +14,33 @@ TRUST_JSON="$ROOT/addon-packages/first-party-trust.json"
 PACKAGES=(screentra-weather screentra-traffic screentra-camera)
 SERVER_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -n1)
 
+# max_server_version is exclusive. Fail early if a seed would not verify against this server
+# (this is what blocked the v0.1.14 release assets). Cheap: no signing key required.
+python3 - "$SERVER_VERSION" "$ROOT" <<'PY'
+import json, sys
+from pathlib import Path
+
+def parse(v: str):
+    core, _, pre = v.partition("-")
+    parts = tuple(int(p) for p in core.split("."))
+    return (parts, pre)
+
+server = sys.argv[1]
+root = Path(sys.argv[2])
+server_v = parse(server)
+for name in ("screentra-weather", "screentra-traffic", "screentra-camera"):
+    path = root / "addon-packages" / name / "package" / "manifest.json"
+    manifest = json.loads(path.read_text())
+    max_v = (manifest.get("compat") or {}).get("max_server_version")
+    if not max_v or parse(max_v) <= server_v:
+        print(
+            f"{name}: max_server_version {max_v!r} is exclusive and does not accept server {server}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+print(f"first-party seed packages accept server {server} (max_server_version is exclusive)")
+PY
+
 mode=${1:?usage: pack|verify}
 cli=${2:?screentra-addon binary}
 [ -x "$cli" ] || { echo "not executable: $cli" >&2; exit 1; }

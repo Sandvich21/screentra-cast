@@ -9,7 +9,7 @@
   },
   "compat": {
     "min_server_version": "0.1.10",
-    "max_server_version": "0.1.14",
+    "max_server_version": "0.1.16",
     "host_api": "1"
   },
   "components": [
