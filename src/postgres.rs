@@ -3,6 +3,20 @@
 //! PostgreSQL is the only supported database. `SIGNAGE_DATABASE_URL` names the database; tests use
 //! `TEST_DATABASE_URL` and one throwaway database per test (see `crate::test_db`).
 
+/// Result of a checked column read (`Row::try_get`); a column type mismatch is an error, never a panic.
+type PgResult<T> = Result<T, tokio_postgres::Error>;
+
+/// Checked column reads for code that reports errors as strings.
+trait RowColumns {
+    fn col<'a, T: tokio_postgres::types::FromSql<'a>>(&'a self, index: usize) -> Result<T, String>;
+}
+
+impl RowColumns for tokio_postgres::Row {
+    fn col<'a, T: tokio_postgres::types::FromSql<'a>>(&'a self, index: usize) -> Result<T, String> {
+        self.try_get(index).map_err(|error| format!("read column {index}: {error}"))
+    }
+}
+
 use crate::records::UserRecord;
 use crate::schedule::ScheduleEntry;
 use crate::models::{AddLayoutSetEntry, Backup, DisplayAssignment, DisplayState, Layout, LayoutFolder, LayoutRevision, LayoutSetEntry, LayoutSetSummary, LayoutSetWithItems, NewsFeed, ScheduleRun, AuditEvent, TemplateMeta, UpdateLayoutSetEntry, Widget, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType};
@@ -415,16 +429,17 @@ impl PostgresStore {
                 &[&username],
             )
             .await
-            .map(|row| {
-                row.map(|row| {
-                    (
-                        row.get(0),
-                        row.get(1),
-                        row.get(2),
-                        row.get(3),
-                        row.get(4),
-                    )
+            .and_then(|row| {
+                row.map(|row| -> PgResult<_> {
+                    Ok((
+                        row.try_get(0)?,
+                        row.try_get(1)?,
+                        row.try_get(2)?,
+                        row.try_get(3)?,
+                        row.try_get(4)?,
+                    ))
                 })
+                .transpose()
             })
             .map_err(|error| format!("get user account: {error}"))
     }
@@ -552,7 +567,8 @@ impl PostgresStore {
         self.db().await?
             .query_opt("SELECT assigned_layout_id FROM clients WHERE id=$1", &[&client_id])
             .await
-            .map(|row| row.and_then(|row| row.get::<_, Option<String>>(0)))
+            .and_then(|row| row.map(|row| row.try_get::<_, Option<String>>(0)).transpose())
+            .map(Option::flatten)
             .map_err(|error| format!("get client assignment: {error}"))
     }
 
@@ -606,7 +622,8 @@ impl PostgresStore {
         self.db().await?
             .query_opt("SELECT theme FROM clients WHERE id=$1", &[&client_id])
             .await
-            .map(|row| row.and_then(|row| row.get::<_, Option<String>>(0)))
+            .and_then(|row| row.map(|row| row.try_get::<_, Option<String>>(0)).transpose())
+            .map(Option::flatten)
             .map_err(|error| format!("get client theme: {error}"))
     }
 
@@ -708,7 +725,9 @@ impl PostgresStore {
             .await
             .map_err(|error| format!("get display config: {error}"))?;
         let (display_layout, orientation) = display
-            .map(|row| (row.get::<_, Option<String>>(0), row.get::<_, Option<String>>(1).unwrap_or_else(|| "normal".into())))
+            .map(|row| -> PgResult<_> { Ok((row.try_get::<_, Option<String>>(0)?, row.try_get::<_, Option<String>>(1)?.unwrap_or_else(|| "normal".into()))) })
+            .transpose()
+            .map_err(|error| format!("get display config: {error}"))?
             .unwrap_or((None, "normal".into()));
         if display_layout.is_some() {
             return Ok((display_layout, orientation));
@@ -718,7 +737,10 @@ impl PostgresStore {
             .query_opt("SELECT assigned_layout_id FROM clients WHERE id=$1", &[&client_id])
             .await
             .map_err(|error| format!("get client fallback layout: {error}"))?
-            .and_then(|row| row.get::<_, Option<String>>(0));
+            .map(|row| row.try_get::<_, Option<String>>(0))
+            .transpose()
+            .map_err(|error| format!("get client fallback layout: {error}"))?
+            .flatten();
         Ok((client_layout, orientation))
     }
 
@@ -791,7 +813,7 @@ impl PostgresStore {
         }
         let remaining_displays: i64 = self.db().await?.query_one(
             "SELECT count(*) FROM client_displays WHERE client_id=$1", &[&id]
-        ).await.map_err(|error| format!("check virtual display cleanup: {error}"))?.get(0);
+        ).await.map_err(|error| format!("check virtual display cleanup: {error}"))?.col(0)?;
         if remaining_displays != 0 {
             return Err(format!("virtual client displays were not cascaded: {remaining_displays}"));
         }
@@ -821,14 +843,15 @@ impl PostgresStore {
                 &[&token, &now],
             )
             .await
-            .map(|row| {
-                row.map(|row| {
-                    (
-                        row.get(0),
-                        row.get(1),
-                        row.get(2),
-                    )
+            .and_then(|row| {
+                row.map(|row| -> PgResult<_> {
+                    Ok((
+                        row.try_get(0)?,
+                        row.try_get(1)?,
+                        row.try_get(2)?,
+                    ))
                 })
+                .transpose()
             })
             .map_err(|error| format!("get session principal: {error}"))
     }
@@ -986,13 +1009,16 @@ impl PostgresStore {
         else {
             return Ok(None);
         };
-        let base = (
-            row.get::<_, String>(0),
-            row.get::<_, String>(1),
-            row.get::<_, Option<String>>(2),
-            row.get::<_, String>(3),
-            row.get::<_, String>(4),
-        );
+        let base = (|| -> PgResult<_> {
+            Ok((
+                row.try_get::<_, String>(0)?,
+                row.try_get::<_, String>(1)?,
+                row.try_get::<_, Option<String>>(2)?,
+                row.try_get::<_, String>(3)?,
+                row.try_get::<_, String>(4)?,
+            ))
+        })()
+        .map_err(|error| format!("get scene: {error}"))?;
         let rows = self
             .db().await?
             .query(
@@ -1003,8 +1029,9 @@ impl PostgresStore {
             .map_err(|error| format!("get scene assignments: {error}"))?;
         let assignments = rows
             .into_iter()
-            .map(|row| (row.get::<_, i32>(0) as i64, row.get::<_, Option<String>>(1)))
-            .collect();
+            .map(|row| -> PgResult<_> { Ok((row.try_get::<_, i32>(0)? as i64, row.try_get::<_, Option<String>>(1)?)) })
+            .collect::<PgResult<_>>()
+            .map_err(|error| format!("get scene assignments: {error}"))?;
         Ok(Some((base.0, base.1, base.2, base.3, base.4, assignments)))
     }
 
@@ -1012,7 +1039,7 @@ impl PostgresStore {
         self.db().await?
             .query("SELECT id FROM scenes ORDER BY updated_at DESC LIMIT 10000", &[])
             .await
-            .map(|rows| rows.into_iter().map(|row| row.get(0)).collect())
+            .and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(row.try_get(0)?) }).collect())
             .map_err(|error| format!("list scenes: {error}"))
     }
 
@@ -1275,16 +1302,17 @@ impl PostgresStore {
                 &[&client_id],
             )
             .await
-            .map(|row| {
-                row.map(|row| {
-                    (
-                        row.get(0),
-                        row.get(1),
-                        row.get::<_, Option<String>>(2),
-                        row.get(3),
-                        row.get::<_, Option<String>>(4),
-                    )
+            .and_then(|row| {
+                row.map(|row| -> PgResult<_> {
+                    Ok((
+                        row.try_get(0)?,
+                        row.try_get(1)?,
+                        row.try_get::<_, Option<String>>(2)?,
+                        row.try_get(3)?,
+                        row.try_get::<_, Option<String>>(4)?,
+                    ))
                 })
+                .transpose()
             })
             .map_err(|error| format!("get client command: {error}"))
     }
@@ -1371,10 +1399,10 @@ impl PostgresStore {
         }
         let remaining_commands: i64 = self.db().await?.query_one(
             "SELECT count(*) FROM client_commands WHERE client_id=$1", &[&id]
-        ).await.map_err(|error| format!("check command cleanup: {error}"))?.get(0);
+        ).await.map_err(|error| format!("check command cleanup: {error}"))?.col(0)?;
         let remaining_cooldowns: i64 = self.db().await?.query_one(
             "SELECT count(*) FROM client_command_cooldowns WHERE client_id=$1", &[&id]
-        ).await.map_err(|error| format!("check cooldown cleanup: {error}"))?.get(0);
+        ).await.map_err(|error| format!("check cooldown cleanup: {error}"))?.col(0)?;
         if remaining_commands != 0 || remaining_cooldowns != 0 {
             return Err(format!("client command cleanup left {remaining_commands} commands and {remaining_cooldowns} cooldowns"));
         }
@@ -1394,7 +1422,9 @@ impl PostgresStore {
             )
             .await
             .map_err(|error| format!("read client display limit: {error}"))?
-            .map(|row| row.get::<_, i32>(0));
+            .map(|row| row.try_get::<_, i32>(0))
+            .transpose()
+            .map_err(|error| format!("read client display limit: {error}"))?;
         let Some(installer) = installer else {
             return Ok(None);
         };
@@ -1426,7 +1456,8 @@ impl PostgresStore {
                 &[&client_id],
             )
             .await
-            .map(|row| row.and_then(|value| value.get(0)))
+            .and_then(|row| row.map(|value| value.try_get::<_, Option<String>>(0)).transpose())
+            .map(Option::flatten)
             .map_err(|error| format!("read client authentication state: {error}"))
     }
 
@@ -1488,7 +1519,7 @@ impl PostgresStore {
             .query_one("SELECT touch_binding FROM clients WHERE id=$1", &[&id])
             .await
             .map_err(|error| format!("read touch binding probe: {error}"))?
-            .get(0);
+            .col(0)?;
         if binding.as_deref() != Some("{\"display\":0}") {
             return Err("client touch binding round-trip mismatch".into());
         }
@@ -1501,7 +1532,7 @@ impl PostgresStore {
     }
 
     pub async fn get_display_state(&self) -> Result<DisplayState, String> {
-        self.db().await?.query("SELECT display,layout_id FROM display_state ORDER BY display LIMIT 4096", &[]).await.map(|rows| DisplayState { assignments: rows.into_iter().map(|row| DisplayAssignment { display: row.get(0), layout_id: row.get(1) }).collect() }).map_err(|error| format!("get display state: {error}"))
+        self.db().await?.query("SELECT display,layout_id FROM display_state ORDER BY display LIMIT 4096", &[]).await.and_then(|rows| Ok(DisplayState { assignments: rows.into_iter().map(|row| -> PgResult<_> { Ok(DisplayAssignment { display: row.try_get(0)?, layout_id: row.try_get(1)? }) }).collect::<PgResult<_>>()? })).map_err(|error| format!("get display state: {error}"))
     }
 
     pub async fn get_display_assignment(&self, display: &str) -> Result<Option<DisplayAssignment>, String> {
@@ -1524,16 +1555,16 @@ impl PostgresStore {
         if self.delete_display_assignment(&display).await? != 1 { return Err("display assignment cleanup mismatch".into()); }
         Ok(())
     }
-    fn user_from_row(row: &tokio_postgres::Row) -> UserRecord {
-        UserRecord { id: row.get(0), username: row.get(1), display_name: row.get(2), role: row.get(3), active: row.get(4), created_at: row.get(5), updated_at: row.get(6), last_login_at: row.get(7) }
+    fn user_from_row(row: &tokio_postgres::Row) -> PgResult<UserRecord> {
+        Ok(UserRecord { id: row.try_get(0)?, username: row.try_get(1)?, display_name: row.try_get(2)?, role: row.try_get(3)?, active: row.try_get(4)?, created_at: row.try_get(5)?, updated_at: row.try_get(6)?, last_login_at: row.try_get(7)? })
     }
 
     pub async fn list_users(&self) -> Result<Vec<UserRecord>, String> {
-        self.db().await?.query("SELECT id,username,display_name,role,active,created_at,updated_at,last_login_at FROM users ORDER BY active DESC,role,username LIMIT 10000", &[]).await.map(|rows| rows.iter().map(Self::user_from_row).collect()).map_err(|error| format!("list users: {error}"))
+        self.db().await?.query("SELECT id,username,display_name,role,active,created_at,updated_at,last_login_at FROM users ORDER BY active DESC,role,username LIMIT 10000", &[]).await.and_then(|rows| rows.iter().map(Self::user_from_row).collect()).map_err(|error| format!("list users: {error}"))
     }
 
     pub async fn get_user(&self, id: &str) -> Result<Option<UserRecord>, String> {
-        self.db().await?.query_opt("SELECT id,username,display_name,role,active,created_at,updated_at,last_login_at FROM users WHERE id=$1", &[&id]).await.map(|row| row.as_ref().map(Self::user_from_row)).map_err(|error| format!("get user: {error}"))
+        self.db().await?.query_opt("SELECT id,username,display_name,role,active,created_at,updated_at,last_login_at FROM users WHERE id=$1", &[&id]).await.and_then(|row| row.as_ref().map(Self::user_from_row).transpose()).map_err(|error| format!("get user: {error}"))
     }
 
     pub async fn count_active_admins(&self) -> Result<i64, String> {
@@ -1571,7 +1602,7 @@ impl PostgresStore {
             )
             .await
             .map_err(|error| format!("count active admins: {error}"))?
-            .get(0);
+            .col(0)?;
         if existing > 0 {
             return Ok(false);
         }
@@ -1653,13 +1684,13 @@ impl PostgresStore {
             None => self.db().await?.query(&format!("{sql} ORDER BY id DESC LIMIT 10000"), &[]).await,
         }
         .map_err(|error| format!("list interactive submissions: {error}"))?;
-        Ok(rows.into_iter().map(|row| serde_json::json!({"id": row.get::<_, i64>(0), "client_id": row.get::<_, String>(1), "client_address": row.get::<_, Option<String>>(2), "interactive_layout_id": row.get::<_, Option<String>>(3), "interactive_layout_name": row.get::<_, Option<String>>(4), "widget_id": row.get::<_, String>(5), "widget_type": row.get::<_, String>(6), "widget_label": row.get::<_, Option<String>>(7), "payload_json": row.get::<_, String>(8), "collected_at": row.get::<_, String>(9), "received_at": row.get::<_, String>(10), "google_sync_status": row.get::<_, String>(11), "google_sync_message": row.get::<_, Option<String>>(12), "google_synced_at": row.get::<_, Option<String>>(13), "google_sheet_id": row.get::<_, Option<String>>(14)})).collect())
+        rows.into_iter().map(|row| -> Result<_, String> { Ok(serde_json::json!({"id": row.col::<i64>(0)?, "client_id": row.col::<String>(1)?, "client_address": row.col::<Option<String>>(2)?, "interactive_layout_id": row.col::<Option<String>>(3)?, "interactive_layout_name": row.col::<Option<String>>(4)?, "widget_id": row.col::<String>(5)?, "widget_type": row.col::<String>(6)?, "widget_label": row.col::<Option<String>>(7)?, "payload_json": row.col::<String>(8)?, "collected_at": row.col::<String>(9)?, "received_at": row.col::<String>(10)?, "google_sync_status": row.col::<String>(11)?, "google_sync_message": row.col::<Option<String>>(12)?, "google_synced_at": row.col::<Option<String>>(13)?, "google_sheet_id": row.col::<Option<String>>(14)?})) }).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_interactive_submission(&self, client_id: &str, client_address: Option<&str>, interactive_layout_id: Option<&str>, interactive_layout_name: Option<&str>, widget_id: &str, widget_type: &str, widget_label: Option<&str>, payload_json: &str, collected_at: &str) -> Result<i64, String> {
         let row = self.db().await?.query_one("INSERT INTO interactive_submissions (client_id,client_address,interactive_layout_id,interactive_layout_name,widget_id,widget_type,widget_label,payload_json,collected_at,received_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id", &[&client_id, &client_address, &interactive_layout_id, &interactive_layout_name, &widget_id, &widget_type, &widget_label, &payload_json, &collected_at, &chrono::Utc::now().to_rfc3339()]).await.map_err(|error| format!("insert interactive submission: {error}"))?;
-        Ok(row.get(0))
+        row.col(0)
     }
 
     pub async fn list_interactive_submissions(&self, limit: i64, client_filter: Option<&str>, page_filter: Option<&str>, status_filter: Option<&str>) -> Result<Vec<serde_json::Value>, String> {
@@ -1668,7 +1699,7 @@ impl PostgresStore {
             "SELECT id,client_id,client_address,interactive_layout_id,interactive_layout_name,widget_id,widget_type,widget_label,payload_json,collected_at,received_at,google_sync_status,google_sync_message,google_synced_at,google_sheet_id FROM interactive_submissions WHERE ($1::text IS NULL OR client_id=$1) AND ($2::text IS NULL OR interactive_layout_id=$2) AND ($3::text IS NULL OR google_sync_status=$3) ORDER BY id DESC LIMIT $4",
             &[&client_filter, &page_filter, &status_filter, &limit],
         ).await.map_err(|error| format!("list interactive submissions: {error}"))?;
-        Ok(rows.into_iter().map(|row| serde_json::json!({"id": row.get::<_, i64>(0), "client_id": row.get::<_, String>(1), "client_address": row.get::<_, Option<String>>(2), "interactive_layout_id": row.get::<_, Option<String>>(3), "interactive_layout_name": row.get::<_, Option<String>>(4), "widget_id": row.get::<_, String>(5), "widget_type": row.get::<_, String>(6), "widget_label": row.get::<_, Option<String>>(7), "payload_json": row.get::<_, String>(8), "collected_at": row.get::<_, String>(9), "received_at": row.get::<_, String>(10), "google_sync_status": row.get::<_, String>(11), "google_sync_message": row.get::<_, Option<String>>(12), "google_synced_at": row.get::<_, Option<String>>(13), "google_sheet_id": row.get::<_, Option<String>>(14)})).collect())
+        rows.into_iter().map(|row| -> Result<_, String> { Ok(serde_json::json!({"id": row.col::<i64>(0)?, "client_id": row.col::<String>(1)?, "client_address": row.col::<Option<String>>(2)?, "interactive_layout_id": row.col::<Option<String>>(3)?, "interactive_layout_name": row.col::<Option<String>>(4)?, "widget_id": row.col::<String>(5)?, "widget_type": row.col::<String>(6)?, "widget_label": row.col::<Option<String>>(7)?, "payload_json": row.col::<String>(8)?, "collected_at": row.col::<String>(9)?, "received_at": row.col::<String>(10)?, "google_sync_status": row.col::<String>(11)?, "google_sync_message": row.col::<Option<String>>(12)?, "google_synced_at": row.col::<Option<String>>(13)?, "google_sheet_id": row.col::<Option<String>>(14)?})) }).collect()
     }
 
     pub async fn get_interactive_submission(&self, id: i64) -> Result<Option<serde_json::Value>, String> {
@@ -1705,16 +1736,16 @@ impl PostgresStore {
         if self.delete_interactive_submissions(&[id]).await? != 1 { return Err("submission delete mismatch".into()); }
         Ok(())
     }
-    fn schedule_from_row(row: &tokio_postgres::Row) -> ScheduleEntry {
-        ScheduleEntry { id: row.get(0), display: row.get(1), layout_id: row.get::<_, Option<String>>(2).unwrap_or_default(), day_of_week: row.get(3), start_time: row.get(4), end_time: row.get(5), created_at: row.get(6), layout_set_id: row.get(7), action: row.get(8), target_client: row.get(9), power_state: row.get(10), display_name: row.get(12), control_method: row.get(13), display_index: row.get::<_, Option<i32>>(14), brightness: row.get::<_, Option<i32>>(15), contrast: row.get::<_, Option<i32>>(16), end_action: row.get(17) }
+    fn schedule_from_row(row: &tokio_postgres::Row) -> PgResult<ScheduleEntry> {
+        Ok(ScheduleEntry { id: row.try_get(0)?, display: row.try_get(1)?, layout_id: row.try_get::<_, Option<String>>(2)?.unwrap_or_default(), day_of_week: row.try_get(3)?, start_time: row.try_get(4)?, end_time: row.try_get(5)?, created_at: row.try_get(6)?, layout_set_id: row.try_get(7)?, action: row.try_get(8)?, target_client: row.try_get(9)?, power_state: row.try_get(10)?, display_name: row.try_get(12)?, control_method: row.try_get(13)?, display_index: row.try_get::<_, Option<i32>>(14)?, brightness: row.try_get::<_, Option<i32>>(15)?, contrast: row.try_get::<_, Option<i32>>(16)?, end_action: row.try_get(17)? })
     }
 
     pub async fn list_schedules(&self) -> Result<Vec<ScheduleEntry>, String> {
-        self.db().await?.query("SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action FROM schedules ORDER BY day_of_week,start_time LIMIT 10000", &[]).await.map(|rows| rows.iter().map(Self::schedule_from_row).collect()).map_err(|error| format!("list schedules: {error}"))
+        self.db().await?.query("SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action FROM schedules ORDER BY day_of_week,start_time LIMIT 10000", &[]).await.and_then(|rows| rows.iter().map(Self::schedule_from_row).collect()).map_err(|error| format!("list schedules: {error}"))
     }
 
     pub async fn get_schedule(&self, id: &str) -> Result<Option<ScheduleEntry>, String> {
-        self.db().await?.query_opt("SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action FROM schedules WHERE id=$1", &[&id]).await.map(|row| row.as_ref().map(Self::schedule_from_row)).map_err(|error| format!("get schedule: {error}"))
+        self.db().await?.query_opt("SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action FROM schedules WHERE id=$1", &[&id]).await.and_then(|row| row.as_ref().map(Self::schedule_from_row).transpose()).map_err(|error| format!("get schedule: {error}"))
     }
 
     pub async fn create_schedule(&self, entry: &ScheduleEntry) -> Result<(), String> {
@@ -1772,7 +1803,7 @@ impl PostgresStore {
                 &[&day_bit, &previous_day_bit, &current_time],
             )
             .await
-            .map(|rows| rows.iter().map(Self::schedule_from_row).collect())
+            .and_then(|rows| rows.iter().map(Self::schedule_from_row).collect())
             .map_err(|error| format!("get active schedules: {error}"))
     }
 
@@ -1781,7 +1812,7 @@ impl PostgresStore {
     }
     pub async fn list_schedule_runs(&self, limit: i64) -> Result<Vec<ScheduleRun>, String> {
         let limit = limit.clamp(1, 500);
-        self.db().await?.query("SELECT id,schedule_id,action,target,success,message,occurred_at FROM schedule_runs ORDER BY occurred_at DESC, id DESC LIMIT $1", &[&limit]).await.map(|rows| rows.into_iter().map(|row| ScheduleRun { id: row.get(0), schedule_id: row.get(1), action: row.get(2), target: row.get(3), success: row.get(4), message: row.get(5), occurred_at: row.get(6) }).collect()).map_err(|error| format!("list schedule runs: {error}"))
+        self.db().await?.query("SELECT id,schedule_id,action,target,success,message,occurred_at FROM schedule_runs ORDER BY occurred_at DESC, id DESC LIMIT $1", &[&limit]).await.and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(ScheduleRun { id: row.try_get(0)?, schedule_id: row.try_get(1)?, action: row.try_get(2)?, target: row.try_get(3)?, success: row.try_get(4)?, message: row.try_get(5)?, occurred_at: row.try_get(6)? }) }).collect()).map_err(|error| format!("list schedule runs: {error}"))
     }
     pub async fn record_audit_event(
         &self,
@@ -1825,17 +1856,19 @@ impl PostgresStore {
                 &[&limit],
             )
             .await
-            .map(|rows| {
+            .and_then(|rows| {
                 rows.into_iter()
-                    .map(|row| AuditEvent {
-                        id: row.get(0),
-                        actor: row.get(1),
-                        role: row.get(2),
-                        event_type: row.get(3),
-                        target: row.get(4),
-                        outcome: row.get(5),
-                        detail: row.get(6),
-                        occurred_at: row.get(7),
+                    .map(|row| -> PgResult<_> {
+                        Ok(AuditEvent {
+                            id: row.try_get(0)?,
+                            actor: row.try_get(1)?,
+                            role: row.try_get(2)?,
+                            event_type: row.try_get(3)?,
+                            target: row.try_get(4)?,
+                            outcome: row.try_get(5)?,
+                            detail: row.try_get(6)?,
+                            occurred_at: row.try_get(7)?,
+                        })
                     })
                     .collect()
             })
@@ -1863,7 +1896,7 @@ impl PostgresStore {
         Ok(())
     }
     pub async fn list_display_overrides(&self) -> Result<std::collections::HashMap<String, (u32, u32)>, String> {
-        self.db().await?.query("SELECT display,width,height FROM display_overrides LIMIT 4096", &[]).await.map(|rows| rows.into_iter().map(|row| (row.get(0), (row.get::<_, i32>(1) as u32, row.get::<_, i32>(2) as u32))).collect()).map_err(|error| format!("list display overrides: {error}"))
+        self.db().await?.query("SELECT display,width,height FROM display_overrides LIMIT 4096", &[]).await.and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok((row.try_get(0)?, (row.try_get::<_, i32>(1)? as u32, row.try_get::<_, i32>(2)? as u32))) }).collect()).map_err(|error| format!("list display overrides: {error}"))
     }
 
     pub async fn get_display_overrides(&self) -> Result<std::collections::HashMap<String, (u32, u32)>, String> {
@@ -1880,7 +1913,7 @@ impl PostgresStore {
     }
 
     pub async fn list_templates(&self) -> Result<Vec<TemplateMeta>, String> {
-        self.db().await?.query("SELECT id,name,category,is_builtin,created_at FROM templates ORDER BY name LIMIT 4096", &[]).await.map(|rows| rows.into_iter().map(|row| TemplateMeta { id: row.get(0), name: row.get(1), category: row.get(2), is_builtin: row.get(3), created_at: row.get(4) }).collect()).map_err(|error| format!("list templates: {error}"))
+        self.db().await?.query("SELECT id,name,category,is_builtin,created_at FROM templates ORDER BY name LIMIT 4096", &[]).await.and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(TemplateMeta { id: row.try_get(0)?, name: row.try_get(1)?, category: row.try_get(2)?, is_builtin: row.try_get(3)?, created_at: row.try_get(4)? }) }).collect()).map_err(|error| format!("list templates: {error}"))
     }
 
     pub async fn get_template(&self, id: &str) -> Result<Option<String>, String> {
@@ -1913,20 +1946,20 @@ impl PostgresStore {
             Some(widget_type) => self.db().await?.query("SELECT id,name,widget_type,is_builtin,created_at,updated_at FROM widget_presets WHERE widget_type=$1 ORDER BY name LIMIT 4096", &[&widget_type]).await,
             None => self.db().await?.query("SELECT id,name,widget_type,is_builtin,created_at,updated_at FROM widget_presets ORDER BY widget_type,name LIMIT 4096", &[]).await,
         }.map_err(|error| format!("list widget presets: {error}"))?;
-        Ok(rows.into_iter().map(|row| WidgetPresetMeta { id: row.get(0), name: row.get(1), widget_type: row.get(2), is_builtin: row.get(3), created_at: row.get(4), updated_at: row.get(5) }).collect())
+        rows.into_iter().map(|row| -> Result<_, String> { Ok(WidgetPresetMeta { id: row.col(0)?, name: row.col(1)?, widget_type: row.col(2)?, is_builtin: row.col(3)?, created_at: row.col(4)?, updated_at: row.col(5)? }) }).collect()
     }
 
     pub async fn get_widget_preset(&self, id: &str) -> Result<Option<WidgetPreset>, String> {
         let row = self.db().await?.query_opt("SELECT id,name,widget_type,props_json,created_at,updated_at FROM widget_presets WHERE id=$1", &[&id]).await.map_err(|error| format!("get widget preset: {error}"))?;
         let Some(row) = row else { return Ok(None); };
         let assets = self.db().await?.query("SELECT id,kind,key,url FROM widget_preset_assets WHERE preset_id=$1 ORDER BY kind,key LIMIT 4096", &[&id]).await.map_err(|error| format!("get widget preset assets: {error}"))?;
-        let mut props: serde_json::Value = serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(3)).unwrap_or(serde_json::json!({}));
-        if row.get::<_, String>(2) == "weather" {
+        let mut props: serde_json::Value = serde_json::from_str::<serde_json::Value>(&row.col::<String>(3)?).unwrap_or(serde_json::json!({}));
+        if row.col::<String>(2)? == "weather" {
             let mut icons = serde_json::Map::new();
-            for asset in &assets { if asset.get::<_, String>(1) == "weather_icon" { icons.insert(asset.get(2), serde_json::Value::String(asset.get(3))); } }
+            for asset in &assets { if asset.col::<String>(1)? == "weather_icon" { icons.insert(asset.col(2)?, serde_json::Value::String(asset.col(3)?)); } }
             if !icons.is_empty() { props["custom_icons"] = serde_json::Value::Object(icons); }
         }
-        Ok(Some(WidgetPreset { id: row.get(0), name: row.get(1), widget_type: row.get(2), props_json: serde_json::to_string(&props).map_err(|error| format!("encode widget preset props: {error}"))?, created_at: row.get(4), updated_at: row.get(5), assets: assets.into_iter().map(|asset| WidgetPresetAsset { id: asset.get(0), preset_id: id.to_string(), kind: asset.get(1), key: asset.get(2), url: asset.get(3) }).collect() }))
+        Ok(Some(WidgetPreset { id: row.col(0)?, name: row.col(1)?, widget_type: row.col(2)?, props_json: serde_json::to_string(&props).map_err(|error| format!("encode widget preset props: {error}"))?, created_at: row.col(4)?, updated_at: row.col(5)?, assets: assets.into_iter().map(|asset| -> Result<_, String> { Ok(WidgetPresetAsset { id: asset.col(0)?, preset_id: id.to_string(), kind: asset.col(1)?, key: asset.col(2)?, url: asset.col(3)? }) }).collect::<Result<_, String>>()? }))
     }
 
     pub async fn create_widget_preset(&self, id: &str, name: &str, widget_type: &str, props_json: &str, now: &str) -> Result<(), String> {
@@ -1965,14 +1998,14 @@ impl PostgresStore {
 
 
     pub async fn list_layout_sets(&self) -> Result<Vec<LayoutSetSummary>, String> {
-        self.db().await?.query("SELECT ls.id, ls.name, ls.shuffle, ls.dwell_secs, ls.created_at, ls.updated_at, count(lse.id) FROM layout_sets ls LEFT JOIN layout_set_entries lse ON ls.id=lse.layout_set_id GROUP BY ls.id ORDER BY ls.name LIMIT 4096", &[]).await.map(|rows| rows.into_iter().map(|row| LayoutSetSummary { id: row.get(0), name: row.get(1), shuffle: row.get(2), dwell_secs: row.get::<_, i32>(3) as u32, item_count: row.get::<_, i64>(6) as u32, created_at: row.get(4), updated_at: row.get(5) }).collect()).map_err(|error| format!("list layout sets: {error}"))
+        self.db().await?.query("SELECT ls.id, ls.name, ls.shuffle, ls.dwell_secs, ls.created_at, ls.updated_at, count(lse.id) FROM layout_sets ls LEFT JOIN layout_set_entries lse ON ls.id=lse.layout_set_id GROUP BY ls.id ORDER BY ls.name LIMIT 4096", &[]).await.and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(LayoutSetSummary { id: row.try_get(0)?, name: row.try_get(1)?, shuffle: row.try_get(2)?, dwell_secs: row.try_get::<_, i32>(3)? as u32, item_count: row.try_get::<_, i64>(6)? as u32, created_at: row.try_get(4)?, updated_at: row.try_get(5)? }) }).collect()).map_err(|error| format!("list layout sets: {error}"))
     }
 
     pub async fn get_layout_set(&self, id: &str) -> Result<Option<LayoutSetWithItems>, String> {
         let row = self.db().await?.query_opt("SELECT id,name,shuffle,dwell_secs,created_at,updated_at FROM layout_sets WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout set: {error}"))?;
         let Some(row) = row else { return Ok(None); };
         let entries = self.db().await?.query("SELECT id,layout_id,order_index,interval_secs FROM layout_set_entries WHERE layout_set_id=$1 ORDER BY order_index LIMIT 4096", &[&id]).await.map_err(|error| format!("get layout set entries: {error}"))?;
-        Ok(Some(LayoutSetWithItems { id: row.get(0), name: row.get(1), shuffle: row.get(2), dwell_secs: row.get::<_, i32>(3) as u32, items: entries.into_iter().map(|entry| LayoutSetEntry { id: entry.get(0), layout_set_id: id.to_string(), layout_id: entry.get(1), position: entry.get::<_, i32>(2) as u32, interval_secs: entry.get::<_, Option<i32>>(3).map(|value| value as u32), transition: None }).collect(), created_at: row.get(4), updated_at: row.get(5) }))
+        Ok(Some(LayoutSetWithItems { id: row.col(0)?, name: row.col(1)?, shuffle: row.col(2)?, dwell_secs: row.col::<i32>(3)? as u32, items: entries.into_iter().map(|entry| -> Result<_, String> { Ok(LayoutSetEntry { id: entry.col(0)?, layout_set_id: id.to_string(), layout_id: entry.col(1)?, position: entry.col::<i32>(2)? as u32, interval_secs: entry.col::<Option<i32>>(3)?.map(|value| value as u32), transition: None }) }).collect::<Result<_, String>>()?, created_at: row.col(4)?, updated_at: row.col(5)? }))
     }
 
     pub async fn create_layout_set(&self, set: &LayoutSetWithItems) -> Result<(), String> {
@@ -2071,24 +2104,29 @@ impl PostgresStore {
             .map_err(|error| format!("get layout sets for layouts: {error}"))?;
         let mut sets = std::collections::HashMap::<String, LayoutSetWithItems>::new();
         for row in rows {
-            let set_id: String = row.get(0);
-            let layout_id: String = row.get(6);
+            let set_id: String = row.col(0)?;
+            let layout_id: String = row.col(6)?;
             let entry = LayoutSetEntry {
                 id: format!("{set_id}-{layout_id}"),
                 layout_set_id: set_id.clone(),
                 layout_id,
-                position: row.get::<_, i32>(7) as u32,
-                interval_secs: row.get::<_, Option<i32>>(8).map(|value| value as u32),
+                position: row.col::<i32>(7)? as u32,
+                interval_secs: row.col::<Option<i32>>(8)?.map(|value| value as u32),
                 transition: None,
             };
+            let name: String = row.col(1)?;
+            let shuffle: bool = row.col(2)?;
+            let dwell_secs = row.col::<i32>(3)? as u32;
+            let created_at: String = row.col(4)?;
+            let updated_at: String = row.col(5)?;
             sets.entry(set_id.clone()).or_insert_with(|| LayoutSetWithItems {
                 id: set_id,
-                name: row.get(1),
-                shuffle: row.get(2),
-                dwell_secs: row.get::<_, i32>(3) as u32,
+                name,
+                shuffle,
+                dwell_secs,
                 items: Vec::new(),
-                created_at: row.get(4),
-                updated_at: row.get(5),
+                created_at,
+                updated_at,
             }).items.push(entry);
         }
         let requested: std::collections::HashSet<&str> =
@@ -2182,10 +2220,10 @@ impl PostgresStore {
     }
     async fn load_layout_widgets(&self, layout_id: &str) -> Result<Vec<crate::models::Widget>, String> {
         let rows = self.db().await?.query("SELECT id, widget_type, x, y, w, h, z, props FROM widgets WHERE layout_id=$1 ORDER BY z ASC, id ASC LIMIT 10000", &[&layout_id]).await.map_err(|error| format!("load layout widgets: {error}"))?;
-        Ok(rows.into_iter().map(|row| {
-            let id: String = row.get(0);
-            let wire: String = row.get(1);
-            let mut props: serde_json::Value = serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(7)).unwrap_or(serde_json::Value::Object(Default::default()));
+        rows.into_iter().map(|row| -> Result<_, String> { Ok({
+            let id: String = row.col(0)?;
+            let wire: String = row.col(1)?;
+            let mut props: serde_json::Value = serde_json::from_str::<serde_json::Value>(&row.col::<String>(7)?).unwrap_or(serde_json::Value::Object(Default::default()));
             // An unknown stored type (e.g. from a newer server or a removed add-on) must not make the
             // whole layout unreadable: fall back to a Text widget, as the old SQLite layer did, and keep
             // the original type in the props so nothing is lost.
@@ -2196,13 +2234,13 @@ impl PostgresStore {
                     map.entry("unknown_widget_type").or_insert_with(|| serde_json::Value::String(wire.clone()));
                 }
             }
-            crate::models::Widget { id, widget_type, x: row.get::<_, f64>(2) as f32, y: row.get::<_, f64>(3) as f32, w: row.get::<_, f64>(4) as f32, h: row.get::<_, f64>(5) as f32, z: row.get(6), props }
-        }).collect())
+            crate::models::Widget { id, widget_type, x: row.col::<f64>(2)? as f32, y: row.col::<f64>(3)? as f32, w: row.col::<f64>(4)? as f32, h: row.col::<f64>(5)? as f32, z: row.col(6)?, props }
+        }) }).collect()
     }
 
     fn layout_from_row(row: &tokio_postgres::Row) -> Result<Layout, String> {
-        let items = serde_json::from_str(&row.get::<_, String>(9)).unwrap_or_default();
-        Ok(Layout { id: row.get(0), name: row.get(1), interactive: row.get(2), page_type: row.get(3), timing_mode: row.get(4), duration: row.get::<_, i32>(5).max(1), shuffle: row.get(6), canvas_orientation: row.get(7), folder_id: row.get(8), items, created_at: row.get(10), updated_at: row.get(11), widgets: Vec::new(), data_capture: None })
+        let items = serde_json::from_str(&row.col::<String>(9)?).unwrap_or_default();
+        Ok(Layout { id: row.col(0)?, name: row.col(1)?, interactive: row.col(2)?, page_type: row.col(3)?, timing_mode: row.col(4)?, duration: row.col::<i32>(5)?.max(1), shuffle: row.col(6)?, canvas_orientation: row.col(7)?, folder_id: row.col(8)?, items, created_at: row.col(10)?, updated_at: row.col(11)?, widgets: Vec::new(), data_capture: None })
     }
 
     pub async fn list_layouts(&self) -> Result<Vec<Layout>, String> {
@@ -2242,7 +2280,7 @@ impl PostgresStore {
             .query_one("SELECT COALESCE(MAX(revision), 0) + 1 FROM layout_revisions WHERE layout_id=$1", &[&layout.id])
             .await
             .map_err(|error| format!("next layout revision: {error}"))?
-            .get(0);
+            .col(0)?;
         let created_at = chrono::Utc::now().to_rfc3339();
         let snapshot = serde_json::to_string(layout).map_err(|error| format!("encode layout revision: {error}"))?;
         self.db().await?.execute("INSERT INTO layout_revisions (layout_id, revision, snapshot, created_at, published_by) VALUES ($1,$2,$3,$4,$5)", &[&layout.id, &revision, &snapshot, &created_at, &published_by]).await.map_err(|error| format!("publish layout revision: {error}"))?;
@@ -2259,7 +2297,7 @@ impl PostgresStore {
 
     pub async fn get_published_layout(&self, layout_id: &str) -> Result<Option<Layout>, String> {
         let row = self.db().await?.query_opt("SELECT snapshot FROM layout_revisions WHERE layout_id=$1 ORDER BY revision DESC LIMIT 1", &[&layout_id]).await.map_err(|error| format!("get published layout: {error}"))?;
-        row.map(|row| serde_json::from_str(row.get::<_, &str>(0)).map_err(|error| format!("decode published layout: {error}"))).transpose()
+        row.map(|row| serde_json::from_str(row.col::<&str>(0)?).map_err(|error| format!("decode published layout: {error}"))).transpose()
     }
 
     pub async fn delete_layout(&self, id: &str) -> Result<(), String> {
@@ -2284,7 +2322,7 @@ impl PostgresStore {
         self.db().await?
             .query("SELECT id, name, parent_id, created_at, updated_at FROM layout_folders ORDER BY COALESCE(parent_id, ''), name ASC LIMIT 10000", &[])
             .await
-            .map(|rows| rows.into_iter().map(|row| LayoutFolder { id: row.get(0), name: row.get(1), parent_id: row.get(2), created_at: row.get(3), updated_at: row.get(4) }).collect())
+            .and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(LayoutFolder { id: row.try_get(0)?, name: row.try_get(1)?, parent_id: row.try_get(2)?, created_at: row.try_get(3)?, updated_at: row.try_get(4)? }) }).collect())
             .map_err(|error| format!("list layout folders: {error}"))
     }
 
@@ -2302,7 +2340,7 @@ impl PostgresStore {
             return Err("Folder name must be between 1 and 120 characters".into());
         }
         if let Some(parent_id) = folder.parent_id.as_deref() {
-            if parent_id == folder.id || !self.db().await?.query_one("SELECT EXISTS(SELECT 1 FROM layout_folders WHERE id=$1)", &[&parent_id]).await.map_err(|error| format!("validate parent folder: {error}"))?.get::<_, bool>(0) {
+            if parent_id == folder.id || !self.db().await?.query_one("SELECT EXISTS(SELECT 1 FROM layout_folders WHERE id=$1)", &[&parent_id]).await.map_err(|error| format!("validate parent folder: {error}"))?.col::<bool>(0)? {
                 return Err("Invalid parent folder".into());
             }
         }
@@ -2315,7 +2353,7 @@ impl PostgresStore {
 
     pub async fn delete_layout_folder(&self, id: &str) -> Result<(), String> {
         let counts = self.db().await?.query_one("SELECT (SELECT count(*) FROM layouts WHERE folder_id=$1), (SELECT count(*) FROM layout_folders WHERE parent_id=$1)", &[&id]).await.map_err(|error| format!("check layout folder: {error}"))?;
-        if counts.get::<_, i64>(0) > 0 || counts.get::<_, i64>(1) > 0 {
+        if counts.col::<i64>(0)? > 0 || counts.col::<i64>(1)? > 0 {
             return Err("Folder must be empty before it can be deleted".into());
         }
         if self.db().await?.execute("DELETE FROM layout_folders WHERE id=$1", &[&id]).await.map_err(|error| format!("delete layout folder: {error}"))? == 0 {
@@ -2386,7 +2424,7 @@ impl PostgresStore {
         self.db().await?
             .query("SELECT url, title, headlines_json, last_fetched_at, last_error, etag, last_modified FROM news_feeds ORDER BY url ASC LIMIT 4096", &[])
             .await
-            .map(|rows| rows.into_iter().map(|row| NewsFeed { url: row.get(0), title: row.get(1), headlines_json: row.get(2), last_fetched_at: row.get(3), last_error: row.get(4), etag: row.get(5), last_modified: row.get(6) }).collect())
+            .and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(NewsFeed { url: row.try_get(0)?, title: row.try_get(1)?, headlines_json: row.try_get(2)?, last_fetched_at: row.try_get(3)?, last_error: row.try_get(4)?, etag: row.try_get(5)?, last_modified: row.try_get(6)? }) }).collect())
             .map_err(|error| format!("list news feeds: {error}"))
     }
 
@@ -2406,7 +2444,7 @@ impl PostgresStore {
                 &[&max_age_secs],
             )
             .await
-            .map(|rows| rows.into_iter().map(|row| NewsFeed { url: row.get(0), title: row.get(1), headlines_json: row.get(2), last_fetched_at: row.get(3), last_error: row.get(4), etag: row.get(5), last_modified: row.get(6) }).collect())
+            .and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(NewsFeed { url: row.try_get(0)?, title: row.try_get(1)?, headlines_json: row.try_get(2)?, last_fetched_at: row.try_get(3)?, last_error: row.try_get(4)?, etag: row.try_get(5)?, last_modified: row.try_get(6)? }) }).collect())
             .map_err(|error| format!("list news feeds needing refresh: {error}"))
     }
 
@@ -2439,7 +2477,7 @@ impl PostgresStore {
                 &[],
             )
             .await
-            .map(|rows| rows.iter().map(registered_client_tuple).collect())
+            .and_then(|rows| rows.iter().map(registered_client_tuple).collect())
             .map_err(|error| format!("list registered clients: {error}"))
     }
 
@@ -2451,7 +2489,7 @@ impl PostgresStore {
                 &[&id],
             )
             .await
-            .map(|row| row.as_ref().map(registered_client_tuple))
+            .and_then(|row| row.as_ref().map(registered_client_tuple).transpose())
             .map_err(|error| format!("get registered client: {error}"))
     }
 
@@ -2493,18 +2531,19 @@ impl PostgresStore {
             )
             .await
             .map_err(|error| format!("get display control: {error}"))?
-            .map(|row| {
-                (
-                    row.get(0),
-                    row.get(1),
-                    row.get::<_, Option<i32>>(2).map(|value| value as i64),
-                    row.get::<_, Option<i32>>(3).map(|value| value as i64),
-                    row.get::<_, Option<f64>>(4),
-                    row.get(5),
-                    row.get(6),
-                    row.get(7),
-                )
-            }))
+            .map(|row| -> Result<_, String> {
+                Ok((
+                    row.col(0)?,
+                    row.col(1)?,
+                    row.col::<Option<i32>>(2)?.map(|value| value as i64),
+                    row.col::<Option<i32>>(3)?.map(|value| value as i64),
+                    row.col::<Option<f64>>(4)?,
+                    row.col(5)?,
+                    row.col(6)?,
+                    row.col(7)?,
+                ))
+            })
+            .transpose()?)
     }
 
     pub async fn set_display_control_method(
@@ -2554,7 +2593,8 @@ impl PostgresStore {
             )
             .await
             .map_err(|error| format!("get display assignment: {error}"))?
-            .map(|row| (row.get(0), row.get(1)))
+            .map(|row| -> Result<_, String> { Ok((row.col(0)?, row.col(1)?)) })
+            .transpose()?
             .ok_or_else(|| "Display not found".to_string())
     }
 
@@ -2656,12 +2696,12 @@ impl PostgresStore {
                 &[&client_id, &limit],
             )
             .await
-            .map(|rows| {
+            .and_then(|rows| {
                 rows.into_iter()
-                    .map(|row| {
-                        (
-                            row.get(0), row.get(1), row.get(2), row.get(3), row.get(4), row.get(5), row.get(6), row.get(7),
-                        )
+                    .map(|row| -> PgResult<_> {
+                        Ok((
+                            row.try_get(0)?, row.try_get(1)?, row.try_get(2)?, row.try_get(3)?, row.try_get(4)?, row.try_get(5)?, row.try_get(6)?, row.try_get(7)?,
+                        ))
                     })
                     .collect()
             })
@@ -2711,7 +2751,8 @@ impl PostgresStore {
             .query_opt("SELECT is_virtual FROM clients WHERE id=$1", &[&client_id])
             .await
             .map_err(|error| format!("read virtual client flag: {error}"))?
-            .map(|row| row.get::<_, bool>(0));
+            .map(|row| row.col::<bool>(0))
+            .transpose()?;
         if is_virtual != Some(true) {
             transaction
                 .rollback()
@@ -2783,7 +2824,8 @@ impl PostgresStore {
             .await
             .map_err(|error| format!("read client display owner: {error}"))?;
         let (is_virtual, client_layout_id) = client_row
-            .map(|row| (row.get::<_, bool>(0), row.get::<_, Option<String>>(1)))
+            .map(|row| -> Result<_, String> { Ok((row.col::<bool>(0)?, row.col::<Option<String>>(1)?)) })
+            .transpose()?
             .unwrap_or((false, None));
         let rows = self
             .db().await?
@@ -2795,27 +2837,29 @@ impl PostgresStore {
             .map_err(|error| format!("list client displays: {error}"))?;
         let displays = rows
             .into_iter()
-            .map(|row| ClientDisplayRecord {
-                client_id: row.get(0),
-                display_index: row.get::<_, i32>(1) as i64,
-                connector: row.get(2),
-                label: row.get(3),
-                width: row.get::<_, Option<i32>>(4).map(|value| value as i64),
-                height: row.get::<_, Option<i32>>(5).map(|value| value as i64),
-                refresh_rate: row.get::<_, Option<f64>>(6).map(|value| value as f32),
-                enabled: row.get(7),
-                assigned_layout_id: row.get::<_, Option<String>>(8).or(client_layout_id.clone()),
-                active_layout_id: row.get(9),
-                last_seen: row.get(10),
-                last_error: row.get(11),
-                orientation: row.get(12),
-                control_method: row.get(13),
-                display_key: row.get(14),
-                gpu: row.get(15),
-                gpu_driver: row.get(16),
-                drm_device: row.get(17),
+            .map(|row| -> Result<_, String> {
+                Ok(ClientDisplayRecord {
+                    client_id: row.col(0)?,
+                    display_index: row.col::<i32>(1)? as i64,
+                    connector: row.col(2)?,
+                    label: row.col(3)?,
+                    width: row.col::<Option<i32>>(4)?.map(|value| value as i64),
+                    height: row.col::<Option<i32>>(5)?.map(|value| value as i64),
+                    refresh_rate: row.col::<Option<f64>>(6)?.map(|value| value as f32),
+                    enabled: row.col(7)?,
+                    assigned_layout_id: row.col::<Option<String>>(8)?.or(client_layout_id.clone()),
+                    active_layout_id: row.col(9)?,
+                    last_seen: row.col(10)?,
+                    last_error: row.col(11)?,
+                    orientation: row.col(12)?,
+                    control_method: row.col(13)?,
+                    display_key: row.col(14)?,
+                    gpu: row.col(15)?,
+                    gpu_driver: row.col(16)?,
+                    drm_device: row.col(17)?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         Ok((is_virtual, client_layout_id, displays))
     }
 
@@ -2829,7 +2873,7 @@ impl PostgresStore {
                 &[&client_id],
             )
             .await
-            .map(|rows| rows.into_iter().map(|row| row.get(0)).collect())
+            .and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(row.try_get(0)?) }).collect())
             .map_err(|error| format!("list client display blacklist: {error}"))
     }
 
@@ -2845,7 +2889,7 @@ impl PostgresStore {
         else {
             return Ok(None);
         };
-        let enrolled: bool = row.get(0);
+        let enrolled: bool = row.col(0)?;
         let rows = self
             .db().await?
             .query(
@@ -2856,12 +2900,14 @@ impl PostgresStore {
             .map_err(|error| format!("list client admin users: {error}"))?;
         let users = rows
             .into_iter()
-            .map(|row| ClientAdminUser {
-                username: row.get(0),
-                display_name: row.get(1),
-                role: row.get(2),
+            .map(|row| -> Result<_, String> {
+                Ok(ClientAdminUser {
+                    username: row.col(0)?,
+                    display_name: row.col(1)?,
+                    role: row.col(2)?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>, String>>()?;
         Ok(Some((enrolled, users)))
     }
 
@@ -3108,11 +3154,11 @@ impl PostgresStore {
             )
             .await
             .map_err(|error| format!("read client registration probe: {error}"))?;
-        let name: String = row.get(0);
-        let enrolled: bool = row.get(1);
-        let max_displays: Option<i32> = row.get(2);
-        let heartbeat_count: i64 = row.get(3);
-        let display_count: i64 = row.get(4);
+        let name: String = row.col(0)?;
+        let enrolled: bool = row.col(1)?;
+        let max_displays: Option<i32> = row.col(2)?;
+        let heartbeat_count: i64 = row.col(3)?;
+        let display_count: i64 = row.col(4)?;
         if name != client.name || enrolled || max_displays != Some(2) || heartbeat_count != 1 || display_count != 1 {
             return Err("client registration round-trip mismatch".into());
         }
@@ -3287,29 +3333,29 @@ pub type RegisteredClientTuple = (
     Option<i64>, Option<i64>, Option<String>, Option<String>, i64,
 );
 
-fn registered_client_tuple(row: &tokio_postgres::Row) -> RegisteredClientTuple {
-    (
-        row.get(0),
-        row.get(1),
-        row.get(2),
-        row.get(3),
-        row.get(4),
-        row.get(5),
-        row.get::<_, Option<f64>>(6).map(|value| value as f32),
-        row.get(7),
-        row.get(8),
-        row.get(9),
-        row.get(10),
-        row.get(11),
-        row.get(12),
-        row.get(13),
-        if row.get::<_, bool>(14) { 1 } else { 0 },
-        row.get(15),
-        row.get(16),
-        row.get::<_, Option<i32>>(17).map(|value| value as i64),
-        row.get::<_, Option<i32>>(18).map(|value| value as i64),
-        row.get(19),
-        row.get(20),
-        if row.get::<_, bool>(21) { 1 } else { 0 },
-    )
+fn registered_client_tuple(row: &tokio_postgres::Row) -> PgResult<RegisteredClientTuple> {
+    Ok((
+        row.try_get(0)?,
+        row.try_get(1)?,
+        row.try_get(2)?,
+        row.try_get(3)?,
+        row.try_get(4)?,
+        row.try_get(5)?,
+        row.try_get::<_, Option<f64>>(6)?.map(|value| value as f32),
+        row.try_get(7)?,
+        row.try_get(8)?,
+        row.try_get(9)?,
+        row.try_get(10)?,
+        row.try_get(11)?,
+        row.try_get(12)?,
+        row.try_get(13)?,
+        if row.try_get::<_, bool>(14)? { 1 } else { 0 },
+        row.try_get(15)?,
+        row.try_get(16)?,
+        row.try_get::<_, Option<i32>>(17)?.map(|value| value as i64),
+        row.try_get::<_, Option<i32>>(18)?.map(|value| value as i64),
+        row.try_get(19)?,
+        row.try_get(20)?,
+        if row.try_get::<_, bool>(21)? { 1 } else { 0 },
+    ))
 }
