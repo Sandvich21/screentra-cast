@@ -15,7 +15,10 @@ const installer = fs.readFileSync(path.join(root, 'static/install/screentra-cast
 const version = fs.readFileSync(path.join(root, 'src/version.rs'), 'utf8');
 
 // ── the unit keeps its hardening and gains the restart-on-75 lines; no sudo path is added for it ──
-const unit = installer.slice(installer.indexOf('[Service]'), installer.indexOf('[Install]'));
+// The server unit (the installer also writes the share-helper socket/service units before it).
+const unitStart = installer.indexOf('[Service]\nType=simple\nUser=board');
+assert(unitStart >= 0, 'server unit [Service] section not found');
+const unit = installer.slice(unitStart, installer.indexOf('[Install]', unitStart));
 assert(/^NoNewPrivileges=yes$/m.test(unit), 'NoNewPrivileges must stay on');
 assert(/^Restart=on-failure$/m.test(unit), 'Restart=on-failure must stay');
 assert(/^RestartForceExitStatus=75$/m.test(unit), 'unit must restart on exit status 75');
