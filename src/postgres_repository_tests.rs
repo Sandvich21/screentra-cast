@@ -609,6 +609,17 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
     }
 
     #[tokio::test]
+    async fn signer_email_lookups_have_a_lowercase_index() {
+        let db = crate::test_db::store().await;
+        let row = db.db().await.unwrap()
+            .query_one("SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_esign_signers_email_lower'", &[])
+            .await
+            .expect("index exists");
+        let def: String = row.get(0);
+        assert!(def.contains("lower(email)"), "{def}");
+    }
+
+    #[tokio::test]
     async fn list_news_feeds_is_bounded() {
         let db = crate::test_db::store().await;
         sql(&db, "INSERT INTO news_feeds (url) SELECT format('https://example.invalid/feed-%s.xml', lpad(i::text, 4, '0')) FROM generate_series(0, 4096) AS g(i)").await;

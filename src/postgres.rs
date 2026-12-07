@@ -24,6 +24,8 @@ const CLIENT_HEARTBEAT_CPU_TEMP_MIGRATION: &str =
     include_str!("../migrations/postgres/0007_client_heartbeat_cpu_temp.sql");
 const CLIENT_DISPLAY_BLACKLIST_MIGRATION: &str =
     include_str!("../migrations/postgres/0008_client_display_blacklist.sql");
+const SIGNER_EMAIL_LOWER_INDEX_MIGRATION: &str =
+    include_str!("../migrations/postgres/0015_esign_signer_email_lower.sql");
 
 pub fn configured_database_url() -> Result<String, String> {
     database_url_from(std::env::var(DATABASE_URL_ENV).ok())
@@ -3255,6 +3257,7 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0012_esign_template_drafts", crate::esign::POSTGRES_MIGRATION_TEMPLATE_DRAFTS),
         ("0013_esign_phase2", crate::esign::POSTGRES_MIGRATION_PHASE2),
         ("0014_layout_destinations", crate::interactive_data::DESTINATIONS_SQL),
+        ("0015_esign_signer_email_lower", SIGNER_EMAIL_LOWER_INDEX_MIGRATION),
     ] {
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])
