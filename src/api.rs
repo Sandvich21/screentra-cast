@@ -12233,7 +12233,32 @@ async fn csp_layer(req: axum::extract::Request, next: axum::middleware::Next) ->
         axum::http::header::X_FRAME_OPTIONS,
         axum::http::HeaderValue::from_static("SAMEORIGIN"),
     );
+    // Browsers must not guess a script or HTML type for uploads or JSON. (frame-src stays https: because the
+    // webpage widget embeds operator-chosen sites; HSTS is not sent because most installs use self-signed
+    // certificates, where it would turn a bypassable certificate warning into a hard lock-out.)
+    resp.headers_mut().insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
     resp
+}
+
+#[cfg(test)]
+mod security_header_tests {
+    use axum::{body::Body, http::Request, routing::get, Router};
+    use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn every_response_carries_csp_frame_and_nosniff_headers() {
+        let app = Router::new()
+            .route("/x", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(super::csp_layer));
+        let resp = app.oneshot(Request::get("/x").body(Body::empty()).unwrap()).await.unwrap();
+        let h = resp.headers();
+        assert_eq!(h["x-content-type-options"], "nosniff");
+        assert_eq!(h["x-frame-options"], "SAMEORIGIN");
+        assert!(h["content-security-policy"].to_str().unwrap().contains("object-src 'none'"));
+    }
 }
 
 #[derive(Serialize, Deserialize)]
