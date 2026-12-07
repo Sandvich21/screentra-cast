@@ -7,11 +7,11 @@ use crate::schedule::ScheduleEntry;
 
 /// Run literal SQL on the store's own connection.
 async fn sql(db: &PostgresStore, statements: &str) {
-    db.client.batch_execute(statements).await.expect("test SQL");
+    db.db().await.expect("test connection").batch_execute(statements).await.expect("test SQL");
 }
 
 async fn count(db: &PostgresStore, query: &str) -> i64 {
-    db.client.query_one(query, &[]).await.expect("test count").get(0)
+    db.db().await.expect("test connection").query_one(query, &[]).await.expect("test count").get(0)
 }
 
     #[tokio::test]
@@ -350,7 +350,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         db.record_user_login("Admin.User", "2026-09-24T01:02:03Z").await
             .expect("record login");
         let row = db
-            .client
+            .db().await.expect("test connection")
             .query_one("SELECT last_login_at, updated_at FROM users WHERE id=$1", &[&"user-1"])
             .await
             .expect("read login timestamps");
@@ -552,11 +552,11 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             data_capture: None,
         };
         let snapshot = serde_json::to_string(&layout).expect("encode snapshot");
-        db.client
+        db.db().await.expect("test connection")
             .execute("INSERT INTO layouts (id, name, created_at, updated_at) VALUES ($1, $2, $3, $3)", &[&layout.id, &layout.name, &layout.created_at])
             .await
             .expect("insert layout");
-        db.client
+        db.db().await.expect("test connection")
             .execute("INSERT INTO layout_revisions (layout_id, revision, snapshot, created_at) SELECT $1, i, $2, '2026-10-01T00:00:00Z' FROM generate_series(1, 1001) AS g(i)", &[&layout.id, &snapshot])
             .await
             .expect("insert revisions");
@@ -783,4 +783,39 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         assert_eq!(layout.widgets[2].props["unknown_widget_type"], "hologram");
         assert_eq!(layout.widgets[2].props["text"], "hi");
         assert!(db.list_layouts().await.expect("list layouts").iter().any(|item| item.id == "odd-layout"));
+    }
+
+    #[tokio::test]
+    async fn store_recovers_after_its_connections_are_killed() {
+        let db = crate::test_db::store().await;
+        db.create_user("u1", "first", "First", "admin", "hash", true, "2026-12-07T00:00:00Z").await.expect("create user");
+        // Simulate a PostgreSQL restart / dropped link: terminate every backend of this database
+        // from an independent connection.
+        let killer = crate::test_db::store().await;
+        let killer_conn = killer.db().await.expect("killer connection");
+        let target_db: String = db.db().await.expect("conn").query_one("SELECT current_database()", &[]).await.expect("db name").get(0);
+        killer_conn
+            .execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname=$1 AND pid<>pg_backend_pid()", &[&target_db])
+            .await
+            .expect("terminate backends");
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        // The pool drops the dead connections and opens fresh ones.
+        let mut recovered = false;
+        for _ in 0..3 {
+            if db.list_users().await.map(|users| users.len() == 1).unwrap_or(false) {
+                recovered = true;
+                break;
+            }
+        }
+        assert!(recovered, "store did not recover after its connections were terminated");
+        assert_eq!(count(&db, "SELECT count(*) FROM users").await, 1);
+    }
+
+    #[test]
+    fn pool_size_is_bounded() {
+        assert_eq!(super::pool_size_from(None), super::DEFAULT_POOL_SIZE);
+        assert_eq!(super::pool_size_from(Some("4".into())), 4);
+        assert_eq!(super::pool_size_from(Some("0".into())), super::DEFAULT_POOL_SIZE);
+        assert_eq!(super::pool_size_from(Some("9999".into())), super::DEFAULT_POOL_SIZE);
+        assert_eq!(super::pool_size_from(Some("x".into())), super::DEFAULT_POOL_SIZE);
     }

@@ -19,6 +19,7 @@ serde_json = { version = "1", features = ["float_roundtrip"] }
 
 # Database
 tokio-postgres = "0.7"
+deadpool-postgres = { version = "0.15", default-features = false, features = ["rt_tokio_1"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
 webpki-roots = "1"
 chrono = "0.4"

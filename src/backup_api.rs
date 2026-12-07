@@ -2286,7 +2286,7 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED);
         assert_eq!(std::fs::read(data_dir.join("existing.txt")).unwrap(), b"existing data");
         assert_eq!(
-            db.client_for_tests()
+            db.client_for_tests().await
                 .query_one("SELECT to_regclass('restore_marker') IS NULL", &[])
                 .await
                 .unwrap()
@@ -2445,7 +2445,7 @@ mod tests {
         assert_eq!(std::fs::read(data_dir.join("notes.txt")).unwrap(), b"restored data");
         let restored = database.reopen().await;
         let marker: String = restored
-            .client_for_tests()
+            .client_for_tests().await
             .query_one("SELECT value FROM restore_marker", &[])
             .await
             .unwrap()

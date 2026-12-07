@@ -82,9 +82,41 @@ async fn connect_url(url: &str) -> Result<Client, String> {
 }
 
 pub struct PostgresStore {
-    client: Client,
-    /// Connection string this store was opened with; transactions open their own connection to it.
-    url: String,
+    /// Connection pool. Broken connections (e.g. after a PostgreSQL restart) are dropped on
+    /// recycle and replaced, so the server recovers without being restarted; transactions take
+    /// a pooled connection instead of opening a new one.
+    pool: deadpool_postgres::Pool,
+}
+
+const DEFAULT_POOL_SIZE: usize = 16;
+
+fn pool_size_from(value: Option<String>) -> usize {
+    value
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|size| (1..=256).contains(size))
+        .unwrap_or(DEFAULT_POOL_SIZE)
+}
+
+fn build_pool(url: &str) -> Result<deadpool_postgres::Pool, String> {
+    use deadpool_postgres::{ManagerConfig, RecyclingMethod, Runtime, Timeouts};
+    let config: tokio_postgres::Config = url
+        .parse()
+        .map_err(|error| format!("invalid PostgreSQL connection string: {error}"))?;
+    let manager = deadpool_postgres::Manager::from_config(
+        config,
+        NoTls,
+        ManagerConfig { recycling_method: RecyclingMethod::Fast },
+    );
+    deadpool_postgres::Pool::builder(manager)
+        .max_size(pool_size_from(std::env::var("SIGNAGE_DATABASE_POOL_SIZE").ok()))
+        .timeouts(Timeouts {
+            wait: Some(std::time::Duration::from_secs(30)),
+            create: Some(std::time::Duration::from_secs(10)),
+            recycle: Some(std::time::Duration::from_secs(5)),
+        })
+        .runtime(Runtime::Tokio1)
+        .build()
+        .map_err(|error| format!("PostgreSQL pool setup failed: {error}"))
 }
 
 impl PostgresStore {
@@ -105,7 +137,7 @@ impl PostgresStore {
         let boxed = Self::data_params(params);
         let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(|value| value.as_ref() as &(dyn ToSql + Sync)).collect();
         let rows = self
-            .client
+            .db().await?
             .query(&Self::data_sql(sql), &refs)
             .await
             .map_err(|error| format!("data query: {error}"))?;
@@ -119,16 +151,24 @@ impl PostgresStore {
     ) -> Result<u64, String> {
         let boxed = Self::data_params(params);
         let refs: Vec<&(dyn ToSql + Sync)> = boxed.iter().map(|value| value.as_ref() as &(dyn ToSql + Sync)).collect();
-        self.client
+        self.db().await?
             .execute(&Self::data_sql(sql), &refs)
             .await
             .map_err(|error| format!("data exec: {error}"))
     }
 
-    /// The store's own connection, for test assertions in other modules.
+    /// A pooled connection, for test assertions in other modules.
     #[cfg(test)]
-    pub(crate) fn client_for_tests(&self) -> &Client {
-        &self.client
+    pub(crate) async fn client_for_tests(&self) -> deadpool_postgres::Object {
+        self.db().await.expect("pooled test connection")
+    }
+
+    /// Take a connection from the pool (creating or replacing one as needed).
+    pub(crate) async fn db(&self) -> Result<deadpool_postgres::Object, String> {
+        self.pool
+            .get()
+            .await
+            .map_err(|error| format!("PostgreSQL connection unavailable: {error}"))
     }
 
     pub(crate) async fn data_tx(
@@ -136,7 +176,7 @@ impl PostgresStore {
         statements: &[crate::interactive_data::DStmt],
     ) -> Result<Vec<u64>, crate::interactive_data::TxError> {
         use crate::interactive_data::TxError;
-        let mut client = connect_url(&self.url).await.map_err(TxError::Other)?;
+        let mut client = self.db().await.map_err(TxError::Other)?;
         let tx = client
             .transaction()
             .await
@@ -167,9 +207,10 @@ impl PostgresStore {
 
     /// Connect to an explicit database (tests use one database per test).
     pub async fn connect_url(url: &str) -> Result<Self, String> {
-        let store = Self { client: connect_url(url).await?, url: url.to_string() };
+        let store = Self { pool: build_pool(url)? };
         store
-            .client
+            .db()
+            .await?
             .batch_execute(
                 "ALTER TABLE client_command_cooldowns
                  ADD COLUMN IF NOT EXISTS burst_started_at text;
@@ -196,7 +237,7 @@ impl PostgresStore {
         if updated_at.is_empty() || updated_at.len() > 80 || updated_at.chars().any(|ch| ch.is_control()) {
             return Err("Invalid addon storage timestamp".to_string());
         }
-        self.client
+        self.db().await?
             .execute(
                 "INSERT INTO addon_storage (addon_id, storage_key, value_json, updated_at)
                  VALUES ($1, $2, $3, $4)
@@ -216,7 +257,7 @@ impl PostgresStore {
     ) -> Result<Option<String>, String> {
         crate::addons::validate_addon_storage_namespace(addon_id)?;
         crate::addons::validate_addon_storage_key(storage_key)?;
-        self.client
+        self.db().await?
             .query_opt(
                 "SELECT value_json FROM addon_storage WHERE addon_id = $1 AND storage_key = $2",
                 &[&addon_id, &storage_key],
@@ -248,7 +289,7 @@ impl PostgresStore {
                 .replace('%', "\\%")
                 .replace('_', "\\_")
         );
-        self.client
+        self.db().await?
             .query(
                 "SELECT storage_key, value_json FROM addon_storage
                  WHERE addon_id = $1 AND storage_key LIKE $2 ESCAPE '\\'
@@ -263,7 +304,7 @@ impl PostgresStore {
     pub async fn delete_addon_storage(&self, addon_id: &str, storage_key: &str) -> Result<bool, String> {
         crate::addons::validate_addon_storage_namespace(addon_id)?;
         crate::addons::validate_addon_storage_key(storage_key)?;
-        self.client
+        self.db().await?
             .execute(
                 "DELETE FROM addon_storage WHERE addon_id = $1 AND storage_key = $2",
                 &[&addon_id, &storage_key],
@@ -275,7 +316,7 @@ impl PostgresStore {
 
     pub async fn delete_addon_storage_namespace(&self, addon_id: &str) -> Result<u64, String> {
         crate::addons::validate_addon_storage_namespace(addon_id)?;
-        self.client
+        self.db().await?
             .execute(
                 "DELETE FROM addon_storage WHERE addon_id = $1",
                 &[&addon_id],
@@ -285,7 +326,7 @@ impl PostgresStore {
     }
 
     pub async fn insert_backup(&self, backup: &Backup) -> Result<(), String> {
-        self.client
+        self.db().await?
             .execute(
                 "INSERT INTO backups (id, name, created_at, file_path, size_bytes) VALUES ($1, $2, $3, $4, $5)",
                 &[&backup.id, &backup.name, &backup.created_at, &backup.file_path, &(backup.size_bytes as i64)],
@@ -307,7 +348,7 @@ impl PostgresStore {
     }
 
     pub async fn get_backup_file_path(&self, id: &str) -> Result<String, String> {
-        self.client
+        self.db().await?
             .query_one("SELECT file_path FROM backups WHERE id = $1", &[&id])
             .await
             .map(|row| row.get(0))
@@ -316,7 +357,7 @@ impl PostgresStore {
 
     pub async fn list_backups(&self) -> Result<Vec<Backup>, String> {
         let rows = self
-            .client
+            .db().await?
             .query(
                 "SELECT id, name, created_at, file_path, size_bytes FROM backups ORDER BY created_at DESC LIMIT 4096",
                 &[],
@@ -338,7 +379,7 @@ impl PostgresStore {
     }
 
     pub async fn delete_backup(&self, id: &str) -> Result<u64, String> {
-        self.client
+        self.db().await?
             .execute("DELETE FROM backups WHERE id = $1", &[&id])
             .await
             .map_err(|error| format!("delete backup: {error}"))
@@ -348,7 +389,7 @@ impl PostgresStore {
         &self,
         username: &str,
     ) -> Result<Option<(String, String, String)>, String> {
-        self.client
+        self.db().await?
             .query_opt(
                 "SELECT username, role, password_hash FROM users WHERE lower(username)=lower($1) AND active=true",
                 &[&username],
@@ -359,7 +400,7 @@ impl PostgresStore {
     }
 
     pub async fn record_user_login(&self, username: &str, now: &str) -> Result<(), String> {
-        self.client
+        self.db().await?
             .execute(
                 "UPDATE users SET last_login_at=$1, updated_at=$1 WHERE username=$2",
                 &[&now, &username],
@@ -373,7 +414,7 @@ impl PostgresStore {
         &self,
         username: &str,
     ) -> Result<Option<(String, String, String, bool, Option<String>)>, String> {
-        self.client
+        self.db().await?
             .query_opt(
                 "SELECT username, display_name, role, active, google_email FROM users WHERE lower(username)=lower($1)",
                 &[&username],
@@ -394,7 +435,7 @@ impl PostgresStore {
     }
 
     pub async fn get_active_password_hash(&self, username: &str) -> Result<Option<String>, String> {
-        self.client
+        self.db().await?
             .query_opt(
                 "SELECT password_hash FROM users WHERE lower(username)=lower($1) AND active=true",
                 &[&username],
@@ -410,7 +451,7 @@ impl PostgresStore {
         password_hash: &str,
         now: &str,
     ) -> Result<bool, String> {
-        self.client
+        self.db().await?
             .execute(
                 "UPDATE users SET password_hash=$1, updated_at=$2 WHERE lower(username)=lower($3)",
                 &[&password_hash, &now, &username],
@@ -421,7 +462,7 @@ impl PostgresStore {
     }
 
     pub async fn clear_google_binding(&self, username: &str, now: &str) -> Result<bool, String> {
-        self.client
+        self.db().await?
             .execute(
                 "UPDATE users SET google_sub=NULL, google_email=NULL, updated_at=$1 WHERE lower(username)=lower($2)",
                 &[&now, &username],
@@ -438,7 +479,7 @@ impl PostgresStore {
         google_email: &str,
         now: &str,
     ) -> Result<bool, String> {
-        self.client
+        self.db().await?
             .execute(
                 "UPDATE users SET google_sub=$1, google_email=$2, updated_at=$3 WHERE lower(username)=lower($4)",
                 &[&google_sub, &google_email, &now, &username],
@@ -452,7 +493,7 @@ impl PostgresStore {
         &self,
         google_sub: &str,
     ) -> Result<Option<(String, String)>, String> {
-        self.client
+        self.db().await?
             .query_opt(
                 "SELECT username, role FROM users WHERE google_sub=$1 AND active=true",
                 &[&google_sub],
@@ -463,7 +504,7 @@ impl PostgresStore {
     }
 
     pub async fn delete_user(&self, id: &str) -> Result<u64, String> {
-        self.client
+        self.db().await?
             .execute("DELETE FROM users WHERE id = $1", &[&id])
             .await
             .map_err(|error| format!("delete user: {error}"))
@@ -472,7 +513,7 @@ impl PostgresStore {
     pub async fn auth_round_trip_probe(&self) -> Result<(), String> {
         let id = format!("__postgres_auth_probe_{}", Uuid::new_v4());
         let username = format!("probe_{}", Uuid::new_v4());
-        self.client
+        self.db().await?
             .execute(
                 "INSERT INTO users (id, username, display_name, role, password_hash, active, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, true, $6, $6)",
                 &[&id, &username, &"PostgreSQL Probe", &"admin", &"hash-one", &"1970-01-01T00:00:00Z"],
@@ -513,7 +554,7 @@ impl PostgresStore {
     }
 
     pub async fn get_client_assignment(&self, client_id: &str) -> Result<Option<String>, String> {
-        self.client
+        self.db().await?
             .query_opt("SELECT assigned_layout_id FROM clients WHERE id=$1", &[&client_id])
             .await
             .map(|row| row.and_then(|row| row.get::<_, Option<String>>(0)))
@@ -525,7 +566,7 @@ impl PostgresStore {
         client_id: &str,
         layout_id: Option<&str>,
     ) -> Result<bool, String> {
-        self.client
+        self.db().await?
             .execute(
                 "UPDATE clients SET assigned_layout_id=$1 WHERE id=$2",
                 &[&layout_id, &client_id],
@@ -543,7 +584,7 @@ impl PostgresStore {
         if client_ids.len() > MAX_TABLE_ROWS as usize {
             return Err("too many client ids".to_string());
         }
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -567,7 +608,7 @@ impl PostgresStore {
     }
 
     pub async fn get_client_theme(&self, client_id: &str) -> Result<Option<String>, String> {
-        self.client
+        self.db().await?
             .query_opt("SELECT theme FROM clients WHERE id=$1", &[&client_id])
             .await
             .map(|row| row.and_then(|row| row.get::<_, Option<String>>(0)))
@@ -575,7 +616,7 @@ impl PostgresStore {
     }
 
     pub async fn set_client_theme(&self, client_id: &str, theme: &str) -> Result<bool, String> {
-        self.client
+        self.db().await?
             .execute(
                 "UPDATE clients SET theme=$1 WHERE id=$2",
                 &[&theme, &client_id],
@@ -586,7 +627,7 @@ impl PostgresStore {
     }
 
     pub async fn set_client_enrolled(&self, client_id: &str) -> Result<bool, String> {
-        self.client
+        self.db().await?
             .execute(
                 "UPDATE clients SET enrolled=true WHERE id=$1 AND is_virtual=false",
                 &[&client_id],
@@ -597,7 +638,7 @@ impl PostgresStore {
     }
 
     pub async fn get_client_virtual_flag(&self, client_id: &str) -> Result<Option<bool>, String> {
-        self.client
+        self.db().await?
             .query_opt("SELECT is_virtual FROM clients WHERE id=$1", &[&client_id])
             .await
             .map(|row| row.map(|row| row.get::<_, bool>(0)))
@@ -605,7 +646,7 @@ impl PostgresStore {
     }
 
     pub async fn create_virtual_client(&self, id: &str, name: &str) -> Result<(), String> {
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -633,7 +674,7 @@ impl PostgresStore {
     }
 
     pub async fn get_virtual_client(&self, id: &str) -> Result<Option<(String, bool)>, String> {
-        self.client
+        self.db().await?
             .query_opt("SELECT name,is_virtual FROM clients WHERE id=$1 AND is_virtual=true", &[&id])
             .await
             .map(|row| row.map(|row| (row.get(0), row.get(1))))
@@ -641,7 +682,7 @@ impl PostgresStore {
     }
 
     pub async fn update_virtual_client_name(&self, id: &str, name: &str) -> Result<bool, String> {
-        self.client
+        self.db().await?
             .execute("UPDATE clients SET name=$1 WHERE id=$2 AND is_virtual=true", &[&name, &id])
             .await
             .map(|rows| rows > 0)
@@ -649,7 +690,7 @@ impl PostgresStore {
     }
 
     pub async fn is_virtual_client(&self, id: &str) -> Result<bool, String> {
-        self.client
+        self.db().await?
             .query_one("SELECT is_virtual FROM clients WHERE id=$1", &[&id])
             .await
             .map(|row| row.get(0))
@@ -657,7 +698,7 @@ impl PostgresStore {
     }
 
     pub async fn bulk_set_display_layout(&self, client_id: &str, layout_id: Option<&str>) -> Result<usize, String> {
-        self.client
+        self.db().await?
             .execute("UPDATE client_displays SET assigned_layout_id=$1 WHERE client_id=$2", &[&layout_id, &client_id])
             .await
             .map(|rows| rows as usize)
@@ -667,7 +708,7 @@ impl PostgresStore {
     pub async fn get_display_config(&self, client_id: &str, display_index: i64) -> Result<(Option<String>, String), String> {
         let index = i32::try_from(display_index).map_err(|_| "display index out of range".to_string())?;
         let display = self
-            .client
+            .db().await?
             .query_opt("SELECT assigned_layout_id,orientation FROM client_displays WHERE client_id=$1 AND display_index=$2", &[&client_id, &index])
             .await
             .map_err(|error| format!("get display config: {error}"))?;
@@ -678,7 +719,7 @@ impl PostgresStore {
             return Ok((display_layout, orientation));
         }
         let client_layout = self
-            .client
+            .db().await?
             .query_opt("SELECT assigned_layout_id FROM clients WHERE id=$1", &[&client_id])
             .await
             .map_err(|error| format!("get client fallback layout: {error}"))?
@@ -688,7 +729,7 @@ impl PostgresStore {
 
     pub async fn set_display_layout(&self, client_id: &str, display_index: i64, layout_id: Option<&str>) -> Result<usize, String> {
         let index = i32::try_from(display_index).map_err(|_| "display index out of range".to_string())?;
-        self.client
+        self.db().await?
             .execute("UPDATE client_displays SET assigned_layout_id=$1 WHERE client_id=$2 AND display_index=$3", &[&layout_id, &client_id, &index])
             .await
             .map(|rows| rows as usize)
@@ -696,7 +737,7 @@ impl PostgresStore {
     }
 
     pub async fn set_virtual_client_layout(&self, client_id: &str, layout_id: &str) -> Result<usize, String> {
-        self.client
+        self.db().await?
             .execute("UPDATE clients SET assigned_layout_id=$1,active_layout_id=NULL WHERE id=$2 AND is_virtual=true", &[&layout_id, &client_id])
             .await
             .map(|rows| rows as usize)
@@ -706,14 +747,14 @@ impl PostgresStore {
     pub async fn clear_client_display_command(&self, client_id: &str, display_index: i64) -> Result<usize, String> {
         let index = display_index.to_string();
         let targeted = self
-            .client
+            .db().await?
             .execute("DELETE FROM client_commands WHERE client_id=$1 AND payload IS NOT NULL AND (payload::jsonb ->> 'display_index')=$2", &[&client_id, &index])
             .await
             .map_err(|error| format!("clear targeted display command: {error}"))?;
         if targeted > 0 {
             return Ok(targeted as usize);
         }
-        self.client
+        self.db().await?
             .execute("DELETE FROM client_commands WHERE client_id=$1", &[&client_id])
             .await
             .map(|rows| rows as usize)
@@ -748,12 +789,12 @@ impl PostgresStore {
         if self.clear_client_display_command(&id, 0).await? != 1 || self.get_client_command(&id).await?.is_some() {
             return Err("targeted display command cleanup mismatch".into());
         }
-        let deleted = self.client.execute("DELETE FROM clients WHERE id=$1", &[&id]).await
+        let deleted = self.db().await?.execute("DELETE FROM clients WHERE id=$1", &[&id]).await
             .map_err(|error| format!("clean virtual client probe: {error}"))?;
         if deleted != 1 {
             return Err(format!("expected one deleted virtual client, got {deleted}"));
         }
-        let remaining_displays: i64 = self.client.query_one(
+        let remaining_displays: i64 = self.db().await?.query_one(
             "SELECT count(*) FROM client_displays WHERE client_id=$1", &[&id]
         ).await.map_err(|error| format!("check virtual display cleanup: {error}"))?.get(0);
         if remaining_displays != 0 {
@@ -764,7 +805,7 @@ impl PostgresStore {
 
     pub async fn session_state(&self, token: &str) -> Result<Option<bool>, String> {
         let now = chrono::Utc::now().timestamp();
-        self.client
+        self.db().await?
             .query_opt(
                 "SELECT revoked FROM sessions WHERE token=$1 AND expires_at>$2",
                 &[&token, &now],
@@ -779,7 +820,7 @@ impl PostgresStore {
         token: &str,
     ) -> Result<Option<(String, Option<String>, Option<bool>)>, String> {
         let now = chrono::Utc::now().timestamp();
-        self.client
+        self.db().await?
             .query_opt(
                 "SELECT s.username, u.role, u.active FROM sessions s LEFT JOIN users u ON lower(u.username)=lower(s.username) WHERE s.token=$1 AND s.expires_at>$2 AND s.revoked=false",
                 &[&token, &now],
@@ -798,7 +839,7 @@ impl PostgresStore {
     }
 
     pub async fn revoke_session(&self, token: &str) -> Result<u64, String> {
-        self.client
+        self.db().await?
             .execute("UPDATE sessions SET revoked=true WHERE token=$1", &[&token])
             .await
             .map_err(|error| format!("revoke session: {error}"))
@@ -806,14 +847,14 @@ impl PostgresStore {
 
     pub async fn purge_expired_sessions(&self) -> Result<u64, String> {
         let now = chrono::Utc::now().timestamp();
-        self.client
+        self.db().await?
             .execute("DELETE FROM sessions WHERE expires_at<$1", &[&now])
             .await
             .map_err(|error| format!("purge expired sessions: {error}"))
     }
 
     pub async fn create_session(&self, token: &str, username: &str, expires_at: i64) -> Result<(), String> {
-        self.client
+        self.db().await?
             .execute(
                 "INSERT INTO sessions (token,username,expires_at,revoked) VALUES ($1,$2,$3,false) ON CONFLICT(token) DO UPDATE SET username=EXCLUDED.username, expires_at=EXCLUDED.expires_at, revoked=false",
                 &[&token, &username, &expires_at],
@@ -841,7 +882,7 @@ impl PostgresStore {
         if self.session_state(&expired).await?.is_some() {
             return Err("expired session remained after purge".into());
         }
-        let deleted = self.client.execute("DELETE FROM sessions WHERE token=$1", &[&token]).await
+        let deleted = self.db().await?.execute("DELETE FROM sessions WHERE token=$1", &[&token]).await
             .map_err(|error| format!("clean session probe: {error}"))?;
         if deleted != 1 {
             return Err(format!("expected one session cleanup row, got {deleted}"));
@@ -893,7 +934,7 @@ impl PostgresStore {
         if !self.set_client_enrolled(&id).await? || self.get_client_virtual_flag(&id).await? != Some(false) {
             return Err("client enrollment or virtual flag mismatch".into());
         }
-        let deleted = self.client.execute("DELETE FROM clients WHERE id=$1", &[&id]).await
+        let deleted = self.db().await?.execute("DELETE FROM clients WHERE id=$1", &[&id]).await
             .map_err(|error| format!("clean assignment probe: {error}"))?;
         if deleted != 1 {
             return Err(format!("expected one deleted assignment probe row, got {deleted}"));
@@ -909,7 +950,7 @@ impl PostgresStore {
         if assignments.len() > MAX_TABLE_ROWS as usize {
             return Err("too many scene assignments".to_string());
         }
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -940,7 +981,7 @@ impl PostgresStore {
         scene_id: &str,
     ) -> Result<Option<(String, String, Option<String>, String, String, Vec<(i64, Option<String>)>)>, String> {
         let Some(row) = self
-            .client
+            .db().await?
             .query_opt(
                 "SELECT id, name, description, created_at, updated_at FROM scenes WHERE id=$1",
                 &[&scene_id],
@@ -958,7 +999,7 @@ impl PostgresStore {
             row.get::<_, String>(4),
         );
         let rows = self
-            .client
+            .db().await?
             .query(
                 "SELECT display_index, layout_id FROM scene_display_layouts WHERE scene_id=$1 ORDER BY display_index ASC LIMIT 4096",
                 &[&scene_id],
@@ -973,7 +1014,7 @@ impl PostgresStore {
     }
 
     pub async fn list_scene_ids(&self) -> Result<Vec<String>, String> {
-        self.client
+        self.db().await?
             .query("SELECT id FROM scenes ORDER BY updated_at DESC LIMIT 10000", &[])
             .await
             .map(|rows| rows.into_iter().map(|row| row.get(0)).collect())
@@ -992,7 +1033,7 @@ impl PostgresStore {
         if assignments.len() > MAX_TABLE_ROWS as usize {
             return Err("too many scene assignments".to_string());
         }
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -1047,7 +1088,7 @@ impl PostgresStore {
     }
 
     pub async fn delete_scene(&self, scene_id: &str) -> Result<usize, String> {
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -1070,7 +1111,7 @@ impl PostgresStore {
     pub async fn scene_round_trip_probe(&self) -> Result<(), String> {
         let scene_id = format!("__postgres_scene_probe_{}", Uuid::new_v4());
         let layout_id = format!("__postgres_layout_probe_{}", Uuid::new_v4());
-        self.client
+        self.db().await?
             .execute(
                 "INSERT INTO layouts (id, name, created_at, updated_at) VALUES ($1,$2,$3,$4)",
                 &[&layout_id, &"PostgreSQL layout probe", &"2026-01-01T00:00:00Z", &"2026-01-01T00:00:00Z"],
@@ -1107,12 +1148,12 @@ impl PostgresStore {
         if self.delete_scene(&scene_id).await? != 1 || self.get_scene(&scene_id).await?.is_some() {
             return Err("scene deletion round-trip mismatch".into());
         }
-        let deleted = self.client.execute("DELETE FROM clients WHERE id=$1", &[&client_id]).await
+        let deleted = self.db().await?.execute("DELETE FROM clients WHERE id=$1", &[&client_id]).await
             .map_err(|error| format!("clean scene client probe: {error}"))?;
         if deleted != 1 {
             return Err(format!("expected one deleted scene client probe row, got {deleted}"));
         }
-        let deleted_layout = self.client.execute("DELETE FROM layouts WHERE id=$1", &[&layout_id]).await
+        let deleted_layout = self.db().await?.execute("DELETE FROM layouts WHERE id=$1", &[&layout_id]).await
             .map_err(|error| format!("clean scene layout probe: {error}"))?;
         if deleted_layout != 1 {
             return Err(format!("expected one deleted scene layout probe row, got {deleted_layout}"));
@@ -1136,7 +1177,7 @@ impl PostgresStore {
         let payload_param = payload.map(str::to_owned);
         let requested_by_param = requested_by.map(str::to_owned);
         if self
-            .client
+            .db().await?
             .query_opt("SELECT 1 FROM client_commands WHERE client_id=$1", &[&client_id])
             .await
             .map_err(|error| format!("check pending client command: {error}"))?
@@ -1145,7 +1186,7 @@ impl PostgresStore {
             return Err("command_pending".to_string());
         }
         let rows = self
-            .client
+            .db().await?
             .execute(
                 r#"WITH eligible AS (
                     INSERT INTO client_command_cooldowns
@@ -1216,7 +1257,7 @@ impl PostgresStore {
             })?;
         if rows == 0 {
             if self
-                .client
+                .db().await?
                 .query_opt("SELECT 1 FROM client_commands WHERE client_id=$1", &[&client_id])
                 .await
                 .map_err(|error| format!("check queued client command: {error}"))?
@@ -1233,7 +1274,7 @@ impl PostgresStore {
         &self,
         client_id: &str,
     ) -> Result<Option<(String, String, Option<String>, String, Option<String>)>, String> {
-        self.client
+        self.db().await?
             .query_opt(
                 "SELECT client_id, action, payload, requested_at, requested_by FROM client_commands WHERE client_id=$1",
                 &[&client_id],
@@ -1258,7 +1299,7 @@ impl PostgresStore {
         client_id: &str,
         requested_at: &str,
     ) -> Result<usize, String> {
-        self.client
+        self.db().await?
             .execute(
                 "DELETE FROM client_commands WHERE client_id=$1 AND requested_at=$2",
                 &[&client_id, &requested_at],
@@ -1269,7 +1310,7 @@ impl PostgresStore {
     }
 
     pub async fn clear_client_command(&self, client_id: &str) -> Result<usize, String> {
-        self.client
+        self.db().await?
             .execute("DELETE FROM client_commands WHERE client_id=$1", &[&client_id])
             .await
             .map(|rows| rows as usize)
@@ -1333,10 +1374,10 @@ impl PostgresStore {
         if !self.delete_client(&id).await? || self.client_exists(&id).await? {
             return Err("client deletion did not remove the client and queued command".into());
         }
-        let remaining_commands: i64 = self.client.query_one(
+        let remaining_commands: i64 = self.db().await?.query_one(
             "SELECT count(*) FROM client_commands WHERE client_id=$1", &[&id]
         ).await.map_err(|error| format!("check command cleanup: {error}"))?.get(0);
-        let remaining_cooldowns: i64 = self.client.query_one(
+        let remaining_cooldowns: i64 = self.db().await?.query_one(
             "SELECT count(*) FROM client_command_cooldowns WHERE client_id=$1", &[&id]
         ).await.map_err(|error| format!("check cooldown cleanup: {error}"))?.get(0);
         if remaining_commands != 0 || remaining_cooldowns != 0 {
@@ -1351,7 +1392,7 @@ impl PostgresStore {
         requested: Option<i64>,
     ) -> Result<Option<(i64, i64)>, String> {
         let installer = self
-            .client
+            .db().await?
             .query_opt(
                 "SELECT COALESCE(installer_detected_max_displays, 1) FROM clients WHERE id=$1",
                 &[&client_id],
@@ -1365,7 +1406,7 @@ impl PostgresStore {
         let installer = installer.clamp(1, 4);
         let requested_i32 = requested.map(|value| value.clamp(1, installer as i64) as i32);
         let active = requested_i32.unwrap_or(installer);
-        self.client
+        self.db().await?
             .execute(
                 "UPDATE clients SET max_displays=$1 WHERE id=$2",
                 &[&requested_i32, &client_id],
@@ -1376,7 +1417,7 @@ impl PostgresStore {
     }
 
     pub async fn client_exists(&self, client_id: &str) -> Result<bool, String> {
-        self.client
+        self.db().await?
             .query_one("SELECT EXISTS(SELECT 1 FROM clients WHERE id=$1)", &[&client_id])
             .await
             .map(|row| row.get(0))
@@ -1384,7 +1425,7 @@ impl PostgresStore {
     }
 
     pub async fn get_client_auth_token_hash(&self, client_id: &str) -> Result<Option<String>, String> {
-        self.client
+        self.db().await?
             .query_opt(
                 "SELECT client_auth_token_hash FROM clients WHERE id=$1",
                 &[&client_id],
@@ -1399,7 +1440,7 @@ impl PostgresStore {
         client_id: &str,
         binding_json: &str,
     ) -> Result<bool, String> {
-        self.client
+        self.db().await?
             .execute(
                 "UPDATE clients SET touch_binding=$1 WHERE id=$2",
                 &[&binding_json, &client_id],
@@ -1448,7 +1489,7 @@ impl PostgresStore {
             return Err("client touch binding affected no rows".into());
         }
         let binding: Option<String> = self
-            .client
+            .db().await?
             .query_one("SELECT touch_binding FROM clients WHERE id=$1", &[&id])
             .await
             .map_err(|error| format!("read touch binding probe: {error}"))?
@@ -1456,7 +1497,7 @@ impl PostgresStore {
         if binding.as_deref() != Some("{\"display\":0}") {
             return Err("client touch binding round-trip mismatch".into());
         }
-        let deleted = self.client.execute("DELETE FROM clients WHERE id=$1", &[&id]).await
+        let deleted = self.db().await?.execute("DELETE FROM clients WHERE id=$1", &[&id]).await
             .map_err(|error| format!("clean controls probe: {error}"))?;
         if deleted != 1 {
             return Err(format!("expected one deleted controls probe row, got {deleted}"));
@@ -1465,19 +1506,19 @@ impl PostgresStore {
     }
 
     pub async fn get_display_state(&self) -> Result<DisplayState, String> {
-        self.client.query("SELECT display,layout_id FROM display_state ORDER BY display LIMIT 4096", &[]).await.map(|rows| DisplayState { assignments: rows.into_iter().map(|row| DisplayAssignment { display: row.get(0), layout_id: row.get(1) }).collect() }).map_err(|error| format!("get display state: {error}"))
+        self.db().await?.query("SELECT display,layout_id FROM display_state ORDER BY display LIMIT 4096", &[]).await.map(|rows| DisplayState { assignments: rows.into_iter().map(|row| DisplayAssignment { display: row.get(0), layout_id: row.get(1) }).collect() }).map_err(|error| format!("get display state: {error}"))
     }
 
     pub async fn get_display_assignment(&self, display: &str) -> Result<Option<DisplayAssignment>, String> {
-        self.client.query_opt("SELECT display,layout_id FROM display_state WHERE display=$1", &[&display]).await.map(|row| row.map(|row| DisplayAssignment { display: row.get(0), layout_id: row.get(1) })).map_err(|error| format!("get display assignment: {error}"))
+        self.db().await?.query_opt("SELECT display,layout_id FROM display_state WHERE display=$1", &[&display]).await.map(|row| row.map(|row| DisplayAssignment { display: row.get(0), layout_id: row.get(1) })).map_err(|error| format!("get display assignment: {error}"))
     }
 
     pub async fn set_display_assignment(&self, display: &str, layout_id: Option<&str>) -> Result<(), String> {
-        self.client.execute("INSERT INTO display_state (display,layout_id) VALUES ($1,$2) ON CONFLICT(display) DO UPDATE SET layout_id=EXCLUDED.layout_id", &[&display,&layout_id]).await.map(|_| ()).map_err(|error| format!("set display assignment: {error}"))
+        self.db().await?.execute("INSERT INTO display_state (display,layout_id) VALUES ($1,$2) ON CONFLICT(display) DO UPDATE SET layout_id=EXCLUDED.layout_id", &[&display,&layout_id]).await.map(|_| ()).map_err(|error| format!("set display assignment: {error}"))
     }
 
     pub async fn delete_display_assignment(&self, display: &str) -> Result<usize, String> {
-        self.client.execute("DELETE FROM display_state WHERE display=$1", &[&display]).await.map(|count| count as usize).map_err(|error| format!("delete display assignment: {error}"))
+        self.db().await?.execute("DELETE FROM display_state WHERE display=$1", &[&display]).await.map(|count| count as usize).map_err(|error| format!("delete display assignment: {error}"))
     }
 
     pub async fn display_assignment_round_trip_probe(&self) -> Result<(), String> {
@@ -1493,19 +1534,19 @@ impl PostgresStore {
     }
 
     pub async fn list_users(&self) -> Result<Vec<UserRecord>, String> {
-        self.client.query("SELECT id,username,display_name,role,active,created_at,updated_at,last_login_at FROM users ORDER BY active DESC,role,username LIMIT 10000", &[]).await.map(|rows| rows.iter().map(Self::user_from_row).collect()).map_err(|error| format!("list users: {error}"))
+        self.db().await?.query("SELECT id,username,display_name,role,active,created_at,updated_at,last_login_at FROM users ORDER BY active DESC,role,username LIMIT 10000", &[]).await.map(|rows| rows.iter().map(Self::user_from_row).collect()).map_err(|error| format!("list users: {error}"))
     }
 
     pub async fn get_user(&self, id: &str) -> Result<Option<UserRecord>, String> {
-        self.client.query_opt("SELECT id,username,display_name,role,active,created_at,updated_at,last_login_at FROM users WHERE id=$1", &[&id]).await.map(|row| row.as_ref().map(Self::user_from_row)).map_err(|error| format!("get user: {error}"))
+        self.db().await?.query_opt("SELECT id,username,display_name,role,active,created_at,updated_at,last_login_at FROM users WHERE id=$1", &[&id]).await.map(|row| row.as_ref().map(Self::user_from_row)).map_err(|error| format!("get user: {error}"))
     }
 
     pub async fn count_active_admins(&self) -> Result<i64, String> {
-        self.client.query_one("SELECT count(*) FROM users WHERE role='admin' AND active=true", &[]).await.map(|row| row.get(0)).map_err(|error| format!("count active admins: {error}"))
+        self.db().await?.query_one("SELECT count(*) FROM users WHERE role='admin' AND active=true", &[]).await.map(|row| row.get(0)).map_err(|error| format!("count active admins: {error}"))
     }
 
     pub async fn create_user(&self, id: &str, username: &str, display_name: &str, role: &str, password_hash: &str, active: bool, now: &str) -> Result<(), String> {
-        self.client.execute("INSERT INTO users (id,username,display_name,role,password_hash,active,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$7)", &[&id,&username,&display_name,&role,&password_hash,&active,&now]).await.map(|_| ()).map_err(|error| format!("create user: {error}"))
+        self.db().await?.execute("INSERT INTO users (id,username,display_name,role,password_hash,active,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$7)", &[&id,&username,&display_name,&role,&password_hash,&active,&now]).await.map(|_| ()).map_err(|error| format!("create user: {error}"))
     }
 
     pub async fn create_initial_admin(
@@ -1516,7 +1557,7 @@ impl PostgresStore {
         password_hash: &str,
         now: &str,
     ) -> Result<bool, String> {
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -1554,12 +1595,12 @@ impl PostgresStore {
     }
 
     pub async fn update_user(&self, id: &str, username: &str, display_name: &str, role: &str, password_hash: Option<&str>, active: bool, now: &str) -> Result<bool, String> {
-        let changed = match password_hash { Some(hash) => self.client.execute("UPDATE users SET username=$1,display_name=$2,role=$3,password_hash=$4,active=$5,updated_at=$6 WHERE id=$7", &[&username,&display_name,&role,&hash,&active,&now,&id]).await, None => self.client.execute("UPDATE users SET username=$1,display_name=$2,role=$3,active=$4,updated_at=$5 WHERE id=$6", &[&username,&display_name,&role,&active,&now,&id]).await }.map_err(|error| format!("update user: {error}"))?;
+        let changed = match password_hash { Some(hash) => self.db().await?.execute("UPDATE users SET username=$1,display_name=$2,role=$3,password_hash=$4,active=$5,updated_at=$6 WHERE id=$7", &[&username,&display_name,&role,&hash,&active,&now,&id]).await, None => self.db().await?.execute("UPDATE users SET username=$1,display_name=$2,role=$3,active=$4,updated_at=$5 WHERE id=$6", &[&username,&display_name,&role,&active,&now,&id]).await }.map_err(|error| format!("update user: {error}"))?;
         Ok(changed > 0)
     }
 
     pub async fn delete_user_record(&self, id: &str) -> Result<bool, String> {
-        self.client.execute("DELETE FROM users WHERE id=$1", &[&id]).await.map(|count| count > 0).map_err(|error| format!("delete user: {error}"))
+        self.db().await?.execute("DELETE FROM users WHERE id=$1", &[&id]).await.map(|count| count > 0).map_err(|error| format!("delete user: {error}"))
     }
 
     pub async fn user_round_trip_probe(&self) -> Result<(), String> {
@@ -1576,7 +1617,7 @@ impl PostgresStore {
     /// round trip through the shared data primitives works.
     pub async fn table_admin_round_trip_probe(&self) -> Result<(), String> {
         for table in ["data_tables", "data_fields", "data_table_versions", "data_records", "data_unique_keys", "layout_data_bindings", "data_audit"] {
-            let rows = self.client.query("SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name=$1", &[&table]).await.map_err(|error| format!("table probe: {error}"))?;
+            let rows = self.db().await?.query("SELECT 1 FROM information_schema.tables WHERE table_schema='public' AND table_name=$1", &[&table]).await.map_err(|error| format!("table probe: {error}"))?;
             if rows.is_empty() { return Err(format!("{table} table missing")); }
         }
         let rows = self.data_query("SELECT COUNT(*) FROM data_tables WHERE id = ?1", &[crate::interactive_data::DVal::Text(Some("probe-missing".into()))]).await?;
@@ -1585,7 +1626,7 @@ impl PostgresStore {
     }
 
     pub async fn vacuum(&self) -> Result<(), String> {
-        self.client
+        self.db().await?
             .batch_execute("VACUUM")
             .await
             .map_err(|error| format!("vacuum: {error}"))
@@ -1596,11 +1637,11 @@ impl PostgresStore {
     }
 
     pub async fn get_refresh_epoch(&self) -> Result<i64, String> {
-        self.client.query_one("SELECT epoch FROM refresh_state WHERE id=1", &[]).await.map(|row| row.get(0)).map_err(|error| format!("get refresh epoch: {error}"))
+        self.db().await?.query_one("SELECT epoch FROM refresh_state WHERE id=1", &[]).await.map(|row| row.get(0)).map_err(|error| format!("get refresh epoch: {error}"))
     }
 
     pub async fn bump_refresh_epoch(&self) -> Result<i64, String> {
-        self.client.execute("UPDATE refresh_state SET epoch=epoch+1 WHERE id=1", &[]).await.map_err(|error| format!("bump refresh epoch: {error}"))?;
+        self.db().await?.execute("UPDATE refresh_state SET epoch=epoch+1 WHERE id=1", &[]).await.map_err(|error| format!("bump refresh epoch: {error}"))?;
         self.get_refresh_epoch().await
     }
 
@@ -1613,8 +1654,8 @@ impl PostgresStore {
     async fn interactive_submission_rows(&self, id: Option<i64>) -> Result<Vec<serde_json::Value>, String> {
         let sql = "SELECT id,client_id,client_address,interactive_layout_id,interactive_layout_name,widget_id,widget_type,widget_label,payload_json,collected_at,received_at,google_sync_status,google_sync_message,google_synced_at,google_sheet_id FROM interactive_submissions";
         let rows = match id {
-            Some(id) => self.client.query(&format!("{sql} WHERE id=$1 LIMIT 1"), &[&id]).await,
-            None => self.client.query(&format!("{sql} ORDER BY id DESC LIMIT 10000"), &[]).await,
+            Some(id) => self.db().await?.query(&format!("{sql} WHERE id=$1 LIMIT 1"), &[&id]).await,
+            None => self.db().await?.query(&format!("{sql} ORDER BY id DESC LIMIT 10000"), &[]).await,
         }
         .map_err(|error| format!("list interactive submissions: {error}"))?;
         Ok(rows.into_iter().map(|row| serde_json::json!({"id": row.get::<_, i64>(0), "client_id": row.get::<_, String>(1), "client_address": row.get::<_, Option<String>>(2), "interactive_layout_id": row.get::<_, Option<String>>(3), "interactive_layout_name": row.get::<_, Option<String>>(4), "widget_id": row.get::<_, String>(5), "widget_type": row.get::<_, String>(6), "widget_label": row.get::<_, Option<String>>(7), "payload_json": row.get::<_, String>(8), "collected_at": row.get::<_, String>(9), "received_at": row.get::<_, String>(10), "google_sync_status": row.get::<_, String>(11), "google_sync_message": row.get::<_, Option<String>>(12), "google_synced_at": row.get::<_, Option<String>>(13), "google_sheet_id": row.get::<_, Option<String>>(14)})).collect())
@@ -1622,13 +1663,13 @@ impl PostgresStore {
 
     #[allow(clippy::too_many_arguments)]
     pub async fn insert_interactive_submission(&self, client_id: &str, client_address: Option<&str>, interactive_layout_id: Option<&str>, interactive_layout_name: Option<&str>, widget_id: &str, widget_type: &str, widget_label: Option<&str>, payload_json: &str, collected_at: &str) -> Result<i64, String> {
-        let row = self.client.query_one("INSERT INTO interactive_submissions (client_id,client_address,interactive_layout_id,interactive_layout_name,widget_id,widget_type,widget_label,payload_json,collected_at,received_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id", &[&client_id, &client_address, &interactive_layout_id, &interactive_layout_name, &widget_id, &widget_type, &widget_label, &payload_json, &collected_at, &chrono::Utc::now().to_rfc3339()]).await.map_err(|error| format!("insert interactive submission: {error}"))?;
+        let row = self.db().await?.query_one("INSERT INTO interactive_submissions (client_id,client_address,interactive_layout_id,interactive_layout_name,widget_id,widget_type,widget_label,payload_json,collected_at,received_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id", &[&client_id, &client_address, &interactive_layout_id, &interactive_layout_name, &widget_id, &widget_type, &widget_label, &payload_json, &collected_at, &chrono::Utc::now().to_rfc3339()]).await.map_err(|error| format!("insert interactive submission: {error}"))?;
         Ok(row.get(0))
     }
 
     pub async fn list_interactive_submissions(&self, limit: i64, client_filter: Option<&str>, page_filter: Option<&str>, status_filter: Option<&str>) -> Result<Vec<serde_json::Value>, String> {
         let limit = limit.clamp(0, 10_000);
-        let rows = self.client.query(
+        let rows = self.db().await?.query(
             "SELECT id,client_id,client_address,interactive_layout_id,interactive_layout_name,widget_id,widget_type,widget_label,payload_json,collected_at,received_at,google_sync_status,google_sync_message,google_synced_at,google_sheet_id FROM interactive_submissions WHERE ($1::text IS NULL OR client_id=$1) AND ($2::text IS NULL OR interactive_layout_id=$2) AND ($3::text IS NULL OR google_sync_status=$3) ORDER BY id DESC LIMIT $4",
             &[&client_filter, &page_filter, &status_filter, &limit],
         ).await.map_err(|error| format!("list interactive submissions: {error}"))?;
@@ -1644,19 +1685,19 @@ impl PostgresStore {
             return Err("too many interactive submission ids".to_string());
         }
         let mut updated = 0;
-        for id in ids { updated += self.client.execute("UPDATE interactive_submissions SET google_sync_status=$1,google_sync_message=$2,google_synced_at=$3,google_sheet_id=$4 WHERE id=$5", &[&status, &message, &chrono::Utc::now().to_rfc3339(), &sheet_id, &id]).await.map_err(|error| format!("update submission sync status: {error}"))? as usize; }
+        for id in ids { updated += self.db().await?.execute("UPDATE interactive_submissions SET google_sync_status=$1,google_sync_message=$2,google_synced_at=$3,google_sheet_id=$4 WHERE id=$5", &[&status, &message, &chrono::Utc::now().to_rfc3339(), &sheet_id, &id]).await.map_err(|error| format!("update submission sync status: {error}"))? as usize; }
         Ok(updated)
     }
 
     pub async fn count_interactive_submissions(&self, status_filter: Option<&str>) -> Result<i64, String> {
-        self.client.query_one("SELECT count(*) FROM interactive_submissions WHERE ($1::text IS NULL OR google_sync_status=$1)", &[&status_filter]).await.map(|row| row.get(0)).map_err(|error| format!("count interactive submissions: {error}"))
+        self.db().await?.query_one("SELECT count(*) FROM interactive_submissions WHERE ($1::text IS NULL OR google_sync_status=$1)", &[&status_filter]).await.map(|row| row.get(0)).map_err(|error| format!("count interactive submissions: {error}"))
     }
 
     pub async fn delete_interactive_submissions(&self, ids: &[i64]) -> Result<usize, String> {
         if ids.len() > 10_000 {
             return Err("too many interactive submission ids".to_string());
         }
-        let mut deleted = 0; for id in ids { deleted += self.client.execute("DELETE FROM interactive_submissions WHERE id=$1", &[&id]).await.map_err(|error| format!("delete interactive submission: {error}"))? as usize; } Ok(deleted)
+        let mut deleted = 0; for id in ids { deleted += self.db().await?.execute("DELETE FROM interactive_submissions WHERE id=$1", &[&id]).await.map_err(|error| format!("delete interactive submission: {error}"))? as usize; } Ok(deleted)
     }
 
     pub async fn interactive_submission_round_trip_probe(&self) -> Result<(), String> {
@@ -1674,19 +1715,19 @@ impl PostgresStore {
     }
 
     pub async fn list_schedules(&self) -> Result<Vec<ScheduleEntry>, String> {
-        self.client.query("SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action FROM schedules ORDER BY day_of_week,start_time LIMIT 10000", &[]).await.map(|rows| rows.iter().map(Self::schedule_from_row).collect()).map_err(|error| format!("list schedules: {error}"))
+        self.db().await?.query("SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action FROM schedules ORDER BY day_of_week,start_time LIMIT 10000", &[]).await.map(|rows| rows.iter().map(Self::schedule_from_row).collect()).map_err(|error| format!("list schedules: {error}"))
     }
 
     pub async fn get_schedule(&self, id: &str) -> Result<Option<ScheduleEntry>, String> {
-        self.client.query_opt("SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action FROM schedules WHERE id=$1", &[&id]).await.map(|row| row.as_ref().map(Self::schedule_from_row)).map_err(|error| format!("get schedule: {error}"))
+        self.db().await?.query_opt("SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action FROM schedules WHERE id=$1", &[&id]).await.map(|row| row.as_ref().map(Self::schedule_from_row)).map_err(|error| format!("get schedule: {error}"))
     }
 
     pub async fn create_schedule(&self, entry: &ScheduleEntry) -> Result<(), String> {
         let index = entry.display_index.unwrap_or(0);
         let control_method = entry.control_method.as_deref().unwrap_or("auto");
         let layout_id = persisted_layout_id(&entry.layout_id);
-        self.client.execute("INSERT INTO schedules (id,display,layout_id,layout_set_id,day_of_week,start_time,end_time,created_at,action,target_client,power_state,display_name,control_method,display_index,brightness,contrast,end_action) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)", &[&entry.id, &entry.display, &layout_id, &entry.layout_set_id, &entry.day_of_week, &entry.start_time, &entry.end_time, &entry.created_at, &entry.action, &entry.target_client, &entry.power_state, &entry.display_name, &control_method, &index, &entry.brightness, &entry.contrast, &entry.end_action]).await.map(|_| ()).map_err(|error| format!("create schedule: {error}"))?;
-        self.client.execute("DELETE FROM schedule_runtime_state WHERE schedule_id=$1", &[&entry.id]).await.map_err(|error| format!("reset schedule runtime state: {error}"))?;
+        self.db().await?.execute("INSERT INTO schedules (id,display,layout_id,layout_set_id,day_of_week,start_time,end_time,created_at,action,target_client,power_state,display_name,control_method,display_index,brightness,contrast,end_action) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)", &[&entry.id, &entry.display, &layout_id, &entry.layout_set_id, &entry.day_of_week, &entry.start_time, &entry.end_time, &entry.created_at, &entry.action, &entry.target_client, &entry.power_state, &entry.display_name, &control_method, &index, &entry.brightness, &entry.contrast, &entry.end_action]).await.map(|_| ()).map_err(|error| format!("create schedule: {error}"))?;
+        self.db().await?.execute("DELETE FROM schedule_runtime_state WHERE schedule_id=$1", &[&entry.id]).await.map_err(|error| format!("reset schedule runtime state: {error}"))?;
         Ok(())
     }
 
@@ -1694,19 +1735,19 @@ impl PostgresStore {
         let index = entry.display_index.unwrap_or(0);
         let control_method = entry.control_method.as_deref().unwrap_or("auto");
         let layout_id = persisted_layout_id(&entry.layout_id);
-        if self.client.execute("UPDATE schedules SET display=$2,layout_id=$3,layout_set_id=$4,day_of_week=$5,start_time=$6,end_time=$7,action=$8,target_client=$9,power_state=$10,display_name=$11,control_method=$12,display_index=$13,brightness=$14,contrast=$15,end_action=$16,updated_at=$17 WHERE id=$1", &[&entry.id, &entry.display, &layout_id, &entry.layout_set_id, &entry.day_of_week, &entry.start_time, &entry.end_time, &entry.action, &entry.target_client, &entry.power_state, &entry.display_name, &control_method, &index, &entry.brightness, &entry.contrast, &entry.end_action, &entry.created_at]).await.map_err(|error| format!("update schedule: {error}"))? == 0 { return Err("Schedule not found".into()); }
-        self.client.execute("DELETE FROM schedule_runtime_state WHERE schedule_id=$1", &[&entry.id]).await.map_err(|error| format!("reset schedule runtime state: {error}"))?;
+        if self.db().await?.execute("UPDATE schedules SET display=$2,layout_id=$3,layout_set_id=$4,day_of_week=$5,start_time=$6,end_time=$7,action=$8,target_client=$9,power_state=$10,display_name=$11,control_method=$12,display_index=$13,brightness=$14,contrast=$15,end_action=$16,updated_at=$17 WHERE id=$1", &[&entry.id, &entry.display, &layout_id, &entry.layout_set_id, &entry.day_of_week, &entry.start_time, &entry.end_time, &entry.action, &entry.target_client, &entry.power_state, &entry.display_name, &control_method, &index, &entry.brightness, &entry.contrast, &entry.end_action, &entry.created_at]).await.map_err(|error| format!("update schedule: {error}"))? == 0 { return Err("Schedule not found".into()); }
+        self.db().await?.execute("DELETE FROM schedule_runtime_state WHERE schedule_id=$1", &[&entry.id]).await.map_err(|error| format!("reset schedule runtime state: {error}"))?;
         Ok(())
     }
 
     pub async fn delete_schedule(&self, id: &str) -> Result<(), String> {
-        if self.client.execute("DELETE FROM schedules WHERE id=$1", &[&id]).await.map_err(|error| format!("delete schedule: {error}"))? == 0 { return Err("Schedule not found".into()); }
-        self.client.execute("DELETE FROM schedule_runtime_state WHERE schedule_id=$1", &[&id]).await.map_err(|error| format!("delete schedule runtime state: {error}"))?;
+        if self.db().await?.execute("DELETE FROM schedules WHERE id=$1", &[&id]).await.map_err(|error| format!("delete schedule: {error}"))? == 0 { return Err("Schedule not found".into()); }
+        self.db().await?.execute("DELETE FROM schedule_runtime_state WHERE schedule_id=$1", &[&id]).await.map_err(|error| format!("delete schedule runtime state: {error}"))?;
         Ok(())
     }
 
     pub async fn get_schedule_runtime_active(&self, id: &str) -> Result<Option<bool>, String> {
-        self.client
+        self.db().await?
             .query_opt("SELECT active FROM schedule_runtime_state WHERE schedule_id=$1", &[&id])
             .await
             .map(|row| row.map(|row| row.get(0)))
@@ -1714,7 +1755,7 @@ impl PostgresStore {
     }
 
     pub async fn set_schedule_runtime_active(&self, id: &str, active: bool) -> Result<(), String> {
-        self.client
+        self.db().await?
             .execute(
                 "INSERT INTO schedule_runtime_state (schedule_id, active, updated_at) VALUES ($1,$2,$3) ON CONFLICT(schedule_id) DO UPDATE SET active=EXCLUDED.active, updated_at=EXCLUDED.updated_at",
                 &[&id, &active, &chrono::Utc::now().to_rfc3339()],
@@ -1730,7 +1771,7 @@ impl PostgresStore {
         }
         let day_bit = 1i32 << day_of_week;
         let previous_day_bit = 1i32 << ((day_of_week + 6) % 7);
-        self.client
+        self.db().await?
             .query(
                 "SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action FROM schedules WHERE (start_time <= end_time AND (day_of_week=-1 OR (day_of_week & $1) <> 0) AND start_time <= $3 AND end_time >= $3) OR (start_time > end_time AND (((day_of_week=-1 OR (day_of_week & $1) <> 0) AND start_time <= $3) OR ((day_of_week=-1 OR (day_of_week & $2) <> 0) AND end_time >= $3))) ORDER BY start_time,id LIMIT 10000",
                 &[&day_bit, &previous_day_bit, &current_time],
@@ -1741,11 +1782,11 @@ impl PostgresStore {
     }
 
     pub async fn log_schedule_run(&self, schedule_id: &str, action: &str, target: &str, success: bool, message: Option<&str>, occurred_at: &str) -> Result<i64, String> {
-        self.client.query_one("INSERT INTO schedule_runs (schedule_id,action,target,success,message,occurred_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id", &[&schedule_id,&action,&target,&success,&message,&occurred_at]).await.map(|row| row.get(0)).map_err(|error| format!("log schedule run: {error}"))
+        self.db().await?.query_one("INSERT INTO schedule_runs (schedule_id,action,target,success,message,occurred_at) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id", &[&schedule_id,&action,&target,&success,&message,&occurred_at]).await.map(|row| row.get(0)).map_err(|error| format!("log schedule run: {error}"))
     }
     pub async fn list_schedule_runs(&self, limit: i64) -> Result<Vec<ScheduleRun>, String> {
         let limit = limit.clamp(1, 500);
-        self.client.query("SELECT id,schedule_id,action,target,success,message,occurred_at FROM schedule_runs ORDER BY occurred_at DESC, id DESC LIMIT $1", &[&limit]).await.map(|rows| rows.into_iter().map(|row| ScheduleRun { id: row.get(0), schedule_id: row.get(1), action: row.get(2), target: row.get(3), success: row.get(4), message: row.get(5), occurred_at: row.get(6) }).collect()).map_err(|error| format!("list schedule runs: {error}"))
+        self.db().await?.query("SELECT id,schedule_id,action,target,success,message,occurred_at FROM schedule_runs ORDER BY occurred_at DESC, id DESC LIMIT $1", &[&limit]).await.map(|rows| rows.into_iter().map(|row| ScheduleRun { id: row.get(0), schedule_id: row.get(1), action: row.get(2), target: row.get(3), success: row.get(4), message: row.get(5), occurred_at: row.get(6) }).collect()).map_err(|error| format!("list schedule runs: {error}"))
     }
     pub async fn record_audit_event(
         &self,
@@ -1771,7 +1812,7 @@ impl PostgresStore {
         let outcome = bounded(outcome, 32);
         let detail = detail.map(|value| bounded(value, 512));
         let occurred_at = bounded(occurred_at, 64);
-        self.client
+        self.db().await?
             .query_one(
                 "INSERT INTO audit_events (actor,role,event_type,target,outcome,detail,occurred_at) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id",
                 &[&actor, &role, &event_type, &target, &outcome, &detail, &occurred_at],
@@ -1783,7 +1824,7 @@ impl PostgresStore {
 
     pub async fn list_audit_events(&self, limit: i64) -> Result<Vec<AuditEvent>, String> {
         let limit = limit.clamp(1, 500);
-        self.client
+        self.db().await?
             .query(
                 "SELECT id,actor,role,event_type,target,outcome,detail,occurred_at FROM audit_events ORDER BY id DESC LIMIT $1",
                 &[&limit],
@@ -1808,7 +1849,7 @@ impl PostgresStore {
     pub async fn schedule_round_trip_probe(&self) -> Result<(), String> {
         let id = format!("__postgres_schedule_probe_{}", Uuid::new_v4());
         let layout_id = format!("__postgres_schedule_layout_{}", Uuid::new_v4());
-        self.client.execute("INSERT INTO layouts (id,name,created_at,updated_at) VALUES ($1,$2,$3,$4)", &[&layout_id, &"Schedule probe layout", &"2026-01-01T00:00:00Z", &"2026-01-01T00:00:00Z"]).await.map_err(|error| format!("create schedule probe layout: {error}"))?;
+        self.db().await?.execute("INSERT INTO layouts (id,name,created_at,updated_at) VALUES ($1,$2,$3,$4)", &[&layout_id, &"Schedule probe layout", &"2026-01-01T00:00:00Z", &"2026-01-01T00:00:00Z"]).await.map_err(|error| format!("create schedule probe layout: {error}"))?;
         let entry = ScheduleEntry { id: id.clone(), display: "HDMI-A-1".into(), layout_id: layout_id.clone(), layout_set_id: None, day_of_week: -1, start_time: "08:00".into(), end_time: "17:00".into(), created_at: "2026-01-01T00:00:00Z".into(), action: "switch_layout".into(), target_client: None, power_state: None, display_name: Some("Probe schedule".into()), control_method: None, display_index: None, brightness: None, contrast: None, end_action: "none".into() };
         self.create_schedule(&entry).await?;
         let stored = self.get_schedule(&id).await?.ok_or("schedule missing")?;
@@ -1820,14 +1861,14 @@ impl PostgresStore {
         if self.get_schedule(&id).await?.ok_or("updated schedule missing")?.end_time != "18:00" { return Err("schedule update mismatch".into()); }
         let run_id = self.log_schedule_run(&id, "switch_layout", "HDMI-A-1", true, Some("ok"), "2026-01-01T08:00:00Z").await?;
         if self.list_schedule_runs(0).await?.is_empty() { return Err("schedule run listing mismatch".into()); }
-        self.client.execute("DELETE FROM schedule_runs WHERE id=$1", &[&run_id]).await.map_err(|error| format!("clean schedule run: {error}"))?;
+        self.db().await?.execute("DELETE FROM schedule_runs WHERE id=$1", &[&run_id]).await.map_err(|error| format!("clean schedule run: {error}"))?;
         self.delete_schedule(&id).await?;
-        self.client.execute("DELETE FROM layouts WHERE id=$1", &[&layout_id]).await.map_err(|error| format!("clean schedule probe layout: {error}"))?;
+        self.db().await?.execute("DELETE FROM layouts WHERE id=$1", &[&layout_id]).await.map_err(|error| format!("clean schedule probe layout: {error}"))?;
         if self.get_schedule(&id).await?.is_some() { return Err("schedule cleanup failed".into()); }
         Ok(())
     }
     pub async fn list_display_overrides(&self) -> Result<std::collections::HashMap<String, (u32, u32)>, String> {
-        self.client.query("SELECT display,width,height FROM display_overrides LIMIT 4096", &[]).await.map(|rows| rows.into_iter().map(|row| (row.get(0), (row.get::<_, i32>(1) as u32, row.get::<_, i32>(2) as u32))).collect()).map_err(|error| format!("list display overrides: {error}"))
+        self.db().await?.query("SELECT display,width,height FROM display_overrides LIMIT 4096", &[]).await.map(|rows| rows.into_iter().map(|row| (row.get(0), (row.get::<_, i32>(1) as u32, row.get::<_, i32>(2) as u32))).collect()).map_err(|error| format!("list display overrides: {error}"))
     }
 
     pub async fn get_display_overrides(&self) -> Result<std::collections::HashMap<String, (u32, u32)>, String> {
@@ -1836,27 +1877,27 @@ impl PostgresStore {
 
     pub async fn set_display_override(&self, display: &str, width: u32, height: u32) -> Result<(), String> {
         let width = width as i32; let height = height as i32;
-        self.client.execute("INSERT INTO display_overrides (display,width,height) VALUES ($1,$2,$3) ON CONFLICT (display) DO UPDATE SET width=EXCLUDED.width,height=EXCLUDED.height", &[&display, &width, &height]).await.map(|_| ()).map_err(|error| format!("set display override: {error}"))
+        self.db().await?.execute("INSERT INTO display_overrides (display,width,height) VALUES ($1,$2,$3) ON CONFLICT (display) DO UPDATE SET width=EXCLUDED.width,height=EXCLUDED.height", &[&display, &width, &height]).await.map(|_| ()).map_err(|error| format!("set display override: {error}"))
     }
 
     pub async fn clear_display_override(&self, display: &str) -> Result<(), String> {
-        self.client.execute("DELETE FROM display_overrides WHERE display=$1", &[&display]).await.map(|_| ()).map_err(|error| format!("clear display override: {error}"))
+        self.db().await?.execute("DELETE FROM display_overrides WHERE display=$1", &[&display]).await.map(|_| ()).map_err(|error| format!("clear display override: {error}"))
     }
 
     pub async fn list_templates(&self) -> Result<Vec<TemplateMeta>, String> {
-        self.client.query("SELECT id,name,category,is_builtin,created_at FROM templates ORDER BY name LIMIT 4096", &[]).await.map(|rows| rows.into_iter().map(|row| TemplateMeta { id: row.get(0), name: row.get(1), category: row.get(2), is_builtin: row.get(3), created_at: row.get(4) }).collect()).map_err(|error| format!("list templates: {error}"))
+        self.db().await?.query("SELECT id,name,category,is_builtin,created_at FROM templates ORDER BY name LIMIT 4096", &[]).await.map(|rows| rows.into_iter().map(|row| TemplateMeta { id: row.get(0), name: row.get(1), category: row.get(2), is_builtin: row.get(3), created_at: row.get(4) }).collect()).map_err(|error| format!("list templates: {error}"))
     }
 
     pub async fn get_template(&self, id: &str) -> Result<Option<String>, String> {
-        self.client.query_opt("SELECT layout_json FROM templates WHERE id=$1", &[&id]).await.map(|row| row.map(|row| row.get(0))).map_err(|error| format!("get template: {error}"))
+        self.db().await?.query_opt("SELECT layout_json FROM templates WHERE id=$1", &[&id]).await.map(|row| row.map(|row| row.get(0))).map_err(|error| format!("get template: {error}"))
     }
 
     pub async fn save_template(&self, id: &str, name: &str, category: &str, is_builtin: bool, layout_json: &str, created_at: &str) -> Result<(), String> {
-        self.client.execute("INSERT INTO templates (id,name,category,is_builtin,layout_json,created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,category=EXCLUDED.category,is_builtin=EXCLUDED.is_builtin,layout_json=EXCLUDED.layout_json", &[&id, &name, &category, &is_builtin, &layout_json, &created_at]).await.map(|_| ()).map_err(|error| format!("save template: {error}"))
+        self.db().await?.execute("INSERT INTO templates (id,name,category,is_builtin,layout_json,created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,category=EXCLUDED.category,is_builtin=EXCLUDED.is_builtin,layout_json=EXCLUDED.layout_json", &[&id, &name, &category, &is_builtin, &layout_json, &created_at]).await.map(|_| ()).map_err(|error| format!("save template: {error}"))
     }
 
     pub async fn delete_template(&self, id: &str) -> Result<(), String> {
-        self.client.execute("DELETE FROM templates WHERE id=$1 AND is_builtin=false", &[&id]).await.map(|_| ()).map_err(|error| format!("delete template: {error}"))
+        self.db().await?.execute("DELETE FROM templates WHERE id=$1 AND is_builtin=false", &[&id]).await.map(|_| ()).map_err(|error| format!("delete template: {error}"))
     }
 
     pub async fn display_override_template_round_trip_probe(&self) -> Result<(), String> {
@@ -1874,16 +1915,16 @@ impl PostgresStore {
     }
     pub async fn list_widget_presets(&self, widget_type: Option<&str>) -> Result<Vec<WidgetPresetMeta>, String> {
         let rows = match widget_type {
-            Some(widget_type) => self.client.query("SELECT id,name,widget_type,is_builtin,created_at,updated_at FROM widget_presets WHERE widget_type=$1 ORDER BY name LIMIT 4096", &[&widget_type]).await,
-            None => self.client.query("SELECT id,name,widget_type,is_builtin,created_at,updated_at FROM widget_presets ORDER BY widget_type,name LIMIT 4096", &[]).await,
+            Some(widget_type) => self.db().await?.query("SELECT id,name,widget_type,is_builtin,created_at,updated_at FROM widget_presets WHERE widget_type=$1 ORDER BY name LIMIT 4096", &[&widget_type]).await,
+            None => self.db().await?.query("SELECT id,name,widget_type,is_builtin,created_at,updated_at FROM widget_presets ORDER BY widget_type,name LIMIT 4096", &[]).await,
         }.map_err(|error| format!("list widget presets: {error}"))?;
         Ok(rows.into_iter().map(|row| WidgetPresetMeta { id: row.get(0), name: row.get(1), widget_type: row.get(2), is_builtin: row.get(3), created_at: row.get(4), updated_at: row.get(5) }).collect())
     }
 
     pub async fn get_widget_preset(&self, id: &str) -> Result<Option<WidgetPreset>, String> {
-        let row = self.client.query_opt("SELECT id,name,widget_type,props_json,created_at,updated_at FROM widget_presets WHERE id=$1", &[&id]).await.map_err(|error| format!("get widget preset: {error}"))?;
+        let row = self.db().await?.query_opt("SELECT id,name,widget_type,props_json,created_at,updated_at FROM widget_presets WHERE id=$1", &[&id]).await.map_err(|error| format!("get widget preset: {error}"))?;
         let Some(row) = row else { return Ok(None); };
-        let assets = self.client.query("SELECT id,kind,key,url FROM widget_preset_assets WHERE preset_id=$1 ORDER BY kind,key LIMIT 4096", &[&id]).await.map_err(|error| format!("get widget preset assets: {error}"))?;
+        let assets = self.db().await?.query("SELECT id,kind,key,url FROM widget_preset_assets WHERE preset_id=$1 ORDER BY kind,key LIMIT 4096", &[&id]).await.map_err(|error| format!("get widget preset assets: {error}"))?;
         let mut props: serde_json::Value = serde_json::from_str::<serde_json::Value>(&row.get::<_, String>(3)).unwrap_or(serde_json::json!({}));
         if row.get::<_, String>(2) == "weather" {
             let mut icons = serde_json::Map::new();
@@ -1894,28 +1935,28 @@ impl PostgresStore {
     }
 
     pub async fn create_widget_preset(&self, id: &str, name: &str, widget_type: &str, props_json: &str, now: &str) -> Result<(), String> {
-        self.client.execute("INSERT INTO widget_presets (id,name,widget_type,props_json,created_at,updated_at,is_builtin) VALUES ($1,$2,$3,$4,$5,$6,false)", &[&id, &name, &widget_type, &props_json, &now, &now]).await.map(|_| ()).map_err(|error| format!("create widget preset: {error}"))
+        self.db().await?.execute("INSERT INTO widget_presets (id,name,widget_type,props_json,created_at,updated_at,is_builtin) VALUES ($1,$2,$3,$4,$5,$6,false)", &[&id, &name, &widget_type, &props_json, &now, &now]).await.map(|_| ()).map_err(|error| format!("create widget preset: {error}"))
     }
 
     pub async fn update_widget_preset(&self, id: &str, name: &str, widget_type: &str, props_json: &str, now: &str) -> Result<(), String> {
-        if self.client.execute("UPDATE widget_presets SET name=$1,widget_type=$2,props_json=$3,updated_at=$4 WHERE id=$5", &[&name,&widget_type,&props_json,&now,&id]).await.map_err(|error| format!("update widget preset: {error}"))? == 0 { return Err("Widget preset not found".into()); }
+        if self.db().await?.execute("UPDATE widget_presets SET name=$1,widget_type=$2,props_json=$3,updated_at=$4 WHERE id=$5", &[&name,&widget_type,&props_json,&now,&id]).await.map_err(|error| format!("update widget preset: {error}"))? == 0 { return Err("Widget preset not found".into()); }
         Ok(())
     }
     pub async fn delete_widget_preset(&self, id: &str) -> Result<(), String> {
-        if self.client.execute("DELETE FROM widget_presets WHERE id=$1 AND is_builtin=false", &[&id]).await.map_err(|error| format!("delete widget preset: {error}"))? == 0 { return Err("Preset not found or is built-in".into()); }
+        if self.db().await?.execute("DELETE FROM widget_presets WHERE id=$1 AND is_builtin=false", &[&id]).await.map_err(|error| format!("delete widget preset: {error}"))? == 0 { return Err("Preset not found or is built-in".into()); }
         Ok(())
     }
 
     pub async fn list_widget_preset_assets(&self, preset_id: &str) -> Result<Vec<WidgetPresetAsset>, String> {
-        self.client.query("SELECT id,kind,key,url FROM widget_preset_assets WHERE preset_id=$1 ORDER BY kind,key LIMIT 4096", &[&preset_id]).await.map(|rows| rows.into_iter().map(|row| WidgetPresetAsset { id: row.get(0), preset_id: preset_id.to_string(), kind: row.get(1), key: row.get(2), url: row.get(3) }).collect()).map_err(|error| format!("list widget preset assets: {error}"))
+        self.db().await?.query("SELECT id,kind,key,url FROM widget_preset_assets WHERE preset_id=$1 ORDER BY kind,key LIMIT 4096", &[&preset_id]).await.map(|rows| rows.into_iter().map(|row| WidgetPresetAsset { id: row.get(0), preset_id: preset_id.to_string(), kind: row.get(1), key: row.get(2), url: row.get(3) }).collect()).map_err(|error| format!("list widget preset assets: {error}"))
     }
 
     pub async fn upsert_widget_preset_asset(&self, asset: &WidgetPresetAsset) -> Result<(), String> {
-        self.client.execute("INSERT INTO widget_preset_assets (id,preset_id,kind,key,url) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO UPDATE SET kind=EXCLUDED.kind,key=EXCLUDED.key,url=EXCLUDED.url", &[&asset.id, &asset.preset_id, &asset.kind, &asset.key, &asset.url]).await.map(|_| ()).map_err(|error| format!("upsert widget preset asset: {error}"))
+        self.db().await?.execute("INSERT INTO widget_preset_assets (id,preset_id,kind,key,url) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO UPDATE SET kind=EXCLUDED.kind,key=EXCLUDED.key,url=EXCLUDED.url", &[&asset.id, &asset.preset_id, &asset.kind, &asset.key, &asset.url]).await.map(|_| ()).map_err(|error| format!("upsert widget preset asset: {error}"))
     }
 
     pub async fn delete_widget_preset_asset(&self, preset_id: &str, id: &str) -> Result<bool, String> {
-        self.client.execute("DELETE FROM widget_preset_assets WHERE preset_id=$1 AND id=$2", &[&preset_id, &id]).await.map(|rows| rows > 0).map_err(|error| format!("delete widget preset asset: {error}"))
+        self.db().await?.execute("DELETE FROM widget_preset_assets WHERE preset_id=$1 AND id=$2", &[&preset_id, &id]).await.map(|rows| rows > 0).map_err(|error| format!("delete widget preset asset: {error}"))
     }
 
     pub async fn widget_preset_round_trip_probe(&self) -> Result<(), String> {
@@ -1933,18 +1974,18 @@ impl PostgresStore {
 
 
     pub async fn list_layout_sets(&self) -> Result<Vec<LayoutSetSummary>, String> {
-        self.client.query("SELECT ls.id, ls.name, ls.shuffle, ls.dwell_secs, ls.created_at, ls.updated_at, count(lse.id) FROM layout_sets ls LEFT JOIN layout_set_entries lse ON ls.id=lse.layout_set_id GROUP BY ls.id ORDER BY ls.name LIMIT 4096", &[]).await.map(|rows| rows.into_iter().map(|row| LayoutSetSummary { id: row.get(0), name: row.get(1), shuffle: row.get(2), dwell_secs: row.get::<_, i32>(3) as u32, item_count: row.get::<_, i64>(6) as u32, created_at: row.get(4), updated_at: row.get(5) }).collect()).map_err(|error| format!("list layout sets: {error}"))
+        self.db().await?.query("SELECT ls.id, ls.name, ls.shuffle, ls.dwell_secs, ls.created_at, ls.updated_at, count(lse.id) FROM layout_sets ls LEFT JOIN layout_set_entries lse ON ls.id=lse.layout_set_id GROUP BY ls.id ORDER BY ls.name LIMIT 4096", &[]).await.map(|rows| rows.into_iter().map(|row| LayoutSetSummary { id: row.get(0), name: row.get(1), shuffle: row.get(2), dwell_secs: row.get::<_, i32>(3) as u32, item_count: row.get::<_, i64>(6) as u32, created_at: row.get(4), updated_at: row.get(5) }).collect()).map_err(|error| format!("list layout sets: {error}"))
     }
 
     pub async fn get_layout_set(&self, id: &str) -> Result<Option<LayoutSetWithItems>, String> {
-        let row = self.client.query_opt("SELECT id,name,shuffle,dwell_secs,created_at,updated_at FROM layout_sets WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout set: {error}"))?;
+        let row = self.db().await?.query_opt("SELECT id,name,shuffle,dwell_secs,created_at,updated_at FROM layout_sets WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout set: {error}"))?;
         let Some(row) = row else { return Ok(None); };
-        let entries = self.client.query("SELECT id,layout_id,order_index,interval_secs FROM layout_set_entries WHERE layout_set_id=$1 ORDER BY order_index LIMIT 4096", &[&id]).await.map_err(|error| format!("get layout set entries: {error}"))?;
+        let entries = self.db().await?.query("SELECT id,layout_id,order_index,interval_secs FROM layout_set_entries WHERE layout_set_id=$1 ORDER BY order_index LIMIT 4096", &[&id]).await.map_err(|error| format!("get layout set entries: {error}"))?;
         Ok(Some(LayoutSetWithItems { id: row.get(0), name: row.get(1), shuffle: row.get(2), dwell_secs: row.get::<_, i32>(3) as u32, items: entries.into_iter().map(|entry| LayoutSetEntry { id: entry.get(0), layout_set_id: id.to_string(), layout_id: entry.get(1), position: entry.get::<_, i32>(2) as u32, interval_secs: entry.get::<_, Option<i32>>(3).map(|value| value as u32), transition: None }).collect(), created_at: row.get(4), updated_at: row.get(5) }))
     }
 
     pub async fn create_layout_set(&self, set: &LayoutSetWithItems) -> Result<(), String> {
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -1975,7 +2016,7 @@ impl PostgresStore {
     }
 
     pub async fn update_layout_set(&self, set: &LayoutSetWithItems) -> Result<(), String> {
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -2018,7 +2059,7 @@ impl PostgresStore {
     }
 
     pub async fn delete_layout_set(&self, id: &str) -> Result<(), String> {
-        if self.client.execute("DELETE FROM layout_sets WHERE id=$1", &[&id]).await.map_err(|error| format!("delete layout set: {error}"))? == 0 { return Err("Layout set not found".into()); }
+        if self.db().await?.execute("DELETE FROM layout_sets WHERE id=$1", &[&id]).await.map_err(|error| format!("delete layout set: {error}"))? == 0 { return Err("Layout set not found".into()); }
         Ok(())
     }
 
@@ -2030,7 +2071,7 @@ impl PostgresStore {
             return Err("too many layout ids".to_string());
         }
         let rows = self
-            .client
+            .db().await?
             .query(
                 "SELECT ls.id,ls.name,ls.shuffle,ls.dwell_secs,ls.created_at,ls.updated_at,lse.layout_id,lse.order_index,lse.interval_secs FROM layout_sets ls JOIN layout_set_entries lse ON lse.layout_set_id=ls.id WHERE EXISTS (SELECT 1 FROM layout_set_entries assigned WHERE assigned.layout_set_id=ls.id AND assigned.layout_id=ANY($1::text[])) LIMIT 10000",
                 &[&layout_ids],
@@ -2074,7 +2115,7 @@ impl PostgresStore {
     }
 
     pub async fn add_layout_set_entry(&self, layout_set_id: &str, entry: &AddLayoutSetEntry) -> Result<(), String> {
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client.transaction().await.map_err(|error| format!("begin layout set entry add: {error}"))?;
         let id = Uuid::new_v4().to_string();
         let position = entry.position as i32;
@@ -2090,7 +2131,7 @@ impl PostgresStore {
     }
 
     pub async fn update_layout_set_entry(&self, entry_id: &str, update: &UpdateLayoutSetEntry) -> Result<(), String> {
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client.transaction().await.map_err(|error| format!("begin layout set entry update: {error}"))?;
         if let Some(position) = update.position {
             transaction.execute("UPDATE layout_set_entries SET order_index=$1 WHERE id=$2", &[&(position as i32), &entry_id]).await.map_err(|error| format!("update layout set entry position: {error}"))?;
@@ -2103,14 +2144,14 @@ impl PostgresStore {
     }
 
     pub async fn delete_layout_set_entry(&self, entry_id: &str) -> Result<(), String> {
-        self.client.execute("DELETE FROM layout_set_entries WHERE id=$1", &[&entry_id]).await.map(|_| ()).map_err(|error| format!("delete layout set entry: {error}"))
+        self.db().await?.execute("DELETE FROM layout_set_entries WHERE id=$1", &[&entry_id]).await.map(|_| ()).map_err(|error| format!("delete layout set entry: {error}"))
     }
 
     pub async fn replace_layout_set_entries(&self, layout_set_id: &str, entries: Vec<LayoutSetEntry>) -> Result<(), String> {
         if entries.len() > MAX_TABLE_ROWS as usize {
             return Err("too many layout set entries".to_string());
         }
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client.transaction().await.map_err(|error| format!("begin layout set entry replacement: {error}"))?;
         transaction.execute("DELETE FROM layout_set_entries WHERE layout_set_id=$1", &[&layout_set_id]).await.map_err(|error| format!("delete replaced layout set entries: {error}"))?;
         for item in &entries {
@@ -2128,8 +2169,8 @@ impl PostgresStore {
         let layout_id = format!("__postgres_set_layout_probe_{}", Uuid::new_v4());
         let layout_id_two = format!("__postgres_set_layout_probe_two_{}", Uuid::new_v4());
         let set_id = format!("__postgres_layout_set_probe_{}", Uuid::new_v4());
-        self.client.execute("INSERT INTO layouts (id,name,created_at,updated_at) VALUES ($1,$2,$3,$4)", &[&layout_id, &"Set item probe", &"2026-01-01T00:00:00Z", &"2026-01-01T00:00:00Z"]).await.map_err(|error| format!("create set probe layout: {error}"))?;
-        self.client.execute("INSERT INTO layouts (id,name,created_at,updated_at) VALUES ($1,$2,$3,$4)", &[&layout_id_two, &"Set item probe two", &"2026-01-01T00:00:00Z", &"2026-01-01T00:00:00Z"]).await.map_err(|error| format!("create second set probe layout: {error}"))?;
+        self.db().await?.execute("INSERT INTO layouts (id,name,created_at,updated_at) VALUES ($1,$2,$3,$4)", &[&layout_id, &"Set item probe", &"2026-01-01T00:00:00Z", &"2026-01-01T00:00:00Z"]).await.map_err(|error| format!("create set probe layout: {error}"))?;
+        self.db().await?.execute("INSERT INTO layouts (id,name,created_at,updated_at) VALUES ($1,$2,$3,$4)", &[&layout_id_two, &"Set item probe two", &"2026-01-01T00:00:00Z", &"2026-01-01T00:00:00Z"]).await.map_err(|error| format!("create second set probe layout: {error}"))?;
         let set = LayoutSetWithItems { id: set_id.clone(), name: "PostgreSQL layout set probe".into(), shuffle: true, dwell_secs: 45, items: vec![LayoutSetEntry { id: format!("{set_id}-entry"), layout_set_id: set_id.clone(), layout_id: layout_id.clone(), position: 0, interval_secs: Some(12), transition: None }], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into() };
         self.create_layout_set(&set).await?;
         let stored = self.get_layout_set(&set_id).await?.ok_or("layout set missing")?;
@@ -2147,13 +2188,13 @@ impl PostgresStore {
         let mut updated = stored; updated.name = "Updated set".into(); updated.items[0].interval_secs = Some(20); self.update_layout_set(&updated).await?;
         if self.get_layout_set(&set_id).await?.ok_or("updated set missing")?.name != "Updated set" { return Err("layout set update mismatch".into()); }
         self.delete_layout_set(&set_id).await?;
-        self.client.execute("DELETE FROM layouts WHERE id=$1", &[&layout_id]).await.map_err(|error| format!("clean set probe layout: {error}"))?;
-        self.client.execute("DELETE FROM layouts WHERE id=$1", &[&layout_id_two]).await.map_err(|error| format!("clean second set probe layout: {error}"))?;
+        self.db().await?.execute("DELETE FROM layouts WHERE id=$1", &[&layout_id]).await.map_err(|error| format!("clean set probe layout: {error}"))?;
+        self.db().await?.execute("DELETE FROM layouts WHERE id=$1", &[&layout_id_two]).await.map_err(|error| format!("clean second set probe layout: {error}"))?;
         if !self.list_layout_sets().await?.iter().all(|item| item.id != set_id) { return Err("layout set cleanup failed".into()); }
         Ok(())
     }
     async fn load_layout_widgets(&self, layout_id: &str) -> Result<Vec<crate::models::Widget>, String> {
-        let rows = self.client.query("SELECT id, widget_type, x, y, w, h, z, props FROM widgets WHERE layout_id=$1 ORDER BY z ASC, id ASC LIMIT 10000", &[&layout_id]).await.map_err(|error| format!("load layout widgets: {error}"))?;
+        let rows = self.db().await?.query("SELECT id, widget_type, x, y, w, h, z, props FROM widgets WHERE layout_id=$1 ORDER BY z ASC, id ASC LIMIT 10000", &[&layout_id]).await.map_err(|error| format!("load layout widgets: {error}"))?;
         Ok(rows.into_iter().map(|row| {
             let id: String = row.get(0);
             let wire: String = row.get(1);
@@ -2178,7 +2219,7 @@ impl PostgresStore {
     }
 
     pub async fn list_layouts(&self) -> Result<Vec<Layout>, String> {
-        let rows = self.client.query("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at FROM layouts ORDER BY updated_at DESC LIMIT 10000", &[]).await.map_err(|error| format!("list layouts: {error}"))?;
+        let rows = self.db().await?.query("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at FROM layouts ORDER BY updated_at DESC LIMIT 10000", &[]).await.map_err(|error| format!("list layouts: {error}"))?;
         let mut layouts = Vec::with_capacity(rows.len());
         for row in rows {
             let mut layout = Self::layout_from_row(&row)?;
@@ -2189,7 +2230,7 @@ impl PostgresStore {
     }
 
     pub async fn get_layout(&self, id: &str) -> Result<Option<Layout>, String> {
-        let row = self.client.query_opt("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at FROM layouts WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout: {error}"))?;
+        let row = self.db().await?.query_opt("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at FROM layouts WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout: {error}"))?;
         match row {
             Some(row) => { let mut layout = Self::layout_from_row(&row)?; layout.widgets = self.load_layout_widgets(&layout.id).await?; Ok(Some(layout)) }
             None => Ok(None),
@@ -2198,31 +2239,31 @@ impl PostgresStore {
 
     pub async fn save_layout(&self, layout: &Layout) -> Result<(), String> {
         let items = serde_json::to_string(&layout.items).map_err(|error| format!("encode layout items: {error}"))?;
-        self.client.execute("INSERT INTO layouts (id,name,interactive,page_type,timing_mode,duration,shuffle,canvas_orientation,folder_id,items,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, interactive=EXCLUDED.interactive, page_type=EXCLUDED.page_type, timing_mode=EXCLUDED.timing_mode, duration=EXCLUDED.duration, shuffle=EXCLUDED.shuffle, canvas_orientation=EXCLUDED.canvas_orientation, folder_id=EXCLUDED.folder_id, items=EXCLUDED.items, updated_at=EXCLUDED.updated_at", &[&layout.id, &layout.name, &layout.interactive, &layout.page_type, &layout.timing_mode, &layout.duration, &layout.shuffle, &layout.canvas_orientation, &layout.folder_id, &items, &layout.created_at, &layout.updated_at]).await.map_err(|error| format!("save layout: {error}"))?;
-        self.client.execute("DELETE FROM widgets WHERE layout_id=$1", &[&layout.id]).await.map_err(|error| format!("replace layout widgets: {error}"))?;
+        self.db().await?.execute("INSERT INTO layouts (id,name,interactive,page_type,timing_mode,duration,shuffle,canvas_orientation,folder_id,items,created_at,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, interactive=EXCLUDED.interactive, page_type=EXCLUDED.page_type, timing_mode=EXCLUDED.timing_mode, duration=EXCLUDED.duration, shuffle=EXCLUDED.shuffle, canvas_orientation=EXCLUDED.canvas_orientation, folder_id=EXCLUDED.folder_id, items=EXCLUDED.items, updated_at=EXCLUDED.updated_at", &[&layout.id, &layout.name, &layout.interactive, &layout.page_type, &layout.timing_mode, &layout.duration, &layout.shuffle, &layout.canvas_orientation, &layout.folder_id, &items, &layout.created_at, &layout.updated_at]).await.map_err(|error| format!("save layout: {error}"))?;
+        self.db().await?.execute("DELETE FROM widgets WHERE layout_id=$1", &[&layout.id]).await.map_err(|error| format!("replace layout widgets: {error}"))?;
         for widget in &layout.widgets {
             let widget_type = serde_json::to_value(&widget.widget_type).map_err(|error| format!("encode widget type: {error}"))?.as_str().unwrap_or("text").to_string();
             let props = widget.props.to_string();
             let x = widget.x as f64; let y = widget.y as f64; let w = widget.w as f64; let h = widget.h as f64;
-            self.client.execute("INSERT INTO widgets (id,layout_id,widget_type,x,y,w,h,z,props) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)", &[&widget.id, &layout.id, &widget_type, &x, &y, &w, &h, &widget.z, &props]).await.map_err(|error| format!("save layout widget: {error}"))?;
+            self.db().await?.execute("INSERT INTO widgets (id,layout_id,widget_type,x,y,w,h,z,props) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)", &[&widget.id, &layout.id, &widget_type, &x, &y, &w, &h, &widget.z, &props]).await.map_err(|error| format!("save layout widget: {error}"))?;
         }
         Ok(())
     }
 
     pub async fn publish_layout_revision(&self, layout: &Layout, published_by: Option<&str>) -> Result<LayoutRevision, String> {
-        let revision: i64 = self.client
+        let revision: i64 = self.db().await?
             .query_one("SELECT COALESCE(MAX(revision), 0) + 1 FROM layout_revisions WHERE layout_id=$1", &[&layout.id])
             .await
             .map_err(|error| format!("next layout revision: {error}"))?
             .get(0);
         let created_at = chrono::Utc::now().to_rfc3339();
         let snapshot = serde_json::to_string(layout).map_err(|error| format!("encode layout revision: {error}"))?;
-        self.client.execute("INSERT INTO layout_revisions (layout_id, revision, snapshot, created_at, published_by) VALUES ($1,$2,$3,$4,$5)", &[&layout.id, &revision, &snapshot, &created_at, &published_by]).await.map_err(|error| format!("publish layout revision: {error}"))?;
+        self.db().await?.execute("INSERT INTO layout_revisions (layout_id, revision, snapshot, created_at, published_by) VALUES ($1,$2,$3,$4,$5)", &[&layout.id, &revision, &snapshot, &created_at, &published_by]).await.map_err(|error| format!("publish layout revision: {error}"))?;
         Ok(LayoutRevision { layout_id: layout.id.clone(), revision, snapshot: layout.clone(), created_at, published_by: published_by.map(str::to_string) })
     }
 
     pub async fn list_layout_revisions(&self, layout_id: &str) -> Result<Vec<LayoutRevision>, String> {
-        let rows = self.client.query("SELECT revision, snapshot, created_at, published_by FROM layout_revisions WHERE layout_id=$1 ORDER BY revision DESC LIMIT 1000", &[&layout_id]).await.map_err(|error| format!("list layout revisions: {error}"))?;
+        let rows = self.db().await?.query("SELECT revision, snapshot, created_at, published_by FROM layout_revisions WHERE layout_id=$1 ORDER BY revision DESC LIMIT 1000", &[&layout_id]).await.map_err(|error| format!("list layout revisions: {error}"))?;
         rows.into_iter().map(|row| {
             let snapshot: String = row.get(1);
             Ok(LayoutRevision { layout_id: layout_id.to_string(), revision: row.get(0), snapshot: serde_json::from_str(&snapshot).map_err(|error| format!("decode layout revision: {error}"))?, created_at: row.get(2), published_by: row.get(3) })
@@ -2230,14 +2271,14 @@ impl PostgresStore {
     }
 
     pub async fn get_published_layout(&self, layout_id: &str) -> Result<Option<Layout>, String> {
-        let row = self.client.query_opt("SELECT snapshot FROM layout_revisions WHERE layout_id=$1 ORDER BY revision DESC LIMIT 1", &[&layout_id]).await.map_err(|error| format!("get published layout: {error}"))?;
+        let row = self.db().await?.query_opt("SELECT snapshot FROM layout_revisions WHERE layout_id=$1 ORDER BY revision DESC LIMIT 1", &[&layout_id]).await.map_err(|error| format!("get published layout: {error}"))?;
         row.map(|row| serde_json::from_str(row.get::<_, &str>(0)).map_err(|error| format!("decode published layout: {error}"))).transpose()
     }
 
     pub async fn delete_layout(&self, id: &str) -> Result<(), String> {
-        self.client.execute("UPDATE client_displays SET assigned_layout_id=NULL WHERE assigned_layout_id=$1", &[&id]).await.map_err(|error| format!("clear display layout: {error}"))?;
-        self.client.execute("UPDATE clients SET active_layout_id=NULL, assigned_layout_id=NULL WHERE active_layout_id=$1 OR assigned_layout_id=$1", &[&id]).await.map_err(|error| format!("clear client layout: {error}"))?;
-        if self.client.execute("DELETE FROM layouts WHERE id=$1", &[&id]).await.map_err(|error| format!("delete layout: {error}"))? == 0 { return Err("Layout not found".into()); }
+        self.db().await?.execute("UPDATE client_displays SET assigned_layout_id=NULL WHERE assigned_layout_id=$1", &[&id]).await.map_err(|error| format!("clear display layout: {error}"))?;
+        self.db().await?.execute("UPDATE clients SET active_layout_id=NULL, assigned_layout_id=NULL WHERE active_layout_id=$1 OR assigned_layout_id=$1", &[&id]).await.map_err(|error| format!("clear client layout: {error}"))?;
+        if self.db().await?.execute("DELETE FROM layouts WHERE id=$1", &[&id]).await.map_err(|error| format!("delete layout: {error}"))? == 0 { return Err("Layout not found".into()); }
         Ok(())
     }
 
@@ -2253,7 +2294,7 @@ impl PostgresStore {
         Ok(())
     }
     pub async fn list_layout_folders(&self) -> Result<Vec<LayoutFolder>, String> {
-        self.client
+        self.db().await?
             .query("SELECT id, name, parent_id, created_at, updated_at FROM layout_folders ORDER BY COALESCE(parent_id, ''), name ASC LIMIT 10000", &[])
             .await
             .map(|rows| rows.into_iter().map(|row| LayoutFolder { id: row.get(0), name: row.get(1), parent_id: row.get(2), created_at: row.get(3), updated_at: row.get(4) }).collect())
@@ -2261,7 +2302,7 @@ impl PostgresStore {
     }
 
     pub async fn get_layout_folder(&self, id: &str) -> Result<Option<LayoutFolder>, String> {
-        self.client
+        self.db().await?
             .query_opt("SELECT id, name, parent_id, created_at, updated_at FROM layout_folders WHERE id=$1", &[&id])
             .await
             .map(|row| row.map(|row| LayoutFolder { id: row.get(0), name: row.get(1), parent_id: row.get(2), created_at: row.get(3), updated_at: row.get(4) }))
@@ -2274,11 +2315,11 @@ impl PostgresStore {
             return Err("Folder name must be between 1 and 120 characters".into());
         }
         if let Some(parent_id) = folder.parent_id.as_deref() {
-            if parent_id == folder.id || !self.client.query_one("SELECT EXISTS(SELECT 1 FROM layout_folders WHERE id=$1)", &[&parent_id]).await.map_err(|error| format!("validate parent folder: {error}"))?.get::<_, bool>(0) {
+            if parent_id == folder.id || !self.db().await?.query_one("SELECT EXISTS(SELECT 1 FROM layout_folders WHERE id=$1)", &[&parent_id]).await.map_err(|error| format!("validate parent folder: {error}"))?.get::<_, bool>(0) {
                 return Err("Invalid parent folder".into());
             }
         }
-        self.client
+        self.db().await?
             .execute("INSERT INTO layout_folders (id,name,parent_id,created_at,updated_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, parent_id=EXCLUDED.parent_id, updated_at=EXCLUDED.updated_at", &[&folder.id, &name, &folder.parent_id, &folder.created_at, &folder.updated_at])
             .await
             .map(|_| ())
@@ -2286,11 +2327,11 @@ impl PostgresStore {
     }
 
     pub async fn delete_layout_folder(&self, id: &str) -> Result<(), String> {
-        let counts = self.client.query_one("SELECT (SELECT count(*) FROM layouts WHERE folder_id=$1), (SELECT count(*) FROM layout_folders WHERE parent_id=$1)", &[&id]).await.map_err(|error| format!("check layout folder: {error}"))?;
+        let counts = self.db().await?.query_one("SELECT (SELECT count(*) FROM layouts WHERE folder_id=$1), (SELECT count(*) FROM layout_folders WHERE parent_id=$1)", &[&id]).await.map_err(|error| format!("check layout folder: {error}"))?;
         if counts.get::<_, i64>(0) > 0 || counts.get::<_, i64>(1) > 0 {
             return Err("Folder must be empty before it can be deleted".into());
         }
-        if self.client.execute("DELETE FROM layout_folders WHERE id=$1", &[&id]).await.map_err(|error| format!("delete layout folder: {error}"))? == 0 {
+        if self.db().await?.execute("DELETE FROM layout_folders WHERE id=$1", &[&id]).await.map_err(|error| format!("delete layout folder: {error}"))? == 0 {
             return Err("Folder not found".into());
         }
         Ok(())
@@ -2298,11 +2339,11 @@ impl PostgresStore {
 
     pub async fn move_layout_to_folder(&self, layout_id: &str, folder_id: Option<&str>) -> Result<(), String> {
         if let Some(folder_id) = folder_id {
-            if !self.client.query_one("SELECT EXISTS(SELECT 1 FROM layout_folders WHERE id=$1)", &[&folder_id]).await.map_err(|error| format!("validate layout folder: {error}"))?.get::<_, bool>(0) {
+            if !self.db().await?.query_one("SELECT EXISTS(SELECT 1 FROM layout_folders WHERE id=$1)", &[&folder_id]).await.map_err(|error| format!("validate layout folder: {error}"))?.get::<_, bool>(0) {
                 return Err("Folder not found".into());
             }
         }
-        if self.client.execute("UPDATE layouts SET folder_id=$2, updated_at=$3 WHERE id=$1", &[&layout_id, &folder_id, &chrono::Utc::now().to_rfc3339()]).await.map_err(|error| format!("move layout to folder: {error}"))? == 0 {
+        if self.db().await?.execute("UPDATE layouts SET folder_id=$2, updated_at=$3 WHERE id=$1", &[&layout_id, &folder_id, &chrono::Utc::now().to_rfc3339()]).await.map_err(|error| format!("move layout to folder: {error}"))? == 0 {
             return Err("Layout not found".into());
         }
         Ok(())
@@ -2332,7 +2373,7 @@ impl PostgresStore {
         last_modified: Option<&str>,
     ) -> Result<(), String> {
         let now = chrono::Utc::now().to_rfc3339();
-        self.client
+        self.db().await?
             .execute(
                 "INSERT INTO news_feeds (url, title, headlines_json, last_fetched_at, last_error, etag, last_modified) VALUES ($1,$2,$3,$4,NULL,$5,$6) ON CONFLICT (url) DO UPDATE SET title=EXCLUDED.title, headlines_json=EXCLUDED.headlines_json, last_fetched_at=EXCLUDED.last_fetched_at, last_error=NULL, etag=EXCLUDED.etag, last_modified=EXCLUDED.last_modified",
                 &[&url, &title, &headlines_json, &now, &etag, &last_modified],
@@ -2344,7 +2385,7 @@ impl PostgresStore {
 
     pub async fn record_news_feed_error(&self, url: &str, error: &str) -> Result<(), String> {
         let now = chrono::Utc::now().to_rfc3339();
-        self.client
+        self.db().await?
             .execute(
                 "INSERT INTO news_feeds (url, last_fetched_at, last_error) VALUES ($1,$2,$3) ON CONFLICT (url) DO UPDATE SET last_fetched_at=EXCLUDED.last_fetched_at, last_error=EXCLUDED.last_error",
                 &[&url, &now, &error],
@@ -2355,7 +2396,7 @@ impl PostgresStore {
     }
 
     pub async fn get_news_feed(&self, url: &str) -> Result<Option<NewsFeed>, String> {
-        self.client
+        self.db().await?
             .query_opt("SELECT url, title, headlines_json, last_fetched_at, last_error, etag, last_modified FROM news_feeds WHERE url=$1", &[&url])
             .await
             .map(|row| row.map(|row| NewsFeed { url: row.get(0), title: row.get(1), headlines_json: row.get(2), last_fetched_at: row.get(3), last_error: row.get(4), etag: row.get(5), last_modified: row.get(6) }))
@@ -2363,11 +2404,11 @@ impl PostgresStore {
     }
 
     pub async fn ensure_news_feed_registered(&self, url: &str) -> Result<Option<NewsFeed>, String> {
-        self.client.execute("INSERT INTO news_feeds (url,last_fetched_at) VALUES ($1,'') ON CONFLICT (url) DO NOTHING", &[&url]).await.map_err(|error| format!("ensure news feed registered: {error}"))?;
+        self.db().await?.execute("INSERT INTO news_feeds (url,last_fetched_at) VALUES ($1,'') ON CONFLICT (url) DO NOTHING", &[&url]).await.map_err(|error| format!("ensure news feed registered: {error}"))?;
         self.get_news_feed(url).await
     }
     pub async fn list_news_feeds(&self) -> Result<Vec<NewsFeed>, String> {
-        self.client
+        self.db().await?
             .query("SELECT url, title, headlines_json, last_fetched_at, last_error, etag, last_modified FROM news_feeds ORDER BY url ASC LIMIT 4096", &[])
             .await
             .map(|rows| rows.into_iter().map(|row| NewsFeed { url: row.get(0), title: row.get(1), headlines_json: row.get(2), last_fetched_at: row.get(3), last_error: row.get(4), etag: row.get(5), last_modified: row.get(6) }).collect())
@@ -2375,7 +2416,7 @@ impl PostgresStore {
     }
 
     pub async fn mark_news_feed_fetched(&self, url: &str, fetched_at: &str) -> Result<(), String> {
-        self.client
+        self.db().await?
             .execute("UPDATE news_feeds SET last_fetched_at=$1, last_error=NULL WHERE url=$2", &[&fetched_at, &url])
             .await
             .map(|_| ())
@@ -2384,7 +2425,7 @@ impl PostgresStore {
 
     pub async fn get_news_feeds_needing_refresh(&self, max_age_secs: i64) -> Result<Vec<NewsFeed>, String> {
         let max_age_secs = max_age_secs as f64;
-        self.client
+        self.db().await?
             .query(
                 "SELECT url, title, headlines_json, last_fetched_at, last_error, etag, last_modified FROM news_feeds WHERE last_fetched_at='' OR last_fetched_at::timestamptz < now() - ($1::double precision * interval '1 second') ORDER BY url ASC LIMIT 4096",
                 &[&max_age_secs],
@@ -2410,7 +2451,7 @@ impl PostgresStore {
         if !self.get_news_feeds_needing_refresh(3600).await?.iter().all(|feed| feed.url != url) {
             return Err("fresh news feed was incorrectly marked for refresh".into());
         }
-        if self.client.execute("DELETE FROM news_feeds WHERE url=$1", &[&url]).await.map_err(|error| format!("clean news feed probe: {error}"))? != 1 {
+        if self.db().await?.execute("DELETE FROM news_feeds WHERE url=$1", &[&url]).await.map_err(|error| format!("clean news feed probe: {error}"))? != 1 {
             return Err("news feed cleanup affected the wrong number of rows".into());
         }
         Ok(())
@@ -2426,7 +2467,7 @@ impl PostgresStore {
         )>,
         String,
     > {
-        self.client
+        self.db().await?
             .query(
                 "SELECT id, name, address, role, version, uptime_seconds, cpu_usage, memory_used, memory_total, disk_used, disk_total, active_layout_id, assigned_layout_id, last_seen, enrolled, last_command_result, last_command_at, max_displays, installer_detected_max_displays, touch_binding, theme, is_virtual FROM clients ORDER BY last_seen DESC LIMIT 10000",
                 &[],
@@ -2482,7 +2523,7 @@ impl PostgresStore {
         if row.1 != client.name || row.2 != client.address || row.4.as_deref() != Some("probe") || row.5 != Some(7) || row.6 != Some(3.5) || row.11.as_deref() != Some("active-layout") || row.12.as_deref() != Some("assigned-layout") || row.14 != 0 || row.17 != Some(2) || row.18 != Some(2) || row.21 != 0 {
             return Err("registered client list round-trip mismatch".into());
         }
-        let deleted = self.client.execute("DELETE FROM clients WHERE id=$1", &[&id]).await
+        let deleted = self.db().await?.execute("DELETE FROM clients WHERE id=$1", &[&id]).await
             .map_err(|error| format!("clean registered clients probe: {error}"))?;
         if deleted != 1 {
             return Err(format!("expected one deleted registered clients probe row, got {deleted}"));
@@ -2496,7 +2537,7 @@ impl PostgresStore {
         display_index: i64,
     ) -> Result<Option<(Option<String>, Option<String>, Option<i64>, Option<i64>, Option<f64>, bool, String, String)>, String> {
         let display_index = display_index as i32;
-        Ok(self.client
+        Ok(self.db().await?
             .query_opt(
                 "SELECT connector, label, width, height, refresh_rate, enabled, orientation, control_method FROM client_displays WHERE client_id=$1 AND display_index=$2",
                 &[&client_id, &display_index],
@@ -2524,7 +2565,7 @@ impl PostgresStore {
         method: &str,
     ) -> Result<usize, String> {
         let display_index = display_index as i32;
-        self.client
+        self.db().await?
             .execute(
                 "UPDATE client_displays SET control_method=$1 WHERE client_id=$2 AND display_index=$3",
                 &[&method, &client_id, &display_index],
@@ -2541,7 +2582,7 @@ impl PostgresStore {
         orientation: &str,
     ) -> Result<usize, String> {
         let display_index = display_index as i32;
-        self.client
+        self.db().await?
             .execute(
                 "UPDATE client_displays SET orientation=$1 WHERE client_id=$2 AND display_index=$3",
                 &[&orientation, &client_id, &display_index],
@@ -2557,7 +2598,7 @@ impl PostgresStore {
         display_index: i64,
     ) -> Result<(Option<String>, String), String> {
         let display_index = display_index as i32;
-        self.client
+        self.db().await?
             .query_opt(
                 "SELECT assigned_layout_id, last_seen FROM client_displays WHERE client_id=$1 AND display_index=$2",
                 &[&client_id, &display_index],
@@ -2594,7 +2635,7 @@ impl PostgresStore {
         if last_seen != "1970-01-01T00:00:00Z" {
             return Err("display last-seen round-trip mismatch".into());
         }
-        let deleted = self.client.execute("DELETE FROM clients WHERE id=$1", &[&id]).await
+        let deleted = self.db().await?.execute("DELETE FROM clients WHERE id=$1", &[&id]).await
             .map_err(|error| format!("clean display control probe: {error}"))?;
         if deleted != 1 {
             return Err(format!("expected one deleted display control probe row, got {deleted}"));
@@ -2604,7 +2645,7 @@ impl PostgresStore {
 
 
     pub async fn delete_client_history(&self, client_id: &str) -> Result<usize, String> {
-        self.client
+        self.db().await?
             .execute("DELETE FROM client_heartbeats WHERE client_id=$1", &[&client_id])
             .await
             .map(|rows| rows as usize)
@@ -2613,7 +2654,7 @@ impl PostgresStore {
 
     pub async fn count_stale_clients(&self, threshold_secs: i64) -> Result<i64, String> {
         let threshold_secs = threshold_secs.max(0) as f64;
-        self.client
+        self.db().await?
             .query_one(
                 "SELECT count(*) FROM clients WHERE is_virtual=false AND NULLIF(last_seen,'') IS NOT NULL AND NULLIF(last_seen,'')::timestamptz < now() - ($1::double precision * interval '1 second')",
                 &[&threshold_secs],
@@ -2633,7 +2674,7 @@ impl PostgresStore {
             (&fresh_id, "Fresh probe", fresh_time, false),
             (&virtual_id, "Virtual stale probe", "2020-01-01T00:00:00Z".to_string(), true),
         ] {
-            self.client
+            self.db().await?
                 .execute(
                     "INSERT INTO clients (id,name,address,role,last_seen,is_virtual) VALUES ($1,$2,$3,$4,$5,$6)",
                     &[id, &name, &"127.0.0.1", &"player", &last_seen, &is_virtual],
@@ -2644,7 +2685,7 @@ impl PostgresStore {
         if self.count_stale_clients(300).await? != 1 {
             return Err("stale-client count mismatch".into());
         }
-        let deleted = self.client
+        let deleted = self.db().await?
             .execute("DELETE FROM clients WHERE id IN ($1,$2,$3)", &[&stale_id, &fresh_id, &virtual_id])
             .await
             .map_err(|error| format!("clean stale-client probe: {error}"))?;
@@ -2660,7 +2701,7 @@ impl PostgresStore {
         limit: i64,
     ) -> Result<Vec<(String, Option<f64>, Option<f64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>, Option<i64>)>, String> {
         let limit = limit.clamp(0, 1_000);
-        self.client
+        self.db().await?
             .query(
                 "SELECT recorded_at, cpu_usage, cpu_temp, memory_used, memory_total, disk_used, disk_total, uptime_seconds FROM client_heartbeats WHERE client_id=$1 ORDER BY recorded_at DESC LIMIT $2",
                 &[&client_id, &limit],
@@ -2679,7 +2720,7 @@ impl PostgresStore {
     }
 
     pub async fn delete_client(&self, client_id: &str) -> Result<bool, String> {
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -2712,7 +2753,7 @@ impl PostgresStore {
     }
 
     pub async fn delete_virtual_client(&self, client_id: &str) -> Result<bool, String> {
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -2788,7 +2829,7 @@ impl PostgresStore {
         client_id: &str,
     ) -> Result<(bool, Option<String>, Vec<ClientDisplayRecord>), String> {
         let client_row = self
-            .client
+            .db().await?
             .query_opt("SELECT is_virtual, assigned_layout_id FROM clients WHERE id=$1", &[&client_id])
             .await
             .map_err(|error| format!("read client display owner: {error}"))?;
@@ -2796,7 +2837,7 @@ impl PostgresStore {
             .map(|row| (row.get::<_, bool>(0), row.get::<_, Option<String>>(1)))
             .unwrap_or((false, None));
         let rows = self
-            .client
+            .db().await?
             .query(
                 "SELECT client_id, display_index, connector, label, width, height, refresh_rate, enabled, assigned_layout_id, active_layout_id, last_seen, last_error, orientation, control_method, display_key, gpu, gpu_driver, drm_device FROM client_displays WHERE client_id=$1 ORDER BY display_index ASC LIMIT 4096",
                 &[&client_id],
@@ -2833,7 +2874,7 @@ impl PostgresStore {
         &self,
         client_id: &str,
     ) -> Result<Vec<String>, String> {
-        self.client
+        self.db().await?
             .query(
                 "SELECT display_key FROM client_display_blacklist WHERE client_id=$1 ORDER BY display_key LIMIT 256",
                 &[&client_id],
@@ -2848,7 +2889,7 @@ impl PostgresStore {
         client_id: &str,
         keys: &[String],
     ) -> Result<bool, String> {
-        let mut connection = connect_url(&self.url).await?;
+        let mut connection = self.db().await?;
         let transaction = connection
             .transaction()
             .await
@@ -2889,7 +2930,7 @@ impl PostgresStore {
         client_id: &str,
     ) -> Result<Option<(bool, Vec<ClientAdminUser>)>, String> {
         let Some(row) = self
-            .client
+            .db().await?
             .query_opt("SELECT enrolled FROM clients WHERE id=$1", &[&client_id])
             .await
             .map_err(|error| format!("read client enrollment: {error}"))?
@@ -2898,7 +2939,7 @@ impl PostgresStore {
         };
         let enrolled: bool = row.get(0);
         let rows = self
-            .client
+            .db().await?
             .query(
                 "SELECT username, display_name, role FROM users WHERE active=true AND role IN ('admin','layout-manager') ORDER BY role ASC, username ASC LIMIT 10000",
                 &[],
@@ -2929,7 +2970,7 @@ impl PostgresStore {
             client_auth_token_hash: None,
         };
         self.register_client(&client, &[]).await?;
-        self.client
+        self.db().await?
             .execute(
                 "INSERT INTO users (id, username, display_name, role, password_hash, active, created_at, updated_at) VALUES ($1,$2,$3,$4,$5,true,$6,$6)",
                 &[&user_id, &username, &"Probe Admin", &"admin", &"probe-hash", &"2026-01-01T00:00:00Z"],
@@ -2946,9 +2987,9 @@ impl PostgresStore {
         if self.list_client_admin_users("missing-admin-client").await?.is_some() {
             return Err("missing admin client returned a listing".into());
         }
-        let deleted_user = self.client.execute("DELETE FROM users WHERE id=$1", &[&user_id]).await
+        let deleted_user = self.db().await?.execute("DELETE FROM users WHERE id=$1", &[&user_id]).await
             .map_err(|error| format!("clean admin user probe: {error}"))?;
-        let deleted_client = self.client.execute("DELETE FROM clients WHERE id=$1", &[&client_id]).await
+        let deleted_client = self.db().await?.execute("DELETE FROM clients WHERE id=$1", &[&client_id]).await
             .map_err(|error| format!("clean admin client probe: {error}"))?;
         if deleted_user != 1 || deleted_client != 1 {
             return Err(format!("admin probe cleanup mismatch: users={deleted_user} clients={deleted_client}"));
@@ -2979,7 +3020,7 @@ impl PostgresStore {
         if unknown.2.len() != 0 || unknown.0 {
             return Err("missing client display listing mismatch".into());
         }
-        let deleted = self.client.execute("DELETE FROM clients WHERE id=$1", &[&id]).await
+        let deleted = self.db().await?.execute("DELETE FROM clients WHERE id=$1", &[&id]).await
             .map_err(|error| format!("clean display listing probe: {error}"))?;
         if deleted != 1 {
             return Err(format!("expected one deleted display listing probe row, got {deleted}"));
@@ -2992,7 +3033,7 @@ impl PostgresStore {
         client: &ClientRegistration,
         displays: &[ClientDisplayRegistration],
     ) -> Result<(), String> {
-        let mut transaction_client = connect_url(&self.url).await?;
+        let mut transaction_client = self.db().await?;
         let transaction = transaction_client
             .transaction()
             .await
@@ -3152,7 +3193,7 @@ impl PostgresStore {
         };
         self.register_client(&client, &[display]).await?;
         let row = self
-            .client
+            .db().await?
             .query_one(
                 "SELECT c.name, c.enrolled, c.max_displays, (SELECT count(*) FROM client_heartbeats WHERE client_id=c.id), (SELECT count(*) FROM client_displays WHERE client_id=c.id) FROM clients c WHERE c.id=$1",
                 &[&id],
@@ -3168,7 +3209,7 @@ impl PostgresStore {
             return Err("client registration round-trip mismatch".into());
         }
         let deleted = self
-            .client
+            .db().await?
             .execute("DELETE FROM clients WHERE id=$1", &[&id])
             .await
             .map_err(|error| format!("clean client registration probe: {error}"))?;

@@ -1095,7 +1095,7 @@ mod tests {
     async fn scheduler_power_action_records_both_audit_events() {
         let db = fresh_db().await;
         insert_layout(&db, "layout-A").await;
-        db.client_for_tests()
+        db.client_for_tests().await
             .batch_execute(
                 "INSERT INTO clients (id, name, address, last_seen) VALUES ('power-client', 'Power client', '127.0.0.1', '2026-09-14T00:00:00Z')",
             )
@@ -1120,7 +1120,7 @@ mod tests {
     async fn scheduler_refuses_invalid_display_settings_rows() {
         let db = fresh_db().await;
         insert_layout(&db, "layout-A").await;
-        db.client_for_tests()
+        db.client_for_tests().await
             .batch_execute(
                 "INSERT INTO clients (id, name, address, last_seen) VALUES ('ddc-client', 'DDC client', '127.0.0.1', '2026-09-14T00:00:00Z')",
             )
@@ -1137,7 +1137,7 @@ mod tests {
         assert_eq!(runs.len(), 1, "{runs:?}");
         assert!(!runs[0].success);
         let queued: i64 = db
-            .client_for_tests()
+            .client_for_tests().await
             .query_one("SELECT count(*) FROM client_commands WHERE client_id='ddc-client'", &[])
             .await
             .expect("count")
