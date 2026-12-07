@@ -13,8 +13,9 @@ assert.match(appSource, /addon-rollback/);
 assert.match(appSource, /API\.rollbackAddonPackage\(btn\.dataset\.id\)/);
 assert.match(appSource, /Client execution remains disabled/);
 assert.match(apiSource, /async rollbackAddonPackage\(id\)/);
-assert.match(indexSource, /\/js\/api\.js\?v=20261020-addon-execution-approval-v1/);
-assert.match(indexSource, /\/js\/app\.js\?v=20261020-addon-execution-approval-v1/);
+// The dashboard must load versioned (cache-busted) scripts; the exact marker changes with every release.
+assert.match(indexSource, /\/js\/api\.js\?v=[\w.-]+"/);
+assert.match(indexSource, /\/js\/app\.js\?v=[\w.-]+"/);
 assert.match(appSource, /loadAddonExecutionApprovals/);
 assert.match(apiSource, /listAddonExecutionApprovals/);
 assert.match(apiSource, /approveAddonExecutionTarget/);
