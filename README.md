@@ -11,14 +11,21 @@ updates.
 
 ## Current status
 
-- **Latest stable release:** [`v0.1.13`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.13)
-  (supersedes `v0.1.8`; see [0.1.13](#0113) below). Notes: [`docs/release-notes/2026-12-06-0.1.13.md`](docs/release-notes/2026-12-06-0.1.13.md).
+- **Latest stable release:** [`v0.1.14`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.14)
+  (supersedes `v0.1.13`; see [0.1.14](#0114) below). Notes: [`docs/release-notes/2026-12-07-0.1.14.md`](docs/release-notes/2026-12-07-0.1.14.md).
 - **Nightly:** [`nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly),
   rebuilt from `main`; untested, not for production
 - **Validated server platform:** Debian 13 amd64. Ubuntu Server amd64 with `apt`
   and `systemd` is expected to work; validate it before production use.
 - **Appliance ISO:** not working yet (amd64/UEFI work in progress; not shipped in
   releases)
+
+## 0.1.14
+
+`v0.1.14` adds the e-signature forms add-on (installed disabled) and layout destinations, makes PostgreSQL the only
+database, and ships the security and reliability hardening from the server audit (notes:
+[`docs/release-notes/2026-12-07-0.1.14.md`](docs/release-notes/2026-12-07-0.1.14.md)). Read "Before you update a
+server" in the notes first.
 
 ## 0.1.13
 
@@ -455,6 +462,6 @@ media through a separate backed-up migration procedure.
 
 ## Project status
 
-`main` carries `v0.1.13`. The latest stable server release is `v0.1.13`. Debian 13 amd64 is the validated platform;
+`main` carries `v0.1.14`. The latest stable server release is `v0.1.14`. Debian 13 amd64 is the validated platform;
 Ubuntu Server amd64 and the appliance ISO need independent validation before production rollout. Security reports:
 see [`SECURITY.md`](SECURITY.md).

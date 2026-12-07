@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-## [v0.1.14-rc.1] — 2026-12-07
+## [v0.1.14] — 2026-12-07
 
-Release candidate (prerelease). Merges the e-sign forms add-on with its destinations work, the SQLite removal and the audit hardening on top of 0.1.13. Notes: [`docs/release-notes/2026-12-07-0.1.14-rc.1.md`](docs/release-notes/2026-12-07-0.1.14-rc.1.md).
+Stable release. Ships the code tested as `v0.1.14-rc.1` (plus CI fixes). Merges the e-sign forms add-on with its destinations work, the SQLite removal and the audit hardening on top of 0.1.13. Notes: [`docs/release-notes/2026-12-07-0.1.14.md`](docs/release-notes/2026-12-07-0.1.14.md).
 
 ### Added
 
@@ -40,6 +40,7 @@ Release candidate (prerelease). Merges the e-sign forms add-on with its destinat
 ### CI
 
 - New `ci.yml`: Rust tests on a throwaway PostgreSQL, add-on host tests, clippy, `cargo audit`, pytest and the JS integration tests. Nightly and release builds use `--locked` and run only after CI passes. Nightly bundles are signed with `SCREENTRA_CAST_NIGHTLY_UPDATE_SIGNING_KEY`; see `docs/runbooks/ci-and-signing-keys.md`.
+- The add-on host tests run with unprivileged user namespaces enabled on the runner and retry once; failures show up in the run annotations.
 - The JS suite is green: stale tests fixed, `update-audit-lifecycle` (removed update-bundle APIs) deleted.
 
 ### Removed
@@ -64,6 +65,7 @@ This release includes the 0.1.12 add-on work (weather, traffic and camera as fir
 
 ## Earlier releases
 
+- [v0.1.14-rc.1](docs/release-notes/2026-12-07-0.1.14-rc.1.md) — Release candidate for 0.1.14.
 - [v0.1.13-rc.4](docs/release-notes/2026-12-06-0.1.13-rc.4.md) — Revert finds the retained previous version; process uptime.
 - [v0.1.13-rc.3](docs/release-notes/2026-12-06-0.1.13-rc.3.md) — In-app update restarts by itself; full-SemVer checks.
 - [v0.1.13-rc.2](docs/release-notes/2026-12-06-0.1.13-rc.2.md) — Layout editor, data tables, offline forms, kiosk fixes.
