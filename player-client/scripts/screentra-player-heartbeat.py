@@ -1485,6 +1485,16 @@ def main():
                     _atomic_write_text_if_changed(theme_path, json.dumps(cached, indent=2))
             except Exception:
                 pass
+        except urllib.error.HTTPError as e:
+            status, body = 0, ''
+            if e.code in (401, 409):
+                # The client token never expires; the server only rejects it when it holds a different token for
+                # this client ID (the player was reinstalled on the same machine) or the entry predates tokens.
+                print(f'heartbeat rejected by the server ({e.code}): the server holds a different credential for '
+                      f'client {data.get("client_id")!s}; delete this player on the server\'s Clients page so it '
+                      'can register again', flush=True)
+            else:
+                print(f'heartbeat post failed: {e}', flush=True)
         except Exception as e:
             # A temporary server outage must not kill the heartbeat service.
             status, body = 0, ''

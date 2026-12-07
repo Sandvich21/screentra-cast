@@ -32,6 +32,64 @@ function ripleyClockFormat(p) {
   if (raw === '12h') return secs ? 'hh:mm:ss A' : 'hh:mm A';
   return secs ? 'HH:mm:ss' : 'HH:mm';
 }
+// BEGIN PLAYER CAPABILITY RENEWAL
+// The capability is short-lived (1 hour). Renew it a few minutes before it expires, at a moment when nobody is using
+// the screen, by returning to the local renderer for a fresh exchange. Someone filling in a form is not interrupted:
+// the redirect after an expired-capability 401 waits while the screen is in use (up to a bounded grace period), and a
+// form submitted with an expired capability is handed to the local renderer spool, which sends it with a fresh one.
+const PLAYER_CAPABILITY_RENEW_BEFORE_SECS = 300;
+const PLAYER_IDLE_BEFORE_RENEW_MS = 30000;
+const PLAYER_ACTIVE_EXPIRY_GRACE_MS = 300000;
+const PLAYER_CAPABILITY_REFRESH_KEY = 'screentra-capability-refresh-at';
+var playerLastInputAt = 0;
+var playerExpiryDeferredSince = 0;
+function playerCapabilityLifetimeSecs(token) {
+  // `<payload>.<sig>`, payload is URL-safe base64 JSON with exp and iat (server clock). Only the lifetime is used, so
+  // a skewed player clock does not matter.
+  try {
+    var body = String(token || '').split('.')[0];
+    if (!body) return 0;
+    var b64 = body.replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    var payload = JSON.parse(atob(b64));
+    var lifetime = Number(payload && payload.exp) - Number(payload && payload.iat);
+    return Number.isFinite(lifetime) && lifetime > 0 ? lifetime : 0;
+  } catch (_) { return 0; }
+}
+function playerCapabilityRenewAt(token, loadedAt) {
+  var lifetime = playerCapabilityLifetimeSecs(token);
+  if (!lifetime) return 0;
+  return loadedAt + Math.max(60, lifetime - PLAYER_CAPABILITY_RENEW_BEFORE_SECS) * 1000;
+}
+const PLAYER_CAPABILITY_RENEW_AT = PLAYER_CAPABILITY && PLAYER_RENDERER_URL ? playerCapabilityRenewAt(PLAYER_CAPABILITY, Date.now()) : 0;
+function playerNoteInput() { playerLastInputAt = Date.now(); }
+function playerScreenInUse(now) { return playerLastInputAt > 0 && now - playerLastInputAt < PLAYER_IDLE_BEFORE_RENEW_MS; }
+function playerCapabilityRenewalDue(now) {
+  return !!(PLAYER_CAPABILITY_RENEW_AT && now >= PLAYER_CAPABILITY_RENEW_AT && !playerScreenInUse(now));
+}
+function playerDeferExpiredRedirect(now) {
+  if (!playerScreenInUse(now)) { playerExpiryDeferredSince = 0; return false; }
+  if (!playerExpiryDeferredSince) playerExpiryDeferredSince = now;
+  return now - playerExpiryDeferredSince < PLAYER_ACTIVE_EXPIRY_GRACE_MS;
+}
+function playerReturnToRendererForCapability(now) {
+  if (!PLAYER_RENDERER_URL) return false;
+  try {
+    var previous = Number(window.sessionStorage.getItem(PLAYER_CAPABILITY_REFRESH_KEY) || '0');
+    // Throttle refreshes briefly so a transient exchange failure cannot create a redirect loop, while still
+    // allowing a second refresh if the first one did not work.
+    if (Number.isFinite(previous) && now - previous < 10000) return false;
+    window.sessionStorage.setItem(PLAYER_CAPABILITY_REFRESH_KEY, String(now));
+    window.location.replace(PLAYER_RENDERER_URL);
+    return true;
+  } catch (_) { return false; }
+}
+if (PLAYER_CAPABILITY_RENEW_AT && typeof document !== 'undefined' && document.addEventListener) {
+  ['pointerdown', 'keydown', 'touchstart', 'input'].forEach(function(type) {
+    document.addEventListener(type, playerNoteInput, { capture: true, passive: true });
+  });
+}
+// END PLAYER CAPABILITY RENEWAL
 function playerFetch(url, options) {
   options = options || {};
   const headers = new Headers(options.headers || {});
@@ -43,19 +101,11 @@ function playerFetch(url, options) {
     // of falling back to the misleading "No layout assigned" screen.
     const path = String(url).split('?', 1)[0];
     if (response.status === 401 && PLAYER_RENDERER_URL && /\/api\/clients\/[^/]+\/displays$/.test(path)) {
-      try {
-        const now = Date.now();
-        const previous = Number(window.sessionStorage.getItem('screentra-capability-refresh-at') || '0');
-        // A capability expires after a fixed TTL. Throttle refreshes briefly so
-        // a transient exchange failure cannot create a redirect loop, while
-        // still allowing a second refresh if the first one did not work.
-        if (!Number.isFinite(previous) || now - previous >= 10000) {
-          window.sessionStorage.setItem('screentra-capability-refresh-at', String(now));
-          window.location.replace(PLAYER_RENDERER_URL);
-        }
-      } catch (_) {}
+      var now = Date.now();
+      // While someone is using the screen, keep the current page (the next poll retries) for a bounded time.
+      if (!playerDeferExpiredRedirect(now)) playerReturnToRendererForCapability(now);
     } else if (response.ok) {
-      try { window.sessionStorage.removeItem('screentra-capability-refresh-at'); } catch (_) {}
+      try { window.sessionStorage.removeItem(PLAYER_CAPABILITY_REFRESH_KEY); } catch (_) {}
     }
     return response;
   });
@@ -1464,6 +1514,12 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
     if (localErrors.length && PLAYER_RENDERER_URL) return rejectLocally();
     if (interactiveOfflineHandoff(body)) return {ok:true, queued:true, handoff:true};
   }
+  if (res.status === 401 && PLAYER_CAPABILITY) {
+    // The player capability expired while the form was open: the local renderer spool sends the record with a fresh
+    // capability (the record id makes a retry idempotent), so the entry is not lost.
+    if (localErrors.length && PLAYER_RENDERER_URL) return rejectLocally();
+    if (interactiveOfflineHandoff(body, 'Player capability expired')) return {ok:true, queued:true, handoff:true};
+  }
   var data = {};
   try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (_e) {}
   if (res.ok) return {ok:true, data:data, queued: data && data.status === 'queued'};
@@ -1480,7 +1536,7 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
 // loopback renderer).  When the server is unreachable it hands the record to the local cached renderer by a top-level
 // navigation: the renderer page reads it from the fragment (never sent over the network), spools it on disk, shows the
 // thank-you and flushes the spool once the server is back.  Returns false when there is no local renderer.
-function interactiveOfflineHandoff(body) {
+function interactiveOfflineHandoff(body, reason) {
   if (!PLAYER_RENDERER_URL || !body || !body.id) return false;
   var target;
   try {
@@ -1489,7 +1545,7 @@ function interactiveOfflineHandoff(body) {
   } catch (_) { return false; }
   var record = JSON.stringify(body);
   if (record.length > 96 * 1024) return false;
-  lg('Server unreachable; handing form record ' + body.id + ' to the local renderer spool');
+  lg((reason || 'Server unreachable') + '; handing form record ' + body.id + ' to the local renderer spool');
   setTimeout(function() { window.location.replace(target.href + '#record=' + encodeURIComponent(record)); }, 0);
   return true;
 }
@@ -2456,6 +2512,16 @@ async function init() {
 
   await renderLoop();
   setInterval(renderLoop, 10000);
+  // Renew the short-lived player capability before it expires, while the screen is idle (see PLAYER CAPABILITY RENEWAL).
+  if (PLAYER_CAPABILITY_RENEW_AT) {
+    setInterval(function() {
+      var now = Date.now();
+      if (playerCapabilityRenewalDue(now)) {
+        lg('Player capability expires soon; renewing it through the local renderer');
+        playerReturnToRendererForCapability(now);
+      }
+    }, 15000);
+  }
   // Offline-first (0.1.13): if the server stops answering for about a minute, hand the display back to the
   // local cached renderer, which keeps showing the last layout, media, fonts and data from the client's own cache
   // (and returns here by itself once the server is reachable again).  The current frame stays up meanwhile.
