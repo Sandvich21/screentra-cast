@@ -23,6 +23,7 @@
 //! (`esign_drafts`, `esign_layout_entries`, `0011_esign_drafts.sql`).
 
 mod builder;
+mod sandbox;
 pub mod expr;
 pub mod mail;
 pub mod portal;
@@ -788,7 +789,7 @@ pub async fn sign(repo: &ClientRepository, ctx: &SignContext<'_>, signer: &Signe
         signer_name: &signer.name, signer_code: &signer.code, signature: &signature, signed_at_display: &display_time(&signed_at),
         pdf_date: &pdf_date, consent_text: &consent_text, audit: audit_rows, events, content_sha256: &content_sha,
         key_fingerprint: &key.fingerprint, supersedes: if countersign { None } else { previous.as_ref().map(|(r, _)| (*r, reason.clone().unwrap_or_default())) },
-        preview: false,
+        preview: false, test: false,
         roles: content.get("roles").and_then(Value::as_array).map(|roles| roles.iter().map(render::RoleBlock::from_state).collect()).unwrap_or_default(),
         signer_external: signer.external,
     });
@@ -909,6 +910,10 @@ where
         .route("/api/esign/status", get(status_handler))
         .route("/api/esign/templates", get(templates_handler).post(create_template_handler))
         .route("/api/esign/templates/preview", post(builder::preview_handler).layer(DefaultBodyLimit::max(MAX_SIGN_BODY)))
+        .route("/api/esign/templates/{id}/test", get(sandbox::info_handler))
+        .route("/api/esign/test/compute", post(sandbox::compute_handler).layer(DefaultBodyLimit::max(MAX_SIGN_BODY)))
+        .route("/api/esign/test/sign", post(sandbox::sign_handler).layer(DefaultBodyLimit::max(MAX_SIGN_BODY)))
+        .route("/api/esign/test/layout", post(sandbox::layout_handler).layer(DefaultBodyLimit::max(MAX_SIGN_BODY)))
         .route("/api/esign/templates/{id}", get(template_handler).put(update_template_handler))
         .route("/api/esign/templates/{id}/draft", axum::routing::put(put_template_draft_handler).delete(delete_template_draft_handler))
         .route("/api/esign/templates/{id}/duplicate", post(builder::duplicate_handler))

@@ -1,6 +1,6 @@
 /* E-sign form builder (Forms tab of the E-Signatures page).
  *
- * List: one card per form (Fill / Edit / Make a layout / Duplicate / Archive).
+ * List: one card per form (Test form / Fill / Edit / Make a layout / Duplicate / Archive).
  * Editor: three panes. Left, a palette of field types (click or drag to add).
  * Middle, the form drawn the way people will fill it in; click a part to select
  * it, drag the grip or use the arrows to reorder. Right, the properties of the
@@ -158,6 +158,21 @@
   }
   const unpublished = (t) => !!(t && t.draft && t.draft.unpublished);
 
+
+  /** Open the sandboxed test page the same way Layout Preview opens: a new window. */
+  function openTest(tpl, def) {
+    try {
+      if (def) sessionStorage.setItem('esign-test-def', JSON.stringify({ template_id: tpl && tpl.id, definition: def }));
+      else sessionStorage.removeItem('esign-test-def');
+    } catch (_) {}
+    const q = new URLSearchParams();
+    if (tpl && tpl.id) q.set('template', tpl.id);
+    if (def) q.set('source', 'editor');
+    const url = '/esign-test.html?' + q.toString();
+    const w = window.open(url, 'screentra-esign-test');
+    if (w) w.focus(); else window.location.href = url;
+  }
+
   // ── Forms list (cards) ──────────────────────────────────────────────────
   async function list(p) {
     B.root = p;
@@ -177,12 +192,13 @@
           <div class="esb-fc-top"><h3 class="es-h3">${esc((shown && shown.name) || x.name)}</h3><div class="esb-fc-badges">${badges(x)}</div></div>
           <div class="es-small es-muted">${esc(kindName(x.kind))} · ${esc(describe(shown || x.definition))}</div>
           <div class="es-small es-muted">Last edited ${esc(when(x.draft ? x.draft.updated_at : x.updated_at))}</div>
-          <div class="esb-fc-actions"><button type="button" class="es-btn es-btn-primary" data-fill="${esc(x.id)}"${live ? '' : ' disabled'}>Fill</button><button type="button" class="es-btn es-btn-ghost" data-edit="${esc(x.id)}">Edit</button><button type="button" class="es-btn es-btn-ghost" data-layout="${esc(x.id)}"${live ? '' : ' disabled'}>Make a layout</button><button type="button" class="es-btn es-btn-ghost" data-dup="${esc(x.id)}">Duplicate</button>${unpublished(x) ? `<button type="button" class="es-btn es-btn-ghost es-danger" data-discard="${esc(x.id)}">Delete</button>` : `<button type="button" class="es-btn es-btn-ghost" data-arch="${esc(x.id)}" data-to="${x.archived ? '0' : '1'}">${x.archived ? 'Restore' : 'Archive'}</button>`}</div>
+          <div class="esb-fc-actions"><button type="button" class="es-btn es-btn-ghost" data-test="${esc(x.id)}">Test form</button><button type="button" class="es-btn es-btn-primary" data-fill="${esc(x.id)}"${live ? '' : ' disabled'}>Fill</button><button type="button" class="es-btn es-btn-ghost" data-edit="${esc(x.id)}">Edit</button><button type="button" class="es-btn es-btn-ghost" data-layout="${esc(x.id)}"${live ? '' : ' disabled'}>Make a layout</button><button type="button" class="es-btn es-btn-ghost" data-dup="${esc(x.id)}">Duplicate</button>${unpublished(x) ? `<button type="button" class="es-btn es-btn-ghost es-danger" data-discard="${esc(x.id)}">Delete</button>` : `<button type="button" class="es-btn es-btn-ghost" data-arch="${esc(x.id)}" data-to="${x.archived ? '0' : '1'}">${x.archived ? 'Restore' : 'Archive'}</button>`}</div>
         </article>`; }).join('') || '<p class="es-muted es-empty">No forms yet.</p>'}</div>
       <div id="esb-layout-box" class="esb-modalhost"></div>`;
     p.querySelector('#esb-arch').addEventListener('change', (e) => { B.showArchived = e.target.checked; list(p); });
     p.querySelector('#esb-new').addEventListener('click', () => edit(p, null));
     const byId = (id) => B.list.find((x) => x.id === id);
+    p.querySelectorAll('[data-test]').forEach((b) => b.addEventListener('click', () => openTest(byId(b.dataset.test))));
     p.querySelectorAll('[data-fill]').forEach((b) => b.addEventListener('click', () => B.ctx.fill(b.dataset.fill)));
     p.querySelectorAll('[data-edit]').forEach((b) => b.addEventListener('click', () => edit(p, byId(b.dataset.edit))));
     p.querySelectorAll('[data-dup]').forEach((b) => b.addEventListener('click', async () => {
@@ -260,6 +276,7 @@
         <input class="es-input esb-name" id="esb-name" value="${esc(B.def.name)}" maxlength="120" aria-label="Form name" placeholder="Form name">
         <span class="esb-state" id="esb-state"></span>
         <span class="esb-grow"></span>
+        <button type="button" class="es-btn es-btn-ghost" id="esb-test">Test form</button>
         <button type="button" class="es-btn es-btn-ghost" id="esb-pdf">Preview PDF</button>
         <div class="esb-menuwrap"><button type="button" class="es-btn es-btn-ghost" id="esb-more" aria-haspopup="true" aria-label="More">⋯</button>
           <div class="esb-menu" id="esb-menu" hidden>
@@ -282,6 +299,7 @@
     $q(p, '#esb-name').addEventListener('input', (e) => { B.def.name = e.target.value; changed(false); const h = $q(p, '.esb-doc-title'); if (h) h.textContent = B.def.name || 'Untitled form'; });
     $q(p, '#esb-save').addEventListener('click', () => save(p, false));
     $q(p, '#esb-publish').addEventListener('click', () => save(p, true));
+    $q(p, '#esb-test').addEventListener('click', () => openTest(B.tpl, B.def));
     $q(p, '#esb-pdf').addEventListener('click', () => pdfDrawer(p));
     const menu = $q(p, '#esb-menu');
     $q(p, '#esb-more').addEventListener('click', (e) => { e.stopPropagation(); menu.hidden = !menu.hidden; });

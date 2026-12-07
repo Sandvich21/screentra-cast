@@ -409,7 +409,12 @@ fn required_capability(path: &str, method: &str) -> &'static str {
         if path == "/api/esign/export.csv" {
             return "esign_export";
         }
-        if path == "/api/esign/verify" {
+        if path == "/api/esign/verify"
+            || path == "/api/esign/test/compute"
+            || path == "/api/esign/test/sign"
+            || path == "/api/esign/test/layout"
+            || (path.starts_with("/api/esign/templates/") && path.ends_with("/test"))
+        {
             return "esign_view";
         }
         if matches!(path, "/api/esign/identify" | "/api/esign/logout" | "/api/esign/compute")
@@ -815,6 +820,12 @@ mod authorization_tests {
         assert!(!is_open_path("/api/esign/settings/smtp", "GET"));
         assert!(!is_open_path("/api/esign/documents/d1/send-link", "POST"));
         assert!(!is_open_path("/api/esign/documents", "POST"));
+        assert!(!is_open_path("/api/esign/test/sign", "POST"));
+        assert!(!is_open_path("/api/esign/test/layout", "POST"));
+        assert!(is_open_path("/api/esign/preview/abc.pdf", "GET"));
+        assert_eq!(required_capability("/api/esign/test/sign", "POST"), "esign_view");
+        assert_eq!(required_capability("/api/esign/test/layout", "POST"), "esign_view");
+        assert_eq!(required_capability("/api/esign/templates/t1/test", "GET"), "esign_view");
         assert_eq!(required_capability("/api/esign/signers", "GET"), "esign_view");
         assert_eq!(required_capability("/api/esign/signers", "POST"), "esign_manage");
         assert_eq!(required_capability("/api/esign/kiosks/k1", "DELETE"), "esign_manage");

@@ -153,6 +153,14 @@ A layout entry binding can use the identity "Person outside the organization (na
 * **Staff portal:** anything personal (timesheets, requests), and any approval or countersign step.
   Google sign-in tells you who signed without managing PINs, provided each person's Google email is on file in People.
 
+## Test form
+
+A **Test form** button on each form card and in the builder toolbar opens `/esign-test.html`, the same kind of preview window the layout editor uses (`preview.html`).
+You pick a screen size (display 1920×1080 / 1280×720, portrait 1080×1920 / 540×960, or phone/portal) and, when both exist, the saved draft or the published version.
+The form is shown the way a kiosk, display or phone would show it. You can fill it in, watch calculations, walk through each signature step, and sign.
+Everything is checked and recalculated on the server exactly as a real submission would be, but nothing is stored, emailed, sealed or counted in the Inbox. The result includes a PDF stamped **TEST – NOT VALID**.
+If the form has a bound interactive layout, **Test with layout** opens that layout in the same Layout Preview renderer; submissions go to the sandbox instead of `/api/data/submit`.
+
 ## Admin UI
 
 **E-Signatures** in the sidebar (only while the add-on is on), admin only. Four tabs under a short title and subtitle:

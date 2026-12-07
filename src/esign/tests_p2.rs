@@ -333,3 +333,167 @@ async fn outsider_entry_that_needs_a_signature_is_signed_through_the_same_link()
     assert!(text.contains("Outside the organization") && text.contains("Emailed link"));
     assert_eq!(send(&repo, "GET", "/api/esign/link/info", None, &h).await.status, StatusCode::GONE);
 }
+
+fn counts(repo: &ClientRepository) -> impl std::future::Future<Output = Vec<i64>> + '_ {
+    async { sandbox::record_counts(repo).await.unwrap() }
+}
+
+fn typed_sig(name: &str) -> Value { json!({"type": "typed", "text": name}) }
+
+fn entry_json(p: crate::interactive_data::SubmitPayload) -> Value {
+    json!({"id": p.id, "client_id": p.client_id, "display_index": p.display_index, "layout_id": p.layout_id, "layout_revision": p.layout_revision, "values": p.values, "collected_at": p.collected_at})
+}
+
+fn layout_req_values() -> Value {
+    json!({"f.department": "Maintenance", "f.tax_rate": 7, "r.description": "Ball valve 3/4\"", "r.link": "https://www.example.com/valve?id=12", "r.qty": 3, "r.unit_price": 12.49})
+}
+
+
+#[tokio::test]
+async fn test_form_sandbox_never_writes_real_records() {
+    let repo = test_repo();
+    let (key, ada) = setup(&repo).await;
+    let tid = create_form(&repo, overtime_def(json!({"key": "supervisor", "label": "Supervisor", "people": ["E200"]}))).await;
+
+    // An unpublished draft of the same form, with a different required field value path.
+    let mut draft = overtime_def(json!({"key": "supervisor", "label": "Supervisor", "people": ["E200"]}));
+    draft["name"] = json!("Overtime request (draft name)");
+    draft["fields"].as_array_mut().unwrap()[1]["required"] = json!(true); // reason required only in the draft
+    let saved = send(&repo, "PUT", &format!("/api/esign/templates/{tid}/draft"), Some(json!({"definition": draft})), &[]).await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+
+    let before = counts(&repo).await;
+    let info = send(&repo, "GET", &format!("/api/esign/templates/{tid}/test"), None, &[]).await;
+    assert_eq!(info.status, StatusCode::OK, "{:?}", info.body);
+    assert_eq!(info.body["name"], json!("Overtime request"));
+    assert_eq!(info.body["draft"]["definition"]["name"], json!("Overtime request (draft name)"));
+
+    // Published version: reason is optional, so this compute is ok.
+    let pub_ok = send(&repo, "POST", "/api/esign/test/compute", Some(json!({"template_id": tid, "source": "published", "values": {"fields": {"hours": 4}}})), &[]).await;
+    assert_eq!(pub_ok.status, StatusCode::OK);
+    assert_eq!(pub_ok.body["ok"], json!(true), "{:?}", pub_ok.body);
+    // Draft version: reason is required.
+    let dr_bad = send(&repo, "POST", "/api/esign/test/compute", Some(json!({"template_id": tid, "source": "draft", "values": {"fields": {"hours": 4}}})), &[]).await;
+    assert_eq!(dr_bad.status, StatusCode::OK);
+    assert_eq!(dr_bad.body["ok"], json!(false), "{:?}", dr_bad.body);
+    let dr_ok = send(&repo, "POST", "/api/esign/test/compute", Some(json!({"template_id": tid, "source": "draft", "values": {"fields": {"hours": 4, "reason": "Boiler"}}})), &[]).await;
+    assert_eq!(dr_ok.body["ok"], json!(true), "{:?}", dr_ok.body);
+
+    // Step 1 sign on the published form; the supervisor field is ignored.
+    let s1 = send(&repo, "POST", "/api/esign/test/sign", Some(json!({
+        "template_id": tid, "source": "published", "consent": true,
+        "values": {"fields": {"hours": 4, "reason": "Boiler", "approved": "Yes"}},
+        "signature": typed_sig("Ada Lovelace"), "signer": {"name": "Ada Lovelace", "code": "E100"}
+    })), &[]).await;
+    assert_eq!(s1.status, StatusCode::OK, "{:?}", s1.body);
+    assert_eq!(s1.body["test"], json!(true));
+    assert_eq!(s1.body["status"], json!("in_progress"));
+    assert_eq!(s1.body["next_role"], json!("supervisor"));
+    assert_eq!(s1.body["data"]["fields"]["approved"], Value::Null);
+    let pdf1 = send(&repo, "GET", s1.body["pdf_url"].as_str().unwrap(), None, &[]).await;
+    assert_eq!(pdf1.status, StatusCode::OK);
+    assert!(pdf1.bytes.starts_with(b"%PDF-"));
+    let t1 = String::from_utf8_lossy(&pdf1.bytes);
+    assert!(t1.contains("TEST") && t1.contains("NOT VALID"), "watermark missing: {t1}");
+    assert!(!t1.contains("ELECTRONICALLY SIGNED"));
+
+    // Cannot skip to the supervisor step with no previous.
+    let skip = send(&repo, "POST", "/api/esign/test/sign", Some(json!({
+        "template_id": tid, "source": "published", "role": "supervisor", "consent": true,
+        "values": {"fields": {"approved": "Yes"}}, "signature": typed_sig("Grace Hopper")
+    })), &[]).await;
+    assert_eq!(skip.status, StatusCode::CONFLICT, "{:?}", skip.body);
+
+    // Step 2, carrying the previous test state. Cannot change hours.
+    let s2 = send(&repo, "POST", "/api/esign/test/sign", Some(json!({
+        "template_id": tid, "source": "published", "role": "supervisor", "consent": true,
+        "values": {"fields": {"approved": "Yes", "hours": 99}},
+        "signature": typed_sig("Grace Hopper"), "signer": {"name": "Grace Hopper", "code": "E200"},
+        "previous": {"data": s1.body["data"], "roles": s1.body["roles"]}
+    })), &[]).await;
+    assert_eq!(s2.status, StatusCode::OK, "{:?}", s2.body);
+    assert_eq!(s2.body["status"], json!("signed"));
+    assert_eq!(s2.body["data"]["fields"]["hours"], json!(4.0));
+    assert_eq!(s2.body["data"]["fields"]["approved"], json!("Yes"));
+    let pdf2 = send(&repo, "GET", s2.body["pdf_url"].as_str().unwrap(), None, &[]).await;
+    let t2 = String::from_utf8_lossy(&pdf2.bytes);
+    assert!(t2.contains("TEST") && t2.contains("Ada Lovelace") && t2.contains("Grace Hopper"));
+
+    // Inline unsaved definition also works.
+    let mut inline = overtime_def(json!({"key": "supervisor", "label": "Boss"}));
+    inline["name"] = json!("Unsaved edits");
+    let s3 = send(&repo, "POST", "/api/esign/test/sign", Some(json!({
+        "source": "definition", "definition": inline, "consent": true,
+        "values": {"fields": {"hours": 1}}, "signature": typed_sig("Test signer")
+    })), &[]).await;
+    assert_eq!(s3.status, StatusCode::OK, "{:?}", s3.body);
+    assert!(s3.body["title"].as_str().unwrap().contains("Unsaved edits"));
+
+    // Refusals still write nothing.
+    assert_eq!(send(&repo, "POST", "/api/esign/test/sign", Some(json!({"template_id": tid, "values": {"fields": {"hours": 1}}, "signature": typed_sig("Ada"), "consent": false})), &[]).await.status, StatusCode::BAD_REQUEST);
+    let missing = send(&repo, "POST", "/api/esign/test/sign", Some(json!({"template_id": tid, "values": {"fields": {}}, "signature": typed_sig("Ada Lovelace"), "consent": true})), &[]).await;
+    assert_eq!(missing.status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Inbox stays empty; no documents, drafts, audit rows, mail, etc. from the sandbox itself.
+    // (Saving the draft above wrote one audit row and the draft row; snapshot was taken after that.)
+    assert_eq!(counts(&repo).await, before, "sandbox must not write e-sign records");
+    assert_eq!(send(&repo, "GET", "/api/esign/documents", None, &[]).await.body["documents"].as_array().unwrap().len(), 0);
+
+    // Layout: anonymous entry that would seal, and an outsider entry that would email.
+    let (layout_id, rev) = publish_bound_layout(&repo, "requisition", json!({"mode": "entry", "identity": "anonymous", "signature_required": false})).await;
+    let after_layout = counts(&repo).await;
+    let vals = layout_req_values();
+    let e = entry(&layout_id, rev, "test-display", "2026-12-06T15:00:00Z", vals);
+    let sealed = send(&repo, "POST", "/api/esign/test/layout", Some(entry_json(e)), &[]).await;
+    assert_eq!(sealed.status, StatusCode::OK, "{:?}", sealed.body);
+    assert_eq!(sealed.body["test"], json!(true));
+    assert_eq!(sealed.body["status"], json!("saved"));
+    assert!(sealed.body["pdf_url"].as_str().unwrap().starts_with("/api/esign/preview/"));
+    let pdfs = send(&repo, "GET", sealed.body["pdf_url"].as_str().unwrap(), None, &[]).await;
+    let pt = String::from_utf8_lossy(&pdfs.bytes);
+    assert!(pt.contains("TEST") && pt.contains("NOT VALID"));
+    assert_eq!(counts(&repo).await, after_layout);
+
+    let (ext_id, ext_rev) = publish_bound_layout(&repo, "requisition", json!({"mode": "entry", "identity": "external", "signature_required": false})).await;
+    let after_ext_layout = counts(&repo).await;
+    let mut ev = layout_req_values();
+    ev["$name"] = json!("Eve Visitor"); ev["$email"] = json!("eve@outside.example");
+    let pending = send(&repo, "POST", "/api/esign/test/layout", Some(entry_json(entry(&ext_id, ext_rev, "lobby", "2026-12-06T15:00:00Z", ev))), &[]).await;
+    assert_eq!(pending.status, StatusCode::OK, "{:?}", pending.body);
+    assert_eq!(pending.body["pending_confirmation"], json!(true));
+    assert!(pending.body.get("document_id").is_none());
+    assert_eq!(counts(&repo).await, after_ext_layout);
+
+    // Wrong PIN on a PIN-bound layout: refused, and the person is not locked out.
+    let (pin_id, pin_rev) = publish_bound_layout(&repo, "requisition", json!({"mode": "entry", "identity": "pin", "signature_required": true})).await;
+    let after_pin_layout = counts(&repo).await;
+    let mut pv = layout_req_values();
+    pv["$code"] = json!("E100"); pv["$pin"] = json!("0000");
+    let badpin = send(&repo, "POST", "/api/esign/test/layout", Some(entry_json(entry(&pin_id, pin_rev, "kiosk", "2026-12-06T15:00:00Z", pv))), &[]).await;
+    assert_eq!(badpin.status, StatusCode::UNPROCESSABLE_ENTITY, "{:?}", badpin.body);
+    assert_eq!(counts(&repo).await, after_pin_layout, "a wrong PIN in a test must not count as a failed attempt");
+    // The same person can still sign in on the kiosk.
+    let okpin = send(&repo, "POST", "/api/esign/kiosk/identify", Some(json!({"code": "E100", "pin": "4821"})), &[("x-esign-kiosk", key.as_str())]).await;
+    assert_eq!(okpin.status, StatusCode::OK, "{:?}", okpin.body);
+
+    assert_eq!(send(&repo, "GET", "/api/esign/documents", None, &[]).await.body["documents"].as_array().unwrap().len(), 0);
+    assert_eq!(send(&repo, "GET", "/api/esign/drafts?status=open", None, &[]).await.body["drafts"].as_array().unwrap().len(), 0);
+    assert_eq!(send(&repo, "GET", "/api/esign/pending", None, &[]).await.body["pending"].as_array().unwrap().len(), 0);
+    let _ = (after_layout, after_ext_layout, ada);
+}
+
+#[tokio::test]
+async fn test_form_layout_pin_validates_without_storing() {
+    let repo = test_repo();
+    let (_key, _) = setup(&repo).await;
+    let (layout_id, rev) = publish_bound_layout(&repo, "requisition", json!({"mode": "entry", "identity": "pin", "signature_required": true})).await;
+    let before = counts(&repo).await;
+    let mut vals = layout_req_values();
+    vals["$code"] = json!("E100"); vals["$pin"] = json!("4821");
+    let r = send(&repo, "POST", "/api/esign/test/layout", Some(entry_json(entry(&layout_id, rev, "wall", "2026-12-06T15:00:00Z", vals))), &[]).await;
+    assert_eq!(r.status, StatusCode::OK, "{:?}", r.body);
+    assert_eq!(r.body["status"], json!("draft"));
+    assert_eq!(r.body["signature_required"], json!(true));
+    assert_eq!(r.body["signer"]["code"], json!("E100"));
+    assert_eq!(counts(&repo).await, before);
+}

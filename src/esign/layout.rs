@@ -309,7 +309,7 @@ pub(super) fn map_errors(errors: Vec<FieldError>, section: Option<&str>, row_ind
     }).collect()
 }
 
-fn blank(v: &Value) -> bool { v.is_null() || v.as_str().map(|s| s.trim().is_empty()).unwrap_or(false) }
+pub(super) fn blank(v: &Value) -> bool { v.is_null() || v.as_str().map(|s| s.trim().is_empty()).unwrap_or(false) }
 
 pub async fn submit(repo: &ClientRepository, p: &SubmitPayload, revision: i64, capture: &Value, client_address: Option<&str>) -> Result<SubmitOutcome, Response> {
     let bad = |code: StatusCode, msg: &str| (code, Json(json!({"error": msg}))).into_response();

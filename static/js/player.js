@@ -1445,7 +1445,11 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
   if (ripleyEmbedMode && localErrors.length) return rejectLocally();
   var res;
   try {
-    res = await playerFetch('/api/data/submit', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    var esignTest = (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode && new URLSearchParams(window.location.search).get('esign_test') === '1');
+    var submitUrl = esignTest ? '/api/esign/test/layout' : '/api/data/submit';
+    var submitHeaders = {'Content-Type':'application/json'};
+    if (esignTest) { try { var tok = localStorage.getItem('signage.adminToken'); if (tok) submitHeaders['Authorization'] = 'Bearer ' + tok; } catch (_e) {} }
+    res = await playerFetch(submitUrl, {method:'POST', headers:submitHeaders, body: JSON.stringify(body)});
   } catch (e) {
     if (localErrors.length && PLAYER_RENDERER_URL) return rejectLocally();
     if (interactiveOfflineHandoff(body)) return {ok:true, queued:true, handoff:true};
@@ -1519,7 +1523,12 @@ async function runInteractiveSubmit(clientId, layout, widgets, root) {
   if (layout && layout.data_capture && layout.data_capture.table_id) {
     var result = await submitInteractiveRecord(clientId, layout, widgets, root);
     if (result.ok && result.handoff) { interactiveResetForm(root); return result; }
-    if (result.ok) { interactiveThankYou(root, layout.data_capture); interactiveResetForm(root); }
+    if (result.ok) {
+      if (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode && new URLSearchParams(window.location.search).get('esign_test') === '1') {
+        try { window.parent.postMessage({ type: 'esign-test-result', data: result.data || {} }, window.location.origin); } catch (_e) {}
+        interactiveBanner(root, (result.data && result.data.message) || 'Test only: nothing was stored.');
+      } else { interactiveThankYou(root, layout.data_capture); interactiveResetForm(root); }
+    }
     else interactiveBanner(root, result.message);
     return result;
   }

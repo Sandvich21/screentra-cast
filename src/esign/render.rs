@@ -35,6 +35,8 @@ pub struct RenderInput<'a> {
     pub supersedes: Option<(i64, String)>,
     /// Builder preview: sample data, no seal, marked "PREVIEW".
     pub preview: bool,
+    /// Test-form sandbox: the PDF is marked "TEST – NOT VALID" and is never sealed.
+    pub test: bool,
     /// Forms with several signer roles: one block per role, signed or waiting.
     /// Empty: the single signer above.
     pub roles: Vec<RoleBlock>,
@@ -64,7 +66,8 @@ impl RoleBlock {
 
 /// The stamp in the top-right corner.
 fn badge(inp: &RenderInput) -> &'static str {
-    if inp.preview { "PREVIEW – NOT SIGNED" }
+    if inp.test { "TEST – NOT VALID" }
+    else if inp.preview { "PREVIEW – NOT SIGNED" }
     else if inp.roles.iter().any(|r| !r.signed) { "SIGNED IN PART – WAITING FOR SIGNATURES" }
     else if inp.signature.get("type").and_then(Value::as_str) == Some("none") { "SUBMITTED – NO SIGNATURE REQUIRED" }
     else { "ELECTRONICALLY SIGNED" }
@@ -347,6 +350,7 @@ pub fn render(inp: &RenderInput) -> Vec<u8> {
         p.line(M, PAGE_H - 40.0, M + W, PAGE_H - 40.0, 0.4, 0.7);
         p.text(M, PAGE_H - 34.0, 7.5, Font::Regular, &format!("{} · rev {} · seal {}…", inp.doc_id, inp.revision, short));
         p.text_right(M + W, PAGE_H - 34.0, 7.5, Font::Regular, &format!("Page {} of {}", i + 1, total));
+        if inp.test { p.test_watermark(); }
     }
     pdf::write(&d.pages, &pdf::DocInfo { title: inp.title, subject: &format!("{} revision {}", inp.doc_id, inp.revision), date: inp.pdf_date })
 }

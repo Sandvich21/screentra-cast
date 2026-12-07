@@ -218,7 +218,7 @@ fn sample_pdf(signature: Value) -> Vec<u8> {
         pdf_date: "D:20261206220000Z", consent_text: template::CONSENT_TEXT,
         audit: vec![render::AuditRow { label: "Client address".into(), value: "10.0.0.5".into() }],
         events: vec![render::Event { at: "2026-12-06".into(), text: "Signed (paren ) and \\ backslash".into() }],
-        content_sha256: &"ab".repeat(32), key_fingerprint: "SHA256:00", supersedes: None, preview: false, roles: vec![], signer_external: false,
+        content_sha256: &"ab".repeat(32), key_fingerprint: "SHA256:00", supersedes: None, preview: false, test: false, roles: vec![], signer_external: false,
     })
 }
 

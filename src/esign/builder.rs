@@ -25,6 +25,22 @@ pub(super) struct PreviewPayload {
 /// Render an unsaved definition with the builder's sample values. The PDF is
 /// kept in memory for ten minutes under a random name, so the builder can
 /// show it in an iframe (which cannot carry the admin token).
+
+/// Keep a PDF in memory under a random name for ten minutes (iframe-safe URL).
+pub(super) fn store_preview_pdf(bytes: Vec<u8>) -> String {
+    let name = format!("{}.pdf", random_token());
+    {
+        let mut map = previews().lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, v| v.at.elapsed().as_secs() < PREVIEW_TTL_SECONDS);
+        while map.len() >= MAX_PREVIEWS {
+            let oldest = map.iter().min_by_key(|(_, v)| v.at).map(|(k, _)| k.clone());
+            match oldest { Some(k) => { map.remove(&k); } None => break }
+        }
+        map.insert(name.clone(), Preview { bytes, at: std::time::Instant::now() });
+    }
+    name
+}
+
 pub(super) async fn preview_handler(Json(p): Json<PreviewPayload>) -> Response {
     if let Err(e) = p.definition.validate() {
         return (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": e}))).into_response();
@@ -46,20 +62,11 @@ pub(super) async fn preview_handler(Json(p): Json<PreviewPayload>) -> Response {
         signed_at_display: &display_time(&now_utc), pdf_date: &format!("D:{}Z", now_utc.format("%Y%m%d%H%M%S")),
         consent_text: &def.consent_text,
         audit: vec![render::AuditRow { label: "Preview".into(), value: "Not a signed document. Nothing on this page is sealed.".into() }],
-        events: vec![], content_sha256: "-", key_fingerprint: "-", supersedes: None, preview: true,
+        events: vec![], content_sha256: "-", key_fingerprint: "-", supersedes: None, preview: true, test: false,
         roles: if def.multi_role() { def.role_keys().iter().map(|k| render::RoleBlock { label: def.role_label(k), name: String::new(), code: String::new(), signature: Value::Null, signed_at: String::new(), signed: false, external: false }).collect() } else { vec![] },
         signer_external: false,
     });
-    let name = format!("{}.pdf", random_token());
-    {
-        let mut map = previews().lock().unwrap_or_else(|e| e.into_inner());
-        map.retain(|_, v| v.at.elapsed().as_secs() < PREVIEW_TTL_SECONDS);
-        while map.len() >= MAX_PREVIEWS {
-            let oldest = map.iter().min_by_key(|(_, v)| v.at).map(|(k, _)| k.clone());
-            match oldest { Some(k) => { map.remove(&k); } None => break }
-        }
-        map.insert(name.clone(), Preview { bytes, at: std::time::Instant::now() });
-    }
+    let name = store_preview_pdf(bytes);
     Json(json!({"url": format!("/api/esign/preview/{name}"), "expires_in": PREVIEW_TTL_SECONDS})).into_response()
 }
 

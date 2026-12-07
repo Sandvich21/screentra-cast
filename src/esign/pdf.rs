@@ -169,6 +169,14 @@ impl Page {
     pub fn link(&mut self, x: f64, y_top: f64, w: f64, h: f64, uri: &str) {
         self.links.push(Link { rect: [x, PAGE_H - y_top - h, x + w, PAGE_H - y_top], uri: uri.to_string() });
     }
+    /// A diagonal "TEST – NOT VALID" stamp, drawn last so it sits on top of the form.
+    pub fn test_watermark(&mut self) {
+        let text = pdf_string("TEST – NOT VALID");
+        let (c, s) = (0.55_f64.cos(), 0.55_f64.sin());
+        for (cx, cy) in [(90.0, 220.0), (200.0, 470.0), (80.0, 700.0)] {
+            let _ = writeln!(self.ops, "q 0.93 0.62 0.28 rg {} {} {} {} {} {} cm BT /F2 36 Tf 0 0 Td {text} Tj ET Q", n(c), n(s), n(-s), n(c), n(cx), n(PAGE_H - cy));
+        }
+    }
 }
 
 pub struct DocInfo<'a> {
