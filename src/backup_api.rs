@@ -1688,6 +1688,16 @@ pub async fn restore_backup(
         }
     }
 
+    // Local backups live in data/backups, which backups exclude. Carry them over from the swapped-out data directory
+    // so they (including the one just restored) stay listed and usable after the restore.
+    let old_backups = StdPath::new(&pre_restore_data).join("backups");
+    let new_backups = StdPath::new(&data_dir).join("backups");
+    if old_backups.is_dir() && fs::symlink_metadata(&new_backups).is_err() {
+        if let Err(error) = fs::rename(&old_backups, &new_backups) {
+            warnings.push(format!("could not carry local backups over to the restored data directory: {error}"));
+        }
+    }
+
     let restored_backup = Backup {
         id: id.clone(),
         name: format!("Restored backup {}", &restored_at[..16]),
@@ -2926,6 +2936,7 @@ mod tests {
             0o700,
             "private directories stay private after a restore"
         );
+        assert!(std::path::Path::new(&backup.file_path).is_file(), "local backups survive the restore");
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let pre_restore_dir = payload["result"]["pre_restore_dir"].as_str().unwrap().to_string();
         // No decrypted copy is left anywhere.
