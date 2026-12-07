@@ -98,6 +98,10 @@ jobs:
           SCREENTRA_CAST_ADDON_SEED_EXPORT_DIR: ${{ runner.temp }}/addon-seed
           SCREENTRA_CAST_ADDON_HELPERS_EXPORT_DIR: ${{ runner.temp }}/addon-helpers
           SCREENTRA_CAST_UPDATE_SIGNING_KEY: ${{ runner.temp }}/server-update-signing.key
+          # Same values as the build step, so the signed manifest records the commit and build time (not "unknown")
+          # and cargo does not rebuild the binary with different env.
+          SIGNAGE_GIT_COMMIT: ${{ github.sha }}
+          SIGNAGE_BUILD_TIME: ${{ github.run_started_at }}
         run: |
           set -euo pipefail
           cargo run --release --locked -- --build-update-bundle "$RUNNER_TEMP/screentra-cast-server-update.tar.gz" > "$RUNNER_TEMP/update-manifest.json"
@@ -115,6 +119,7 @@ jobs:
             -sigfile "$BUNDLE_ROOT/manifest.sig" -in "$BUNDLE_ROOT/manifest.json"
           # The bundle must carry the three signed first-party add-ons, and they must verify against the built-in key.
           test -d "$BUNDLE_ROOT/addon-seed"
+          python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m.get("git_commit") == sys.argv[2] and m.get("build_time") not in (None, "", "unknown"), ("manifest commit/build_time", m.get("git_commit"), m.get("build_time"))' "$BUNDLE_ROOT/manifest.json" "$GITHUB_SHA"
           python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m.get("has_addon_seed") is True and len(m.get("addon_seed_sha256", "")) == 64, "manifest does not record the add-on seed"' "$BUNDLE_ROOT/manifest.json"
           bash tools/pack-first-party-addons.sh verify target/release/screentra-addon "$BUNDLE_ROOT/addon-seed"
           # ...and the add-on helpers, recorded with their SHA256 in the signed manifest.
