@@ -98,10 +98,10 @@ pub(crate) static PROCESS_ENV_TEST_LOCK: std::sync::OnceLock<std::sync::Mutex<()
 #[tokio::main]
 async fn main() {
     crate::version::mark_process_start();
-    // rustls 0.23+ requires a process-level crypto provider. We use ring.
+    // rustls 0.23+ requires a process-level crypto provider. We use aws-lc-rs (ring is deprecated in rustls and has no post-quantum key exchange).
     // Both reqwest (rustls-tls) and our direct axum-server dep share this
     // installation, so we set it once at startup.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
 
     // Lightweight CLI probe used by the Version Manager update importer to

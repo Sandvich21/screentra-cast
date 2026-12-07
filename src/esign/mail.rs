@@ -168,7 +168,7 @@ async fn cmd(r: &mut BufReader<Box<dyn Io>>, line: &str, want: &[u16], what: &st
 fn tls_connector() -> tokio_rustls::TlsConnector {
     let mut roots = tokio_rustls::rustls::RootCertStore::empty();
     roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(tokio_rustls::rustls::crypto::ring::default_provider()))
+    let cfg = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()))
         .with_safe_default_protocol_versions().expect("tls versions")
         .with_root_certificates(roots).with_no_client_auth();
     tokio_rustls::TlsConnector::from(Arc::new(cfg))

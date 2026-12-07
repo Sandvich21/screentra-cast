@@ -347,7 +347,10 @@ pub async fn download_family(family_id: &str, weights: &[u32]) -> Result<Vec<Ins
         if !entry.is_file() {
             continue;
         }
-        let name = entry.name().to_string();
+        let name = entry
+            .name()
+            .map_err(|e| format!("zip entry {i} name invalid: {e}"))?
+            .to_string();
         // We only keep woff2 files. The zip contains ttf/woff/eot/svg
         // duplicates and we don't need them; the player only loads
         // woff2 via @font-face.
