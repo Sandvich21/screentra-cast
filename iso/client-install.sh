@@ -252,8 +252,8 @@ install -m 0755 "$INSTALLER" "$TARGET/opt/screentra-cast/player-client.sh"
 printf 'board:%s\n' "$ssh_password" | target_exec chpasswd
 unset ssh_password ssh_password_confirm
 stage bootloader
-target_exec grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Screentra Cast --recheck || \
-    target_exec grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id=Screentra Cast --no-nvram --recheck
+target_exec grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id='Screentra Cast' --recheck || \
+    target_exec grub-install --target=x86_64-efi --efi-directory=/boot/efi --bootloader-id='Screentra Cast' --no-nvram --recheck
 target_exec grub-install --target=x86_64-efi --efi-directory=/boot/efi --no-nvram --removable --recheck
 target_exec update-grub
 target_exec systemctl --root=/ enable NetworkManager seatd ssh

@@ -94,8 +94,10 @@ jobs:
         with:
           python-version: "3.12"
       - run: python -m pip install pytest
-      # iso/tests (installer contract) has pre-existing failures and is not gated yet.
       - run: python -m pytest -q tests
+      # ISO installer contract. Tests for player-installer features that are not implemented yet are skipped with
+      # their reason (iso/README.md); everything else gates.
+      - run: python -m pytest -q -rs iso/tests
 
   js:
     name: JavaScript integration tests

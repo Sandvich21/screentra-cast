@@ -45,7 +45,7 @@ verify_boot_files() {
         [[ -s "$kernel" && -s "$root/boot/initrd.img-${kernel##*/vmlinuz-}" ]] && found=1
     done
     [[ "$found" == 1 ]] || { echo 'Missing matching kernel/initrd' >&2; return 1; }
-    for file in boot/grub/grub.cfg boot/efi/EFI/Screentra Cast/grubx64.efi boot/efi/EFI/BOOT/BOOTX64.EFI; do
+    for file in boot/grub/grub.cfg 'boot/efi/EFI/Screentra Cast/grubx64.efi' boot/efi/EFI/BOOT/BOOTX64.EFI; do
         [[ -s "$root/$file" ]] || { echo "Missing boot artifact: $file" >&2; return 1; }
     done
 }
