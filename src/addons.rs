@@ -192,6 +192,38 @@ pub struct AddonManifest {
     pub client_sha256: Option<String>,
     #[serde(default)]
     pub client_api_version: Option<String>,
+    /// Admin console pages the add-on adds while enabled (sidebar items).
+    /// Only pages the host ships may be declared (`HOST_ADMIN_PAGES`), each
+    /// by its own add-on; this lists them, it does not load addon code.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admin_pages: Vec<AddonAdminPage>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct AddonAdminPage {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub icon: String,
+}
+
+/// Host admin pages an add-on may switch on: (page id, add-on id).
+pub const HOST_ADMIN_PAGES: &[(&str, &str)] = &[(crate::esign::gate::ADMIN_PAGE, crate::esign::ADDON_ID)];
+
+fn validate_admin_pages(manifest: &AddonManifest) -> Result<(), AddonError> {
+    if manifest.admin_pages.len() > 4 {
+        return Err(AddonError::Invalid("An addon can add at most 4 admin pages".to_string()));
+    }
+    for page in &manifest.admin_pages {
+        if !HOST_ADMIN_PAGES.iter().any(|(id, owner)| *id == page.id && *owner == manifest.id) {
+            return Err(AddonError::Invalid(format!("Addon '{}' cannot add the admin page '{}'", manifest.id, page.id)));
+        }
+        if page.name.trim().is_empty() || page.name.len() > 40 || page.icon.chars().count() > 4 {
+            return Err(AddonError::Invalid("Admin page names are 1-40 characters with an optional short icon".to_string()));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1052,6 +1084,7 @@ pub fn validate_manifest(manifest: &AddonManifest) -> Result<(), AddonError> {
         ));
     }
     validate_id(&manifest.id)?;
+    validate_admin_pages(manifest)?;
     if manifest.name.trim().is_empty() || manifest.name.len() > MAX_NAME_LEN {
         return Err(AddonError::Invalid(
             "Addon name must be 1-80 characters".to_string(),
@@ -1212,6 +1245,7 @@ pub fn ensure_bundled_standard_addons() -> Result<Vec<AddonRecord>, AddonError> 
         include_str!("../addon-packages/weather-widget-standard-us-ca/manifest.json"),
         include_str!("../addon-packages/traffic-standard-us-ca/manifest.json"),
         include_str!("../addon-packages/magic-mirror-camera/manifest.json"),
+        include_str!("../addon-packages/screentra-esign/manifest.json"),
     ];
     let root = checked_addon_storage_dir(true)?.ok_or_else(|| {
         AddonError::Io("Addon storage directory is unavailable".to_string())
@@ -1238,11 +1272,19 @@ pub fn ensure_bundled_standard_addons() -> Result<Vec<AddonRecord>, AddonError> 
     for bytes in bundled {
         let manifest: AddonManifest = serde_json::from_str(bytes).map_err(io_error)?;
         validate_manifest(&manifest)?;
-        if !existing
-            .iter()
-            .any(|addon| addon.manifest.id == manifest.id)
-        {
-            install(manifest)?;
+        match existing.iter().find(|addon| addon.manifest.id == manifest.id) {
+            // Feature add-ons that ship with the server start switched off.
+            None if !manifest.admin_pages.is_empty() => {
+                install_with_state(manifest, false)?;
+            }
+            None => {
+                install(manifest)?;
+            }
+            // Keep a shipped feature add-on's manifest current (its state is kept).
+            Some(addon) if !manifest.admin_pages.is_empty() && addon.manifest.version != manifest.version => {
+                update(manifest)?;
+            }
+            Some(_) => {}
         }
     }
     if !marker_exists {
@@ -1811,6 +1853,16 @@ fn create_private_addon_directory(dir: &Path) -> Result<(), AddonError> {
 }
 
 pub fn install(manifest: AddonManifest) -> Result<AddonRecord, AddonError> {
+    install_with_state(manifest, true)
+}
+
+pub fn install_with_state(manifest: AddonManifest, enabled: bool) -> Result<AddonRecord, AddonError> {
+    let result = install_inner(manifest, enabled);
+    crate::esign::gate::invalidate();
+    result
+}
+
+fn install_inner(manifest: AddonManifest, enabled: bool) -> Result<AddonRecord, AddonError> {
     validate_manifest(&manifest)?;
     let root = checked_addon_storage_dir(true)?.ok_or_else(|| {
         AddonError::Io("Addon storage directory is unavailable".to_string())
@@ -1824,7 +1876,7 @@ pub fn install(manifest: AddonManifest) -> Result<AddonRecord, AddonError> {
     create_private_addon_directory(&dir)?;
     let installed_at = chrono::Utc::now().to_rfc3339();
     let state = AddonState {
-        enabled: true,
+        enabled,
         installed_at: installed_at.clone(),
     };
     let manifest_text = serde_json::to_string_pretty(&manifest).map_err(io_error)?;
@@ -1897,6 +1949,12 @@ pub fn update(manifest: AddonManifest) -> Result<AddonRecord, AddonError> {
 }
 
 pub fn set_enabled(id: &str, enabled: bool) -> Result<AddonRecord, AddonError> {
+    let result = set_enabled_inner(id, enabled);
+    crate::esign::gate::invalidate();
+    result
+}
+
+fn set_enabled_inner(id: &str, enabled: bool) -> Result<AddonRecord, AddonError> {
     let Some(dir) = checked_addon_dir(false, id)? else {
         return Err(AddonError::NotFound);
     };
@@ -1956,6 +2014,12 @@ fn remove_checked_addon_directory(
 }
 
 pub fn remove(id: &str) -> Result<(), AddonError> {
+    let result = remove_inner(id);
+    crate::esign::gate::invalidate();
+    result
+}
+
+fn remove_inner(id: &str) -> Result<(), AddonError> {
     let Some(root) = checked_addon_storage_dir(false)? else {
         return Err(AddonError::NotFound);
     };
@@ -2537,6 +2601,7 @@ mod tests {
             client_service: None,
             client_sha256: None,
             client_api_version: None,
+            admin_pages: Vec::new(),
         }
     }
 
@@ -3888,7 +3953,7 @@ mod tests {
 
         ensure_bundled_standard_addons().unwrap();
         let seeded = list().unwrap();
-        assert_eq!(seeded.len(), 3);
+        assert_eq!(seeded.len(), 4);
         let camera = seeded
             .iter()
             .find(|addon| addon.manifest.id == "magic-mirror-camera")
@@ -3942,7 +4007,7 @@ mod tests {
         let after_remove = ensure_bundled_standard_addons().unwrap();
         // Bundled standard addons are reconciled on every startup, so a
         // removed bundled addon is restored on the next reconciliation.
-        assert_eq!(after_remove.len(), 3);
+        assert_eq!(after_remove.len(), 4);
         assert!(after_remove
             .iter()
             .any(|addon| addon.manifest.id == "magic-mirror-camera"));
@@ -5212,11 +5277,13 @@ mod tests {
         }
 
         let first = ensure_bundled_standard_addons().unwrap();
-        assert_eq!(first.len(), 3);
-        assert!(first.iter().all(|addon| addon.enabled));
+        assert_eq!(first.len(), 4);
+        // Widget packs start enabled; the E-signatures feature add-on starts off.
+        assert!(first.iter().filter(|addon| addon.manifest.admin_pages.is_empty()).all(|addon| addon.enabled));
+        assert!(first.iter().any(|addon| addon.manifest.id == crate::esign::ADDON_ID && !addon.enabled && addon.manifest.admin_pages[0].id == "esign"));
         let second = ensure_bundled_standard_addons().unwrap();
-        assert_eq!(second.len(), 3);
-        assert_eq!(list().unwrap().len(), 3);
+        assert_eq!(second.len(), 4);
+        assert_eq!(list().unwrap().len(), 4);
         assert!(list()
             .unwrap()
             .iter()
@@ -5253,13 +5320,13 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/retired-camera-widget-manifest.json")).unwrap();
         install(retired).unwrap();
         assert!(list().unwrap().iter().any(|addon| addon.manifest.id == "camera-widget"));
-        assert_eq!(ensure_bundled_standard_addons().unwrap().len(), 3);
+        assert_eq!(ensure_bundled_standard_addons().unwrap().len(), 4);
         assert!(!list().unwrap().iter().any(|addon| addon.manifest.id == "camera-widget"));
 
         let weather_dir = root.join("addons/weather-widget-standard-us-ca");
         fs::remove_dir_all(weather_dir).unwrap();
         let after_remove = ensure_bundled_standard_addons().unwrap();
-        assert_eq!(after_remove.len(), 3);
+        assert_eq!(after_remove.len(), 4);
         assert!(after_remove
             .iter()
             .any(|addon| addon.manifest.id == "weather-widget-standard-us-ca"));

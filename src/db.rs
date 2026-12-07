@@ -1874,6 +1874,7 @@ CREATE INDEX IF NOT EXISTS idx_scene_display_layouts_scene ON scene_display_layo
             conn: Mutex::new(conn),
         };
         crate::interactive_data::ensure_sqlite_schema(&db)?;
+        crate::esign::ensure_sqlite_schema(&db)?;
         Ok(db)
     }
 

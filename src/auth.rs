@@ -15,13 +15,12 @@ use axum::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
-use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{HashMap, HashSet},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    collections::HashSet,
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 use subtle::ConstantTimeEq;
@@ -32,29 +31,6 @@ type HmacSha256 = Hmac<Sha256>;
 const MAX_SIGNED_TOKEN_BYTES: usize = 16 * 1024;
 const MAX_SIGNED_PAYLOAD_BYTES: usize = 8 * 1024;
 const PLAYER_CAPABILITY_TTL_SECS: u64 = 3600;
-const MAX_GOOGLE_RESPONSE_BYTES: usize = 64 * 1024;
-
-async fn read_google_json<T: serde::de::DeserializeOwned>(
-    response: reqwest::Response,
-) -> Result<T, String> {
-    if response
-        .content_length()
-        .is_some_and(|length| length > MAX_GOOGLE_RESPONSE_BYTES as u64)
-    {
-        return Err("Google response exceeds size limit".to_string());
-    }
-    let mut stream = response.bytes_stream();
-    let mut bytes = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| error.to_string())?;
-        if bytes.len().saturating_add(chunk.len()) > MAX_GOOGLE_RESPONSE_BYTES {
-            return Err("Google response exceeds size limit".to_string());
-        }
-        bytes.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&bytes).map_err(|error| error.to_string())
-}
-
 #[derive(Clone)]
 pub struct AuthState {
     key: Vec<u8>,
@@ -782,38 +758,11 @@ async fn current_username(auth: &AuthState, headers: &HeaderMap) -> Option<Strin
         .map(|v| v.to_string())
 }
 
-fn google_client_id() -> Option<String> {
-    std::env::var("SIGNAGE_GOOGLE_CLIENT_ID")
-        .ok()
-        .or_else(|| std::env::var("GOOGLE_CLIENT_ID").ok())
-        .filter(|v| !v.trim().is_empty())
-}
-fn google_client_secret() -> Option<String> {
-    std::env::var("SIGNAGE_GOOGLE_CLIENT_SECRET")
-        .ok()
-        .or_else(|| std::env::var("GOOGLE_CLIENT_SECRET").ok())
-        .filter(|v| !v.trim().is_empty())
-}
 fn google_configured() -> bool {
-    google_client_id().is_some() && google_client_secret().is_some()
+    crate::oidc::missing_config().is_none()
 }
 
-fn public_base(headers: &HeaderMap) -> String {
-    if let Ok(v) = std::env::var("SIGNAGE_PUBLIC_URL") {
-        if !v.trim().is_empty() {
-            return v.trim_end_matches('/').to_string();
-        }
-    }
-    let host = headers
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost:3000");
-    format!("https://{}", host)
-}
-
-fn google_redirect_uri(headers: &HeaderMap) -> String {
-    format!("{}/api/auth/google/callback", public_base(headers))
-}
+pub(crate) const GOOGLE_ADMIN_CALLBACK: &str = "/api/auth/google/callback";
 
 pub(crate) fn request_is_https(headers: &HeaderMap) -> bool {
     if let Some(proto) = headers
@@ -862,94 +811,15 @@ fn clear_session_cookie_value(headers: &HeaderMap) -> Option<&'static str> {
     }
 }
 
-fn state_key() -> Option<Vec<u8>> {
-    let key = std::env::var("SIGNAGE_AUTH_SECRET").ok()?.into_bytes();
-    (key.len() >= 32).then_some(key)
-}
-fn oauth_state_store() -> &'static Mutex<HashMap<String, u64>> {
-    static STORE: OnceLock<Mutex<HashMap<String, u64>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-fn sign_google_state(mode: &str, username: Option<&str>) -> Option<String> {
-    let nonce = uuid::Uuid::new_v4().to_string();
-    let issued_at = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    let body = serde_json::json!({"mode":mode,"username":username.unwrap_or(""),"nonce":nonce,"iat":issued_at})
-        .to_string();
-    let body64 = URL_SAFE_NO_PAD.encode(body.as_bytes());
-    let mut mac = HmacSha256::new_from_slice(&state_key()?).ok()?;
-    mac.update(body64.as_bytes());
-    let sig = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    let mut store = oauth_state_store().lock().ok()?;
-    store.retain(|_, timestamp| issued_at.saturating_sub(*timestamp) <= 900);
-    if store.len() >= 4096 {
-        store.clear();
+fn google_start(headers: &HeaderMap, mode: &str, username: Option<&str>) -> Result<Response, (StatusCode, String)> {
+    let cfg = crate::oidc::Config::from_env().map_err(|m| (StatusCode::SERVICE_UNAVAILABLE, m))?;
+    let started = crate::oidc::begin(&cfg, &format!("admin-{mode}"), serde_json::json!({"username": username.unwrap_or("")}), GOOGLE_ADMIN_CALLBACK, None);
+    let mut resp = Json(serde_json::json!({"configured": true, "url": started.url})).into_response();
+    let secure = request_is_https(headers) || cfg.public_base.starts_with("https://");
+    if let Ok(v) = HeaderValue::from_str(&crate::oidc::binding_cookie(&started.binding, secure)) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
     }
-    store.insert(nonce, issued_at);
-    Some(format!("{}.{}", body64, sig))
-}
-fn verify_google_state(state: &str) -> Option<serde_json::Value> {
-    if state.len() > MAX_SIGNED_TOKEN_BYTES {
-        return None;
-    }
-    let (body64, sig) = state.rsplit_once('.')?;
-    if body64.len() > MAX_SIGNED_PAYLOAD_BYTES * 2 || sig.len() > 256 {
-        return None;
-    }
-    let mut mac = HmacSha256::new_from_slice(&state_key()?).ok()?;
-    mac.update(body64.as_bytes());
-    let expected = URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes());
-    if expected.as_bytes().ct_eq(sig.as_bytes()).unwrap_u8() != 1 {
-        return None;
-    }
-    let body = URL_SAFE_NO_PAD.decode(body64.as_bytes()).ok()?;
-    if body.len() > MAX_SIGNED_PAYLOAD_BYTES {
-        return None;
-    }
-    let value: serde_json::Value = serde_json::from_slice(&body).ok()?;
-    let issued_at = value.get("iat")?.as_u64()?;
-    let nonce = value.get("nonce")?.as_str()?;
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
-    if now.saturating_sub(issued_at) > 600 {
-        return None;
-    }
-    let mut store = oauth_state_store().lock().ok()?;
-    if store.remove(nonce).is_none() {
-        return None;
-    }
-    Some(value)
-}
-
-fn google_auth_url(
-    headers: &HeaderMap,
-    mode: &str,
-    username: Option<&str>,
-) -> Result<String, (StatusCode, String)> {
-    let client_id = google_client_id().ok_or((
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Google OAuth is not configured".to_string(),
-    ))?;
-    if google_client_secret().is_none() {
-        return Err((
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Google OAuth is not configured".to_string(),
-        ));
-    }
-    let mut url = Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
-    url.query_pairs_mut()
-        .append_pair("client_id", &client_id)
-        .append_pair("redirect_uri", &google_redirect_uri(headers))
-        .append_pair("response_type", "code")
-        .append_pair("scope", "openid email profile")
-        .append_pair("prompt", "select_account")
-        .append_pair(
-            "state",
-            &sign_google_state(mode, username).ok_or((
-                StatusCode::SERVICE_UNAVAILABLE,
-                "OAuth state signing is not configured".to_string(),
-            ))?,
-        );
-    Ok(url.to_string())
+    Ok(resp)
 }
 
 #[derive(Deserialize)]
@@ -1529,7 +1399,7 @@ pub async fn change_password(
 pub async fn google_bind_url(
     State(state): State<AuthAppState>,
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     let username = current_username(&state.auth, &headers)
         .await
         .ok_or((StatusCode::UNAUTHORIZED, "auth required".to_string()))?;
@@ -1539,17 +1409,13 @@ pub async fn google_bind_url(
             "Create a database admin user before binding Google SSO".to_string(),
         ));
     }
-    Ok(Json(
-        serde_json::json!({"configured": google_configured(), "url": google_auth_url(&headers, "bind", Some(&username))?}),
-    ))
+    google_start(&headers, "bind", Some(&username))
 }
 
 pub async fn google_login_url(
     headers: HeaderMap,
-) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    Ok(Json(
-        serde_json::json!({"configured": google_configured(), "url": google_auth_url(&headers, "login", None)?}),
-    ))
+) -> Result<Response, (StatusCode, String)> {
+    google_start(&headers, "login", None)
 }
 
 pub async fn google_unbind(
@@ -1573,27 +1439,22 @@ pub async fn google_unbind(
     Ok(Json(serde_json::json!({"ok":true})))
 }
 
-#[derive(Deserialize)]
-struct GoogleTokenResponse {
-    access_token: String,
-}
-#[derive(Deserialize)]
-struct GoogleUserInfo {
-    sub: String,
-    email: Option<String>,
-}
-
 pub async fn google_callback(
     State(state): State<AuthAppState>,
     headers: HeaderMap,
     Query(q): Query<GoogleCallbackQuery>,
 ) -> Response {
+    let secure = request_is_https(&headers);
     let fail = |msg: &str| {
-        Redirect::temporary(&format!(
+        let mut r = Redirect::temporary(&format!(
             "/?google_error={}",
             url::form_urlencoded::byte_serialize(msg.as_bytes()).collect::<String>()
         ))
-        .into_response()
+        .into_response();
+        if let Ok(v) = HeaderValue::from_str(&crate::oidc::clear_binding_cookie(secure)) {
+            r.headers_mut().append(header::SET_COOKIE, v);
+        }
+        r
     };
     if let Some(e) = q.error.as_deref() {
         return fail(e);
@@ -1601,61 +1462,45 @@ pub async fn google_callback(
     let Some(code) = q.code.as_deref() else {
         return fail("missing_code");
     };
-    let Some(st) = q.state.as_deref().and_then(verify_google_state) else {
-        return fail("bad_state");
+    let pending = match crate::oidc::take_pending(&headers, q.state.as_deref().unwrap_or("")) {
+        Ok(p) if p.purpose.starts_with("admin-") => p,
+        Ok(_) => return fail("bad_state"),
+        Err(e) => return fail(&e),
     };
-    let mode = st.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+    let st = pending.data.clone();
+    let mode = pending.purpose.trim_start_matches("admin-").to_string();
+    let mode = mode.as_str();
     if mode == "bind" {
+        // The pending sign-in was created by an authenticated request and is bound to this
+        // browser by cookie.  If this browser is signed in as someone else, refuse.
         let expected = st.get("username").and_then(|v| v.as_str()).unwrap_or("");
-        if expected.is_empty() || current_username(&state.auth, &headers).await.as_deref() != Some(expected) {
+        if expected.is_empty() {
             return fail("bind_session_mismatch");
         }
+        if let Some(current) = current_username(&state.auth, &headers).await {
+            if current != expected {
+                return fail("bind_session_mismatch");
+            }
+        }
     }
-    let client_id = match google_client_id() {
-        Some(v) => v,
-        None => return fail("google_not_configured"),
+    let cfg = match crate::oidc::Config::from_env() {
+        Ok(c) => c,
+        Err(_) => return fail("google_not_configured"),
     };
-    let client_secret = match google_client_secret() {
-        Some(v) => v,
-        None => return fail("google_not_configured"),
-    };
-    let client = reqwest::Client::new();
-    let token = match client
-        .post("https://oauth2.googleapis.com/token")
-        .form(&[
-            ("code", code),
-            ("client_id", &client_id),
-            ("client_secret", &client_secret),
-            ("redirect_uri", &google_redirect_uri(&headers)),
-            ("grant_type", "authorization_code"),
-        ])
-        .send()
-        .await
-    {
-        Ok(r) => match read_google_json::<GoogleTokenResponse>(r).await {
-            Ok(t) => t,
-            Err(_) => return fail("token_parse_failed"),
-        },
-        Err(_) => return fail("token_exchange_failed"),
-    };
-    let info = match client
-        .get("https://openidconnect.googleapis.com/v1/userinfo")
-        .bearer_auth(&token.access_token)
-        .send()
-        .await
-    {
-        Ok(r) => match read_google_json::<GoogleUserInfo>(r).await {
-            Ok(i) => i,
-            Err(_) => return fail("userinfo_parse_failed"),
-        },
-        Err(_) => return fail("userinfo_failed"),
+    let info = match crate::oidc::finish(&cfg, &pending, code).await {
+        Ok(i) => i,
+        Err(e) => {
+            log::warn!("google sign-in rejected: {}", e);
+            return fail(&e);
+        }
     };
     if mode == "bind" {
         let username = st.get("username").and_then(|v| v.as_str()).unwrap_or("");
         if username.is_empty() || username == "admin" {
             return fail("bad_bind_user");
         }
-        let email = info.email.unwrap_or_default();
+        // Only a Google-verified email is recorded.
+        let email = info.email.clone().unwrap_or_default();
         if let Err(e) = state
             .repository
             .bind_google_account(

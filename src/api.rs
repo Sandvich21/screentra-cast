@@ -1214,6 +1214,14 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/layouts/{id}/data-binding",
             get(crate::interactive_data::get_binding_handler).put(crate::interactive_data::put_binding_handler),
         )
+        .route("/api/layouts/{id}/test-submit", post(crate::destinations::test_submit_handler))
+        .route("/api/layouts/{id}/deliveries", get(crate::destinations::deliveries_handler))
+        .route("/api/deliveries/{id}/retry", post(crate::destinations::retry_handler))
+        .route(
+            "/api/destinations/google",
+            get(crate::destinations::google_get_handler).put(crate::destinations::google_put_handler).delete(crate::destinations::google_delete_handler),
+        )
+        .route("/api/destinations/google/check", post(crate::destinations::google_check_handler))
         .route("/api/data/tables", get(crate::interactive_data::list_tables_handler).post(crate::interactive_data::create_table_handler))
         .route("/api/data/templates", get(crate::interactive_data::templates_handler))
         .route("/api/data/tables/from-layout", post(crate::interactive_data::from_layout_handler))
@@ -1842,6 +1850,8 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/screenshots",
             get(crate::screenshot::list_screenshots),
         )
+        // E-sign forms add-on: its own namespace, tables and UI (src/esign).
+        .merge(crate::esign::router())
         .layer(axum::middleware::from_fn_with_state(
             rate_limit_state,
             crate::api::rate_limit_files_layer,
@@ -11810,6 +11820,7 @@ mod signed_client_package_http_tests {
             client_service: None,
             client_sha256: None,
             client_api_version: None,
+            admin_pages: Vec::new(),
         };
         crate::addons::install(initial.clone()).expect("install declarative test addon");
         let mut updated = initial;
@@ -11899,6 +11910,7 @@ mod signed_client_package_http_tests {
             client_service: None,
             client_sha256: None,
             client_api_version: None,
+            admin_pages: Vec::new(),
         };
         crate::addons::install(initial).expect("install declarative test addon");
 
@@ -12253,6 +12265,7 @@ mod audit_validation_tests {
             client_service: None,
             client_sha256: None,
             client_api_version: None,
+            admin_pages: Vec::new(),
         };
         crate::addons::install(manifest).expect("install test addon");
         std::fs::create_dir_all(&staged_dir).unwrap();

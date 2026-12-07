@@ -953,7 +953,7 @@ function buildWidgetHTML(w) {
   var html = '<div' + wrapClass + wrapAttrs + runtimeAttrs + ' style="' + styleStr + '">';
   if (interactive) {
     if (w.widget_type === 'textbox') {
-      html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || 'Text') + '</span>' + (p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value" value="' + ripleyTplEsc(p.value||'') + '" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
+      html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || 'Text') + '</span>' + (p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value"' + (p.masked ? ' type="password" inputmode="numeric" autocomplete="off"' : '') + ' value="' + (p.masked ? '' : ripleyTplEsc(p.value||'')) + '" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
     } else if (w.widget_type === 'dropdown') {
       html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || 'Choose') + '</span><select data-interactive-value="selected" style="font:inherit;padding:.5em;border-radius:.5em;">' + [''].concat(p.options||[]).map(function(o){return '<option value="'+ripleyTplEsc(o)+'" '+(o===(p.selected||'')?'selected':'')+'>'+ripleyTplEsc(o||'— Select —')+'</option>';}).join('') + '</select></label>';
     } else if (w.widget_type === 'checkbox') {
@@ -1297,7 +1297,7 @@ function interactiveFieldForWidget(capture, w) {
 }
 
 function interactiveCollectValues(layout, widgets, root) {
-  var capture = layout.data_capture, values = {}, byKey = {};
+  var capture = layout.data_capture, values = {}, byKey = {}, byWidget = {};
   widgets.forEach(function(w){
     if (!INTERACTIVE_VALUE_TYPES[w.widget_type]) return;
     var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(w.id) + '"]');
@@ -1308,8 +1308,11 @@ function interactiveCollectValues(layout, widgets, root) {
     if (typeof value === 'string') value = value.trim();
     values[key] = value;
     byKey[key] = node;
+    // Layouts with several destinations send each widget's value by widget id; errors come back as "w:<id>".
+    byWidget[w.id] = value;
+    byKey['w:' + w.id] = node;
   });
-  return {values: values, nodes: byKey};
+  return {values: values, nodes: byKey, widgets: byWidget};
 }
 
 function interactiveClearErrors(root) {
@@ -1435,6 +1438,8 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
     consent: capture.consent_text ? true : undefined,
   };
   if (capture.schema_version != null) body.schema_version = capture.schema_version;
+  var esignTestMode = (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode && new URLSearchParams(window.location.search).get('esign_test') === '1');
+  if ((capture.destinations && capture.destinations.length) || esignTestMode) body.widget_values = collected.widgets;
   // Offline (the cached renderer, or a hand-off to it) nobody else validates the record before it is spooled.
   var localErrors = interactiveValidateLocally(capture, collected.values);
   function rejectLocally() {
@@ -1445,7 +1450,11 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
   if (ripleyEmbedMode && localErrors.length) return rejectLocally();
   var res;
   try {
-    res = await playerFetch('/api/data/submit', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
+    var esignTest = (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode && new URLSearchParams(window.location.search).get('esign_test') === '1');
+    var submitUrl = esignTest ? '/api/layouts/' + encodeURIComponent(layout.id) + '/test-submit' : '/api/data/submit';
+    var submitHeaders = {'Content-Type':'application/json'};
+    if (esignTest) { try { var tok = localStorage.getItem('signage.adminToken'); if (tok) submitHeaders['Authorization'] = 'Bearer ' + tok; } catch (_e) {} }
+    res = await playerFetch(submitUrl, {method:'POST', headers:submitHeaders, body: JSON.stringify(body)});
   } catch (e) {
     if (localErrors.length && PLAYER_RENDERER_URL) return rejectLocally();
     if (interactiveOfflineHandoff(body)) return {ok:true, queued:true, handoff:true};
@@ -1519,7 +1528,12 @@ async function runInteractiveSubmit(clientId, layout, widgets, root) {
   if (layout && layout.data_capture && layout.data_capture.table_id) {
     var result = await submitInteractiveRecord(clientId, layout, widgets, root);
     if (result.ok && result.handoff) { interactiveResetForm(root); return result; }
-    if (result.ok) { interactiveThankYou(root, layout.data_capture); interactiveResetForm(root); }
+    if (result.ok) {
+      if (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode && new URLSearchParams(window.location.search).get('esign_test') === '1') {
+        try { window.parent.postMessage({ type: 'esign-test-result', data: result.data || {} }, window.location.origin); } catch (_e) {}
+        interactiveBanner(root, (result.data && result.data.message) || 'Test only: nothing was stored.');
+      } else { interactiveThankYou(root, layout.data_capture); interactiveResetForm(root); }
+    }
     else interactiveBanner(root, result.message);
     return result;
   }
