@@ -2844,6 +2844,7 @@ mod tests {
         // A hard-linked copy (as rollback snapshots made with `cp -al` leave behind) must not make the backup
         // unrestorable.
         std::fs::hard_link(data_dir.join("esign/pdfs/sealed.pdf"), install_dir.join("sealed-link.pdf")).unwrap();
+        std::fs::set_permissions(data_dir.join("esign/pdfs"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let key_file = parent.join("backup.key");
         std::fs::write(&key_file, "11".repeat(32)).unwrap();
         std::fs::set_permissions(&key_file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
@@ -2920,6 +2921,11 @@ mod tests {
         assert_eq!(restored_db.get_addon_storage("example.weather", "settings").await.unwrap().as_deref(), Some("{\"units\":\"metric\"}"));
         assert_eq!(std::fs::read(data_dir.join("esign/pdfs/sealed.pdf")).unwrap(), b"%PDF-1.7 sealed");
         assert_eq!(std::fs::read(install_dir.join("sealed-link.pdf")).unwrap(), b"%PDF-1.7 sealed");
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(data_dir.join("esign/pdfs")).unwrap().permissions()) & 0o777,
+            0o700,
+            "private directories stay private after a restore"
+        );
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         let pre_restore_dir = payload["result"]["pre_restore_dir"].as_str().unwrap().to_string();
         // No decrypted copy is left anywhere.
