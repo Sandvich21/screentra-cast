@@ -1,0 +1,105 @@
+// "Send data to": the Integrations entry is gone, the per-widget mapping rules, the saved payload and the
+// player's per-widget values. Loads the real files with small stubs (no browser).
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const read = (f) => fs.readFileSync(path.join(__dirname, '..', 'static', f), 'utf8');
+
+// ── Integrations is gone from the Properties drop-down ───────────────────────
+const editor = read('js/editor.js');
+const selector = editor.slice(editor.indexOf('_buildPaneSelectorHtml() {'), editor.indexOf('_wirePaneSelector() {'));
+assert.ok(!/integrations/i.test(selector), 'the Properties drop-down has no Integrations entry');
+assert.match(selector, /value="widget"[\s\S]*value="page"[\s\S]*value="slideshow"/);
+assert.match(selector, /id="ix-dest-root"/, 'the Send data to menu sits directly under the Properties drop-down');
+assert.ok(!/Integrations coming soon/.test(editor));
+assert.match(editor, /saved !== 'integrations'/, 'a stored "integrations" choice falls back to widget properties');
+
+// ── editor-data.js with stubs ────────────────────────────────────────────────
+const Editor = { renderLayoutCanvasProperties() {}, _wirePaneSelector() {}, renderLayoutWidgetProps() {}, ixShowRevisions() {} };
+const sandbox = { Editor, window: {}, document: { readyState: 'complete', addEventListener() {}, body: {} }, localStorage: { getItem() { return null; }, setItem() {} }, fetch() { throw new Error('no network'); }, console };
+sandbox.window = sandbox;
+vm.createContext(sandbox);
+vm.runInContext(read('js/editor-data.js'), sandbox);
+const IX = sandbox.window.EditorData;
+assert.ok(IX && typeof IX.mapOf === 'function' && typeof IX.setMap === 'function' && typeof IX.bindingPayload === 'function');
+['ixRenderDestMenu', 'ixPaintDestMenu', 'ixRenderDeliveries', 'ixRenderFieldBinding'].forEach((n) => assert.strictEqual(typeof Editor[n], 'function', n));
+assert.strictEqual(Editor.ixRenderDataPanel, undefined, 'the old Data capture panel moved into the Send data to menu');
+
+// A widget set up before destinations existed keeps its mapping on the matching destination.
+const tableWidget = { id: 'a', type: 'textbox', props: { data_field_id: 'b6a7c0de-1111-4222-8333-444455556666' } };
+assert.strictEqual(IX.mapOf(tableWidget, 'data'), 'b6a7c0de-1111-4222-8333-444455556666');
+assert.strictEqual(IX.mapOf(tableWidget, 'esign'), '');
+const formWidget = { id: 'b', type: 'textbox', props: { data_field_id: 'f.department' } };
+assert.strictEqual(IX.mapOf(formWidget, 'esign'), 'f.department');
+assert.strictEqual(IX.mapOf(formWidget, 'data'), '');
+
+// Mapping to a second destination does not lose the first one, and the primary destination keeps data_field_id.
+IX.setMap(formWidget, 'data', 'field-uuid', ['data', 'esign']);
+assert.deepStrictEqual(JSON.parse(JSON.stringify(formWidget.props.dest_fields)), { esign: 'f.department', data: 'field-uuid' });
+assert.strictEqual(formWidget.props.data_field_id, 'field-uuid', 'data is first, so it is the primary mapping');
+IX.setMap(formWidget, 'data', '', ['data', 'esign']);
+assert.strictEqual(formWidget.props.data_field_id, undefined);
+assert.deepStrictEqual(JSON.parse(JSON.stringify(formWidget.props.dest_fields)), { esign: 'f.department' });
+// A PIN box is masked as soon as it is mapped.
+const pin = { id: 'p', type: 'textbox', props: {} };
+IX.setMap(pin, 'esign', '$pin', ['esign']);
+assert.strictEqual(pin.props.masked, true);
+assert.strictEqual(pin.props.data_field_id, '$pin');
+IX.setMap(pin, 'esign', '', ['esign']);
+assert.strictEqual(pin.props.dest_fields, undefined);
+
+// What "Save data settings" sends.
+const payload = IX.bindingPayload({ destinations: ['google', 'data'], multi: true, table_id: 't1', esign: { template_id: 'x' }, google: { spreadsheet: 's' }, thank_you_message: ' Thanks ', thank_you_seconds: 0, idle_seconds: 30, consent_text: '' });
+assert.deepStrictEqual(JSON.parse(JSON.stringify(payload.destinations)), ['data', 'google'], 'destinations are always listed in the fixed order');
+assert.strictEqual(payload.multi, true);
+assert.strictEqual(payload.table_id, 't1');
+assert.strictEqual(payload.esign, null, 'settings of a destination that is not chosen are dropped');
+assert.strictEqual(payload.google.spreadsheet, 's');
+assert.strictEqual(payload.thank_you_message, 'Thanks');
+assert.strictEqual(payload.thank_you_seconds, 4);
+assert.strictEqual(payload.consent_text, null);
+const single = IX.bindingPayload({ destinations: ['esign'], multi: false, table_id: 't1', esign: { template_id: 'x' }, google: null });
+assert.strictEqual(single.table_id, null);
+assert.strictEqual(single.multi, false);
+assert.deepStrictEqual(JSON.parse(JSON.stringify(single.destinations)), ['esign']);
+
+// The three destinations and the checkbox are in the menu's markup.
+const dd = read('js/editor-data.js');
+assert.match(dd, /Send data to/);
+assert.match(dd, /Send to more than one destination/);
+['Data collection', 'E-signature form', 'Google apps'].forEach((l) => assert.ok(dd.includes(l), l));
+assert.match(dd, /Connect Google…/);
+assert.match(dd, /id="ix-multi"/);
+
+// ── The player sends each widget's value by widget id ────────────────────────
+const player = read('js/player.js');
+const grab = (name) => { const i = player.indexOf(`function ${name}(`); assert.ok(i >= 0, name); let depth = 0, j = player.indexOf('{', i); const start = i; for (; j < player.length; j++) { if (player[j] === '{') depth++; else if (player[j] === '}' && --depth === 0) break; } return player.slice(start, j + 1); };
+const ctx = {
+  INTERACTIVE_VALUE_TYPES: { textbox: 1, dropdown: 1 },
+  CSS: { escape: (s) => s },
+  interactiveWidgetValue: (w, node) => node.value,
+};
+vm.createContext(ctx);
+vm.runInContext([grab('interactiveFallbackKey'), grab('interactiveFieldForWidget'), grab('interactiveCollectValues')].join('\n'), ctx);
+const nodes = { w1: { value: ' Ada ' }, w2: { value: 'Front desk' } };
+const root = { querySelector: (sel) => nodes[/"(.+)"/.exec(sel)[1]] || null };
+const layout = { data_capture: { fields: [{ id: 'f.name', key: 'f.name' }] } };
+const widgets = [{ id: 'w1', widget_type: 'textbox', props: { data_field_id: 'f.name', label: 'Name' } }, { id: 'w2', widget_type: 'textbox', props: { label: 'Department' } }, { id: 'w3', widget_type: 'button', props: {} }];
+const got = ctx.interactiveCollectValues(layout, widgets, root);
+assert.deepStrictEqual(JSON.parse(JSON.stringify(got.values)), { 'f.name': 'Ada', department: 'Front desk' }, 'values keep the primary destination keys');
+assert.deepStrictEqual(JSON.parse(JSON.stringify(got.widgets)), { w1: 'Ada', w2: 'Front desk' });
+assert.strictEqual(got.nodes['w:w1'], nodes.w1, 'errors for a widget come back as w:<id>');
+assert.strictEqual(got.nodes['f.name'], nodes.w1);
+assert.match(player, /capture\.destinations && capture\.destinations\.length\) \|\| esignTestMode\) body\.widget_values = collected\.widgets/);
+assert.match(player, /'\/api\/layouts\/' \+ encodeURIComponent\(layout\.id\) \+ '\/test-submit'/, 'test mode never posts to the real submit route');
+
+// ── The preview never saves, and Submit runs the test route ──────────────────
+const preview = read('js/preview.js');
+assert.match(preview, /async function previewTestSubmit/);
+assert.match(preview, /\/test-submit/);
+assert.ok(!/fetch\('\/api\/interactive\/submit'/.test(preview), 'no real writes from the preview');
+assert.match(preview, /action==='submit_page'\)\{return previewTestSubmit/);
+
+console.log('destinations.integration.js: ok');

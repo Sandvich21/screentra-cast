@@ -169,6 +169,15 @@ class RecordPinningTests(unittest.TestCase):
         r = renderer._normalize_offline_record({'id': str(uuid.uuid4()), 'layout_id': 'L1', 'values': {}, 'layout_revision': 5, 'schema_version': 2}, 'c', 1, self.cache)
         self.assertEqual((r['layout_revision'], r['schema_version']), (5, 2))
 
+    def test_widget_values_for_several_destinations_survive_the_spool(self):
+        wv = {'w-1': 'Ada', 'w-2': ['a', 'b']}
+        r = renderer._normalize_offline_record({'id': str(uuid.uuid4()), 'layout_id': 'L1', 'values': {}, 'widget_values': wv}, 'c', 1, self.cache)
+        self.assertEqual(r['widget_values'], wv)
+        r = renderer._normalize_offline_record({'id': str(uuid.uuid4()), 'layout_id': 'L1', 'values': {}, 'widget_values': 'nope'}, 'c', 1, self.cache)
+        self.assertNotIn('widget_values', r)
+        r = renderer._normalize_offline_record({'id': str(uuid.uuid4()), 'layout_id': 'L1', 'values': {}, 'widget_values': {str(i): 1 for i in range(501)}}, 'c', 1, self.cache)
+        self.assertNotIn('widget_values', r, 'an oversize map is dropped, not stored')
+
     def test_other_layouts_get_no_guessed_pin(self):
         r = renderer._normalize_offline_record({'id': str(uuid.uuid4()), 'layout_id': 'OTHER', 'values': {}}, 'c', 1, self.cache)
         self.assertNotIn('layout_revision', r)

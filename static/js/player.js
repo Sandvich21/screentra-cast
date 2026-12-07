@@ -1297,7 +1297,7 @@ function interactiveFieldForWidget(capture, w) {
 }
 
 function interactiveCollectValues(layout, widgets, root) {
-  var capture = layout.data_capture, values = {}, byKey = {};
+  var capture = layout.data_capture, values = {}, byKey = {}, byWidget = {};
   widgets.forEach(function(w){
     if (!INTERACTIVE_VALUE_TYPES[w.widget_type]) return;
     var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(w.id) + '"]');
@@ -1308,8 +1308,11 @@ function interactiveCollectValues(layout, widgets, root) {
     if (typeof value === 'string') value = value.trim();
     values[key] = value;
     byKey[key] = node;
+    // Layouts with several destinations send each widget's value by widget id; errors come back as "w:<id>".
+    byWidget[w.id] = value;
+    byKey['w:' + w.id] = node;
   });
-  return {values: values, nodes: byKey};
+  return {values: values, nodes: byKey, widgets: byWidget};
 }
 
 function interactiveClearErrors(root) {
@@ -1435,6 +1438,8 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
     consent: capture.consent_text ? true : undefined,
   };
   if (capture.schema_version != null) body.schema_version = capture.schema_version;
+  var esignTestMode = (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode && new URLSearchParams(window.location.search).get('esign_test') === '1');
+  if ((capture.destinations && capture.destinations.length) || esignTestMode) body.widget_values = collected.widgets;
   // Offline (the cached renderer, or a hand-off to it) nobody else validates the record before it is spooled.
   var localErrors = interactiveValidateLocally(capture, collected.values);
   function rejectLocally() {
@@ -1446,7 +1451,7 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
   var res;
   try {
     var esignTest = (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode && new URLSearchParams(window.location.search).get('esign_test') === '1');
-    var submitUrl = esignTest ? '/api/esign/test/layout' : '/api/data/submit';
+    var submitUrl = esignTest ? '/api/layouts/' + encodeURIComponent(layout.id) + '/test-submit' : '/api/data/submit';
     var submitHeaders = {'Content-Type':'application/json'};
     if (esignTest) { try { var tok = localStorage.getItem('signage.adminToken'); if (tok) submitHeaders['Authorization'] = 'Bearer ' + tok; } catch (_e) {} }
     res = await playerFetch(submitUrl, {method:'POST', headers:submitHeaders, body: JSON.stringify(body)});

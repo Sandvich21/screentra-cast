@@ -253,3 +253,7 @@ The PDF writer, the expression evaluator and the signature pad were written for 
 * Google sign-in is tested only against a mock Google. A real test needs your own OAuth client and a host name over HTTPS.
 * The kiosk fills step 1 of multi-step forms only. Later steps sign on the portal or by email.
 * Seal keys can't be rotated from the UI. To rotate one, replace the key file; old keys stay in `esign_keys`.
+
+## Sending layout entries to a form and other places
+
+A layout can send to this form, to a data table, to a Google Sheet, or to several of these at once. See [docs/destinations.md](../destinations.md).

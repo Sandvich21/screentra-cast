@@ -152,7 +152,8 @@
     const lines = [];
     const data = r.data || { fields: {} };
     for (const f of (currentDef().fields || [])) { const v = X.display((data.fields || {})[f.key], f.format); if (v) lines.push(`<div class="es-kv"><span>${esc(f.label)}</span><b>${esc(v)}</b></div>`); }
-    $('et-result-data').innerHTML = lines.length ? `<div class="es-kvs">${lines.join('')}</div>` : '';
+    const dest = (r.deliveries || []).map((d) => `<div class="es-kv"><span>${esc(d.label || d.destination)}</span><b>${esc(d.message || d.status || '')}</b></div>`);
+    $('et-result-data').innerHTML = (lines.length ? `<div class="es-kvs">${lines.join('')}</div>` : '') + (dest.length > 1 ? `<h3 class="es-h3" style="margin:14px 0 6px;">Where it would go</h3><div class="es-kvs">${dest.join('')}</div>` : '');
     const pdf = $('et-pdf');
     if (r.pdf_url) { pdf.hidden = false; pdf.src = r.pdf_url; } else { pdf.hidden = true; pdf.removeAttribute('src'); }
     const acts = [];
