@@ -1039,7 +1039,7 @@ impl PostgresStore {
         self.db().await?
             .query("SELECT id FROM scenes ORDER BY updated_at DESC LIMIT 10000", &[])
             .await
-            .and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(row.try_get(0)?) }).collect())
+            .and_then(|rows| rows.into_iter().map(|row| row.try_get(0)).collect())
             .map_err(|error| format!("list scenes: {error}"))
     }
 
@@ -2524,7 +2524,7 @@ impl PostgresStore {
         display_index: i64,
     ) -> Result<Option<(Option<String>, Option<String>, Option<i64>, Option<i64>, Option<f64>, bool, String, String)>, String> {
         let display_index = display_index as i32;
-        Ok(self.db().await?
+        self.db().await?
             .query_opt(
                 "SELECT connector, label, width, height, refresh_rate, enabled, orientation, control_method FROM client_displays WHERE client_id=$1 AND display_index=$2",
                 &[&client_id, &display_index],
@@ -2543,7 +2543,7 @@ impl PostgresStore {
                     row.col(7)?,
                 ))
             })
-            .transpose()?)
+            .transpose()
     }
 
     pub async fn set_display_control_method(
@@ -2873,7 +2873,7 @@ impl PostgresStore {
                 &[&client_id],
             )
             .await
-            .and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(row.try_get(0)?) }).collect())
+            .and_then(|rows| rows.into_iter().map(|row| row.try_get(0)).collect())
             .map_err(|error| format!("list client display blacklist: {error}"))
     }
 
