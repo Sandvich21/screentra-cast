@@ -349,6 +349,7 @@ fn submit(id: &str, layout_id: &str, revision: Option<i64>, values: Value) -> Su
         collected_at: Some("2026-12-06T12:00:00Z".into()),
         consent: None,
         session_id: None,
+        widget_values: Default::default(),
     }
 }
 

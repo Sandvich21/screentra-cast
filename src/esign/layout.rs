@@ -581,13 +581,15 @@ pub(super) async fn draft_json(repo: &ClientRepository, d: &Draft) -> Result<Val
     // What still blocks signing (required values, minimum rows, form checks).
     let missing = match template::compute(&def, &d.values) { Ok(_) => vec![], Err(e) => e };
     let entries = q(repo, "SELECT id, layout_id, layout_revision, client_id, identity_method, row_index, collected_at, received_at FROM esign_layout_entries WHERE draft_id = ?1 ORDER BY received_at LIMIT 500", &[DVal::t(&d.id)]).await?;
+    let ids: Vec<String> = entries.iter().map(|r| r[0].s()).collect();
+    let mut deliveries = crate::destinations::deliveries_for(repo, &ids).await;
     Ok(json!({
         "id": d.id, "template": {"id": t.id, "slug": t.slug, "name": t.name, "current_version": t.version}, "template_version": d.template_version,
         "definition": def, "title": d.title, "period": d.period, "status": d.status, "signature_required": d.signature_required,
         "signer": signer.map(|s| json!({"id": s.id, "name": s.name, "code": s.code, "anonymous": s.id == ANONYMOUS_SIGNER_ID})),
         "values": d.values, "data": d.data, "missing": missing, "version": d.version, "document_id": d.document_id,
         "created_at": d.created_at, "updated_at": d.updated_at, "source": d.source,
-        "entries": entries.iter().map(|r| json!({"id": r[0].s(), "layout_id": r[1].s(), "layout_revision": r[2].int(), "client_id": r[3].s(), "identity": r[4].s(), "row": r[5].int(), "collected_at": r[6].s(), "received_at": r[7].s()})).collect::<Vec<_>>(),
+        "entries": entries.iter().map(|r| json!({"id": r[0].s(), "layout_id": r[1].s(), "layout_revision": r[2].int(), "client_id": r[3].s(), "identity": r[4].s(), "row": r[5].int(), "collected_at": r[6].s(), "received_at": r[7].s(), "deliveries": deliveries.remove(&r[0].s()).unwrap_or_default()})).collect::<Vec<_>>(),
     }))
 }
 

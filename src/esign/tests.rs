@@ -857,12 +857,12 @@ pub(super) async fn publish_bound_layout(repo: &ClientRepository, template: &str
 pub(super) fn entry(layout_id: &str, rev: i64, client: &str, at: &str, values: Value) -> crate::interactive_data::SubmitPayload {
     crate::interactive_data::SubmitPayload {
         id: Uuid::new_v4().to_string(), client_id: client.into(), display_index: Some(0), layout_id: layout_id.into(), layout_revision: Some(rev),
-        values: values.as_object().cloned().unwrap(), collected_at: Some(at.into()), consent: None, session_id: None,
+        values: values.as_object().cloned().unwrap(), collected_at: Some(at.into()), consent: None, session_id: None, widget_values: Default::default(),
     }
 }
 
 pub(super) async fn submit_entry(repo: &ClientRepository, p: &crate::interactive_data::SubmitPayload) -> Result<(bool, Value), (StatusCode, Value)> {
-    let clone = crate::interactive_data::SubmitPayload { id: p.id.clone(), client_id: p.client_id.clone(), display_index: p.display_index, layout_id: p.layout_id.clone(), layout_revision: p.layout_revision, values: p.values.clone(), collected_at: p.collected_at.clone(), consent: p.consent, session_id: p.session_id.clone() };
+    let clone = crate::interactive_data::SubmitPayload { widget_values: p.widget_values.clone(), id: p.id.clone(), client_id: p.client_id.clone(), display_index: p.display_index, layout_id: p.layout_id.clone(), layout_revision: p.layout_revision, values: p.values.clone(), collected_at: p.collected_at.clone(), consent: p.consent, session_id: p.session_id.clone() };
     match crate::interactive_data::submit_record(repo, clone, true, Some("10.0.0.9")).await {
         Ok(crate::interactive_data::SubmitOutcome::Saved(v)) => Ok((true, v)),
         Ok(crate::interactive_data::SubmitOutcome::Duplicate(v)) => Ok((false, v)),

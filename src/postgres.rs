@@ -3167,6 +3167,7 @@ pub async fn apply_initial_schema() -> Result<(), String> {
         ("0011_esign_drafts", crate::esign::POSTGRES_MIGRATION_DRAFTS),
         ("0012_esign_template_drafts", crate::esign::POSTGRES_MIGRATION_TEMPLATE_DRAFTS),
         ("0013_esign_phase2", crate::esign::POSTGRES_MIGRATION_PHASE2),
+        ("0014_layout_destinations", crate::interactive_data::DESTINATIONS_SQL),
     ] {
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])

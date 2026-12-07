@@ -1214,6 +1214,14 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/layouts/{id}/data-binding",
             get(crate::interactive_data::get_binding_handler).put(crate::interactive_data::put_binding_handler),
         )
+        .route("/api/layouts/{id}/test-submit", post(crate::destinations::test_submit_handler))
+        .route("/api/layouts/{id}/deliveries", get(crate::destinations::deliveries_handler))
+        .route("/api/deliveries/{id}/retry", post(crate::destinations::retry_handler))
+        .route(
+            "/api/destinations/google",
+            get(crate::destinations::google_get_handler).put(crate::destinations::google_put_handler).delete(crate::destinations::google_delete_handler),
+        )
+        .route("/api/destinations/google/check", post(crate::destinations::google_check_handler))
         .route("/api/data/tables", get(crate::interactive_data::list_tables_handler).post(crate::interactive_data::create_table_handler))
         .route("/api/data/templates", get(crate::interactive_data::templates_handler))
         .route("/api/data/tables/from-layout", post(crate::interactive_data::from_layout_handler))

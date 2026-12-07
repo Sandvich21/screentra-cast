@@ -23,7 +23,7 @@
 //! (`esign_drafts`, `esign_layout_entries`, `0011_esign_drafts.sql`).
 
 mod builder;
-mod sandbox;
+pub(crate) mod sandbox;
 pub mod expr;
 pub mod mail;
 pub mod portal;
@@ -38,6 +38,8 @@ mod widths;
 mod tests;
 #[cfg(test)]
 mod tests_p2;
+#[cfg(test)]
+mod dest_tests;
 
 use crate::api::ClientRepository;
 use crate::interactive_data::{q, tx, x, DStmt, DVal, FieldError, OpError, TxError};

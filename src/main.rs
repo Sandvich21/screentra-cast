@@ -7,6 +7,7 @@ mod addon_capabilities;
 mod auth;
 mod backup_api;
 mod db;
+mod destinations;
 mod display;
 mod esign;
 mod discovery;
@@ -707,6 +708,9 @@ async fn main() {
     tokio::spawn(async move {
         crate::schedule::run_repository_scheduler(scheduler_repository).await;
     });
+
+    // Sends layout entries that are waiting for a destination (a Google Sheet, mostly) and retries failures.
+    crate::destinations::spawn_worker(runtime_state.client_repository());
 
     // Background task: periodic maintenance. Every 15 minutes:
     // purge expired sessions and count stale clients. Both calls

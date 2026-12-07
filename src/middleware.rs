@@ -424,6 +424,12 @@ fn required_capability(path: &str, method: &str) -> &'static str {
         }
         return if is_unsafe_method(method) { "esign_manage" } else { "esign_view" };
     }
+    if path == "/api/destinations/google/check" && method == "POST" {
+        return "manage_layouts";
+    }
+    if path.starts_with("/api/deliveries/") && method == "POST" {
+        return "manage_layouts";
+    }
     if path == "/api/data" || path.starts_with("/api/data/") {
         if path.ends_with("/export.csv") {
             return "data_export";
@@ -825,6 +831,15 @@ mod authorization_tests {
         assert!(is_open_path("/api/esign/preview/abc.pdf", "GET"));
         assert_eq!(required_capability("/api/esign/test/sign", "POST"), "esign_view");
         assert_eq!(required_capability("/api/esign/test/layout", "POST"), "esign_view");
+        assert_eq!(required_capability("/api/layouts/l1/test-submit", "POST"), "manage_layouts");
+        assert_eq!(required_capability("/api/layouts/l1/deliveries", "GET"), "viewer");
+        assert_eq!(required_capability("/api/deliveries/d1/retry", "POST"), "manage_layouts");
+        assert_eq!(required_capability("/api/destinations/google", "GET"), "viewer");
+        assert_eq!(required_capability("/api/destinations/google", "PUT"), "server_admin", "the Google key is for administrators only");
+        assert_eq!(required_capability("/api/destinations/google", "DELETE"), "server_admin");
+        assert_eq!(required_capability("/api/destinations/google/check", "POST"), "manage_layouts");
+        assert!(!is_open_path("/api/layouts/l1/deliveries", "GET"));
+        assert!(!is_open_path("/api/layouts/l1/test-submit", "POST"));
         assert_eq!(required_capability("/api/esign/templates/t1/test", "GET"), "esign_view");
         assert_eq!(required_capability("/api/esign/signers", "GET"), "esign_view");
         assert_eq!(required_capability("/api/esign/signers", "POST"), "esign_manage");

@@ -247,19 +247,14 @@ async fn peek_identity(repo: &ClientRepository, code: &str, pin: &str) -> Result
 }
 
 pub(super) async fn layout_handler(State(repo): State<ClientRepository>, Json(p): Json<SubmitPayload>) -> Response {
-    match layout_test(&repo, &p).await {
+    match crate::destinations::test_submit(&repo, &p).await {
         Ok(v) => Json(v).into_response(),
         Err(r) => r,
     }
 }
 
-async fn layout_test(repo: &ClientRepository, p: &SubmitPayload) -> Result<Value, Response> {
-    let mut layout = repo.get_layout(&p.layout_id).await.map_err(|e| OpError::Internal(e).into_response())?.ok_or_else(|| deny(StatusCode::NOT_FOUND, "Layout not found"))?;
-    crate::interactive_data::attach_data_capture(repo, &mut layout).await.map_err(|e| e.into_response())?;
-    let capture = layout.data_capture.clone().ok_or_else(|| deny(StatusCode::CONFLICT, "This layout is not bound to an e-sign form"))?;
-    if capture.get("kind").and_then(Value::as_str) != Some("esign") {
-        return Err(deny(StatusCode::CONFLICT, "This layout is not bound to an e-sign form"));
-    }
+/// What an e-sign entry would do, without storing, emailing, sealing or counting anything.
+pub(crate) async fn esign_dry_run(repo: &ClientRepository, p: &SubmitPayload, capture: &Value) -> Result<Value, Response> {
     let b: layout::EsignBinding = serde_json::from_value(capture.get("esign").cloned().unwrap_or(Value::Null)).map_err(|_| deny(StatusCode::CONFLICT, "This layout's form binding is damaged"))?;
     let t = load_template(repo, &b.template_id).await.map_err(|e| e.into_response())?.filter(|t| !t.archived).ok_or_else(|| deny(StatusCode::CONFLICT, "The form for this layout is not available any more"))?;
     let pinned = capture.get("schema_version").and_then(Value::as_i64).unwrap_or(t.version);
