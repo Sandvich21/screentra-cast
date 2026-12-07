@@ -67,6 +67,24 @@ fn describe_database_url(url: &str) -> String {
     }
 }
 
+/// TCP hosts in the connection config that are not loopback (their traffic would cross the network in clear text).
+fn remote_tcp_hosts(config: &tokio_postgres::Config) -> Vec<String> {
+    config
+        .get_hosts()
+        .iter()
+        .filter_map(|host| match host {
+            tokio_postgres::config::Host::Tcp(name) => Some(name.clone()),
+            #[cfg(unix)]
+            tokio_postgres::config::Host::Unix(_) => None,
+        })
+        .filter(|name| {
+            let bare = name.trim_start_matches('[').trim_end_matches(']');
+            !(bare.eq_ignore_ascii_case("localhost")
+                || bare.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false))
+        })
+        .collect()
+}
+
 fn persisted_layout_id(layout_id: &str) -> Option<&str> {
     (!layout_id.trim().is_empty()).then_some(layout_id)
 }
@@ -104,6 +122,14 @@ fn build_pool(url: &str) -> Result<deadpool_postgres::Pool, String> {
     let config: tokio_postgres::Config = url
         .parse()
         .map_err(|error| format!("invalid PostgreSQL connection string: {error}"))?;
+    let remote = remote_tcp_hosts(&config);
+    if !remote.is_empty() {
+        log::warn!(
+            "PostgreSQL host {} is not local and the connection is not encrypted (this build has no PostgreSQL TLS); \
+             use a Unix socket or localhost, or tunnel the connection",
+            remote.join(", ")
+        );
+    }
     let manager = deadpool_postgres::Manager::from_config(
         config,
         NoTls,
@@ -3296,6 +3322,17 @@ mod tests {
         let described = describe_database_url("postgres://board:secret@db.example:6543/screentra");
         assert_eq!(described, "PostgreSQL screentra on db.example:6543");
         assert!(!described.contains("secret") && !describe_database_url("garbage=").contains("secret"));
+    }
+
+    #[test]
+    fn only_non_loopback_tcp_hosts_count_as_remote() {
+        let remote = |url: &str| super::remote_tcp_hosts(&url.parse().unwrap());
+        assert!(remote("host=/var/run/postgresql dbname=x").is_empty());
+        assert!(remote("host=localhost dbname=x").is_empty());
+        assert!(remote("postgres://u@127.0.0.1/x").is_empty());
+        assert!(remote("host=::1 dbname=x").is_empty());
+        assert_eq!(remote("postgres://u@db.example:6543/x"), vec!["db.example".to_string()]);
+        assert_eq!(remote("host=10.0.0.5 dbname=x"), vec!["10.0.0.5".to_string()]);
     }
 
     #[test]
