@@ -2,7 +2,7 @@
 //! independence of failures, idempotency, retries, migration and test mode
 //! (Data Tables and Google Sheets here; the e-signature destination through the
 //! bridge is covered in `esign_bridge::tests`), and what is left of the removed
-//! built-in e-sign add-on (0.1.19): its published revisions and kept entries are
+//! built-in e-sign add-on (0.1.20): its published revisions and kept entries are
 //! refused cleanly, and the e-signature destination needs the bridge.
 
 use crate::api::ClientRepository;

@@ -10,6 +10,6 @@ into the Screentra Cast core (`src/esign_bridge`): System → Add-ons → Signed
 * While e-sign is unreachable, anonymous / external entries wait in the delivery queue; code + PIN and kiosk entries
   are refused with "signing unavailable" (PINs are never stored).
 * The only provider of the **E-signature form** destination: the built-in E-Signatures add-on (`screentra.esign`)
-  was removed in Screentra Cast 0.1.19.
+  was removed in Screentra Cast 0.1.20.
 
 See `docs/esign/bridge.md` in the Screentra Cast repository.

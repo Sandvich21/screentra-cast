@@ -794,7 +794,7 @@ mod authorization_tests {
 
     #[test]
     fn removed_builtin_esign_routes_are_not_open_and_destination_routes_keep_their_policy() {
-        // The built-in e-sign add-on (kiosk, portal, emailed links, PDF previews) was removed in 0.1.19.
+        // The built-in e-sign add-on (kiosk, portal, emailed links, PDF previews) was removed in 0.1.20.
         for (path, method) in [
             ("/api/esign/kiosk/config", "GET"), ("/api/esign/kiosk/identify", "POST"), ("/api/esign/portal/me", "GET"),
             ("/api/esign/link/sign", "POST"), ("/api/esign/preview/abc.pdf", "GET"), ("/api/esign/signers", "GET"),

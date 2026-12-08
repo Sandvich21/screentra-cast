@@ -5,7 +5,7 @@ lookup, the weather widget renderers and Meteocons) as a v2 add-on.
 
 ```
 package/            what gets packed (every file is collected by `screentra-addon pack`)
-  manifest.json     id screentra.weather, version == server release (compat min 0.1.12 / max 0.1.20, exclusive; bumped with each core release so servers that already have an older copy replace it on seed)
+  manifest.json     id screentra.weather, version == server release (compat min 0.1.12 / max 0.1.21, exclusive; bumped with each core release so servers that already have an older copy replace it on seed)
   wasm/weather.wasm provider "nws" (fuel 60M; a forecast uses ~17.5M)
   web/              widget "forecast": sandboxed frame = SDK + core template engine (template-sdk.js)
                     + classic templates (classic.js) + Meteocons (MIT, see meteocons/LICENSE.txt)

@@ -172,6 +172,24 @@ fn first_party_seed_packages_accept_this_server_version() {
 }
 
 #[test]
+fn bundled_first_party_manifests_pass_package_validation() {
+    // The v0.1.19 release pack failed on "description is too long" (the e-sign bridge description grew past the
+    // 500-character limit) after CI had passed, because only the release workflow packs the seed. Validate here.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in ["screentra-weather", "screentra-traffic", "screentra-camera", "screentra-esign-bridge"] {
+        let path = root.join(format!("addon-packages/{name}/package/manifest.json"));
+        // Validate exactly what `screentra-addon pack` would produce (as `screentra-addon validate <dir>` does).
+        let dir = path.parent().unwrap();
+        let (bytes, files) = super::container::collect_directory(dir, &Limits::default())
+            .unwrap_or_else(|e| panic!("{name}: cannot collect {dir:?}: {e}"));
+        let template: PackageManifest = serde_json::from_slice(&bytes).unwrap_or_else(|e| panic!("{name}: manifest.json: {e}"));
+        let finalized = super::builder::finalize_manifest(template, &files)
+            .unwrap_or_else(|e| panic!("{name} manifest does not pass package validation: {e}"));
+        PackageManifest::parse(&finalized).unwrap_or_else(|e| panic!("{name} packed manifest does not parse: {e}"));
+    }
+}
+
+#[test]
 fn compatibility_uses_real_semver_including_release_candidates() {
     let (key, trust) = first_party();
     let build = |min: Option<&str>, max: Option<&str>| {
