@@ -610,7 +610,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
 
     #[tokio::test]
     async fn legacy_esign_migrations_stay_in_the_ledger_and_upgrades_rerun_cleanly() {
-        // The built-in e-sign add-on was removed in 0.1.19; its migrations are kept so fresh installs and
+        // The built-in e-sign add-on was removed in 0.1.20; its migrations are kept so fresh installs and
         // upgraded servers share one history, and its tables are left alone (never dropped on upgrade).
         let url = crate::test_db::fresh_url().await;
         let db = crate::postgres::PostgresStore::connect_url(&url).await.expect("open");

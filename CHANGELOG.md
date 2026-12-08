@@ -2,9 +2,9 @@
 
 ## [Unreleased]
 
-## [v0.1.19] — 2026-12-07
+## [v0.1.20] — 2026-12-08
 
-Notes: [`docs/release-notes/2026-12-07-0.1.19.md`](docs/release-notes/2026-12-07-0.1.19.md).
+Notes: [`docs/release-notes/2026-12-07-0.1.20.md`](docs/release-notes/2026-12-07-0.1.20.md). Supersedes v0.1.19 (see below).
 
 ### Added
 
@@ -24,7 +24,15 @@ Notes: [`docs/release-notes/2026-12-07-0.1.19.md`](docs/release-notes/2026-12-07
 
 ### Changed
 
-- First-party add-ons (weather, traffic, camera, E-sign bridge) are version `0.1.19` with `max_server_version` `0.1.20` (exclusive).
+- First-party add-ons (weather, traffic, camera, E-sign bridge) are version `0.1.20` with `max_server_version` `0.1.21` (exclusive).
+
+### CI and tests
+
+- New test: every bundled first-party package manifest must pass the same validation as `screentra-addon pack` (the v0.1.19 release build failed there after CI had passed).
+
+## [v0.1.19] — 2026-12-08 (no files; superseded by v0.1.20)
+
+The GitHub release `v0.1.19` was published, but its release build failed while packing the first-party add-ons: the E-sign bridge manifest description was longer than the 500-character limit. It has no assets; the tag was not moved. v0.1.20 is the same release with a shorter description, the new manifest test and the version bump.
 
 ## [v0.1.18] — 2026-12-07
 

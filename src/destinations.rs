@@ -140,7 +140,7 @@ pub fn service_account_path() -> std::path::PathBuf {
 
 /// Where the Google key has always been kept: next to the e-sign seal key of the removed built-in
 /// add-on (`<data>/esign/google-service-account.json`, or beside `SCREENTRA_ESIGN_KEY_PATH` when that
-/// was set). Kept unchanged so a server that already connected Google keeps working after 0.1.19.
+/// was set). Kept unchanged so a server that already connected Google keeps working after 0.1.20.
 fn legacy_service_account_path(esign_key_path: Option<String>, data_dir: Option<String>) -> std::path::PathBuf {
     if let Some(p) = esign_key_path.filter(|p| !p.trim().is_empty()) {
         return std::path::PathBuf::from(p).with_file_name("google-service-account.json");
@@ -811,7 +811,7 @@ pub(crate) async fn test_submit(repo: &ClientRepository, p: &SubmitPayload) -> R
                         Err(e) => Err((StatusCode::BAD_GATEWAY, Json(json!({"error": format!("E-signature test: {}", e.message())}))).into_response()),
                     }
                 } else {
-                    // Published for the built-in e-sign add-on, which was removed in 0.1.19.
+                    // Published for the built-in e-sign add-on, which was removed in 0.1.20.
                     Err((StatusCode::CONFLICT, Json(json!({"error": crate::interactive_data::BUILTIN_ESIGN_REMOVED}))).into_response())
                 };
                 let v = match dry {

@@ -143,8 +143,8 @@ pub(crate) const DESTINATIONS_SQL: &str = include_str!("../migrations/postgres/0
 
 /// Publish-time error for a layout that sends to an e-signature form while the bridge is off.
 pub(crate) const ESIGN_OFF: &str = "E-signature: the E-sign bridge add-on is off (System > Add-ons), so this layout cannot send entries to a form. Turn it on and pair it with an e-sign server, or remove the E-signature destination.";
-/// Answer for a submission to a revision published for the built-in e-sign add-on, which was removed in 0.1.19.
-pub(crate) const BUILTIN_ESIGN_REMOVED: &str = "This layout was published for the built-in E-signatures add-on, which was removed in Screentra Cast 0.1.19. Turn on the E-sign bridge and publish the layout again.";
+/// Answer for a submission to a revision published for the built-in e-sign add-on, which was removed in 0.1.20.
+pub(crate) const BUILTIN_ESIGN_REMOVED: &str = "This layout was published for the built-in E-signatures add-on, which was removed in Screentra Cast 0.1.20. Turn on the E-sign bridge and publish the layout again.";
 
 pub(crate) async fn q(repo: &ClientRepository, sql: &str, params: &[DVal]) -> Result<Vec<Vec<DVal>>, String> {
     match repo {
@@ -1723,7 +1723,7 @@ pub(crate) async fn submit_record(repo: &ClientRepository, p: SubmitPayload, ver
 }
 
 /// True when the capture (or one of its destinations) targets the built-in e-sign add-on that
-/// 0.1.19 removed: kind `esign` without `via: "bridge"`.
+/// 0.1.20 removed: kind `esign` without `via: "bridge"`.
 pub(crate) fn uses_builtin_esign(capture: &Value) -> bool {
     let builtin = |c: &Value| c.get("kind").and_then(Value::as_str) == Some("esign") && c.get("via").and_then(Value::as_str) != Some("bridge");
     match capture.get("destinations").and_then(Value::as_array) {
@@ -1740,7 +1740,7 @@ pub(crate) async fn submit_to_capture(repo: &ClientRepository, p: SubmitPayload,
         if capture.get("via").and_then(Value::as_str) == Some("bridge") {
             return crate::destinations::bridge_submit(repo, p, revision, capture, client_address).await;
         }
-        // A revision published for the built-in e-sign add-on (removed in 0.1.19). Nothing is stored.
+        // A revision published for the built-in e-sign add-on (removed in 0.1.20). Nothing is stored.
         return Err(bad(StatusCode::CONFLICT, BUILTIN_ESIGN_REMOVED));
     }
     let table_id = capture.get("table_id").and_then(Value::as_str).unwrap_or("").to_string();

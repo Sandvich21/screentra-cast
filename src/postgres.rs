@@ -41,7 +41,7 @@ const CLIENT_DISPLAY_BLACKLIST_MIGRATION: &str =
 const SIGNER_EMAIL_LOWER_INDEX_MIGRATION: &str =
     include_str!("../migrations/postgres/0015_esign_signer_email_lower.sql");
 const ESIGN_PDF_FILES_MIGRATION: &str = include_str!("../migrations/postgres/0016_esign_pdf_files.sql");
-// Legacy built-in e-sign schema (add-on removed in 0.1.19). These migrations are kept exactly as
+// Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
 // those tables yet: a server upgrading straight from 0.1.16 or older may still hold signed documents
@@ -3272,7 +3272,7 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0008_client_display_blacklist", CLIENT_DISPLAY_BLACKLIST_MIGRATION),
         ("0009_interactive_data", INTERACTIVE_DATA_MIGRATION),
         // 0010-0013, 0015 and 0016 created the tables of the built-in e-sign add-on, removed in
-        // 0.1.19. They stay in the ledger unchanged (see LEGACY_ESIGN_MIGRATIONS below).
+        // 0.1.20. They stay in the ledger unchanged (see LEGACY_ESIGN_MIGRATIONS below).
         ("0010_esign", ESIGN_MIGRATION),
         ("0011_esign_drafts", ESIGN_DRAFTS_MIGRATION),
         ("0012_esign_template_drafts", ESIGN_TEMPLATE_DRAFTS_MIGRATION),

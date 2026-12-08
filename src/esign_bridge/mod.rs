@@ -5,7 +5,7 @@
 //!   **disabled**). The code lives in the core; the package is the switch, the
 //!   grant and the version pin. While it is not active nothing here runs.
 //! * It is the only way to send entries to an e-signature form: the built-in
-//!   `screentra.esign` add-on was removed in 0.1.19.
+//!   `screentra.esign` add-on was removed in 0.1.20.
 //! * Pairing is one admin action: the e-sign URL, the CA to trust (for a private
 //!   CA such as Caddy's internal root) and a one-time code. The admin confirms the
 //!   CA fingerprint and the e-sign key fingerprint; both are pinned.

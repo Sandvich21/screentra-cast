@@ -209,7 +209,7 @@ pub struct AddonAdminPage {
 }
 
 /// Host admin pages an add-on may switch on: (page id, add-on id). The only one, the built-in
-/// E-Signatures page (`screentra.esign`), was removed in 0.1.19; the E-sign bridge is a v2 package.
+/// E-Signatures page (`screentra.esign`), was removed in 0.1.20; the E-sign bridge is a v2 package.
 pub const HOST_ADMIN_PAGES: &[(&str, &str)] = &[];
 
 fn validate_admin_pages(manifest: &AddonManifest) -> Result<(), AddonError> {
@@ -1302,7 +1302,7 @@ pub fn ensure_bundled_standard_addons() -> Result<Vec<AddonRecord>, AddonError> 
 
 /// Bundled declarative add-ons retired by a release.  Phase 6 (0.1.12): `camera-widget` (the `rtsp-stream` widget
 /// with a plaintext `stream_url`, served by the removed in-core ffmpeg relay); its widgets were converted to the
-/// `screentra.camera` add-on by the layout migration.  0.1.19: `screentra.esign`, the built-in E-signatures
+/// `screentra.camera` add-on by the layout migration.  0.1.20: `screentra.esign`, the built-in E-signatures
 /// add-on (forms are signed on a separate Screentra e-sign server through the `screentra.esign-bridge` package).
 /// Only its switch is removed here; its tables and files are left alone.
 pub(crate) const RETIRED_BUNDLED_ADDONS: &[&str] = &["camera-widget", "screentra.esign"];
@@ -5289,7 +5289,7 @@ mod tests {
 
         let first = ensure_bundled_standard_addons().unwrap();
         assert_eq!(first.len(), 3);
-        // Widget packs start enabled; the built-in E-signatures add-on is no longer shipped (0.1.19).
+        // Widget packs start enabled; the built-in E-signatures add-on is no longer shipped (0.1.20).
         assert!(first.iter().all(|addon| addon.enabled && addon.manifest.admin_pages.is_empty()));
         assert!(!first.iter().any(|addon| addon.manifest.id == "screentra.esign"));
         let second = ensure_bundled_standard_addons().unwrap();
@@ -5334,7 +5334,7 @@ mod tests {
         assert_eq!(ensure_bundled_standard_addons().unwrap().len(), 3);
         assert!(!list().unwrap().iter().any(|addon| addon.manifest.id == "camera-widget"));
 
-        // 0.1.19: a server that ran 0.1.13-0.1.18 still stores the built-in `screentra.esign` add-on (switched
+        // 0.1.20: a server that ran 0.1.13-0.1.18 still stores the built-in `screentra.esign` add-on (switched
         // on or off). Its manifest declares a host page that no longer exists, so it no longer validates: the
         // list leaves it out instead of failing, and the next start-up removes it. Nothing else is touched.
         for enabled in [true, false] {
