@@ -2,14 +2,14 @@
   "schema_version": 2,
   "id": "screentra.weather",
   "name": "Weather",
-  "version": "0.1.18",
+  "version": "0.1.19",
   "description": "First-party weather add-on (Phase 3): NOAA/NWS forecasts and OpenStreetMap place search as a sandboxed WASM provider, plus the weather widget frame. Bundled with and pinned to the core release.",
   "publisher": {
     "name": "Screentra Cast"
   },
   "compat": {
     "min_server_version": "0.1.12",
-    "max_server_version": "0.1.19",
+    "max_server_version": "0.1.20",
     "host_api": "1"
   },
   "components": [

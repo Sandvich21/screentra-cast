@@ -14,7 +14,8 @@
 //!   ledger in `.trust-state.json` remembers it); an older bundle never downgrades.
 //! * A seeded add-on gets a `seed` grant for exactly the capabilities in its signed
 //!   manifest (plus the audited `providers` approval when it has WASM providers; never
-//!   `services`) and is enabled on first install; an administrator's later disable is
+//!   `services`) and is enabled on first install (except the ids in `store::SEED_DISABLED`, such as
+//!   the e-sign bridge, which an administrator must switch on); an administrator's later choice is
 //!   preserved across upgrades.
 //! * One bad bundle never blocks the others or server start-up.
 

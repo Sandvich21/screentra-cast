@@ -1,8 +1,9 @@
 //! Where an interactive layout sends what people type at the kiosk.
 //!
 //! A layout has one or more destinations, always listed in the same order:
-//! `data` (a built-in Data Table, no add-on), `esign` (an e-signature form,
-//! needs the add-on) and `google` (a row appended to a Google Sheet).
+//! `data` (a built-in Data Table, no add-on), `esign` (an e-signature form on a
+//! separate e-sign server, needs the E-sign bridge add-on) and `google` (a row
+//! appended to a Google Sheet).
 //!
 //! With several destinations the server fans a submission out to each one on
 //! its own. The client's UUID is the key everywhere, so a replay never makes a
@@ -134,7 +135,17 @@ pub fn service_account_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("SCREENTRA_GOOGLE_SA_PATH") {
         if !p.trim().is_empty() { return p.into(); }
     }
-    crate::esign::seal::key_path().with_file_name("google-service-account.json")
+    legacy_service_account_path(std::env::var("SCREENTRA_ESIGN_KEY_PATH").ok(), std::env::var("SIGNAGE_DATA_DIR").ok())
+}
+
+/// Where the Google key has always been kept: next to the e-sign seal key of the removed built-in
+/// add-on (`<data>/esign/google-service-account.json`, or beside `SCREENTRA_ESIGN_KEY_PATH` when that
+/// was set). Kept unchanged so a server that already connected Google keeps working after 0.1.19.
+fn legacy_service_account_path(esign_key_path: Option<String>, data_dir: Option<String>) -> std::path::PathBuf {
+    if let Some(p) = esign_key_path.filter(|p| !p.trim().is_empty()) {
+        return std::path::PathBuf::from(p).with_file_name("google-service-account.json");
+    }
+    std::path::Path::new(&data_dir.unwrap_or_else(|| "/home/board/data".into())).join("esign").join("google-service-account.json")
 }
 
 fn parse_service_account(text: &str) -> Result<ServiceAccount, String> {
@@ -391,6 +402,9 @@ struct Stored {
     address: Option<String>,
     #[serde(default)]
     row: Vec<String>,
+    /// Kept for the e-sign bridge (sent to a separate e-sign server).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    bridge: bool,
 }
 
 async fn insert_row(repo: &ClientRepository, p: &SubmitPayload, revision: i64, dest: &str, status: &str, payload: &str, next: Option<&str>) -> Result<bool, String> {
@@ -428,6 +442,15 @@ fn backoff(attempts: i64) -> i64 {
     const STEPS: [i64; 8] = [60, 300, 900, 3600, 10_800, 21_600, 43_200, 43_200];
     STEPS[(attempts.max(1) as usize - 1).min(STEPS.len() - 1)]
 }
+
+/// The e-sign bridge retries sooner (an outage of the e-sign server is usually a restart), and the
+/// bridge monitor brings everything forward as soon as e-sign answers again.
+fn bridge_backoff(attempts: i64) -> i64 {
+    const STEPS: [i64; 8] = [20, 60, 180, 600, 1800, 3600, 10_800, 21_600];
+    STEPS[(attempts.max(1) as usize - 1).min(STEPS.len() - 1)]
+}
+
+fn is_bridge(entry: &Value) -> bool { entry["via"] == json!("bridge") }
 const MAX_ATTEMPTS: i64 = 14;
 
 enum Attempt { Done(Value), Retry(String, bool), Failed(String) }
@@ -472,11 +495,24 @@ async fn run_row(repo: &ClientRepository, d: &Delivery) -> &'static str {
         mark_failed(repo, &d.record_id, &d.destination, "The kept entry could not be read").await;
         return "failed";
     };
-    let outcome = if d.destination == "google" { attempt_google(repo, d, &entry, &st).await } else { attempt_sync(repo, &entry, &st, d.revision).await };
-    settle(repo, d, outcome).await
+    let bridge = is_bridge(&entry);
+    let outcome = if d.destination == "google" { attempt_google(repo, d, &entry, &st).await } else if bridge { attempt_bridge(repo, &entry, &st, d.revision).await } else { attempt_sync(repo, &entry, &st, d.revision).await };
+    settle(repo, d, outcome, bridge).await
 }
 
-async fn settle(repo: &ClientRepository, d: &Delivery, outcome: Attempt) -> &'static str {
+async fn attempt_bridge(repo: &ClientRepository, entry: &Value, st: &Stored, revision: i64) -> Attempt {
+    use crate::esign_bridge::BridgeError;
+    let Some(p) = st.payload.as_ref() else { return Attempt::Failed("Nothing was kept to retry with. Submit the entry again at the display.".into()) };
+    match crate::esign_bridge::send_entry(repo, p, revision, entry, st.address.as_deref()).await {
+        Ok((v, _)) => Attempt::Done(v),
+        Err(BridgeError::Unavailable(m)) => Attempt::Retry(m, true),
+        // Turned off or not paired: wait (not counted) until an admin fixes it.
+        Err(BridgeError::NotReady(m)) => Attempt::Retry(m, false),
+        Err(BridgeError::Refused(_, v)) => Attempt::Failed(describe_failure(&v)),
+    }
+}
+
+async fn settle(repo: &ClientRepository, d: &Delivery, outcome: Attempt, bridge: bool) -> &'static str {
     match outcome {
         Attempt::Done(v) => { mark_delivered(repo, &d.record_id, &d.destination, &v).await; "delivered" }
         Attempt::Retry(msg, counts) => {
@@ -485,7 +521,7 @@ async fn settle(repo: &ClientRepository, d: &Delivery, outcome: Attempt) -> &'st
                 mark_failed(repo, &d.record_id, &d.destination, &msg).await;
                 "failed"
             } else {
-                let wait = if counts { backoff(attempts.max(1)) } else { 600 };
+                let wait = match (counts, bridge) { (true, true) => bridge_backoff(attempts.max(1)), (true, false) => backoff(attempts.max(1)), (false, true) => 120, (false, false) => 600 };
                 mark_retry(repo, &d.record_id, &d.destination, &msg, &ts_in(wait), counts).await;
                 "queued"
             }
@@ -505,8 +541,26 @@ pub async fn run_due(repo: &ClientRepository, limit: i64) -> usize {
     }
 }
 
+/// One pass over the queue at a time in this process. `claim` leases a row by moving `next_attempt_at`
+/// forward; the e-sign bridge's "send waiting entries now" resets `next_attempt_at`, which would also
+/// release a lease the worker holds right now and send that entry twice. Both take this lock.
+static RUN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Like `run_due`, but a database error reading the due rows is returned instead of looking like "nothing due".
 pub async fn try_run_due(repo: &ClientRepository, limit: i64) -> Result<usize, String> {
+    let _pass = RUN_LOCK.lock().await;
+    run_due_locked(repo, limit).await
+}
+
+/// Bring every waiting e-sign bridge entry forward and send it now (the bridge monitor on recovery, and the
+/// admin's "send waiting entries now"). Never while another pass holds a lease.
+pub(crate) async fn drain_bridge_now(repo: &ClientRepository, limit: i64) -> Result<usize, String> {
+    let _pass = RUN_LOCK.lock().await;
+    x(repo, "UPDATE layout_deliveries SET next_attempt_at = NULL WHERE destination = 'esign' AND status = 'pending' AND payload_json LIKE '%\"bridge\":true%'", &[]).await?;
+    run_due_locked(repo, limit).await
+}
+
+async fn run_due_locked(repo: &ClientRepository, limit: i64) -> Result<usize, String> {
     let rows = q(repo, &format!("SELECT {DELIVERY_COLS} FROM layout_deliveries WHERE status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= ?1) ORDER BY created_at LIMIT ?2"), &[DVal::t(ts()), DVal::i(limit)]).await?;
     let mut ran = 0;
     for r in rows {
@@ -587,7 +641,7 @@ pub(crate) async fn submit(repo: &ClientRepository, p: SubmitPayload, verified: 
     let mut deliveries: Vec<Value> = Vec::new();
     for plan in &plans {
         if plan.kind == "google" {
-            let stored = Stored { payload: None, verified, address: None, row: plan.row.clone() };
+            let stored = Stored { payload: None, verified, address: None, row: plan.row.clone(), bridge: false };
             let fresh = insert_row(repo, &p, revision, &plan.id, "pending", &serde_json::to_string(&stored).unwrap_or_default(), None).await.unwrap_or(true);
             let status = if claim(repo, &p.id, "google").await {
                 let d = Delivery { record_id: p.id.clone(), layout_id: p.layout_id.clone(), revision, destination: "google".into(), attempts: 0, payload: serde_json::to_string(&stored).unwrap_or_default(), created_at: ts() };
@@ -602,13 +656,24 @@ pub(crate) async fn submit(repo: &ClientRepository, p: SubmitPayload, verified: 
             deliveries.push(json!({"destination": "google", "label": dest_label("google"), "status": status}));
             continue;
         }
-        let stored = Stored { payload: Some(if plan.kind == "esign" { strip_secrets(&plan.payload) } else { plan.payload.clone() }), verified, address: address.map(str::to_string), row: vec![] };
+        let bridge = is_bridge(&plan.entry);
+        let stored = Stored { payload: Some(if plan.kind == "esign" { strip_secrets(&plan.payload) } else { plan.payload.clone() }), verified, address: address.map(str::to_string), row: vec![], bridge };
         let result = crate::interactive_data::submit_to_capture(repo, plan.payload.clone(), verified, address, revision, &plan.entry).await;
         match result {
             Ok(outcome) => {
                 let (v, dup) = match outcome { SubmitOutcome::Saved(v) => (v, false), SubmitOutcome::Duplicate(v) => (v, true) };
-                let _ = insert_row(repo, &p, revision, &plan.id, "pending", "{}", Some(&ts_in(60))).await;
-                mark_delivered(repo, &p.id, &plan.id, &v).await;
+                if bridge && v["queued"] == json!(true) {
+                    // E-sign is unreachable: bridge_submit kept the entry; the other destinations go on.
+                    all_duplicate = false;
+                    any_ok = true;
+                    deliveries.push(json!({"destination": plan.id, "label": dest_label(&plan.id), "status": "queued", "error": v["queue_reason"]}));
+                    continue;
+                }
+                if !bridge {
+                    // (bridge_submit records its own delivery row with e-sign's answer.)
+                    let _ = insert_row(repo, &p, revision, &plan.id, "pending", "{}", Some(&ts_in(60))).await;
+                    mark_delivered(repo, &p.id, &plan.id, &v).await;
+                }
                 if !dup { all_duplicate = false; }
                 any_ok = true;
                 if plan.kind == "esign" { for (k, val) in v.as_object().into_iter().flatten() { if k != "status" { merged.insert(k.clone(), val.clone()); } } }
@@ -622,8 +687,9 @@ pub(crate) async fn submit(repo: &ClientRepository, p: SubmitPayload, verified: 
                 let (status, v) = body_json(resp).await;
                 let msg = describe_failure(&v);
                 let transient = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
-                let _ = insert_row(repo, &p, revision, &plan.id, if transient { "pending" } else { "failed" }, &serde_json::to_string(&stored).unwrap_or_default(), Some(&ts_in(backoff(1)))).await;
-                if transient { mark_retry(repo, &p.id, &plan.id, &msg, &ts_in(backoff(1)), true).await; } else { mark_failed(repo, &p.id, &plan.id, &msg).await; }
+                let wait = if bridge { bridge_backoff(1) } else { backoff(1) };
+                let _ = insert_row(repo, &p, revision, &plan.id, if transient { "pending" } else { "failed" }, &serde_json::to_string(&stored).unwrap_or_default(), Some(&ts_in(wait))).await;
+                if transient { mark_retry(repo, &p.id, &plan.id, &msg, &ts_in(wait), true).await; } else { mark_failed(repo, &p.id, &plan.id, &msg).await; }
                 all_duplicate = false;
                 deliveries.push(json!({"destination": plan.id, "label": dest_label(&plan.id), "status": if transient { "queued" } else { "failed" }, "error": msg}));
             }
@@ -641,6 +707,58 @@ pub(crate) async fn submit(repo: &ClientRepository, p: SubmitPayload, verified: 
     }
 }
 
+/// HTTP status a kiosk gets when an entry needs e-sign right now (PIN / kiosk identity) and e-sign cannot be
+/// reached. Not 502/503/504: the player would spool those and resend, and a PIN must never be kept.
+pub(crate) const SIGNING_UNAVAILABLE: StatusCode = StatusCode::FAILED_DEPENDENCY;
+
+pub(crate) fn signing_unavailable(reason: &str) -> Response {
+    log::warn!("e-sign bridge: refused a live-identity entry: {reason}");
+    (SIGNING_UNAVAILABLE, Json(json!({
+        "error": "Signing is unavailable right now: the e-signature server cannot be reached. Nothing was saved; please try again in a few minutes.",
+        "code": "signing_unavailable",
+    }))).into_response()
+}
+
+/// One submission to an e-sign destination served by the bridge (a separate e-sign server).
+///
+/// * Delivered: e-sign's answer, recorded in `layout_deliveries` (draft / document ids for the status view).
+/// * Refused by e-sign (wrong PIN, missing field, archived form): the error goes back to the kiosk; nothing is kept.
+/// * E-sign unreachable: PIN / kiosk-identity entries are refused with "signing unavailable" (424); anonymous and
+///   external entries are kept (without any PIN) and retried with back-off, and the kiosk shows its thank-you.
+pub(crate) async fn bridge_submit(repo: &ClientRepository, p: SubmitPayload, revision: i64, capture: &Value, address: Option<&str>) -> Result<SubmitOutcome, Response> {
+    use crate::esign_bridge::BridgeError;
+    let live = crate::esign_bridge::needs_live_esign(capture);
+    let dest = "esign";
+    match crate::esign_bridge::send_entry(repo, &p, revision, capture, address).await {
+        Ok((v, dup)) => {
+            let _ = insert_row(repo, &p, revision, dest, "pending", "{}", Some(&ts_in(60))).await;
+            mark_delivered(repo, &p.id, dest, &v).await;
+            Ok(if dup { SubmitOutcome::Duplicate(v) } else { SubmitOutcome::Saved(v) })
+        }
+        Err(BridgeError::Refused(status, v)) => {
+            let code = StatusCode::from_u16(status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+            // 429 is "too many attempts" (PIN lockout): show it, do not queue it.
+            let body = if v.is_object() { v } else { json!({"error": "The e-signature server refused this entry"}) };
+            Err((if code == StatusCode::TOO_MANY_REQUESTS { StatusCode::UNPROCESSABLE_ENTITY } else { code }, Json(body)).into_response())
+        }
+        Err(e) if live => Err(signing_unavailable(&e.message())),
+        Err(e) => {
+            let reason = e.message();
+            let counts = matches!(e, BridgeError::Unavailable(_));
+            let wait = if counts { bridge_backoff(1) } else { 120 };
+            let mut kept = strip_secrets(&p);
+            kept.widget_values = Map::new();
+            let stored = Stored { payload: Some(kept), verified: true, address: address.map(str::to_string), row: vec![], bridge: true };
+            let fresh = insert_row(repo, &p, revision, dest, "pending", &serde_json::to_string(&stored).unwrap_or_default(), Some(&ts_in(wait))).await.map_err(|e| OpError::Internal(e).into_response())?;
+            if fresh { mark_retry(repo, &p.id, dest, &reason, &ts_in(wait), counts).await; }
+            log::info!("e-sign bridge: kept entry {} for later ({reason})", p.id);
+            let out = json!({"status": "saved", "id": p.id, "queued": true, "queue_reason": reason, "layout_revision": revision,
+                "message": "Saved. It will be sent to the e-signature server as soon as it is reachable."});
+            Ok(if fresh { SubmitOutcome::Saved(out) } else { SubmitOutcome::Duplicate(out) })
+        }
+    }
+}
+
 async fn current_status(repo: &ClientRepository, record: &str, dest: &str) -> String {
     let s = q(repo, "SELECT status FROM layout_deliveries WHERE record_id = ?1 AND destination = ?2", &[DVal::t(record), DVal::t(dest)]).await.ok().and_then(|r| r.first().map(|r| r[0].s())).unwrap_or_else(|| "queued".into());
     if s == "pending" { "queued".into() } else { s }
@@ -648,7 +766,7 @@ async fn current_status(repo: &ClientRepository, record: &str, dest: &str) -> St
 
 // ── Test without writing ─────────────────────────────────────────────────────
 
-/// What a real submission would do, for the preview and /esign-test.
+/// What a real submission would do, for the editor preview.
 /// Nothing is stored, sent or counted.
 pub(crate) async fn test_submit(repo: &ClientRepository, p: &SubmitPayload) -> Result<Value, Response> {
     let deny = |code: StatusCode, msg: &str| (code, Json(json!({"error": msg}))).into_response();
@@ -686,7 +804,17 @@ pub(crate) async fn test_submit(repo: &ClientRepository, p: &SubmitPayload) -> R
         let id = entry_id(entry);
         match id.as_str() {
             "esign" => {
-                let v = match crate::esign::sandbox::esign_dry_run(repo, &payload_for(entry), entry).await {
+                let dry = if is_bridge(entry) {
+                    match crate::esign_bridge::dry_run(repo, &payload_for(entry), p.layout_revision.unwrap_or(0), entry).await {
+                        Ok(v) => Ok(v),
+                        Err(crate::esign_bridge::BridgeError::Refused(status, v)) => Err((StatusCode::from_u16(status).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY), Json(v)).into_response()),
+                        Err(e) => Err((StatusCode::BAD_GATEWAY, Json(json!({"error": format!("E-signature test: {}", e.message())}))).into_response()),
+                    }
+                } else {
+                    // Published for the built-in e-sign add-on, which was removed in 0.1.19.
+                    Err((StatusCode::CONFLICT, Json(json!({"error": crate::interactive_data::BUILTIN_ESIGN_REMOVED}))).into_response())
+                };
+                let v = match dry {
                     Ok(v) => v,
                     Err(resp) => return Err(if legacy { resp } else { remap_response(resp, entry).await }),
                 };
@@ -769,7 +897,13 @@ pub(crate) async fn google_put_handler(State(repo): State<ClientRepository>, Ext
     if p.service_account_json.len() > 20_000 { return Err(OpError::Invalid("That file is too big to be a key".into())); }
     let sa = parse_service_account(&p.service_account_json).map_err(OpError::Invalid)?;
     let path = service_account_path();
-    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| OpError::Internal(e.to_string()))?; }
+    if let Some(dir) = path.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
+        builder.create(dir).map_err(|e| OpError::Internal(e.to_string()))?;
+    }
     let tmp = path.with_extension("tmp");
     {
         use std::io::Write;
@@ -801,3 +935,6 @@ pub(crate) async fn google_check_handler(Json(p): Json<GoogleCheckPayload>) -> R
     match google_check(&id, p.sheet.as_deref().unwrap_or("Sheet1")).await { Ok(v) => Json(v).into_response(), Err(e) => google_response(e) }
 }
 
+#[cfg(test)]
+#[path = "destinations_tests.rs"]
+mod tests;

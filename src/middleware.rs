@@ -35,6 +35,8 @@ pub const OPEN_ROUTES: &[&str] = &[
     "/api/weather/forecast",
     "/api/traffic/events",
     "/api/traffic/map.png",
+    // E-sign bridge: kiosks ask whether signing is available (a bare boolean, nothing else).
+    "/api/esign-bridge/available",
     // Open download routes for anonymous installer access
     "/install/screentra-cast-installers.tar.gz",
     "/install/player-client.sh",
@@ -111,36 +113,6 @@ fn is_display_state_path(path: &str) -> bool {
     !rest.is_empty() && !rest.contains('/')
 }
 
-/// Method+path prefixes that are always open even though the prefix overlaps
-/// with the gated namespace (e.g. config fetches by enrolled players).
-fn is_esign_kiosk_path(path: &str) -> bool {
-    let Some(rest) = path.strip_prefix("/api/esign/kiosk/") else {
-        return false;
-    };
-    !rest.is_empty() && rest.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
-}
-
-/// E-sign staff portal and emailed links: no admin session. Each handler
-/// requires its own credential (portal cookie session + X-Esign-Portal header
-/// on POST, or a single-use link token in X-Esign-Link).
-fn is_esign_portal_path(path: &str) -> bool {
-    const EXACT: &[&str] = &[
-        "/api/esign/portal/config", "/api/esign/portal/pin", "/api/esign/portal/google/start", "/api/esign/portal/google/callback",
-        "/api/esign/portal/logout", "/api/esign/portal/me", "/api/esign/portal/compute", "/api/esign/portal/documents",
-        "/api/esign/link/info", "/api/esign/link/pdf", "/api/esign/link/confirm", "/api/esign/link/sign",
-    ];
-    if EXACT.contains(&path) { return true; }
-    let Some(rest) = path.strip_prefix("/api/esign/portal/") else { return false };
-    let parts: Vec<&str> = rest.split('/').collect();
-    let id_ok = |s: &str| !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    matches!(parts.as_slice(),
-        ["templates", id] | ["drafts", id] | ["documents", id] if id_ok(id))
-        || matches!(parts.as_slice(), ["documents", id, "pdf"] | ["documents", id, "revisions"] if id_ok(id))
-}
-
-#[cfg(test)]
-pub(crate) fn tests_support_is_open(path: &str, method: &str) -> bool { is_open_path(path, method) }
-
 /// `/metrics` is readable without a session only from this host (a local Prometheus) or from the
 /// addresses in `SIGNAGE_METRICS_ALLOW` (comma-separated IPs or CIDR networks); everyone else
 /// needs an admin session. It used to be open to the whole network.
@@ -183,13 +155,6 @@ mod metrics_access_tests {
     }
 }
 
-fn is_esign_preview_path(path: &str) -> bool {
-    let Some(file) = path.strip_prefix("/api/esign/preview/") else {
-        return false;
-    };
-    file.len() <= 64 && file.ends_with(".pdf") && file.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.')
-}
-
 fn is_open_path(path: &str, method: &str) -> bool {
     // The static fallback serves the login page, player pages, stylesheets,
     // scripts, and bundled assets before a session exists. Keep API, client,
@@ -206,7 +171,7 @@ fn is_open_path(path: &str, method: &str) -> bool {
     if OPEN_ROUTES.contains(&path) {
         let public_method = match path {
             "/api/auth/login" | "/api/setup" | "/api/clients/register" | "/api/log" | "/api/interactive/submit" | "/api/data/submit" => method == "POST",
-            "/api/auth/status" | "/api/setup/status" | "/api/system" | "/api/system/time" | "/api/system/liveness" | "/api/system/readiness" | "/api/ics-proxy" | "/api/weather/forecast" | "/api/traffic/events" | "/api/traffic/map.png" | "/camera-stream.mjpeg" | "/install/screentra-cast-installers.tar.gz" | "/install/player-client.sh" | "/install/player-client.sh.sig" | "/install/player-client-bundle.tar.gz" | "/install/player-client-bundle-install.sh" | "/install/screentra-cast-signage-ca.crt" => method == "GET",
+            "/api/auth/status" | "/api/setup/status" | "/api/system" | "/api/system/time" | "/api/system/liveness" | "/api/system/readiness" | "/api/ics-proxy" | "/api/weather/forecast" | "/api/traffic/events" | "/api/traffic/map.png" | "/api/esign-bridge/available" | "/camera-stream.mjpeg" | "/install/screentra-cast-installers.tar.gz" | "/install/player-client.sh" | "/install/player-client.sh.sig" | "/install/player-client-bundle.tar.gz" | "/install/player-client-bundle-install.sh" | "/install/screentra-cast-signage-ca.crt" => method == "GET",
             _ => false,
         };
         if public_method {
@@ -223,21 +188,6 @@ fn is_open_path(path: &str, method: &str) -> bool {
         return true;
     }
 
-    // E-sign kiosk routes: no admin session. Each handler requires the kiosk
-    // key (X-Esign-Kiosk) and, for anything that reads or signs documents, a
-    // signer session created by employee code + PIN.
-    if is_esign_kiosk_path(path) && (method == "GET" || method == "POST") {
-        return true;
-    }
-    if is_esign_portal_path(path) && (method == "GET" || method == "POST") {
-        return true;
-    }
-    // Builder PDF previews: an iframe cannot send the admin bearer token, so
-    // the preview URL itself is the credential (256-bit random, 10 minutes,
-    // sample data only; see esign::builder).
-    if method == "GET" && is_esign_preview_path(path) {
-        return true;
-    }
     if method == "POST" && is_client_resource_path(path, &["enroll"]) {
         return true;
     }
@@ -446,23 +396,10 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     {
         return "publish_layout";
     }
-    if path == "/api/esign" || path.starts_with("/api/esign/") {
-        // Kiosk routes are open (see is_open_path); everything else is the admin console.
-        if path == "/api/esign/export.csv" {
-            return "esign_export";
-        }
-        if path == "/api/esign/verify"
-            || path == "/api/esign/test/compute"
-            || path == "/api/esign/test/sign"
-            || path == "/api/esign/test/layout"
-            || (path.starts_with("/api/esign/templates/") && path.ends_with("/test"))
-        {
-            return "esign_view";
-        }
-        if matches!(path, "/api/esign/identify" | "/api/esign/logout" | "/api/esign/compute")
-            || (path.starts_with("/api/esign/documents") && method == "POST")
-        {
-            return "esign_sign";
+    if path.starts_with("/api/esign-bridge/") {
+        // The layout editor lists the forms; everything else is the e-sign admin's.
+        if path.starts_with("/api/esign-bridge/templates") && method == "GET" {
+            return "manage_layouts";
         }
         return if is_unsafe_method(method) { "esign_manage" } else { "esign_view" };
     }
@@ -856,29 +793,15 @@ mod authorization_tests {
     }
 
     #[test]
-    fn esign_routes_are_admin_only_except_the_kiosk() {
-        assert!(is_open_path("/api/esign/kiosk/config", "GET"));
-        assert!(is_open_path("/api/esign/kiosk/identify", "POST"));
-        assert!(is_open_path("/api/esign/kiosk/documents/abc/revisions", "POST"));
-        assert!(!is_open_path("/api/esign/kiosk/documents", "DELETE"));
-        assert!(!is_open_path("/api/esign/kiosk/", "GET"));
-        assert!(!is_open_path("/api/esign/kiosk/../signers", "GET"));
-        assert!(!is_open_path("/api/esign/signers", "GET"));
-        assert!(is_open_path("/api/esign/portal/me", "GET"));
-        assert!(is_open_path("/api/esign/portal/documents/abc-1/revisions", "POST"));
-        assert!(is_open_path("/api/esign/link/sign", "POST"));
-        assert!(!is_open_path("/api/esign/portal/../signers", "GET"));
-        assert!(!is_open_path("/api/esign/portal/documents/abc/delete", "POST"));
-        assert!(!is_open_path("/api/esign/portal/me", "DELETE"));
-        assert!(!is_open_path("/api/esign/pending", "GET"));
-        assert!(!is_open_path("/api/esign/settings/smtp", "GET"));
-        assert!(!is_open_path("/api/esign/documents/d1/send-link", "POST"));
-        assert!(!is_open_path("/api/esign/documents", "POST"));
-        assert!(!is_open_path("/api/esign/test/sign", "POST"));
-        assert!(!is_open_path("/api/esign/test/layout", "POST"));
-        assert!(is_open_path("/api/esign/preview/abc.pdf", "GET"));
-        assert_eq!(required_capability("/api/esign/test/sign", "POST"), "esign_view");
-        assert_eq!(required_capability("/api/esign/test/layout", "POST"), "esign_view");
+    fn removed_builtin_esign_routes_are_not_open_and_destination_routes_keep_their_policy() {
+        // The built-in e-sign add-on (kiosk, portal, emailed links, PDF previews) was removed in 0.1.19.
+        for (path, method) in [
+            ("/api/esign/kiosk/config", "GET"), ("/api/esign/kiosk/identify", "POST"), ("/api/esign/portal/me", "GET"),
+            ("/api/esign/link/sign", "POST"), ("/api/esign/preview/abc.pdf", "GET"), ("/api/esign/signers", "GET"),
+        ] {
+            assert!(!is_open_path(path, method), "{method} {path} must need a session");
+        }
+        assert_eq!(required_capability("/api/esign/signers", "POST"), "server_admin");
         assert_eq!(required_capability("/api/layouts/l1/test-submit", "POST"), "manage_layouts");
         assert_eq!(required_capability("/api/layouts/l1/deliveries", "GET"), "viewer");
         assert_eq!(required_capability("/api/deliveries/d1/retry", "POST"), "manage_layouts");
@@ -888,17 +811,8 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/destinations/google/check", "POST"), "manage_layouts");
         assert!(!is_open_path("/api/layouts/l1/deliveries", "GET"));
         assert!(!is_open_path("/api/layouts/l1/test-submit", "POST"));
-        assert_eq!(required_capability("/api/esign/templates/t1/test", "GET"), "esign_view");
-        assert_eq!(required_capability("/api/esign/signers", "GET"), "esign_view");
-        assert_eq!(required_capability("/api/esign/signers", "POST"), "esign_manage");
-        assert_eq!(required_capability("/api/esign/kiosks/k1", "DELETE"), "esign_manage");
-        assert_eq!(required_capability("/api/esign/documents", "POST"), "esign_sign");
-        assert_eq!(required_capability("/api/esign/documents/d1/revisions", "POST"), "esign_sign");
-        assert_eq!(required_capability("/api/esign/export.csv", "GET"), "esign_export");
-        assert_eq!(required_capability("/api/esign/verify", "POST"), "esign_view");
         assert!(role_has_capability("admin", "esign_manage"));
         assert!(!role_has_capability("layout-manager", "esign_view"));
-        assert!(!role_has_capability("operator", "esign_sign"));
         assert!(!role_has_capability("viewer", "esign_view"));
     }
 
@@ -915,6 +829,16 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/data/tables/t1/records", "DELETE"), "data_delete");
         assert!(is_open_path("/api/data/submit", "POST"));
         assert!(!is_open_path("/api/data/submit", "GET"));
+        // E-sign bridge: kiosks may only read the availability boolean; everything else is the admin's.
+        assert!(is_open_path("/api/esign-bridge/available", "GET"));
+        assert!(!is_open_path("/api/esign-bridge/available", "POST"));
+        assert!(!is_open_path("/api/esign-bridge/status", "GET"));
+        assert!(!is_open_path("/api/esign-bridge/pair", "POST"));
+        assert_eq!(required_capability("/api/esign-bridge/pair", "POST"), "esign_manage");
+        assert_eq!(required_capability("/api/esign-bridge/status", "GET"), "esign_view");
+        assert_eq!(required_capability("/api/esign-bridge/templates", "GET"), "manage_layouts");
+        assert_eq!(required_capability("/api/esign-bridge/templates/x/starter-layout", "POST"), "esign_manage");
+        assert!(!role_has_capability("layout-manager", "esign_manage"));
         assert!(!is_open_path("/api/data/tables", "GET"));
         assert!(role_has_capability("layout-manager", "data_schema"));
         assert!(!role_has_capability("layout-manager", "data_delete"));

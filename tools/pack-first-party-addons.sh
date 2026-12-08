@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pack, sign and verify the bundled first-party add-ons (weather, traffic, camera) for a release.
+# Pack, sign and verify the bundled first-party add-ons (weather, traffic, camera, e-sign bridge) for a release.
 #
 #   tools/pack-first-party-addons.sh pack   CLI KEY OUT_DIR   # pack + sign + verify into OUT_DIR
 #   tools/pack-first-party-addons.sh verify CLI DIR           # verify the .scpkg files already in DIR
@@ -11,7 +11,7 @@
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 TRUST_JSON="$ROOT/addon-packages/first-party-trust.json"
-PACKAGES=(screentra-weather screentra-traffic screentra-camera)
+PACKAGES=(screentra-weather screentra-traffic screentra-camera screentra-esign-bridge)
 SERVER_VERSION=$(sed -n 's/^version = "\(.*\)"$/\1/p' "$ROOT/Cargo.toml" | head -n1)
 
 # max_server_version is exclusive. Fail early if a seed would not verify against this server
@@ -28,7 +28,7 @@ def parse(v: str):
 server = sys.argv[1]
 root = Path(sys.argv[2])
 server_v = parse(server)
-for name in ("screentra-weather", "screentra-traffic", "screentra-camera"):
+for name in ("screentra-weather", "screentra-traffic", "screentra-camera", "screentra-esign-bridge"):
     path = root / "addon-packages" / name / "package" / "manifest.json"
     manifest = json.loads(path.read_text())
     max_v = (manifest.get("compat") or {}).get("max_server_version")
