@@ -2,6 +2,20 @@
 
 ## [Unreleased]
 
+## [v0.1.21-rc.1] — 2026-12-08 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-08-0.1.21-rc.1.md`](docs/release-notes/2026-12-08-0.1.21-rc.1.md). Not the latest stable release; `v0.1.20` is.
+
+### Changed
+
+- **The E-sign bridge is managed from System → Add-ons.** Its standalone page and sidebar entry are removed; the **Signed add-on packages** card has a **Manage** button that opens the same panel (pairing, health, custom CA, queue, entries, forms, tools) in a window. The API is unchanged.
+- **Generic Manage hook:** the host declares a panel per add-on (`manage` in `GET /api/addons/_v2`); panels register with `window.AddonManage`.
+- Versioning follows the repository's RC convention: only `release-tag.txt` carries the suffix (`v0.1.21-rc.1`); the crate and the four first-party add-on packages are `0.1.21` (`max_server_version` 0.1.22).
+
+### Tests
+
+- The updater offers a pre-release only on the `rc` channel (default `stable` never sees one); add-on and server version checks cover `0.1.20 < 0.1.21-rc.1 < 0.1.21`.
+
 ## [v0.1.20] — 2026-12-08
 
 Notes: [`docs/release-notes/2026-12-07-0.1.20.md`](docs/release-notes/2026-12-07-0.1.20.md). Supersedes v0.1.19 (see below).

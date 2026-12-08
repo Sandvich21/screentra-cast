@@ -2,7 +2,8 @@
 
 This package contains no executable code. Installing and enabling it switches on the e-sign bridge that is built
 into the Screentra Cast core (`src/esign_bridge`): System → Add-ons → Signed add-on packages → Enable, then the
-**E-sign bridge** page appears in the sidebar.
+**Manage** button on the add-on's card opens the bridge panel (pairing, health, entries, forms, tools) in a window
+on the same page; there is no separate page or sidebar entry.
 
 * Pair with a Screentra E-sign server (URL, optional private CA, one-time pairing code, fingerprint confirmation).
 * Interactive layouts bound to an e-sign form send each kiosk entry as a signed bridge request; answers must carry

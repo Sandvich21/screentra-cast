@@ -2,6 +2,20 @@
 
 For Screentra Cast administrators. The add-on package is `screentra.esign-bridge`; its code is built into the signage server.
 
+
+## Where it lives in the UI (0.1.21)
+
+The bridge has no page or sidebar entry. On **System → Add-ons → Signed add-on packages** the `screentra.esign-bridge`
+card shows a **Manage** button while the package is on. It opens the bridge's panel in a window on the same page, with
+the same four tabs as before: **Connection** (pairing, health, custom CA, the waiting queue, test connection, send
+waiting entries, unpair), **Entries**, **Forms** and **Tools**. Close it with **Close**, Esc, or a click outside it.
+While it is open the connection health refreshes every 15 seconds. The `/api/esign-bridge/*` routes are unchanged.
+
+"Manage" is a generic hook: the server lists a panel for an add-on in `GET /api/addons/_v2` (`manage: { panel, title }`,
+host-declared in `HOST_MANAGE_PANELS`, never taken from a package manifest), and the panel script registers itself with
+`window.AddonManage.register(panelId, { mount(el, api), unmount() })` (`static/js/addon-manage.js`). Other first-party
+add-ons can use it the same way.
+
 ## What it is
 
 Layouts and their published form bindings stay on the signage server. Forms, drafts, entries, signed documents and PDF verification live on a separate Screentra E-sign server. Signage sends submissions to that server through the bridge.
@@ -11,7 +25,7 @@ The package ships disabled. It is the only provider of the E-signature form dest
 ## Pairing
 
 1. On E-sign, open **Signage bridge** and create a one-time pairing code. It expires after 15 minutes and can be used once.
-2. In Cast, open **E-sign bridge → Connection**, enter the E-sign base URL, and check the server. For a private CA, paste or upload its PEM certificate (for example, the Caddy local root certificate from the quick start).
+2. In Cast, open **System → Add-ons → Signed add-on packages**, turn on **E-sign bridge** and click **Manage** (it opens in a window on that page). On **Connection**, enter the E-sign base URL, and check the server. For a private CA, paste or upload its PEM certificate (for example, the Caddy local root certificate from the quick start).
 3. Compare and confirm the CA certificate fingerprint when using a custom CA, and always compare and confirm the E-sign server key fingerprint. Enter the pairing code and pair.
 4. For plain `http://`, explicitly confirm that this is a trusted LAN. Requests are authenticated but not encrypted; names, form values and PINs can be exposed in transit.
 

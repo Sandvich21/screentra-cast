@@ -34,8 +34,9 @@ use std::time::{Duration, Instant};
 pub use binding::EsignBinding;
 
 pub const ADDON_ID: &str = "screentra.esign-bridge";
-/// Admin page id the System → Add-ons view maps to the bridge page.
-pub const ADMIN_PAGE: &str = "esign-bridge";
+/// Id of the bridge's management panel: the Manage button on System → Add-ons → Signed add-on packages opens it
+/// (see `api::addon_v2::HOST_MANAGE_PANELS`). There is no separate admin page.
+pub const MANAGE_PANEL: &str = "esign-bridge";
 const SETTINGS_KEY: &str = "esign_bridge";
 const CALL_TIMEOUT: Duration = Duration::from_secs(12);
 const CACHE_FOR: Duration = Duration::from_secs(2);

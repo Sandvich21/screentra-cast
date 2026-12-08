@@ -1,4 +1,5 @@
-/* E-sign bridge page (package screentra.esign-bridge). Talks only to /api/esign-bridge/*.
+/* E-sign bridge management panel (package screentra.esign-bridge), opened by the Manage button on
+ * System > Add-ons > Signed add-on packages (static/js/addon-manage.js). Talks only to /api/esign-bridge/*.
  *   Connection – pairing (URL, CA, one-time code, fingerprint confirmation), health, queue
  *   Entries    – what kiosks sent through the bridge, with draft / document status from e-sign
  *   Forms      – the e-sign forms; make a ready-mapped layout from one
@@ -8,7 +9,8 @@
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const TABS = [['connection', 'Connection'], ['entries', 'Entries'], ['forms', 'Forms'], ['tools', 'Tools']];
   const S = { tab: 'connection', status: null, probe: null, timer: null };
-  const root = () => document.getElementById('esign-bridge-root');
+  let rootEl = null;
+  const root = () => rootEl;
 
   async function api(method, url, body, raw) {
     const init = { method, headers: {} };
@@ -30,8 +32,8 @@
   }
 
   function frame() {
+    if (!root()) return;
     root().innerHTML = `<div style="max-width:1100px;">
-      <h2 style="margin:0 0 .25rem;">E-sign bridge</h2>
       <p style="margin:0 0 1rem;color:var(--text-dim,#888);font-size:.9rem;">Sends kiosk entries from interactive layouts to a separate Screentra E-sign server. Layouts stay here; people sign on e-sign.</p>
       <div role="tablist" style="display:flex;gap:.5rem;margin-bottom:1rem;">${TABS.map(([k, l]) => `<button type="button" class="btn ${k === S.tab ? 'btn-primary' : 'btn-secondary'} btn-sm" data-eb-tab="${k}">${esc(l)}</button>`).join('')}</div>
       <div id="eb-flash" role="status" style="min-height:1.2em;margin-bottom:.5rem;font-size:.85rem;"></div>
@@ -41,6 +43,7 @@
 
   async function show() {
     const p = document.getElementById('eb-panel');
+    if (!p) return; // the panel was closed
     p.innerHTML = '<p>Loading…</p>';
     try {
       S.status = await api('GET', '/api/esign-bridge/status');
@@ -48,7 +51,7 @@
       if (S.tab === 'entries') return entries(p);
       if (S.tab === 'forms') return forms(p);
       return tools(p);
-    } catch (e) { p.innerHTML = `<p style="color:#fca5a5;">${esc(e.message)}</p>`; }
+    } catch (e) { if (p.isConnected) p.innerHTML = `<p style="color:#fca5a5;">${esc(e.message)}</p>`; }
   }
 
   // ── Connection ───────────────────────────────────────────────────────────
@@ -245,12 +248,14 @@
       if (!root()) return;
       frame(); await show();
       clearInterval(S.timer);
-      // Keep the connection health fresh while the page is open.
+      // Keep the connection health fresh while the panel is open.
       S.timer = setInterval(() => {
-        const page = document.getElementById('page-esign-bridge');
-        if (!page || !page.classList.contains('active')) { clearInterval(S.timer); return; }
+        if (!rootEl || !rootEl.isConnected) { clearInterval(S.timer); return; }
         if (S.tab === 'connection' && !S.probe && !document.activeElement?.closest?.('#eb-panel')) show();
       }, 15000);
     },
+    mount(el) { rootEl = el; S.tab = 'connection'; S.probe = null; S.caPem = null; return this.load(); },
+    unmount() { clearInterval(S.timer); S.timer = null; rootEl = null; },
   };
+  if (window.AddonManage) window.AddonManage.register('esign-bridge', window.EsignBridgeAdmin);
 })();

@@ -341,11 +341,6 @@ const App = {
             const addons = await API.listAddons();
             for (const a of addons || []) if (a.enabled) for (const pg of a.admin_pages || []) pages.add(pg.id);
         } catch (e) { /* no access to add-ons: keep add-on pages hidden */ }
-        try {
-            // v2 packages that switch on a core page (the e-sign bridge) while active.
-            const v2 = await API.listAddonsV2();
-            for (const a of (v2 && v2.addons) || []) if (a.active && a.admin_page) pages.add(a.admin_page);
-        } catch (e) { /* not an administrator: no package pages */ }
         window.AddonPages = pages;
         items.forEach((li) => {
             const on = pages.has(li.dataset.addonPage);
@@ -406,7 +401,6 @@ const App = {
                 if (page === 'widget-templates') this.loadWidgetTemplatesPage();
                 if (page === 'system') this.loadSystemPage();
                 if (page === 'interactive-data' && window.DataTables) window.DataTables.load();
-                if (page === 'esign-bridge' && window.EsignBridgeAdmin) window.EsignBridgeAdmin.load();
                 
             };
         });
@@ -1142,14 +1136,23 @@ const App = {
                 const rec = (a.versions || {})[a.current] || {};
                 const state = a.active ? 'Active' : a.enabled ? 'Enabled (not granted or revoked)' : 'Disabled';
                 const note = a.id === 'screentra.esign-bridge' ? ' · sends kiosk entries to a separate Screentra e-sign server' : '';
+                // Generic hook: the server lists a "manage" panel for add-ons that ship one (see addon-manage.js).
+                const manage = a.manage && a.manage.panel && a.active
+                    ? `<button class="btn btn-primary btn-sm addon-v2-manage" data-panel="${esc(a.manage.panel)}" data-title="${esc(a.manage.title || a.id)}">Manage</button>` : '';
                 return `<div class="sys-card" style="display:flex; justify-content:space-between; align-items:center; gap:1rem; margin-bottom:0.5rem; padding:0.75rem 1rem;">
                     <div style="display:flex; flex-direction:column; gap:0.25rem; min-width:0;">
                         <div style="font-weight:bold;">${esc(a.id)} <span style="font-weight:normal; color:var(--text-dim);">v${esc(a.current)}</span></div>
-                        <div style="font-size:0.78rem; color:var(--text-dim);">${esc(state)} · ${esc(rec.tier || '')} · key ${esc(rec.key_id || '')}${a.admin_page ? ` · adds the ${esc(a.admin_page)} page` : ''}${esc(note)}</div>
+                        <div style="font-size:0.78rem; color:var(--text-dim);">${esc(state)} · ${esc(rec.tier || '')} · key ${esc(rec.key_id || '')}${esc(note)}</div>
                     </div>
-                    <div><button class="btn btn-secondary btn-sm addon-v2-toggle" data-id="${esc(a.id)}" data-enabled="${a.enabled}">${a.enabled ? 'Disable' : 'Enable'}</button></div>
+                    <div style="display:flex; gap:0.5rem;">${manage}<button class="btn btn-secondary btn-sm addon-v2-toggle" data-id="${esc(a.id)}" data-enabled="${a.enabled}">${a.enabled ? 'Disable' : 'Enable'}</button></div>
                 </div>`;
             }).join('');
+            box.querySelectorAll('.addon-v2-manage').forEach((btn) => {
+                btn.onclick = () => {
+                    if (window.AddonManage) window.AddonManage.open(btn.dataset.panel, btn.dataset.title);
+                    else alert('The management panel is not available in this build.');
+                };
+            });
             box.querySelectorAll('.addon-v2-toggle').forEach((btn) => {
                 btn.onclick = async () => {
                     try {
