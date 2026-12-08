@@ -92,8 +92,8 @@ assert.deepStrictEqual(JSON.parse(JSON.stringify(got.values)), { 'f.name': 'Ada'
 assert.deepStrictEqual(JSON.parse(JSON.stringify(got.widgets)), { w1: 'Ada', w2: 'Front desk' });
 assert.strictEqual(got.nodes['w:w1'], nodes.w1, 'errors for a widget come back as w:<id>');
 assert.strictEqual(got.nodes['f.name'], nodes.w1);
-assert.match(player, /capture\.destinations && capture\.destinations\.length\) \|\| esignTestMode\) body\.widget_values = collected\.widgets/);
-assert.match(player, /'\/api\/layouts\/' \+ encodeURIComponent\(layout\.id\) \+ '\/test-submit'/, 'test mode never posts to the real submit route');
+assert.match(player, /if \(capture\.destinations && capture\.destinations\.length\) body\.widget_values = collected\.widgets/);
+assert.doesNotMatch(player, /esign_test/, 'the built-in e-sign test page and its player test mode were removed in 0.1.19');
 
 // ── The preview never saves, and Submit runs the test route ──────────────────
 const preview = read('js/preview.js');

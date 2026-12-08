@@ -11,14 +11,22 @@ updates.
 
 ## Current status
 
-- **Latest stable release:** [`v0.1.16`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.16)
-  (supersedes `v0.1.14` and `v0.1.15`, whose GitHub release builds failed and have no files; see [0.1.16](#0116) below). Notes: [`docs/release-notes/2026-12-07-0.1.16.md`](docs/release-notes/2026-12-07-0.1.16.md).
+- **Latest stable release:** [`v0.1.19`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.19).
+  Notes: [`docs/release-notes/2026-12-07-0.1.19.md`](docs/release-notes/2026-12-07-0.1.19.md).
 - **Nightly:** [`nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly),
   rebuilt from `main`; untested, not for production
 - **Validated server platform:** Debian 13 amd64. Ubuntu Server amd64 with `apt`
   and `systemd` is expected to work; validate it before production use.
 - **Appliance ISO:** not working yet (amd64/UEFI work in progress; not shipped in
   releases)
+
+## 0.1.19
+
+`v0.1.19` adds the E-sign bridge add-on (pairs signage with a standalone Screentra E-sign server; see
+[`docs/esign/bridge.md`](docs/esign/bridge.md)), removes the built-in E-Signatures add-on (its `esign_*` tables and data
+files are kept, not dropped) and fixes a bridge double send (notes:
+[`docs/release-notes/2026-12-07-0.1.19.md`](docs/release-notes/2026-12-07-0.1.19.md)). Read "Before you update a server"
+in the notes first if you used the built-in add-on.
 
 ## 0.1.16
 

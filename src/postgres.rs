@@ -41,6 +41,18 @@ const CLIENT_DISPLAY_BLACKLIST_MIGRATION: &str =
 const SIGNER_EMAIL_LOWER_INDEX_MIGRATION: &str =
     include_str!("../migrations/postgres/0015_esign_signer_email_lower.sql");
 const ESIGN_PDF_FILES_MIGRATION: &str = include_str!("../migrations/postgres/0016_esign_pdf_files.sql");
+// Legacy built-in e-sign schema (add-on removed in 0.1.19). These migrations are kept exactly as
+// shipped so every server has the same migration history: upgraded servers already recorded them,
+// fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
+// those tables yet: a server upgrading straight from 0.1.16 or older may still hold signed documents
+// there, and dropping them on upgrade would destroy them with no way back. Nothing reads them.
+const ESIGN_MIGRATION: &str = include_str!("../migrations/postgres/0010_esign.sql");
+const ESIGN_DRAFTS_MIGRATION: &str = include_str!("../migrations/postgres/0011_esign_drafts.sql");
+const ESIGN_TEMPLATE_DRAFTS_MIGRATION: &str = include_str!("../migrations/postgres/0012_esign_template_drafts.sql");
+const ESIGN_PHASE2_MIGRATION: &str = include_str!("../migrations/postgres/0013_esign_phase2.sql");
+/// Ledger versions of the legacy e-sign schema (see above).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const LEGACY_ESIGN_MIGRATIONS: &[&str] = &["0010_esign", "0011_esign_drafts", "0012_esign_template_drafts", "0013_esign_phase2", "0015_esign_signer_email_lower", "0016_esign_pdf_files"];
 
 pub fn configured_database_url() -> Result<String, String> {
     database_url_from(std::env::var(DATABASE_URL_ENV).ok())
@@ -3259,10 +3271,12 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0007_client_heartbeat_cpu_temp", CLIENT_HEARTBEAT_CPU_TEMP_MIGRATION),
         ("0008_client_display_blacklist", CLIENT_DISPLAY_BLACKLIST_MIGRATION),
         ("0009_interactive_data", INTERACTIVE_DATA_MIGRATION),
-        ("0010_esign", crate::esign::POSTGRES_MIGRATION),
-        ("0011_esign_drafts", crate::esign::POSTGRES_MIGRATION_DRAFTS),
-        ("0012_esign_template_drafts", crate::esign::POSTGRES_MIGRATION_TEMPLATE_DRAFTS),
-        ("0013_esign_phase2", crate::esign::POSTGRES_MIGRATION_PHASE2),
+        // 0010-0013, 0015 and 0016 created the tables of the built-in e-sign add-on, removed in
+        // 0.1.19. They stay in the ledger unchanged (see LEGACY_ESIGN_MIGRATIONS below).
+        ("0010_esign", ESIGN_MIGRATION),
+        ("0011_esign_drafts", ESIGN_DRAFTS_MIGRATION),
+        ("0012_esign_template_drafts", ESIGN_TEMPLATE_DRAFTS_MIGRATION),
+        ("0013_esign_phase2", ESIGN_PHASE2_MIGRATION),
         ("0014_layout_destinations", crate::interactive_data::DESTINATIONS_SQL),
         ("0015_esign_signer_email_lower", SIGNER_EMAIL_LOWER_INDEX_MIGRATION),
         ("0016_esign_pdf_files", ESIGN_PDF_FILES_MIGRATION),

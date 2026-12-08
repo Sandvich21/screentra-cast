@@ -2,21 +2,6 @@
 const params=new URLSearchParams(window.location.search);
 const layoutId=params.get('layout');
 
-(function(){
-  if (params.get('esign_test') !== '1') return;
-  document.title = 'TEST form (layout preview)';
-  document.body.classList.add('esign-test-preview');
-  var bar = document.createElement('div');
-  bar.id = 'esign-test-banner';
-  bar.textContent = 'TEST – This is a preview. Submissions are checked but not stored, emailed or counted.';
-  bar.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:10000;padding:.45rem .75rem;background:#b45309;color:#fff;font:700 14px system-ui,sans-serif;text-align:center;';
-  document.body.prepend(bar);
-  var title = document.getElementById('title');
-  if (title) title.style.top = '2rem';
-  var status = document.getElementById('preview-status');
-  if (status) status.style.top = '3.6rem';
-})();
-
 const MAX_PREVIEW_RESPONSE_BYTES = 4 * 1024 * 1024;
 async function readPreviewTextBounded(response, maximumBytes = MAX_PREVIEW_RESPONSE_BYTES) {
  const reader=response.body&&response.body.getReader?response.body.getReader():null;
@@ -214,7 +199,6 @@ async function previewTestSubmit(layout, stage, btn){
   if(res.ok){
    previewShowTestResult(data,true);
    if(msg){msg.textContent='Test only: '+((data.message)||'nothing was stored or sent.');msg.className='ok';}
-   if(new URLSearchParams(window.location.search).get('esign_test')==='1'){try{window.parent.postMessage({type:'esign-test-result',data:data},window.location.origin);}catch(_e){}}
   } else {
    (data.errors||[]).forEach(function(err){
     var node=err.key&&String(err.key).indexOf('w:')===0?stage.querySelector('[data-interactive-widget-id="'+CSS.escape(String(err.key).slice(2))+'"]'):null;

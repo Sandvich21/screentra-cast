@@ -2,7 +2,31 @@
 
 ## [Unreleased]
 
-## [v0.1.18] — unreleased (draft, branch `release/0.1.18`)
+## [v0.1.19] — 2026-12-07
+
+Notes: [`docs/release-notes/2026-12-07-0.1.19.md`](docs/release-notes/2026-12-07-0.1.19.md).
+
+### Added
+
+- **E-sign bridge add-on (`screentra.esign-bridge`).** Pairs signage with a separate Screentra E-sign server (URL and one-time pairing code; the CA and the server's Ed25519 key are confirmed by fingerprint and pinned; the bridge's own key is a 0600 file under `addon-secrets/`). Every call is signed with a fresh nonce and answers must be signed over it; forged, replayed or unsigned answers count as unavailable. Interactive layouts bound to an e-sign form forward each kiosk entry to that server. While it is unreachable, anonymous and external-identity entries wait in `layout_deliveries` (PIN stripped) and are sent on recovery; PIN and kiosk-identity entries get HTTP 424 `signing_unavailable` and the player shows a banner. Admin page: connection and health, entries, forms (starter layouts), tools. Ships disabled. Docs: `docs/esign/bridge.md`.
+
+### Removed
+
+- **The built-in E-Signatures add-on (`screentra.esign`).** Its admin page, kiosk (`/esign-kiosk`), signer portal, `/esign-test` and the player's e-sign test mode, the `/api/esign` routes, the form builder, the bundled forms, PDF rendering and sealing, the seal key handling, signer e-mail, its tests and its docs. The E-sign bridge is now the only provider of the **E-signature form** destination, so the bridge/built-in mutual exclusion (`esign_conflict`) is gone too.
+  - A stored `screentra.esign` add-on record (enabled or not) is removed at startup; listing add-ons never fails on it.
+  - Layout revisions published for the built-in add-on are refused with HTTP 409 before anything is stored (also when the layout sends to a table as well), so players do not spool and resend them. A delivery still waiting for the built-in add-on fails once instead of retrying. The editor's test button gives the same answer.
+  - **Database:** the legacy `esign_*` tables and migrations 0010–0013, 0015 and 0016 are kept unchanged in the migration ledger. Nothing reads or writes them any more, and nothing is dropped: an upgraded server keeps whatever signed documents it had (in the database and in backups), and fresh installs run the same migration history, so the two never diverge. Files under `<data>/esign/` (sealed PDFs, seal key) are left in place.
+  - The Google service-account key stays at `<data>/esign/google-service-account.json` (or `SCREENTRA_GOOGLE_SA_PATH`), so existing Google connections keep working; its directory is created mode 0700.
+
+### Fixed
+
+- **E-sign bridge: no double send.** The bridge monitor's recovery drain reset the retry time of every waiting entry, which also released the lease on an entry the delivery worker was sending at that moment (both run on 30-second timers), so the E-sign server received it twice. Queue passes now take one process-wide lock. Regression test with a slow E-sign server.
+
+### Changed
+
+- First-party add-ons (weather, traffic, camera, E-sign bridge) are version `0.1.19` with `max_server_version` `0.1.20` (exclusive).
+
+## [v0.1.18] — 2026-12-07
 
 Notes (draft): [`docs/release-notes/2026-12-07-0.1.18.md`](docs/release-notes/2026-12-07-0.1.18.md).
 

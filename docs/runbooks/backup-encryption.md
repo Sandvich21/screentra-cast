@@ -1,7 +1,7 @@
 # Backup encryption (optional, 0.1.17)
 
 Server backups (*Settings → Backups*, `POST /api/backups`) hold the PostgreSQL dump and the whole data directory:
-uploads, sealed e-sign PDFs, the e-sign seal key, the token-signing key and other secrets. They are written mode
+uploads, the token-signing key and other secrets (and, on servers that used the built-in e-sign add-on before 0.1.19, its sealed PDFs and seal key). They are written mode
 0600 and stay on the server, but a copy that leaves the server (download, share) is readable by whoever holds it.
 Turning on encryption makes new backups AES-256-GCM encrypted files (`*.tar.gz.enc`).
 

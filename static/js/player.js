@@ -1533,8 +1533,7 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
     consent: capture.consent_text ? true : undefined,
   };
   if (capture.schema_version != null) body.schema_version = capture.schema_version;
-  var esignTestMode = (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode && new URLSearchParams(window.location.search).get('esign_test') === '1');
-  if ((capture.destinations && capture.destinations.length) || esignTestMode) body.widget_values = collected.widgets;
+  if (capture.destinations && capture.destinations.length) body.widget_values = collected.widgets;
   // Offline (the cached renderer, or a hand-off to it) nobody else validates the record before it is spooled.
   var localErrors = interactiveValidateLocally(capture, collected.values);
   function rejectLocally() {
@@ -1545,11 +1544,7 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
   if (ripleyEmbedMode && localErrors.length) return rejectLocally();
   var res;
   try {
-    var esignTest = (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode && new URLSearchParams(window.location.search).get('esign_test') === '1');
-    var submitUrl = esignTest ? '/api/layouts/' + encodeURIComponent(layout.id) + '/test-submit' : '/api/data/submit';
-    var submitHeaders = {'Content-Type':'application/json'};
-    if (esignTest) { try { var tok = localStorage.getItem('signage.adminToken'); if (tok) submitHeaders['Authorization'] = 'Bearer ' + tok; } catch (_e) {} }
-    res = await playerFetch(submitUrl, {method:'POST', headers:submitHeaders, body: JSON.stringify(body)});
+    res = await playerFetch('/api/data/submit', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)});
   } catch (e) {
     if (localErrors.length && PLAYER_RENDERER_URL) return rejectLocally();
     if (interactiveOfflineHandoff(body)) return {ok:true, queued:true, handoff:true};
@@ -1635,12 +1630,7 @@ async function runInteractiveSubmit(clientId, layout, widgets, root) {
   if (layout && layout.data_capture && layout.data_capture.table_id) {
     var result = await submitInteractiveRecord(clientId, layout, widgets, root);
     if (result.ok && result.handoff) { interactiveResetForm(root); return result; }
-    if (result.ok) {
-      if (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode && new URLSearchParams(window.location.search).get('esign_test') === '1') {
-        try { window.parent.postMessage({ type: 'esign-test-result', data: result.data || {} }, window.location.origin); } catch (_e) {}
-        interactiveBanner(root, (result.data && result.data.message) || 'Test only: nothing was stored.');
-      } else { interactiveThankYou(root, layout.data_capture); interactiveResetForm(root); }
-    }
+    if (result.ok) { interactiveThankYou(root, layout.data_capture); interactiveResetForm(root); }
     else if (result.unavailable) interactiveSigningUnavailable(root, result.message, 10000);
     else interactiveBanner(root, result.message);
     return result;

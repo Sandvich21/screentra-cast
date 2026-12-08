@@ -208,8 +208,9 @@ pub struct AddonAdminPage {
     pub icon: String,
 }
 
-/// Host admin pages an add-on may switch on: (page id, add-on id).
-pub const HOST_ADMIN_PAGES: &[(&str, &str)] = &[(crate::esign::gate::ADMIN_PAGE, crate::esign::ADDON_ID)];
+/// Host admin pages an add-on may switch on: (page id, add-on id). The only one, the built-in
+/// E-Signatures page (`screentra.esign`), was removed in 0.1.19; the E-sign bridge is a v2 package.
+pub const HOST_ADMIN_PAGES: &[(&str, &str)] = &[];
 
 fn validate_admin_pages(manifest: &AddonManifest) -> Result<(), AddonError> {
     if manifest.admin_pages.len() > 4 {
@@ -1248,7 +1249,6 @@ pub fn ensure_bundled_standard_addons() -> Result<Vec<AddonRecord>, AddonError> 
         include_str!("../addon-packages/weather-widget-standard-us-ca/manifest.json"),
         include_str!("../addon-packages/traffic-standard-us-ca/manifest.json"),
         include_str!("../addon-packages/magic-mirror-camera/manifest.json"),
-        include_str!("../addon-packages/screentra-esign/manifest.json"),
     ];
     let root = checked_addon_storage_dir(true)?.ok_or_else(|| {
         AddonError::Io("Addon storage directory is unavailable".to_string())
@@ -1268,6 +1268,10 @@ pub fn ensure_bundled_standard_addons() -> Result<Vec<AddonRecord>, AddonError> 
         Err(error) => return Err(io_error(error)),
     };
 
+    // Retired add-ons go first: their stored manifests may no longer validate (the
+    // built-in E-signatures add-on declares a host page that is gone), and removal
+    // does not read them.
+    remove_retired_bundled_addons()?;
     // Reconcile the bundled set on every startup. The seed marker records that
     // initial installation completed, but it must not prevent a newly shipped
     // bundled manifest from appearing on an existing server.
@@ -1293,20 +1297,23 @@ pub fn ensure_bundled_standard_addons() -> Result<Vec<AddonRecord>, AddonError> 
     if !marker_exists {
         write_addon_file_atomic(&marker, b"seeded\n", "standard-addon-seed")?;
     }
-    remove_retired_bundled_addons(&existing)?;
     migrate_legacy_standard_renderer_fields()
 }
 
 /// Bundled declarative add-ons retired by a release.  Phase 6 (0.1.12): `camera-widget` (the `rtsp-stream` widget
 /// with a plaintext `stream_url`, served by the removed in-core ffmpeg relay); its widgets were converted to the
-/// `screentra.camera` add-on by the layout migration.
-const RETIRED_BUNDLED_ADDONS: &[&str] = &["camera-widget"];
+/// `screentra.camera` add-on by the layout migration.  0.1.19: `screentra.esign`, the built-in E-signatures
+/// add-on (forms are signed on a separate Screentra e-sign server through the `screentra.esign-bridge` package).
+/// Only its switch is removed here; its tables and files are left alone.
+pub(crate) const RETIRED_BUNDLED_ADDONS: &[&str] = &["camera-widget", "screentra.esign"];
 
-fn remove_retired_bundled_addons(existing: &[AddonRecord]) -> Result<(), AddonError> {
+/// Remove the stored record of every retired add-on (idempotent; never reads the stored manifest).
+fn remove_retired_bundled_addons() -> Result<(), AddonError> {
     for id in RETIRED_BUNDLED_ADDONS {
-        if existing.iter().any(|addon| addon.manifest.id == *id) {
-            remove(id)?;
-            log::info!("removed the retired bundled add-on {id}");
+        match remove(id) {
+            Ok(()) => log::info!("removed the retired bundled add-on {id}"),
+            Err(AddonError::NotFound) => {}
+            Err(error) => return Err(error),
         }
     }
     Ok(())
@@ -1813,7 +1820,14 @@ pub fn list() -> Result<Vec<AddonRecord>, AddonError> {
             }
             let metadata = fs::symlink_metadata(entry.path()).map_err(io_error)?;
             validate_private_addon_directory(&metadata)?;
-            records.push(read_record(&entry.path())?);
+            let retired = entry.file_name().to_str().is_some_and(|name| RETIRED_BUNDLED_ADDONS.contains(&name));
+            match read_record(&entry.path()) {
+                Ok(record) => records.push(record),
+                // A retired add-on still on disk (start-up removes it) whose stored manifest no longer
+                // validates is left out instead of taking the whole list down.
+                Err(error) if retired => log::warn!("skipping the retired add-on {:?}: {error:?}", entry.file_name()),
+                Err(error) => return Err(error),
+            }
         }
     }
     records.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
@@ -1860,9 +1874,7 @@ pub fn install(manifest: AddonManifest) -> Result<AddonRecord, AddonError> {
 }
 
 pub fn install_with_state(manifest: AddonManifest, enabled: bool) -> Result<AddonRecord, AddonError> {
-    let result = install_inner(manifest, enabled);
-    crate::esign::gate::invalidate();
-    result
+    install_inner(manifest, enabled)
 }
 
 fn install_inner(manifest: AddonManifest, enabled: bool) -> Result<AddonRecord, AddonError> {
@@ -1952,9 +1964,7 @@ pub fn update(manifest: AddonManifest) -> Result<AddonRecord, AddonError> {
 }
 
 pub fn set_enabled(id: &str, enabled: bool) -> Result<AddonRecord, AddonError> {
-    let result = set_enabled_inner(id, enabled);
-    crate::esign::gate::invalidate();
-    result
+    set_enabled_inner(id, enabled)
 }
 
 fn set_enabled_inner(id: &str, enabled: bool) -> Result<AddonRecord, AddonError> {
@@ -2017,9 +2027,7 @@ fn remove_checked_addon_directory(
 }
 
 pub fn remove(id: &str) -> Result<(), AddonError> {
-    let result = remove_inner(id);
-    crate::esign::gate::invalidate();
-    result
+    remove_inner(id)
 }
 
 fn remove_inner(id: &str) -> Result<(), AddonError> {
@@ -3956,7 +3964,7 @@ mod tests {
 
         ensure_bundled_standard_addons().unwrap();
         let seeded = list().unwrap();
-        assert_eq!(seeded.len(), 4);
+        assert_eq!(seeded.len(), 3);
         let camera = seeded
             .iter()
             .find(|addon| addon.manifest.id == "magic-mirror-camera")
@@ -4010,7 +4018,7 @@ mod tests {
         let after_remove = ensure_bundled_standard_addons().unwrap();
         // Bundled standard addons are reconciled on every startup, so a
         // removed bundled addon is restored on the next reconciliation.
-        assert_eq!(after_remove.len(), 4);
+        assert_eq!(after_remove.len(), 3);
         assert!(after_remove
             .iter()
             .any(|addon| addon.manifest.id == "magic-mirror-camera"));
@@ -5280,13 +5288,13 @@ mod tests {
         }
 
         let first = ensure_bundled_standard_addons().unwrap();
-        assert_eq!(first.len(), 4);
-        // Widget packs start enabled; the E-signatures feature add-on starts off.
-        assert!(first.iter().filter(|addon| addon.manifest.admin_pages.is_empty()).all(|addon| addon.enabled));
-        assert!(first.iter().any(|addon| addon.manifest.id == crate::esign::ADDON_ID && !addon.enabled && addon.manifest.admin_pages[0].id == "esign"));
+        assert_eq!(first.len(), 3);
+        // Widget packs start enabled; the built-in E-signatures add-on is no longer shipped (0.1.19).
+        assert!(first.iter().all(|addon| addon.enabled && addon.manifest.admin_pages.is_empty()));
+        assert!(!first.iter().any(|addon| addon.manifest.id == "screentra.esign"));
         let second = ensure_bundled_standard_addons().unwrap();
-        assert_eq!(second.len(), 4);
-        assert_eq!(list().unwrap().len(), 4);
+        assert_eq!(second.len(), 3);
+        assert_eq!(list().unwrap().len(), 3);
         assert!(list()
             .unwrap()
             .iter()
@@ -5323,13 +5331,36 @@ mod tests {
             serde_json::from_str(include_str!("../tests/fixtures/retired-camera-widget-manifest.json")).unwrap();
         install(retired).unwrap();
         assert!(list().unwrap().iter().any(|addon| addon.manifest.id == "camera-widget"));
-        assert_eq!(ensure_bundled_standard_addons().unwrap().len(), 4);
+        assert_eq!(ensure_bundled_standard_addons().unwrap().len(), 3);
         assert!(!list().unwrap().iter().any(|addon| addon.manifest.id == "camera-widget"));
+
+        // 0.1.19: a server that ran 0.1.13-0.1.18 still stores the built-in `screentra.esign` add-on (switched
+        // on or off). Its manifest declares a host page that no longer exists, so it no longer validates: the
+        // list leaves it out instead of failing, and the next start-up removes it. Nothing else is touched.
+        for enabled in [true, false] {
+            let dir = root.join("addons/screentra.esign");
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+            for (name, body) in [
+                (MANIFEST_FILE, include_str!("../tests/fixtures/retired-esign-manifest.json").to_string()),
+                (STATE_FILE, serde_json::json!({"enabled": enabled, "installed_at": "2026-12-05T10:00:00Z"}).to_string()),
+            ] {
+                fs::write(dir.join(name), body).unwrap();
+                fs::set_permissions(dir.join(name), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+            }
+            assert!(validate_manifest(&serde_json::from_str(include_str!("../tests/fixtures/retired-esign-manifest.json")).unwrap()).is_err());
+            let listed = list().expect("a stale retired add-on does not break the list");
+            assert_eq!(listed.len(), 3);
+            assert!(!listed.iter().any(|addon| addon.manifest.id == "screentra.esign"));
+            assert_eq!(ensure_bundled_standard_addons().unwrap().len(), 3);
+            assert!(!dir.exists(), "start-up removed the retired add-on (enabled={enabled})");
+            assert_eq!(enabled_widget_registrations().unwrap().len(), 3);
+        }
 
         let weather_dir = root.join("addons/weather-widget-standard-us-ca");
         fs::remove_dir_all(weather_dir).unwrap();
         let after_remove = ensure_bundled_standard_addons().unwrap();
-        assert_eq!(after_remove.len(), 4);
+        assert_eq!(after_remove.len(), 3);
         assert!(after_remove
             .iter()
             .any(|addon| addon.manifest.id == "weather-widget-standard-us-ca"));

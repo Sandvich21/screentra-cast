@@ -189,7 +189,6 @@ async fn start_fake() -> (Fake, String) {
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 async fn setup() -> (ClientRepository, Fake, String) {
-    crate::esign::gate::force_for_test(Some(false));
     force_active_for_test(Some(true));
     let dir = std::env::temp_dir().join(format!("bridge-secrets-{}", uuid::Uuid::new_v4().simple()));
     set_secrets_dir_for_test(Some(dir));
@@ -209,13 +208,22 @@ async fn paired() -> (ClientRepository, Fake, String) {
     (repo, fake, url)
 }
 
-/// A builtin-template starter layout (code + PIN + row fields), bound through the bridge and published.
+/// A starter-style layout (a header field, code + PIN for `pin`) for a timesheet on the e-sign server.
+fn bridge_layout(id: &str, identity: &str, name: &str) -> crate::models::Layout {
+    let tb = |label: &str, field: &str| json!({"id": uuid::Uuid::new_v4().to_string(), "widget_type": "textbox", "x": 20.0, "y": 14.0, "w": 60.0, "h": 8.0, "z": 2,
+        "props": {"label": label, "placeholder": "", "value": "", "data_field_id": field, "masked": field == "$pin"}});
+    let mut widgets = vec![tb("Employee", "f.employee")];
+    if identity == "pin" { widgets.push(tb("Employee code", "$code")); widgets.push(tb("PIN", "$pin")); }
+    widgets.push(json!({"id": uuid::Uuid::new_v4().to_string(), "widget_type": "button", "x": 38.0, "y": 50.0, "w": 24.0, "h": 8.0, "z": 3, "props": {"label": "Submit", "action": "submit_page"}}));
+    serde_json::from_value(json!({"id": id, "name": name, "widgets": widgets, "interactive": true, "canvas_orientation": "landscape", "folder_id": null,
+        "page_type": "single", "timing_mode": "global", "duration": 15, "shuffle": false, "items": [], "created_at": "2026-12-07T10:00:00Z", "updated_at": "2026-12-07T10:00:00Z"})).unwrap()
+}
+
+/// A layout (code + PIN + header field), bound through the bridge and published.
 async fn publish(repo: &ClientRepository, identity: &str) -> (String, i64, Value) {
-    crate::esign::ensure_templates(repo).await.unwrap();
-    let t = crate::esign::load_template(repo, "timesheet").await.unwrap().unwrap();
-    let b: crate::esign::layout::EsignBinding = serde_json::from_value(json!({"template_id": "timesheet", "mode": "entry", "identity": identity, "period": "none", "signature_required": true})).unwrap();
+    let b: EsignBinding = serde_json::from_value(json!({"template_id": "timesheet", "mode": "entry", "identity": identity, "period": "none", "signature_required": true})).unwrap();
     let id = uuid::Uuid::new_v4().to_string();
-    let mut l: crate::models::Layout = serde_json::from_value(crate::esign::layout::starter_layout(&t.def, &b, &id, "Bridge entry")).unwrap();
+    let mut l = bridge_layout(&id, identity, "Bridge entry");
     repo.save_layout(&l).await.unwrap();
     crate::interactive_data::set_binding(repo, &id, &crate::interactive_data::LayoutBinding { esign: Some(b), ..Default::default() }).await.unwrap();
     crate::interactive_data::attach_data_capture(repo, &mut l).await.expect("publish checks pass");
@@ -299,17 +307,13 @@ async fn pairing_pins_the_confirmed_key_stores_the_private_key_privately_and_pro
 }
 
 #[tokio::test]
-async fn nothing_works_while_the_package_is_off_or_the_builtin_addon_is_on() {
-    let (repo, fake, url) = paired().await;
+async fn nothing_works_while_the_package_is_off() {
+    let (repo, _fake, _url) = paired().await;
     assert_eq!(esign_mode(), "bridge");
-    crate::esign::gate::force_for_test(Some(true));
-    assert_eq!(esign_mode(), "builtin");
-    assert!(!mode_active(), "both on: the built-in add-on keeps serving, the bridge stays idle");
-    assert!(matches!(ping(&repo).await, Err(BridgeError::NotReady(_))));
-    assert_eq!(pair(&repo, &pair_req(&url, &fake), None).await.unwrap_err().0, 409);
-    crate::esign::gate::force_for_test(Some(false));
+    assert!(mode_active());
     force_active_for_test(Some(false));
     assert_eq!(esign_mode(), "off");
+    assert!(!mode_active());
     assert!(!available(&repo).await);
     assert!(matches!(ping(&repo).await, Err(BridgeError::NotReady(_))));
     force_active_for_test(Some(true));
@@ -400,11 +404,9 @@ async fn publish_pins_the_remote_capture_and_entries_reach_esign_once() {
 async fn publishing_needs_a_reachable_esign_and_shows_its_errors() {
     let (repo, fake, _url) = paired().await;
     fake.down.store(true, Ordering::SeqCst);
-    crate::esign::ensure_templates(&repo).await.unwrap();
-    let t = crate::esign::load_template(&repo, "timesheet").await.unwrap().unwrap();
-    let b: crate::esign::layout::EsignBinding = serde_json::from_value(json!({"template_id": "timesheet", "identity": "anonymous", "period": "none"})).unwrap();
+    let b: EsignBinding = serde_json::from_value(json!({"template_id": "timesheet", "identity": "anonymous", "period": "none"})).unwrap();
     let id = uuid::Uuid::new_v4().to_string();
-    let mut l: crate::models::Layout = serde_json::from_value(crate::esign::layout::starter_layout(&t.def, &b, &id, "x")).unwrap();
+    let mut l = bridge_layout(&id, "anonymous", "x");
     repo.save_layout(&l).await.unwrap();
     crate::interactive_data::set_binding(&repo, &id, &crate::interactive_data::LayoutBinding { esign: Some(b), ..Default::default() }).await.unwrap();
     let e = crate::interactive_data::attach_data_capture(&repo, &mut l).await.unwrap_err();
@@ -524,7 +526,7 @@ async fn publish_multi(repo: &ClientRepository, identity: &str) -> (String, i64,
         name: "Visitors", description: None, source: "test", template_id: None, pii_level: None, slug: None, id: None,
         fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), required: Some(true), ..Default::default() }],
     }, None).await.unwrap();
-    let b: crate::esign::layout::EsignBinding = serde_json::from_value(json!({"template_id": "timesheet", "mode": "entry", "identity": identity, "period": "none"})).unwrap();
+    let b: EsignBinding = serde_json::from_value(json!({"template_id": "timesheet", "mode": "entry", "identity": identity, "period": "none"})).unwrap();
     let mut w = Map::new();
     for k in ["name", "code", "pin"] { w.insert(k.into(), json!(uuid::Uuid::new_v4().to_string())); }
     let id = |k: &str| w[k].as_str().unwrap().to_string();

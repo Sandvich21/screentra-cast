@@ -232,17 +232,6 @@ async fn toggle(
     enable: bool,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     require_addon_storage_admin(&principal)?;
-    if enable && id == crate::esign_bridge::ADDON_ID {
-        // Only one implementation may serve the "E-signature form" destination.
-        crate::esign::gate::invalidate();
-        if crate::esign::gate::enabled() {
-            audit_addon_event(&state, &principal, "addon.enable", &id, "failure", "code=esign_conflict").await;
-            return Err((
-                StatusCode::CONFLICT,
-                "esign_conflict: turn off the built-in E-signatures add-on first; the E-sign bridge and the built-in add-on cannot both be on".to_string(),
-            ));
-        }
-    }
     if enable {
         prepare(&state, &principal).await?;
     }

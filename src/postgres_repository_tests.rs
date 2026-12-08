@@ -609,6 +609,32 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
     }
 
     #[tokio::test]
+    async fn legacy_esign_migrations_stay_in_the_ledger_and_upgrades_rerun_cleanly() {
+        // The built-in e-sign add-on was removed in 0.1.19; its migrations are kept so fresh installs and
+        // upgraded servers share one history, and its tables are left alone (never dropped on upgrade).
+        let url = crate::test_db::fresh_url().await;
+        let db = crate::postgres::PostgresStore::connect_url(&url).await.expect("open");
+        let versions = |rows: Vec<tokio_postgres::Row>| rows.iter().map(|r| r.get::<_, String>(0)).collect::<Vec<_>>();
+        let before = versions(db.db().await.unwrap().query("SELECT version FROM schema_migrations ORDER BY version", &[]).await.unwrap());
+        for v in crate::postgres::LEGACY_ESIGN_MIGRATIONS {
+            assert!(before.iter().any(|x| x == v), "{v} missing from {before:?}");
+        }
+        assert!(before.iter().any(|x| x == "0014_layout_destinations"));
+        let tables: i64 = db.db().await.unwrap()
+            .query_one("SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name LIKE 'esign\\_%'", &[])
+            .await.unwrap().get(0);
+        assert_eq!(tables, 17, "the legacy tables exist (empty) on a fresh install too");
+        // An upgraded server (like one that ran 0.1.18, its e-sign tables emptied) starts again: nothing re-runs or breaks.
+        db.db().await.unwrap().batch_execute("TRUNCATE esign_audit, esign_settings; INSERT INTO destination_settings (key, value_json, updated_at, updated_by) VALUES ('esign_bridge', '{}', '2026-12-07T00:00:00Z', NULL)").await.unwrap();
+        crate::postgres::apply_initial_schema_at(&url).await.expect("re-run on an upgraded database");
+        crate::postgres::apply_initial_schema_at(&url).await.expect("and again");
+        let after = versions(db.db().await.unwrap().query("SELECT version FROM schema_migrations ORDER BY version", &[]).await.unwrap());
+        assert_eq!(before, after);
+        let kept: i64 = db.db().await.unwrap().query_one("SELECT COUNT(*) FROM destination_settings WHERE key = 'esign_bridge'", &[]).await.unwrap().get(0);
+        assert_eq!(kept, 1, "the bridge pairing is untouched");
+    }
+
+    #[tokio::test]
     async fn signer_email_lookups_have_a_lowercase_index() {
         let db = crate::test_db::store().await;
         let row = db.db().await.unwrap()

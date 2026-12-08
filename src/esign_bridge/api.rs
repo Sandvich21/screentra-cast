@@ -42,7 +42,7 @@ async fn audit(repo: &ClientRepository, actor: &str, action: &str, detail: Value
 async fn status_handler(State(repo): State<ClientRepository>) -> Response {
     let config = load_config(&repo).await.ok().flatten();
     Json(json!({
-        "addon_id": ADDON_ID, "addon_active": addon_active(), "builtin_enabled": crate::esign::gate::enabled(), "mode": esign_mode(),
+        "addon_id": ADDON_ID, "addon_active": addon_active(), "mode": esign_mode(),
         "paired": config.is_some(), "config": config.map(|c| c.public_view()), "health": health(&repo).await, "queue": queue_counts(&repo).await,
         "signage_version": crate::version::VERSION,
     }))
@@ -114,7 +114,7 @@ async fn template_handler(State(repo): State<ClientRepository>, Path(id): Path<S
 
 #[derive(Deserialize)]
 struct StarterPayload {
-    binding: crate::esign::layout::EsignBinding,
+    binding: crate::esign_bridge::EsignBinding,
     #[serde(default)]
     name: Option<String>,
 }
@@ -127,7 +127,7 @@ async fn starter_handler(State(repo): State<ClientRepository>, axum::Extension(p
     b.template_id = id.clone();
     let v = match starter_layout(&repo, &id, &json!(b), p.name.as_deref()).await { Ok(v) => v, Err(e) => return bridge_err(e) };
     let Ok(mut layout) = serde_json::from_value::<crate::models::Layout>(v["layout"].clone()) else { return err(502, "The e-sign server sent a layout this signage server cannot read") };
-    let Ok(binding) = serde_json::from_value::<crate::esign::layout::EsignBinding>(v["capture"]["esign"].clone()) else { return err(502, "The e-sign server sent no binding") };
+    let Ok(binding) = serde_json::from_value::<crate::esign_bridge::EsignBinding>(v["capture"]["esign"].clone()) else { return err(502, "The e-sign server sent no binding") };
     layout.id = uuid::Uuid::new_v4().to_string();
     crate::layout_normalize::normalize_layout(&mut layout);
     if let Err(e) = repo.save_layout(&layout).await { return err(500, e); }

@@ -4,9 +4,8 @@
 //! * Shipped as the first-party v2 package `screentra.esign-bridge` (seeded
 //!   **disabled**). The code lives in the core; the package is the switch, the
 //!   grant and the version pin. While it is not active nothing here runs.
-//! * It is mutually exclusive with the built-in `screentra.esign` add-on: one
-//!   cannot be turned on while the other is on, and if both somehow are, the
-//!   bridge stays idle (built-in wins, nothing is sent twice).
+//! * It is the only way to send entries to an e-signature form: the built-in
+//!   `screentra.esign` add-on was removed in 0.1.19.
 //! * Pairing is one admin action: the e-sign URL, the CA to trust (for a private
 //!   CA such as Caddy's internal root) and a one-time code. The admin confirms the
 //!   CA fingerprint and the e-sign key fingerprint; both are pinned.
@@ -18,6 +17,7 @@
 //!   PIN is never stored at rest.
 
 pub mod api;
+pub mod binding;
 pub mod client;
 #[cfg(test)]
 mod tests;
@@ -30,6 +30,8 @@ use serde_json::{json, Value};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+pub use binding::EsignBinding;
 
 pub const ADDON_ID: &str = "screentra.esign-bridge";
 /// Admin page id the System → Add-ons view maps to the bridge page.
@@ -88,13 +90,12 @@ pub fn invalidate() {
     if let Ok(mut guard) = ACTIVE_CACHE.lock() { *guard = None; }
 }
 
-/// The bridge serves the "E-signature form" destination: its package is on and
-/// the built-in add-on is off (if both are on, the built-in one keeps serving).
-pub fn mode_active() -> bool { addon_active() && !crate::esign::gate::enabled() }
+/// The bridge serves the "E-signature form" destination while its package is on.
+pub fn mode_active() -> bool { addon_active() }
 
-/// Which e-sign implementation the editor and the publish step use.
+/// What serves the e-signature destination for the editor and the publish step: `bridge` or `off`.
 pub fn esign_mode() -> &'static str {
-    if crate::esign::gate::enabled() { "builtin" } else if addon_active() { "bridge" } else { "off" }
+    if addon_active() { "bridge" } else { "off" }
 }
 
 // ── Config ───────────────────────────────────────────────────────────────────
@@ -256,7 +257,6 @@ struct Session { http: Http, key: PeerKey, server_public: Vec<u8>, config: Confi
 
 async fn session(repo: &ClientRepository) -> Result<Session, BridgeError> {
     if !addon_active() { return Err(BridgeError::NotReady("The E-sign bridge add-on is off (System → Add-ons)".into())); }
-    if crate::esign::gate::enabled() { return Err(BridgeError::NotReady("The built-in E-signatures add-on is on; turn it off to use the E-sign bridge".into())); }
     let config = load_config(repo).await.map_err(BridgeError::NotReady)?.ok_or_else(|| BridgeError::NotReady("The E-sign bridge is not paired with an e-sign server yet".into()))?;
     let key = read_key(&config.key_file).map_err(BridgeError::NotReady)?;
     let server_public = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &config.server_public_key).map_err(|_| BridgeError::NotReady("The pinned e-sign key is damaged; pair again".into()))?;
@@ -349,11 +349,11 @@ pub struct BridgeForm {
     pub version: i64,
     pub fields: Vec<Value>,
     pub capture: Value,
-    pub binding: crate::esign::layout::EsignBinding,
+    pub binding: crate::esign_bridge::EsignBinding,
 }
 
 /// Ask e-sign to check a layout's binding: `(errors, warnings, form)`.
-pub async fn check_binding(repo: &ClientRepository, binding: &crate::esign::layout::EsignBinding, widgets: &[(String, Option<String>)], has_submit: bool) -> (Vec<String>, Vec<String>, Option<BridgeForm>) {
+pub async fn check_binding(repo: &ClientRepository, binding: &crate::esign_bridge::EsignBinding, widgets: &[(String, Option<String>)], has_submit: bool) -> (Vec<String>, Vec<String>, Option<BridgeForm>) {
     let body = json!({"binding": binding, "widgets": widgets.iter().map(|(label, field)| json!({"label": label, "field": field})).collect::<Vec<_>>(), "has_submit": has_submit});
     let unreachable = |m: String| (vec![format!("E-signature: cannot check the form with the e-sign server ({m}). Try again when it is reachable.")], vec![], None);
     let v = match post_json(repo, "/api/v1/bindings/check", &body).await {
@@ -363,7 +363,7 @@ pub async fn check_binding(repo: &ClientRepository, binding: &crate::esign::layo
     };
     let strings = |k: &str| -> Vec<String> { v[k].as_array().map(|a| a.iter().filter_map(|s| s.as_str().map(str::to_string)).collect()).unwrap_or_default() };
     let (errors, warnings) = (strings("errors"), strings("warnings"));
-    let (Some(capture), Ok(b)) = (v.get("capture").filter(|c| c.is_object()).cloned(), serde_json::from_value::<crate::esign::layout::EsignBinding>(v["binding"].clone())) else {
+    let (Some(capture), Ok(b)) = (v.get("capture").filter(|c| c.is_object()).cloned(), serde_json::from_value::<crate::esign_bridge::EsignBinding>(v["binding"].clone())) else {
         return (errors, warnings, None);
     };
     let fields = v["fields"].as_array().cloned().unwrap_or_default();
@@ -377,7 +377,7 @@ pub async fn check_binding(repo: &ClientRepository, binding: &crate::esign::layo
 }
 
 /// Clean a binding on e-sign (template id from a slug, defaults, mode checks) before it is saved on signage.
-pub async fn clean_binding(repo: &ClientRepository, binding: crate::esign::layout::EsignBinding) -> Result<crate::esign::layout::EsignBinding, String> {
+pub async fn clean_binding(repo: &ClientRepository, binding: crate::esign_bridge::EsignBinding) -> Result<crate::esign_bridge::EsignBinding, String> {
     let body = json!({"binding": binding, "widgets": [], "has_submit": true});
     match post_json(repo, "/api/v1/bindings/check", &body).await {
         Ok((_, v)) => serde_json::from_value(v["binding"].clone()).map_err(|_| "The e-sign server returned an unexpected binding".to_string()),
@@ -479,7 +479,6 @@ pub struct PairRequest {
 pub async fn pair(repo: &ClientRepository, req: &PairRequest, by: Option<&str>) -> Result<Value, (u16, String)> {
     let bad = |m: String| (400u16, m);
     if !addon_active() { return Err((409, "Turn on the E-sign bridge add-on first (System → Add-ons)".into())); }
-    if crate::esign::gate::enabled() { return Err((409, "The built-in E-signatures add-on is on. Turn it off before pairing the bridge (only one may serve the E-signature destination).".into())); }
     let url = client::normalize_url(&req.url).map_err(bad)?;
     if url.starts_with("http://") && !req.allow_plain_http { return Err(bad("Plain HTTP needs the explicit \"trusted LAN\" confirmation".into())); }
     let ca_pem = clean_pem(&req.ca_pem);

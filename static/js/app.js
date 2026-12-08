@@ -406,7 +406,6 @@ const App = {
                 if (page === 'widget-templates') this.loadWidgetTemplatesPage();
                 if (page === 'system') this.loadSystemPage();
                 if (page === 'interactive-data' && window.DataTables) window.DataTables.load();
-                if (page === 'esign' && window.EsignAdmin) window.EsignAdmin.load();
                 if (page === 'esign-bridge' && window.EsignBridgeAdmin) window.EsignBridgeAdmin.load();
                 
             };
@@ -1142,7 +1141,7 @@ const App = {
             box.innerHTML = list.map((a) => {
                 const rec = (a.versions || {})[a.current] || {};
                 const state = a.active ? 'Active' : a.enabled ? 'Enabled (not granted or revoked)' : 'Disabled';
-                const note = a.id === 'screentra.esign-bridge' ? ' · sends kiosk entries to a separate e-sign server (cannot be on together with the built-in E-Signatures add-on)' : '';
+                const note = a.id === 'screentra.esign-bridge' ? ' · sends kiosk entries to a separate Screentra e-sign server' : '';
                 return `<div class="sys-card" style="display:flex; justify-content:space-between; align-items:center; gap:1rem; margin-bottom:0.5rem; padding:0.75rem 1rem;">
                     <div style="display:flex; flex-direction:column; gap:0.25rem; min-width:0;">
                         <div style="font-weight:bold;">${esc(a.id)} <span style="font-weight:normal; color:var(--text-dim);">v${esc(a.current)}</span></div>

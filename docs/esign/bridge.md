@@ -6,7 +6,7 @@ For Screentra Cast administrators. The add-on package is `screentra.esign-bridge
 
 Layouts and their published form bindings stay on the signage server. Forms, drafts, entries, signed documents and PDF verification live on a separate Screentra E-sign server. Signage sends submissions to that server through the bridge.
 
-The package ships disabled. It cannot be enabled while the built-in `screentra.esign` add-on is enabled; the attempt returns HTTP 409 with `esign_conflict`. Only one can serve the E-signature form destination. There is no data migration from the built-in add-on yet.
+The package ships disabled. It is the only provider of the E-signature form destination: the built-in `screentra.esign` add-on was removed in 0.1.19 (see "Upgrading from the built-in add-on" below).
 
 ## Pairing
 
@@ -80,5 +80,18 @@ If Cast already uses ports 80/443 on the same host, configure the E-sign Caddy s
 
 ## Not done yet
 
-- Migration of data from the built-in E-sign add-on.
 - Google sign-in, once E-sign has a domain.
+
+## Upgrading from the built-in add-on (0.1.19)
+
+Screentra Cast 0.1.19 removed the built-in E-Signatures add-on (`screentra.esign`): its admin page, kiosk, signer
+portal, `/esign-test`, the `/api/esign` routes, the bundled forms and the seal key handling.
+
+* A stored `screentra.esign` add-on record (enabled or not) is removed when the server starts; nothing else is needed.
+* The legacy `esign_*` tables and their migration records stay as they were. Nothing reads or writes them, and they are
+  not dropped, so a server that kept signed documents keeps them in its database and backups. Export anything you need
+  with `pg_dump -t 'esign_*'` before you retire that data yourself.
+* A layout revision that was published for the built-in add-on is refused with HTTP 409 (`This layout was published
+  for the built-in E-signatures add-on…`) and nothing is stored. Turn on this bridge, bind the layout to a form on the
+  E-sign server and publish it again.
+* The Google service-account key stays at `$SIGNAGE_DATA_DIR/esign/google-service-account.json`.

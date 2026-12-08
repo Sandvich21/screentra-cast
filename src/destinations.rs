@@ -1,8 +1,9 @@
 //! Where an interactive layout sends what people type at the kiosk.
 //!
 //! A layout has one or more destinations, always listed in the same order:
-//! `data` (a built-in Data Table, no add-on), `esign` (an e-signature form,
-//! needs the add-on) and `google` (a row appended to a Google Sheet).
+//! `data` (a built-in Data Table, no add-on), `esign` (an e-signature form on a
+//! separate e-sign server, needs the E-sign bridge add-on) and `google` (a row
+//! appended to a Google Sheet).
 //!
 //! With several destinations the server fans a submission out to each one on
 //! its own. The client's UUID is the key everywhere, so a replay never makes a
@@ -134,7 +135,17 @@ pub fn service_account_path() -> std::path::PathBuf {
     if let Ok(p) = std::env::var("SCREENTRA_GOOGLE_SA_PATH") {
         if !p.trim().is_empty() { return p.into(); }
     }
-    crate::esign::seal::key_path().with_file_name("google-service-account.json")
+    legacy_service_account_path(std::env::var("SCREENTRA_ESIGN_KEY_PATH").ok(), std::env::var("SIGNAGE_DATA_DIR").ok())
+}
+
+/// Where the Google key has always been kept: next to the e-sign seal key of the removed built-in
+/// add-on (`<data>/esign/google-service-account.json`, or beside `SCREENTRA_ESIGN_KEY_PATH` when that
+/// was set). Kept unchanged so a server that already connected Google keeps working after 0.1.19.
+fn legacy_service_account_path(esign_key_path: Option<String>, data_dir: Option<String>) -> std::path::PathBuf {
+    if let Some(p) = esign_key_path.filter(|p| !p.trim().is_empty()) {
+        return std::path::PathBuf::from(p).with_file_name("google-service-account.json");
+    }
+    std::path::Path::new(&data_dir.unwrap_or_else(|| "/home/board/data".into())).join("esign").join("google-service-account.json")
 }
 
 fn parse_service_account(text: &str) -> Result<ServiceAccount, String> {
@@ -755,7 +766,7 @@ async fn current_status(repo: &ClientRepository, record: &str, dest: &str) -> St
 
 // ── Test without writing ─────────────────────────────────────────────────────
 
-/// What a real submission would do, for the preview and /esign-test.
+/// What a real submission would do, for the editor preview.
 /// Nothing is stored, sent or counted.
 pub(crate) async fn test_submit(repo: &ClientRepository, p: &SubmitPayload) -> Result<Value, Response> {
     let deny = |code: StatusCode, msg: &str| (code, Json(json!({"error": msg}))).into_response();
@@ -800,7 +811,8 @@ pub(crate) async fn test_submit(repo: &ClientRepository, p: &SubmitPayload) -> R
                         Err(e) => Err((StatusCode::BAD_GATEWAY, Json(json!({"error": format!("E-signature test: {}", e.message())}))).into_response()),
                     }
                 } else {
-                    crate::esign::sandbox::esign_dry_run(repo, &payload_for(entry), entry).await
+                    // Published for the built-in e-sign add-on, which was removed in 0.1.19.
+                    Err((StatusCode::CONFLICT, Json(json!({"error": crate::interactive_data::BUILTIN_ESIGN_REMOVED}))).into_response())
                 };
                 let v = match dry {
                     Ok(v) => v,
@@ -885,7 +897,13 @@ pub(crate) async fn google_put_handler(State(repo): State<ClientRepository>, Ext
     if p.service_account_json.len() > 20_000 { return Err(OpError::Invalid("That file is too big to be a key".into())); }
     let sa = parse_service_account(&p.service_account_json).map_err(OpError::Invalid)?;
     let path = service_account_path();
-    if let Some(dir) = path.parent() { std::fs::create_dir_all(dir).map_err(|e| OpError::Internal(e.to_string()))?; }
+    if let Some(dir) = path.parent() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        { use std::os::unix::fs::DirBuilderExt; builder.mode(0o700); }
+        builder.create(dir).map_err(|e| OpError::Internal(e.to_string()))?;
+    }
     let tmp = path.with_extension("tmp");
     {
         use std::io::Write;
@@ -917,3 +935,6 @@ pub(crate) async fn google_check_handler(Json(p): Json<GoogleCheckPayload>) -> R
     match google_check(&id, p.sheet.as_deref().unwrap_or("Sheet1")).await { Ok(v) => Json(v).into_response(), Err(e) => google_response(e) }
 }
 
+#[cfg(test)]
+#[path = "destinations_tests.rs"]
+mod tests;

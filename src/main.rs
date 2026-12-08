@@ -11,7 +11,6 @@ mod records;
 mod db_tls;
 mod destinations;
 mod display;
-mod esign;
 mod esign_bridge;
 mod discovery;
 mod fonts;

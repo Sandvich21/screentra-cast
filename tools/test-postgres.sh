@@ -2,7 +2,7 @@
 # Run a command against a throwaway PostgreSQL cluster.
 #
 #   tools/test-postgres.sh                 # cargo test --bin screentra-cast
-#   tools/test-postgres.sh cargo test esign
+#   tools/test-postgres.sh cargo test destinations
 #
 # The Rust tests read TEST_DATABASE_URL (a libpq key=value or postgres:// URL
 # for a role that may CREATE DATABASE). Each test gets its own database cloned

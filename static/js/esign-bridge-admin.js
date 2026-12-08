@@ -55,7 +55,6 @@
   function connection(p) {
     const st = S.status;
     const parts = [];
-    if (st.builtin_enabled) parts.push(card('Built-in E-signatures add-on is on', '<p style="color:#fde68a;">Only one of the two may serve the “E-signature form” destination. Turn off the built-in add-on under System → Add-ons to use the bridge. Its data stays where it is (moving it to the e-sign server is a separate step).</p>'));
     if (st.paired) {
       const c = st.config, h = st.health || {}, qu = st.queue || {};
       const reach = h.reachable === true ? pill(true, 'Connected') : h.reachable === false ? pill(false, 'Unreachable') : pill(null, 'Not checked yet');
