@@ -31,10 +31,13 @@ jobs:
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Stamp build time
+        # github.run_started_at is not a real context field and expands to "", so compute it once here.
+        run: echo "SIGNAGE_BUILD_TIME=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_ENV"
+
       - name: Build release binary
         env:
           SIGNAGE_GIT_COMMIT: ${{ github.sha }}
-          SIGNAGE_BUILD_TIME: ${{ github.run_started_at }}
         run: cargo build --release --locked
 
       - name: Build add-on helpers
@@ -104,7 +107,6 @@ jobs:
           # Same values as the build step, so the signed manifest records the commit and build time (not "unknown")
           # and cargo does not rebuild the binary with different env.
           SIGNAGE_GIT_COMMIT: ${{ github.sha }}
-          SIGNAGE_BUILD_TIME: ${{ github.run_started_at }}
         run: |
           set -euo pipefail
           cargo run --release --locked -- --build-update-bundle "$RUNNER_TEMP/screentra-cast-server-update.tar.gz" > "$RUNNER_TEMP/update-manifest.json"
