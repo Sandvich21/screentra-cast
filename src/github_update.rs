@@ -284,6 +284,27 @@ fn release_is_applicable(tag: &str, _channel: &str) -> bool {
     is_newer_release(tag)
 }
 
+/// Pick the release a server on `channel` should be offered. Drafts and releases without the update asset (a
+/// published release whose build failed has none) are never offered. `stable` ignores pre-releases entirely, so a
+/// release candidate is offered only to a server that opted in to the `rc` channel; `rc` follows the newest release of
+/// either kind, so the final 0.1.21 supersedes 0.1.21-rc.N. The list is in creation order, not version order.
+fn select_release(releases: Vec<GithubRelease>, channel: &str, configured_asset: &str) -> Result<GithubRelease, String> {
+    let eligible = releases.into_iter()
+        .filter(|release| !release.draft && (channel == "rc" || !release.prerelease))
+        .filter(|release| release.assets.iter().any(|asset| asset.name == configured_asset));
+    if channel == "rc" {
+        eligible.max_by_key(|release| version::SemVer::parse(&release.tag_name))
+    } else {
+        // The stable list is GitHub's "latest" release, newest first.
+        eligible.into_iter().next()
+    }
+    .ok_or_else(|| if channel == "rc" {
+        format!("GitHub has no published release containing required asset {configured_asset}")
+    } else {
+        format!("GitHub has no published stable release containing required asset {configured_asset}")
+    })
+}
+
 async fn fetch_release_for_channel(channel: &str) -> Result<(GithubRelease, GithubAsset), String> {
     let repo = repository()?;
     let configured_asset = asset_name();
@@ -303,21 +324,7 @@ async fn fetch_release_for_channel(channel: &str) -> Result<(GithubRelease, Gith
     } else {
         vec![read_release_json(response).await?]
     };
-    let eligible = releases.into_iter()
-        .filter(|release| !release.draft && (channel == "rc" || !release.prerelease))
-        .filter(|release| release.assets.iter().any(|asset| asset.name == configured_asset));
-    // The RC channel follows the newest release of either kind, so a final 0.1.13 supersedes 0.1.13-rc.N; the list
-    // is in creation order, which is not version order.
-    let release = if channel == "rc" {
-        eligible.max_by_key(|release| version::SemVer::parse(&release.tag_name))
-    } else {
-        eligible.into_iter().next()
-    }
-    .ok_or_else(|| if channel == "rc" {
-        format!("GitHub has no published release containing required asset {configured_asset}")
-    } else {
-        format!("GitHub has no published stable release containing required asset {configured_asset}")
-    })?;
+    let release = select_release(releases, channel, &configured_asset)?;
     let asset = release.assets.iter().find(|asset| asset.name == configured_asset)
         .cloned().ok_or_else(|| "selected GitHub release asset disappeared".to_string())?;
     Ok((release, asset))
@@ -575,7 +582,7 @@ mod tests {
     use crate::version;
     use super::{
         is_newer_release, normalized_version, read_bounded_json, reconcile_state, release_is_applicable,
-        validated_release_channel, UpdateStatus, MAX_PERSISTED_JSON_BYTES,
+        validated_release_channel, select_release, GithubAsset, GithubRelease, UpdateStatus, MAX_PERSISTED_JSON_BYTES,
     };
     use std::fs;
     use uuid::Uuid;
@@ -601,6 +608,29 @@ mod tests {
         assert_eq!(validated_release_channel("release-candidate"), Ok("rc"));
         assert!(validated_release_channel("branch-main").is_err());
         assert!(release_is_applicable("v9.0.0-rc.1", "rc"));
+    }
+
+    fn gh(tag: &str, prerelease: bool, with_asset: bool) -> GithubRelease {
+        GithubRelease {
+            tag_name: tag.into(), name: None, html_url: String::new(), body: None, published_at: None, prerelease, draft: false,
+            assets: if with_asset { vec![GithubAsset { name: "u.tar.gz".into(), browser_download_url: String::new(), size: 1, digest: None }] } else { vec![] },
+        }
+    }
+
+    #[test]
+    fn release_candidates_are_offered_only_on_the_rc_channel() {
+        // Creation order, newest first, as GitHub lists them: an rc, the failed (file-less) v0.1.19, the stable 0.1.20.
+        let list = || vec![gh("v0.1.21-rc.1", true, true), gh("v0.1.19", false, false), gh("v0.1.20", false, true), gh("v0.1.21-rc.2", true, true)];
+        assert_eq!(select_release(list(), "stable", "u.tar.gz").unwrap().tag_name, "v0.1.20", "stable servers never see an rc");
+        assert_eq!(select_release(list(), "rc", "u.tar.gz").unwrap().tag_name, "v0.1.21-rc.2", "the rc channel takes the highest version");
+        let mut with_final = list(); with_final.push(gh("v0.1.21", false, true));
+        assert_eq!(select_release(with_final, "rc", "u.tar.gz").unwrap().tag_name, "v0.1.21", "the final outranks its rcs");
+        assert!(select_release(vec![gh("v0.1.19", false, false)], "stable", "u.tar.gz").is_err(), "no asset, no offer");
+        assert!(select_release(vec![gh("v0.1.21-rc.1", true, true)], "stable", "u.tar.gz").is_err(), "only an rc exists: stable gets nothing");
+        // An installed rc is older than its final and newer than the previous final.
+        assert!(version::is_newer_release_than("v0.1.21", "v0.1.21-rc.1") == Some(true));
+        assert!(version::is_newer_release_than("v0.1.21-rc.1", "v0.1.20") == Some(true));
+        assert!(version::is_newer_release_than("v0.1.21-rc.1", "v0.1.21") == Some(false));
     }
 
     #[test]

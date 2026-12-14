@@ -200,7 +200,7 @@ async fn local_deploy_handler() -> Response {
         ],
         "then": [
             "Open the e-sign console (https://<this host>/ or :8443), sign in, open Signage bridge and click Create pairing code.",
-            "Back here: E-sign bridge → Pair. Upload deploy/caddy-root.crt, check its fingerprint against the openssl output, enter the code.",
+            "Back here: System → Add-ons → E-sign bridge → Manage → Connection. Upload deploy/caddy-root.crt, check its fingerprint against the openssl output, enter the code.",
         ],
         "notes": [
             "Signage never runs these for you and is never given Docker access: run them yourself as root on the host.",

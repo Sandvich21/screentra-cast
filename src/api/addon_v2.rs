@@ -46,12 +46,17 @@ async fn record(state: &RuntimeState, principal: &crate::middleware::Authenticat
     }
 }
 
+/// Signed packages whose management UI ships with the host: (add-on id, panel id, title). The list is host-declared on
+/// purpose: a package manifest cannot make the admin page load a script. The panel registers itself with
+/// `window.AddonManage` (static/js/addon-manage.js) and opens in a modal on the add-ons page.
+pub(crate) const HOST_MANAGE_PANELS: &[(&str, &str, &str)] = &[(crate::esign_bridge::ADDON_ID, crate::esign_bridge::MANAGE_PANEL, "E-sign bridge")];
+
 fn view(state: &AddonState) -> serde_json::Value {
     let mut value = serde_json::to_value(state).unwrap_or_default();
     value["active"] = serde_json::json!(state.is_active());
-    if state.id == crate::esign_bridge::ADDON_ID {
-        // The core page this package switches on (System > Add-ons shows it in the sidebar while active).
-        value["admin_page"] = serde_json::json!(crate::esign_bridge::ADMIN_PAGE);
+    if let Some((_, panel, title)) = HOST_MANAGE_PANELS.iter().find(|(id, _, _)| *id == state.id) {
+        // The "Manage" button on System > Add-ons > Signed add-on packages (static/js/addon-manage.js).
+        value["manage"] = serde_json::json!({ "panel": panel, "title": title });
     }
     value
 }
@@ -399,6 +404,28 @@ mod tests {
                 role: role.to_string(),
             }))
             .with_state(state)
+    }
+
+    fn bare_state(id: &str) -> AddonState {
+        AddonState {
+            id: id.to_string(),
+            current: "0.1.0".to_string(),
+            history: vec!["0.1.0".to_string()],
+            enabled: true,
+            installed_at: "2026-12-08T00:00:00Z".to_string(),
+            versions: Default::default(),
+        }
+    }
+
+    #[test]
+    fn the_bridge_declares_a_manage_panel_and_no_admin_page() {
+        let v = view(&bare_state(crate::esign_bridge::ADDON_ID));
+        assert_eq!(v["manage"]["panel"], serde_json::json!("esign-bridge"));
+        assert_eq!(v["manage"]["title"], serde_json::json!("E-sign bridge"));
+        assert!(v.get("admin_page").is_none(), "the bridge has no page of its own any more: {v}");
+        // Other packages get no panel: the list is host-declared, a manifest cannot add one.
+        assert!(view(&bare_state("acme.air")).get("manage").is_none());
+        assert!(HOST_MANAGE_PANELS.iter().all(|(id, _, _)| id.contains('.')), "panel owners are add-on ids");
     }
 
     fn multipart(bytes: &[u8]) -> (String, Vec<u8>) {

@@ -2,14 +2,14 @@
   "schema_version": 2,
   "id": "screentra.esign-bridge",
   "name": "E-sign bridge",
-  "version": "0.1.20",
+  "version": "0.1.21",
   "description": "First-party bridge to a separate Screentra E-sign server: pairs with it (one-time code, pinned CA and Ed25519 keys), forwards kiosk entries from interactive layouts as signed requests, queues them while e-sign is unreachable and shows draft and document status. Runs no add-on code: the package switches on the bridge built into the core. Ships disabled. Replaces the removed built-in E-Signatures add-on. Bundled with and pinned to the core release.",
   "publisher": {
     "name": "Screentra Cast"
   },
   "compat": {
     "min_server_version": "0.1.18",
-    "max_server_version": "0.1.21",
+    "max_server_version": "0.1.22",
     "host_api": "1"
   },
   "components": [],

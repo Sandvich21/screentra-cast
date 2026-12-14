@@ -2,14 +2,14 @@
   "schema_version": 2,
   "id": "screentra.camera",
   "name": "Cameras",
-  "version": "0.1.20",
+  "version": "0.1.21",
   "description": "First-party RTSP camera add-on (Phase 5): the host runs one sandboxed ffmpeg relay per watched camera (service tier, TCP-interleaved RTSP only, the camera is its only network target, credential injected by the host) and this widget shows the stream through a per-client media ticket. Bundled with and pinned to the core release.",
   "publisher": {
     "name": "Screentra Cast"
   },
   "compat": {
     "min_server_version": "0.1.10",
-    "max_server_version": "0.1.21",
+    "max_server_version": "0.1.22",
     "host_api": "1"
   },
   "components": [
