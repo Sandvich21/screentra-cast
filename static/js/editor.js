@@ -1427,23 +1427,29 @@ const Editor = {
     const label = w.props?._addon_label || (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
     const rotation = Math.max(-180, Math.min(180, Number.isFinite(Number(w.props?.rotation)) ? Number(w.props.rotation) : 0));
     const shown = this.displayBox(w);
-    let x = Math.max(0, Math.min(100, shown.x));
-    let y = Math.max(0, Math.min(100, shown.y));
-    let width = Math.max(0.1, Math.min(100, shown.w));
-    let height = Math.max(0.1, Math.min(100, shown.h));
+    // Closed geometry and the keyboard-open override are both clamped before they become CSS.
+    const width = Math.max(0.1, Math.min(100, Number(w.w) || 1));
+    const height = Math.max(0.1, Math.min(100, Number(w.h) || 1));
+    const openWidth = Math.max(0.1, Math.min(100, Number(w.props?.open_state?.w ?? w.w) || 1));
+    const openHeight = Math.max(0.1, Math.min(100, Number(w.props?.open_state?.h ?? w.h) || 1));
+    const useOpen = this._keyboardEditingOpen() && w.props?.open_state && !w.props.open_state.hidden;
+    let x = Math.max(0, Math.min(100, Number(useOpen ? (w.props.open_state.x ?? w.x) : w.x) || 0));
+    let y = Math.max(0, Math.min(100, Number(useOpen ? (w.props.open_state.y ?? w.y) : w.y) || 0));
+    let drawWidth = useOpen ? openWidth : width;
+    let drawHeight = useOpen ? openHeight : height;
     const previewOpen = this.keyboardPreview === 'open';
     const isKeyboard = (w.type || w.widget_type) === 'keyboard';
     if (isKeyboard && previewOpen && this._keyboardMode() !== 'custom') {
       const panel = this._keyboardDock().panel;
-      if (panel === 'full') { x = 0; width = 100; }
-      else if (panel === 'centered') { x = 10; width = 80; }
+      if (panel === 'full') { x = 0; drawWidth = 100; }
+      else if (panel === 'centered') { x = 10; drawWidth = 80; }
     }
     const dockClosed = isKeyboard && !previewOpen;
     const z = Math.max(0, Math.min(100000, Number(w.z) || 0));
     const transform = dockClosed ? `translateY(110%) rotate(${rotation}deg)` : `rotate(${rotation}deg)`;
     const opacity = dockClosed ? 0 : (shown.hidden ? 0.2 : 1);
     const events = dockClosed ? 'none' : 'auto';
-    return `<div class="interactive-widget ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" data-wtype="${this.esc(w.type || w.widget_type || '')}" style="left:${x}%;top:${y}%;width:${width}%;height:${height}%;z-index:${z};transform:${transform};transform-origin:center center;opacity:${opacity};pointer-events:${events};will-change:transform,opacity">
+    return `<div class="interactive-widget ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" data-wtype="${this.esc(w.type || w.widget_type || '')}" style="left:${x}%;top:${y}%;width:${drawWidth}%;height:${drawHeight}%;z-index:${z};transform:${transform};transform-origin:center center;opacity:${opacity};pointer-events:${events};will-change:transform,opacity">
       <div class="interactive-widget-content">${this.layoutWidgetInner(w)}</div>
       <div class="rotation-handle" title="Drag to rotate" aria-label="Drag to rotate">↻</div>
       <div class="interactive-widget-label"><span class="interactive-widget-label-text">${this.esc(label)}</span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>

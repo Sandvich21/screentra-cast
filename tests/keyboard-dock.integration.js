@@ -142,6 +142,26 @@ assert.strictEqual(Editor._keyboardMotionMs(), 0);
 Editor.currentLayout.widgets[0].props.dock = { mode: 'custom', duration_ms: 250, animate: true };
 assert.strictEqual(Editor._keyboardMotionMs(), 250);
 
+Editor.selectedWidgetId = null;
+const huge = {
+  id: 'huge', type: 'text', x: -50, y: 400, w: 10000, h: 0,
+  props: { text: 'Hi', open_state: { x: 10, y: 20, w: 5000, h: -4, hidden: false } },
+};
+Editor.keyboardPreview = 'closed';
+const closedHtml = Editor.renderLayoutWidget(huge);
+assert.match(closedHtml, /width:100%/);
+assert.match(closedHtml, /height:1%/);
+assert.match(closedHtml, /left:0%/);
+assert.match(closedHtml, /top:100%/);
+assert.doesNotMatch(closedHtml, /10000/);
+Editor.keyboardPreview = 'open';
+const openHtml = Editor.renderLayoutWidget(huge);
+assert.match(openHtml, /width:100%/);
+assert.match(openHtml, /height:0\.1%/);
+assert.match(openHtml, /left:10%/);
+assert.match(openHtml, /top:20%/);
+assert.doesNotMatch(openHtml, /5000/);
+
 assert.match(editor, /data-keyboard-preview="closed"/);
 assert.match(editor, /data-keyboard-preview="open"/);
 assert.match(editor, /Keyboard closed/);
