@@ -1319,7 +1319,7 @@ function interactiveKeyboardRows(mode, p) {
     return rows;
   }
   if (mode === 'full_keyboard') {
-    return [['`','1','2','3','4','5','6','7','8','9','0','-','=','backspace'],['tab','q','w','e','r','t','y','u','i','o','p','[',']','\\'],['shift','a','s','d','f','g','h','j','k','l',';','\'','enter'],['symbols','z','x','c','v','b','n','m',',','.','/','arrowleft','arrowright'],['clear','space','enter']];
+    return [['`','1','2','3','4','5','6','7','8','9','0','-','=','backspace'],['tab','q','w','e','r','t','y','u','i','o','p','[',']','\\'],['shift','a','s','d','f','g','h','j','k','l',';','\'','enter'],['symbols','z','x','c','v','b','n','m',',','.','/','arrowleft','arrowright'],['clear','space']];
   }
   return [['Q','W','E','R','T','Y','U','I','O','P'],['A','S','D','F','G','H','J','K','L'],['Z','X','C','V','B','N','M','backspace'],['space','clear','enter']];
 }
@@ -1469,7 +1469,7 @@ function buildInteractiveKeyboardHTML(w) {
   var mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
   var hidden = (p.visibility || 'on_focus') === 'on_focus';
   var rows = interactiveKeyboardRows(mode, p);
-  function labelFor(k){ return ({backspace:'⌫', space:'Space', clear:'Clear', enter:'Done', shift:'Shift', symbols:'?123', tab:'Tab', arrowleft:'←', arrowright:'→'}[k] || k); }
+  function labelFor(k){ return ({backspace:'⌫', space:'Space', clear:'Clear', enter: mode === 'full_keyboard' ? 'Enter' : 'Done', shift:'Shift', symbols:'?123', tab:'Tab', arrowleft:'←', arrowright:'→'}[k] || k); }
   function flexFor(k){ return k === 'space' ? 5 : (k === 'backspace' || k === 'enter' || k === 'shift' || k === 'symbols' || k === 'clear' ? 1.7 : 1); }
   var title = p.label || (mode === 'number' ? 'Number Pad' : (mode === 'full_keyboard' ? 'Full Keyboard' : 'Keyboard'));
   var keyBg = dock.key_color || '#334155';
@@ -1648,7 +1648,7 @@ function bindInteractiveKeyboardRuntime(root, layout) {
           var symbols = kbd.dataset.keyboardSymbols === '1';
           kbd.querySelectorAll('[data-interactive-key]').forEach(function(b){
             var k = b.dataset.interactiveKey;
-            var staticLabels = {backspace:'⌫', space:'Space', clear:'Clear', enter:'Done', tab:'Tab', arrowleft:'←', arrowright:'→'};
+            var staticLabels = {backspace:'⌫', space:'Space', clear:'Clear', enter: (kbd.dataset.keyboardMode === 'full_keyboard' ? 'Enter' : 'Done'), tab:'Tab', arrowleft:'←', arrowright:'→'};
             if (k === 'shift' || k === 'symbols') {
               var latched = k === 'shift' ? shifted : symbols;
               b.textContent = k === 'shift' ? (latched ? 'Shift ✓' : 'Shift') : (latched ? 'ABC' : '?123');
@@ -1676,6 +1676,7 @@ function bindInteractiveKeyboardRuntime(root, layout) {
         if (key === 'symbols') { kbd.dataset.keyboardSymbols = kbd.dataset.keyboardSymbols === '1' ? '0' : '1'; relabelKeys(kbd); return; }
         if (key === 'backspace') { next = (start === end && start > 0) ? active.value.slice(0,start-1) + after : before + after; pos = (start === end) ? Math.max(0,start-1) : start; }
         else if (key === 'clear') { next = ''; pos = 0; }
+        else if (key === 'enter' && active.tagName === 'TEXTAREA') { next = before + '\n' + after; pos = start + 1; }
         else if (key === 'enter') { active.blur(); hideDock(false); return; }
         else if (key === 'arrowleft') { pos = Math.max(0, start-1); try { active.setSelectionRange(pos,pos); } catch(_e) {} return; }
         else if (key === 'arrowright') { pos = Math.min(active.value.length, end+1); try { active.setSelectionRange(pos,pos); } catch(_e) {} return; }

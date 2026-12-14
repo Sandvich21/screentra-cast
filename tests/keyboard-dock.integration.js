@@ -33,6 +33,8 @@ const sharedColored = sharedContext.buildWidgetHTML({
   props: { mode: 'full_keyboard', visibility: 'always', dock: { key_color: '#112233' } },
 });
 assert.match(sharedColored, /data-interactive-key="shift" style="[^"]*background:#112233/);
+assert.match(sharedColored, /data-interactive-key="enter" style="[^"]*background:#112233[^"]*">Enter</);
+assert.strictEqual((sharedColored.match(/data-interactive-key="enter"/g) || []).length, 1);
 assert.doesNotMatch(sharedColored, /#475569/);
 const sharedPlain = sharedContext.buildWidgetHTML({
   id: 'keys', widget_type: 'keyboard', x: 0, y: 0, w: 100, h: 40, z: 1,
@@ -106,6 +108,9 @@ const fullColored = playerContext.buildWidgetHTML({
 assert.match(fullColored, /data-interactive-key="shift" style="[^"]*background:#112233/);
 assert.match(fullColored, /data-interactive-key="symbols" style="[^"]*background:#112233/);
 assert.match(fullColored, /data-interactive-key="q" style="[^"]*background:#112233/);
+assert.match(fullColored, /data-interactive-key="enter" style="[^"]*background:#112233[^"]*">Enter</);
+assert.strictEqual((fullColored.match(/data-interactive-key="enter"/g) || []).length, 1);
+assert.doesNotMatch(fullColored, />Done</);
 assert.doesNotMatch(fullColored, /data-interactive-key="shift" style="[^"]*background:#475569/);
 const fullPlain = playerContext.buildWidgetHTML({
   id: 'keys', widget_type: 'keyboard', x: 0, y: 70, w: 100, h: 28, z: 4,
@@ -159,8 +164,11 @@ assert.match(fs.readFileSync(path.join(root, 'static/index.html'), 'utf8'), /id=
 assert.match(fs.readFileSync(path.join(root, 'static/index.html'), 'utf8'), /id="canvas-preview-resolution"/);
 const shiftPreview = Editor.layoutWidgetInner({ id: 'k', type: 'keyboard', props: { mode: 'full_keyboard', dock: { key_color: '#112233' } } });
 assert.match(shiftPreview, /background:#112233/);
+assert.match(shiftPreview, />Enter</);
+assert.strictEqual((shiftPreview.match(/>Enter</g) || []).length, 1);
 const plainShift = Editor.layoutWidgetInner({ id: 'k', type: 'keyboard', props: { mode: 'full_keyboard' } });
 assert.match(plainShift, /background:#475569/);
+assert.match(player, /tagName === 'TEXTAREA'/);
 
 Editor.keyboardPreview = 'closed';
 Editor.layouts = [{ id: 'lobby', widgets: [{ id: 'keys', type: 'keyboard', props: { dock: { mode: 'custom' } } }] }];

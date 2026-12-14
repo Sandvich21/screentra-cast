@@ -131,7 +131,7 @@
       return rows;
     }
     if (mode === 'full_keyboard') {
-      return [['`', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 'backspace'], ['tab', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\\'], ['shift', 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', 'enter'], ['symbols', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 'arrowleft', 'arrowright'], ['clear', 'space', 'enter']];
+      return [['`', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 'backspace'], ['tab', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\\'], ['shift', 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', 'enter'], ['symbols', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 'arrowleft', 'arrowright'], ['clear', 'space']];
     }
     return [['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'], ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'], ['Z', 'X', 'C', 'V', 'B', 'N', 'M', 'backspace'], ['space', 'clear', 'enter']];
   }
@@ -181,7 +181,7 @@
     var mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
     var hidden = (p.visibility || 'on_focus') === 'on_focus';
     var rows = keyboardRows(mode, p);
-    function labelFor(k) { return ({ backspace: '⌫', space: 'Space', clear: 'Clear', enter: 'Done', shift: 'Shift', symbols: '?123', tab: 'Tab', arrowleft: '←', arrowright: '→' }[k] || k); }
+    function labelFor(k) { return ({ backspace: '⌫', space: 'Space', clear: 'Clear', enter: mode === 'full_keyboard' ? 'Enter' : 'Done', shift: 'Shift', symbols: '?123', tab: 'Tab', arrowleft: '←', arrowright: '→' }[k] || k); }
     function flexFor(k) { return k === 'space' ? 5 : (k === 'backspace' || k === 'enter' || k === 'shift' || k === 'symbols' || k === 'clear' ? 1.7 : 1); }
     var title = p.label || (mode === 'number' ? 'Number Pad' : (mode === 'full_keyboard' ? 'Full Keyboard' : 'Keyboard'));
     var keyBg = dock.key_color || '#334155';
@@ -275,7 +275,7 @@
       var mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
       var hiddenK = (p.visibility || 'on_focus') === 'on_focus';
       var rows = keyboardRows(mode, p);
-      function labelFor(k) { return ({ backspace: '⌫', space: 'Space', clear: 'Clear', enter: 'Done', shift: 'Shift', symbols: '?123', tab: 'Tab', arrowleft: '←', arrowright: '→' }[k] || k); }
+      function labelFor(k) { return ({ backspace: '⌫', space: 'Space', clear: 'Clear', enter: mode === 'full_keyboard' ? 'Enter' : 'Done', shift: 'Shift', symbols: '?123', tab: 'Tab', arrowleft: '←', arrowright: '→' }[k] || k); }
       var title = p.label || (mode === 'number' ? 'Number Pad' : 'Keyboard');
       var keyStyle = '';
       if (dock.key_color) keyStyle += '--ix-key:' + dock.key_color + ';';
