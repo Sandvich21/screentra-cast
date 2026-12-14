@@ -8,6 +8,13 @@
   const TYPE_LABELS = { text: 'Text', long_text: 'Long text', integer: 'Whole number', number: 'Number', bool: 'Yes / No', date: 'Date', datetime: 'Date & time', email: 'Email', phone: 'Phone', select: 'Choice', multiselect: 'Multiple choice', directory_person: 'Directory search box' };
   const TYPE_ICONS = { text: 'Aa', long_text: '¶', integer: '#', number: '1.5', bool: '☑', date: '📅', datetime: '🕑', email: '@', phone: '☎', select: '◉', multiselect: '☰', directory_person: '👤' };
   const typeLabel = (t) => TYPE_LABELS[t] || t;
+  function importWillWrite(res) {
+    if (!res) return false;
+    const adds = Number(res.adds) || 0;
+    const updates = Number(res.updates) || 0;
+    const fields = Array.isArray(res.new_fields) ? res.new_fields.length : 0;
+    return adds > 0 || updates > 0 || fields > 0;
+  }
   function inferImportType(samples) {
     const vals = samples.map((s) => String(s == null ? '' : s).trim()).filter(Boolean).slice(0, 200);
     if (!vals.length) return 'text';
@@ -744,6 +751,7 @@
         };
         const renderMap = () => {
           commitBtn.disabled = true;
+          commitBtn.textContent = 'Import';
           previewBox.innerHTML = '';
           if (!headers.length) { mapBox.innerHTML = ''; previewBtn.disabled = true; return; }
           const keyChoices = fields.map((f) => f.key);
@@ -762,7 +770,7 @@
             keySel.innerHTML = opts || '<option value="">Map a column first</option>';
             if (mapped.includes(current)) keySel.value = current;
           };
-          mapBox.querySelectorAll('select').forEach((sel) => { sel.onchange = () => { commitBtn.disabled = true; previewBox.innerHTML = ''; refreshKey(); }; });
+          mapBox.querySelectorAll('select').forEach((sel) => { sel.onchange = () => { commitBtn.disabled = true; commitBtn.textContent = 'Import'; previewBox.innerHTML = ''; refreshKey(); }; });
           refreshKey();
           previewBtn.disabled = false;
         };
@@ -782,6 +790,11 @@
           };
           reader.readAsText(file);
         };
+        const armCommit = (res) => {
+          const write = importWillWrite(res);
+          commitBtn.disabled = !write;
+          commitBtn.textContent = write ? 'Import' : 'Nothing to import';
+        };
         const payload = () => {
           const { mapping, key } = readMapping();
           const mode = (box.querySelector('input[name="dt-import-mode"]:checked') || {}).value || 'upsert';
@@ -799,7 +812,7 @@
               <div class="dt-note"><strong>${res.adds || 0}</strong> to add, <strong>${res.updates || 0}</strong> to update, <strong>${res.unchanged || 0}</strong> unchanged, <strong>${res.skips || 0}</strong> skipped, <strong>${res.errors || 0}</strong> with errors${res.mode === 'replace' ? `, <strong>${res.removed || 0}</strong> existing rows will be removed` : ''}.</div>
               ${(res.new_fields || []).length ? `<p class="dt-sub">New fields: ${res.new_fields.map((f) => esc(f.label + ' (' + typeLabel(f.type) + ')')).join(', ')}</p>` : ''}
               <div class="dt-history"><section><h3>Skipped</h3><ul>${line(res.skip_rows, 'None')}</ul></section><section><h3>Errors</h3><ul>${line(res.error_rows, 'None')}</ul></section></div>`;
-            commitBtn.disabled = !(res.adds || res.updates || res.unchanged);
+            armCommit(res);
             this._importBody = body;
           } catch (e) { previewBox.innerHTML = `<div class="dt-error">${esc(e.message)}</div>`; commitBtn.disabled = true; }
           finally { previewBtn.disabled = false; }
@@ -826,5 +839,6 @@
     },
   };
 
+  DT.importWillWrite = importWillWrite;
   window.DataTables = DT;
 })();

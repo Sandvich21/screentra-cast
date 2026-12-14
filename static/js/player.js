@@ -1044,7 +1044,7 @@ function buildWidgetHTML(w) {
   var p = w.props || {};
   // Interactive widgets get a wrapping class so wireInteractiveRuntime can
   // find them, plus the data-interactive-* attributes the runtime uses.
-  var interactive = {button:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1, textbox:1, 'directory-person':1, keyboard:1}[w.widget_type];
+  var interactive = {button:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1, textbox:1, 'directory-person':1, keyboard:1, 'checkin-lookup':1}[w.widget_type];
   var choiceShell = interactive && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.choiceStyled && RipleyInteractive.choiceStyled(w);
   var modernInteractive = interactive && ((w._interactiveLayout && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(w._interactiveLayout)) || choiceShell);
   var wrapClass = interactive ? ' class="interactive-live-widget' + (modernInteractive ? ' ix-shell' : '') + '"' : '';
@@ -1070,7 +1070,10 @@ function buildWidgetHTML(w) {
   var countdownFontSize = w.widget_type === 'countdown' ? ripleyCountdownFontSize(p.font_size) : 0;
   var runtimeAttrs = w.widget_type === 'countdown' ? ' data-countdown-widget="1" data-countdown-widget-id="' + ripleyTplEsc(w.id || '') + '" data-countdown-mode="' + ripleyTplEsc(p.countdown_mode || 'date') + '" data-countdown-target="' + ripleyTplEsc(p.targetDate || '') + '" data-countdown-duration-value="' + ripleyTplEsc(String(Math.max(1, Number(p.duration_value || 1)))) + '" data-countdown-duration-unit="' + ripleyTplEsc(p.duration_unit || 'minutes') + '" data-countdown-font-size="' + ripleyTplEsc(String(countdownFontSize)) + '" data-countdown-expiry-text="' + ripleyTplEsc(p.expiry_text || '') + '" data-countdown-action="' + ripleyTplEsc(p.expiry_action || 'none') + '" data-countdown-target-layout="' + ripleyTplEsc(p.expiry_target_layout || '') + '"' : '';
   var html = '<div' + wrapClass + wrapAttrs + runtimeAttrs + ' style="' + styleStr + '">';
-  if (interactive && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML) {
+  // Check-in lookup is interactive (so the runtime can find it) but it is not a
+  // form control. controlHTML does not draw it, and the kiosk always loads that
+  // helper, so this widget keeps its own markup.
+  if (interactive && w.widget_type !== 'checkin-lookup' && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML) {
     html += RipleyInteractive.controlHTML(w, w._interactiveLayout || null);
   } else if (interactive) {
     if (w.widget_type === 'textbox' || w.widget_type === 'directory-person') {
@@ -1349,7 +1352,9 @@ function ripleyContrastHex(hex) {
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.58 ? '#0f172a' : '#ffffff';
 }
 function ripleyHideDuplicateSymbolKey(key, symbols) {
-  return !!(symbols && (key === ';' || key === "'"));
+  // The ?123 layer already prints these on letter keys (a s c v f h k).
+  // Hide the punctuation keys that would show the same character again.
+  return !!(symbols && (key === '-' || key === '=' || key === '[' || key === ']' || key === '\\' || key === ';' || key === "'"));
 }
 function ripleyKeyboardLatchColor(hex) {
   var h = String(hex || '').replace('#', '');
@@ -1616,6 +1621,13 @@ function bindInteractiveKeyboardRuntime(root, layout) {
       e.preventDefault();
       e.stopPropagation();
       try { input.dispatchEvent(new CustomEvent('screentra-scan', { bubbles: true, detail: { value: String(input.value || '').trim(), widgetId: input.closest('[data-ripley-widget-id]') && input.closest('[data-ripley-widget-id]').getAttribute('data-ripley-widget-id') } })); } catch (err) {}
+      // Leave the code visible for the lookup, but select it so the next scan
+      // replaces it instead of typing onto the end.
+      function selectScan() {
+        try { input.focus(); input.setSelectionRange(0, String(input.value || '').length); } catch (err) {}
+      }
+      selectScan();
+      setTimeout(selectScan, 0);
     });
     input.addEventListener('input', armIdle);
   });

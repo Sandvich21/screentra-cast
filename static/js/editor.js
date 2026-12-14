@@ -2958,7 +2958,8 @@ const Editor = {
       const fields = (this._dirCtx && this._dirCtx.fields) || {};
       this._dirCtx = { loading: false, tables: (list && list.tables) || [], google: !!(google && google.configured), fields };
       const selected = this.selectedWidget;
-      if (selected && (selected.type === 'directory-person' || selected.widget_type === 'directory-person')) this.renderProps();
+      const selectedType = selected && (selected.type || selected.widget_type);
+      if (selectedType === 'directory-person' || selectedType === 'checkin-lookup') this.renderProps();
     });
   },
 

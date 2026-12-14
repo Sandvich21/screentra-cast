@@ -234,12 +234,13 @@ assert.match(editor, /open_state/);
 assert.match(editor, /prefers-reduced-motion/);
 assert.match(editor, /ease-out/);
 
-assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey(';', true), true);
-assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey("'", true), true);
-assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey('h', true), false);
-assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey('k', true), false);
-assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey(';', false), false);
-assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey("'", false), false);
+for (const key of ['-', '=', '[', ']', '\\', ';', "'"]) {
+  assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey(key, true), true, key);
+  assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey(key, false), false, key + ' stays on the letter layer');
+}
+for (const key of ['a', 's', 'd', 'c', 'v', 'f', 'h', 'k', 'q', '1']) {
+  assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey(key, true), false, key + ' is the copy that stays');
+}
 const symbolRow = ['shift', 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', "'", 'enter'];
 const visibleSymbols = symbolRow.filter(key => !playerContext.ripleyHideDuplicateSymbolKey(key, true));
 assert.deepStrictEqual(visibleSymbols, ['shift', 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'enter']);
