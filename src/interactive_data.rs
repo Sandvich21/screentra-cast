@@ -115,8 +115,8 @@ pub struct DStmt {
     pub expect_rows: bool,
 }
 
-fn st(sql: &str, params: Vec<DVal>) -> DStmt { DStmt { sql: sql.to_string(), params, expect_rows: false } }
-fn st_expect(sql: &str, params: Vec<DVal>) -> DStmt { DStmt { sql: sql.to_string(), params, expect_rows: true } }
+pub(crate) fn st(sql: &str, params: Vec<DVal>) -> DStmt { DStmt { sql: sql.to_string(), params, expect_rows: false } }
+pub(crate) fn st_expect(sql: &str, params: Vec<DVal>) -> DStmt { DStmt { sql: sql.to_string(), params, expect_rows: true } }
 
 #[derive(Debug)]
 pub enum TxError {
@@ -224,11 +224,14 @@ pub struct TableRow {
     pub created_at: String,
     pub updated_at: String,
     pub created_by: Option<String>,
+    /// `submissions` (kiosk forms) or `directory` (imported / hand-edited rows).
+    pub kind: String,
+    pub key_field_id: Option<String>,
 }
 
-const TABLE_COLUMNS: &str = "id, slug, name, description, schema_version, retention_days, pii_level, consent_text, consent_version, source, template_id, archived_at, created_at, updated_at, created_by";
+const TABLE_COLUMNS: &str = "id, slug, name, description, schema_version, retention_days, pii_level, consent_text, consent_version, source, template_id, archived_at, created_at, updated_at, created_by, kind, key_field_id";
 const FIELD_COLUMNS: &str = "id, field_key, label, field_type, required, is_unique, default_json, config_json, pii, position, added_in_version, hidden_in_version";
-const RECORD_COLUMNS: &str = "id, table_id, schema_version, layout_id, layout_revision, values_json, extras_json, client_id, client_address, session_id, consent_version, collected_at, received_at, source, verified, legacy_ids, deleted_at";
+pub(crate) const RECORD_COLUMNS: &str = "id, table_id, schema_version, layout_id, layout_revision, values_json, extras_json, client_id, client_address, session_id, consent_version, collected_at, received_at, source, verified, legacy_ids, deleted_at";
 
 fn table_from_row(r: &[DVal]) -> TableRow {
     TableRow {
@@ -247,6 +250,8 @@ fn table_from_row(r: &[DVal]) -> TableRow {
         created_at: r[12].s(),
         updated_at: r[13].s(),
         created_by: r[14].text(),
+        kind: r.get(15).map(|v| v.s()).filter(|k| k == "directory").unwrap_or_else(|| "submissions".into()),
+        key_field_id: r.get(16).and_then(|v| v.text()).filter(|s| !s.is_empty()),
     }
 }
 
@@ -267,7 +272,7 @@ fn field_from_row(r: &[DVal]) -> FieldSpec {
     }
 }
 
-fn record_from_row(r: &[DVal]) -> Value {
+pub(crate) fn record_from_row(r: &[DVal]) -> Value {
     let values: Value = r[5].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(empty_object);
     let extras: Value = r[6].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(empty_object);
     json!({
@@ -408,6 +413,7 @@ pub fn clean_field_config(field_type: &str, config: &Value) -> Result<Value, Str
             }
             let min = obj.get("min_chars").and_then(Value::as_u64).unwrap_or(2).clamp(2, 3);
             out.insert("min_chars".into(), json!(min));
+            directory::merge_lookup_config(obj, &mut out);
         }
     } else if field_type == "directory_person" {
         out.insert("include_email".into(), json!(false));
@@ -425,7 +431,7 @@ pub struct FieldError {
     pub message: String,
 }
 
-fn is_blank(value: &Value) -> bool {
+pub(crate) fn is_blank(value: &Value) -> bool {
     match value {
         Value::Null => true,
         Value::String(s) => s.trim().is_empty(),
@@ -792,7 +798,7 @@ pub fn value_to_cell(value: Option<&Value>) -> String {
     }
 }
 
-fn unique_hash(value: &Value) -> String {
+pub(crate) fn unique_hash(value: &Value) -> String {
     let text = match value {
         Value::String(s) => s.trim().to_lowercase(),
         other => other.to_string(),
@@ -966,7 +972,7 @@ impl IntoResponse for OpError {
     }
 }
 
-fn tx_err(error: TxError, what: &str) -> OpError {
+pub(crate) fn tx_err(error: TxError, what: &str) -> OpError {
     match error {
         TxError::Expectation(_) => OpError::Conflict(format!("{what} changed meanwhile; reload and try again")),
         TxError::Other(m) => OpError::Internal(m),
@@ -989,6 +995,10 @@ pub(crate) struct NewTable<'a> {
     pub pii_level: Option<&'a str>,
     pub slug: Option<String>,
     pub id: Option<String>,
+    /// `submissions` or `directory`. Empty means submissions.
+    pub kind: &'a str,
+    /// Field key of the directory table's unique key column.
+    pub key_field: Option<&'a str>,
 }
 
 pub(crate) async fn create_table(repo: &ClientRepository, spec: NewTable<'_>, actor: Option<&str>) -> Result<(TableRow, Vec<FieldSpec>), OpError> {
@@ -1004,6 +1014,15 @@ pub(crate) async fn create_table(repo: &ClientRepository, spec: NewTable<'_>, ac
         let taken: Vec<String> = fields.iter().map(|f| f.key.clone()).collect();
         fields.push(build_field(input, &taken, 1, index as i64).map_err(OpError::Invalid)?);
     }
+    let kind = directory::normalize_kind(spec.kind).map_err(OpError::Invalid)?;
+    let mut key_field_id: Option<String> = None;
+    if kind == directory::KIND_DIRECTORY {
+        if let Some(key) = spec.key_field.map(str::trim).filter(|s| !s.is_empty()) {
+            let field = fields.iter_mut().find(|f| f.key == key || f.id == key).ok_or_else(|| OpError::Invalid("The key column is not on this table".into()))?;
+            field.unique = true;
+            key_field_id = Some(field.id.clone());
+        }
+    }
     let id = spec.id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
     let slug = match spec.slug.clone() {
         Some(s) => s,
@@ -1012,8 +1031,8 @@ pub(crate) async fn create_table(repo: &ClientRepository, spec: NewTable<'_>, ac
     let at = now();
     let pii_level = spec.pii_level.unwrap_or(if fields.iter().any(|f| f.pii) { "personal" } else { "none" });
     let mut statements = vec![st(
-        "INSERT INTO data_tables (id, slug, name, description, schema_version, retention_days, pii_level, consent_text, consent_version, source, template_id, addon_id, archived_at, created_at, updated_at, created_by) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, NULL, 0, ?7, ?8, NULL, NULL, ?9, ?9, ?10)",
-        vec![DVal::t(&id), DVal::t(&slug), DVal::t(name), DVal::ot(spec.description), DVal::oi(DEFAULT_RETENTION_DAYS), DVal::t(pii_level), DVal::t(spec.source), DVal::ot(spec.template_id), DVal::t(&at), DVal::ot(actor)],
+        "INSERT INTO data_tables (id, slug, name, description, schema_version, retention_days, pii_level, consent_text, consent_version, source, template_id, addon_id, archived_at, created_at, updated_at, created_by, kind, key_field_id) VALUES (?1, ?2, ?3, ?4, 1, ?5, ?6, NULL, 0, ?7, ?8, NULL, NULL, ?9, ?9, ?10, ?11, ?12)",
+        vec![DVal::t(&id), DVal::t(&slug), DVal::t(name), DVal::ot(spec.description), DVal::oi(DEFAULT_RETENTION_DAYS), DVal::t(pii_level), DVal::t(spec.source), DVal::ot(spec.template_id), DVal::t(&at), DVal::ot(actor), DVal::t(kind), DVal::ot(key_field_id.as_deref())],
     )];
     for f in &fields {
         statements.push(field_insert_stmt(&id, f));
@@ -1023,7 +1042,7 @@ pub(crate) async fn create_table(repo: &ClientRepository, spec: NewTable<'_>, ac
         "INSERT INTO data_table_versions (table_id, version, fields_json, change_json, created_at, created_by) VALUES (?1, 1, ?2, ?3, ?4, ?5)",
         vec![DVal::t(&id), DVal::t(serde_json::to_string(&fields).unwrap_or_default()), DVal::t(json!(changes).to_string()), DVal::t(&at), DVal::ot(actor)],
     ));
-    statements.push(audit_stmt(actor, "table.create", Some(&id), Some(name), &json!({"source": spec.source, "template": spec.template_id, "fields": fields.len()})));
+    statements.push(audit_stmt(actor, "table.create", Some(&id), Some(name), &json!({"source": spec.source, "template": spec.template_id, "fields": fields.len(), "kind": kind})));
     tx(repo, &statements).await.map_err(|e| tx_err(e, "Table"))?;
     let table = load_table(repo, &id).await?.ok_or_else(|| OpError::Internal("table vanished".into()))?;
     Ok((table, fields))
@@ -1682,7 +1701,7 @@ pub(crate) async fn sync_legacy(repo: &ClientRepository) -> Result<Value, OpErro
                     let name = layout_groups.iter().rev().flat_map(|g| g.iter()).find_map(|r| r.layout_name.clone()).unwrap_or_else(|| layout_id.clone().unwrap_or_else(|| "unassigned".into()));
                     let (table, _) = create_table(
                         repo,
-                        NewTable { name: &format!("Legacy: {}", name.chars().take(100).collect::<String>()), description: Some("Imported from the old interactive submissions."), fields: vec![], source: "legacy", template_id: None, pii_level: Some("unknown"), slug: Some(slug.clone()), id: None },
+                        NewTable { name: &format!("Legacy: {}", name.chars().take(100).collect::<String>()), description: Some("Imported from the old interactive submissions."), fields: vec![], source: "legacy", template_id: None, pii_level: Some("unknown"), slug: Some(slug.clone()), id: None, kind: "submissions", key_field: None },
                         Some("system"),
                     )
                     .await?;
@@ -2135,7 +2154,7 @@ pub fn form_layout_for(table: &TableRow, fields: &[FieldSpec], layout_id: &str, 
             "select" => ("dropdown", json!({"label": f.label, "options": options})),
             "multiselect" => ("checkbox-list", json!({"label": f.label, "options": options})),
             "long_text" => ("textbox", json!({"label": f.label, "placeholder": "", "value": "", "multiline": true})),
-            "directory_person" => ("directory-person", json!({"label": f.label, "placeholder": "Type a name", "include_email": f.config.get("include_email").and_then(Value::as_bool).unwrap_or(false), "department": f.config.get("department").and_then(Value::as_str).unwrap_or(""), "org_unit": f.config.get("org_unit").and_then(Value::as_str).unwrap_or(""), "min_chars": f.config.get("min_chars").and_then(Value::as_u64).unwrap_or(2), "sources": f.config.get("sources").and_then(Value::as_str).unwrap_or("directory")})),
+            "directory_person" => ("directory-person", directory_widget_props(f)),
             _ => ("textbox", json!({"label": f.label, "placeholder": "", "value": "", "fill_from": f.config.get("fill_from").and_then(Value::as_str).unwrap_or("none")})),
         };
         props["data_field_id"] = json!(f.id);
@@ -2200,19 +2219,24 @@ pub(crate) struct CreateTablePayload {
     fields: Vec<FieldInput>,
     #[serde(default)]
     template: Option<String>,
+    /// `submissions` (default) or `directory`. Ignored when a template is chosen.
+    #[serde(default)]
+    kind: Option<String>,
+    #[serde(default)]
+    key_field: Option<String>,
 }
 
 pub(crate) async fn create_table_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Json(p): Json<CreateTablePayload>) -> Result<Json<Value>, OpError> {
-    let (name, description, fields, source, template_id, pii) = match p.template.as_deref() {
+    let (name, description, fields, source, template_id, pii, kind, key_field) = match p.template.as_deref() {
         Some(tid) => {
             let all = templates();
             let t = all.as_array().and_then(|a| a.iter().find(|t| t["id"] == json!(tid))).cloned().ok_or_else(|| OpError::Invalid("Unknown template".into()))?;
             let fields: Vec<FieldInput> = serde_json::from_value(t["fields"].clone()).map_err(|e| OpError::Internal(e.to_string()))?;
-            (p.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| t["name"].as_str().unwrap_or("Table").to_string()), p.description.clone().or_else(|| t["description"].as_str().map(str::to_string)), fields, "template", Some(tid.to_string()), t["pii_level"].as_str().map(str::to_string))
+            (p.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| t["name"].as_str().unwrap_or("Table").to_string()), p.description.clone().or_else(|| t["description"].as_str().map(str::to_string)), fields, "template", Some(tid.to_string()), t["pii_level"].as_str().map(str::to_string), "submissions".to_string(), None)
         }
-        None => (p.name.clone().unwrap_or_default(), p.description.clone(), p.fields.clone(), "admin", None, None),
+        None => (p.name.clone().unwrap_or_default(), p.description.clone(), p.fields.clone(), "admin", None, None, p.kind.clone().unwrap_or_else(|| "submissions".into()), p.key_field.clone()),
     };
-    let (table, fields) = create_table(&repo, NewTable { name: &name, description: description.as_deref(), fields, source, template_id: template_id.as_deref(), pii_level: pii.as_deref(), slug: None, id: None }, Some(&principal.username)).await?;
+    let (table, fields) = create_table(&repo, NewTable { name: &name, description: description.as_deref(), fields, source, template_id: template_id.as_deref(), pii_level: pii.as_deref(), slug: None, id: None, kind: &kind, key_field: key_field.as_deref() }, Some(&principal.username)).await?;
     Ok(Json(json!({"table": table, "fields": fields})))
 }
 
@@ -2222,7 +2246,7 @@ pub(crate) async fn get_table_handler(State(repo): State<ClientRepository>, Path
     let used = used_by(&repo, &id).await?;
     let count = count_records(&repo).await?.into_iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or(0);
     let unmatched = unmatched(&repo, &id).await?;
-    Ok(Json(json!({"table": table, "fields": fields, "used_by": used, "record_count": count, "unmatched": unmatched, "records_editable": RECORDS_EDITABLE})))
+    Ok(Json(json!({"table": table, "fields": fields, "used_by": used, "record_count": count, "unmatched": unmatched, "records_editable": table.kind == directory::KIND_DIRECTORY || RECORDS_EDITABLE})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2237,6 +2261,9 @@ pub(crate) struct PatchTablePayload {
     pii_level: Option<String>,
     #[serde(default)]
     consent_text: Option<String>,
+    /// Directory tables: field id or field key of the unique key column.
+    #[serde(default)]
+    key_field: Option<String>,
 }
 
 pub(crate) async fn patch_table_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(p): Json<PatchTablePayload>) -> Result<Json<Value>, OpError> {
@@ -2262,6 +2289,10 @@ pub(crate) async fn patch_table_handler(State(repo): State<ClientRepository>, Ex
             vec![DVal::t(&name), DVal::ot(description.as_deref()), DVal::oi(retention), DVal::t(&pii), DVal::ot(consent.as_deref()), DVal::i(consent_version), DVal::t(now()), DVal::t(&id)]),
         audit_stmt(Some(&principal.username), "table.settings", Some(&id), Some(&name), &json!({"from": {"name": table.name, "retention_days": table.retention_days, "pii_level": table.pii_level}, "to": {"name": name, "retention_days": retention, "pii_level": pii, "consent_changed": consent_changed}})),
     ]).await.map_err(|e| tx_err(e, "Table"))?;
+    if let Some(key) = p.key_field.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let current = load_table(&repo, &id).await?.ok_or_else(|| OpError::Internal("table vanished".into()))?;
+        directory::set_directory_key(&repo, &current, key, Some(&principal.username)).await?;
+    }
     Ok(Json(json!({"table": load_table(&repo, &id).await?})))
 }
 
@@ -2549,6 +2580,58 @@ pub(crate) async fn delete_records_handler(State(repo): State<ClientRepository>,
     Ok(Json(json!({"deleted": deleted})))
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct RecordBody {
+    #[serde(default)]
+    values: Map<String, Value>,
+}
+
+pub(crate) async fn create_record_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(body): Json<RecordBody>) -> Result<Json<Value>, OpError> {
+    let mask = !can(&principal, "data_pii_view");
+    let mut record = directory::save_directory_record(&repo, &id, None, body.values, false, Some(&principal.username)).await?;
+    if mask {
+        let fields = load_fields(&repo, &id).await?;
+        mask_pii(&mut record, &fields);
+    }
+    Ok(Json(json!({"record": record})))
+}
+
+pub(crate) async fn update_record_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path((id, record_id)): Path<(String, String)>, Json(body): Json<RecordBody>) -> Result<Json<Value>, OpError> {
+    let mask = !can(&principal, "data_pii_view");
+    let mut record = directory::save_directory_record(&repo, &id, Some(&record_id), body.values, mask, Some(&principal.username)).await?;
+    if mask {
+        let fields = load_fields(&repo, &id).await?;
+        mask_pii(&mut record, &fields);
+    }
+    Ok(Json(json!({"record": record})))
+}
+
+pub(crate) async fn import_preview_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(body): Json<directory::ImportPayload>) -> Result<Json<Value>, OpError> {
+    let mask = !can(&principal, "data_pii_view");
+    Ok(Json(directory::preview_import(&repo, &id, &body, mask).await?))
+}
+
+pub(crate) async fn import_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(body): Json<directory::ImportPayload>) -> Result<Json<Value>, OpError> {
+    let mut summary = directory::commit_import(&repo, &id, &body, Some(&principal.username)).await?;
+    if !can(&principal, "data_pii_view") {
+        if let Some(samples) = summary.get_mut("samples").and_then(Value::as_object_mut) {
+            let fields = load_fields(&repo, &id).await.unwrap_or_default();
+            for bucket in ["adds", "updates"] {
+                if let Some(rows) = samples.get_mut(bucket).and_then(Value::as_array_mut) {
+                    for row in rows {
+                        if let Some(values) = row.get_mut("values") {
+                            let mut wrapped = json!({"values": values.clone()});
+                            mask_pii(&mut wrapped, &fields);
+                            *values = wrapped.get("values").cloned().unwrap_or(Value::Null);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(Json(summary))
+}
+
 pub(crate) async fn unmatched_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
     table_or_404(&repo, &id).await?;
     Ok(Json(json!({"unmatched": unmatched(&repo, &id).await?})))
@@ -2623,14 +2706,20 @@ fn field_input_for_widget(widget: &crate::models::Widget) -> Option<FieldInput> 
         "checkbox" => ("bool", json!({})),
         "checkbox-list" => ("multiselect", json!({"options": options})),
         "dropdown" | "radio" => ("select", json!({"options": options})),
-        "directory-person" => ("directory_person", json!({
-            "include_email": widget.props.get("include_email").and_then(Value::as_bool).unwrap_or(false),
-            "sources": widget.props.get("sources").and_then(Value::as_str).unwrap_or("directory"),
-            "open_table_id": widget.props.get("open_table_id").and_then(Value::as_str).unwrap_or(""),
-            "open_name_key": widget.props.get("open_name_key").and_then(Value::as_str).unwrap_or(""),
-            "close_open": widget.props.get("close_open").and_then(Value::as_bool).unwrap_or(true),
-            "min_chars": widget.props.get("min_chars").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(2),
-        })),
+        "directory-person" => {
+            let mut config = json!({
+                "include_email": widget.props.get("include_email").and_then(Value::as_bool).unwrap_or(false),
+                "sources": widget.props.get("sources").and_then(Value::as_str).unwrap_or("directory"),
+                "open_table_id": widget.props.get("open_table_id").and_then(Value::as_str).unwrap_or(""),
+                "open_name_key": widget.props.get("open_name_key").and_then(Value::as_str).unwrap_or(""),
+                "close_open": widget.props.get("close_open").and_then(Value::as_bool).unwrap_or(true),
+                "min_chars": widget.props.get("min_chars").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(2),
+            });
+            if let (Some(obj), Some(out)) = (widget.props.as_object(), config.as_object_mut()) {
+                directory::merge_lookup_config(obj, out);
+            }
+            ("directory_person", config)
+        },
         _ if widget.props.get("multiline").and_then(Value::as_bool) == Some(true) => ("long_text", json!({})),
         _ => ("text", json!({"fill_from": widget.props.get("fill_from").and_then(Value::as_str).unwrap_or("none")})),
     };
@@ -2652,7 +2741,7 @@ pub(crate) async fn from_layout_handler(State(repo): State<ClientRepository>, Ex
         return Err(OpError::Invalid("This layout has no unbound form widgets".into()));
     }
     let name = p.name.clone().filter(|n| !n.trim().is_empty()).unwrap_or_else(|| format!("{} data", layout.name));
-    let (table, fields) = create_table(&repo, NewTable { name: &name, description: Some("Created from a form layout."), fields: picked.iter().map(|(_, f)| f.clone()).collect(), source: "layout", template_id: None, pii_level: None, slug: None, id: None }, Some(&principal.username)).await?;
+    let (table, fields) = create_table(&repo, NewTable { name: &name, description: Some("Created from a form layout."), fields: picked.iter().map(|(_, f)| f.clone()).collect(), source: "layout", template_id: None, pii_level: None, slug: None, id: None, kind: "submissions", key_field: None }, Some(&principal.username)).await?;
     for ((widget_id, _), field) in picked.iter().zip(fields.iter()) {
         if let Some(w) = layout.widgets.iter_mut().find(|w| &w.id == widget_id) {
             w.props["data_field_id"] = json!(field.id);
@@ -2823,6 +2912,27 @@ pub(crate) async fn restore_draft_handler(State(repo): State<ClientRepository>, 
     sync_layout_bindings(&repo, &layout).await?;
     let _ = tx(&repo, &[audit_stmt(Some(&principal.username), "layout.restore_draft", None, Some(&id), &json!({"revision": rev}))]).await;
     Ok(Json(json!({"layout": layout, "restored_from": rev})))
+}
+
+mod directory;
+pub(crate) use directory::{lookup_from, search_table, table_source_config, TableLookup};
+
+fn directory_widget_props(f: &FieldSpec) -> Value {
+    let mut props = json!({
+        "label": f.label,
+        "placeholder": "Type a name",
+        "include_email": f.config.get("include_email").and_then(Value::as_bool).unwrap_or(false),
+        "department": f.config.get("department").and_then(Value::as_str).unwrap_or(""),
+        "org_unit": f.config.get("org_unit").and_then(Value::as_str).unwrap_or(""),
+        "min_chars": f.config.get("min_chars").and_then(Value::as_u64).unwrap_or(2),
+        "sources": f.config.get("sources").and_then(Value::as_str).unwrap_or("directory"),
+    });
+    for key in ["source_kind", "lookup_table_id", "label_key", "search_keys", "display_keys", "fill_map"] {
+        if let Some(value) = f.config.get(key) {
+            props[key] = value.clone();
+        }
+    }
+    props
 }
 
 #[cfg(test)]

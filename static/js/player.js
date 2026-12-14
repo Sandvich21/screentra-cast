@@ -2489,13 +2489,18 @@ async function init() {
     var fromField = field && (field.type || field.field_type) === 'directory_person';
     if (!fromField && w.widget_type !== 'directory-person') return null;
     var cfg = fromField && field.config ? field.config : {};
-    var min = Number(fromField ? cfg.min_chars : props.min_chars);
+    var propsKind = String(props.source_kind || '');
+    var cfgKind = String(cfg.source_kind || '');
+    var sourceKind = (propsKind === 'directory_table' || propsKind === 'signins') ? propsKind : ((cfgKind === 'directory_table' || cfgKind === 'signins') ? cfgKind : 'google');
+    var min = Number(fromField && sourceKind === 'google' ? cfg.min_chars : props.min_chars);
+    if (!(min === 2 || min === 3)) min = Number(cfg.min_chars);
     if (!(min === 2 || min === 3)) min = 2;
     var sources = String((fromField ? cfg.sources : props.sources) || 'directory');
     if (sources !== 'open' && sources !== 'both') sources = 'directory';
     return {
       includeEmail: !!(fromField ? cfg.include_email : props.include_email),
       sources: sources,
+      sourceKind: sourceKind,
       closeOpen: (fromField ? cfg.close_open : props.close_open) !== false,
       fieldKey: fromField ? field.key : '',
       min: min
@@ -2598,7 +2603,8 @@ async function init() {
       if (aborter) { try { aborter.abort(); } catch (_) {} }
       aborter = typeof AbortController === 'function' ? new AbortController() : null;
       var id = clientId || (typeof PLAYER_CLIENT_ID !== 'undefined' ? PLAYER_CLIENT_ID : '');
-      var url = '/api/directory/search?client_id=' + encodeURIComponent(id) + '&q=' + encodeURIComponent(q) + '&limit=8';
+      var limit = spec.sourceKind && spec.sourceKind !== 'google' ? 10 : 8;
+      var url = '/api/directory/search?client_id=' + encodeURIComponent(id) + '&q=' + encodeURIComponent(q) + '&limit=' + limit;
       if (layout && layout.id) url += '&layout_id=' + encodeURIComponent(layout.id);
       if (spec.fieldKey) url += '&field=' + encodeURIComponent(spec.fieldKey);
       var res;
@@ -2635,9 +2641,17 @@ async function init() {
         btn.appendChild(title);
         var sub = document.createElement(modernSuggestions ? 'small' : 'div');
         var bits = [];
-        bits.push(item.source === 'open' ? 'Signed in today' : 'Directory');
-        if (item.email) bits.push(item.email);
-        if (item.department) bits.push(item.department);
+        if (item.source === 'table' || item.source === 'signins') {
+          if (item.source === 'signins') bits.push('Signed in today');
+          var cols = item.columns || {};
+          Object.keys(cols).forEach(function (key) {
+            if (cols[key] != null && String(cols[key]) !== '') bits.push(String(cols[key]));
+          });
+        } else {
+          bits.push(item.source === 'open' ? 'Signed in today' : 'Directory');
+          if (item.email) bits.push(item.email);
+          if (item.department) bits.push(item.department);
+        }
         sub.textContent = bits.join(' · ');
         if (!modernSuggestions) sub.style.cssText = 'color:#94a3b8;font-size:.8em;font-weight:500;';
         btn.appendChild(sub);
@@ -2649,6 +2663,15 @@ async function init() {
           else delete input.dataset.directoryEmail;
           if (item.source === 'open' && spec.closeOpen && item.record_id) input.dataset.directoryCloseId = item.record_id;
           else delete input.dataset.directoryCloseId;
+          if (item.fills && typeof item.fills === 'object') {
+            Object.keys(item.fills).forEach(function (widgetId) {
+              var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(widgetId) + '"]');
+              if (!node) return;
+              var el = node.querySelector('[data-interactive-value="value"], textarea, input, select');
+              if (!el || el === input || item.fills[widgetId] == null) return;
+              el.value = String(item.fills[widgetId]);
+            });
+          }
           applyDirectoryFill(root, layout, item);
           input.dispatchEvent(new Event('input', { bubbles: true }));
           hide();

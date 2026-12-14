@@ -225,6 +225,8 @@ async fn schema_versions_round_trip() {
             pii_level: None,
             slug: None,
             id: None,
+            kind: "submissions",
+            key_field: None,
         },
         None,
     )
@@ -395,6 +397,8 @@ async fn publish_pin_and_atomic_submit_round_trip() {
             pii_level: None,
             slug: None,
             id: None,
+            kind: "submissions",
+            key_field: None,
         },
         None,
     )
@@ -588,6 +592,8 @@ fn generated_form_keeps_fields_and_submit_clear_of_keyboard() {
         created_at: String::new(),
         updated_at: String::new(),
         created_by: None,
+        kind: "submissions".into(),
+        key_field_id: None,
     };
     for count in 1..=10 {
         let fields: Vec<FieldSpec> = (0..count)
@@ -633,4 +639,292 @@ fn required_bool_must_be_checked() {
         validate_record(&[optional], &v).unwrap().0["news"],
         json!(false)
     );
+}
+
+fn import_col(header: &str, index: usize, field: &str) -> directory::ImportColumn {
+    directory::ImportColumn { header: header.into(), index: Some(index), field: Some(field.into()), create: false, label: None, field_type: None }
+}
+
+#[test]
+fn csv_import_parses_quotes() {
+    let (header, rows) = directory::parse_csv("name,note\n\"Ada, Lovelace\",\"say \"\"hi\"\"\"\n").unwrap();
+    assert_eq!(header, vec!["name".to_string(), "note".to_string()]);
+    assert_eq!(rows[0][0], "Ada, Lovelace");
+    assert_eq!(rows[0][1], "say \"hi\"");
+    assert!(directory::parse_csv("\"open").is_err());
+}
+
+#[test]
+fn a_google_directory_box_is_unchanged_until_it_picks_a_table() {
+    let name_only = json!({
+        "data_capture": {"table_id": "sign-out", "fields": [
+            {"key": "name", "type": "directory_person", "config": {"include_email": false, "sources": "directory", "min_chars": 2}}
+        ]},
+        "widgets": [{"id": "w1", "widget_type": "directory-person", "props": {"label": "Name", "data_field_id": "f1"}}]
+    });
+    let policy = crate::google_directory::policy_from_snapshot(&name_only, Some("name"));
+    assert!(policy.table.is_none());
+    assert_eq!(policy.sources, "directory");
+    assert!(!policy.fills.email && !policy.fills.department);
+    let local = json!({
+        "widgets": [{
+            "id": "box",
+            "widget_type": "directory-person",
+            "props": {
+                "source_kind": "directory_table",
+                "lookup_table_id": "people",
+                "label_key": "name",
+                "search_keys": ["name", "phone"],
+                "display_keys": ["department"],
+                "fill_map": {"email-box": "email"},
+                "min_chars": "2"
+            }
+        }]
+    });
+    let policy = crate::google_directory::policy_from_snapshot(&local, None);
+    assert_eq!(policy.sources, "table");
+    let table = policy.table.expect("table source");
+    assert_eq!(table.mode, "directory_table");
+    assert_eq!(table.table_id, "people");
+    assert_eq!(table.label_key, "name");
+    assert_eq!(table.fill_map.get("email-box").and_then(|v| v.as_str()), Some("email"));
+}
+
+async fn make_directory(repo: &ClientRepository) -> (TableRow, Vec<FieldSpec>) {
+    create_table(
+        repo,
+        NewTable {
+            name: "Staff",
+            description: None,
+            fields: vec![
+                FieldInput { label: Some("Badge".into()), field_type: Some("text".into()), ..Default::default() },
+                FieldInput { label: Some("Name".into()), field_type: Some("text".into()), required: Some(true), ..Default::default() },
+                FieldInput { label: Some("Email".into()), field_type: Some("email".into()), pii: Some(true), ..Default::default() },
+                FieldInput { label: Some("Phone".into()), field_type: Some("phone".into()), pii: Some(true), ..Default::default() },
+                FieldInput { label: Some("Department".into()), field_type: Some("text".into()), ..Default::default() },
+            ],
+            source: "test",
+            template_id: None,
+            pii_level: Some("personal"),
+            slug: None,
+            id: None,
+            kind: "directory",
+            key_field: Some("badge"),
+        },
+        Some("ada"),
+    )
+    .await
+    .unwrap()
+}
+
+fn import_payload(csv: &str, mode: &str, mapping: Vec<directory::ImportColumn>) -> directory::ImportPayload {
+    directory::ImportPayload { csv: csv.into(), mode: mode.into(), key: "badge".into(), mapping }
+}
+
+#[tokio::test]
+async fn directory_tables_import_upsert_replace_and_reject_bad_rows() {
+    let repo = temp_repo().await;
+    let (subs, _) = create_table(
+        &repo,
+        NewTable {
+            name: "Visitors",
+            description: None,
+            fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() }],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "submissions",
+            key_field: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(subs.kind, "submissions");
+    assert!(subs.key_field_id.is_none());
+    let rejected = directory::commit_import(
+        &repo,
+        &subs.id,
+        &import_payload("badge,name\n1,Ada\n", "upsert", vec![import_col("badge", 0, "badge"), import_col("name", 1, "name")]),
+        None,
+    )
+    .await;
+    assert!(matches!(rejected, Err(OpError::Conflict(_))));
+
+    let (table, fields) = make_directory(&repo).await;
+    assert_eq!(table.kind, "directory");
+    let badge = fields.iter().find(|f| f.key == "badge").unwrap();
+    assert!(badge.unique);
+    assert_eq!(table.key_field_id.as_deref(), Some(badge.id.as_str()));
+    let mapping = vec![
+        import_col("badge", 0, "badge"),
+        import_col("name", 1, "name"),
+        import_col("email", 2, "email"),
+        directory::ImportColumn { header: "title".into(), index: Some(3), field: Some("title".into()), create: true, label: Some("Title".into()), field_type: None },
+    ];
+    let csv = "badge,name,email,title\n1,Ada,ada@example.com,Engineer\n,Skip,skip@example.com,Intern\n2,Grace,not-an-email,Manager\n3,Alan,alan@example.com,Scientist\n";
+    let payload = import_payload(csv, "upsert", mapping.clone());
+    let preview = directory::preview_import(&repo, &table.id, &payload, false).await.unwrap();
+    assert_eq!(preview["committed"], json!(false));
+    assert_eq!(preview["adds"], json!(2));
+    assert_eq!(preview["skips"], json!(1));
+    assert_eq!(preview["errors"], json!(1));
+    assert_eq!(preview["new_fields"][0]["key"], json!("title"));
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 0, "preview does not write");
+    let committed = directory::commit_import(&repo, &table.id, &payload, Some("ada")).await.unwrap();
+    assert_eq!(committed["committed"], json!(true));
+    assert_eq!(committed["adds"], json!(2));
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 2);
+    let titles = load_fields(&repo, &table.id).await.unwrap();
+    assert!(titles.iter().any(|f| f.key == "title" && f.field_type == "text"));
+
+    let csv2 = "badge,name,email,title\n1,Ada Lovelace,ada@example.com,Engineer\n4,Edsger,edsger@example.com,Pioneer\n2,Grace,still-bad,Manager\n1,Ada Again,ada@example.com,Engineer\n";
+    let payload2 = import_payload(csv2, "append", mapping.clone());
+    let again = directory::commit_import(&repo, &table.id, &payload2, Some("ada")).await.unwrap();
+    assert_eq!(again["adds"], json!(1));
+    assert_eq!(again["updates"], json!(1));
+    assert_eq!(again["errors"], json!(2), "bad email and a repeated key");
+    let ada = q(&repo, "SELECT values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL AND values_json LIKE '%Ada Lovelace%'", &[DVal::t(&table.id)]).await.unwrap();
+    assert_eq!(ada.len(), 1);
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 3);
+
+    let csv3 = "badge,name,email,title\n9,Grace Hopper,grace@example.com,Admiral\n";
+    let replaced = directory::commit_import(&repo, &table.id, &import_payload(csv3, "replace", mapping), Some("ada")).await.unwrap();
+    assert_eq!(replaced["adds"], json!(1));
+    assert_eq!(replaced["removed"], json!(3));
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 1);
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NOT NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 3);
+    let actions: Vec<String> = q(&repo, "SELECT action FROM data_audit WHERE table_id = ?1 AND action = 'records.import'", &[DVal::t(&table.id)]).await.unwrap().iter().map(|r| r[0].s()).collect();
+    assert_eq!(actions.len(), 3);
+}
+
+#[tokio::test]
+async fn directory_rows_are_edited_by_hand_and_personal_values_stay_put() {
+    let repo = temp_repo().await;
+    let (table, _) = make_directory(&repo).await;
+    let mut values = Map::new();
+    values.insert("badge".into(), json!("7"));
+    values.insert("name".into(), json!("Katherine"));
+    values.insert("email".into(), json!("kj@example.com"));
+    let saved = directory::save_directory_record(&repo, &table.id, None, values, false, Some("ada")).await.unwrap();
+    let id = saved["id"].as_str().unwrap().to_string();
+    let mut edit = Map::new();
+    edit.insert("badge".into(), json!("7"));
+    edit.insert("name".into(), json!("Katherine Johnson"));
+    edit.insert("email".into(), json!("•••"));
+    let kept = directory::save_directory_record(&repo, &table.id, Some(&id), edit, true, Some("clerk")).await.unwrap();
+    assert_eq!(kept["values"]["name"], json!("Katherine Johnson"));
+    assert_eq!(kept["values"]["email"], json!("kj@example.com"));
+    let actions: Vec<String> = q(&repo, "SELECT action FROM data_audit WHERE table_id = ?1 ORDER BY at", &[DVal::t(&table.id)]).await.unwrap().iter().map(|r| r[0].s()).collect();
+    assert!(actions.iter().any(|a| a == "records.create"));
+    assert!(actions.iter().any(|a| a == "records.update"));
+    let (subs, _) = create_table(
+        &repo,
+        NewTable {
+            name: "Kiosk",
+            description: None,
+            fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() }],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "",
+            key_field: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(subs.kind, "submissions");
+    let err = directory::save_directory_record(&repo, &subs.id, None, Map::new(), false, Some("ada")).await.unwrap_err();
+    assert!(matches!(err, OpError::Conflict(_)));
+}
+
+#[tokio::test]
+async fn directory_search_is_a_contains_match_and_hides_personal_columns() {
+    let repo = temp_repo().await;
+    let (table, _) = make_directory(&repo).await;
+    for n in 1..=12 {
+        let mut values = Map::new();
+        values.insert("badge".into(), json!(format!("{n:02}")));
+        values.insert("name".into(), json!(format!("Ada {n:02}")));
+        values.insert("department".into(), json!("Lab"));
+        values.insert("phone".into(), json!("555-0100"));
+        directory::save_directory_record(&repo, &table.id, None, values, false, Some("ada")).await.unwrap();
+    }
+    let mut sam = Map::new();
+    sam.insert("badge".into(), json!("99"));
+    sam.insert("name".into(), json!("Sam"));
+    sam.insert("department".into(), json!("Lobby"));
+    sam.insert("phone".into(), json!("555-0199"));
+    directory::save_directory_record(&repo, &table.id, None, sam, false, Some("ada")).await.unwrap();
+    let lookup = directory::TableLookup {
+        mode: "directory_table".into(),
+        table_id: table.id.clone(),
+        search_keys: vec!["name".into(), "phone".into()],
+        label_key: "name".into(),
+        display_keys: vec!["department".into(), "phone".into()],
+        fill_map: Map::from_iter([("w-phone".into(), json!("phone")), ("w-dept".into(), json!("department"))]),
+    };
+    // Phone is personal. It is displayed, so the suggestion may include it.
+    // A second lookup hides it when it is not a display column.
+    let shown = directory::search_table(&repo, &lookup, "0199", 10).await.unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0]["name"], json!("Sam"));
+    assert_eq!(shown[0]["source"], json!("table"));
+    assert_eq!(shown[0]["columns"]["phone"], json!("555-0199"));
+    assert_eq!(shown[0]["fills"]["w-dept"], json!("Lobby"));
+    let mut hidden = lookup.clone();
+    hidden.display_keys.retain(|k| k != "phone");
+    let hidden_hit = directory::search_table(&repo, &hidden, "0199", 10).await.unwrap();
+    assert!(hidden_hit[0]["columns"].get("phone").is_none(), "personal columns stay out unless shown");
+    assert!(hidden_hit[0]["fills"].get("w-phone").is_none(), "personal columns are not filled unless shown");
+    assert_eq!(hidden_hit[0]["fills"]["w-dept"], json!("Lobby"));
+    let adas = directory::search_table(&repo, &lookup, "aDa", 10).await.unwrap();
+    assert_eq!(adas.len(), 10);
+    let names: Vec<&str> = adas.iter().filter_map(|m| m["name"].as_str()).collect();
+    assert!(names.contains(&"Ada 01"));
+    assert!(!names.contains(&"Ada 12"));
+    assert!(!names.iter().any(|n| *n == "Sam"));
+
+    let (signins, sign_fields) = create_table(
+        &repo,
+        NewTable {
+            name: "Sign-ins",
+            description: None,
+            fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() }],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "submissions",
+            key_field: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    let yesterday = (chrono::Utc::now() - chrono::Duration::hours(30)).to_rfc3339();
+    let name_key = &sign_fields[0].key;
+    for (id, at, who) in [("11111111-1111-1111-1111-111111111111", now, "Pat Today"), ("22222222-2222-2222-2222-222222222222", yesterday, "Pat Yesterday")] {
+        let values = json!({ name_key: who }).to_string();
+        x(&repo, "INSERT INTO data_records (id, table_id, schema_version, values_json, collected_at, received_at, source, verified) VALUES (?1, ?2, 1, ?3, ?4, ?4, 'player', 1)", &[DVal::t(id), DVal::t(&signins.id), DVal::t(&values), DVal::t(&at)]).await.unwrap();
+    }
+    let today = directory::TableLookup {
+        mode: "signins".into(),
+        table_id: signins.id,
+        search_keys: vec![name_key.clone()],
+        label_key: name_key.clone(),
+        display_keys: vec![],
+        fill_map: Map::new(),
+    };
+    let hits = directory::search_table(&repo, &today, "pat", 10).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["name"], json!("Pat Today"));
+    assert_eq!(hits[0]["source"], json!("signins"));
 }

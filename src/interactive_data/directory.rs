@@ -1,0 +1,979 @@
+//! Directory tables: a unique key, CSV import, hand edits, and kiosk search.
+//!
+//! Submission tables never reach this module's write paths. Search reads the
+//! columns a published directory box asked to show, and leaves every other
+//! personal column out of the response.
+
+use super::{
+    audit_stmt, build_field, commit_schema, is_blank, load_fields, load_table, now, q, st, st_expect, tx, tx_err,
+    unique_hash, unique_key, valid_key, DVal, FieldInput, FieldSpec, OpError, TableRow, TxError, RECORD_COLUMNS,
+};
+use crate::api::ClientRepository;
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use uuid::Uuid;
+
+pub const KIND_SUBMISSIONS: &str = "submissions";
+pub const KIND_DIRECTORY: &str = "directory";
+const MAX_IMPORT_BYTES: usize = 1_500_000;
+const MAX_IMPORT_ROWS: usize = 5_000;
+const MAX_IMPORT_COLS: usize = 200;
+const MAX_LIVE_ROWS: usize = 20_000;
+const SEARCH_LIMIT: i64 = 10;
+
+#[derive(Clone, Debug)]
+pub struct TableLookup {
+    /// `directory_table` (the whole list) or `signins` (rows collected today).
+    pub mode: String,
+    pub table_id: String,
+    pub search_keys: Vec<String>,
+    pub label_key: String,
+    pub display_keys: Vec<String>,
+    /// Form widget id → directory column key.
+    pub fill_map: Map<String, Value>,
+}
+
+pub fn normalize_kind(kind: &str) -> Result<&'static str, String> {
+    match kind.trim() {
+        "" | "submissions" => Ok(KIND_SUBMISSIONS),
+        "directory" => Ok(KIND_DIRECTORY),
+        _ => Err("Table kind must be submissions or directory".into()),
+    }
+}
+
+pub fn is_directory(table: &TableRow) -> bool {
+    table.kind == KIND_DIRECTORY
+}
+
+fn is_table_source(value: &Value) -> bool {
+    matches!(value.get("source_kind").and_then(Value::as_str), Some("directory_table" | "signins"))
+}
+
+fn directory_widget(widget: &Value) -> bool {
+    widget.get("widget_type").or_else(|| widget.get("type")).and_then(Value::as_str) == Some("directory-person")
+}
+
+/// Props (preferred) or field config that selects a table source.
+/// `None` means the box still uses the Google directory / open-entry path.
+pub fn table_source_config(snapshot: &Value, field_key: Option<&str>) -> Option<Value> {
+    let fields = snapshot.get("data_capture").and_then(|c| c.get("fields")).and_then(Value::as_array);
+    let field = fields.and_then(|list| {
+        list.iter().find(|f| {
+            f.get("type").and_then(Value::as_str) == Some("directory_person")
+                && field_key.map(|k| f.get("key").and_then(Value::as_str) == Some(k)).unwrap_or(true)
+        })
+    });
+    let field_id = field.and_then(|f| f.get("id").and_then(Value::as_str));
+    let dir_widgets: Vec<&Value> = snapshot
+        .get("widgets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|w| directory_widget(w))
+        .collect();
+    let bound = field_key.and_then(|key| {
+        dir_widgets.iter().copied().find(|w| {
+            let bound = w.get("props").and_then(|p| p.get("data_field_id")).and_then(Value::as_str);
+            bound == Some(key) || w.get("id").and_then(Value::as_str) == Some(key) || field_id.is_some_and(|id| bound == Some(id))
+        })
+    });
+    let widget = bound.or_else(|| (dir_widgets.len() == 1).then(|| dir_widgets[0]));
+    let props = widget.and_then(|w| w.get("props"));
+    if props.is_some_and(is_table_source) {
+        return props.cloned();
+    }
+    let config = field.and_then(|f| f.get("config"));
+    if config.is_some_and(is_table_source) {
+        return config.cloned();
+    }
+    None
+}
+
+fn string_list(value: &Value, key: &str, limit: usize) -> Vec<String> {
+    value
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| valid_key(s))
+                .take(limit)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn lookup_from(config: &Value) -> TableLookup {
+    let mode = match config.get("source_kind").and_then(Value::as_str) {
+        Some("signins") => "signins",
+        _ => "directory_table",
+    };
+    let table_id = config.get("lookup_table_id").and_then(Value::as_str).unwrap_or("").trim();
+    let table_id = if table_id.len() <= 64 && table_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        table_id.to_string()
+    } else {
+        String::new()
+    };
+    let mut fill_map = Map::new();
+    if let Some(obj) = config.get("fill_map").and_then(Value::as_object) {
+        for (widget, column) in obj.iter().take(40) {
+            let widget = widget.trim();
+            let Some(column) = column.as_str().map(str::trim).filter(|s| valid_key(s)) else { continue };
+            if widget.is_empty() || widget.len() > 64 || widget.chars().any(char::is_control) {
+                continue;
+            }
+            fill_map.insert(widget.to_string(), json!(column));
+        }
+    }
+    TableLookup {
+        mode: mode.to_string(),
+        table_id,
+        search_keys: string_list(config, "search_keys", 20),
+        label_key: config.get("label_key").and_then(Value::as_str).map(str::trim).filter(|s| valid_key(s)).unwrap_or("").to_string(),
+        display_keys: string_list(config, "display_keys", 12),
+        fill_map,
+    }
+}
+
+/// Keep lookup settings when a directory field is saved. Absent keys stay absent
+/// so older field configs do not grow new properties.
+pub fn merge_lookup_config(obj: &Map<String, Value>, out: &mut Map<String, Value>) {
+    if let Some(kind) = obj.get("source_kind").and_then(Value::as_str) {
+        if matches!(kind, "directory_table" | "signins" | "google") {
+            out.insert("source_kind".into(), json!(kind));
+        }
+    }
+    if let Some(id) = obj.get("lookup_table_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+        if id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+            out.insert("lookup_table_id".into(), json!(id));
+        }
+    }
+    if let Some(key) = obj.get("label_key").and_then(Value::as_str).map(str::trim).filter(|s| valid_key(s)) {
+        out.insert("label_key".into(), json!(key));
+    }
+    for name in ["search_keys", "display_keys"] {
+        let list = string_list(&Value::Object(obj.clone()), name, 20);
+        if obj.contains_key(name) {
+            out.insert(name.into(), json!(list));
+        }
+    }
+    if obj.contains_key("fill_map") {
+        out.insert("fill_map".into(), Value::Object(lookup_from(&Value::Object(obj.clone())).fill_map));
+    }
+}
+
+fn plain(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(s) => {
+            let s = s.trim();
+            if s.is_empty() { None } else { Some(s.to_string()) }
+        }
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(if *b { "Yes" } else { "No" }.into()),
+        Value::Array(items) => {
+            let joined = items.iter().filter_map(plain).collect::<Vec<_>>().join("; ");
+            if joined.is_empty() { None } else { Some(joined) }
+        }
+        Value::Object(map) => map.get("name").and_then(plain),
+    }
+}
+
+fn like_pattern(query: &str) -> String {
+    let mut out = String::from('%');
+    for c in query.chars() {
+        if c == '\\' || c == '%' || c == '_' {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out.push('%');
+    out
+}
+
+fn jsonb_text(param: usize) -> String {
+    format!("(CASE WHEN left(ltrim(values_json), 1) = '{{' THEN values_json::jsonb ELSE '{{}}'::jsonb END ->> ?{param})")
+}
+
+pub(crate) fn local_day_bounds() -> (String, String) {
+    let local = chrono::Local::now();
+    let start = local.date_naive().and_hms_opt(0, 0, 0).and_then(|t| t.and_local_timezone(local.timezone()).earliest()).unwrap_or(local);
+    let end_day = local.date_naive().succ_opt().unwrap_or(local.date_naive());
+    let end = end_day.and_hms_opt(0, 0, 0).and_then(|t| t.and_local_timezone(local.timezone()).earliest()).unwrap_or(start);
+    (start.with_timezone(&chrono::Utc).to_rfc3339(), end.with_timezone(&chrono::Utc).to_rfc3339())
+}
+
+/// Case-insensitive contains match on the columns the layout chose.
+/// Personal columns are returned only when they are the label or a suggestion column.
+pub async fn search_table(repo: &ClientRepository, lookup: &TableLookup, query: &str, limit: i64) -> Result<Vec<Value>, String> {
+    if lookup.table_id.is_empty() || lookup.label_key.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(table) = load_table(repo, &lookup.table_id).await? else {
+        return Ok(Vec::new());
+    };
+    if table.archived_at.is_some() {
+        return Ok(Vec::new());
+    }
+    let expect_directory = lookup.mode != "signins";
+    if is_directory(&table) != expect_directory {
+        log::warn!("directory search table {} is not a {} table", table.id, lookup.mode);
+        return Ok(Vec::new());
+    }
+    let fields = load_fields(repo, &table.id).await?;
+    let visible = |key: &str| fields.iter().any(|f| f.visible() && f.key == key);
+    if !visible(&lookup.label_key) {
+        return Ok(Vec::new());
+    }
+    let mut search_keys: Vec<String> = lookup.search_keys.iter().filter(|k| visible(k)).cloned().collect();
+    if search_keys.is_empty() {
+        search_keys.push(lookup.label_key.clone());
+    }
+    let display_keys: Vec<String> = lookup.display_keys.iter().filter(|k| visible(k) && k.as_str() != lookup.label_key).cloned().collect();
+    let limit = limit.clamp(1, SEARCH_LIMIT);
+    let signins = lookup.mode == "signins";
+    let (day_start, day_end) = local_day_bounds();
+    let mut params = vec![DVal::t(&table.id)];
+    let mut sql = String::from("SELECT id, values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL");
+    if signins {
+        params.push(DVal::t(&day_start));
+        params.push(DVal::t(&day_end));
+        sql.push_str(" AND collected_at >= ?2 AND collected_at < ?3");
+    }
+    let pattern_idx = params.len() + 1;
+    params.push(DVal::t(like_pattern(query)));
+    sql.push_str(" AND (");
+    for (i, key) in search_keys.iter().enumerate() {
+        if i > 0 {
+            sql.push_str(" OR ");
+        }
+        params.push(DVal::t(key));
+        sql.push_str(&jsonb_text(params.len()));
+        sql.push_str(&format!(" ILIKE ?{pattern_idx} ESCAPE '\\'"));
+    }
+    sql.push(')');
+    if signins {
+        sql.push_str(" ORDER BY collected_at DESC, id DESC");
+    } else {
+        params.push(DVal::t(&lookup.label_key));
+        sql.push_str(&format!(" ORDER BY lower(coalesce({}, '')) , id", jsonb_text(params.len())));
+    }
+    params.push(DVal::i(limit));
+    sql.push_str(&format!(" LIMIT ?{}", params.len()));
+    let rows = q(repo, &sql, &params).await?;
+    let mut matches = Vec::new();
+    for row in rows {
+        let Some(values) = row[1].text().and_then(|s| serde_json::from_str::<Map<String, Value>>(&s).ok()) else { continue };
+        let Some(name) = values.get(&lookup.label_key).and_then(plain) else { continue };
+        let mut columns = Map::new();
+        for key in &display_keys {
+            if let Some(text) = values.get(key).and_then(plain) {
+                columns.insert(key.clone(), json!(text));
+            }
+        }
+        let mut fills = Map::new();
+        for (widget, column) in &lookup.fill_map {
+            let Some(column) = column.as_str() else { continue };
+            if !visible(column) {
+                continue;
+            }
+            let pii = fields.iter().any(|f| f.key == column && f.pii);
+            let displayed = column == lookup.label_key || display_keys.iter().any(|k| k == column);
+            if pii && !displayed {
+                continue;
+            }
+            if let Some(text) = values.get(column).and_then(plain) {
+                fills.insert(widget.clone(), json!(text));
+            }
+        }
+        matches.push(json!({
+            "name": name,
+            "source": if signins { "signins" } else { "table" },
+            "record_id": row[0].s(),
+            "columns": columns,
+            "fills": fills,
+        }));
+    }
+    Ok(matches)
+}
+
+// ── CSV ──────────────────────────────────────────────────────────────────────
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ImportColumn {
+    pub header: String,
+    #[serde(default)]
+    pub index: Option<usize>,
+    #[serde(default)]
+    pub field: Option<String>,
+    #[serde(default)]
+    pub create: bool,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default, rename = "type")]
+    pub field_type: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct ImportPayload {
+    pub csv: String,
+    #[serde(default)]
+    pub mode: String,
+    pub key: String,
+    #[serde(default)]
+    pub mapping: Vec<ImportColumn>,
+}
+
+#[derive(Clone, Debug)]
+struct PlannedRow {
+    row: usize,
+    record_id: Option<String>,
+    key_display: String,
+    values: Map<String, Value>,
+}
+
+struct ImportPlan {
+    mode: &'static str,
+    key: String,
+    adds: Vec<PlannedRow>,
+    updates: Vec<PlannedRow>,
+    skips: Vec<(usize, String)>,
+    errors: Vec<(usize, String)>,
+    new_fields: Vec<FieldSpec>,
+    schema_fields: Vec<FieldSpec>,
+    removed: usize,
+}
+
+struct LiveRow {
+    id: String,
+    values: Map<String, Value>,
+}
+
+pub fn parse_csv(input: &str) -> Result<(Vec<String>, Vec<Vec<String>>), String> {
+    let input = input.trim_start_matches('\u{feff}');
+    if input.len() > MAX_IMPORT_BYTES {
+        return Err("CSV file must be at most 1.5 MB".into());
+    }
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let mut cell = String::new();
+    let mut quoted = false;
+    let chars: Vec<char> = input.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if quoted {
+            if c == '"' {
+                if chars.get(i + 1) == Some(&'"') {
+                    cell.push('"');
+                    i += 2;
+                    continue;
+                }
+                quoted = false;
+                i += 1;
+                continue;
+            }
+            cell.push(c);
+            i += 1;
+            continue;
+        }
+        match c {
+            '"' if cell.is_empty() => {
+                quoted = true;
+                i += 1;
+            }
+            ',' => {
+                row.push(std::mem::take(&mut cell));
+                i += 1;
+            }
+            '\n' | '\r' => {
+                row.push(std::mem::take(&mut cell));
+                rows.push(std::mem::take(&mut row));
+                if c == '\r' && chars.get(i + 1) == Some(&'\n') {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            _ => {
+                cell.push(c);
+                i += 1;
+            }
+        }
+    }
+    if quoted {
+        return Err("The CSV has an unclosed quote".into());
+    }
+    if !cell.is_empty() || !row.is_empty() {
+        row.push(cell);
+        rows.push(row);
+    }
+    if rows.last().is_some_and(|r| r.iter().all(|c| c.trim().is_empty())) {
+        rows.pop();
+    }
+    if rows.is_empty() {
+        return Err("The CSV file is empty".into());
+    }
+    let header: Vec<String> = rows.remove(0).into_iter().map(|h| h.trim().to_string()).collect();
+    if header.is_empty() || header.iter().all(|h| h.is_empty()) {
+        return Err("The CSV file has no column names".into());
+    }
+    if header.len() > MAX_IMPORT_COLS {
+        return Err(format!("At most {MAX_IMPORT_COLS} columns"));
+    }
+    if rows.len() > MAX_IMPORT_ROWS {
+        return Err(format!("Import at most {MAX_IMPORT_ROWS} rows at a time"));
+    }
+    let width = header.len();
+    let rows = rows
+        .into_iter()
+        .map(|mut r| {
+            if r.len() < width {
+                r.resize(width, String::new());
+            } else {
+                r.truncate(width);
+            }
+            r
+        })
+        .collect();
+    Ok((header, rows))
+}
+
+fn import_mode(mode: &str) -> Result<&'static str, OpError> {
+    match mode.trim() {
+        "upsert" | "append" | "update" => Ok("upsert"),
+        "replace" => Ok("replace"),
+        _ => Err(OpError::Invalid("Choose Append / update or Replace all".into())),
+    }
+}
+
+fn resolve_columns(header: &[String], mapping: &[ImportColumn], fields: &[FieldSpec], version: i64) -> Result<(Vec<(usize, String)>, Vec<FieldSpec>, Vec<FieldSpec>), OpError> {
+    if mapping.is_empty() {
+        return Err(OpError::Invalid("Map at least the key column".into()));
+    }
+    let mut used_cols: HashSet<usize> = HashSet::new();
+    let mut used_fields: HashSet<String> = HashSet::new();
+    let mut created: Vec<FieldSpec> = Vec::new();
+    let mut bound: Vec<(usize, String)> = Vec::new();
+    let mut taken: Vec<String> = fields.iter().map(|f| f.key.clone()).collect();
+    for col in mapping {
+        let index = if let Some(index) = col.index {
+            if index >= header.len() {
+                return Err(OpError::Invalid(format!("Column {} is not in the file", index + 1)));
+            }
+            index
+        } else {
+            let name = col.header.trim();
+            header.iter().position(|h| h == name).ok_or_else(|| OpError::Invalid(format!("The file has no column named \"{name}\"")))?
+        };
+        if !used_cols.insert(index) {
+            return Err(OpError::Invalid(format!("\"{}\" is mapped more than once", header[index])));
+        }
+        let key = if let Some(existing) = col.field.as_deref().map(str::trim).filter(|k| valid_key(k)) {
+            let known = fields.iter().any(|f| f.key == existing) || created.iter().any(|f| f.key == existing);
+            if known || col.create {
+                existing.to_string()
+            } else {
+                return Err(OpError::Invalid(format!("This table has no field \"{existing}\"")));
+            }
+        } else if col.create {
+            unique_key(&super::sanitize_key(if col.header.trim().is_empty() { &header[index] } else { col.header.trim() }), &taken)
+        } else {
+            return Err(OpError::Invalid(format!("Choose a field for \"{}\" or create one", header[index])));
+        };
+        if !used_fields.insert(key.clone()) {
+            return Err(OpError::Invalid(format!("Two columns are mapped to \"{key}\"")));
+        }
+        if fields.iter().any(|f| f.key == key) {
+            bound.push((index, key));
+            continue;
+        }
+        let label = col.label.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(header[index].as_str()).to_string();
+        let field_type = col.field_type.clone().unwrap_or_else(|| "text".into());
+        let pii = matches!(field_type.as_str(), "email" | "phone");
+        let input = FieldInput {
+            label: Some(label),
+            field_type: Some(field_type),
+            key: Some(key.clone()),
+            pii: Some(pii),
+            ..Default::default()
+        };
+        let position = fields.iter().chain(created.iter()).map(|f| f.position).max().unwrap_or(-1) + 1;
+        let spec = build_field(&input, &taken, version, position).map_err(OpError::Invalid)?;
+        taken.push(spec.key.clone());
+        bound.push((index, spec.key.clone()));
+        created.push(spec);
+    }
+    let mut schema = fields.to_vec();
+    schema.extend(created.iter().cloned());
+    Ok((bound, created, schema))
+}
+
+fn infer_created_types(header: &[String], rows: &[Vec<String>], mapping: &[ImportColumn], fields: &[FieldSpec], version: i64) -> Result<(Vec<(usize, String)>, Vec<FieldSpec>, Vec<FieldSpec>), OpError> {
+    let mut mapping = mapping.to_vec();
+    for col in mapping.iter_mut() {
+        if !col.create || col.field_type.as_deref().is_some_and(|t| !t.is_empty()) {
+            continue;
+        }
+        if col.field.as_deref().is_some_and(|key| fields.iter().any(|f| f.key == key)) {
+            continue;
+        }
+        let index = col.index.or_else(|| header.iter().position(|h| h == col.header.trim()));
+        let Some(index) = index else { continue };
+        let samples: Vec<Value> = rows.iter().filter_map(|r| r.get(index)).map(|c| c.trim()).filter(|c| !c.is_empty()).take(200).map(|c| json!(c)).collect();
+        let (ty, _) = super::infer_type(&samples);
+        let ty = if matches!(ty.as_str(), "select" | "multiselect" | "directory_person") { "text".into() } else { ty };
+        col.field_type = Some(ty);
+    }
+    resolve_columns(header, &mapping, fields, version)
+}
+
+fn plan_rows(header_width: usize, rows: &[Vec<String>], bound: &[(usize, String)], fields: &[FieldSpec], key: &str, mode: &str, existing: &[LiveRow]) -> Result<ImportPlan, OpError> {
+    if !fields.iter().any(|f| f.visible() && f.key == key) {
+        return Err(OpError::Invalid("The key column is not on this table".into()));
+    }
+    if !bound.iter().any(|(_, k)| k == key) {
+        return Err(OpError::Invalid("Map a CSV column to the key column".into()));
+    }
+    let mut by_key: HashMap<String, String> = HashMap::new();
+    for row in existing {
+        if let Some(token) = row.values.get(key).filter(|v| !is_blank(v)).map(unique_hash) {
+            if by_key.insert(token, row.id.clone()).is_some() && mode != "replace" {
+                return Err(OpError::Conflict("The key column already has duplicate values. Clean those rows, or use Replace all.".into()));
+            }
+        }
+    }
+    let mut seen_keys: HashSet<String> = HashSet::new();
+    let mut seen_unique: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut adds = Vec::new();
+    let mut updates = Vec::new();
+    let mut skips = Vec::new();
+    let mut errors = Vec::new();
+    for (offset, cells) in rows.iter().enumerate() {
+        let row_no = offset + 2;
+        let padded = if cells.len() < header_width {
+            let mut c = cells.clone();
+            c.resize(header_width, String::new());
+            c
+        } else {
+            cells.clone()
+        };
+        if padded.iter().all(|c| c.trim().is_empty()) {
+            skips.push((row_no, "Empty row".into()));
+            continue;
+        }
+        let mut raw = Map::new();
+        for (index, field_key) in bound {
+            let text = padded.get(*index).map(|s| s.trim()).unwrap_or("");
+            if text.is_empty() {
+                raw.insert(field_key.clone(), Value::Null);
+            } else {
+                raw.insert(field_key.clone(), json!(text));
+            }
+        }
+        let key_raw = raw.get(key).cloned().unwrap_or(Value::Null);
+        if is_blank(&key_raw) {
+            skips.push((row_no, "Missing key".into()));
+            continue;
+        }
+        match super::validate_record(fields, &raw) {
+            Err(list) => {
+                let message = list.iter().map(|e| format!("{}: {}", e.label, e.message)).collect::<Vec<_>>().join("; ");
+                errors.push((row_no, message));
+                continue;
+            }
+            Ok((clean, _)) => {
+                let token = unique_hash(clean.get(key).unwrap_or(&Value::Null));
+                if !seen_keys.insert(token.clone()) {
+                    errors.push((row_no, "This key is repeated earlier in the file".into()));
+                    continue;
+                }
+                let mut unique_error = None;
+                for field in fields.iter().filter(|f| f.visible() && f.unique && f.key != key) {
+                    let Some(value) = clean.get(&field.key) else { continue };
+                    let hash = unique_hash(value);
+                    let file_seen = seen_unique.entry(field.key.clone()).or_default();
+                    if !file_seen.insert(hash.clone()) {
+                        unique_error = Some(format!("{} is repeated earlier in the file", field.label));
+                        break;
+                    }
+                    if mode == "upsert" {
+                        let owner = existing.iter().find(|row| row.values.get(&field.key).is_some_and(|v| !is_blank(v) && unique_hash(v) == hash));
+                        let updating = by_key.get(&token);
+                        if owner.is_some_and(|row| updating.map(|id| id != &row.id).unwrap_or(true)) {
+                            unique_error = Some(format!("Another row already has this {}", field.label));
+                            break;
+                        }
+                    }
+                }
+                if let Some(message) = unique_error {
+                    errors.push((row_no, message));
+                    continue;
+                }
+                let key_display = plain(clean.get(key).unwrap_or(&Value::Null)).unwrap_or_default();
+                if mode == "replace" {
+                    adds.push(PlannedRow { row: row_no, record_id: None, key_display, values: clean });
+                } else if let Some(id) = by_key.get(&token) {
+                    updates.push(PlannedRow { row: row_no, record_id: Some(id.clone()), key_display, values: clean });
+                } else {
+                    adds.push(PlannedRow { row: row_no, record_id: None, key_display, values: clean });
+                }
+            }
+        }
+    }
+    Ok(ImportPlan {
+        mode: if mode == "replace" { "replace" } else { "upsert" },
+        key: key.to_string(),
+        adds,
+        updates,
+        skips,
+        errors,
+        new_fields: Vec::new(),
+        schema_fields: fields.to_vec(),
+        removed: if mode == "replace" { existing.len() } else { 0 },
+    })
+}
+
+fn sample_rows(rows: &[PlannedRow], fields: &[FieldSpec], mask: bool) -> Vec<Value> {
+    rows.iter().take(8).map(|row| {
+        let mut values = row.values.clone();
+        if mask {
+            for field in fields.iter().filter(|f| f.pii) {
+                if values.contains_key(&field.key) {
+                    values.insert(field.key.clone(), json!("•••"));
+                }
+            }
+        }
+        json!({"row": row.row, "key": row.key_display, "values": values})
+    }).collect()
+}
+
+fn plan_json(plan: &ImportPlan, fields: &[FieldSpec], mask: bool, committed: bool) -> Value {
+    json!({
+        "mode": plan.mode,
+        "key": plan.key,
+        "adds": plan.adds.len(),
+        "updates": plan.updates.len(),
+        "skips": plan.skips.len(),
+        "errors": plan.errors.len(),
+        "removed": plan.removed,
+        "committed": committed,
+        "new_fields": plan.new_fields.iter().map(|f| json!({"key": f.key, "label": f.label, "type": f.field_type, "pii": f.pii})).collect::<Vec<_>>(),
+        "samples": {
+            "adds": sample_rows(&plan.adds, fields, mask),
+            "updates": sample_rows(&plan.updates, fields, mask),
+        },
+        "skip_rows": plan.skips.iter().take(20).map(|(row, message)| json!({"row": row, "message": message})).collect::<Vec<_>>(),
+        "error_rows": plan.errors.iter().take(20).map(|(row, message)| json!({"row": row, "message": message})).collect::<Vec<_>>(),
+    })
+}
+
+async fn live_rows(repo: &ClientRepository, table_id: &str) -> Result<Vec<LiveRow>, OpError> {
+    let rows = q(repo, "SELECT id, values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL ORDER BY received_at, id LIMIT ?2", &[DVal::t(table_id), DVal::i((MAX_LIVE_ROWS + 1) as i64)]).await?;
+    if rows.len() > MAX_LIVE_ROWS {
+        return Err(OpError::Invalid(format!("This directory has more than {MAX_LIVE_ROWS} rows. Split the import.")));
+    }
+    Ok(rows
+        .iter()
+        .map(|r| LiveRow { id: r[0].s(), values: r[1].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default() })
+        .collect())
+}
+
+async fn prepare(repo: &ClientRepository, table_id: &str, payload: &ImportPayload) -> Result<(TableRow, Vec<FieldSpec>, Vec<LiveRow>, ImportPlan), OpError> {
+    let table = load_table(repo, table_id).await?.ok_or_else(|| OpError::NotFound("Table not found".into()))?;
+    if !is_directory(&table) {
+        return Err(OpError::Conflict("Import a CSV into a directory table. Kiosk submission tables only grow when a form is submitted.".into()));
+    }
+    if table.archived_at.is_some() {
+        return Err(OpError::Conflict("Restore this table before importing".into()));
+    }
+    let mode = import_mode(&payload.mode)?;
+    let key = payload.key.trim();
+    if !valid_key(key) {
+        return Err(OpError::Invalid("Choose a key column".into()));
+    }
+    if table.key_field_id.as_deref().is_some_and(|id| !id.is_empty()) {
+        let fields = load_fields(repo, table_id).await?;
+        let locked = fields.iter().find(|f| f.id == table.key_field_id.as_deref().unwrap_or(""));
+        if locked.is_some_and(|f| f.key != key) {
+            return Err(OpError::Invalid(format!("This directory's key column is \"{}\"", locked.map(|f| f.label.as_str()).unwrap_or("the chosen field"))));
+        }
+    }
+    let (header, csv_rows) = parse_csv(&payload.csv).map_err(OpError::Invalid)?;
+    let old = load_fields(repo, table_id).await?;
+    let version = table.schema_version + 1;
+    let (bound, new_fields, mut schema) = infer_created_types(&header, &csv_rows, &payload.mapping, &old, version)?;
+    let key_field = schema.iter_mut().find(|f| f.key == key).ok_or_else(|| OpError::Invalid("The key column is not on this table. Map a column onto it, or create it from the file.".into()))?;
+    if key_field.hidden_in_version.is_some() {
+        return Err(OpError::Invalid("The key column is hidden. Restore it before importing.".into()));
+    }
+    key_field.unique = true;
+    let existing = live_rows(repo, table_id).await?;
+    let mut plan = plan_rows(header.len(), &csv_rows, &bound, &schema, key, mode, &existing)?;
+    plan.new_fields = new_fields;
+    plan.schema_fields = schema;
+    Ok((table, old, existing, plan))
+}
+
+async fn apply_schema(repo: &ClientRepository, table: &TableRow, old: &[FieldSpec], plan: &ImportPlan, existing: &[LiveRow], actor: Option<&str>) -> Result<i64, OpError> {
+    let key_field = plan.schema_fields.iter().find(|f| f.key == plan.key).ok_or_else(|| OpError::Internal("key field missing".into()))?;
+    let key_id = key_field.id.clone();
+    let was_unique = old.iter().any(|f| f.id == key_id && f.unique);
+    let changed = !super::diff_fields(old, &plan.schema_fields).is_empty();
+    let mut extra = Vec::new();
+    if table.key_field_id.as_deref() != Some(key_id.as_str()) {
+        extra.push(st(
+            "UPDATE data_tables SET key_field_id = ?1 WHERE id = ?2",
+            vec![DVal::t(&key_id), DVal::t(&table.id)],
+        ));
+    }
+    let version = if changed || !extra.is_empty() {
+        // Unique-key backfill for rows this import does not rewrite. Replace deletes every key first.
+        if changed && !was_unique && plan.mode == "upsert" {
+            let touched: HashSet<&str> = plan.updates.iter().filter_map(|r| r.record_id.as_deref()).collect();
+            for row in existing {
+                if touched.contains(row.id.as_str()) {
+                    continue;
+                }
+                if let Some(value) = row.values.get(&plan.key).filter(|v| !is_blank(v)) {
+                    extra.push(st(
+                        "INSERT INTO data_unique_keys (table_id, field_id, value_hash, record_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (table_id, field_id, value_hash) DO NOTHING",
+                        vec![DVal::t(&table.id), DVal::t(&key_id), DVal::t(unique_hash(value)), DVal::t(&row.id)],
+                    ));
+                }
+            }
+        }
+        commit_schema(repo, table, old, plan.schema_fields.clone(), "directory.schema", actor, extra).await?
+    } else {
+        table.schema_version
+    };
+    Ok(version)
+}
+
+fn unique_inserts(table_id: &str, record_id: &str, fields: &[FieldSpec], values: &Map<String, Value>) -> Vec<super::DStmt> {
+    let mut out = Vec::new();
+    for field in fields.iter().filter(|f| f.unique && f.visible()) {
+        if let Some(value) = values.get(&field.key).filter(|v| !is_blank(v)) {
+            out.push(st_expect(
+                "INSERT INTO data_unique_keys (table_id, field_id, value_hash, record_id) VALUES (?1, ?2, ?3, ?4)",
+                vec![DVal::t(table_id), DVal::t(&field.id), DVal::t(unique_hash(value)), DVal::t(record_id)],
+            ));
+        }
+    }
+    out
+}
+
+fn record_insert(table_id: &str, record_id: &str, version: i64, values: &Map<String, Value>, source: &str, at: &str) -> super::DStmt {
+    st_expect(
+        &format!("INSERT INTO data_records ({RECORD_COLUMNS}) VALUES (?1, ?2, ?3, NULL, NULL, ?4, NULL, NULL, NULL, NULL, NULL, ?5, ?5, ?6, 1, NULL, NULL)"),
+        vec![DVal::t(record_id), DVal::t(table_id), DVal::i(version), DVal::t(Value::Object(values.clone()).to_string()), DVal::t(at), DVal::t(source)],
+    )
+}
+
+async fn write_plan(repo: &ClientRepository, table: &TableRow, version: i64, fields: &[FieldSpec], plan: &ImportPlan, actor: Option<&str>) -> Result<(), OpError> {
+    let at = now();
+    let mut statements = Vec::new();
+    if plan.mode == "replace" {
+        statements.push(st(
+            "UPDATE data_records SET deleted_at = ?1 WHERE table_id = ?2 AND deleted_at IS NULL",
+            vec![DVal::t(&at), DVal::t(&table.id)],
+        ));
+        statements.push(st("DELETE FROM data_unique_keys WHERE table_id = ?1", vec![DVal::t(&table.id)]));
+    }
+    for row in plan.updates.iter().chain(plan.adds.iter()) {
+        let id = row.record_id.clone().unwrap_or_else(|| Uuid::new_v4().to_string());
+        if row.record_id.is_some() {
+            statements.push(st_expect(
+                "UPDATE data_records SET values_json = ?1, schema_version = ?2, received_at = ?3, source = 'import' WHERE id = ?4 AND table_id = ?5 AND deleted_at IS NULL",
+                vec![DVal::t(Value::Object(row.values.clone()).to_string()), DVal::i(version), DVal::t(&at), DVal::t(&id), DVal::t(&table.id)],
+            ));
+            statements.push(st("DELETE FROM data_unique_keys WHERE record_id = ?1", vec![DVal::t(&id)]));
+        } else {
+            statements.push(record_insert(&table.id, &id, version, &row.values, "import", &at));
+        }
+        statements.extend(unique_inserts(&table.id, &id, fields, &row.values));
+    }
+    statements.push(audit_stmt(
+        actor,
+        "records.import",
+        Some(&table.id),
+        Some(&table.name),
+        &json!({"mode": plan.mode, "adds": plan.adds.len(), "updates": plan.updates.len(), "skips": plan.skips.len(), "errors": plan.errors.len(), "removed": plan.removed, "key": plan.key}),
+    ));
+    tx(repo, &statements).await.map_err(|e| match e {
+        TxError::Other(m) if m.contains("duplicate key") || m.contains("unique") => {
+            OpError::Conflict("A row with that key was saved while importing. Preview the file again.".into())
+        }
+        other => tx_err(other, "Import"),
+    })?;
+    Ok(())
+}
+
+pub async fn preview_import(repo: &ClientRepository, table_id: &str, payload: &ImportPayload, mask: bool) -> Result<Value, OpError> {
+    let (_, _, _, plan) = prepare(repo, table_id, payload).await?;
+    Ok(plan_json(&plan, &plan.schema_fields, mask, false))
+}
+
+pub async fn commit_import(repo: &ClientRepository, table_id: &str, payload: &ImportPayload, actor: Option<&str>) -> Result<Value, OpError> {
+    let (table, old, existing, plan) = prepare(repo, table_id, payload).await?;
+    if plan.adds.is_empty() && plan.updates.is_empty() {
+        return Err(OpError::Invalid(format!(
+            "Nothing to import. {} row(s) have errors and {} were skipped.",
+            plan.errors.len(),
+            plan.skips.len()
+        )));
+    }
+    let version = apply_schema(repo, &table, &old, &plan, &existing, actor).await?;
+    write_plan(repo, &table, version, &plan.schema_fields, &plan, actor).await?;
+    Ok(plan_json(&plan, &plan.schema_fields, false, true))
+}
+
+pub async fn set_directory_key(repo: &ClientRepository, table: &TableRow, key: &str, actor: Option<&str>) -> Result<TableRow, OpError> {
+    if !is_directory(table) {
+        return Err(OpError::Conflict("Only a directory table has a key column".into()));
+    }
+    let key = key.trim();
+    if key.is_empty() {
+        return Err(OpError::Invalid("Choose a key column".into()));
+    }
+    let old = load_fields(repo, &table.id).await?;
+    let mut schema = old.clone();
+    let field = schema.iter_mut().find(|f| f.id == key || f.key == key).ok_or_else(|| OpError::NotFound("Field not found".into()))?;
+    if field.hidden_in_version.is_some() {
+        return Err(OpError::Invalid("Restore the field before using it as the key".into()));
+    }
+    let key_name = field.key.clone();
+    let key_id = field.id.clone();
+    field.unique = true;
+    let existing = live_rows(repo, &table.id).await?;
+    let mut seen = HashSet::new();
+    for row in &existing {
+        if let Some(value) = row.values.get(&key_name).filter(|v| !is_blank(v)) {
+            if !seen.insert(unique_hash(value)) {
+                return Err(OpError::Conflict("That column already has duplicate values".into()));
+            }
+        }
+    }
+    let was_unique = old.iter().any(|f| f.id == key_id && f.unique);
+    let mut extra = vec![st("UPDATE data_tables SET key_field_id = ?1 WHERE id = ?2", vec![DVal::t(&key_id), DVal::t(&table.id)])];
+    if !was_unique {
+        for row in &existing {
+            if let Some(value) = row.values.get(&key_name).filter(|v| !is_blank(v)) {
+                extra.push(st(
+                    "INSERT INTO data_unique_keys (table_id, field_id, value_hash, record_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (table_id, field_id, value_hash) DO NOTHING",
+                    vec![DVal::t(&table.id), DVal::t(&key_id), DVal::t(unique_hash(value)), DVal::t(&row.id)],
+                ));
+            }
+        }
+    }
+    if super::diff_fields(&old, &schema).is_empty() && table.key_field_id.as_deref() == Some(key_id.as_str()) {
+        return load_table(repo, &table.id).await?.ok_or_else(|| OpError::Internal("table vanished".into()));
+    }
+    if super::diff_fields(&old, &schema).is_empty() {
+        extra.push(audit_stmt(actor, "directory.key", Some(&table.id), Some(&key_name), &json!({"field_id": key_id})));
+        extra.insert(0, st("UPDATE data_tables SET updated_at = ?1 WHERE id = ?2", vec![DVal::t(now()), DVal::t(&table.id)]));
+        tx(repo, &extra).await.map_err(|e| tx_err(e, "Key column"))?;
+    } else {
+        commit_schema(repo, table, &old, schema, "directory.key", actor, extra).await?;
+    }
+    load_table(repo, &table.id).await?.ok_or_else(|| OpError::Internal("table vanished".into()))
+}
+
+fn directory_table(table: &TableRow) -> Result<&TableRow, OpError> {
+    if !is_directory(table) {
+        return Err(OpError::Conflict("Add and edit rows by hand on a directory table. Kiosk submissions stay as they were submitted.".into()));
+    }
+    if table.archived_at.is_some() {
+        return Err(OpError::Conflict("Restore this table before changing its rows".into()));
+    }
+    Ok(table)
+}
+
+/// `preserve_pii` keeps stored personal values, so a masked role cannot overwrite them with blanks or bullets.
+pub async fn save_directory_record(
+    repo: &ClientRepository,
+    table_id: &str,
+    record_id: Option<&str>,
+    mut values: Map<String, Value>,
+    preserve_pii: bool,
+    actor: Option<&str>,
+) -> Result<Value, OpError> {
+    let table = load_table(repo, table_id).await?.ok_or_else(|| OpError::NotFound("Table not found".into()))?;
+    directory_table(&table)?;
+    let fields = load_fields(repo, table_id).await?;
+    let existing = if let Some(id) = record_id {
+        if !super::valid_record_id(id) {
+            return Err(OpError::NotFound("Record not found".into()));
+        }
+        let rows = q(repo, &format!("SELECT {RECORD_COLUMNS} FROM data_records WHERE id = ?1 AND table_id = ?2 AND deleted_at IS NULL"), &[DVal::t(id), DVal::t(table_id)]).await?;
+        let row = rows.into_iter().next().ok_or_else(|| OpError::NotFound("Record not found".into()))?;
+        Some((id.to_string(), row))
+    } else {
+        None
+    };
+    if preserve_pii {
+        if let Some((_, ref row)) = existing {
+            let stored: Map<String, Value> = row[5].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            for field in fields.iter().filter(|f| f.pii && f.visible()) {
+                match stored.get(&field.key) {
+                    Some(value) => { values.insert(field.key.clone(), value.clone()); }
+                    None => { values.remove(&field.key); }
+                }
+            }
+        }
+    }
+    if let Some(key_id) = table.key_field_id.as_deref() {
+        if let Some(field) = fields.iter().find(|f| f.id == key_id) {
+            let raw = values.get(&field.key).cloned().unwrap_or(Value::Null);
+            if is_blank(&raw) {
+                return Err(OpError::Invalid(format!("{} is the key column and cannot be empty", field.label)));
+            }
+        }
+    }
+    let (clean, _) = super::validate_record(&fields, &values).map_err(|errors| {
+        OpError::Invalid(errors.iter().map(|e| format!("{}: {}", e.label, e.message)).collect::<Vec<_>>().join("; "))
+    })?;
+    for field in fields.iter().filter(|f| f.visible() && f.unique) {
+        let Some(value) = clean.get(&field.key) else { continue };
+        let hash = unique_hash(value);
+        let rows = q(
+            repo,
+            "SELECT record_id FROM data_unique_keys WHERE table_id = ?1 AND field_id = ?2 AND value_hash = ?3",
+            &[DVal::t(table_id), DVal::t(&field.id), DVal::t(&hash)],
+        )
+        .await?;
+        if let Some(owner) = rows.first() {
+            let same = existing.as_ref().is_some_and(|(id, _)| id == &owner[0].s());
+            if !same {
+                return Err(OpError::Conflict(format!("Another row already has this {}", field.label)));
+            }
+        }
+    }
+    let at = now();
+    let id = existing.as_ref().map(|(id, _)| id.clone()).unwrap_or_else(|| Uuid::new_v4().to_string());
+    let mut statements = Vec::new();
+    if existing.is_some() {
+        statements.push(st_expect(
+            "UPDATE data_records SET values_json = ?1, schema_version = ?2, received_at = ?3, source = 'admin' WHERE id = ?4 AND table_id = ?5 AND deleted_at IS NULL",
+            vec![DVal::t(Value::Object(clean.clone()).to_string()), DVal::i(table.schema_version), DVal::t(&at), DVal::t(&id), DVal::t(table_id)],
+        ));
+        statements.push(st("DELETE FROM data_unique_keys WHERE record_id = ?1", vec![DVal::t(&id)]));
+    } else {
+        statements.push(record_insert(table_id, &id, table.schema_version, &clean, "admin", &at));
+    }
+    statements.extend(unique_inserts(table_id, &id, &fields, &clean));
+    let action = if existing.is_some() { "records.update" } else { "records.create" };
+    let changed: Vec<&str> = clean.keys().map(String::as_str).collect();
+    statements.push(audit_stmt(actor, action, Some(table_id), Some(&id), &json!({"fields": changed})));
+    tx(repo, &statements).await.map_err(|e| match e {
+        TxError::Other(m) if m.contains("duplicate key") || m.contains("unique") => OpError::Conflict("Another row already uses that value".into()),
+        other => tx_err(other, "Record"),
+    })?;
+    let rows = q(repo, &format!("SELECT {RECORD_COLUMNS} FROM data_records WHERE id = ?1"), &[DVal::t(&id)]).await?;
+    let record = rows.into_iter().next().ok_or_else(|| OpError::Internal("record vanished".into()))?;
+    Ok(super::record_from_row(&record))
+}

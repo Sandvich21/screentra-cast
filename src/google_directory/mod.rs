@@ -840,6 +840,8 @@ pub struct LookupPolicy {
     pub close_open: bool,
     #[allow(dead_code)]
     pub include_email: bool,
+    /// Set when the published box searches a data table instead of Google.
+    pub table: Option<crate::interactive_data::TableLookup>,
 }
 
 impl LookupPolicy {
@@ -858,6 +860,25 @@ fn cfg_str<'a>(config: &'a Value, key: &str) -> &'a str {
 /// What a published form is allowed to learn. Widget props and field config
 /// are both read; a name-only form asks for neither email nor department.
 pub fn policy_from_snapshot(snapshot: &Value, field_key: Option<&str>) -> LookupPolicy {
+    if let Some(cfg) = crate::interactive_data::table_source_config(snapshot, field_key) {
+        let min = cfg
+            .get("min_chars")
+            .and_then(|n| n.as_u64().or_else(|| n.as_str().and_then(|s| s.parse().ok())))
+            .unwrap_or(2)
+            .clamp(2, 3) as usize;
+        return LookupPolicy {
+            sources: "table".into(),
+            fills: Fills { email: false, department: false },
+            department: String::new(),
+            org_unit: String::new(),
+            min_chars: min,
+            open_table_id: None,
+            open_name_key: String::new(),
+            close_open: false,
+            include_email: false,
+            table: Some(crate::interactive_data::lookup_from(&cfg)),
+        };
+    }
     let fields = snapshot
         .get("data_capture")
         .and_then(|c| c.get("fields"))
@@ -961,6 +982,7 @@ pub fn policy_from_snapshot(snapshot: &Value, field_key: Option<&str>) -> Lookup
             .and_then(Value::as_bool)
             .unwrap_or(true),
         include_email,
+        table: None,
     }
 }
 

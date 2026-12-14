@@ -44,6 +44,7 @@ const ESIGN_PDF_FILES_MIGRATION: &str = include_str!("../migrations/postgres/001
 const GOOGLE_DIRECTORY_MIGRATION: &str = include_str!("../migrations/postgres/0017_google_directory.sql");
 const OPEN_ENTRIES_MIGRATION: &str = include_str!("../migrations/postgres/0018_open_entries.sql");
 const INTERACTIVE_THEME_MIGRATION: &str = include_str!("../migrations/postgres/0019_interactive_theme.sql");
+const DIRECTORY_TABLES_MIGRATION: &str = include_str!("../migrations/postgres/0020_directory_tables.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -3292,6 +3293,7 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0017_google_directory", GOOGLE_DIRECTORY_MIGRATION),
         ("0018_open_entries", OPEN_ENTRIES_MIGRATION),
         ("0019_interactive_theme", INTERACTIVE_THEME_MIGRATION),
+        ("0020_directory_tables", DIRECTORY_TABLES_MIGRATION),
     ] {
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])

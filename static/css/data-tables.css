@@ -11,6 +11,15 @@
 .dt-icon-btn:hover { border-color: var(--border); color: var(--text); }
 .dt-badge { font-size:.68rem; font-weight:700; padding:.1rem .45rem; border-radius:999px; background: var(--bg-elev); color: var(--text-muted); border:1px solid var(--border); vertical-align:middle; }
 .dt-badge-legacy { color:#fde68a; border-color: rgba(253,230,138,.4); }
+.dt-badge-directory { color:#bfdbfe; border-color: rgba(147,197,253,.45); }
+.dt-badge-submissions { color:#bbf7d0; border-color: rgba(134,239,172,.4); }
+.dt-filters { display:flex; gap:.25rem; margin:0 0 .85rem; }
+.dt-key { display:inline-flex; align-items:center; gap:.4rem; }
+.dt-key select { width:auto; min-width:8rem; }
+.dt-row-edit { cursor:pointer; }
+.dt-import-map { width:100%; border-collapse:collapse; margin-top:.6rem; }
+.dt-import-map th, .dt-import-map td { text-align:left; padding:.4rem .35rem; border-bottom:1px solid var(--border); font-size:.84rem; }
+.dt-kind { display:flex; gap:1rem; flex-wrap:wrap; margin:.2rem 0 .4rem; }
 .dt-chip { display:inline-block; font-size:.74rem; padding:.05rem .45rem; border-radius:999px; background: var(--bg-elev); border:1px solid var(--border); margin:.05rem 0; white-space:nowrap; max-width:22rem; overflow:hidden; text-overflow:ellipsis; vertical-align:middle; }
 .dt-chip-new { border-color: rgba(236,72,153,.55); }
 .dt-list { width:100%; border-collapse:collapse; background: var(--bg-card); border:1px solid var(--border); border-radius:10px; overflow:hidden; }

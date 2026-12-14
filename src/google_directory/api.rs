@@ -291,6 +291,7 @@ async fn search(
                     open_name_key: String::new(),
                     close_open: false,
                     include_email: false,
+                    table: None,
                 },
                 Err(e) => {
                     log::error!("google directory layout: {e}");
@@ -314,6 +315,7 @@ async fn search(
             open_name_key: String::new(),
             close_open: false,
             include_email: false,
+            table: None,
         },
     };
     if query.chars().count() < policy.min_chars.max(SEARCH_MIN_CHARS) {
@@ -323,6 +325,18 @@ async fn search(
         .limit
         .unwrap_or(SEARCH_DEFAULT_LIMIT)
         .clamp(1, SEARCH_MAX_LIMIT);
+    if let Some(table) = &policy.table {
+        return match crate::interactive_data::search_table(&repo, table, query, limit).await {
+            Ok(matches) => Json(json!({"matches": matches})).into_response(),
+            Err(e) => {
+                log::error!("directory table search: {e}");
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "The directory is not available right now".into(),
+                )
+            }
+        };
+    }
     match suggest(&repo, &policy, query, limit).await {
         Ok(people) => {
             let matches: Vec<Value> = people.iter().map(|p| p.to_json(policy.fills)).collect();
