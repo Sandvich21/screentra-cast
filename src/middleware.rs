@@ -40,6 +40,9 @@ pub const OPEN_ROUTES: &[&str] = &[
     // Directory typeahead: the handler requires an adopted client's player
     // capability or device token and never returns the whole staff list.
     "/api/directory/search",
+    // Check-in scan lookup: same kiosk auth as directory search. The handler
+    // returns only the columns the published layout asked to show.
+    "/api/checkin/lookup",
     // Open download routes for anonymous installer access
     "/install/screentra-cast-installers.tar.gz",
     "/install/player-client.sh",
@@ -174,7 +177,7 @@ fn is_open_path(path: &str, method: &str) -> bool {
     if OPEN_ROUTES.contains(&path) {
         let public_method = match path {
             "/api/auth/login" | "/api/setup" | "/api/clients/register" | "/api/log" | "/api/interactive/submit" | "/api/data/submit" => method == "POST",
-            "/api/auth/status" | "/api/setup/status" | "/api/system" | "/api/system/time" | "/api/system/liveness" | "/api/system/readiness" | "/api/ics-proxy" | "/api/weather/forecast" | "/api/traffic/events" | "/api/traffic/map.png" | "/api/esign-bridge/available" | "/api/directory/search" | "/camera-stream.mjpeg" | "/install/screentra-cast-installers.tar.gz" | "/install/player-client.sh" | "/install/player-client.sh.sig" | "/install/player-client-bundle.tar.gz" | "/install/player-client-bundle-install.sh" | "/install/screentra-cast-signage-ca.crt" => method == "GET",
+            "/api/auth/status" | "/api/setup/status" | "/api/system" | "/api/system/time" | "/api/system/liveness" | "/api/system/readiness" | "/api/ics-proxy" | "/api/weather/forecast" | "/api/traffic/events" | "/api/traffic/map.png" | "/api/esign-bridge/available" | "/api/directory/search" | "/api/checkin/lookup" | "/camera-stream.mjpeg" | "/install/screentra-cast-installers.tar.gz" | "/install/player-client.sh" | "/install/player-client.sh.sig" | "/install/player-client-bundle.tar.gz" | "/install/player-client-bundle-install.sh" | "/install/screentra-cast-signage-ca.crt" => method == "GET",
             _ => false,
         };
         if public_method {
@@ -421,6 +424,9 @@ fn required_capability(path: &str, method: &str) -> &'static str {
         }
         if path.ends_with("/records") && method == "DELETE" {
             return "data_delete";
+        }
+        if path.ends_with("/purge") {
+            return "server_admin";
         }
         return if is_unsafe_method(method) { "data_schema" } else { "data_view" };
     }
@@ -845,6 +851,10 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/esign-bridge/templates", "GET"), "manage_layouts");
         assert!(is_open_path("/api/directory/search", "GET"));
         assert!(!is_open_path("/api/directory/search", "POST"));
+        assert!(is_open_path("/api/checkin/lookup", "GET"));
+        assert!(!is_open_path("/api/checkin/lookup", "POST"));
+        assert_eq!(required_capability("/api/data/tables/t1/purge", "POST"), "server_admin");
+        assert!(!role_has_capability("layout-manager", "server_admin"));
         assert!(!is_open_path("/api/google-directory", "GET"));
         assert!(!is_open_path("/api/google-directory", "PUT"));
         assert!(!is_open_path("/api/google-directory/test", "POST"));

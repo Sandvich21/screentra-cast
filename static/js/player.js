@@ -1075,7 +1075,7 @@ function buildWidgetHTML(w) {
   } else if (interactive) {
     if (w.widget_type === 'textbox' || w.widget_type === 'directory-person') {
       var directory = w.widget_type === 'directory-person';
-      html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : ripleyTplEsc(p.value||'')) + '" placeholder="' + ripleyTplEsc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
+      html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : ripleyTplEsc(p.value||'')) + '" placeholder="' + ripleyTplEsc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
     } else if (w.widget_type === 'dropdown') {
       html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || 'Choose') + '</span><select data-interactive-value="selected" style="font:inherit;padding:.5em;border-radius:.5em;">' + [''].concat(p.options||[]).map(function(o){return '<option value="'+ripleyTplEsc(o)+'" '+(o===(p.selected||'')?'selected':'')+'>'+ripleyTplEsc(o||'— Select —')+'</option>';}).join('') + '</select></label>';
     } else if (w.widget_type === 'checkbox') {
@@ -1088,6 +1088,8 @@ function buildWidgetHTML(w) {
       html += ripleyInteractiveButtonHTML(w);
     } else if (w.widget_type === 'keyboard') {
       html += buildInteractiveKeyboardHTML(w);
+    } else if (w.widget_type === 'checkin-lookup') {
+      html += '<div data-checkin-lookup="1" data-checkin-widget="' + ripleyTplEsc(w.id || '') + '" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.35em;padding:.4em .6em;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div data-checkin-headline style="font-weight:800;font-size:clamp(28px,4.2vw,64px);line-height:1.15;">Scan a device</div><div data-checkin-detail style="font-weight:600;font-size:clamp(16px,2.2vw,32px);color:#cbd5e1;"></div></div>';
     }
   } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
     // Phase 5: a camera of the screentra.camera add-on.
@@ -1607,8 +1609,14 @@ function bindInteractiveKeyboardRuntime(root, layout) {
   root.__hideOnScreenKeyboard = function() { hideDock(false); };
   root.querySelectorAll('[data-interactive-value="value"]').forEach(function(input){
     input.setAttribute('autocomplete','off');
-    input.addEventListener('focus', function(){ active = input; showDock(); });
-    input.addEventListener('pointerdown', function(){ active = input; showDock(); });
+    input.addEventListener('focus', function(){ active = input; if (input.dataset.scanMode === '1') return; showDock(); });
+    input.addEventListener('pointerdown', function(){ active = input; if (input.dataset.scanMode === '1') return; showDock(); });
+    input.addEventListener('keydown', function(e){
+      if (input.dataset.scanMode !== '1' || e.key !== 'Enter') return;
+      e.preventDefault();
+      e.stopPropagation();
+      try { input.dispatchEvent(new CustomEvent('screentra-scan', { bubbles: true, detail: { value: String(input.value || '').trim(), widgetId: input.closest('[data-ripley-widget-id]') && input.closest('[data-ripley-widget-id]').getAttribute('data-ripley-widget-id') } })); } catch (err) {}
+    });
     input.addEventListener('input', armIdle);
   });
   if (root.__keyboardDocDown && document.removeEventListener) document.removeEventListener('pointerdown', root.__keyboardDocDown, true);
@@ -1832,8 +1840,17 @@ function interactiveResetForm(root) {
   root.querySelectorAll('[data-interactive-list="checkedValues"]').forEach(function(c){ c.checked = false; });
   if (typeof root.__hideOnScreenKeyboard === 'function') root.__hideOnScreenKeyboard();
   else root.querySelectorAll('[data-interactive-keyboard][data-keyboard-visibility="on_focus"]').forEach(function(k){ k.style.visibility = 'hidden'; k.style.pointerEvents = 'none'; k.style.opacity = '0'; });
+  root.querySelectorAll('[data-checkin-lookup]').forEach(function(node){
+    var head = node.querySelector('[data-checkin-headline]');
+    var detail = node.querySelector('[data-checkin-detail]');
+    if (head) { head.textContent = 'Scan a device'; head.style.color = '#f8fafc'; }
+    if (detail) detail.textContent = '';
+    delete node.dataset.checkinRecord;
+  });
   if (document.activeElement && root.contains(document.activeElement)) { try { document.activeElement.blur(); } catch (_e) {} }
   root.__interactiveSubmitId = null;
+  var scan = root.querySelector('[data-scan-mode="1"]');
+  if (scan) setTimeout(function(){ try { scan.focus(); } catch (_e) {} }, 0);
 }
 
 function interactiveThankYou(root, capture) {
@@ -1922,7 +1939,9 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
   if (capture.schema_version != null) body.schema_version = capture.schema_version;
   var closeEl = root.querySelector('[data-directory-lookup="1"]');
   if (closeEl && closeEl.dataset.directoryCloseId) body.close_record_id = closeEl.dataset.directoryCloseId;
-  if (capture.destinations && capture.destinations.length) body.widget_values = collected.widgets;
+  var checkinEl = root.querySelector('[data-checkin-record]');
+  if (!body.close_record_id && checkinEl && checkinEl.dataset.checkinRecord) body.close_record_id = checkinEl.dataset.checkinRecord;
+  if ((capture.destinations && capture.destinations.length) || root.querySelector('[data-checkin-lookup]')) body.widget_values = collected.widgets;
   // Offline (the cached renderer, or a hand-off to it) nobody else validates the record before it is spooled.
   var localErrors = interactiveValidateLocally(capture, collected.values);
   function rejectLocally() {
@@ -2584,7 +2603,7 @@ async function init() {
       var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(w.id) + '"]');
       if (!node) return;
       var input = node.querySelector('[data-interactive-value="value"]');
-      if (!input) return;
+      if (!input || input.dataset.scanMode === '1') return;
       input.dataset.directoryLookup = '1';
       input.dataset.directoryIncludeEmail = spec.includeEmail ? '1' : '0';
       input.setAttribute('autocomplete', 'off');
@@ -2684,6 +2703,76 @@ async function init() {
     }
   }
 
+  function bindCheckinLookup(root, layout, clientId) {
+    var boxes = Array.prototype.slice.call(root.querySelectorAll('[data-checkin-lookup]'));
+    if (!boxes.length) return;
+    function widgetById(id) {
+      return ((layout && layout.widgets) || []).filter(function(w){ return String(w.id) === String(id); })[0] || null;
+    }
+    function paint(node, data) {
+      var head = node.querySelector('[data-checkin-headline]');
+      var detail = node.querySelector('[data-checkin-detail]');
+      delete node.dataset.checkinRecord;
+      var status = data && data.status;
+      if (!status) {
+        if (head) { head.textContent = 'Scan a device'; head.style.color = '#f8fafc'; }
+        if (detail) detail.textContent = '';
+        return;
+      }
+      if (status === 'checked_out') {
+        if (head) { head.textContent = 'Checked out to ' + (data.name || 'someone'); head.style.color = '#f8fafc'; }
+        var since = '';
+        if (data.since) {
+          var when = new Date(data.since);
+          since = isNaN(when.getTime()) ? data.since : when.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+        }
+        var bits = [];
+        if (since) bits.push('since ' + since);
+        if (data.device) bits.push(data.device);
+        var cols = data.columns || {};
+        Object.keys(cols).forEach(function(key){ if (cols[key] && bits.indexOf(String(cols[key])) < 0 && String(cols[key]) !== data.device) bits.push(String(cols[key])); });
+        if (detail) { detail.textContent = bits.join(' · '); detail.style.color = '#cbd5e1'; }
+        if (data.record_id) node.dataset.checkinRecord = data.record_id;
+      } else if (status === 'not_checked_out') {
+        if (head) { head.textContent = 'Not checked out'; head.style.color = '#fbbf24'; }
+        if (detail) { detail.textContent = data.device || ''; detail.style.color = '#fde68a'; }
+      } else {
+        if (head) { head.textContent = 'Unknown device'; head.style.color = '#fca5a5'; }
+        if (detail) detail.textContent = '';
+      }
+    }
+    async function lookup(box, code) {
+      var spec = widgetById(box.getAttribute('data-checkin-widget'));
+      var props = (spec && spec.props) || {};
+      if (props.scan_widget_id) {
+        var scanNode = root.querySelector('[data-ripley-widget-id="' + CSS.escape(props.scan_widget_id) + '"] [data-scan-mode="1"]');
+        if (scanNode && document.activeElement && document.activeElement !== scanNode && scanNode !== document.activeElement) {
+          /* still look up; the scanner may have moved focus */
+        }
+      }
+      var id = clientId || (typeof PLAYER_CLIENT_ID !== 'undefined' ? PLAYER_CLIENT_ID : '');
+      var url = '/api/checkin/lookup?client_id=' + encodeURIComponent(id) + '&q=' + encodeURIComponent(code) + '&widget=' + encodeURIComponent(box.getAttribute('data-checkin-widget') || '');
+      if (layout && layout.id) url += '&layout_id=' + encodeURIComponent(layout.id);
+      var res;
+      try { res = await playerFetch(url); } catch (e) { paint(box, { status: 'unknown' }); return; }
+      if (!res.ok) { paint(box, { status: 'unknown' }); return; }
+      var data = {};
+      try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (e) { paint(box, { status: 'unknown' }); return; }
+      paint(box, data);
+    }
+    root.addEventListener('screentra-scan', function(e) {
+      var code = e.detail && e.detail.value ? String(e.detail.value).trim() : '';
+      var from = e.detail && e.detail.widgetId;
+      boxes.forEach(function(box) {
+        var spec = widgetById(box.getAttribute('data-checkin-widget'));
+        var watch = spec && spec.props && spec.props.scan_widget_id;
+        if (watch && from && String(watch) !== String(from)) return;
+        if (!code) { paint(box, {}); return; }
+        lookup(box, code);
+      });
+    });
+  }
+
   async function wireInteractiveRuntime(root, currentLayout, clientId) {
     if (!currentLayout || !(currentLayout.interactive || currentLayout.data_capture)) return;
     if (root.__ixScaleObserver) { root.__ixScaleObserver.disconnect(); root.__ixScaleObserver = null; }
@@ -2708,6 +2797,9 @@ async function init() {
     var widgets = currentLayout.widgets || [];
     bindInteractiveKeyboardRuntime(root, currentLayout);
     bindDirectoryLookup(root, currentLayout, clientId);
+    bindCheckinLookup(root, currentLayout, clientId);
+    var scanField = root.querySelector('[data-scan-mode="1"]');
+    if (scanField) setTimeout(function(){ try { scanField.focus(); } catch (e) {} }, 0);
     bindInteractiveIdleReset(root, currentLayout);
     bindEsignAvailability(root, currentLayout);
 

@@ -942,13 +942,14 @@ pub enum OpError {
     NotFound(String),
     Invalid(String),
     Conflict(String),
+    Forbidden(String),
     Internal(String),
 }
 
 impl std::fmt::Display for OpError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            OpError::NotFound(m) | OpError::Invalid(m) | OpError::Conflict(m) | OpError::Internal(m) => f.write_str(m),
+            OpError::NotFound(m) | OpError::Invalid(m) | OpError::Conflict(m) | OpError::Forbidden(m) | OpError::Internal(m) => f.write_str(m),
         }
     }
 }
@@ -963,6 +964,7 @@ impl IntoResponse for OpError {
             OpError::NotFound(m) => (StatusCode::NOT_FOUND, m),
             OpError::Invalid(m) => (StatusCode::BAD_REQUEST, m),
             OpError::Conflict(m) => (StatusCode::CONFLICT, m),
+            OpError::Forbidden(m) => (StatusCode::FORBIDDEN, m),
             OpError::Internal(m) => {
                 log::error!("interactive data: {m}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
@@ -1825,10 +1827,22 @@ pub(crate) async fn submit_record(repo: &ClientRepository, p: SubmitPayload, ver
     if uses_builtin_esign(capture) {
         return Err(bad(StatusCode::CONFLICT, BUILTIN_ESIGN_REMOVED));
     }
-    if capture.get("destinations").map(Value::is_array).unwrap_or(false) {
-        return crate::destinations::submit(repo, p, verified, client_address, revision, capture).await;
+    let close_for_checkin = p.close_record_id.clone();
+    let values_for_checkin = p.values.clone();
+    let widgets_for_checkin = p.widget_values.clone();
+    let outcome = if capture.get("destinations").map(Value::is_array).unwrap_or(false) {
+        crate::destinations::submit(repo, p, verified, client_address, revision, capture).await
+    } else {
+        submit_to_capture(repo, p, verified, client_address, revision, capture).await
+    };
+    if let Ok(SubmitOutcome::Saved(_)) = &outcome {
+        if let Some(id) = close_for_checkin.as_deref().filter(|id| valid_record_id(id)) {
+            if let Err(error) = directory::close_checkin_entry(repo, &snapshot, id, &values_for_checkin, &widgets_for_checkin).await {
+                log::warn!("could not close checkout {id}: {error}");
+            }
+        }
     }
-    submit_to_capture(repo, p, verified, client_address, revision, capture).await
+    outcome
 }
 
 /// True when the capture (or one of its destinations) targets the built-in e-sign add-on that
@@ -2240,13 +2254,13 @@ pub(crate) async fn create_table_handler(State(repo): State<ClientRepository>, E
     Ok(Json(json!({"table": table, "fields": fields})))
 }
 
-pub(crate) async fn get_table_handler(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
+pub(crate) async fn get_table_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
     let table = table_or_404(&repo, &id).await?;
     let fields = load_fields(&repo, &id).await?;
     let used = used_by(&repo, &id).await?;
     let count = count_records(&repo).await?.into_iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or(0);
     let unmatched = unmatched(&repo, &id).await?;
-    Ok(Json(json!({"table": table, "fields": fields, "used_by": used, "record_count": count, "unmatched": unmatched, "records_editable": table.kind == directory::KIND_DIRECTORY || RECORDS_EDITABLE})))
+    Ok(Json(json!({"table": table, "fields": fields, "used_by": used, "record_count": count, "unmatched": unmatched, "records_editable": table.kind == directory::KIND_DIRECTORY || RECORDS_EDITABLE, "can_purge": principal.role == "admin"})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2304,6 +2318,17 @@ pub(crate) async fn archive_table_handler(State(repo): State<ClientRepository>, 
         audit_stmt(Some(&principal.username), "table.archive", Some(&id), Some(&table.name), &json!({"used_by": used.len()})),
     ]).await.map_err(|e| tx_err(e, "Table"))?;
     Ok(Json(json!({"archived": true, "used_by": used})))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct PurgeTablePayload {
+    #[serde(default)]
+    confirm_name: String,
+}
+
+pub(crate) async fn purge_table_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(body): Json<PurgeTablePayload>) -> Result<Json<Value>, OpError> {
+    directory::purge_table(&repo, &id, &body.confirm_name, Some(&principal.username), &principal.role).await?;
+    Ok(Json(json!({"deleted": true})))
 }
 
 pub(crate) async fn restore_table_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
@@ -2915,7 +2940,7 @@ pub(crate) async fn restore_draft_handler(State(repo): State<ClientRepository>, 
 }
 
 mod directory;
-pub(crate) use directory::{lookup_from, search_table, table_source_config, TableLookup};
+pub(crate) use directory::{checkin_spec_from_widget, lookup_checkin, lookup_from, search_table, table_source_config, TableLookup};
 
 fn directory_widget_props(f: &FieldSpec) -> Value {
     let mut props = json!({

@@ -8,6 +8,19 @@
   const TYPE_LABELS = { text: 'Text', long_text: 'Long text', integer: 'Whole number', number: 'Number', bool: 'Yes / No', date: 'Date', datetime: 'Date & time', email: 'Email', phone: 'Phone', select: 'Choice', multiselect: 'Multiple choice', directory_person: 'Directory search box' };
   const TYPE_ICONS = { text: 'Aa', long_text: '¶', integer: '#', number: '1.5', bool: '☑', date: '📅', datetime: '🕑', email: '@', phone: '☎', select: '◉', multiselect: '☰', directory_person: '👤' };
   const typeLabel = (t) => TYPE_LABELS[t] || t;
+  function inferImportType(samples) {
+    const vals = samples.map((s) => String(s == null ? '' : s).trim()).filter(Boolean).slice(0, 200);
+    if (!vals.length) return 'text';
+    const email = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (vals.every((v) => email.test(v) && v.length <= 254)) return 'email';
+    if (vals.every((v) => { const d = v.replace(/\D/g, '').length; return d >= 7 && d <= 20 && /^[0-9 +\-().]+$/.test(v); })) return 'phone';
+    if (vals.every((v) => /^-?\d+$/.test(v))) return 'integer';
+    if (vals.every((v) => /^-?\d+(\.\d+)?$/.test(v))) return 'number';
+    if (vals.every((v) => /^(yes|no|true|false|y|n)$/i.test(v))) return 'bool';
+    if (vals.every((v) => /^\d{4}-\d{2}-\d{2}$/.test(v))) return 'date';
+    if (vals.some((v) => v.length > 200 || v.includes('\n'))) return 'long_text';
+    return 'text';
+  }
   function kindBadge(t) {
     const directory = t && t.kind === 'directory';
     return `<span class="dt-badge ${directory ? 'dt-badge-directory' : 'dt-badge-submissions'}">${directory ? 'Directory' : 'Submissions'}</span>`;
@@ -246,6 +259,7 @@
             <button class="btn btn-secondary" id="dt-form-layout" title="Make a ready-to-publish kiosk form layout bound to this table">🧾 Create form layout</button>
             <button class="btn btn-secondary" id="dt-export">⬇ Export CSV</button>
             ${table.archived_at ? '<button class="btn btn-secondary" id="dt-restore-table">Restore table</button>' : '<button class="btn btn-secondary" id="dt-archive">Archive</button>'}
+            ${table.archived_at && this.state.current.can_purge ? '<button class="btn btn-danger" id="dt-purge">Delete permanently</button>' : ''}
           </div>
         </div>
         <div class="dt-tabs">
@@ -274,6 +288,8 @@
       if (archive) archive.onclick = () => this.archiveTable(true);
       const restore = root.querySelector('#dt-restore-table');
       if (restore) restore.onclick = () => this.archiveTable(false);
+      const purge = root.querySelector('#dt-purge');
+      if (purge) purge.onclick = () => this.purgeTable();
       root.querySelectorAll('.dt-tab').forEach((b) => { b.onclick = () => { this.state.tab = b.dataset.tab; this.renderTable(); if (b.dataset.tab === 'history') this.loadHistory(); else this.loadRecords(true); }; });
       const un = root.querySelector('#dt-unmatched');
       if (un) un.onclick = () => this.showUnmatched();
@@ -531,7 +547,7 @@
             <section><h3>Activity</h3>
               <ol class="dt-timeline">${(history.history || []).map((h) => {
                 const d = h.detail || {};
-                const extra = h.action === 'records.import' ? ` — ${d.adds || 0} added, ${d.updates || 0} updated, ${d.removed || 0} removed, ${d.skips || 0} skipped, ${d.errors || 0} errors` : '';
+                const extra = h.action === 'records.import' ? ` — ${d.adds || 0} added, ${d.updates || 0} updated, ${d.unchanged || 0} unchanged, ${d.removed || 0} removed, ${d.skips || 0} skipped, ${d.errors || 0} errors` : '';
                 return `<li>${fmtTime(h.at)} · <strong>${esc(h.actor || 'system')}</strong> · ${esc(h.action)}${h.target ? ` · ${esc(h.target)}` : ''}${esc(extra)}</li>`;
               }).join('') || '<li>No activity yet.</li>'}</ol>
             </section>
@@ -545,6 +561,31 @@
       if (name == null || !name.trim() || name.trim() === t.name) return;
       try { await api('PATCH', `/api/data/tables/${encodeURIComponent(t.id)}`, { name: name.trim() }); this.toast('Table renamed'); this.openTable(t.id); }
       catch (e) { this.toast(e.message, 'err'); }
+    },
+
+    purgeTable() {
+      const t = this.state.current.table;
+      this.modal(`
+        <h3>Delete “${esc(t.name)}” permanently</h3>
+        <p class="dt-sub">This removes the table, its columns, and every row. It cannot be undone. A published layout that still uses this table must be published again without it first.</p>
+        <label class="dt-label">Type the table name to confirm<input id="dt-purge-name" class="dt-input" autocomplete="off"></label>
+        <div class="dt-modal-actions"><button class="btn btn-secondary" data-dt-close>Cancel</button><button class="btn btn-danger" id="dt-purge-go" disabled>Delete permanently</button></div>`,
+      (box, close) => {
+        const input = box.querySelector('#dt-purge-name');
+        const go = box.querySelector('#dt-purge-go');
+        input.oninput = () => { go.disabled = input.value.trim() !== t.name; };
+        input.focus();
+        go.onclick = async () => {
+          go.disabled = true;
+          try {
+            await api('POST', `/api/data/tables/${encodeURIComponent(t.id)}/purge`, { confirm_name: input.value.trim() });
+            this.toast(`Deleted “${t.name}”`);
+            close();
+            this.state.current = null;
+            this.load();
+          } catch (e) { this.toast(e.message, 'err'); go.disabled = input.value.trim() !== t.name; }
+        };
+      });
     },
 
     async archiveTable(archive) {
@@ -671,16 +712,21 @@
       (box) => {
         let csvText = '';
         let headers = [];
+        let csvRows = [];
         const mapBox = box.querySelector('#dt-import-map');
         const previewBox = box.querySelector('#dt-import-preview');
         const previewBtn = box.querySelector('#dt-import-preview-btn');
         const commitBtn = box.querySelector('#dt-import-commit');
         const keyField = fields.find((f) => f.id === table.key_field_id);
-        const fieldOptions = (selected) => ['<option value="">Ignore</option>', '<option value="__create__">Create field</option>'].concat(fields.map((f) => `<option value="${esc(f.key)}" ${selected === f.key ? 'selected' : ''}>${esc(f.label)}</option>`)).join('');
+        const fieldOptions = (selected, inferred) => {
+          const createLabel = inferred ? `Create field (${typeLabel(inferred)})` : 'Create field';
+          return [`<option value="" ${selected === '' ? 'selected' : ''}>Ignore</option>`, `<option value="__create__" ${selected === '__create__' ? 'selected' : ''}>${esc(createLabel)}</option>`].concat(fields.map((f) => `<option value="${esc(f.key)}" ${selected === f.key ? 'selected' : ''}>${esc(f.label)}</option>`)).join('');
+        };
         const guess = (header) => {
           const hit = fields.find((f) => f.label.toLowerCase() === header.trim().toLowerCase() || f.key === header.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, ''));
           return hit ? hit.key : '__create__';
         };
+        const inferredFor = (index) => inferImportType(csvRows.map((row) => row[index]));
         const readMapping = () => {
           const mapping = [];
           let key = keyField ? keyField.key : '';
@@ -689,7 +735,7 @@
             const choice = sel.value;
             if (!choice) return;
             const header = headers[index] || '';
-            if (choice === '__create__') mapping.push({ header, index, create: true, field: header.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').replace(/^([^a-z])/, 'f_$1') || 'field' });
+            if (choice === '__create__') mapping.push({ header, index, create: true, type: sel.dataset.inferred || undefined, field: header.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').replace(/^([^a-z])/, 'f_$1') || 'field' });
             else mapping.push({ header, index, field: choice });
           });
           const keySel = box.querySelector('#dt-import-key');
@@ -703,7 +749,7 @@
           const keyChoices = fields.map((f) => f.key);
           mapBox.innerHTML = `
             <table class="dt-import-map"><thead><tr><th>CSV column</th><th>Field</th></tr></thead><tbody>
-            ${headers.map((h, i) => `<tr><td>${esc(h || '(blank)')}</td><td><select class="dt-input" data-csv-col="${i}">${fieldOptions(guess(h))}</select></td></tr>`).join('')}
+            ${headers.map((h, i) => { const selected = guess(h); const inferred = selected === '__create__' ? inferredFor(i) : ''; return `<tr><td>${esc(h || '(blank)')}</td><td><select class="dt-input" data-csv-col="${i}" data-inferred="${esc(inferred)}">${fieldOptions(selected, inferred)}</select></td></tr>`; }).join('')}
             </tbody></table>
             <label class="dt-label">Key column<select id="dt-import-key" class="dt-input" ${keyField ? 'disabled' : ''}>${(keyField ? [keyField.key] : keyChoices).map((k) => `<option value="${esc(k)}" ${keyField && keyField.key === k ? 'selected' : ''}>${esc((fields.find((f) => f.key === k) || {}).label || k)}</option>`).join('')}${keyField ? '' : '<option value="">A new field from the file — set it after you map columns</option>'}</select></label>
             <p class="dt-sub">The key has to be one of the mapped fields. Create the column above, then pick it here if this directory does not have a key yet.</p>`;
@@ -731,6 +777,7 @@
             csvText = String(reader.result || '');
             const rows = parseCsv(csvText);
             headers = (rows[0] || []).map((h) => String(h).trim());
+            csvRows = rows.slice(1);
             renderMap();
           };
           reader.readAsText(file);
@@ -749,10 +796,10 @@
             const res = await api('POST', `/api/data/tables/${encodeURIComponent(table.id)}/import/preview`, body);
             const line = (rows, empty) => (rows && rows.length) ? rows.map((r) => `<li>Row ${esc(r.row)}: ${esc(r.message || r.key || '')}</li>`).join('') : `<li>${empty}</li>`;
             previewBox.innerHTML = `
-              <div class="dt-note"><strong>${res.adds || 0}</strong> to add, <strong>${res.updates || 0}</strong> to update, <strong>${res.skips || 0}</strong> skipped, <strong>${res.errors || 0}</strong> with errors${res.mode === 'replace' ? `, <strong>${res.removed || 0}</strong> existing rows will be removed` : ''}.</div>
+              <div class="dt-note"><strong>${res.adds || 0}</strong> to add, <strong>${res.updates || 0}</strong> to update, <strong>${res.unchanged || 0}</strong> unchanged, <strong>${res.skips || 0}</strong> skipped, <strong>${res.errors || 0}</strong> with errors${res.mode === 'replace' ? `, <strong>${res.removed || 0}</strong> existing rows will be removed` : ''}.</div>
               ${(res.new_fields || []).length ? `<p class="dt-sub">New fields: ${res.new_fields.map((f) => esc(f.label + ' (' + typeLabel(f.type) + ')')).join(', ')}</p>` : ''}
               <div class="dt-history"><section><h3>Skipped</h3><ul>${line(res.skip_rows, 'None')}</ul></section><section><h3>Errors</h3><ul>${line(res.error_rows, 'None')}</ul></section></div>`;
-            commitBtn.disabled = !(res.adds || res.updates);
+            commitBtn.disabled = !(res.adds || res.updates || res.unchanged);
             this._importBody = body;
           } catch (e) { previewBox.innerHTML = `<div class="dt-error">${esc(e.message)}</div>`; commitBtn.disabled = true; }
           finally { previewBtn.disabled = false; }
@@ -762,7 +809,7 @@
           commitBtn.disabled = true;
           try {
             const res = await api('POST', `/api/data/tables/${encodeURIComponent(table.id)}/import`, this._importBody);
-            this.toast(`Imported ${res.adds || 0} added, ${res.updates || 0} updated`);
+            this.toast(`Imported ${res.adds || 0} added, ${res.updates || 0} updated, ${res.unchanged || 0} unchanged`);
             box.closest('.dt-modal-overlay').remove();
             this.openTable(table.id);
           } catch (e) { this.toast(e.message, 'err'); commitBtn.disabled = false; }

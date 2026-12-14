@@ -791,13 +791,21 @@ async fn directory_tables_import_upsert_replace_and_reject_bad_rows() {
     assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 3);
 
     let csv3 = "badge,name,email,title\n9,Grace Hopper,grace@example.com,Admiral\n";
-    let replaced = directory::commit_import(&repo, &table.id, &import_payload(csv3, "replace", mapping), Some("ada")).await.unwrap();
+    let replaced = directory::commit_import(&repo, &table.id, &import_payload(csv3, "replace", mapping.clone()), Some("ada")).await.unwrap();
     assert_eq!(replaced["adds"], json!(1));
     assert_eq!(replaced["removed"], json!(3));
     assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 1);
     assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NOT NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 3);
     let actions: Vec<String> = q(&repo, "SELECT action FROM data_audit WHERE table_id = ?1 AND action = 'records.import'", &[DVal::t(&table.id)]).await.unwrap().iter().map(|r| r[0].s()).collect();
     assert_eq!(actions.len(), 3);
+    let before = q(&repo, "SELECT received_at FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].s();
+    let same = directory::commit_import(&repo, &table.id, &import_payload(csv3, "upsert", mapping), Some("ada")).await.unwrap();
+    assert_eq!(same["adds"], json!(0));
+    assert_eq!(same["updates"], json!(0));
+    assert_eq!(same["unchanged"], json!(1));
+    assert_eq!(q(&repo, "SELECT received_at FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].s(), before);
+    let actions_after: Vec<String> = q(&repo, "SELECT action FROM data_audit WHERE table_id = ?1 AND action = 'records.import'", &[DVal::t(&table.id)]).await.unwrap().iter().map(|r| r[0].s()).collect();
+    assert_eq!(actions_after.len(), 3, "an unchanged re-import does not write history");
 }
 
 #[tokio::test]
@@ -927,4 +935,104 @@ async fn directory_search_is_a_contains_match_and_hides_personal_columns() {
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0]["name"], json!("Pat Today"));
     assert_eq!(hits[0]["source"], json!("signins"));
+}
+
+#[tokio::test]
+async fn archived_tables_can_be_purged_unless_a_published_layout_uses_them() {
+    let repo = temp_repo().await;
+    let (table, _) = make_directory(&repo).await;
+    let err = directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "admin").await.unwrap_err();
+    assert!(matches!(err, OpError::Conflict(_)), "live tables stay archived-only");
+    x(&repo, "UPDATE data_tables SET archived_at = ?1 WHERE id = ?2", &[DVal::t("2026-12-14T00:00:00Z"), DVal::t(&table.id)]).await.unwrap();
+    let wrong = directory::purge_table(&repo, &table.id, "something else", Some("ada"), "admin").await.unwrap_err();
+    assert!(matches!(wrong, OpError::Invalid(_)));
+    let denied = directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "layout-manager").await.unwrap_err();
+    assert!(matches!(denied, OpError::Forbidden(_)));
+    let layout_id = uuid::Uuid::new_v4().to_string();
+    let layout: crate::models::Layout = serde_json::from_value(json!({
+        "id": layout_id, "name": "Laptop check-in", "widgets": [{"id": "look", "widget_type": "checkin-lookup", "x": 1.0, "y": 1.0, "w": 40.0, "h": 20.0, "z": 1, "props": {"open_table_id": table.id}}],
+        "interactive": true, "canvas_orientation": "landscape", "page_type": "single", "timing_mode": "global", "duration": 15, "shuffle": false, "items": [],
+        "created_at": "2026-12-14T00:00:00Z", "updated_at": "2026-12-14T00:00:00Z"
+    })).unwrap();
+    repo.save_layout(&layout).await.unwrap();
+    repo.publish_layout_revision(&layout, Some("ada")).await.unwrap();
+    let blocked = directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "admin").await.unwrap_err();
+    assert!(matches!(blocked, OpError::Conflict(_)));
+    x(&repo, "DELETE FROM layout_revisions WHERE layout_id = ?1", &[DVal::t(&layout_id)]).await.unwrap();
+    directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "admin").await.unwrap();
+    assert!(load_table(&repo, &table.id).await.unwrap().is_none());
+    let audit = repo.list_audit_events(20).await.unwrap();
+    assert!(audit.iter().any(|event| event.event_type == "table.purge" && event.target.as_deref() == Some(table.name.as_str())));
+}
+
+#[tokio::test]
+async fn a_scan_shows_the_open_checkout_and_check_in_closes_it() {
+    let repo = temp_repo().await;
+    let (devices, _) = make_directory(&repo).await;
+    let mut device = Map::new();
+    device.insert("badge".into(), json!("LT14"));
+    device.insert("name".into(), json!("ThinkPad T14"));
+    device.insert("department".into(), json!("Lobby"));
+    device.insert("email".into(), json!("desk@example.com"));
+    directory::save_directory_record(&repo, &devices.id, None, device, false, Some("ada")).await.unwrap();
+    let (checkout, _) = create_table(
+        &repo,
+        NewTable {
+            name: "Laptop check-out",
+            description: None,
+            fields: vec![
+                FieldInput { label: Some("Device".into()), field_type: Some("text".into()), ..Default::default() },
+                FieldInput { label: Some("Person".into()), field_type: Some("text".into()), ..Default::default() },
+            ],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "submissions",
+            key_field: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let open_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let closed_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    let now = chrono::Utc::now().to_rfc3339();
+    x(&repo, "INSERT INTO data_records (id, table_id, schema_version, values_json, collected_at, received_at, source, verified) VALUES (?1, ?2, 1, ?3, ?4, ?4, 'player', 1)", &[DVal::t(open_id), DVal::t(&checkout.id), DVal::t(json!({"device": "LT14", "person": "Ada Lovelace"}).to_string()), DVal::t(&now)]).await.unwrap();
+    x(&repo, "INSERT INTO data_records (id, table_id, schema_version, values_json, collected_at, received_at, source, verified, closed_at) VALUES (?1, ?2, 1, ?3, ?4, ?4, 'player', 1, ?4)", &[DVal::t(closed_id), DVal::t(&checkout.id), DVal::t(json!({"device": "OLD", "person": "Grace"}).to_string()), DVal::t(&now)]).await.unwrap();
+    let spec = directory::CheckinSpec {
+        scan_widget_id: "scan".into(),
+        open_table_id: checkout.id.clone(),
+        device_key: "device".into(),
+        name_key: "person".into(),
+        directory_table_id: devices.id.clone(),
+        device_name_key: "name".into(),
+        show_keys: vec!["department".into()],
+    };
+    let hit = directory::lookup_checkin(&repo, &spec, "lt14").await.unwrap();
+    assert_eq!(hit["status"], json!("checked_out"));
+    assert_eq!(hit["name"], json!("Ada Lovelace"));
+    assert_eq!(hit["device"], json!("ThinkPad T14"));
+    assert_eq!(hit["record_id"], json!(open_id));
+    assert_eq!(hit["columns"]["department"], json!("Lobby"));
+    assert!(hit["columns"].get("email").is_none(), "columns that were not chosen stay hidden");
+    let snapshot = json!({
+        "widgets": [{
+            "id": "look",
+            "widget_type": "checkin-lookup",
+            "props": {"scan_widget_id": "scan", "open_table_id": checkout.id, "device_key": "device", "name_key": "person", "directory_table_id": devices.id, "device_name_key": "name", "show_keys": ["department"]}
+        }],
+        "data_capture": {"fields": [{"id": "f-scan", "key": "asset"}]}
+    });
+    let mut widgets = Map::new();
+    widgets.insert("scan".into(), json!("LT14"));
+    assert!(directory::close_checkin_entry(&repo, &snapshot, open_id, &Map::new(), &widgets).await.unwrap());
+    let after = directory::lookup_checkin(&repo, &spec, "LT14").await.unwrap();
+    assert_eq!(after["status"], json!("not_checked_out"));
+    assert_eq!(after["device"], json!("ThinkPad T14"));
+    assert!(after.get("record_id").is_none());
+    assert_eq!(directory::lookup_checkin(&repo, &spec, "missing").await.unwrap()["status"], json!("unknown"));
+    let known_closed = directory::CheckinSpec { directory_table_id: String::new(), device_name_key: String::new(), ..spec };
+    assert_eq!(directory::lookup_checkin(&repo, &known_closed, "OLD").await.unwrap()["status"], json!("not_checked_out"));
 }

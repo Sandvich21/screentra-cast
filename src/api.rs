@@ -1051,6 +1051,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
                 .delete(crate::interactive_data::archive_table_handler),
         )
         .route("/api/data/tables/{id}/restore", post(crate::interactive_data::restore_table_handler))
+        .route("/api/data/tables/{id}/purge", post(crate::interactive_data::purge_table_handler))
         .route("/api/data/tables/{id}/fields", post(crate::interactive_data::add_field_handler))
         .route("/api/data/tables/{id}/fields/{field}", axum::routing::patch(crate::interactive_data::patch_field_handler))
         .route("/api/data/tables/{id}/fields/{field}/hide", post(crate::interactive_data::hide_field_handler))

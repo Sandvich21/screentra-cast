@@ -5,7 +5,7 @@
 //! personal column out of the response.
 
 use super::{
-    audit_stmt, build_field, commit_schema, is_blank, load_fields, load_table, now, q, st, st_expect, tx, tx_err,
+    audit_stmt, build_field, commit_schema, is_blank, load_fields, load_table, now, q, st, st_expect, tx, tx_err, x,
     unique_hash, unique_key, valid_key, DVal, FieldInput, FieldSpec, OpError, TableRow, TxError, RECORD_COLUMNS,
 };
 use crate::api::ClientRepository;
@@ -341,6 +341,7 @@ struct ImportPlan {
     key: String,
     adds: Vec<PlannedRow>,
     updates: Vec<PlannedRow>,
+    unchanged: Vec<(usize, String)>,
     skips: Vec<(usize, String)>,
     errors: Vec<(usize, String)>,
     new_fields: Vec<FieldSpec>,
@@ -551,6 +552,7 @@ fn plan_rows(header_width: usize, rows: &[Vec<String>], bound: &[(usize, String)
     let mut seen_unique: HashMap<String, HashSet<String>> = HashMap::new();
     let mut adds = Vec::new();
     let mut updates = Vec::new();
+    let mut unchanged = Vec::new();
     let mut skips = Vec::new();
     let mut errors = Vec::new();
     for (offset, cells) in rows.iter().enumerate() {
@@ -618,7 +620,12 @@ fn plan_rows(header_width: usize, rows: &[Vec<String>], bound: &[(usize, String)
                 if mode == "replace" {
                     adds.push(PlannedRow { row: row_no, record_id: None, key_display, values: clean });
                 } else if let Some(id) = by_key.get(&token) {
-                    updates.push(PlannedRow { row: row_no, record_id: Some(id.clone()), key_display, values: clean });
+                    let same = existing.iter().find(|row| row.id == *id).is_some_and(|row| values_same(&row.values, &clean, fields));
+                    if same {
+                        unchanged.push((row_no, key_display));
+                    } else {
+                        updates.push(PlannedRow { row: row_no, record_id: Some(id.clone()), key_display, values: clean });
+                    }
                 } else {
                     adds.push(PlannedRow { row: row_no, record_id: None, key_display, values: clean });
                 }
@@ -630,6 +637,7 @@ fn plan_rows(header_width: usize, rows: &[Vec<String>], bound: &[(usize, String)
         key: key.to_string(),
         adds,
         updates,
+        unchanged,
         skips,
         errors,
         new_fields: Vec::new(),
@@ -658,6 +666,7 @@ fn plan_json(plan: &ImportPlan, fields: &[FieldSpec], mask: bool, committed: boo
         "key": plan.key,
         "adds": plan.adds.len(),
         "updates": plan.updates.len(),
+        "unchanged": plan.unchanged.len(),
         "skips": plan.skips.len(),
         "errors": plan.errors.len(),
         "removed": plan.removed,
@@ -802,7 +811,7 @@ async fn write_plan(repo: &ClientRepository, table: &TableRow, version: i64, fie
         "records.import",
         Some(&table.id),
         Some(&table.name),
-        &json!({"mode": plan.mode, "adds": plan.adds.len(), "updates": plan.updates.len(), "skips": plan.skips.len(), "errors": plan.errors.len(), "removed": plan.removed, "key": plan.key}),
+        &json!({"mode": plan.mode, "adds": plan.adds.len(), "updates": plan.updates.len(), "unchanged": plan.unchanged.len(), "skips": plan.skips.len(), "errors": plan.errors.len(), "removed": plan.removed, "key": plan.key}),
     ));
     tx(repo, &statements).await.map_err(|e| match e {
         TxError::Other(m) if m.contains("duplicate key") || m.contains("unique") => {
@@ -818,17 +827,41 @@ pub async fn preview_import(repo: &ClientRepository, table_id: &str, payload: &I
     Ok(plan_json(&plan, &plan.schema_fields, mask, false))
 }
 
+fn values_same(existing: &Map<String, Value>, clean: &Map<String, Value>, fields: &[FieldSpec]) -> bool {
+    fields.iter().filter(|f| f.visible()).all(|f| {
+        let left = existing.get(&f.key).filter(|v| !is_blank(v));
+        let right = clean.get(&f.key).filter(|v| !is_blank(v));
+        left == right
+    })
+}
+
+fn import_changes_schema(table: &TableRow, old: &[FieldSpec], plan: &ImportPlan) -> bool {
+    if !super::diff_fields(old, &plan.schema_fields).is_empty() {
+        return true;
+    }
+    let key_id = plan.schema_fields.iter().find(|f| f.key == plan.key).map(|f| f.id.as_str());
+    table.key_field_id.as_deref() != key_id
+}
+
 pub async fn commit_import(repo: &ClientRepository, table_id: &str, payload: &ImportPayload, actor: Option<&str>) -> Result<Value, OpError> {
     let (table, old, existing, plan) = prepare(repo, table_id, payload).await?;
-    if plan.adds.is_empty() && plan.updates.is_empty() {
-        return Err(OpError::Invalid(format!(
-            "Nothing to import. {} row(s) have errors and {} were skipped.",
-            plan.errors.len(),
-            plan.skips.len()
-        )));
+    let structural = import_changes_schema(&table, &old, &plan);
+    let writes_rows = !plan.adds.is_empty() || !plan.updates.is_empty() || (plan.mode == "replace" && plan.removed > 0 && !plan.adds.is_empty());
+    if !writes_rows && !structural {
+        if plan.unchanged.is_empty() {
+            return Err(OpError::Invalid(format!(
+                "Nothing to import. {} row(s) have errors and {} were skipped.",
+                plan.errors.len(),
+                plan.skips.len()
+            )));
+        }
+        // Identical rows are not rewritten and do not land in history.
+        return Ok(plan_json(&plan, &plan.schema_fields, false, true));
     }
     let version = apply_schema(repo, &table, &old, &plan, &existing, actor).await?;
-    write_plan(repo, &table, version, &plan.schema_fields, &plan, actor).await?;
+    if writes_rows || plan.mode == "replace" {
+        write_plan(repo, &table, version, &plan.schema_fields, &plan, actor).await?;
+    }
     Ok(plan_json(&plan, &plan.schema_fields, false, true))
 }
 
@@ -976,4 +1009,250 @@ pub async fn save_directory_record(
     let rows = q(repo, &format!("SELECT {RECORD_COLUMNS} FROM data_records WHERE id = ?1"), &[DVal::t(&id)]).await?;
     let record = rows.into_iter().next().ok_or_else(|| OpError::Internal("record vanished".into()))?;
     Ok(super::record_from_row(&record))
+}
+
+fn snapshot_references_table(snapshot: &str, stamped: Option<&str>, table_id: &str) -> bool {
+    if stamped == Some(table_id) {
+        return true;
+    }
+    let Ok(value) = serde_json::from_str::<Value>(snapshot) else {
+        return false;
+    };
+    if value.get("data_capture").and_then(|c| c.get("table_id")).and_then(Value::as_str) == Some(table_id) {
+        return true;
+    }
+    if value.get("data_capture").and_then(|c| c.get("destinations")).and_then(Value::as_array).is_some_and(|list| {
+        list.iter().any(|d| d.get("table_id").and_then(Value::as_str) == Some(table_id))
+    }) {
+        return true;
+    }
+    value.get("widgets").and_then(Value::as_array).is_some_and(|widgets| {
+        widgets.iter().any(|w| {
+            let props = w.get("props");
+            ["lookup_table_id", "open_table_id", "directory_table_id"].iter().any(|key| {
+                props.and_then(|p| p.get(*key)).and_then(Value::as_str) == Some(table_id)
+            })
+        })
+    })
+}
+
+pub async fn published_table_users(repo: &ClientRepository, table_id: &str) -> Result<Vec<String>, OpError> {
+    let rows = q(
+        repo,
+        "SELECT l.name, r.snapshot, r.data_table_id FROM layouts l JOIN layout_revisions r ON r.layout_id = l.id AND r.revision = (SELECT MAX(revision) FROM layout_revisions WHERE layout_id = l.id)",
+        &[],
+    )
+    .await?;
+    let mut names = Vec::new();
+    for row in rows {
+        if snapshot_references_table(&row[1].s(), row[2].text().as_deref(), table_id) {
+            let name = row[0].text().filter(|s| !s.is_empty()).unwrap_or_else(|| "Untitled layout".into());
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    Ok(names)
+}
+
+/// Permanently remove an archived table. The caller must be an administrator
+/// and must type the table name. A published layout that still points at the
+/// table blocks the delete.
+pub async fn purge_table(repo: &ClientRepository, id: &str, confirm_name: &str, actor: Option<&str>, role: &str) -> Result<(), OpError> {
+    if role != "admin" {
+        return Err(OpError::Forbidden("Only an administrator can delete a table permanently".into()));
+    }
+    let table = load_table(repo, id).await?.ok_or_else(|| OpError::NotFound("Table not found".into()))?;
+    if table.archived_at.is_none() {
+        return Err(OpError::Conflict("Archive this table before deleting it permanently".into()));
+    }
+    if confirm_name.trim() != table.name {
+        return Err(OpError::Invalid("Type the table's name exactly to delete it".into()));
+    }
+    let users = published_table_users(repo, id).await?;
+    if !users.is_empty() {
+        return Err(OpError::Conflict(format!(
+            "A published layout still uses this table: {}. Publish that layout without it before deleting.",
+            users.join(", ")
+        )));
+    }
+    let detail = json!({"name": table.name, "kind": table.kind});
+    tx(repo, &[
+        audit_stmt(actor, "table.purge", Some(id), Some(&table.name), &detail),
+        st("DELETE FROM data_unique_keys WHERE table_id = ?1", vec![DVal::t(id)]),
+        st("DELETE FROM data_records WHERE table_id = ?1", vec![DVal::t(id)]),
+        st("DELETE FROM layout_field_bindings WHERE table_id = ?1", vec![DVal::t(id)]),
+        st_expect("DELETE FROM data_tables WHERE id = ?1", vec![DVal::t(id)]),
+    ])
+    .await
+    .map_err(|e| tx_err(e, "Table"))?;
+    if let Err(error) = repo.record_audit_event(actor, Some(role), "table.purge", Some(&table.name), "success", Some(&detail.to_string()), &now()).await {
+        log::warn!("table purge audit event: {error}");
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct CheckinSpec {
+    pub scan_widget_id: String,
+    pub open_table_id: String,
+    pub device_key: String,
+    pub name_key: String,
+    pub directory_table_id: String,
+    pub device_name_key: String,
+    pub show_keys: Vec<String>,
+}
+
+fn prop_str(props: &Value, key: &str) -> String {
+    props.get(key).and_then(Value::as_str).unwrap_or("").trim().to_string()
+}
+
+pub fn checkin_spec_from_widget(widget: &Value) -> Option<CheckinSpec> {
+    let props = widget.get("props")?;
+    let open_table_id = prop_str(props, "open_table_id");
+    let device_key = prop_str(props, "device_key");
+    if open_table_id.is_empty() || !valid_key(&device_key) {
+        return None;
+    }
+    Some(CheckinSpec {
+        scan_widget_id: prop_str(props, "scan_widget_id"),
+        open_table_id,
+        device_key,
+        name_key: prop_str(props, "name_key"),
+        directory_table_id: prop_str(props, "directory_table_id"),
+        device_name_key: prop_str(props, "device_name_key"),
+        show_keys: string_list(props, "show_keys", 12),
+    })
+}
+
+fn device_match_sql(open_only: bool) -> String {
+    let expr = jsonb_text(2);
+    let mut sql = format!(
+        "SELECT id, collected_at, values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL AND lower(coalesce({expr}, '')) = lower(?3)"
+    );
+    if open_only {
+        sql.push_str(" AND closed_at IS NULL");
+    }
+    sql.push_str(" ORDER BY collected_at DESC LIMIT 1");
+    sql
+}
+
+async fn device_row(repo: &ClientRepository, table_id: &str, device_key: &str, code: &str, open_only: bool) -> Result<Option<(String, String, Map<String, Value>)>, String> {
+    if table_id.is_empty() || !valid_key(device_key) || code.is_empty() {
+        return Ok(None);
+    }
+    let rows = q(repo, &device_match_sql(open_only), &[DVal::t(table_id), DVal::t(device_key), DVal::t(code)]).await?;
+    let Some(row) = rows.into_iter().next() else { return Ok(None) };
+    let values = row[2].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+    Ok(Some((row[0].s(), row[1].s(), values)))
+}
+
+async fn directory_device(repo: &ClientRepository, table_id: &str, code: &str) -> Result<Option<Map<String, Value>>, String> {
+    if table_id.is_empty() {
+        return Ok(None);
+    }
+    let Some(table) = load_table(repo, table_id).await? else { return Ok(None) };
+    if !is_directory(&table) || table.archived_at.is_some() {
+        return Ok(None);
+    }
+    let fields = load_fields(repo, table_id).await?;
+    let key = table.key_field_id.as_deref().and_then(|id| fields.iter().find(|f| f.id == id)).map(|f| f.key.clone())
+        .or_else(|| fields.iter().find(|f| f.unique && f.visible()).map(|f| f.key.clone()));
+    let Some(key) = key else { return Ok(None) };
+    Ok(device_row(repo, table_id, &key, code, false).await?.map(|(_, _, values)| values))
+}
+
+fn display_columns(show: &[String], sources: &[&Map<String, Value>]) -> Map<String, Value> {
+    let mut out = Map::new();
+    for key in show {
+        for source in sources {
+            if let Some(text) = source.get(key).and_then(plain) {
+                out.insert(key.clone(), json!(text));
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub async fn lookup_checkin(repo: &ClientRepository, spec: &CheckinSpec, code: &str) -> Result<Value, String> {
+    let code = code.trim();
+    if code.is_empty() || code.chars().count() > 80 || code.chars().any(char::is_control) {
+        return Ok(json!({"status": "unknown"}));
+    }
+    let directory = directory_device(repo, &spec.directory_table_id, code).await?;
+    if let Some((id, since, values)) = device_row(repo, &spec.open_table_id, &spec.device_key, code, true).await? {
+        let name = if spec.name_key.is_empty() { None } else { values.get(&spec.name_key).and_then(plain) };
+        let device = directory.as_ref().and_then(|row| {
+            let key = if spec.device_name_key.is_empty() { None } else { Some(spec.device_name_key.as_str()) };
+            key.and_then(|k| row.get(k).and_then(plain))
+        }).or_else(|| values.get(&spec.device_name_key).and_then(plain));
+        let sources: Vec<&Map<String, Value>> = directory.iter().chain(std::iter::once(&values)).collect();
+        return Ok(json!({
+            "status": "checked_out",
+            "name": name.unwrap_or_default(),
+            "since": since,
+            "device": device.unwrap_or_default(),
+            "record_id": id,
+            "columns": display_columns(&spec.show_keys, &sources),
+        }));
+    }
+    let known_checkout = device_row(repo, &spec.open_table_id, &spec.device_key, code, false).await?.is_some();
+    if directory.is_some() || known_checkout {
+        let device = directory.as_ref().and_then(|row| {
+            if spec.device_name_key.is_empty() { None } else { row.get(&spec.device_name_key).and_then(plain) }
+        }).unwrap_or_default();
+        let sources: Vec<&Map<String, Value>> = directory.iter().collect();
+        return Ok(json!({
+            "status": "not_checked_out",
+            "device": device,
+            "columns": display_columns(&spec.show_keys, &sources),
+        }));
+    }
+    Ok(json!({"status": "unknown"}))
+}
+
+fn scanned_code(snapshot: &Value, spec: &CheckinSpec, values: &Map<String, Value>, widget_values: &Map<String, Value>) -> Option<String> {
+    if let Some(text) = widget_values.get(&spec.scan_widget_id).and_then(plain) {
+        return Some(text);
+    }
+    let widgets = snapshot.get("widgets")?.as_array()?;
+    let scan = widgets.iter().find(|w| w.get("id").and_then(Value::as_str) == Some(spec.scan_widget_id.as_str()))?;
+    let field_id = scan.get("props")?.get("data_field_id")?.as_str()?;
+    let fields = snapshot.get("data_capture")?.get("fields")?.as_array()?;
+    let key = fields.iter().find(|f| f.get("id").and_then(Value::as_str) == Some(field_id))?.get("key")?.as_str()?;
+    values.get(key).and_then(plain)
+}
+
+/// Close the open checkout a check-in scan matched. The record must belong to
+/// the published widget's checkout table and its device field must equal the scan.
+pub async fn close_checkin_entry(
+    repo: &ClientRepository,
+    snapshot: &Value,
+    record_id: &str,
+    values: &Map<String, Value>,
+    widget_values: &Map<String, Value>,
+) -> Result<bool, String> {
+    let Some(widgets) = snapshot.get("widgets").and_then(Value::as_array) else { return Ok(false) };
+    for widget in widgets {
+        let kind = widget.get("widget_type").or_else(|| widget.get("type")).and_then(Value::as_str);
+        if kind != Some("checkin-lookup") {
+            continue;
+        }
+        let Some(spec) = checkin_spec_from_widget(widget) else { continue };
+        let Some(scanned) = scanned_code(snapshot, &spec, values, widget_values) else { continue };
+        let rows = q(repo, "SELECT values_json, closed_at, deleted_at, table_id FROM data_records WHERE id = ?1", &[DVal::t(record_id)]).await?;
+        let Some(row) = rows.first() else { continue };
+        if row[3].s() != spec.open_table_id || row[1].text().is_some() || row[2].text().is_some() {
+            continue;
+        }
+        let stored: Map<String, Value> = row[0].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+        let device = stored.get(&spec.device_key).and_then(plain).unwrap_or_default();
+        if !device.eq_ignore_ascii_case(scanned.trim()) {
+            continue;
+        }
+        x(repo, "UPDATE data_records SET closed_at = ?1 WHERE id = ?2 AND table_id = ?3 AND closed_at IS NULL AND deleted_at IS NULL", &[DVal::t(now()), DVal::t(record_id), DVal::t(&spec.open_table_id)]).await?;
+        return Ok(true);
+    }
+    Ok(false)
 }
