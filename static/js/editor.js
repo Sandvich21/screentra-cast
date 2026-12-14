@@ -54,6 +54,8 @@ const Editor = {
   resizeState: null,
   rotationState: null,
   keyboardPreview: 'closed',
+  previewResolution: '1080p',
+  _lookPreview: '',
 
   // Simple widget types: use hardcoded defaults from makeLayoutWidget().
   // Widget Templates (presets) are not allowed for these — the API rejects
@@ -1121,6 +1123,113 @@ const Editor = {
     this.renderLayoutCanvas();
   },
 
+  _previewViewport() {
+    const list = (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.RESOLUTIONS) || [{ id: '1080p', label: '1080p', width: 1920, height: 1080 }];
+    return list.find(r => r.id === this.previewResolution) || list[0];
+  },
+
+  _previewLayout() {
+    const layout = this.currentLayout;
+    if (!layout) return null;
+    if (this._lookPreview === 'before') return Object.assign({}, layout, { interactive_theme: null });
+    const modern = layout.interactive_theme && Number(layout.interactive_theme.version) >= 1;
+    if (this._lookPreview === 'after' && !modern && typeof RipleyInteractive !== 'undefined') {
+      return Object.assign({}, layout, { interactive_theme: RipleyInteractive.defaultTheme('dark') });
+    }
+    return layout;
+  },
+
+  _modernizeLook() {
+    const layout = this.currentLayout;
+    if (!layout || typeof RipleyInteractive === 'undefined') return;
+    this._recordHistory();
+    layout.interactive_theme = RipleyInteractive.defaultTheme('dark');
+    this._lookPreview = '';
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
+  },
+
+  _revertLook() {
+    const layout = this.currentLayout;
+    if (!layout) return;
+    this._recordHistory();
+    layout.interactive_theme = null;
+    this._lookPreview = '';
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
+  },
+
+  _writeTheme(patch, options = {}) {
+    const layout = this.currentLayout;
+    if (!layout || typeof RipleyInteractive === 'undefined') return;
+    const current = RipleyInteractive.normalizeTheme({ interactive_theme: Object.assign({ version: 1, preset: 'dark' }, layout.interactive_theme || {}) });
+    layout.interactive_theme = Object.assign({}, current, patch, { version: 1 });
+    this._lookPreview = '';
+    this.saveCurrent();
+    this.renderCanvas();
+    if (options.rerenderProps !== false) this.renderProps();
+  },
+
+  _fitTextControl(p) {
+    if (typeof RipleyInteractive === 'undefined' || !RipleyInteractive.isModern(this._previewLayout())) return '';
+    const fit = p.fit === 'none' ? 'none' : 'shrink';
+    return `<div class="prop-group"><label>Fit text</label><select data-prop="fit" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="shrink" ${fit === 'shrink' ? 'selected' : ''}>Shrink to fit</option><option value="none" ${fit === 'none' ? 'selected' : ''}>Fixed size</option></select></div>`;
+  },
+
+  _interactiveThemeSection(layout) {
+    if (!layout || !layout.interactive || typeof RipleyInteractive === 'undefined') return '';
+    const preview = this._previewViewport();
+    const resolutions = RipleyInteractive.RESOLUTIONS.map(r => `<option value="${r.id}" ${r.id === preview.id ? 'selected' : ''}>${this.esc(r.label)} (${r.width}×${r.height})</option>`).join('');
+    const storedModern = RipleyInteractive.isModern(layout);
+    const shown = RipleyInteractive.isModern(this._previewLayout());
+    const theme = shown ? RipleyInteractive.normalizeTheme(this._previewLayout()) : null;
+    const field = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    const ratio = theme ? RipleyInteractive.contrastRatio(theme.surface, theme.surface_text) : 0;
+    const warn = theme && ratio < 4.5 ? `<small style="display:block;color:#facc15;margin-top:.35rem;">Surface text contrast is ${ratio.toFixed(1)}:1. Aim for 4.5:1.</small><button type="button" data-theme-fix class="btn btn-secondary" style="margin-top:.4rem;">Fix automatically</button>` : '';
+    const pickers = storedModern && theme ? `
+      <div class="prop-group"><label>Preset</label>
+        <select data-theme="preset" class="select" style="${field}">
+          <option value="dark" ${theme.preset === 'dark' ? 'selected' : ''}>Dark</option>
+          <option value="light" ${theme.preset === 'light' ? 'selected' : ''}>Light</option>
+          <option value="brand" ${theme.preset === 'brand' ? 'selected' : ''}>Brand</option>
+        </select>
+      </div>
+      <div class="prop-row" style="display:flex;gap:8px;flex-wrap:wrap;">
+        ${[['accent', 'Accent'], ['surface', 'Surface'], ['surface_text', 'Text'], ['border', 'Border'], ['danger', 'Danger']].map(([key, label]) => `<div class="prop-group" style="flex:1;min-width:90px;"><label>${label}</label><input type="color" data-theme="${key}" value="${this.esc(theme[key])}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>`).join('')}
+      </div>
+      <div class="prop-group"><label>Label background</label>
+        <select data-theme="label_scrim" class="select" style="${field}">
+          <option value="none" ${theme.label_scrim === 'none' ? 'selected' : ''}>None</option>
+          <option value="subtle" ${theme.label_scrim === 'subtle' ? 'selected' : ''}>Subtle</option>
+          <option value="solid" ${theme.label_scrim === 'solid' ? 'selected' : ''}>Solid</option>
+        </select>
+      </div>
+      <div class="prop-group"><label>Font scale <span data-theme-scale-readout>${theme.font_scale.toFixed(2)}</span></label><input type="range" min="0.8" max="1.6" step="0.05" data-theme="font_scale" value="${theme.font_scale}" style="width:100%;"></div>
+      ${warn}
+      <button type="button" data-look-revert class="btn btn-secondary" style="margin-top:.5rem;">Use classic look</button>
+    ` : `
+      <p style="color:#888;margin:.2rem 0 .6rem;">This layout keeps the classic widget look until you modernize it. Before and After preview the change without saving.</p>
+      <div class="prop-group" style="display:flex;gap:.5rem;">
+        <button type="button" data-look-preview="before" class="btn ${this._lookPreview === 'after' ? 'btn-secondary' : 'btn-primary'}" style="flex:1;">Before</button>
+        <button type="button" data-look-preview="after" class="btn ${this._lookPreview === 'after' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">After</button>
+      </div>
+      <button type="button" data-look-modernize class="btn btn-primary" style="margin-top:.4rem;">Modernize look</button>
+    `;
+    return `
+      <details class="tpl-prop-section" open>
+        <summary><span>Interactive theme</span><small>${storedModern ? 'Modern' : 'Classic'}</small></summary>
+        <div class="tpl-prop-section-body">
+          <div class="prop-group"><label>Preview resolution</label>
+            <select data-preview-resolution class="select" style="${field}">${resolutions}</select>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">1080p, 4K, 2560×1600, and portrait. The canvas matches that screen shape, and widgets use the player’s drawing code.</small>
+          </div>
+          ${pickers}
+        </div>
+      </details>`;
+  },
+
   renderLayoutCanvas() {
     const E = this.el;
     const snapFromSettings = this._tplSnapGrid || { enabled: true, visible: true, size: 10, snap_size: 10 };
@@ -1133,7 +1242,29 @@ const Editor = {
     const orientation = layout.canvas_orientation === 'portrait' ? 'portrait' : 'landscape';
     E.canvas.classList.toggle('orientation-portrait', orientation === 'portrait');
     E.canvas.classList.toggle('orientation-landscape', orientation === 'landscape');
-    E.canvas.style.aspectRatio = orientation === 'portrait' ? '9 / 16' : '16 / 9';
+    const previewFrame = (typeof RipleyInteractive !== 'undefined') ? this._previewViewport() : null;
+    const previewLayout = this._previewLayout();
+    E.canvas.style.aspectRatio = previewFrame ? (previewFrame.width + ' / ' + previewFrame.height) : (orientation === 'portrait' ? '9 / 16' : '16 / 9');
+    E.canvas.style.containerType = 'size';
+    const modernPreview = !!(previewFrame && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(previewLayout));
+    E.canvas.classList.toggle('ix-root', modernPreview);
+    if (previewFrame && typeof RipleyInteractive !== 'undefined') {
+      const applyPreviewScale = () => {
+        const width = E.canvas.clientWidth || previewFrame.width;
+        const height = E.canvas.clientHeight || previewFrame.height;
+        if (!modernPreview) {
+          ['--u', '--ix-accent', '--ix-accent-text', '--ix-surface', '--ix-surface-text', '--ix-border', '--ix-danger', '--ix-radius', '--ix-touch', '--ix-font', '--ix-fast', '--ix-med'].forEach(name => E.canvas.style.removeProperty(name));
+          return;
+        }
+        RipleyInteractive.cssVars(previewLayout, { width, height }).split(';').forEach(part => {
+          const cut = part.indexOf(':');
+          if (cut > 0) E.canvas.style.setProperty(part.slice(0, cut).trim(), part.slice(cut + 1).trim());
+        });
+        if (modernPreview && RipleyInteractive.fitAll) RipleyInteractive.fitAll(E.canvas);
+      };
+      applyPreviewScale();
+      requestAnimationFrame(applyPreviewScale);
+    }
     const widgets = layout.widgets || [];
     if (!widgets.length) {
       E.canvas.innerHTML = '<div class="canvas-empty">Drag or click a Widget to add it</div>';
@@ -1439,6 +1570,18 @@ const Editor = {
     let drawHeight = useOpen ? openHeight : height;
     const previewOpen = this.keyboardPreview === 'open';
     const isKeyboard = (w.type || w.widget_type) === 'keyboard';
+    const sharedInteractive = typeof RipleyInteractive !== 'undefined' && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard'].includes(w.type);
+    const previewFrame = sharedInteractive ? this._previewViewport() : null;
+    const previewLayout = sharedInteractive ? this._previewLayout() : null;
+    let touchBadge = '';
+    if (sharedInteractive && previewFrame && RipleyInteractive.isModern(previewLayout)) {
+      const theme = RipleyInteractive.normalizeTheme(previewLayout);
+      const unit = RipleyInteractive.unitScale(previewLayout, previewFrame);
+      const cssHeight = (drawHeight / 100) * previewFrame.height;
+      if (theme.touch && cssHeight + 0.5 < theme.min_touch * unit) touchBadge += '<span class="ix-touch-warn">Below touch size</span>';
+      const labelText = String(w.props?.label || '');
+      if (labelText.length > 28 && cssHeight < theme.min_touch * unit * 1.4) touchBadge += '<span class="ix-touch-warn" style="top:18px;background:#fb923c;">Text shrinks</span>';
+    }
     if (isKeyboard && previewOpen && this._keyboardMode() !== 'custom') {
       const panel = this._keyboardDock().panel;
       if (panel === 'full') { x = 0; drawWidth = 100; }
@@ -1450,7 +1593,8 @@ const Editor = {
     const opacity = dockClosed ? 0 : (shown.hidden ? 0.2 : 1);
     const events = dockClosed ? 'none' : 'auto';
     return `<div class="interactive-widget ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" data-wtype="${this.esc(w.type || w.widget_type || '')}" style="left:${x}%;top:${y}%;width:${drawWidth}%;height:${drawHeight}%;z-index:${z};transform:${transform};transform-origin:center center;opacity:${opacity};pointer-events:${events};will-change:transform,opacity">
-      <div class="interactive-widget-content">${this.layoutWidgetInner(w)}</div>
+      <div class="interactive-widget-content${sharedInteractive ? ' ix-shared' : ''}">${this.layoutWidgetInner(w)}</div>
+      ${touchBadge}
       <div class="rotation-handle" title="Drag to rotate" aria-label="Drag to rotate">↻</div>
       <div class="interactive-widget-label"><span class="interactive-widget-label-text">${this.esc(label)}</span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>
       <div class="resize-handle nw"></div>
@@ -2086,6 +2230,9 @@ const Editor = {
       const clip = clipMap[sm] || '';
       const lineStyle = sm === 'line' ? 'height:' + (Number(p.line_thickness == null ? 6 : p.line_thickness) || 6) + 'px;' : '';
       return `<div style="width:100%;height:100%;background:${this.esc(p.color || '#e94560')};border-radius:${this.esc(radiusCss)};opacity:${op};${lineStyle}${clip ? 'clip-path:'+this.esc(clip)+';-webkit-clip-path:'+this.esc(clip)+';' : ''}"></div>`;
+    }
+    if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard'].includes(w.type)) {
+      return RipleyInteractive.controlHTML(w, this._previewLayout ? this._previewLayout() : this.currentLayout);
     }
     // Interactive widgets
     if (w.type === 'button') {
@@ -2870,9 +3017,55 @@ const Editor = {
           </div>
         </div>
       </details>
+      ${this._interactiveThemeSection(layout)}
       ${keyboardSection}
       ${widgetList}
     `);
+    const resolutionSel = E.props.querySelector('[data-preview-resolution]');
+    if (resolutionSel) resolutionSel.onchange = () => {
+      this.previewResolution = resolutionSel.value;
+      this.renderCanvas();
+      this.renderProps();
+    };
+    E.props.querySelectorAll('[data-look-preview]').forEach(btn => {
+      btn.onclick = () => {
+        this._lookPreview = btn.getAttribute('data-look-preview') === 'after' ? 'after' : 'before';
+        this.renderCanvas();
+        this.renderProps();
+      };
+    });
+    const modernize = E.props.querySelector('[data-look-modernize]');
+    if (modernize) modernize.onclick = () => this._modernizeLook();
+    const revert = E.props.querySelector('[data-look-revert]');
+    if (revert) revert.onclick = () => this._revertLook();
+    const fixContrast = E.props.querySelector('[data-theme-fix]');
+    if (fixContrast) fixContrast.onclick = () => {
+      const theme = RipleyInteractive.normalizeTheme(layout);
+      this._writeTheme({ surface_text: RipleyInteractive.contrastText(theme.surface) });
+    };
+    E.props.querySelectorAll('[data-theme]').forEach(el => {
+      const write = () => {
+        const key = el.getAttribute('data-theme');
+        if (key === 'preset') {
+          layout.interactive_theme = RipleyInteractive.defaultTheme(el.value);
+          this._lookPreview = '';
+          this.saveCurrent();
+          this.renderCanvas();
+          this.renderProps();
+          return;
+        }
+        if (key === 'font_scale') {
+          const readout = E.props.querySelector('[data-theme-scale-readout]');
+          if (readout) readout.textContent = Number(el.value).toFixed(2);
+          this._writeTheme({ font_scale: Number(el.value) }, { rerenderProps: false });
+          return;
+        }
+        if (key === 'accent') this._writeTheme({ accent: el.value, accent_text: RipleyInteractive.contrastText(el.value) });
+        else this._writeTheme({ [key]: el.value });
+      };
+      el.onchange = write;
+      if (el.type === 'range') el.oninput = write;
+    });
     E.props.querySelectorAll('[data-keyboard-preview]').forEach(btn => {
       btn.onclick = () => this._setKeyboardPreview(btn.getAttribute('data-keyboard-preview'));
     });
@@ -3190,6 +3383,7 @@ const Editor = {
           <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Used when the button action is Play sound.</small>
         </div>
         <div class="prop-group"><label>Font Size</label><input type="number" data-prop="fontSize" value="${this.esc(String(p.fontSize || 28))}" min="8" max="200" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        ${this._fitTextControl(p)}
         <div class="prop-group"><label>Look</label>
           <select data-prop="appearance" data-button-appearance class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
             <option value="color" ${p.appearance === 'image' ? '' : 'selected'}>Custom color</option>
@@ -3243,6 +3437,7 @@ const Editor = {
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Text Input')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Placeholder</label><input data-prop="placeholder" value="${this.esc(p.placeholder || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        ${this._fitTextControl(p)}
         <div class="prop-group"><label>Default value</label><input data-prop="value" value="${this.esc(p.value || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="multiline" ${p.multiline ? 'checked' : ''}> Multi-line</label></div>
         <div class="prop-group"><label>Fill from directory</label><select data-prop="fill_from" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="none" ${(p.fill_from || 'none') === 'none' ? 'selected' : ''}>None</option><option value="email" ${p.fill_from === 'email' ? 'selected' : ''}>Email</option><option value="department" ${p.fill_from === 'department' ? 'selected' : ''}>Department</option></select><small class="tpl-field-help" style="display:block;color:#888;">When someone picks a directory name, this box is filled only if you choose an attribute here.</small></div>
@@ -3251,6 +3446,7 @@ const Editor = {
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Name')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Placeholder</label><input data-prop="placeholder" value="${this.esc(p.placeholder || 'Type a name')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        ${this._fitTextControl(p)}
         <div class="prop-group"><label><input type="checkbox" data-prop="include_email" ${p.include_email ? 'checked' : ''}> Store email on this name</label><small class="tpl-field-help" style="display:block;color:#888;">Suggestions appear after 2–3 characters. Email and department are sent to the screen only when this box, or another field, asks for them.</small></div>
         <div class="prop-group"><label>Suggestions from</label><select data-prop="sources" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="directory" ${(p.sources || 'directory') === 'directory' ? 'selected' : ''}>Google directory</option><option value="open" ${p.sources === 'open' ? 'selected' : ''}>Today's open entries</option><option value="both" ${p.sources === 'both' ? 'selected' : ''}>Directory and open entries</option></select></div>
         <div class="prop-group"><label>Sign-in table id</label><input data-prop="open_table_id" value="${this.esc(p.open_table_id || '')}" placeholder="Blank uses this form's table" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help" style="display:block;color:#888;">Open entries are people who submitted that form today and have not been signed out.</small></div>
@@ -3995,7 +4191,7 @@ const Editor = {
     const name = prompt('Layout name:', 'Untitled Layout');
     if (!name) return;
     // `layouts` columns: id, name, interactive, page_type, timing_mode, duration, shuffle, items, created_at, updated_at
-    const layout = { id: '', name: name.trim(), interactive: false, page_type: 'single', timing_mode: 'global', duration: 15, shuffle: false, folder_id: this.browserFolderId || null, items: [], widgets: [] };
+    const layout = { id: '', name: name.trim(), interactive: false, page_type: 'single', timing_mode: 'global', duration: 15, shuffle: false, folder_id: this.browserFolderId || null, items: [], widgets: [], interactive_theme: (typeof RipleyInteractive !== 'undefined' ? RipleyInteractive.defaultTheme('dark') : { version: 1, preset: 'dark' }) };
     try {
       const saved = await API.saveLayout(layout);
       this.layouts.unshift(saved);

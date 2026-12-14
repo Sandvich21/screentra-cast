@@ -9718,7 +9718,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None,
+            data_capture: None, interactive_theme: None,
         };
 
         assert_eq!(
@@ -9759,7 +9759,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None,
+            data_capture: None, interactive_theme: None,
         };
         let mut redacted = existing.clone();
         redact_calendar_sources(&mut redacted);
@@ -9838,7 +9838,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None,
+            data_capture: None, interactive_theme: None,
         };
         assert!(validate_layout_payload(&valid).is_ok());
         let mut oversized = valid;
@@ -9872,7 +9872,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None,
+            data_capture: None, interactive_theme: None,
         };
         let err = validate_layout_payload(&layout).unwrap_err();
         assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);

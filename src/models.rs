@@ -112,6 +112,10 @@ pub struct Layout {
     /// publish time so every revision snapshot records what it collects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_capture: Option<serde_json::Value>,
+    /// Interactive look. Absent or version 0 keeps the classic widget markup.
+    /// Version 1 is the shared theme (scale, controls, preview).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive_theme: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -509,5 +513,23 @@ mod keyboard_layout_compat {
         let again = layout(back);
         assert_eq!(again.widgets[0].props["dock"]["duration_ms"], 250);
         assert!(again.widgets[1].props["label"].as_str().unwrap() == "Name");
+    }
+
+    #[test]
+    fn interactive_theme_is_optional_and_round_trips() {
+        let classic = json!({"id": "l", "name": "Classic", "widgets": []});
+        let parsed = layout(classic);
+        assert!(parsed.interactive_theme.is_none());
+        let back = serde_json::to_value(&parsed).unwrap();
+        assert!(back.get("interactive_theme").is_none());
+        let modern = json!({
+            "id": "l", "name": "Modern", "widgets": [],
+            "interactive_theme": {"version": 1, "preset": "dark", "accent": "#2563eb"}
+        });
+        let parsed_modern = layout(modern);
+        assert_eq!(parsed_modern.interactive_theme.as_ref().unwrap()["version"], 1);
+        assert_eq!(parsed_modern.interactive_theme.as_ref().unwrap()["preset"], "dark");
+        let again = serde_json::to_value(&parsed_modern).unwrap();
+        assert_eq!(again["interactive_theme"]["accent"], "#2563eb");
     }
 }

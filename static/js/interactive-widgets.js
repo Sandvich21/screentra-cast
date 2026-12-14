@@ -1,0 +1,356 @@
+/* Shared interactive-widget renderer for the player and the layout editor.
+   Version 0 (no interactive_theme) reproduces the legacy markup. Version 1 is the
+   layout-relative theme. Both call sites must use this file so the preview matches
+   the kiosk. */
+(function (root) {
+  'use strict';
+  var PRESETS = {
+    dark: { accent: '#2563eb', accent_text: '#ffffff', surface: '#0f172a', surface_text: '#f8fafc', border: '#64748b', danger: '#ef4444', success: '#16a34a', radius: 14, min_touch: 48, font_scale: 1, label_scrim: 'subtle' },
+    light: { accent: '#1d4ed8', accent_text: '#ffffff', surface: '#ffffff', surface_text: '#0f172a', border: '#94a3b8', danger: '#b91c1c', success: '#15803d', radius: 14, min_touch: 48, font_scale: 1, label_scrim: 'none' },
+    brand: { accent: '#7c3aed', accent_text: '#ffffff', surface: '#1e1b4b', surface_text: '#f5f3ff', border: '#a78bfa', danger: '#fb7185', success: '#34d399', radius: 18, min_touch: 48, font_scale: 1, label_scrim: 'solid' }
+  };
+  var RESOLUTIONS = [
+    { id: '1080p', label: '1080p', width: 1920, height: 1080 },
+    { id: '4k', label: '4K', width: 3840, height: 2160 },
+    { id: '2560x1600', label: '2560×1600', width: 2560, height: 1600 },
+    { id: '1280x1024', label: '1280×1024', width: 1280, height: 1024 },
+    { id: 'portrait', label: 'Portrait', width: 1080, height: 1920 }
+  ];
+
+  function esc(v) {
+    return String(v == null ? '' : v).replace(/[&<>"']/g, function (c) {
+      return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
+    });
+  }
+  function hex(v) { return /^#[0-9a-fA-F]{3,8}$/.test(String(v || '')) ? String(v) : ''; }
+  function contrastText(color) {
+    var m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(color || '').trim());
+    if (!m) return '#ffffff';
+    var h = m[1];
+    if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    var r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.58 ? '#0f172a' : '#ffffff';
+  }
+  function contrastRatio(a, b) {
+    function lin(ch) { var s = ch / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); }
+    function L(color) {
+      var m = /^#([0-9a-f]{6})$/i.exec(color);
+      if (!m) return 0;
+      var h = m[1];
+      return 0.2126 * lin(parseInt(h.slice(0, 2), 16)) + 0.7152 * lin(parseInt(h.slice(2, 4), 16)) + 0.0722 * lin(parseInt(h.slice(4, 6), 16));
+    }
+    var L1 = L(a), L2 = L(b);
+    var hi = Math.max(L1, L2), lo = Math.min(L1, L2);
+    return (hi + 0.05) / (lo + 0.05);
+  }
+  function designSize(layout) {
+    return layout && layout.canvas_orientation === 'portrait' ? { w: 540, h: 960 } : { w: 960, h: 540 };
+  }
+  function isModern(layout) {
+    var t = layout && layout.interactive_theme;
+    return !!(t && typeof t === 'object' && Number(t.version) >= 1);
+  }
+  function normalizeTheme(layout) {
+    var raw = (layout && layout.interactive_theme) || {};
+    var preset = PRESETS[raw.preset] ? raw.preset : 'dark';
+    var base = PRESETS[preset];
+    function num(v, fallback, lo, hi) {
+      var n = Number(v);
+      if (!isFinite(n)) n = fallback;
+      return Math.max(lo, Math.min(hi, n));
+    }
+    return {
+      version: 1,
+      preset: preset,
+      accent: hex(raw.accent) || base.accent,
+      accent_text: hex(raw.accent_text) || contrastText(hex(raw.accent) || base.accent),
+      surface: hex(raw.surface) || base.surface,
+      surface_text: hex(raw.surface_text) || base.surface_text,
+      border: hex(raw.border) || base.border,
+      danger: hex(raw.danger) || base.danger,
+      success: hex(raw.success) || base.success,
+      radius: num(raw.radius, base.radius, 0, 48),
+      min_touch: num(raw.min_touch, base.min_touch, 24, 96),
+      font_scale: num(raw.font_scale, base.font_scale, 0.8, 1.6),
+      label_scrim: raw.label_scrim === 'none' || raw.label_scrim === 'solid' ? raw.label_scrim : base.label_scrim,
+      auto_fit: raw.auto_fit !== false,
+      styled_controls: raw.styled_controls !== false,
+      touch: raw.touch !== false
+    };
+  }
+  function defaultTheme(preset) {
+    var theme = normalizeTheme({ interactive_theme: { version: 1, preset: preset || 'dark' } });
+    theme.version = 1;
+    return theme;
+  }
+  function unitScale(layout, viewport) {
+    var d = designSize(layout);
+    var w = viewport && Number(viewport.width) || d.w;
+    var h = viewport && Number(viewport.height) || d.h;
+    return Math.min(w / d.w, h / d.h);
+  }
+  function cssVars(layout, viewport) {
+    if (!isModern(layout)) return '';
+    var t = normalizeTheme(layout);
+    var u = unitScale(layout, viewport);
+    return '--u:' + u + 'px;--ix-accent:' + t.accent + ';--ix-accent-text:' + t.accent_text + ';--ix-surface:' + t.surface + ';--ix-surface-text:' + t.surface_text + ';--ix-border:' + t.border + ';--ix-danger:' + t.danger + ';--ix-radius:' + t.radius + ';--ix-touch:' + (t.touch ? t.min_touch : 0) + ';--ix-font:' + t.font_scale + ';--ix-fast:120ms;--ix-med:250ms;';
+  }
+  function fontCss(px, portrait) {
+    var size = Math.max(1, Number(px) || 1);
+    var designWidth = portrait ? 540 : 960;
+    return 'clamp(6px,calc(' + (size / designWidth * 100) + 'cqw),' + (size * 4) + 'px)';
+  }
+  function portraitOf(layout) { return !!(layout && layout.canvas_orientation === 'portrait'); }
+  function buttonLabel(p) {
+    return (p.action === 'page_switch' && /^go to page$/i.test(String(p.label || ''))) ? 'Go to layout' : (p.label || 'Button');
+  }
+  function safeImage(value) {
+    var s = String(value == null ? '' : value).trim();
+    if (!/^(?:https?:|blob:|\/(?!\/))/i.test(s) || /^(?:javascript|data|vbscript):/i.test(s) || /[()"'\s]/.test(s)) return '';
+    return s;
+  }
+  function keyboardRows(mode, p) {
+    if (mode === 'number') {
+      var rows = [['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9']];
+      var last = [];
+      if (p.allowNegative) last.push('-');
+      last.push('0');
+      if (p.allowDecimal !== false) last.push('.');
+      rows.push(last);
+      rows.push(['backspace', 'clear', 'enter']);
+      return rows;
+    }
+    if (mode === 'full_keyboard') {
+      return [['`', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=', 'backspace'], ['tab', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']', '\\'], ['shift', 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', 'enter'], ['symbols', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/', 'arrowleft', 'arrowright'], ['clear', 'space', 'enter']];
+    }
+    return [['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'], ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'], ['Z', 'X', 'C', 'V', 'B', 'N', 'M', 'backspace'], ['space', 'clear', 'enter']];
+  }
+  function dockOf(w) {
+    var p = w.props || {};
+    var raw = (p.dock && typeof p.dock === 'object') ? p.dock : {};
+    var scale = Number(raw.key_scale);
+    if (!isFinite(scale)) scale = 1;
+    scale = Math.max(0.6, Math.min(1.6, scale));
+    return {
+      key_color: hex(raw.key_color),
+      key_text: hex(raw.key_text),
+      panel_color: hex(raw.panel_color),
+      key_scale: scale
+    };
+  }
+  function legacyButton(w, layout) {
+    var p = w.props || {};
+    var label = buttonLabel(p);
+    var appearance = p.appearance === 'color' || p.appearance === 'image' ? p.appearance : 'default';
+    var action = p.action === 'submit_page' ? 'submit_page' : (p.action === 'play_sound' ? 'play_sound' : 'page_switch');
+    var attrs = ' data-interactive-action="' + action + '" data-interactive-target-page="' + esc(p.targetPageId || p.targetLayoutId || '') + '" data-interactive-sound-id="' + esc(p.targetSoundWidgetId || '') + '"';
+    var url = appearance === 'image' ? safeImage(p.image_url || p.imageUrl || '') : '';
+    if (appearance === 'image' && !url) appearance = 'default';
+    var font = fontCss(Number(p.fontSize || 28), portraitOf(layout));
+    if (appearance === 'default') {
+      return '<button class="interactive-live-button"' + attrs + ' style="font-size:' + font + ';padding:.7em 1.1em;border:0;border-radius:.7em;background:#2563eb;color:white;font-weight:800;">' + esc(label) + '</button>';
+    }
+    var style = 'font-size:' + font + ';padding:.4em .6em;border:0;border-radius:.7em;font-weight:800;width:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;text-align:center;white-space:normal;line-height:1.15;';
+    var extra = '';
+    if (appearance === 'image') {
+      extra = ' interactive-button-image';
+      style += 'background:#0f172a center/cover no-repeat url("' + esc(url) + '");color:transparent;';
+    } else {
+      var bg = hex(p.background || p.background_color) || '#2563eb';
+      var fg = String(p.text_color || '').trim();
+      if (!/^#[0-9a-f]{3,8}$/i.test(fg) || p.text_color_auto === true) fg = contrastText(bg);
+      else fg = hex(fg) || contrastText(bg);
+      style += 'background:' + bg + ';color:' + fg + ';';
+    }
+    var hidden = appearance === 'image' ? ' interactive-button-label-hidden' : '';
+    return '<button type="button" class="interactive-live-button' + extra + '" aria-label="' + esc(label) + '"' + attrs + ' style="' + style + '"><span class="interactive-button-label' + hidden + '" style="white-space:normal;text-align:center;">' + esc(label) + '</span></button>';
+  }
+  function legacyKeyboard(w) {
+    var p = w.props || {};
+    var dock = dockOf(w);
+    var mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
+    var hidden = (p.visibility || 'on_focus') === 'on_focus';
+    var rows = keyboardRows(mode, p);
+    function labelFor(k) { return ({ backspace: '⌫', space: 'Space', clear: 'Clear', enter: 'Done', shift: 'Shift', symbols: '?123', tab: 'Tab', arrowleft: '←', arrowright: '→' }[k] || k); }
+    function flexFor(k) { return k === 'space' ? 5 : (k === 'backspace' || k === 'enter' || k === 'shift' || k === 'symbols' || k === 'clear' ? 1.7 : 1); }
+    var title = p.label || (mode === 'number' ? 'Number Pad' : (mode === 'full_keyboard' ? 'Full Keyboard' : 'Keyboard'));
+    var keyBg = dock.key_color || '#334155';
+    var keyFg = dock.key_text || '#fff';
+    var panelBg = dock.panel_color || 'rgba(15,23,42,.94)';
+    var scale = dock.key_scale || 1;
+    var keyFont = 'font:800 clamp(' + Math.round(12 * scale) + 'px,' + (1.65 * scale).toFixed(2) + 'vw,' + Math.round(24 * scale) + 'px) system-ui,sans-serif;';
+    return '<div class="interactive-live-keyboard ' + (hidden ? 'keyboard-hidden-until-focus' : '') + '" data-interactive-keyboard="1" data-keyboard-mode="' + esc(mode) + '" data-keyboard-visibility="' + esc(p.visibility || 'on_focus') + '" data-keyboard-shift="0" data-keyboard-symbols="0" style="width:100%;height:100%;display:flex;flex-direction:column;gap:.35rem;padding:.45rem;box-sizing:border-box;background:' + panelBg + ';border:1px solid rgba(148,163,184,.45);border-radius:14px;box-shadow:0 12px 28px rgba(0,0,0,.32);">' +
+      '<div style="color:#e2e8f0;font:700 clamp(12px,1.5vw,18px) system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;"><span>' + esc(title) + '</span><small style="color:#94a3b8;font-weight:600;">' + (hidden ? 'tap input' : 'always on') + '</small></div>' +
+      rows.map(function (row) { return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function (k) { return '<button type="button" data-interactive-key="' + esc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? '#475569' : keyBg) + ';color:' + keyFg + ';' + keyFont + 'touch-action:manipulation;">' + esc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
+      '</div>';
+  }
+  function legacyControlHTML(w, layout) {
+    var p = w.props || {};
+    var type = String(w.widget_type || w.type || '');
+    var font16 = fontCss(16, portraitOf(layout));
+    var font18 = fontCss(18, portraitOf(layout));
+    if (type === 'textbox' || type === 'directory-person') {
+      var directory = type === 'directory-person';
+      return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + esc(p.value || '') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
+    }
+    if (type === 'dropdown') {
+      return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || 'Choose') + '</span><select data-interactive-value="selected" style="font:inherit;padding:.5em;border-radius:.5em;">' + [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('') + '</select></label>';
+    }
+    if (type === 'checkbox') {
+      return '<label style="color:#fff;font-family:system-ui,sans-serif;font-size:' + font18 + ';"><input data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + '> ' + esc(p.label || 'Checkbox') + '</label>';
+    }
+    if (type === 'checkbox-list') {
+      return '<fieldset style="width:100%;height:100%;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';border:0;"><legend>' + esc(p.label || 'Select') + '</legend>' + (p.options || []).map(function (o) { return '<label style="display:block"><input data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + '> ' + esc(o) + '</label>'; }).join('') + '</fieldset>';
+    }
+    if (type === 'radio') {
+      return '<fieldset style="width:100%;height:100%;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';border:0;"><legend>' + esc(p.label || 'Pick one') + '</legend>' + (p.options || []).map(function (o) { return '<label style="display:block"><input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + '> ' + esc(o) + '</label>'; }).join('') + '</fieldset>';
+    }
+    if (type === 'button') return legacyButton(w, layout);
+    if (type === 'keyboard') return legacyKeyboard(w);
+    return '';
+  }
+  function scrimClass(theme) {
+    if (!theme || theme.label_scrim === 'none') return '';
+    return theme.label_scrim === 'solid' ? ' ix-scrim-solid' : ' ix-scrim-subtle';
+  }
+  function modernControlHTML(w, layout) {
+    var p = w.props || {};
+    var type = String(w.widget_type || w.type || '');
+    var theme = normalizeTheme(layout);
+    var fit = theme.auto_fit && p.fit !== 'none' ? ' data-ix-fit="shrink"' : '';
+    var scrim = scrimClass(theme);
+    if (type === 'textbox' || type === 'directory-person') {
+      var directory = type === 'directory-person';
+      var input = '<input class="ix-input" data-interactive-value="value" autocomplete="off"' + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '"' + fit + '>';
+      if (!directory && p.multiline) input = '<textarea class="ix-input" data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '"' + fit + '>' + esc(p.value || '') + '</textarea>';
+      return '<label class="ix-field"><span class="ix-label' + scrim + '">' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + input + '</label>';
+    }
+    if (type === 'dropdown') {
+      return '<label class="ix-field"><span class="ix-label' + scrim + '">' + esc(p.label || 'Choose') + '</span><select class="ix-select" data-interactive-value="selected">' + [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('') + '</select></label>';
+    }
+    if (type === 'checkbox') {
+      return '<label class="ix-check"><input class="ix-check-input" data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + '><span class="ix-label' + scrim + '">' + esc(p.label || 'Checkbox') + '</span></label>';
+    }
+    if (type === 'checkbox-list') {
+      return '<fieldset class="ix-field" style="border:0;min-width:0;"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Select') + '</legend>' + (p.options || []).map(function (o) { return '<label class="ix-check"><input class="ix-check-input" data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + '><span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
+    }
+    if (type === 'radio') {
+      return '<fieldset class="ix-field" style="border:0;min-width:0;"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Pick one') + '</legend>' + (p.options || []).map(function (o) { return '<label class="ix-choice"><input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + '><span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
+    }
+    if (type === 'button') {
+      var label = buttonLabel(p);
+      var appearance = p.appearance === 'color' || p.appearance === 'image' ? p.appearance : 'default';
+      var action = p.action === 'submit_page' ? 'submit_page' : (p.action === 'play_sound' ? 'play_sound' : 'page_switch');
+      var attrs = ' data-interactive-action="' + action + '" data-interactive-target-page="' + esc(p.targetPageId || p.targetLayoutId || '') + '" data-interactive-sound-id="' + esc(p.targetSoundWidgetId || '') + '"';
+      var url = appearance === 'image' ? safeImage(p.image_url || p.imageUrl || '') : '';
+      if (appearance === 'image' && !url) appearance = 'default';
+      var extra = ' ix-button';
+      var style = '--ix-btn-font:' + (Number(p.fontSize) || 28) + ';';
+      if (appearance === 'image') {
+        extra += ' interactive-button-image';
+        style += '--ix-btn:#0f172a;background:#0f172a center/cover no-repeat url("' + esc(url) + '");color:transparent;';
+      } else if (appearance === 'color') {
+        var bg = hex(p.background || p.background_color) || '#2563eb';
+        var fg = String(p.text_color || '').trim();
+        if (!/^#[0-9a-f]{3,8}$/i.test(fg) || p.text_color_auto === true) fg = contrastText(bg);
+        else fg = hex(fg) || contrastText(bg);
+        style += '--ix-btn:' + bg + ';--ix-btn-text:' + fg + ';background:' + bg + ';color:' + fg + ';';
+      }
+      var hidden = appearance === 'image' ? ' interactive-button-label-hidden' : '';
+      return '<button type="button" class="interactive-live-button' + extra + '" aria-label="' + esc(label) + '"' + attrs + (theme.auto_fit && p.fit !== 'none' ? ' data-ix-fit="shrink"' : '') + ' style="' + style + '"><span class="interactive-button-label' + hidden + '">' + esc(label) + '</span></button>';
+    }
+    if (type === 'keyboard') {
+      var dock = dockOf(w);
+      var mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
+      var hiddenK = (p.visibility || 'on_focus') === 'on_focus';
+      var rows = keyboardRows(mode, p);
+      function labelFor(k) { return ({ backspace: '⌫', space: 'Space', clear: 'Clear', enter: 'Done', shift: 'Shift', symbols: '?123', tab: 'Tab', arrowleft: '←', arrowright: '→' }[k] || k); }
+      var title = p.label || (mode === 'number' ? 'Number Pad' : 'Keyboard');
+      var keyStyle = '';
+      if (dock.key_color) keyStyle += '--ix-key:' + dock.key_color + ';';
+      if (dock.key_text) keyStyle += '--ix-key-text:' + dock.key_text + ';';
+      if (dock.panel_color) keyStyle += '--ix-panel:' + dock.panel_color + ';';
+      keyStyle += '--ix-key-scale:' + dock.key_scale + ';';
+      return '<div class="interactive-live-keyboard ix-keys ' + (hiddenK ? 'keyboard-hidden-until-focus' : '') + '" data-interactive-keyboard="1" data-keyboard-mode="' + esc(mode) + '" data-keyboard-visibility="' + esc(p.visibility || 'on_focus') + '" data-keyboard-shift="0" data-keyboard-symbols="0" style="' + keyStyle + '">' +
+        '<div class="ix-keys-title"><span>' + esc(title) + '</span><small>' + (hiddenK ? 'tap input' : 'always on') + '</small></div>' +
+        rows.map(function (row) { return '<div class="ix-key-row">' + row.map(function (k) { var wide = k === 'space' ? ' ix-key-space' : (k === 'backspace' || k === 'enter' || k === 'shift' || k === 'symbols' || k === 'clear' ? ' ix-key-wide' : ''); return '<button type="button" class="ix-key' + wide + '" data-interactive-key="' + esc(k) + '">' + esc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
+        '</div>';
+    }
+    return '';
+  }
+  function controlHTML(w, layout) {
+    var copy = Object.assign({}, w, { widget_type: String(w.widget_type || w.type || '').toLowerCase() });
+    if (copy.widget_type === 'embed') copy.widget_type = 'webpage';
+    return isModern(layout) ? modernControlHTML(copy, layout) : legacyControlHTML(copy, layout);
+  }
+  function bakedFont(px, layout, viewport) {
+    var u = unitScale(layout, viewport);
+    var scale = isModern(layout) ? normalizeTheme(layout).font_scale : 1;
+    return Math.round(Math.max(1, Number(px) || 1) * scale * u * 100) / 100;
+  }
+  function computedStyle(w, layout, viewport) {
+    var type = String(w.widget_type || w.type || '');
+    var html = controlHTML(w, layout);
+    var vars = cssVars(layout, viewport);
+    var fonts = {};
+    if (isModern(layout)) {
+      if (type === 'button') fonts.label = bakedFont(Number((w.props || {}).fontSize) || 28, layout, viewport) + 'px';
+      else if (type === 'keyboard') fonts.key = bakedFont(18 * (dockOf(w).key_scale || 1), layout, viewport) + 'px';
+      else fonts.label = bakedFont(16, layout, viewport) + 'px';
+    }
+    return { html: html, vars: vars, fonts: fonts, modern: isModern(layout) };
+  }
+  function mount(rootEl, layout, viewport) {
+    if (!rootEl || !rootEl.style) return;
+    if (!isModern(layout)) {
+      if (rootEl.dataset) delete rootEl.dataset.ixModern;
+      return;
+    }
+    if (rootEl.dataset) rootEl.dataset.ixModern = '1';
+    if (rootEl.classList) rootEl.classList.add('ix-root');
+    var parts = cssVars(layout, viewport || { width: rootEl.clientWidth, height: rootEl.clientHeight }).split(';');
+    parts.forEach(function (part) {
+      var cut = part.indexOf(':');
+      if (cut > 0 && rootEl.style && rootEl.style.setProperty) rootEl.style.setProperty(part.slice(0, cut).trim(), part.slice(cut + 1).trim());
+    });
+    fitAll(rootEl);
+  }
+  function fitAll(rootEl) {
+    if (!rootEl || !rootEl.querySelectorAll) return;
+    rootEl.querySelectorAll('[data-ix-fit="shrink"]').forEach(function (node) {
+      var min = 8, max = 160, best = min;
+      node.style.fontSize = max + 'px';
+      if (node.scrollHeight <= node.clientHeight + 1 && node.scrollWidth <= node.clientWidth + 1) return;
+      while (min <= max) {
+        var mid = (min + max) >> 1;
+        node.style.fontSize = mid + 'px';
+        if (node.scrollHeight <= node.clientHeight + 1 && node.scrollWidth <= node.clientWidth + 1) { best = mid; min = mid + 1; }
+        else max = mid - 1;
+      }
+      node.style.fontSize = best + 'px';
+    });
+  }
+  function suggestionClass(layout) { return isModern(layout) ? 'ix-suggest' : ''; }
+  var api = {
+    PRESETS: PRESETS,
+    RESOLUTIONS: RESOLUTIONS,
+    isModern: isModern,
+    normalizeTheme: normalizeTheme,
+    defaultTheme: defaultTheme,
+    unitScale: unitScale,
+    cssVars: cssVars,
+    controlHTML: controlHTML,
+    legacyControlHTML: legacyControlHTML,
+    buttonHTML: legacyButton,
+    keyboardHTML: legacyKeyboard,
+    computedStyle: computedStyle,
+    contrastText: contrastText,
+    contrastRatio: contrastRatio,
+    mount: mount,
+    fitAll: fitAll,
+    suggestionClass: suggestionClass,
+    esc: esc
+  };
+  root.RipleyInteractive = api;
+  if (typeof window !== 'undefined' && window !== root) window.RipleyInteractive = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -1064,11 +1064,14 @@ function buildWidgetHTML(w) {
   var transform = (keyboardStartsClosed ? 'translateY(110%) ' : '') + 'rotate(' + rotation + 'deg)';
   var imageWrapStyle = w.widget_type === 'image' ? 'border-radius:' + ripleyCornerRadiusCss(p) + ';clip-path:' + ripleyCornerRadiusClipCss(p) + ';-webkit-clip-path:' + ripleyCornerRadiusClipCss(p) + ';' : '';
   var fontFamily = ripleyCssFontFamily(p.font_family || p.fontFamily);
-  var styleStr = 'position:absolute;left:' + (x*100) + '%;top:' + (y*100) + '%;width:' + (width*100) + '%;height:' + (height*100) + '%;z-index:' + Math.max(0, Number(w.z) || 0) + ';overflow:hidden;transform:' + transform + ';transform-origin:center center;' + (fontFamily ? 'font-family:' + ripleyTplEsc(fontFamily) + ';' : '') + imageWrapStyle + ((w.widget_type === 'countdown' && p.hide_on_layout) || w.widget_type === 'sound' ? 'display:none;' : '') + (keyboardStartsClosed ? 'opacity:0;pointer-events:none;' : '') + (interactive ? 'display:flex;align-items:center;justify-content:center;' : '');
+  var modernInteractive = interactive && w._interactiveLayout && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(w._interactiveLayout);
+  var styleStr = 'position:absolute;left:' + (x*100) + '%;top:' + (y*100) + '%;width:' + (width*100) + '%;height:' + (height*100) + '%;z-index:' + Math.max(0, Number(w.z) || 0) + ';overflow:' + (modernInteractive ? 'visible' : 'hidden') + ';transform:' + transform + ';transform-origin:center center;' + (fontFamily ? 'font-family:' + ripleyTplEsc(fontFamily) + ';' : '') + imageWrapStyle + ((w.widget_type === 'countdown' && p.hide_on_layout) || w.widget_type === 'sound' ? 'display:none;' : '') + (keyboardStartsClosed ? 'opacity:0;pointer-events:none;' : '') + (interactive ? 'display:flex;align-items:center;justify-content:center;' : '');
   var countdownFontSize = w.widget_type === 'countdown' ? ripleyCountdownFontSize(p.font_size) : 0;
   var runtimeAttrs = w.widget_type === 'countdown' ? ' data-countdown-widget="1" data-countdown-widget-id="' + ripleyTplEsc(w.id || '') + '" data-countdown-mode="' + ripleyTplEsc(p.countdown_mode || 'date') + '" data-countdown-target="' + ripleyTplEsc(p.targetDate || '') + '" data-countdown-duration-value="' + ripleyTplEsc(String(Math.max(1, Number(p.duration_value || 1)))) + '" data-countdown-duration-unit="' + ripleyTplEsc(p.duration_unit || 'minutes') + '" data-countdown-font-size="' + ripleyTplEsc(String(countdownFontSize)) + '" data-countdown-expiry-text="' + ripleyTplEsc(p.expiry_text || '') + '" data-countdown-action="' + ripleyTplEsc(p.expiry_action || 'none') + '" data-countdown-target-layout="' + ripleyTplEsc(p.expiry_target_layout || '') + '"' : '';
   var html = '<div' + wrapClass + wrapAttrs + runtimeAttrs + ' style="' + styleStr + '">';
-  if (interactive) {
+  if (interactive && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML) {
+    html += RipleyInteractive.controlHTML(w, w._interactiveLayout || null);
+  } else if (interactive) {
     if (w.widget_type === 'textbox' || w.widget_type === 'directory-person') {
       var directory = w.widget_type === 'directory-person';
       html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : ripleyTplEsc(p.value||'')) + '" placeholder="' + ripleyTplEsc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
@@ -1701,9 +1704,11 @@ function interactiveShowErrors(root, nodes, errors) {
     var node = nodes[err.key];
     if (!node) return;
     node.setAttribute('data-interactive-invalid', '1');
-    node.style.outline = '3px solid #ef4444';
+    var modernErrors = root.dataset && root.dataset.ixModern === '1';
+    if (!modernErrors) node.style.outline = '3px solid #ef4444';
+    else { node.classList.add('ix-invalid'); node.setAttribute('aria-invalid', 'true'); }
     var tip = document.createElement('div');
-    tip.className = 'interactive-field-error';
+    tip.className = modernErrors ? 'interactive-field-error ix-error' : 'interactive-field-error';
     tip.textContent = err.message || 'Please check this field';
     tip.style.cssText = 'position:absolute;right:4px;bottom:4px;max-width:calc(100% - 8px);overflow:hidden;text-overflow:ellipsis;z-index:50;background:#ef4444;color:#fff;font:600 clamp(11px,1.2vw,16px) system-ui,sans-serif;padding:3px 8px;border-radius:6px;white-space:nowrap;pointer-events:none;';
     node.appendChild(tip);
@@ -2033,7 +2038,7 @@ async function startCountdownRuntime(root, currentLayout, clientId, layoutCache,
     // fallback if the fresh request fails.
     var target = await fetchAndCacheLayout(targetId, true) || layoutCache[targetId];
     if (!target) { lg('Countdown target layout missing: ' + targetId); return; }
-    root.innerHTML = (target.widgets || []).slice().sort(function(a,b){ return a.z - b.z; }).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id})); }).join('');
+    root.innerHTML = (target.widgets || []).slice().sort(function(a,b){ return a.z - b.z; }).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id, _interactiveLayout: target})); }).join('');
     ripleyFitTrafficTemplateText(root);
     injectInstalledFontsIntoIframes(root);
     initVideoWidgets(target.widgets || [], root);
@@ -2479,16 +2484,28 @@ async function init() {
     var panel = document.createElement('div');
     panel.setAttribute('data-directory-panel', '1');
     panel.hidden = true;
-    panel.style.cssText = 'position:fixed;z-index:80;max-height:240px;overflow:auto;background:#0f172a;border:1px solid #64748b;border-radius:10px;box-shadow:0 12px 28px rgba(0,0,0,.35);';
+    var modernSuggestions = typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(layout);
+    if (modernSuggestions) {
+      panel.className = 'ix-suggest';
+      panel.setAttribute('role', 'listbox');
+      panel.setAttribute('aria-live', 'polite');
+    } else {
+      panel.style.cssText = 'position:fixed;z-index:80;max-height:240px;overflow:auto;background:#0f172a;border:1px solid #64748b;border-radius:10px;box-shadow:0 12px 28px rgba(0,0,0,.35);';
+    }
     document.body.appendChild(panel);
     var timer = null, aborter = null;
     function hide(){ panel.hidden = true; panel.innerHTML = ''; }
     function place(input) {
       var r = input.getBoundingClientRect();
       panel.style.left = Math.max(8, r.left) + 'px';
-      panel.style.width = Math.max(r.width, 280) + 'px';
+      panel.style.width = (modernSuggestions ? Math.max(r.width, 120) : Math.max(r.width, 280)) + 'px';
       var top = r.bottom + 4;
-      panel.style.maxHeight = '240px';
+      var unit = 1;
+      if (modernSuggestions && window.getComputedStyle) {
+        var parsed = parseFloat(window.getComputedStyle(root).getPropertyValue('--u'));
+        if (isFinite(parsed) && parsed > 0) unit = parsed;
+      }
+      panel.style.maxHeight = (modernSuggestions ? Math.round(48 * unit * 6) : 240) + 'px';
       if (root.__keyboardOpen) {
         var kb = root.querySelector('[data-ripley-widget-type="keyboard"]');
         if (kb) {
@@ -2545,26 +2562,32 @@ async function init() {
       if (!matches.length) {
         var empty = document.createElement('div');
         empty.textContent = 'No matches';
-        empty.style.cssText = 'padding:.55rem .7rem;color:#94a3b8;font:600 16px system-ui,sans-serif;';
+        if (!modernSuggestions) empty.style.cssText = 'padding:.55rem .7rem;color:#94a3b8;font:600 16px system-ui,sans-serif;';
+        else empty.className = 'ix-empty';
         panel.appendChild(empty);
         panel.hidden = false;
         place(input);
         return;
       }
-      matches.forEach(function(item) {
+      matches.forEach(function(item, index) {
         var btn = document.createElement('button');
         btn.type = 'button';
-        btn.style.cssText = 'display:block;width:100%;text-align:left;border:0;border-bottom:1px solid #1e293b;background:transparent;color:#f8fafc;padding:.55rem .7rem;font:600 18px system-ui,sans-serif;cursor:pointer;';
+        if (!modernSuggestions) btn.style.cssText = 'display:block;width:100%;text-align:left;border:0;border-bottom:1px solid #1e293b;background:transparent;color:#f8fafc;padding:.55rem .7rem;font:600 18px system-ui,sans-serif;cursor:pointer;';
+        else {
+          btn.setAttribute('role', 'option');
+          btn.id = 'ix-suggest-' + index;
+          if (index === 0) panel.setAttribute('aria-activedescendant', btn.id);
+        }
         var title = document.createElement('div');
         title.textContent = item.name || '';
         btn.appendChild(title);
-        var sub = document.createElement('div');
+        var sub = document.createElement(modernSuggestions ? 'small' : 'div');
         var bits = [];
         bits.push(item.source === 'open' ? 'Signed in today' : 'Directory');
         if (item.email) bits.push(item.email);
         if (item.department) bits.push(item.department);
         sub.textContent = bits.join(' · ');
-        sub.style.cssText = 'color:#94a3b8;font-size:.8em;font-weight:500;';
+        if (!modernSuggestions) sub.style.cssText = 'color:#94a3b8;font-size:.8em;font-weight:500;';
         btn.appendChild(sub);
         btn.addEventListener('mousedown', function(e) {
           e.preventDefault();
@@ -2588,6 +2611,21 @@ async function init() {
 
   async function wireInteractiveRuntime(root, currentLayout, clientId) {
     if (!currentLayout || !(currentLayout.interactive || currentLayout.data_capture)) return;
+    if (root.__ixScaleObserver) { root.__ixScaleObserver.disconnect(); root.__ixScaleObserver = null; }
+    if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(currentLayout)) {
+      root.style.containerType = 'size';
+      var applyScale = function () {
+        RipleyInteractive.mount(root, currentLayout, { width: root.clientWidth || 0, height: root.clientHeight || 0 });
+      };
+      applyScale();
+      if (typeof ResizeObserver === 'function') {
+        var scaleObserver = new ResizeObserver(applyScale);
+        scaleObserver.observe(root);
+        root.__ixScaleObserver = scaleObserver;
+      } else {
+        window.addEventListener('resize', applyScale);
+      }
+    }
     var widgets = currentLayout.widgets || [];
     bindInteractiveKeyboardRuntime(root, currentLayout);
     bindDirectoryLookup(root, currentLayout, clientId);
@@ -2636,13 +2674,13 @@ async function init() {
         // slideshow; for interactive layouts we just render straight into the
         // single region (the slideshow is paused while interactive is up).
         var rg = root;
-        rg.innerHTML = widgetsFilter(currentLayout.widgets).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: currentLayout.id})); }).join('');
+        rg.innerHTML = widgetsFilter(currentLayout.widgets).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: currentLayout.id, _interactiveLayout: currentLayout})); }).join('');
         ripleyFitTrafficTemplateText(rg);
         cacheLayout(currentLayout);
         var targetWidgets = widgetsFilter(target.widgets).sort(function(a,b){ return a.z - b.z; });
         // Defer the swap so any error above doesn't strand the user.
         setTimeout(function(){
-          rg.innerHTML = targetWidgets.map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id})); }).join('');
+          rg.innerHTML = targetWidgets.map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id, _interactiveLayout: target})); }).join('');
           ripleyFitTrafficTemplateText(rg);
           injectInstalledFontsIntoIframes(rg);
           initVideoWidgets(target.widgets || [], rg);
@@ -2703,7 +2741,7 @@ async function init() {
         }
       }
       var html = '';
-      for (var j = 0; j < ws.length; j++) { html += buildWidgetHTML(Object.assign({}, ws[j], {_layout_id: ly.id})); }
+      for (var j = 0; j < ws.length; j++) { html += buildWidgetHTML(Object.assign({}, ws[j], {_layout_id: ly.id, _interactiveLayout: ly})); }
       layer.innerHTML = html;
       ripleyFitTrafficTemplateText(layer);
       injectInstalledFontsIntoIframes(layer);

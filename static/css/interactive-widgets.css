@@ -1,0 +1,88 @@
+/* Shared interactive-widget theme. Loaded by the player and the layout editor.
+   Legacy layouts (no interactive_theme.version) do not use these classes. */
+.ix-root { container-type: size; }
+.ix-field, .ix-check, .ix-choice, .ix-button, .ix-keys {
+  font-family: system-ui, sans-serif;
+  color: var(--ix-surface-text, #f8fafc);
+}
+.ix-field { width: 100%; display: grid; gap: calc(0.35 * var(--u, 1px)); font-size: calc(16 * var(--ix-font, 1) * var(--u, 1px)); }
+.ix-label { line-height: 1.15; }
+.ix-scrim-subtle { background: color-mix(in srgb, var(--ix-surface, #0f172a) 72%, transparent); padding: 0.15em 0.35em; border-radius: 0.35em; }
+.ix-scrim-solid { background: var(--ix-surface, #0f172a); color: var(--ix-surface-text, #f8fafc); padding: 0.15em 0.35em; border-radius: 0.35em; }
+.ix-input, .ix-select {
+  font: inherit; width: 100%; box-sizing: border-box;
+  min-height: calc(var(--ix-touch, 48) * var(--u, 1px));
+  padding: 0.45em 0.6em; border-radius: calc(var(--ix-radius, 14) * var(--u, 1px));
+  border: 2px solid var(--ix-border, #64748b);
+  background: var(--ix-surface, #0f172a); color: var(--ix-surface-text, #f8fafc);
+}
+.ix-select { appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--ix-surface-text, #f8fafc) 50%), linear-gradient(135deg, var(--ix-surface-text, #f8fafc) 50%, transparent 50%); background-position: calc(100% - 1.1em) 55%, calc(100% - 0.7em) 55%; background-size: 0.4em 0.4em, 0.4em 0.4em; background-repeat: no-repeat; padding-right: 1.8em; }
+.ix-input:focus-visible, .ix-select:focus-visible, .ix-check-input:focus-visible, .ix-button:focus-visible, .ix-key:focus-visible {
+  outline: 3px solid var(--ix-accent, #2563eb); outline-offset: 2px;
+}
+.ix-check, .ix-choice { display: flex; align-items: center; gap: 0.55em; min-height: calc(var(--ix-touch, 48) * var(--u, 1px)); font-size: calc(16 * var(--ix-font, 1) * var(--u, 1px)); width: 100%; }
+.ix-check-input, .ix-choice input {
+  appearance: none; width: 1.35em; height: 1.35em; margin: 0; flex: 0 0 auto;
+  border: 2px solid var(--ix-border, #64748b); background: var(--ix-surface, #0f172a);
+  display: grid; place-items: center;
+}
+.ix-check-input { border-radius: 0.3em; }
+.ix-choice input { border-radius: 50%; }
+.ix-check-input:checked { background: var(--ix-accent, #2563eb); border-color: var(--ix-accent, #2563eb); }
+.ix-check-input:checked::after { content: ""; width: 0.35em; height: 0.65em; border: solid var(--ix-accent-text, #fff); border-width: 0 0.16em 0.16em 0; transform: rotate(40deg) translateY(-0.05em); }
+.ix-choice input:checked { box-shadow: inset 0 0 0 0.28em var(--ix-surface, #0f172a); background: var(--ix-accent, #2563eb); border-color: var(--ix-accent, #2563eb); }
+.ix-button {
+  font-weight: 800; border: 0; width: 100%; max-width: 100%; box-sizing: border-box;
+  min-height: calc(var(--ix-touch, 48) * var(--u, 1px));
+  border-radius: calc(var(--ix-radius, 14) * var(--u, 1px));
+  padding: 0.35em 0.6em; display: flex; align-items: center; justify-content: center;
+  text-align: center; white-space: normal; line-height: 1.15;
+  background: var(--ix-btn, var(--ix-accent, #2563eb)); color: var(--ix-btn-text, #fff);
+  font-size: calc(var(--ix-btn-font, 28) * var(--ix-font, 1) * var(--u, 1px));
+  transition: transform var(--ix-fast, 120ms) ease-out, filter var(--ix-fast, 120ms) ease-out;
+}
+.ix-button:active:not(:disabled) { transform: scale(0.97); filter: brightness(0.82); }
+.ix-button:disabled { opacity: 0.5; filter: grayscale(0.35); }
+.ix-keys {
+  width: 100%; height: 100%; display: flex; flex-direction: column; gap: calc(0.35 * var(--u, 1px));
+  padding: calc(0.45 * var(--u, 1px)); box-sizing: border-box;
+  background: var(--ix-panel, rgba(15,23,42,.94));
+  border: 1px solid var(--ix-border, #64748b);
+  border-radius: calc(var(--ix-radius, 14) * var(--u, 1px));
+  color: var(--ix-surface-text, #f8fafc);
+}
+.ix-keys-title { display: flex; justify-content: space-between; font-weight: 700; font-size: calc(14 * var(--ix-font, 1) * var(--u, 1px)); }
+.ix-key-row { display: flex; gap: calc(0.3 * var(--u, 1px)); flex: 1; min-height: 0; }
+.ix-key {
+  flex: 1; min-width: 0; border: 0; border-radius: calc(0.45 * var(--u, 1px));
+  background: var(--ix-key, #334155); color: var(--ix-key-text, #fff);
+  font-weight: 800; font-size: calc(18 * var(--ix-key-scale, 1) * var(--ix-font, 1) * var(--u, 1px));
+  touch-action: manipulation;
+}
+.ix-key:active { filter: brightness(0.82); transform: scale(0.97); }
+.ix-key-wide { flex: 1.7; }
+.ix-key-space { flex: 5; }
+.ix-suggest {
+  position: fixed; z-index: 80; overflow: auto;
+  background: var(--ix-surface, #0f172a); color: var(--ix-surface-text, #f8fafc);
+  border: 1px solid var(--ix-border, #64748b);
+  border-radius: calc(0.6 * var(--u, 1px));
+  box-shadow: 0 12px 28px rgba(0,0,0,.35);
+  transition: opacity var(--ix-med, 250ms) ease-out;
+}
+.ix-suggest button {
+  display: block; width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--ix-border, #1e293b);
+  background: transparent; color: inherit; cursor: pointer;
+  min-height: calc(var(--ix-touch, 48) * var(--u, 1px));
+  padding: 0.4em 0.7em; font-weight: 600;
+  font-size: calc(15 * var(--ix-font, 1) * var(--u, 1px));
+}
+.ix-suggest button > :first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ix-suggest button small { display: block; color: var(--ix-border, #94a3b8); font-size: 0.8em; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ix-suggest .ix-empty { padding: 0.55em 0.7em; color: var(--ix-border, #94a3b8); font-weight: 600; }
+.ix-invalid { outline: calc(0.18 * var(--u, 1px)) solid var(--ix-danger, #ef4444) !important; }
+.ix-error { color: #fff; background: var(--ix-danger, #ef4444); font-weight: 600; font-size: calc(12 * var(--u, 1px)); padding: 0.2em 0.45em; border-radius: 0.4em; }
+.ix-touch-warn { position: absolute; left: 2px; top: 2px; z-index: 5; background: #facc15; color: #1c1917; font: 700 10px system-ui, sans-serif; padding: 1px 4px; border-radius: 4px; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) {
+  .ix-button, .ix-key, .ix-suggest { transition: none; }
+}
