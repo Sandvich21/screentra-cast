@@ -3192,13 +3192,12 @@ const Editor = {
         <div class="prop-group"><label>Font Size</label><input type="number" data-prop="fontSize" value="${this.esc(String(p.fontSize || 28))}" min="8" max="200" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Look</label>
           <select data-prop="appearance" data-button-appearance class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
-            <option value="default" ${(p.appearance || 'default') === 'default' ? 'selected' : ''}>Default blue</option>
-            <option value="color" ${p.appearance === 'color' ? 'selected' : ''}>Custom color</option>
+            <option value="color" ${p.appearance === 'image' ? '' : 'selected'}>Custom color</option>
             <option value="image" ${p.appearance === 'image' ? 'selected' : ''}>Image</option>
           </select>
-          <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Existing buttons stay blue until you choose a color or an image.</small>
+          <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Choose a color or an image. The label stays the button’s name.</small>
         </div>
-        <div data-button-color ${p.appearance === 'color' ? '' : 'hidden'}>
+        <div data-button-color ${p.appearance === 'image' ? 'hidden' : ''}>
           <div class="prop-group"><label>Background</label><input type="color" data-prop="background" value="${this.esc(/^#[0-9a-f]{6}$/i.test(String(p.background || '')) ? p.background : '#2563eb')}" style="width:100%;height:36px;"></div>
           <div class="prop-group"><label><input type="checkbox" data-prop="text_color_auto" ${p.text_color_auto !== false && !p.text_color ? 'checked' : ''}> Auto text color</label></div>
           <div class="prop-group"><label>Text color</label><input type="color" data-prop="text_color" value="${this.esc(/^#[0-9a-f]{6}$/i.test(String(p.text_color || '')) ? p.text_color : '#ffffff')}" style="width:100%;height:36px;"></div>
@@ -3581,6 +3580,11 @@ const Editor = {
           live.props[k] = radius;
           i.value = String(radius);
         } else live.props[k] = i.value;
+        // A color edit on a button that has never stored a look is the moment it becomes a custom color.
+        // Opening the panel shows Custom color and #2563eb without writing appearance.
+        if (live.type === 'button' && (k === 'background' || k === 'text_color' || k === 'text_color_auto') && live.props.appearance !== 'image' && live.props.appearance !== 'color') {
+          live.props.appearance = 'color';
+        }
         if ((w.type === 'rectangle' || w.type === 'image') && k === 'radius') {
           const radius = Math.max(0, Math.min(999, Number(i.value) || 0));
           live.props.radius = radius;
@@ -3850,7 +3854,7 @@ const Editor = {
       const colorBox = E.props.querySelector('[data-button-color]');
       const imageBox = E.props.querySelector('[data-button-image]');
       const syncLook = () => {
-        const mode = appearance ? appearance.value : 'default';
+        const mode = appearance && appearance.value === 'image' ? 'image' : 'color';
         if (colorBox) colorBox.hidden = mode !== 'color';
         if (imageBox) imageBox.hidden = mode !== 'image';
       };
