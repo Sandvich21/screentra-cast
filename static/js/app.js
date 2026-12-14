@@ -407,6 +407,7 @@ const App = {
                 if (page === 'system') this.loadSystemPage();
                 if (page === 'interactive-data' && window.DataTables) window.DataTables.load();
                 if (page === 'esign-bridge' && window.EsignBridgeAdmin) window.EsignBridgeAdmin.load();
+                if (page === 'google-directory' && window.GoogleDirectoryAdmin) window.GoogleDirectoryAdmin.load();
                 
             };
         });

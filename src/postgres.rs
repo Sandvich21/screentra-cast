@@ -41,6 +41,8 @@ const CLIENT_DISPLAY_BLACKLIST_MIGRATION: &str =
 const SIGNER_EMAIL_LOWER_INDEX_MIGRATION: &str =
     include_str!("../migrations/postgres/0015_esign_signer_email_lower.sql");
 const ESIGN_PDF_FILES_MIGRATION: &str = include_str!("../migrations/postgres/0016_esign_pdf_files.sql");
+const GOOGLE_DIRECTORY_MIGRATION: &str = include_str!("../migrations/postgres/0017_google_directory.sql");
+const OPEN_ENTRIES_MIGRATION: &str = include_str!("../migrations/postgres/0018_open_entries.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -3280,6 +3282,8 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0014_layout_destinations", crate::interactive_data::DESTINATIONS_SQL),
         ("0015_esign_signer_email_lower", SIGNER_EMAIL_LOWER_INDEX_MIGRATION),
         ("0016_esign_pdf_files", ESIGN_PDF_FILES_MIGRATION),
+        ("0017_google_directory", GOOGLE_DIRECTORY_MIGRATION),
+        ("0018_open_entries", OPEN_ENTRIES_MIGRATION),
     ] {
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])

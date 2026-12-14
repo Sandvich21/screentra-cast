@@ -67,6 +67,10 @@ pub enum WidgetType {
     Radio,
     Textbox,
     Keyboard,
+    /// Kiosk name lookup against the synced Google Workspace directory.
+    /// The player shows matches only after a few characters, never the whole list.
+    #[serde(rename = "directory-person")]
+    DirectoryPerson,
 }
 
 fn default_canvas_orientation() -> String { "landscape".to_string() }

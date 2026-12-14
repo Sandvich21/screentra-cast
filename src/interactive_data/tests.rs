@@ -333,6 +333,7 @@ fn submit(id: &str, layout_id: &str, revision: Option<i64>, values: Value) -> Su
         consent: None,
         session_id: None,
         widget_values: Default::default(),
+        close_record_id: None,
     }
 }
 

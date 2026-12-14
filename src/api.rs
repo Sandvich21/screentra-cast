@@ -1669,6 +1669,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         // E-sign bridge (screentra.esign-bridge package): a separate e-sign server (src/esign_bridge).
         .merge(crate::esign_bridge::api::router())
+        .merge(crate::google_directory::router())
         .layer(axum::middleware::from_fn_with_state(
             rate_limit_state,
             crate::api::rate_limit_files_layer,
@@ -12598,6 +12599,26 @@ fn validate_payload(widget_type: &str, payload: &serde_json::Value) -> Result<St
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             json!({ "values": values, "acknowledged": acknowledged })
+        }
+        "directory-person" => {
+            if let Some(s) = payload.as_str() {
+                if s.len() > MAX_PAYLOAD_BYTES_SMALL {
+                    return Err(format!("payload string exceeds {} bytes", MAX_PAYLOAD_BYTES_SMALL));
+                }
+                json!(s)
+            } else if let Some(obj) = payload.as_object() {
+                let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let email = obj.get("email").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if name.is_empty() || name.len() > 200 || name.chars().any(char::is_control) {
+                    return Err("directory person needs a name".into());
+                }
+                if !email.is_empty() && (email.len() > 254 || email.chars().any(char::is_control)) {
+                    return Err("directory person email is not valid".into());
+                }
+                if email.is_empty() { json!({"name": name}) } else { json!({"name": name, "email": email}) }
+            } else {
+                return Err(format!("payload shape mismatch: expected a name for directory-person, got {}", payload_type(payload)));
+            }
         }
         "textbox" | "dropdown" | "radio" => {
             let s = payload.as_str().ok_or_else(|| {
