@@ -2664,8 +2664,10 @@ async function init() {
   async function wireInteractiveRuntime(root, currentLayout, clientId) {
     if (!currentLayout || !(currentLayout.interactive || currentLayout.data_capture)) return;
     if (root.__ixScaleObserver) { root.__ixScaleObserver.disconnect(); root.__ixScaleObserver = null; }
-    if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(currentLayout)) {
-      root.style.containerType = 'size';
+    if (typeof RipleyInteractive !== 'undefined') {
+      // Classic markup does not read --u. Styled choice controls do, so the
+      // kiosk publishes the same unit the editor preview uses.
+      if (RipleyInteractive.isModern(currentLayout)) root.style.containerType = 'size';
       var applyScale = function () {
         var display = { width: root.clientWidth || 0, height: root.clientHeight || 0 };
         RipleyInteractive.mount(root, currentLayout, display, display);
@@ -2678,6 +2680,7 @@ async function init() {
       } else {
         window.addEventListener('resize', applyScale);
       }
+      if (RipleyInteractive.bindChoiceImages) RipleyInteractive.bindChoiceImages(root);
     }
     var widgets = currentLayout.widgets || [];
     bindInteractiveKeyboardRuntime(root, currentLayout);

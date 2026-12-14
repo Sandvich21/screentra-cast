@@ -1301,6 +1301,7 @@ const Editor = {
     if (!RipleyInteractive.isModern(layout)) {
       ['--ix-accent', '--ix-accent-text', '--ix-surface', '--ix-surface-text', '--ix-border', '--ix-danger', '--ix-radius', '--ix-touch', '--ix-font', '--ix-fast', '--ix-med'].forEach(name => canvas.style.removeProperty(name));
       if (frame.width && frame.height && preview) canvas.style.setProperty('--u', RipleyInteractive.displayUnit(layout, preview, frame) + 'px');
+      if (RipleyInteractive.fitAll) RipleyInteractive.fitAll(canvas);
       return;
     }
     if (!frame.width || !frame.height) return;
@@ -1352,6 +1353,7 @@ const Editor = {
     // Installed fonts (e.g. Lobster) must be loaded in the editor document for the canvas to look like the player.
     if (typeof this._fetchInstalledFonts === 'function' && !this._installedFontsPromise) this._fetchInstalledFonts().catch?.(() => {});
     E.canvas.innerHTML = widgets.slice().sort((a, b) => a.z - b.z).map(w => this.renderLayoutWidget(w)).join('');
+    if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.bindChoiceImages) RipleyInteractive.bindChoiceImages(E.canvas);
     this._fitTrafficTemplateText();
     this.bindLayoutWidgetNodes();
     this._refreshWeatherEditorPreviews();

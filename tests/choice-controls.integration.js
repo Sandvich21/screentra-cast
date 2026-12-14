@@ -84,14 +84,17 @@ const images = {
 const imageHtml = inner(images, modern);
 assert.match(imageHtml, /ix-ctl-image/);
 assert.match(imageHtml, /aria-label="Badge"/);
-assert.match(imageHtml, /--ix-img-off:url\(&quot;\/uploads\/images\/off\.png&quot;\)/);
-assert.match(imageHtml, /--ix-img-on:url\(&quot;\/uploads\/images\/on\.png&quot;\)/);
+assert.match(imageHtml, /<img class="ix-ctl-off" alt="" src="\/uploads\/images\/off\.png">/);
+assert.match(imageHtml, /<img class="ix-ctl-on" alt="" src="\/uploads\/images\/on\.png">/);
 assert.doesNotMatch(inner({ id: 'box', widget_type: 'checkbox', props: { label: 'Badge', control_style: 'image', control_image_on: '/uploads/images/on.png' } }, modern), /ix-ctl-image/);
 assert.doesNotMatch(inner({ id: 'box', widget_type: 'checkbox', props: { label: 'Badge', control_style: 'image', control_image_off: 'javascript:alert(1)', control_image_on: '/uploads/images/on.png' } }, modern), /ix-ctl-image|javascript:/);
 
 assert.match(css, /calc\(1\.2em \* var\(--ix-ctl, 1\)\)/);
+assert.match(css, /font-size:\s*inherit/);
 assert.match(css, /calc\(22 \* var\(--u, 1px\)\)/);
-assert.match(css, /background-size:\s*contain/);
+assert.match(css, /object-fit:\s*contain/);
+assert.match(css, /\.ix-off-bad/);
+assert.match(css, /\.ix-on-bad/);
 assert.match(css, /\.ix-ctl-toggle/);
 assert.match(css, /\.ix-ctl-tile:has\(:checked\)/);
 assert.match(editor, /Control size/);
@@ -100,3 +103,20 @@ assert.match(editor, /data-choice-style/);
 assert.match(editor, /browse-control-image/);
 assert.match(editor, /control_image_off/);
 assert.match(editor, /One setting covers every option/);
+assert.match(editor, /bindChoiceImages/);
+
+const playerSource = fs.readFileSync(path.join(root, 'static/js/player.js'), 'utf8');
+const wireAt = playerSource.indexOf('async function wireInteractiveRuntime');
+const wire = playerSource.slice(wireAt, wireAt + 1800);
+assert.match(wire, /mount\(root, currentLayout, display, display\)/);
+assert.match(wire, /isModern\(currentLayout\)\) root\.style\.containerType/);
+assert.match(wire, /bindChoiceImages\(root\)/);
+
+const set = [];
+context.RipleyInteractive.mount({
+  style: { setProperty: (name, value) => set.push([name, value]) },
+  dataset: {},
+  classList: { add() {}, remove() {} },
+  querySelectorAll: () => [],
+}, { canvas_orientation: 'landscape' }, { width: 1920, height: 1080 }, { width: 1920, height: 1080 });
+assert.deepStrictEqual(set, [['--u', '2px']]);

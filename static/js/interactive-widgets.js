@@ -245,8 +245,6 @@
     if (decor.scale) css += '--ix-ctl:' + decor.scale + ';';
     if (decor.onColor) css += '--ix-ctl-on:' + decor.onColor + ';';
     if (decor.offColor) css += '--ix-ctl-off:' + decor.offColor + ';';
-    if (decor.style === 'image' && decor.offImg) css += '--ix-img-off:url(&quot;' + esc(decor.offImg) + '&quot;);';
-    if (decor.style === 'image' && decor.onImg) css += '--ix-img-on:url(&quot;' + esc(decor.onImg) + '&quot;);';
     return css;
   }
   function choiceStyle(decor) {
@@ -255,6 +253,10 @@
   }
   function choiceAria(decor, label) {
     return decor.style === 'image' ? ' aria-label="' + esc(label) + '"' : '';
+  }
+  function choiceFace(decor, inputHtml) {
+    if (decor.style !== 'image') return inputHtml;
+    return '<span class="ix-ctl-face">' + inputHtml + '<img class="ix-ctl-off" alt="" src="' + esc(decor.offImg) + '"><img class="ix-ctl-on" alt="" src="' + esc(decor.onImg) + '"></span>';
   }
   function scrimClass(theme) {
     if (!theme || theme.label_scrim === 'none') return '';
@@ -277,15 +279,15 @@
     }
     if (type === 'checkbox') {
       var checkDecor = choiceDecor(p, 'checkbox');
-      return '<label class="' + choiceClass(checkDecor, 'ix-check') + '"' + fit + choiceStyle(checkDecor) + '><input class="ix-check-input" data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + choiceAria(checkDecor, p.label || 'Checkbox') + '><span class="ix-label' + scrim + '">' + esc(p.label || 'Checkbox') + '</span></label>';
+      return '<label class="' + choiceClass(checkDecor, 'ix-check') + '"' + fit + choiceStyle(checkDecor) + '>' + choiceFace(checkDecor, '<input class="ix-check-input" data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + choiceAria(checkDecor, p.label || 'Checkbox') + '>') + '<span class="ix-label' + scrim + '">' + esc(p.label || 'Checkbox') + '</span></label>';
     }
     if (type === 'checkbox-list') {
       var listDecor = choiceDecor(p, 'checkbox');
-      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;' + choiceVars(listDecor) + '"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Select') + '</legend>' + (p.options || []).map(function (o) { return '<label class="' + choiceClass(listDecor, 'ix-check') + '"><input class="ix-check-input" data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + choiceAria(listDecor, o) + '><span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
+      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;' + choiceVars(listDecor) + '"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Select') + '</legend>' + (p.options || []).map(function (o) { return '<label class="' + choiceClass(listDecor, 'ix-check') + '">' + choiceFace(listDecor, '<input class="ix-check-input" data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + choiceAria(listDecor, o) + '>') + '<span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
     }
     if (type === 'radio') {
       var radioDecor = choiceDecor(p, 'radio');
-      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;' + choiceVars(radioDecor) + '"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Pick one') + '</legend>' + (p.options || []).map(function (o) { return '<label class="' + choiceClass(radioDecor, 'ix-choice') + '"><input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + choiceAria(radioDecor, o) + '><span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
+      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;' + choiceVars(radioDecor) + '"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Pick one') + '</legend>' + (p.options || []).map(function (o) { return '<label class="' + choiceClass(radioDecor, 'ix-choice') + '">' + choiceFace(radioDecor, '<input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + choiceAria(radioDecor, o) + '>') + '<span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
     }
     if (type === 'button') {
       var label = buttonLabel(p);
@@ -359,6 +361,7 @@
       var classicScreen = display && Number(display.width) && Number(display.height) ? display : { width: rootEl.clientWidth, height: rootEl.clientHeight };
       var classicBox = frame && Number(frame.width) && Number(frame.height) ? frame : classicScreen;
       if (rootEl.style && rootEl.style.setProperty) rootEl.style.setProperty('--u', displayUnit(layout, classicScreen, classicBox) + 'px');
+      fitAll(rootEl);
       return;
     }
     if (rootEl.dataset) rootEl.dataset.ixModern = '1';
@@ -399,6 +402,19 @@
     });
   }
   function suggestionClass(layout) { return isModern(layout) ? 'ix-suggest' : ''; }
+  function bindChoiceImages(rootEl) {
+    if (!rootEl || !rootEl.querySelectorAll) return;
+    rootEl.querySelectorAll('.ix-ctl-image').forEach(function (host) {
+      [['.ix-ctl-off', 'ix-off-bad'], ['.ix-ctl-on', 'ix-on-bad']].forEach(function (pair) {
+        var img = host.querySelector(pair[0]);
+        var bad = pair[1];
+        if (!img) { if (host.classList) host.classList.add(bad); return; }
+        function fail() { if (host.classList) host.classList.add(bad); }
+        img.addEventListener('error', fail);
+        if (img.complete && img.naturalWidth === 0) fail();
+      });
+    });
+  }
   var api = {
     PRESETS: PRESETS,
     RESOLUTIONS: RESOLUTIONS,
@@ -418,6 +434,7 @@
     mount: mount,
     fitAll: fitAll,
     suggestionClass: suggestionClass,
+    bindChoiceImages: bindChoiceImages,
     choiceStyled: function (w) {
       var type = String((w && (w.widget_type || w.type)) || '');
       if (type !== 'checkbox' && type !== 'checkbox-list' && type !== 'radio') return false;
