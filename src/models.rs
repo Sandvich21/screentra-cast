@@ -431,3 +431,83 @@ pub struct NewsHeadline {
     #[serde(default)]
     pub source: String,
 }
+
+#[cfg(test)]
+mod keyboard_layout_compat {
+    use super::*;
+    use serde_json::json;
+
+    fn layout(value: serde_json::Value) -> Layout {
+        serde_json::from_value(value).expect("layout json")
+    }
+
+    #[test]
+    fn old_layouts_without_a_keyboard_dock_keep_their_geometry() {
+        let raw = json!({
+            "id": "lobby", "name": "Lobby",
+            "widgets": [{
+                "id": "keys", "widget_type": "keyboard",
+                "x": 0.0, "y": 70.0, "w": 100.0, "h": 28.0, "z": 5,
+                "props": {"label": "Keyboard", "mode": "full", "visibility": "on_focus"}
+            }, {
+                "id": "name", "type": "textbox",
+                "x": 10.0, "y": 60.0, "w": 40.0, "h": 8.0, "z": 2,
+                "props": {"label": "Name"}
+            }]
+        });
+        let parsed = layout(raw);
+        assert_eq!(parsed.widgets[0].widget_type, WidgetType::Keyboard);
+        assert_eq!(parsed.widgets[1].widget_type, WidgetType::Textbox);
+        assert_eq!(parsed.widgets[1].y, 60.0);
+        assert!(parsed.widgets[1].props.get("open_state").is_none());
+        assert!(parsed.widgets[0].props.get("dock").is_none());
+        let back = serde_json::to_value(&parsed).unwrap();
+        assert!(back.get("keyboard").is_none());
+        let again = layout(back);
+        assert_eq!(again.widgets[1].x, 10.0);
+        assert_eq!(again.widgets[0].h, 28.0);
+    }
+
+    #[test]
+    fn keyboard_dock_and_open_state_round_trip_without_moving_the_closed_layout() {
+        let raw = json!({
+            "id": "lobby", "name": "Lobby",
+            "widgets": [{
+                "id": "keys", "widget_type": "keyboard",
+                "x": 0.0, "y": 72.0, "w": 100.0, "h": 26.0, "z": 8,
+                "props": {
+                    "mode": "full", "visibility": "on_focus",
+                    "dock": {
+                        "mode": "custom", "idle_seconds": 30, "duration_ms": 250,
+                        "animate": true, "panel": "centered",
+                        "key_color": "#334155", "key_text": "#ffffff", "key_scale": 1.1
+                    }
+                }
+            }, {
+                "id": "name", "widget_type": "textbox",
+                "x": 10.0, "y": 64.0, "w": 40.0, "h": 8.0, "z": 2,
+                "props": {"label": "Name", "open_state": {"x": 10.0, "y": 20.0, "w": 40.0, "h": 8.0, "hidden": false}}
+            }, {
+                "id": "logo", "widget_type": "image",
+                "x": 4.0, "y": 4.0, "w": 20.0, "h": 12.0, "z": 1,
+                "props": {"url": "/uploads/images/logo.png", "open_state": {"hidden": true}}
+            }]
+        });
+        let parsed = layout(raw);
+        assert_eq!(parsed.widgets[1].x, 10.0);
+        assert_eq!(parsed.widgets[1].y, 64.0);
+        assert_eq!(parsed.widgets[1].props["open_state"]["y"], 20.0);
+        assert_eq!(parsed.widgets[0].props["dock"]["mode"], "custom");
+        assert_eq!(parsed.widgets[0].props["dock"]["idle_seconds"], 30);
+        assert_eq!(parsed.widgets[2].props["open_state"]["hidden"], true);
+        assert_eq!(parsed.widgets[2].y, 4.0);
+        let back = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(back["widgets"][1]["x"], 10.0);
+        assert_eq!(back["widgets"][1]["y"], 64.0);
+        assert_eq!(back["widgets"][1]["props"]["open_state"]["y"], 20.0);
+        assert_eq!(back["widgets"][0]["props"]["dock"]["panel"], "centered");
+        let again = layout(back);
+        assert_eq!(again.widgets[0].props["dock"]["duration_ms"], 250);
+        assert!(again.widgets[1].props["label"].as_str().unwrap() == "Name");
+    }
+}
