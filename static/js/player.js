@@ -1326,6 +1326,32 @@ function interactiveKeyboardRows(mode, p) {
 
 // Dock settings live on the keyboard widget (props.dock) so older layouts keep
 // their geometry. layout.keyboard is accepted too when a snapshot carries it.
+function ripleyShadeHex(hex, amount) {
+  var h = String(hex || '').replace('#', '');
+  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  if (!/^[0-9a-fA-F]{6}$/.test(h)) return hex;
+  function channel(index) {
+    var value = parseInt(h.slice(index, index + 2), 16);
+    var next = amount >= 0 ? value + (255 - value) * amount : value * (1 + amount);
+    next = Math.max(0, Math.min(255, Math.round(next)));
+    return (next < 16 ? '0' : '') + next.toString(16);
+  }
+  return '#' + channel(0) + channel(2) + channel(4);
+}
+function ripleyContrastHex(hex) {
+  var h = String(hex || '').replace('#', '');
+  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  if (!/^[0-9a-fA-F]{6}$/.test(h)) return '#ffffff';
+  var r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.58 ? '#0f172a' : '#ffffff';
+}
+function ripleyKeyboardLatchColor(hex) {
+  var h = String(hex || '').replace('#', '');
+  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  var r = parseInt(h.slice(0, 2), 16) || 0, g = parseInt(h.slice(2, 4), 16) || 0, b = parseInt(h.slice(4, 6), 16) || 0;
+  var light = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.55;
+  return ripleyShadeHex(hex, light ? -0.28 : 0.38);
+}
 function ripleyKeyboardConfig(layout) {
   var raw = (layout && layout.keyboard && typeof layout.keyboard === 'object') ? layout.keyboard : null;
   if (!raw) {
@@ -1447,13 +1473,14 @@ function buildInteractiveKeyboardHTML(w) {
   function flexFor(k){ return k === 'space' ? 5 : (k === 'backspace' || k === 'enter' || k === 'shift' || k === 'symbols' || k === 'clear' ? 1.7 : 1); }
   var title = p.label || (mode === 'number' ? 'Number Pad' : (mode === 'full_keyboard' ? 'Full Keyboard' : 'Keyboard'));
   var keyBg = dock.key_color || '#334155';
+  var modifierBg = dock.key_color ? keyBg : '#475569';
   var keyFg = dock.key_text || '#fff';
   var panelBg = dock.panel_color || 'rgba(15,23,42,.94)';
   var scale = dock.key_scale || 1;
   var keyFont = 'font:800 clamp(' + Math.round(12 * scale) + 'px,' + (1.65 * scale).toFixed(2) + 'vw,' + Math.round(24 * scale) + 'px) system-ui,sans-serif;';
   return '<div class="interactive-live-keyboard ' + (hidden ? 'keyboard-hidden-until-focus' : '') + '" data-interactive-keyboard="1" data-keyboard-mode="' + ripleyTplEsc(mode) + '" data-keyboard-visibility="' + ripleyTplEsc(p.visibility || 'on_focus') + '" data-keyboard-shift="0" data-keyboard-symbols="0" style="width:100%;height:100%;display:flex;flex-direction:column;gap:.35rem;padding:.45rem;box-sizing:border-box;background:' + panelBg + ';border:1px solid rgba(148,163,184,.45);border-radius:14px;box-shadow:0 12px 28px rgba(0,0,0,.32);">' +
     '<div style="color:#e2e8f0;font:700 clamp(12px,1.5vw,18px) system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;"><span>' + ripleyTplEsc(title) + '</span><small style="color:#94a3b8;font-weight:600;">' + (hidden ? 'tap input' : 'always on') + '</small></div>' +
-    rows.map(function(row){ return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function(k){ return '<button type="button" data-interactive-key="' + ripleyTplEsc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? '#475569' : keyBg) + ';color:' + keyFg + ';' + keyFont + 'touch-action:manipulation;">' + ripleyTplEsc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
+    rows.map(function(row){ return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function(k){ return '<button type="button" data-interactive-key="' + ripleyTplEsc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? modifierBg : keyBg) + ';color:' + keyFg + ';' + keyFont + 'touch-action:manipulation;">' + ripleyTplEsc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
     '</div>';
 }
 
@@ -1622,8 +1649,26 @@ function bindInteractiveKeyboardRuntime(root, layout) {
           kbd.querySelectorAll('[data-interactive-key]').forEach(function(b){
             var k = b.dataset.interactiveKey;
             var staticLabels = {backspace:'⌫', space:'Space', clear:'Clear', enter:'Done', tab:'Tab', arrowleft:'←', arrowright:'→'};
-            if (k === 'shift') { b.textContent = shifted ? 'Shift ✓' : 'Shift'; b.style.background = shifted ? '#2563eb' : '#475569'; return; }
-            if (k === 'symbols') { b.textContent = symbols ? 'ABC' : '?123'; b.style.background = symbols ? '#2563eb' : '#475569'; return; }
+            if (k === 'shift' || k === 'symbols') {
+              var latched = k === 'shift' ? shifted : symbols;
+              b.textContent = k === 'shift' ? (latched ? 'Shift ✓' : 'Shift') : (latched ? 'ABC' : '?123');
+              var chosen = '';
+              var shell = kbd.closest && kbd.closest('[data-ripley-widget-id]');
+              var widget = shell && widgetRecord(shell.getAttribute('data-ripley-widget-id'));
+              var rawColor = widget && widget.props && widget.props.dock && widget.props.dock.key_color;
+              if (/^#[0-9a-fA-F]{3,8}$/.test(String(rawColor || ''))) chosen = String(rawColor);
+              if (!chosen) {
+                b.style.background = latched ? '#2563eb' : '#475569';
+                b.style.color = '';
+                b.style.boxShadow = '';
+                return;
+              }
+              var latchedBg = ripleyKeyboardLatchColor(chosen);
+              b.style.background = latched ? latchedBg : chosen;
+              b.style.color = latched ? ripleyContrastHex(latchedBg) : '';
+              b.style.boxShadow = latched ? 'inset 0 0 0 3px ' + ripleyContrastHex(latchedBg) : '';
+              return;
+            }
             b.textContent = staticLabels[k] || keyToChar(kbd, k);
           });
         }

@@ -387,6 +387,7 @@ const Editor = {
         this.selectedWidgetIds = [];
         this.selectedWidget = null;
         this._syncSelectionClasses();
+        this._syncKeyboardPreviewForSelection();
         this.renderProps();
       }
     };
@@ -482,10 +483,16 @@ const Editor = {
       this.renderProps();
       return;
     }
+    if (!command && !e.altKey && key === 'k' && this._keyboardWidgets().length) {
+      e.preventDefault();
+      this._toggleKeyboardPreviewManual();
+      return;
+    }
     if (e.key === 'Escape' && this.selectedWidgetId && !document.querySelector('.interactive-context-menu')) {
       this.selectedWidgetId = null;
       this.selectedWidgetIds = [];
       this.selectedWidget = null;
+      this._syncKeyboardPreviewForSelection();
       this.renderCanvas();
       this.renderProps();
       return;
@@ -1294,6 +1301,7 @@ const Editor = {
     this._refreshWeatherEditorPreviews();
     this._refreshTrafficEditorPreviews();
     this._refreshCalendarEditorPreviews();
+    this._updateKeyboardToolbar();
   },
 
   _weatherIconHtml(code, isNight, props = {}) {
@@ -1518,6 +1526,242 @@ const Editor = {
     this.saveCurrent();
   },
 
+  _textEntryWidget(w) {
+    const type = w && (w.type || w.widget_type);
+    return type === 'textbox' || type === 'directory-person' || type === 'keyboard';
+  },
+
+  _layoutHasTextInput() {
+    return (this.currentLayout?.widgets || []).some(w => {
+      const type = w.type || w.widget_type;
+      return type === 'textbox' || type === 'directory-person';
+    });
+  },
+
+  _markKeyboardPreviewManual() {
+    this._keyboardPreviewManual = true;
+    this._keyboardPreviewAuto = false;
+  },
+
+  _syncKeyboardPreviewForSelection() {
+    const wantsOpen = this._textEntryWidget(this.selectedWidget) && this._keyboardWidgets().length > 0;
+    if (wantsOpen) {
+      this._scrollKeyboardSection = true;
+      if (this.keyboardPreview !== 'open') {
+        this._keyboardPreviewAuto = true;
+        this._setKeyboardPreview('open');
+        return;
+      }
+      this.renderProps();
+      return;
+    }
+    if (this._keyboardPreviewAuto && !this._keyboardPreviewManual && this.keyboardPreview === 'open') {
+      this._keyboardPreviewAuto = false;
+      this._setKeyboardPreview('closed');
+    }
+  },
+
+  _toggleKeyboardPreviewManual() {
+    if (!this._keyboardWidgets().length) return;
+    this._markKeyboardPreviewManual();
+    this._setKeyboardPreview(this.keyboardPreview === 'open' ? 'closed' : 'open');
+  },
+
+  _addKeyboardWidget() {
+    if (!this.currentLayout || this._keyboardWidgets().length) return;
+    const id = this.uid();
+    const widget = this.makeLayoutWidget('keyboard', id, 4, 64);
+    widget.w = 92;
+    widget.h = 32;
+    widget.y = 66;
+    const existingZ = (this.currentLayout.widgets || []).reduce((max, item) => Math.max(max, Number(item.z) || 0), -1);
+    widget.z = existingZ + 1;
+    (this.currentLayout.widgets = this.currentLayout.widgets || []).push(widget);
+    this.selectedWidgetId = id;
+    this.selectedWidgetIds = [id];
+    this.selectedWidget = widget;
+    this.paneMode = 'widget';
+    this._keyboardPreviewAuto = true;
+    this._keyboardPreviewManual = false;
+    this.keyboardPreview = 'open';
+    this._scrollKeyboardSection = true;
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
+  },
+
+  _keyboardSectionHtml() {
+    const widgets = this.currentLayout?.widgets || [];
+    const hasKeyboard = widgets.some(w => (w.type || w.widget_type) === 'keyboard');
+    if (!hasKeyboard) return '';
+    const rawDock = (widgets.find(w => (w.type || w.widget_type) === 'keyboard')?.props?.dock) || {};
+    const dock = this.normalizeKeyboardDock(rawDock);
+    const preview = this.keyboardPreview === 'open' ? 'open' : 'closed';
+    const fieldStyle = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    const idleShown = Number.isFinite(Number(rawDock.idle_seconds)) ? Number(rawDock.idle_seconds) : 30;
+    const durationShown = Number.isFinite(Number(rawDock.duration_ms)) ? Number(rawDock.duration_ms) : 250;
+    const scaleShown = Number.isFinite(Number(rawDock.key_scale)) ? Number(rawDock.key_scale) : 1;
+    return `
+      <details class="tpl-prop-section" open data-keyboard-section>
+        <summary><span>On-screen keyboard</span><small>${preview === 'open' ? 'Keyboard open' : 'Keyboard closed'}</small></summary>
+        <div class="tpl-prop-section-body">
+          <div class="prop-group" style="display:flex;gap:.5rem;">
+            <button type="button" data-keyboard-preview="closed" class="btn ${preview === 'closed' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">Keyboard closed</button>
+            <button type="button" data-keyboard-preview="open" class="btn ${preview === 'open' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">Keyboard open</button>
+          </div>
+          <div class="prop-group"><label>When a text field is focused</label>
+            <select data-keyboard-dock="mode" class="select" style="${fieldStyle}">
+              <option value="shift" ${dock.mode === 'shift' ? 'selected' : ''}>Shift content up</option>
+              <option value="overlay" ${dock.mode === 'overlay' ? 'selected' : ''}>Cover the bottom</option>
+              <option value="custom" ${dock.mode === 'custom' ? 'selected' : ''}>Custom arrangement</option>
+            </select>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${dock.mode === 'custom' ? 'In Keyboard open, drag, resize, or hide widgets. Anything you leave alone keeps its closed place.' : 'Shift slides the focused field above the keyboard. Overlay leaves the layout where it is and covers the bottom.'}</small>
+          </div>
+          <div class="prop-row" style="display:flex;gap:8px;">
+            <div class="prop-group" style="flex:1;"><label>Idle close (seconds)</label><input type="number" min="5" max="600" step="1" data-keyboard-dock="idle_seconds" value="${idleShown}" class="text-input" style="${fieldStyle}"></div>
+            <div class="prop-group" style="flex:1;"><label>Slide (ms)</label><input type="number" min="0" max="2000" step="10" data-keyboard-dock="duration_ms" value="${durationShown}" class="text-input" style="${fieldStyle}"></div>
+          </div>
+          <div class="prop-group"><label style="display:flex;align-items:center;gap:.5rem;cursor:pointer;"><input type="checkbox" data-keyboard-dock="animate" ${rawDock.animate === false ? '' : 'checked'}> <span>Animate between closed and open</span></label><small class="tpl-field-help" style="display:block;color:#888;">About 250ms ease-out. Turning this off, or a reduced-motion setting, snaps instead. Toggling the preview plays the same animation.</small></div>
+          <div class="prop-group"><label>Panel</label>
+            <select data-keyboard-dock="panel" class="select" style="${fieldStyle}">
+              <option value="placed" ${dock.panel === 'placed' ? 'selected' : ''}>As placed</option>
+              <option value="full" ${dock.panel === 'full' ? 'selected' : ''}>Full width</option>
+              <option value="centered" ${dock.panel === 'centered' ? 'selected' : ''}>Centered</option>
+            </select>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Used while the keyboard is open in shift and overlay. Custom uses the keyboard's place on the canvas.</small>
+          </div>
+          <div class="prop-row" style="display:flex;gap:8px;">
+            <div class="prop-group" style="flex:1;"><label>Key color</label><input type="color" data-keyboard-dock="key_color" value="${this.esc(/^#[0-9a-fA-F]{6}$/.test(String(dock.key_color || '')) ? dock.key_color : '#334155')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+            <div class="prop-group" style="flex:1;"><label>Key text</label><input type="color" data-keyboard-dock="key_text" value="${this.esc(/^#[0-9a-fA-F]{6}$/.test(String(dock.key_text || '')) ? dock.key_text : '#ffffff')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+            <div class="prop-group" style="flex:1;"><label>Panel</label><input type="color" data-keyboard-dock="panel_color" value="${this.esc(/^#[0-9a-fA-F]{6}$/.test(String(dock.panel_color || '')) ? dock.panel_color : '#0f172a')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+          </div>
+          <div class="prop-group"><label>Key size <span data-keyboard-scale-readout>${scaleShown.toFixed(2)}</span></label><input type="range" min="0.6" max="1.6" step="0.05" data-keyboard-dock="key_scale" value="${scaleShown}" style="width:100%;"></div>
+        </div>
+      </details>`;
+  },
+
+  _keyboardPopoverHtml() {
+    const widgets = this.currentLayout?.widgets || [];
+    const rawDock = (widgets.find(w => (w.type || w.widget_type) === 'keyboard')?.props?.dock) || {};
+    const dock = this.normalizeKeyboardDock(rawDock);
+    const field = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    const idle = Number.isFinite(Number(rawDock.idle_seconds)) ? Number(rawDock.idle_seconds) : 30;
+    const duration = Number.isFinite(Number(rawDock.duration_ms)) ? Number(rawDock.duration_ms) : 250;
+    const scale = Number.isFinite(Number(rawDock.key_scale)) ? Number(rawDock.key_scale) : 1;
+    const color = value => /^#[0-9a-fA-F]{6}$/.test(String(value || '')) ? value : '';
+    return `
+      <div class="prop-group"><label>When a text field is focused</label>
+        <select data-keyboard-dock="mode" class="select" style="${field}">
+          <option value="shift" ${dock.mode === 'shift' ? 'selected' : ''}>Shift content up</option>
+          <option value="overlay" ${dock.mode === 'overlay' ? 'selected' : ''}>Cover the bottom</option>
+          <option value="custom" ${dock.mode === 'custom' ? 'selected' : ''}>Custom arrangement</option>
+        </select>
+      </div>
+      <div class="prop-row" style="display:flex;gap:8px;">
+        <div class="prop-group" style="flex:1;"><label>Idle close (seconds)</label><input type="number" min="5" max="600" step="1" data-keyboard-dock="idle_seconds" value="${idle}" class="text-input" style="${field}"></div>
+        <div class="prop-group" style="flex:1;"><label>Slide (ms)</label><input type="number" min="0" max="2000" step="10" data-keyboard-dock="duration_ms" value="${duration}" class="text-input" style="${field}"></div>
+      </div>
+      <div class="prop-group"><label>Key size <span data-keyboard-scale-readout>${scale.toFixed(2)}</span></label><input type="range" min="0.6" max="1.6" step="0.05" data-keyboard-dock="key_scale" value="${scale}" style="width:100%;"></div>
+      <div class="prop-row" style="display:flex;gap:8px;">
+        <div class="prop-group" style="flex:1;"><label>Key color</label><input type="color" data-keyboard-dock="key_color" value="${this.esc(color(dock.key_color) || '#334155')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+        <div class="prop-group" style="flex:1;"><label>Key text</label><input type="color" data-keyboard-dock="key_text" value="${this.esc(color(dock.key_text) || '#ffffff')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+        <div class="prop-group" style="flex:1;"><label>Panel</label><input type="color" data-keyboard-dock="panel_color" value="${this.esc(color(dock.panel_color) || '#0f172a')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+      </div>`;
+  },
+
+  _wireKeyboardDockControls(root) {
+    if (!root) return;
+    root.querySelectorAll('[data-keyboard-dock]').forEach(el => {
+      if (el.dataset.keyboardWired === '1') return;
+      el.dataset.keyboardWired = '1';
+      const write = () => {
+        const key = el.getAttribute('data-keyboard-dock');
+        const patch = {};
+        if (el.type === 'checkbox') patch[key] = !!el.checked;
+        else if (key === 'idle_seconds' || key === 'duration_ms' || key === 'key_scale') patch[key] = Number(el.value);
+        else patch[key] = el.value;
+        this._writeKeyboardDock(patch);
+        const readout = root.querySelector('[data-keyboard-scale-readout]');
+        if (readout && key === 'key_scale') readout.textContent = Number(el.value).toFixed(2);
+        this.renderCanvas();
+        if (key === 'mode' || key === 'key_color' || key === 'key_text' || key === 'panel_color') this.renderProps();
+        this._updateKeyboardToolbar();
+      };
+      el.onchange = write;
+      if (el.type === 'range') el.oninput = write;
+    });
+  },
+
+  _bindKeyboardToolbar() {
+    if (this._keyboardToolbarBound || !document.getElementById) return;
+    const toggle = document.getElementById('keyboard-preview-toggle');
+    const arrow = document.getElementById('keyboard-settings-toggle');
+    const pop = document.getElementById('keyboard-settings-popover');
+    const resolution = document.getElementById('canvas-preview-resolution');
+    if (!toggle || !arrow || !pop) return;
+    this._keyboardToolbarBound = true;
+    toggle.addEventListener('click', () => {
+      if (toggle.dataset.mode === 'add') this._addKeyboardWidget();
+      else this._toggleKeyboardPreviewManual();
+    });
+    arrow.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const open = pop.hidden;
+      pop.hidden = !open;
+      arrow.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open) {
+        pop.innerHTML = this._keyboardPopoverHtml();
+        this._wireKeyboardDockControls(pop);
+      }
+    });
+    document.addEventListener('click', (event) => {
+      const bar = document.getElementById('keyboard-toolbar');
+      if (!bar || bar.contains(event.target)) return;
+      pop.hidden = true;
+      arrow.setAttribute('aria-expanded', 'false');
+    });
+    if (resolution) resolution.addEventListener('change', () => {
+      this.previewResolution = resolution.value;
+      this.renderCanvas();
+      this.renderProps();
+    });
+  },
+
+  _updateKeyboardToolbar() {
+    if (!document.getElementById) return;
+    this._bindKeyboardToolbar();
+    const bar = document.getElementById('keyboard-toolbar');
+    const toggle = document.getElementById('keyboard-preview-toggle');
+    const arrow = document.getElementById('keyboard-settings-toggle');
+    const resolution = document.getElementById('canvas-preview-resolution');
+    if (resolution && typeof RipleyInteractive !== 'undefined') {
+      const current = this.previewResolution || '1080p';
+      const options = RipleyInteractive.RESOLUTIONS.map(item => `<option value="${item.id}" ${item.id === current ? 'selected' : ''}>${item.label}</option>`).join('');
+      if (resolution.dataset.options !== options) {
+        resolution.innerHTML = options;
+        resolution.dataset.options = options;
+      }
+      resolution.value = current;
+    }
+    if (!bar || !toggle) return;
+    const hasKeyboard = this._keyboardWidgets().length > 0;
+    const hasText = this._layoutHasTextInput();
+    bar.hidden = !(hasKeyboard || hasText);
+    if (!hasKeyboard) {
+      toggle.dataset.mode = 'add';
+      toggle.textContent = '⌨ Add keyboard';
+      toggle.title = 'Add an on-screen keyboard';
+      if (arrow) arrow.hidden = true;
+      return;
+    }
+    toggle.dataset.mode = 'preview';
+    const open = this.keyboardPreview === 'open';
+    toggle.textContent = open ? '⌨ Keyboard: Open' : '⌨ Keyboard: Closed';
+    toggle.title = 'Preview keyboard (K)';
+    toggle.setAttribute('aria-pressed', open ? 'true' : 'false');
+    if (arrow) arrow.hidden = false;
+  },
+
   _setKeyboardPreview(next) {
     const canvas = this.el && this.el.canvas;
     const first = new Map();
@@ -1529,6 +1773,7 @@ const Editor = {
       });
     }
     this.keyboardPreview = next === 'open' ? 'open' : 'closed';
+    this._updateKeyboardToolbar();
     this.renderCanvas();
     this.renderProps();
     const ms = this._keyboardMotionMs();
@@ -2118,7 +2363,11 @@ const Editor = {
         ? [['`', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '='], ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'], ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'], ['Z', 'X', 'C', 'V', 'B', 'N', 'M', ',', '.', '/'], ['Shift', 'Space', '⌫', 'Enter']]
         : [['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'], ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'], ['Z', 'X', 'C', 'V', 'B', 'N', 'M', '⌫'], ['Space', 'Clear', 'Enter']];
     const label = this.esc(p.label || 'Keyboard');
-    const keyHtml = key => `<span style="flex:1;min-width:0;display:flex;align-items:center;justify-content:center;border-radius:6px;background:${this.esc(keyBg)};color:${this.esc(keyFg)};font:700 clamp(${Math.round(8 * scale)}px,${(1.6 * scale).toFixed(2)}cqw,${Math.round(18 * scale)}px) system-ui,sans-serif;">${this.esc(key)}</span>`;
+    const keyHtml = key => {
+      const modifier = !dock.key_color && (key === 'Shift' || key === '?123');
+      const bg = modifier ? '#475569' : keyBg;
+      return `<span style="flex:1;min-width:0;display:flex;align-items:center;justify-content:center;border-radius:6px;background:${this.esc(bg)};color:${this.esc(keyFg)};font:700 clamp(${Math.round(8 * scale)}px,${(1.6 * scale).toFixed(2)}cqw,${Math.round(18 * scale)}px) system-ui,sans-serif;">${this.esc(key)}</span>`;
+    };
     return `<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:.25rem;padding:.35rem;box-sizing:border-box;background:${this.esc(panelBg)};border:1px solid rgba(148,163,184,.45);border-radius:8px;pointer-events:none;overflow:hidden;">
       <div style="color:#e2e8f0;font:700 clamp(9px,1.8cqw,16px) system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;flex:0 0 auto;"><span>${label}</span><small style="color:#94a3b8;font-weight:600;">${mode === 'number' ? 'number pad' : 'input keys'}</small></div>
       <div style="display:flex;flex-direction:column;gap:.25rem;flex:1;min-height:0;">${rows.map(row => `<div style="display:flex;gap:.25rem;flex:1;min-height:0;">${row.map(keyHtml).join('')}</div>`).join('')}</div>
@@ -2498,6 +2747,7 @@ const Editor = {
         }
         this._pendingCollapse = null;
         this.renderProps();
+        this._syncKeyboardPreviewForSelection();
       };
       node.oncontextmenu = e => {
         e.preventDefault();
@@ -2650,18 +2900,44 @@ const Editor = {
         // Rotation / set settings live in the Slideshow pane (own ids and handlers); link to it from here.
         E.props.insertAdjacentHTML('beforeend', '<div class="prop-group" style="margin-top:10px;"><button type="button" class="btn btn-secondary btn-sm" data-open-rotation style="width:100%;">🔁 Rotation &amp; set settings…</button></div>');
         E.props.querySelector('[data-open-rotation]')?.addEventListener('click', () => { this.paneMode = 'slideshow'; this.renderProps(); });
+        this._finishProps();
         return;
       }
       const multi = this._selectionIds();
       if (multi.length > 1) {
         this.renderMultiSelectionProps(multi);
+        this._finishProps();
         return;
       }
       this.renderLayoutWidgetProps(this.selectedWidget);
+      if (this._textEntryWidget(this.selectedWidget)) {
+        const section = this._keyboardSectionHtml();
+        if (section) {
+          this.el.props.insertAdjacentHTML('beforeend', section);
+          const node = this.el.props.querySelector('[data-keyboard-section]');
+          node?.querySelectorAll('[data-keyboard-preview]').forEach(btn => {
+            btn.onclick = () => {
+              this._markKeyboardPreviewManual();
+              this._setKeyboardPreview(btn.getAttribute('data-keyboard-preview'));
+            };
+          });
+          this._wireKeyboardDockControls(node);
+        }
+      }
+      this._finishProps();
       return;
     }
     // mode === 'page' — Canvas Properties for the current layout
     this.renderLayoutCanvasProperties();
+    this._finishProps();
+  },
+
+  _finishProps() {
+    this._updateKeyboardToolbar();
+    if (!this._scrollKeyboardSection) return;
+    this._scrollKeyboardSection = false;
+    const section = this.el?.props?.querySelector('[data-keyboard-section]');
+    if (section && section.scrollIntoView) section.scrollIntoView({ block: 'nearest' });
   },
 
   renderLayoutSlideshowProperties() {
@@ -2952,51 +3228,7 @@ const Editor = {
         </div>
       </details>
     ` : '';
-    const hasKeyboard = widgets.some(w => (w.type || w.widget_type) === 'keyboard');
-    const rawDock = (widgets.find(w => (w.type || w.widget_type) === 'keyboard')?.props?.dock) || {};
-    const dock = hasKeyboard ? this.normalizeKeyboardDock(rawDock) : null;
-    const preview = this.keyboardPreview === 'open' ? 'open' : 'closed';
-    const fieldStyle = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
-    const idleShown = Number.isFinite(Number(rawDock.idle_seconds)) ? Number(rawDock.idle_seconds) : 30;
-    const durationShown = Number.isFinite(Number(rawDock.duration_ms)) ? Number(rawDock.duration_ms) : 250;
-    const scaleShown = Number.isFinite(Number(rawDock.key_scale)) ? Number(rawDock.key_scale) : 1;
-    const keyboardSection = hasKeyboard ? `
-      <details class="tpl-prop-section" open>
-        <summary><span>On-screen keyboard</span><small>${preview === 'open' ? 'Keyboard open' : 'Keyboard closed'}</small></summary>
-        <div class="tpl-prop-section-body">
-          <div class="prop-group" style="display:flex;gap:.5rem;">
-            <button type="button" data-keyboard-preview="closed" class="btn ${preview === 'closed' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">Keyboard closed</button>
-            <button type="button" data-keyboard-preview="open" class="btn ${preview === 'open' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">Keyboard open</button>
-          </div>
-          <div class="prop-group"><label>When a text field is focused</label>
-            <select data-keyboard-dock="mode" class="select" style="${fieldStyle}">
-              <option value="shift" ${dock.mode === 'shift' ? 'selected' : ''}>Shift content up</option>
-              <option value="overlay" ${dock.mode === 'overlay' ? 'selected' : ''}>Cover the bottom</option>
-              <option value="custom" ${dock.mode === 'custom' ? 'selected' : ''}>Custom arrangement</option>
-            </select>
-            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${dock.mode === 'custom' ? 'In Keyboard open, drag, resize, or hide widgets. Anything you leave alone keeps its closed place.' : 'Shift slides the focused field above the keyboard. Overlay leaves the layout where it is and covers the bottom.'}</small>
-          </div>
-          <div class="prop-row" style="display:flex;gap:8px;">
-            <div class="prop-group" style="flex:1;"><label>Idle close (seconds)</label><input type="number" min="5" max="600" step="1" data-keyboard-dock="idle_seconds" value="${idleShown}" class="text-input" style="${fieldStyle}"></div>
-            <div class="prop-group" style="flex:1;"><label>Slide (ms)</label><input type="number" min="0" max="2000" step="10" data-keyboard-dock="duration_ms" value="${durationShown}" class="text-input" style="${fieldStyle}"></div>
-          </div>
-          <div class="prop-group"><label style="display:flex;align-items:center;gap:.5rem;cursor:pointer;"><input type="checkbox" data-keyboard-dock="animate" ${rawDock.animate === false ? '' : 'checked'}> <span>Animate between closed and open</span></label><small class="tpl-field-help" style="display:block;color:#888;">About 250ms ease-out. Turning this off, or a reduced-motion setting, snaps instead. Toggling the preview plays the same animation.</small></div>
-          <div class="prop-group"><label>Panel</label>
-            <select data-keyboard-dock="panel" class="select" style="${fieldStyle}">
-              <option value="placed" ${dock.panel === 'placed' ? 'selected' : ''}>As placed</option>
-              <option value="full" ${dock.panel === 'full' ? 'selected' : ''}>Full width</option>
-              <option value="centered" ${dock.panel === 'centered' ? 'selected' : ''}>Centered</option>
-            </select>
-            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Used while the keyboard is open in shift and overlay. Custom uses the keyboard's place on the canvas.</small>
-          </div>
-          <div class="prop-row" style="display:flex;gap:8px;">
-            <div class="prop-group" style="flex:1;"><label>Key color</label><input type="color" data-keyboard-dock="key_color" value="${this.esc(dock.key_color || '#334155')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
-            <div class="prop-group" style="flex:1;"><label>Key text</label><input type="color" data-keyboard-dock="key_text" value="${this.esc(dock.key_text || '#ffffff')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
-            <div class="prop-group" style="flex:1;"><label>Panel</label><input type="color" data-keyboard-dock="panel_color" value="${this.esc(dock.panel_color || '#0f172a')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
-          </div>
-          <div class="prop-group"><label>Key size <span data-keyboard-scale-readout>${scaleShown.toFixed(2)}</span></label><input type="range" min="0.6" max="1.6" step="0.05" data-keyboard-dock="key_scale" value="${scaleShown}" style="width:100%;"></div>
-        </div>
-      </details>` : '';
+    const keyboardSection = this._keyboardSectionHtml();
     E.props.insertAdjacentHTML('beforeend', `
       <details class="tpl-prop-section" open>
         <summary><span>Canvas</span><small>${widgets.length} widget${widgets.length === 1 ? '' : 's'}</small></summary>
@@ -3073,7 +3305,10 @@ const Editor = {
       if (el.type === 'range') el.oninput = write;
     });
     E.props.querySelectorAll('[data-keyboard-preview]').forEach(btn => {
-      btn.onclick = () => this._setKeyboardPreview(btn.getAttribute('data-keyboard-preview'));
+      btn.onclick = () => {
+        this._markKeyboardPreviewManual();
+        this._setKeyboardPreview(btn.getAttribute('data-keyboard-preview'));
+      };
     });
     E.props.querySelectorAll('[data-keyboard-dock]').forEach(el => {
       const write = () => {
@@ -3113,9 +3348,11 @@ const Editor = {
         const w = (layout.widgets || []).find(x => x.id === id);
         if (!w) return;
         this.selectedWidgetId = id;
+        this.selectedWidgetIds = [id];
         this.selectedWidget = w;
         this.paneMode = 'widget';
         this.renderProps();
+        this._syncKeyboardPreviewForSelection();
       };
     });
   },

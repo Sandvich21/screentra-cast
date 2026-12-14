@@ -185,13 +185,14 @@
     function flexFor(k) { return k === 'space' ? 5 : (k === 'backspace' || k === 'enter' || k === 'shift' || k === 'symbols' || k === 'clear' ? 1.7 : 1); }
     var title = p.label || (mode === 'number' ? 'Number Pad' : (mode === 'full_keyboard' ? 'Full Keyboard' : 'Keyboard'));
     var keyBg = dock.key_color || '#334155';
+    var modifierBg = dock.key_color ? keyBg : '#475569';
     var keyFg = dock.key_text || '#fff';
     var panelBg = dock.panel_color || 'rgba(15,23,42,.94)';
     var scale = dock.key_scale || 1;
     var keyFont = 'font:800 clamp(' + Math.round(12 * scale) + 'px,' + (1.65 * scale).toFixed(2) + 'vw,' + Math.round(24 * scale) + 'px) system-ui,sans-serif;';
     return '<div class="interactive-live-keyboard ' + (hidden ? 'keyboard-hidden-until-focus' : '') + '" data-interactive-keyboard="1" data-keyboard-mode="' + esc(mode) + '" data-keyboard-visibility="' + esc(p.visibility || 'on_focus') + '" data-keyboard-shift="0" data-keyboard-symbols="0" style="width:100%;height:100%;display:flex;flex-direction:column;gap:.35rem;padding:.45rem;box-sizing:border-box;background:' + panelBg + ';border:1px solid rgba(148,163,184,.45);border-radius:14px;box-shadow:0 12px 28px rgba(0,0,0,.32);">' +
       '<div style="color:#e2e8f0;font:700 clamp(12px,1.5vw,18px) system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;"><span>' + esc(title) + '</span><small style="color:#94a3b8;font-weight:600;">' + (hidden ? 'tap input' : 'always on') + '</small></div>' +
-      rows.map(function (row) { return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function (k) { return '<button type="button" data-interactive-key="' + esc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? '#475569' : keyBg) + ';color:' + keyFg + ';' + keyFont + 'touch-action:manipulation;">' + esc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
+      rows.map(function (row) { return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function (k) { return '<button type="button" data-interactive-key="' + esc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? modifierBg : keyBg) + ';color:' + keyFg + ';' + keyFont + 'touch-action:manipulation;">' + esc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
       '</div>';
   }
   function legacyControlHTML(w, layout) {

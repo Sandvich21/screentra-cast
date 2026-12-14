@@ -219,6 +219,16 @@
 
                     <!-- Canvas -->
                     <div id="interactive-canvas-wrapper" class="canvas-wrapper">
+                        <div id="canvas-preview-bar" class="canvas-preview-bar">
+                            <label class="canvas-preview-resolution">Preview
+                                <select id="canvas-preview-resolution" title="Preview this layout at a display resolution"></select>
+                            </label>
+                            <div id="keyboard-toolbar" class="keyboard-toolbar" hidden>
+                                <button type="button" id="keyboard-preview-toggle" class="btn btn-secondary btn-sm" title="Preview keyboard (K)">⌨ Keyboard: Closed</button>
+                                <button type="button" id="keyboard-settings-toggle" class="btn btn-secondary btn-sm keyboard-settings-toggle" aria-haspopup="dialog" aria-expanded="false" aria-controls="keyboard-settings-popover" title="Keyboard settings">▾</button>
+                                <div id="keyboard-settings-popover" class="keyboard-settings-popover" hidden></div>
+                            </div>
+                        </div>
                         <div id="interactive-canvas-viewport" class="canvas-viewport">
                             <div id="interactive-canvas" class="canvas" tabindex="0">
                                 <div class="canvas-empty">Select or create a layout to begin</div>
