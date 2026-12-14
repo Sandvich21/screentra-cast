@@ -5,7 +5,8 @@
     <title>Digital Signage — Layout Editor</title>
     <link rel="stylesheet" href="/css/main.css?v=20261030-live-preview">
     <link rel="stylesheet" href="/css/editor.css?v=20261206h-zoom-control">
-    <link rel="stylesheet" href="/css/interactive-editor.css?v=20261002240000">
+    <link rel="stylesheet" href="/css/interactive-widgets.css?v=20261214-ix">
+    <link rel="stylesheet" href="/css/interactive-editor.css?v=20261214-ix">
     <link rel="stylesheet" href="/css/data-tables.css?v=20261206-ix2">
 
 <style id="ripley-link-guard-style">
@@ -218,6 +219,16 @@
 
                     <!-- Canvas -->
                     <div id="interactive-canvas-wrapper" class="canvas-wrapper">
+                        <div id="canvas-preview-bar" class="canvas-preview-bar">
+                            <label class="canvas-preview-resolution">Preview
+                                <select id="canvas-preview-resolution" title="Preview this layout at a display resolution"></select>
+                            </label>
+                            <div id="keyboard-toolbar" class="keyboard-toolbar" hidden>
+                                <button type="button" id="keyboard-preview-toggle" class="btn btn-secondary btn-sm" title="Preview keyboard (K)">⌨ Keyboard: Closed</button>
+                                <button type="button" id="keyboard-settings-toggle" class="btn btn-secondary btn-sm keyboard-settings-toggle" aria-haspopup="dialog" aria-expanded="false" aria-controls="keyboard-settings-popover" title="Keyboard settings">▾</button>
+                                <div id="keyboard-settings-popover" class="keyboard-settings-popover" hidden></div>
+                            </div>
+                        </div>
                         <div id="interactive-canvas-viewport" class="canvas-viewport">
                             <div id="interactive-canvas" class="canvas" tabindex="0">
                                 <div class="canvas-empty">Select or create a layout to begin</div>
@@ -1148,7 +1159,8 @@
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
     <script src="/js/layout-model.js?v=20261206h-zoom-control"></script>
-    <script src="/js/editor.js?v=20261214-kbd"></script>
+    <script src="/js/interactive-widgets.js?v=20261214-ix"></script>
+    <script src="/js/editor.js?v=20261214-ix"></script>
     <script src="/js/editor-data.js?v=20261207-r019"></script>
     <script src="/js/widget-schemas.js?v=1789404930"></script>
     <script src="/js/widget-template-editor.js?v=1789404930"></script>

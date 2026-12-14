@@ -1045,7 +1045,9 @@ function buildWidgetHTML(w) {
   // Interactive widgets get a wrapping class so wireInteractiveRuntime can
   // find them, plus the data-interactive-* attributes the runtime uses.
   var interactive = {button:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1, textbox:1, 'directory-person':1, keyboard:1}[w.widget_type];
-  var wrapClass = interactive ? ' class="interactive-live-widget"' : '';
+  var choiceShell = interactive && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.choiceStyled && RipleyInteractive.choiceStyled(w);
+  var modernInteractive = interactive && ((w._interactiveLayout && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(w._interactiveLayout)) || choiceShell);
+  var wrapClass = interactive ? ' class="interactive-live-widget' + (modernInteractive ? ' ix-shell' : '') + '"' : '';
   var wrapAttrs = ' data-ripley-widget-id="' + ripleyTplEsc(w.id || '') + '" data-ripley-widget-type="' + ripleyTplEsc(w.widget_type || '') + '"';
   if (interactive) {
     wrapAttrs += ' data-interactive-widget-id="' + ripleyTplEsc(w.id) + '" data-interactive-widget-type="' + ripleyTplEsc(w.widget_type) + '"';
@@ -1064,11 +1066,13 @@ function buildWidgetHTML(w) {
   var transform = (keyboardStartsClosed ? 'translateY(110%) ' : '') + 'rotate(' + rotation + 'deg)';
   var imageWrapStyle = w.widget_type === 'image' ? 'border-radius:' + ripleyCornerRadiusCss(p) + ';clip-path:' + ripleyCornerRadiusClipCss(p) + ';-webkit-clip-path:' + ripleyCornerRadiusClipCss(p) + ';' : '';
   var fontFamily = ripleyCssFontFamily(p.font_family || p.fontFamily);
-  var styleStr = 'position:absolute;left:' + (x*100) + '%;top:' + (y*100) + '%;width:' + (width*100) + '%;height:' + (height*100) + '%;z-index:' + Math.max(0, Number(w.z) || 0) + ';overflow:hidden;transform:' + transform + ';transform-origin:center center;' + (fontFamily ? 'font-family:' + ripleyTplEsc(fontFamily) + ';' : '') + imageWrapStyle + ((w.widget_type === 'countdown' && p.hide_on_layout) || w.widget_type === 'sound' ? 'display:none;' : '') + (keyboardStartsClosed ? 'opacity:0;pointer-events:none;' : '') + (interactive ? 'display:flex;align-items:center;justify-content:center;' : '');
+  var styleStr = 'position:absolute;left:' + (x*100) + '%;top:' + (y*100) + '%;width:' + (width*100) + '%;height:' + (height*100) + '%;z-index:' + Math.max(0, Number(w.z) || 0) + ';overflow:hidden;transform:' + transform + ';transform-origin:center center;' + (fontFamily ? 'font-family:' + ripleyTplEsc(fontFamily) + ';' : '') + imageWrapStyle + ((w.widget_type === 'countdown' && p.hide_on_layout) || w.widget_type === 'sound' ? 'display:none;' : '') + (keyboardStartsClosed ? 'opacity:0;pointer-events:none;' : '') + (interactive ? 'display:flex;align-items:' + (modernInteractive ? 'stretch' : 'center') + ';justify-content:' + (modernInteractive ? 'stretch' : 'center') + ';' : '');
   var countdownFontSize = w.widget_type === 'countdown' ? ripleyCountdownFontSize(p.font_size) : 0;
   var runtimeAttrs = w.widget_type === 'countdown' ? ' data-countdown-widget="1" data-countdown-widget-id="' + ripleyTplEsc(w.id || '') + '" data-countdown-mode="' + ripleyTplEsc(p.countdown_mode || 'date') + '" data-countdown-target="' + ripleyTplEsc(p.targetDate || '') + '" data-countdown-duration-value="' + ripleyTplEsc(String(Math.max(1, Number(p.duration_value || 1)))) + '" data-countdown-duration-unit="' + ripleyTplEsc(p.duration_unit || 'minutes') + '" data-countdown-font-size="' + ripleyTplEsc(String(countdownFontSize)) + '" data-countdown-expiry-text="' + ripleyTplEsc(p.expiry_text || '') + '" data-countdown-action="' + ripleyTplEsc(p.expiry_action || 'none') + '" data-countdown-target-layout="' + ripleyTplEsc(p.expiry_target_layout || '') + '"' : '';
   var html = '<div' + wrapClass + wrapAttrs + runtimeAttrs + ' style="' + styleStr + '">';
-  if (interactive) {
+  if (interactive && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML) {
+    html += RipleyInteractive.controlHTML(w, w._interactiveLayout || null);
+  } else if (interactive) {
     if (w.widget_type === 'textbox' || w.widget_type === 'directory-person') {
       var directory = w.widget_type === 'directory-person';
       html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : ripleyTplEsc(p.value||'')) + '" placeholder="' + ripleyTplEsc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
@@ -1316,13 +1320,42 @@ function interactiveKeyboardRows(mode, p) {
     return rows;
   }
   if (mode === 'full_keyboard') {
-    return [['`','1','2','3','4','5','6','7','8','9','0','-','=','backspace'],['tab','q','w','e','r','t','y','u','i','o','p','[',']','\\'],['shift','a','s','d','f','g','h','j','k','l',';','\'','enter'],['symbols','z','x','c','v','b','n','m',',','.','/','arrowleft','arrowright'],['clear','space','enter']];
+    return [['`','1','2','3','4','5','6','7','8','9','0','-','=','backspace'],['tab','q','w','e','r','t','y','u','i','o','p','[',']','\\'],['shift','a','s','d','f','g','h','j','k','l',';','\'','enter'],['symbols','z','x','c','v','b','n','m',',','.','/','arrowleft','arrowright'],['clear','space']];
   }
   return [['Q','W','E','R','T','Y','U','I','O','P'],['A','S','D','F','G','H','J','K','L'],['Z','X','C','V','B','N','M','backspace'],['space','clear','enter']];
 }
 
 // Dock settings live on the keyboard widget (props.dock) so older layouts keep
 // their geometry. layout.keyboard is accepted too when a snapshot carries it.
+function ripleyShadeHex(hex, amount) {
+  var h = String(hex || '').replace('#', '');
+  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  if (!/^[0-9a-fA-F]{6}$/.test(h)) return hex;
+  function channel(index) {
+    var value = parseInt(h.slice(index, index + 2), 16);
+    var next = amount >= 0 ? value + (255 - value) * amount : value * (1 + amount);
+    next = Math.max(0, Math.min(255, Math.round(next)));
+    return (next < 16 ? '0' : '') + next.toString(16);
+  }
+  return '#' + channel(0) + channel(2) + channel(4);
+}
+function ripleyContrastHex(hex) {
+  var h = String(hex || '').replace('#', '');
+  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  if (!/^[0-9a-fA-F]{6}$/.test(h)) return '#ffffff';
+  var r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+  return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.58 ? '#0f172a' : '#ffffff';
+}
+function ripleyHideDuplicateSymbolKey(key, symbols) {
+  return !!(symbols && (key === ';' || key === "'"));
+}
+function ripleyKeyboardLatchColor(hex) {
+  var h = String(hex || '').replace('#', '');
+  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  var r = parseInt(h.slice(0, 2), 16) || 0, g = parseInt(h.slice(2, 4), 16) || 0, b = parseInt(h.slice(4, 6), 16) || 0;
+  var light = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.55;
+  return ripleyShadeHex(hex, light ? -0.28 : 0.38);
+}
 function ripleyKeyboardConfig(layout) {
   var raw = (layout && layout.keyboard && typeof layout.keyboard === 'object') ? layout.keyboard : null;
   if (!raw) {
@@ -1440,17 +1473,18 @@ function buildInteractiveKeyboardHTML(w) {
   var mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
   var hidden = (p.visibility || 'on_focus') === 'on_focus';
   var rows = interactiveKeyboardRows(mode, p);
-  function labelFor(k){ return ({backspace:'⌫', space:'Space', clear:'Clear', enter:'Done', shift:'Shift', symbols:'?123', tab:'Tab', arrowleft:'←', arrowright:'→'}[k] || k); }
+  function labelFor(k){ return ({backspace:'⌫', space:'Space', clear:'Clear', enter: mode === 'full_keyboard' ? 'Enter' : 'Done', shift:'Shift', symbols:'?123', tab:'Tab', arrowleft:'←', arrowright:'→'}[k] || k); }
   function flexFor(k){ return k === 'space' ? 5 : (k === 'backspace' || k === 'enter' || k === 'shift' || k === 'symbols' || k === 'clear' ? 1.7 : 1); }
   var title = p.label || (mode === 'number' ? 'Number Pad' : (mode === 'full_keyboard' ? 'Full Keyboard' : 'Keyboard'));
   var keyBg = dock.key_color || '#334155';
+  var modifierBg = dock.key_color ? keyBg : '#475569';
   var keyFg = dock.key_text || '#fff';
   var panelBg = dock.panel_color || 'rgba(15,23,42,.94)';
   var scale = dock.key_scale || 1;
   var keyFont = 'font:800 clamp(' + Math.round(12 * scale) + 'px,' + (1.65 * scale).toFixed(2) + 'vw,' + Math.round(24 * scale) + 'px) system-ui,sans-serif;';
   return '<div class="interactive-live-keyboard ' + (hidden ? 'keyboard-hidden-until-focus' : '') + '" data-interactive-keyboard="1" data-keyboard-mode="' + ripleyTplEsc(mode) + '" data-keyboard-visibility="' + ripleyTplEsc(p.visibility || 'on_focus') + '" data-keyboard-shift="0" data-keyboard-symbols="0" style="width:100%;height:100%;display:flex;flex-direction:column;gap:.35rem;padding:.45rem;box-sizing:border-box;background:' + panelBg + ';border:1px solid rgba(148,163,184,.45);border-radius:14px;box-shadow:0 12px 28px rgba(0,0,0,.32);">' +
     '<div style="color:#e2e8f0;font:700 clamp(12px,1.5vw,18px) system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;"><span>' + ripleyTplEsc(title) + '</span><small style="color:#94a3b8;font-weight:600;">' + (hidden ? 'tap input' : 'always on') + '</small></div>' +
-    rows.map(function(row){ return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function(k){ return '<button type="button" data-interactive-key="' + ripleyTplEsc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? '#475569' : keyBg) + ';color:' + keyFg + ';' + keyFont + 'touch-action:manipulation;">' + ripleyTplEsc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
+    rows.map(function(row){ return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function(k){ return '<button type="button" data-interactive-key="' + ripleyTplEsc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? modifierBg : keyBg) + ';color:' + keyFg + ';' + keyFont + 'touch-action:manipulation;">' + ripleyTplEsc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
     '</div>';
 }
 
@@ -1618,9 +1652,29 @@ function bindInteractiveKeyboardRuntime(root, layout) {
           var symbols = kbd.dataset.keyboardSymbols === '1';
           kbd.querySelectorAll('[data-interactive-key]').forEach(function(b){
             var k = b.dataset.interactiveKey;
-            var staticLabels = {backspace:'⌫', space:'Space', clear:'Clear', enter:'Done', tab:'Tab', arrowleft:'←', arrowright:'→'};
-            if (k === 'shift') { b.textContent = shifted ? 'Shift ✓' : 'Shift'; b.style.background = shifted ? '#2563eb' : '#475569'; return; }
-            if (k === 'symbols') { b.textContent = symbols ? 'ABC' : '?123'; b.style.background = symbols ? '#2563eb' : '#475569'; return; }
+            if (ripleyHideDuplicateSymbolKey(k, symbols)) { b.style.display = 'none'; return; }
+            if (b.style.display === 'none') b.style.display = '';
+            var staticLabels = {backspace:'⌫', space:'Space', clear:'Clear', enter: (kbd.dataset.keyboardMode === 'full_keyboard' ? 'Enter' : 'Done'), tab:'Tab', arrowleft:'←', arrowright:'→'};
+            if (k === 'shift' || k === 'symbols') {
+              var latched = k === 'shift' ? shifted : symbols;
+              b.textContent = k === 'shift' ? (latched ? 'Shift ✓' : 'Shift') : (latched ? 'ABC' : '?123');
+              var chosen = '';
+              var shell = kbd.closest && kbd.closest('[data-ripley-widget-id]');
+              var widget = shell && widgetRecord(shell.getAttribute('data-ripley-widget-id'));
+              var rawColor = widget && widget.props && widget.props.dock && widget.props.dock.key_color;
+              if (/^#[0-9a-fA-F]{3,8}$/.test(String(rawColor || ''))) chosen = String(rawColor);
+              if (!chosen) {
+                b.style.background = latched ? '#2563eb' : '#475569';
+                b.style.color = '';
+                b.style.boxShadow = '';
+                return;
+              }
+              var latchedBg = ripleyKeyboardLatchColor(chosen);
+              b.style.background = latched ? latchedBg : chosen;
+              b.style.color = latched ? ripleyContrastHex(latchedBg) : '';
+              b.style.boxShadow = latched ? 'inset 0 0 0 3px ' + ripleyContrastHex(latchedBg) : '';
+              return;
+            }
             b.textContent = staticLabels[k] || keyToChar(kbd, k);
           });
         }
@@ -1628,6 +1682,7 @@ function bindInteractiveKeyboardRuntime(root, layout) {
         if (key === 'symbols') { kbd.dataset.keyboardSymbols = kbd.dataset.keyboardSymbols === '1' ? '0' : '1'; relabelKeys(kbd); return; }
         if (key === 'backspace') { next = (start === end && start > 0) ? active.value.slice(0,start-1) + after : before + after; pos = (start === end) ? Math.max(0,start-1) : start; }
         else if (key === 'clear') { next = ''; pos = 0; }
+        else if (key === 'enter' && active.tagName === 'TEXTAREA') { next = before + '\n' + after; pos = start + 1; }
         else if (key === 'enter') { active.blur(); hideDock(false); return; }
         else if (key === 'arrowleft') { pos = Math.max(0, start-1); try { active.setSelectionRange(pos,pos); } catch(_e) {} return; }
         else if (key === 'arrowright') { pos = Math.min(active.value.length, end+1); try { active.setSelectionRange(pos,pos); } catch(_e) {} return; }
@@ -1701,9 +1756,11 @@ function interactiveShowErrors(root, nodes, errors) {
     var node = nodes[err.key];
     if (!node) return;
     node.setAttribute('data-interactive-invalid', '1');
-    node.style.outline = '3px solid #ef4444';
+    var modernErrors = root.dataset && root.dataset.ixModern === '1';
+    if (!modernErrors) node.style.outline = '3px solid #ef4444';
+    else { node.classList.add('ix-invalid'); node.setAttribute('aria-invalid', 'true'); }
     var tip = document.createElement('div');
-    tip.className = 'interactive-field-error';
+    tip.className = modernErrors ? 'interactive-field-error ix-error' : 'interactive-field-error';
     tip.textContent = err.message || 'Please check this field';
     tip.style.cssText = 'position:absolute;right:4px;bottom:4px;max-width:calc(100% - 8px);overflow:hidden;text-overflow:ellipsis;z-index:50;background:#ef4444;color:#fff;font:600 clamp(11px,1.2vw,16px) system-ui,sans-serif;padding:3px 8px;border-radius:6px;white-space:nowrap;pointer-events:none;';
     node.appendChild(tip);
@@ -2033,7 +2090,7 @@ async function startCountdownRuntime(root, currentLayout, clientId, layoutCache,
     // fallback if the fresh request fails.
     var target = await fetchAndCacheLayout(targetId, true) || layoutCache[targetId];
     if (!target) { lg('Countdown target layout missing: ' + targetId); return; }
-    root.innerHTML = (target.widgets || []).slice().sort(function(a,b){ return a.z - b.z; }).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id})); }).join('');
+    root.innerHTML = (target.widgets || []).slice().sort(function(a,b){ return a.z - b.z; }).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id, _interactiveLayout: target})); }).join('');
     ripleyFitTrafficTemplateText(root);
     injectInstalledFontsIntoIframes(root);
     initVideoWidgets(target.widgets || [], root);
@@ -2479,16 +2536,28 @@ async function init() {
     var panel = document.createElement('div');
     panel.setAttribute('data-directory-panel', '1');
     panel.hidden = true;
-    panel.style.cssText = 'position:fixed;z-index:80;max-height:240px;overflow:auto;background:#0f172a;border:1px solid #64748b;border-radius:10px;box-shadow:0 12px 28px rgba(0,0,0,.35);';
+    var modernSuggestions = typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(layout);
+    if (modernSuggestions) {
+      panel.className = 'ix-suggest';
+      panel.setAttribute('role', 'listbox');
+      panel.setAttribute('aria-live', 'polite');
+    } else {
+      panel.style.cssText = 'position:fixed;z-index:80;max-height:240px;overflow:auto;background:#0f172a;border:1px solid #64748b;border-radius:10px;box-shadow:0 12px 28px rgba(0,0,0,.35);';
+    }
     document.body.appendChild(panel);
     var timer = null, aborter = null;
     function hide(){ panel.hidden = true; panel.innerHTML = ''; }
     function place(input) {
       var r = input.getBoundingClientRect();
       panel.style.left = Math.max(8, r.left) + 'px';
-      panel.style.width = Math.max(r.width, 280) + 'px';
+      panel.style.width = (modernSuggestions ? Math.max(r.width, 120) : Math.max(r.width, 280)) + 'px';
       var top = r.bottom + 4;
-      panel.style.maxHeight = '240px';
+      var unit = 1;
+      if (modernSuggestions && window.getComputedStyle) {
+        var parsed = parseFloat(window.getComputedStyle(root).getPropertyValue('--u'));
+        if (isFinite(parsed) && parsed > 0) unit = parsed;
+      }
+      panel.style.maxHeight = (modernSuggestions ? Math.round(48 * unit * 6) : 240) + 'px';
       if (root.__keyboardOpen) {
         var kb = root.querySelector('[data-ripley-widget-type="keyboard"]');
         if (kb) {
@@ -2545,26 +2614,32 @@ async function init() {
       if (!matches.length) {
         var empty = document.createElement('div');
         empty.textContent = 'No matches';
-        empty.style.cssText = 'padding:.55rem .7rem;color:#94a3b8;font:600 16px system-ui,sans-serif;';
+        if (!modernSuggestions) empty.style.cssText = 'padding:.55rem .7rem;color:#94a3b8;font:600 16px system-ui,sans-serif;';
+        else empty.className = 'ix-empty';
         panel.appendChild(empty);
         panel.hidden = false;
         place(input);
         return;
       }
-      matches.forEach(function(item) {
+      matches.forEach(function(item, index) {
         var btn = document.createElement('button');
         btn.type = 'button';
-        btn.style.cssText = 'display:block;width:100%;text-align:left;border:0;border-bottom:1px solid #1e293b;background:transparent;color:#f8fafc;padding:.55rem .7rem;font:600 18px system-ui,sans-serif;cursor:pointer;';
+        if (!modernSuggestions) btn.style.cssText = 'display:block;width:100%;text-align:left;border:0;border-bottom:1px solid #1e293b;background:transparent;color:#f8fafc;padding:.55rem .7rem;font:600 18px system-ui,sans-serif;cursor:pointer;';
+        else {
+          btn.setAttribute('role', 'option');
+          btn.id = 'ix-suggest-' + index;
+          if (index === 0) panel.setAttribute('aria-activedescendant', btn.id);
+        }
         var title = document.createElement('div');
         title.textContent = item.name || '';
         btn.appendChild(title);
-        var sub = document.createElement('div');
+        var sub = document.createElement(modernSuggestions ? 'small' : 'div');
         var bits = [];
         bits.push(item.source === 'open' ? 'Signed in today' : 'Directory');
         if (item.email) bits.push(item.email);
         if (item.department) bits.push(item.department);
         sub.textContent = bits.join(' · ');
-        sub.style.cssText = 'color:#94a3b8;font-size:.8em;font-weight:500;';
+        if (!modernSuggestions) sub.style.cssText = 'color:#94a3b8;font-size:.8em;font-weight:500;';
         btn.appendChild(sub);
         btn.addEventListener('mousedown', function(e) {
           e.preventDefault();
@@ -2588,6 +2663,25 @@ async function init() {
 
   async function wireInteractiveRuntime(root, currentLayout, clientId) {
     if (!currentLayout || !(currentLayout.interactive || currentLayout.data_capture)) return;
+    if (root.__ixScaleObserver) { root.__ixScaleObserver.disconnect(); root.__ixScaleObserver = null; }
+    if (typeof RipleyInteractive !== 'undefined') {
+      // Classic markup does not read --u. Styled choice controls do, so the
+      // kiosk publishes the same unit the editor preview uses.
+      if (RipleyInteractive.isModern(currentLayout)) root.style.containerType = 'size';
+      var applyScale = function () {
+        var display = { width: root.clientWidth || 0, height: root.clientHeight || 0 };
+        RipleyInteractive.mount(root, currentLayout, display, display);
+      };
+      applyScale();
+      if (typeof ResizeObserver === 'function') {
+        var scaleObserver = new ResizeObserver(applyScale);
+        scaleObserver.observe(root);
+        root.__ixScaleObserver = scaleObserver;
+      } else {
+        window.addEventListener('resize', applyScale);
+      }
+      if (RipleyInteractive.bindChoiceImages) RipleyInteractive.bindChoiceImages(root);
+    }
     var widgets = currentLayout.widgets || [];
     bindInteractiveKeyboardRuntime(root, currentLayout);
     bindDirectoryLookup(root, currentLayout, clientId);
@@ -2636,13 +2730,13 @@ async function init() {
         // slideshow; for interactive layouts we just render straight into the
         // single region (the slideshow is paused while interactive is up).
         var rg = root;
-        rg.innerHTML = widgetsFilter(currentLayout.widgets).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: currentLayout.id})); }).join('');
+        rg.innerHTML = widgetsFilter(currentLayout.widgets).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: currentLayout.id, _interactiveLayout: currentLayout})); }).join('');
         ripleyFitTrafficTemplateText(rg);
         cacheLayout(currentLayout);
         var targetWidgets = widgetsFilter(target.widgets).sort(function(a,b){ return a.z - b.z; });
         // Defer the swap so any error above doesn't strand the user.
         setTimeout(function(){
-          rg.innerHTML = targetWidgets.map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id})); }).join('');
+          rg.innerHTML = targetWidgets.map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id, _interactiveLayout: target})); }).join('');
           ripleyFitTrafficTemplateText(rg);
           injectInstalledFontsIntoIframes(rg);
           initVideoWidgets(target.widgets || [], rg);
@@ -2703,7 +2797,7 @@ async function init() {
         }
       }
       var html = '';
-      for (var j = 0; j < ws.length; j++) { html += buildWidgetHTML(Object.assign({}, ws[j], {_layout_id: ly.id})); }
+      for (var j = 0; j < ws.length; j++) { html += buildWidgetHTML(Object.assign({}, ws[j], {_layout_id: ly.id, _interactiveLayout: ly})); }
       layer.innerHTML = html;
       ripleyFitTrafficTemplateText(layer);
       injectInstalledFontsIntoIframes(layer);

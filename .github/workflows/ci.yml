@@ -141,6 +141,11 @@ jobs:
           node-version: "22"
       - name: Stamp the player installer (a build output the tests read)
         run: python3 tools/stamp-player-installer.py
+      - name: Install Chrome for interactive preview box tests
+        run: |
+          curl -fsSL -o /tmp/chrome.deb https://dl.google.com/linux/direct/google-chrome-stable_current_amd64.deb
+          sudo apt-get update
+          sudo apt-get install -y /tmp/chrome.deb
       - name: Run every tests/*.integration.js
         run: |
           set -uo pipefail

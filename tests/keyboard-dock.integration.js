@@ -17,6 +17,36 @@ const playerContext = {
   document: { documentElement: { dataset: {} }, querySelector: () => null, getElementById: () => null },
 };
 vm.runInNewContext(player, playerContext, { filename: 'player.js' });
+const sharedContext = {
+  console,
+  URLSearchParams,
+  window: { location: { pathname: '/preview.html', search: '', hash: '' }, matchMedia: () => ({ matches: false }) },
+  location: { pathname: '/preview.html', search: '', hash: '' },
+  document: { documentElement: { dataset: {} }, querySelector: () => null, getElementById: () => null, addEventListener() {} },
+};
+sharedContext.globalThis = sharedContext;
+vm.createContext(sharedContext);
+vm.runInContext(fs.readFileSync(path.join(root, 'static/js/interactive-widgets.js'), 'utf8'), sharedContext, { filename: 'interactive-widgets.js' });
+vm.runInContext(player, sharedContext, { filename: 'player.js' });
+const sharedColored = sharedContext.buildWidgetHTML({
+  id: 'keys', widget_type: 'keyboard', x: 0, y: 0, w: 100, h: 40, z: 1,
+  props: { mode: 'full_keyboard', visibility: 'always', dock: { key_color: '#112233' } },
+});
+assert.match(sharedColored, /data-interactive-key="shift" style="[^"]*background:#112233/);
+assert.match(sharedColored, /data-interactive-key="enter" style="[^"]*background:#112233[^"]*">Enter</);
+assert.strictEqual((sharedColored.match(/data-interactive-key="enter"/g) || []).length, 1);
+assert.doesNotMatch(sharedColored, /#475569/);
+const sharedPlain = sharedContext.buildWidgetHTML({
+  id: 'keys', widget_type: 'keyboard', x: 0, y: 0, w: 100, h: 40, z: 1,
+  props: { mode: 'full_keyboard', visibility: 'always' },
+});
+assert.match(sharedPlain, /data-interactive-key="shift" style="[^"]*background:#475569/);
+const modernKeys = sharedContext.RipleyInteractive.controlHTML({
+  id: 'keys', widget_type: 'keyboard', props: { mode: 'full_keyboard', visibility: 'always', dock: { key_color: '#112233' } },
+}, { interactive_theme: sharedContext.RipleyInteractive.defaultTheme('dark') });
+assert.match(modernKeys, /--ix-key:#112233/);
+assert.match(modernKeys, /data-interactive-key="shift"/);
+assert.doesNotMatch(modernKeys, /#475569/);
 
 const defaults = playerContext.ripleyKeyboardConfig(undefined);
 assert.strictEqual(defaults.mode, 'shift');
@@ -71,6 +101,27 @@ assert.match(html, /opacity:0/);
 assert.match(html, /data-keyboard-visibility="on_focus"/);
 assert.match(html, /background:#112233/);
 assert.match(html, /#0b1220/);
+const fullColored = playerContext.buildWidgetHTML({
+  id: 'keys', widget_type: 'keyboard', x: 0, y: 70, w: 100, h: 28, z: 4,
+  props: { mode: 'full_keyboard', visibility: 'always', dock: { key_color: '#112233' } },
+});
+assert.match(fullColored, /data-interactive-key="shift" style="[^"]*background:#112233/);
+assert.match(fullColored, /data-interactive-key="symbols" style="[^"]*background:#112233/);
+assert.match(fullColored, /data-interactive-key="q" style="[^"]*background:#112233/);
+assert.match(fullColored, /data-interactive-key="enter" style="[^"]*background:#112233[^"]*">Enter</);
+assert.strictEqual((fullColored.match(/data-interactive-key="enter"/g) || []).length, 1);
+assert.doesNotMatch(fullColored, />Done</);
+assert.doesNotMatch(fullColored, /data-interactive-key="shift" style="[^"]*background:#475569/);
+const fullPlain = playerContext.buildWidgetHTML({
+  id: 'keys', widget_type: 'keyboard', x: 0, y: 70, w: 100, h: 28, z: 4,
+  props: { mode: 'full_keyboard', visibility: 'always' },
+});
+assert.match(fullPlain, /data-interactive-key="shift" style="[^"]*background:#475569/);
+assert.match(fullPlain, /data-interactive-key="symbols" style="[^"]*background:#475569/);
+assert.match(fullPlain, /data-interactive-key="q" style="[^"]*background:#334155/);
+assert.notStrictEqual(playerContext.ripleyKeyboardLatchColor('#112233'), '#112233');
+assert.strictEqual(playerContext.ripleyContrastHex('#112233'), '#ffffff');
+assert.strictEqual(playerContext.ripleyContrastHex('#f8fafc'), '#0f172a');
 const always = playerContext.buildWidgetHTML({
   id: 'keys2', widget_type: 'keyboard', x: 0, y: 70, w: 100, h: 28, z: 4,
   props: { visibility: 'always' },
@@ -105,6 +156,19 @@ assert.strictEqual(editorDefaults.idle, defaults.idle);
 assert.strictEqual(editorDefaults.duration, defaults.duration);
 assert.strictEqual(editorDefaults.panel, defaults.panel);
 assert.strictEqual(editorDefaults.animate, defaults.animate);
+assert.match(editor, /Preview keyboard \(K\)/);
+assert.match(editor, /⌨ Add keyboard/);
+assert.match(editor, /_keyboardPreviewAuto/);
+assert.match(editor, /_keyboardPreviewManual/);
+assert.match(fs.readFileSync(path.join(root, 'static/index.html'), 'utf8'), /id="keyboard-preview-toggle"/);
+assert.match(fs.readFileSync(path.join(root, 'static/index.html'), 'utf8'), /id="canvas-preview-resolution"/);
+const shiftPreview = Editor.layoutWidgetInner({ id: 'k', type: 'keyboard', props: { mode: 'full_keyboard', dock: { key_color: '#112233' } } });
+assert.match(shiftPreview, /background:#112233/);
+assert.match(shiftPreview, />Enter</);
+assert.strictEqual((shiftPreview.match(/>Enter</g) || []).length, 1);
+const plainShift = Editor.layoutWidgetInner({ id: 'k', type: 'keyboard', props: { mode: 'full_keyboard' } });
+assert.match(plainShift, /background:#475569/);
+assert.match(player, /tagName === 'TEXTAREA'/);
 
 Editor.keyboardPreview = 'closed';
 Editor.layouts = [{ id: 'lobby', widgets: [{ id: 'keys', type: 'keyboard', props: { dock: { mode: 'custom' } } }] }];
@@ -169,3 +233,16 @@ assert.match(editor, /Keyboard open/);
 assert.match(editor, /open_state/);
 assert.match(editor, /prefers-reduced-motion/);
 assert.match(editor, /ease-out/);
+
+assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey(';', true), true);
+assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey("'", true), true);
+assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey('h', true), false);
+assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey('k', true), false);
+assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey(';', false), false);
+assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey("'", false), false);
+const symbolRow = ['shift', 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', "'", 'enter'];
+const visibleSymbols = symbolRow.filter(key => !playerContext.ripleyHideDuplicateSymbolKey(key, true));
+assert.deepStrictEqual(visibleSymbols, ['shift', 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'enter']);
+assert.match(sharedPlain, /data-interactive-key=";"/);
+assert.match(sharedPlain, /data-interactive-key="&#39;"/);
+assert.doesNotMatch(sharedPlain, /data-interactive-key=";"[^>]*display:\s*none/);

@@ -117,8 +117,9 @@ function normalizeLayoutForApi(layout) {
         if (t === 'embed') return 'webpage';
         return t;
     };
-    // `layouts` columns: id, name, interactive, page_type, timing_mode, duration, shuffle, items, created_at, updated_at
-    const allowed = new Set(['id','name','interactive','page_type','timing_mode','duration','shuffle','canvas_orientation','folder_id','items','widgets']);
+    // `layouts` columns include interactive_theme. Omitting it made every save
+    // store a classic layout, so Modernize look and new-layout themes never stuck.
+    const allowed = new Set(['id','name','interactive','page_type','timing_mode','duration','shuffle','canvas_orientation','folder_id','items','widgets','interactive_theme']);
     const clean = {};
     for (const k of Object.keys(layout || {})) {
         if (allowed.has(k)) clean[k] = layout[k];
