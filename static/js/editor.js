@@ -1230,6 +1230,24 @@ const Editor = {
       </details>`;
   },
 
+  _applyInteractivePreviewScale() {
+    const canvas = this.el?.canvas;
+    const preview = (typeof RipleyInteractive !== 'undefined') ? this._previewViewport() : null;
+    const layout = this._previewLayout ? this._previewLayout() : this.currentLayout;
+    if (!canvas || !preview || typeof RipleyInteractive === 'undefined') return;
+    const frame = { width: canvas.clientWidth, height: canvas.clientHeight };
+    if (!RipleyInteractive.isModern(layout)) {
+      ['--u', '--ix-accent', '--ix-accent-text', '--ix-surface', '--ix-surface-text', '--ix-border', '--ix-danger', '--ix-radius', '--ix-touch', '--ix-font', '--ix-fast', '--ix-med'].forEach(name => canvas.style.removeProperty(name));
+      return;
+    }
+    if (!frame.width || !frame.height) return;
+    RipleyInteractive.cssVars(layout, preview, frame).split(';').forEach(part => {
+      const cut = part.indexOf(':');
+      if (cut > 0) canvas.style.setProperty(part.slice(0, cut).trim(), part.slice(cut + 1).trim());
+    });
+    if (RipleyInteractive.fitAll) RipleyInteractive.fitAll(canvas);
+  },
+
   renderLayoutCanvas() {
     const E = this.el;
     const snapFromSettings = this._tplSnapGrid || { enabled: true, visible: true, size: 10, snap_size: 10 };
@@ -1244,27 +1262,14 @@ const Editor = {
     E.canvas.classList.toggle('orientation-landscape', orientation === 'landscape');
     const previewFrame = (typeof RipleyInteractive !== 'undefined') ? this._previewViewport() : null;
     const previewLayout = this._previewLayout();
+    E.canvas.classList.toggle('ix-preview-resolution', !!previewFrame);
+    if (previewFrame) E.canvas.style.setProperty('--ix-frame-aspect', previewFrame.width + ' / ' + previewFrame.height);
     E.canvas.style.aspectRatio = previewFrame ? (previewFrame.width + ' / ' + previewFrame.height) : (orientation === 'portrait' ? '9 / 16' : '16 / 9');
     E.canvas.style.containerType = 'size';
     const modernPreview = !!(previewFrame && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(previewLayout));
     E.canvas.classList.toggle('ix-root', modernPreview);
-    if (previewFrame && typeof RipleyInteractive !== 'undefined') {
-      const applyPreviewScale = () => {
-        const width = E.canvas.clientWidth || previewFrame.width;
-        const height = E.canvas.clientHeight || previewFrame.height;
-        if (!modernPreview) {
-          ['--u', '--ix-accent', '--ix-accent-text', '--ix-surface', '--ix-surface-text', '--ix-border', '--ix-danger', '--ix-radius', '--ix-touch', '--ix-font', '--ix-fast', '--ix-med'].forEach(name => E.canvas.style.removeProperty(name));
-          return;
-        }
-        RipleyInteractive.cssVars(previewLayout, { width, height }).split(';').forEach(part => {
-          const cut = part.indexOf(':');
-          if (cut > 0) E.canvas.style.setProperty(part.slice(0, cut).trim(), part.slice(cut + 1).trim());
-        });
-        if (modernPreview && RipleyInteractive.fitAll) RipleyInteractive.fitAll(E.canvas);
-      };
-      applyPreviewScale();
-      requestAnimationFrame(applyPreviewScale);
-    }
+    this._applyInteractivePreviewScale();
+    requestAnimationFrame(() => this._applyInteractivePreviewScale());
     const widgets = layout.widgets || [];
     if (!widgets.length) {
       E.canvas.innerHTML = '<div class="canvas-empty">Drag or click a Widget to add it</div>';
@@ -1592,7 +1597,8 @@ const Editor = {
     const transform = dockClosed ? `translateY(110%) rotate(${rotation}deg)` : `rotate(${rotation}deg)`;
     const opacity = dockClosed ? 0 : (shown.hidden ? 0.2 : 1);
     const events = dockClosed ? 'none' : 'auto';
-    return `<div class="interactive-widget ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" data-wtype="${this.esc(w.type || w.widget_type || '')}" style="left:${x}%;top:${y}%;width:${drawWidth}%;height:${drawHeight}%;z-index:${z};transform:${transform};transform-origin:center center;opacity:${opacity};pointer-events:${events};will-change:transform,opacity">
+    const modernShell = sharedInteractive && previewLayout && RipleyInteractive.isModern(previewLayout);
+    return `<div class="interactive-widget${modernShell ? ' ix-shell' : ''} ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" data-wtype="${this.esc(w.type || w.widget_type || '')}" style="left:${x}%;top:${y}%;width:${drawWidth}%;height:${drawHeight}%;z-index:${z};transform:${transform};transform-origin:center center;opacity:${opacity};pointer-events:${events};will-change:transform,opacity${modernShell ? ';overflow:hidden' : ''}">
       <div class="interactive-widget-content${sharedInteractive ? ' ix-shared' : ''}">${this.layoutWidgetInner(w)}</div>
       ${touchBadge}
       <div class="rotation-handle" title="Drag to rotate" aria-label="Drag to rotate">↻</div>
@@ -4530,6 +4536,7 @@ const Editor = {
     }
     this._updateZoomLabel();
     this._fitTrafficTemplateText?.();
+    this._applyInteractivePreviewScale?.();
     this._setZoomMenuOpen(false);
   },
 

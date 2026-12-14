@@ -58,7 +58,8 @@ const modernLayout = { id: 'L', name: 'Modern', canvas_orientation: 'landscape',
 assert.strictEqual(modernLayout.interactive_theme.version, 1);
 for (const widget of Object.values(widgets)) {
   const html = render(shared, widget, modernLayout);
-  assert.match(html, /overflow:visible/);
+  assert.match(html, /overflow:hidden/);
+  assert.match(html, /ix-shell/);
   assert.match(html, /ix-button|ix-field|ix-keys|ix-check|ix-choice/);
   assert.doesNotMatch(html, /clamp\([0-9.]+px,/);
 }

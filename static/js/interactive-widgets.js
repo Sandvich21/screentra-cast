@@ -89,10 +89,20 @@
     var h = viewport && Number(viewport.height) || d.h;
     return Math.min(w / d.w, h / d.h);
   }
-  function cssVars(layout, viewport) {
+  // --u comes from the display resolution. When the editor frame is a smaller
+  // copy of that resolution, scale --u by the uniform fit so the preview is
+  // the kiosk, shrunk. A frame that matches the display uses the display unit.
+  function displayUnit(layout, display, frame) {
+    var u = unitScale(layout, display);
+    if (!frame || !Number(frame.width) || !Number(frame.height) || !display || !Number(display.width) || !Number(display.height)) return u;
+    var fit = Math.min(Number(frame.width) / Number(display.width), Number(frame.height) / Number(display.height));
+    if (!isFinite(fit) || fit <= 0) return u;
+    return u * fit;
+  }
+  function cssVars(layout, display, frame) {
     if (!isModern(layout)) return '';
     var t = normalizeTheme(layout);
-    var u = unitScale(layout, viewport);
+    var u = displayUnit(layout, display, frame);
     return '--u:' + u + 'px;--ix-accent:' + t.accent + ';--ix-accent-text:' + t.accent_text + ';--ix-surface:' + t.surface + ';--ix-surface-text:' + t.surface_text + ';--ix-border:' + t.border + ';--ix-danger:' + t.danger + ';--ix-radius:' + t.radius + ';--ix-touch:' + (t.touch ? t.min_touch : 0) + ';--ix-font:' + t.font_scale + ';--ix-fast:120ms;--ix-med:250ms;';
   }
   function fontCss(px, portrait) {
@@ -221,21 +231,21 @@
     var scrim = scrimClass(theme);
     if (type === 'textbox' || type === 'directory-person') {
       var directory = type === 'directory-person';
-      var input = '<input class="ix-input" data-interactive-value="value" autocomplete="off"' + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '"' + fit + '>';
-      if (!directory && p.multiline) input = '<textarea class="ix-input" data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '"' + fit + '>' + esc(p.value || '') + '</textarea>';
-      return '<label class="ix-field"><span class="ix-label' + scrim + '">' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + input + '</label>';
+      var input = '<input class="ix-input" data-interactive-value="value" autocomplete="off"' + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '">';
+      if (!directory && p.multiline) input = '<textarea class="ix-input" data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '">' + esc(p.value || '') + '</textarea>';
+      return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + input + '</label>';
     }
     if (type === 'dropdown') {
-      return '<label class="ix-field"><span class="ix-label' + scrim + '">' + esc(p.label || 'Choose') + '</span><select class="ix-select" data-interactive-value="selected">' + [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('') + '</select></label>';
+      return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + esc(p.label || 'Choose') + '</span><select class="ix-select" data-interactive-value="selected">' + [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('') + '</select></label>';
     }
     if (type === 'checkbox') {
-      return '<label class="ix-check"><input class="ix-check-input" data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + '><span class="ix-label' + scrim + '">' + esc(p.label || 'Checkbox') + '</span></label>';
+      return '<label class="ix-check"' + fit + '><input class="ix-check-input" data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + '><span class="ix-label' + scrim + '">' + esc(p.label || 'Checkbox') + '</span></label>';
     }
     if (type === 'checkbox-list') {
-      return '<fieldset class="ix-field" style="border:0;min-width:0;"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Select') + '</legend>' + (p.options || []).map(function (o) { return '<label class="ix-check"><input class="ix-check-input" data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + '><span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
+      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Select') + '</legend>' + (p.options || []).map(function (o) { return '<label class="ix-check"><input class="ix-check-input" data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + '><span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
     }
     if (type === 'radio') {
-      return '<fieldset class="ix-field" style="border:0;min-width:0;"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Pick one') + '</legend>' + (p.options || []).map(function (o) { return '<label class="ix-choice"><input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + '><span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
+      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Pick one') + '</legend>' + (p.options || []).map(function (o) { return '<label class="ix-choice"><input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + '><span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
     }
     if (type === 'button') {
       var label = buttonLabel(p);
@@ -300,7 +310,7 @@
     }
     return { html: html, vars: vars, fonts: fonts, modern: isModern(layout) };
   }
-  function mount(rootEl, layout, viewport) {
+  function mount(rootEl, layout, display, frame) {
     if (!rootEl || !rootEl.style) return;
     if (!isModern(layout)) {
       if (rootEl.dataset) delete rootEl.dataset.ixModern;
@@ -308,7 +318,9 @@
     }
     if (rootEl.dataset) rootEl.dataset.ixModern = '1';
     if (rootEl.classList) rootEl.classList.add('ix-root');
-    var parts = cssVars(layout, viewport || { width: rootEl.clientWidth, height: rootEl.clientHeight }).split(';');
+    var screen = display && Number(display.width) && Number(display.height) ? display : { width: rootEl.clientWidth, height: rootEl.clientHeight };
+    var box = frame && Number(frame.width) && Number(frame.height) ? frame : screen;
+    var parts = cssVars(layout, screen, box).split(';');
     parts.forEach(function (part) {
       var cut = part.indexOf(':');
       if (cut > 0 && rootEl.style && rootEl.style.setProperty) rootEl.style.setProperty(part.slice(0, cut).trim(), part.slice(cut + 1).trim());
@@ -318,13 +330,24 @@
   function fitAll(rootEl) {
     if (!rootEl || !rootEl.querySelectorAll) return;
     rootEl.querySelectorAll('[data-ix-fit="shrink"]').forEach(function (node) {
-      var min = 8, max = 160, best = min;
-      node.style.fontSize = max + 'px';
-      if (node.scrollHeight <= node.clientHeight + 1 && node.scrollWidth <= node.clientWidth + 1) return;
+      var box = node.closest ? (node.closest('.ix-shell') || node) : node;
+      var limitH = box.clientHeight || node.clientHeight;
+      var limitW = box.clientWidth || node.clientWidth;
+      if (!limitH || !limitW) return;
+      node.style.maxHeight = limitH + 'px';
+      node.style.maxWidth = limitW + 'px';
+      node.style.boxSizing = 'border-box';
+      function fits() {
+        return node.scrollHeight <= limitH + 1 && node.scrollWidth <= limitW + 1;
+      }
+      if (fits()) return;
+      var min = 8;
+      var max = Math.max(min, Math.floor(Math.min(limitH * 0.45, 160)));
+      var best = min;
       while (min <= max) {
         var mid = (min + max) >> 1;
         node.style.fontSize = mid + 'px';
-        if (node.scrollHeight <= node.clientHeight + 1 && node.scrollWidth <= node.clientWidth + 1) { best = mid; min = mid + 1; }
+        if (fits()) { best = mid; min = mid + 1; }
         else max = mid - 1;
       }
       node.style.fontSize = best + 'px';
@@ -338,6 +361,7 @@
     normalizeTheme: normalizeTheme,
     defaultTheme: defaultTheme,
     unitScale: unitScale,
+    displayUnit: displayUnit,
     cssVars: cssVars,
     controlHTML: controlHTML,
     legacyControlHTML: legacyControlHTML,

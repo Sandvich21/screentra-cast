@@ -1045,7 +1045,8 @@ function buildWidgetHTML(w) {
   // Interactive widgets get a wrapping class so wireInteractiveRuntime can
   // find them, plus the data-interactive-* attributes the runtime uses.
   var interactive = {button:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1, textbox:1, 'directory-person':1, keyboard:1}[w.widget_type];
-  var wrapClass = interactive ? ' class="interactive-live-widget"' : '';
+  var modernInteractive = interactive && w._interactiveLayout && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(w._interactiveLayout);
+  var wrapClass = interactive ? ' class="interactive-live-widget' + (modernInteractive ? ' ix-shell' : '') + '"' : '';
   var wrapAttrs = ' data-ripley-widget-id="' + ripleyTplEsc(w.id || '') + '" data-ripley-widget-type="' + ripleyTplEsc(w.widget_type || '') + '"';
   if (interactive) {
     wrapAttrs += ' data-interactive-widget-id="' + ripleyTplEsc(w.id) + '" data-interactive-widget-type="' + ripleyTplEsc(w.widget_type) + '"';
@@ -1064,8 +1065,7 @@ function buildWidgetHTML(w) {
   var transform = (keyboardStartsClosed ? 'translateY(110%) ' : '') + 'rotate(' + rotation + 'deg)';
   var imageWrapStyle = w.widget_type === 'image' ? 'border-radius:' + ripleyCornerRadiusCss(p) + ';clip-path:' + ripleyCornerRadiusClipCss(p) + ';-webkit-clip-path:' + ripleyCornerRadiusClipCss(p) + ';' : '';
   var fontFamily = ripleyCssFontFamily(p.font_family || p.fontFamily);
-  var modernInteractive = interactive && w._interactiveLayout && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(w._interactiveLayout);
-  var styleStr = 'position:absolute;left:' + (x*100) + '%;top:' + (y*100) + '%;width:' + (width*100) + '%;height:' + (height*100) + '%;z-index:' + Math.max(0, Number(w.z) || 0) + ';overflow:' + (modernInteractive ? 'visible' : 'hidden') + ';transform:' + transform + ';transform-origin:center center;' + (fontFamily ? 'font-family:' + ripleyTplEsc(fontFamily) + ';' : '') + imageWrapStyle + ((w.widget_type === 'countdown' && p.hide_on_layout) || w.widget_type === 'sound' ? 'display:none;' : '') + (keyboardStartsClosed ? 'opacity:0;pointer-events:none;' : '') + (interactive ? 'display:flex;align-items:center;justify-content:center;' : '');
+  var styleStr = 'position:absolute;left:' + (x*100) + '%;top:' + (y*100) + '%;width:' + (width*100) + '%;height:' + (height*100) + '%;z-index:' + Math.max(0, Number(w.z) || 0) + ';overflow:hidden;transform:' + transform + ';transform-origin:center center;' + (fontFamily ? 'font-family:' + ripleyTplEsc(fontFamily) + ';' : '') + imageWrapStyle + ((w.widget_type === 'countdown' && p.hide_on_layout) || w.widget_type === 'sound' ? 'display:none;' : '') + (keyboardStartsClosed ? 'opacity:0;pointer-events:none;' : '') + (interactive ? 'display:flex;align-items:' + (modernInteractive ? 'stretch' : 'center') + ';justify-content:' + (modernInteractive ? 'stretch' : 'center') + ';' : '');
   var countdownFontSize = w.widget_type === 'countdown' ? ripleyCountdownFontSize(p.font_size) : 0;
   var runtimeAttrs = w.widget_type === 'countdown' ? ' data-countdown-widget="1" data-countdown-widget-id="' + ripleyTplEsc(w.id || '') + '" data-countdown-mode="' + ripleyTplEsc(p.countdown_mode || 'date') + '" data-countdown-target="' + ripleyTplEsc(p.targetDate || '') + '" data-countdown-duration-value="' + ripleyTplEsc(String(Math.max(1, Number(p.duration_value || 1)))) + '" data-countdown-duration-unit="' + ripleyTplEsc(p.duration_unit || 'minutes') + '" data-countdown-font-size="' + ripleyTplEsc(String(countdownFontSize)) + '" data-countdown-expiry-text="' + ripleyTplEsc(p.expiry_text || '') + '" data-countdown-action="' + ripleyTplEsc(p.expiry_action || 'none') + '" data-countdown-target-layout="' + ripleyTplEsc(p.expiry_target_layout || '') + '"' : '';
   var html = '<div' + wrapClass + wrapAttrs + runtimeAttrs + ' style="' + styleStr + '">';
@@ -2615,7 +2615,8 @@ async function init() {
     if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(currentLayout)) {
       root.style.containerType = 'size';
       var applyScale = function () {
-        RipleyInteractive.mount(root, currentLayout, { width: root.clientWidth || 0, height: root.clientHeight || 0 });
+        var display = { width: root.clientWidth || 0, height: root.clientHeight || 0 };
+        RipleyInteractive.mount(root, currentLayout, display, display);
       };
       applyScale();
       if (typeof ResizeObserver === 'function') {

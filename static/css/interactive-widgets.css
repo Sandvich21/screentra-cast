@@ -5,14 +5,41 @@
   font-family: system-ui, sans-serif;
   color: var(--ix-surface-text, #f8fafc);
 }
-.ix-field { width: 100%; display: grid; gap: calc(0.35 * var(--u, 1px)); font-size: calc(16 * var(--ix-font, 1) * var(--u, 1px)); }
-.ix-label { line-height: 1.15; }
+.ix-shell { container-type: size; overflow: hidden; align-items: stretch; justify-content: stretch; }
+.ix-shell > .ix-field,
+.ix-shell > .ix-check,
+.ix-shell > .ix-choice,
+.ix-shell > .ix-button,
+.ix-shell > .ix-keys,
+.ix-shell > .interactive-widget-content {
+  width: 100%; height: 100%; max-width: 100%; max-height: 100%;
+  min-width: 0; min-height: 0; box-sizing: border-box;
+}
+.ix-shell > .interactive-widget-content > .ix-field,
+.ix-shell > .interactive-widget-content > .ix-check,
+.ix-shell > .interactive-widget-content > .ix-choice,
+.ix-shell > .interactive-widget-content > .ix-button,
+.ix-shell > .interactive-widget-content > .ix-keys {
+  width: 100%; height: 100%; max-width: 100%; max-height: 100%;
+  min-width: 0; min-height: 0; box-sizing: border-box;
+}
+.ix-field {
+  width: 100%; display: flex; flex-direction: column; justify-content: center;
+  gap: min(calc(0.35 * var(--u, 1px)), 8cqh);
+  font-size: min(calc(16 * var(--ix-font, 1) * var(--u, 1px)), 34cqh);
+  overflow: hidden;
+}
+.ix-label { line-height: 1.15; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .ix-scrim-subtle { background: color-mix(in srgb, var(--ix-surface, #0f172a) 72%, transparent); padding: 0.15em 0.35em; border-radius: 0.35em; }
 .ix-scrim-solid { background: var(--ix-surface, #0f172a); color: var(--ix-surface-text, #f8fafc); padding: 0.15em 0.35em; border-radius: 0.35em; }
 .ix-input, .ix-select {
   font: inherit; width: 100%; box-sizing: border-box;
-  min-height: calc(var(--ix-touch, 48) * var(--u, 1px));
-  padding: 0.45em 0.6em; border-radius: calc(var(--ix-radius, 14) * var(--u, 1px));
+  min-height: 0;
+  height: auto;
+  flex: 1 1 auto;
+  max-height: min(calc(var(--ix-touch, 48) * var(--u, 1px)), 62cqh);
+  padding: min(0.45em, 4cqh) min(0.6em, 3cqw);
+  border-radius: min(calc(var(--ix-radius, 14) * var(--u, 1px)), 8cqh);
   border: 2px solid var(--ix-border, #64748b);
   background: var(--ix-surface, #0f172a); color: var(--ix-surface-text, #f8fafc);
 }
@@ -20,7 +47,7 @@
 .ix-input:focus-visible, .ix-select:focus-visible, .ix-check-input:focus-visible, .ix-button:focus-visible, .ix-key:focus-visible {
   outline: 3px solid var(--ix-accent, #2563eb); outline-offset: 2px;
 }
-.ix-check, .ix-choice { display: flex; align-items: center; gap: 0.55em; min-height: calc(var(--ix-touch, 48) * var(--u, 1px)); font-size: calc(16 * var(--ix-font, 1) * var(--u, 1px)); width: 100%; }
+.ix-check, .ix-choice { display: flex; align-items: center; gap: 0.55em; min-height: 0; max-height: 100%; font-size: min(calc(16 * var(--ix-font, 1) * var(--u, 1px)), 40cqh); width: 100%; overflow: hidden; box-sizing: border-box; }
 .ix-check-input, .ix-choice input {
   appearance: none; width: 1.35em; height: 1.35em; margin: 0; flex: 0 0 auto;
   border: 2px solid var(--ix-border, #64748b); background: var(--ix-surface, #0f172a);
@@ -33,31 +60,33 @@
 .ix-choice input:checked { box-shadow: inset 0 0 0 0.28em var(--ix-surface, #0f172a); background: var(--ix-accent, #2563eb); border-color: var(--ix-accent, #2563eb); }
 .ix-button {
   font-weight: 800; border: 0; width: 100%; max-width: 100%; box-sizing: border-box;
-  min-height: calc(var(--ix-touch, 48) * var(--u, 1px));
-  border-radius: calc(var(--ix-radius, 14) * var(--u, 1px));
-  padding: 0.35em 0.6em; display: flex; align-items: center; justify-content: center;
-  text-align: center; white-space: normal; line-height: 1.15;
+  min-height: 0; max-height: 100%; height: 100%;
+  border-radius: min(calc(var(--ix-radius, 14) * var(--u, 1px)), 12cqh);
+  padding: min(0.35em, 6cqh) min(0.6em, 4cqw); display: flex; align-items: center; justify-content: center;
+  text-align: center; white-space: normal; line-height: 1.15; overflow: hidden;
   background: var(--ix-btn, var(--ix-accent, #2563eb)); color: var(--ix-btn-text, #fff);
-  font-size: calc(var(--ix-btn-font, 28) * var(--ix-font, 1) * var(--u, 1px));
+  font-size: min(calc(var(--ix-btn-font, 28) * var(--ix-font, 1) * var(--u, 1px)), 42cqh);
   transition: transform var(--ix-fast, 120ms) ease-out, filter var(--ix-fast, 120ms) ease-out;
 }
+.ix-button .interactive-button-label { max-width: 100%; overflow: hidden; }
 .ix-button:active:not(:disabled) { transform: scale(0.97); filter: brightness(0.82); }
 .ix-button:disabled { opacity: 0.5; filter: grayscale(0.35); }
 .ix-keys {
-  width: 100%; height: 100%; display: flex; flex-direction: column; gap: calc(0.35 * var(--u, 1px));
-  padding: calc(0.45 * var(--u, 1px)); box-sizing: border-box;
+  width: 100%; height: 100%; max-height: 100%; display: flex; flex-direction: column;
+  gap: min(calc(0.35 * var(--u, 1px)), 4cqh);
+  padding: min(calc(0.45 * var(--u, 1px)), 4cqh); box-sizing: border-box; overflow: hidden;
   background: var(--ix-panel, rgba(15,23,42,.94));
   border: 1px solid var(--ix-border, #64748b);
-  border-radius: calc(var(--ix-radius, 14) * var(--u, 1px));
+  border-radius: min(calc(var(--ix-radius, 14) * var(--u, 1px)), 8cqh);
   color: var(--ix-surface-text, #f8fafc);
 }
-.ix-keys-title { display: flex; justify-content: space-between; font-weight: 700; font-size: calc(14 * var(--ix-font, 1) * var(--u, 1px)); }
-.ix-key-row { display: flex; gap: calc(0.3 * var(--u, 1px)); flex: 1; min-height: 0; }
+.ix-keys-title { display: flex; justify-content: space-between; font-weight: 700; font-size: min(calc(14 * var(--ix-font, 1) * var(--u, 1px)), 12cqh); min-height: 0; overflow: hidden; }
+.ix-key-row { display: flex; gap: min(calc(0.3 * var(--u, 1px)), 2cqh); flex: 1; min-height: 0; }
 .ix-key {
-  flex: 1; min-width: 0; border: 0; border-radius: calc(0.45 * var(--u, 1px));
+  flex: 1; min-width: 0; min-height: 0; border: 0; border-radius: min(calc(0.45 * var(--u, 1px)), 4cqh);
   background: var(--ix-key, #334155); color: var(--ix-key-text, #fff);
-  font-weight: 800; font-size: calc(18 * var(--ix-key-scale, 1) * var(--ix-font, 1) * var(--u, 1px));
-  touch-action: manipulation;
+  font-weight: 800; font-size: min(calc(18 * var(--ix-key-scale, 1) * var(--ix-font, 1) * var(--u, 1px)), 16cqh);
+  touch-action: manipulation; overflow: hidden;
 }
 .ix-key:active { filter: brightness(0.82); transform: scale(0.97); }
 .ix-key-wide { flex: 1.7; }
