@@ -208,17 +208,53 @@
       return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || 'Choose') + '</span><select data-interactive-value="selected" style="font:inherit;padding:.5em;border-radius:.5em;">' + [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('') + '</select></label>';
     }
     if (type === 'checkbox') {
+      if (choiceDecor(p, 'checkbox').explicit) return modernControlHTML(w, layout || { interactive_theme: { version: 1 } });
       return '<label style="color:#fff;font-family:system-ui,sans-serif;font-size:' + font18 + ';"><input data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + '> ' + esc(p.label || 'Checkbox') + '</label>';
     }
     if (type === 'checkbox-list') {
+      if (choiceDecor(p, 'checkbox').explicit) return modernControlHTML(w, layout || { interactive_theme: { version: 1 } });
       return '<fieldset style="width:100%;height:100%;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';border:0;"><legend>' + esc(p.label || 'Select') + '</legend>' + (p.options || []).map(function (o) { return '<label style="display:block"><input data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + '> ' + esc(o) + '</label>'; }).join('') + '</fieldset>';
     }
     if (type === 'radio') {
+      if (choiceDecor(p, 'radio').explicit) return modernControlHTML(w, layout || { interactive_theme: { version: 1 } });
       return '<fieldset style="width:100%;height:100%;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';border:0;"><legend>' + esc(p.label || 'Pick one') + '</legend>' + (p.options || []).map(function (o) { return '<label style="display:block"><input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + '> ' + esc(o) + '</label>'; }).join('') + '</fieldset>';
     }
     if (type === 'button') return legacyButton(w, layout);
     if (type === 'keyboard') return legacyKeyboard(w);
     return '';
+  }
+  function choiceDecor(p, kind) {
+    var allowed = kind === 'radio'
+      ? { ring: 1, tile: 1, toggle: 1, image: 1 }
+      : { rounded: 1, circle: 1, toggle: 1, tile: 1, mark: 1, image: 1 };
+    var style = allowed[p.control_style] ? p.control_style : '';
+    var offImg = safeImage(p.control_image_off);
+    var onImg = safeImage(p.control_image_on);
+    if (style === 'image' && (!offImg || !onImg)) style = '';
+    var scaleNum = Number(p.control_size);
+    var scale = (p.control_size != null && p.control_size !== '' && p.control_size !== 'auto' && isFinite(scaleNum)) ? Math.max(0.5, Math.min(3, scaleNum)) : 0;
+    var onColor = hex(p.control_checked_color);
+    var offColor = hex(p.control_unchecked_color);
+    return { style: style, scale: scale, onColor: onColor, offColor: offColor, offImg: offImg, onImg: onImg, explicit: !!(style || scale || onColor || offColor) };
+  }
+  function choiceClass(decor, base) {
+    return base + (decor.style ? ' ix-ctl-' + decor.style : '');
+  }
+  function choiceVars(decor) {
+    var css = '';
+    if (decor.scale) css += '--ix-ctl:' + decor.scale + ';';
+    if (decor.onColor) css += '--ix-ctl-on:' + decor.onColor + ';';
+    if (decor.offColor) css += '--ix-ctl-off:' + decor.offColor + ';';
+    if (decor.style === 'image' && decor.offImg) css += '--ix-img-off:url(&quot;' + esc(decor.offImg) + '&quot;);';
+    if (decor.style === 'image' && decor.onImg) css += '--ix-img-on:url(&quot;' + esc(decor.onImg) + '&quot;);';
+    return css;
+  }
+  function choiceStyle(decor) {
+    var css = choiceVars(decor);
+    return css ? ' style="' + css + '"' : '';
+  }
+  function choiceAria(decor, label) {
+    return decor.style === 'image' ? ' aria-label="' + esc(label) + '"' : '';
   }
   function scrimClass(theme) {
     if (!theme || theme.label_scrim === 'none') return '';
@@ -240,13 +276,16 @@
       return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + esc(p.label || 'Choose') + '</span><select class="ix-select" data-interactive-value="selected">' + [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('') + '</select></label>';
     }
     if (type === 'checkbox') {
-      return '<label class="ix-check"' + fit + '><input class="ix-check-input" data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + '><span class="ix-label' + scrim + '">' + esc(p.label || 'Checkbox') + '</span></label>';
+      var checkDecor = choiceDecor(p, 'checkbox');
+      return '<label class="' + choiceClass(checkDecor, 'ix-check') + '"' + fit + choiceStyle(checkDecor) + '><input class="ix-check-input" data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + choiceAria(checkDecor, p.label || 'Checkbox') + '><span class="ix-label' + scrim + '">' + esc(p.label || 'Checkbox') + '</span></label>';
     }
     if (type === 'checkbox-list') {
-      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Select') + '</legend>' + (p.options || []).map(function (o) { return '<label class="ix-check"><input class="ix-check-input" data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + '><span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
+      var listDecor = choiceDecor(p, 'checkbox');
+      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;' + choiceVars(listDecor) + '"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Select') + '</legend>' + (p.options || []).map(function (o) { return '<label class="' + choiceClass(listDecor, 'ix-check') + '"><input class="ix-check-input" data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + choiceAria(listDecor, o) + '><span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
     }
     if (type === 'radio') {
-      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Pick one') + '</legend>' + (p.options || []).map(function (o) { return '<label class="ix-choice"><input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + '><span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
+      var radioDecor = choiceDecor(p, 'radio');
+      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;' + choiceVars(radioDecor) + '"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Pick one') + '</legend>' + (p.options || []).map(function (o) { return '<label class="' + choiceClass(radioDecor, 'ix-choice') + '"><input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + choiceAria(radioDecor, o) + '><span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
     }
     if (type === 'button') {
       var label = buttonLabel(p);
@@ -315,6 +354,11 @@
     if (!rootEl || !rootEl.style) return;
     if (!isModern(layout)) {
       if (rootEl.dataset) delete rootEl.dataset.ixModern;
+      // Classic markup does not read --u. Publishing it only scales a control
+      // the user styled explicitly, which opts into the shared classes.
+      var classicScreen = display && Number(display.width) && Number(display.height) ? display : { width: rootEl.clientWidth, height: rootEl.clientHeight };
+      var classicBox = frame && Number(frame.width) && Number(frame.height) ? frame : classicScreen;
+      if (rootEl.style && rootEl.style.setProperty) rootEl.style.setProperty('--u', displayUnit(layout, classicScreen, classicBox) + 'px');
       return;
     }
     if (rootEl.dataset) rootEl.dataset.ixModern = '1';
@@ -374,6 +418,11 @@
     mount: mount,
     fitAll: fitAll,
     suggestionClass: suggestionClass,
+    choiceStyled: function (w) {
+      var type = String((w && (w.widget_type || w.type)) || '');
+      if (type !== 'checkbox' && type !== 'checkbox-list' && type !== 'radio') return false;
+      return choiceDecor((w && w.props) || {}, type === 'radio' ? 'radio' : 'checkbox').explicit;
+    },
     esc: esc
   };
   root.RipleyInteractive = api;

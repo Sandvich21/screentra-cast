@@ -1045,7 +1045,8 @@ function buildWidgetHTML(w) {
   // Interactive widgets get a wrapping class so wireInteractiveRuntime can
   // find them, plus the data-interactive-* attributes the runtime uses.
   var interactive = {button:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1, textbox:1, 'directory-person':1, keyboard:1}[w.widget_type];
-  var modernInteractive = interactive && w._interactiveLayout && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(w._interactiveLayout);
+  var choiceShell = interactive && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.choiceStyled && RipleyInteractive.choiceStyled(w);
+  var modernInteractive = interactive && ((w._interactiveLayout && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(w._interactiveLayout)) || choiceShell);
   var wrapClass = interactive ? ' class="interactive-live-widget' + (modernInteractive ? ' ix-shell' : '') + '"' : '';
   var wrapAttrs = ' data-ripley-widget-id="' + ripleyTplEsc(w.id || '') + '" data-ripley-widget-type="' + ripleyTplEsc(w.widget_type || '') + '"';
   if (interactive) {
@@ -1344,6 +1345,9 @@ function ripleyContrastHex(hex) {
   if (!/^[0-9a-fA-F]{6}$/.test(h)) return '#ffffff';
   var r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.58 ? '#0f172a' : '#ffffff';
+}
+function ripleyHideDuplicateSymbolKey(key, symbols) {
+  return !!(symbols && (key === ';' || key === "'"));
 }
 function ripleyKeyboardLatchColor(hex) {
   var h = String(hex || '').replace('#', '');
@@ -1648,6 +1652,8 @@ function bindInteractiveKeyboardRuntime(root, layout) {
           var symbols = kbd.dataset.keyboardSymbols === '1';
           kbd.querySelectorAll('[data-interactive-key]').forEach(function(b){
             var k = b.dataset.interactiveKey;
+            if (ripleyHideDuplicateSymbolKey(k, symbols)) { b.style.display = 'none'; return; }
+            if (b.style.display === 'none') b.style.display = '';
             var staticLabels = {backspace:'⌫', space:'Space', clear:'Clear', enter: (kbd.dataset.keyboardMode === 'full_keyboard' ? 'Enter' : 'Done'), tab:'Tab', arrowleft:'←', arrowright:'→'};
             if (k === 'shift' || k === 'symbols') {
               var latched = k === 'shift' ? shifted : symbols;

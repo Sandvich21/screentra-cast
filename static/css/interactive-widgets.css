@@ -15,6 +15,12 @@
   width: 100%; height: 100%; max-width: 100%; max-height: 100%;
   min-width: 0; min-height: 0; box-sizing: border-box;
 }
+.ix-shell > .ix-check,
+.ix-shell > .ix-choice,
+.ix-shell .ix-check,
+.ix-shell .ix-choice {
+  min-height: min(100%, max(calc(1.2em * var(--ix-ctl, 1)), calc(22 * var(--u, 1px))));
+}
 .ix-shell > .interactive-widget-content > .ix-field,
 .ix-shell > .interactive-widget-content > .ix-check,
 .ix-shell > .interactive-widget-content > .ix-choice,
@@ -47,17 +53,47 @@
 .ix-input:focus-visible, .ix-select:focus-visible, .ix-check-input:focus-visible, .ix-button:focus-visible, .ix-key:focus-visible {
   outline: 3px solid var(--ix-accent, #2563eb); outline-offset: 2px;
 }
-.ix-check, .ix-choice { display: flex; align-items: center; gap: 0.55em; min-height: 0; max-height: 100%; font-size: min(calc(16 * var(--ix-font, 1) * var(--u, 1px)), 40cqh); width: 100%; overflow: hidden; box-sizing: border-box; }
+.ix-check, .ix-choice { display: flex; align-items: center; gap: calc(0.55em * var(--ix-ctl, 1)); min-height: min(100%, max(calc(1.2em * var(--ix-ctl, 1)), calc(22 * var(--u, 1px)))); max-height: 100%; font-size: min(calc(16 * var(--ix-font, 1) * var(--u, 1px)), 40cqh); width: 100%; overflow: hidden; box-sizing: border-box; touch-action: manipulation; }
+.ix-field > .ix-check, .ix-field > .ix-choice { flex: 1 1 auto; }
 .ix-check-input, .ix-choice input {
-  appearance: none; width: 1.35em; height: 1.35em; margin: 0; flex: 0 0 auto;
-  border: 2px solid var(--ix-border, #64748b); background: var(--ix-surface, #0f172a);
+  appearance: none; width: calc(1.2em * var(--ix-ctl, 1)); height: calc(1.2em * var(--ix-ctl, 1)); margin: 0; flex: 0 0 auto;
+  border: 2px solid var(--ix-ctl-off, var(--ix-border, #64748b)); background: var(--ix-surface, #0f172a);
   display: grid; place-items: center;
 }
 .ix-check-input { border-radius: 0.3em; }
 .ix-choice input { border-radius: 50%; }
-.ix-check-input:checked { background: var(--ix-accent, #2563eb); border-color: var(--ix-accent, #2563eb); }
+.ix-check-input:checked { background: var(--ix-ctl-on, var(--ix-accent, #2563eb)); border-color: var(--ix-ctl-on, var(--ix-accent, #2563eb)); }
 .ix-check-input:checked::after { content: ""; width: 0.35em; height: 0.65em; border: solid var(--ix-accent-text, #fff); border-width: 0 0.16em 0.16em 0; transform: rotate(40deg) translateY(-0.05em); }
-.ix-choice input:checked { box-shadow: inset 0 0 0 0.28em var(--ix-surface, #0f172a); background: var(--ix-accent, #2563eb); border-color: var(--ix-accent, #2563eb); }
+.ix-choice input:checked { box-shadow: inset 0 0 0 0.28em var(--ix-surface, #0f172a); background: var(--ix-ctl-on, var(--ix-accent, #2563eb)); border-color: var(--ix-ctl-on, var(--ix-accent, #2563eb)); }
+.ix-ctl-rounded .ix-check-input { border-radius: 0.55em; }
+.ix-ctl-circle .ix-check-input { border-radius: 50%; }
+.ix-ctl-mark .ix-check-input, .ix-ctl-mark .ix-check-input:checked { background: transparent; border-color: transparent; }
+.ix-ctl-mark .ix-check-input:checked::after { border-color: var(--ix-ctl-on, var(--ix-accent, #2563eb)); }
+.ix-ctl-ring input:checked { background: var(--ix-ctl-on, var(--ix-accent, #2563eb)); border-color: var(--ix-ctl-on, var(--ix-accent, #2563eb)); box-shadow: 0 0 0 0.12em var(--ix-surface, #0f172a), 0 0 0 0.22em var(--ix-ctl-on, var(--ix-accent, #2563eb)); }
+.ix-ctl-toggle .ix-check-input, .ix-ctl-toggle input {
+  width: calc(2.1em * var(--ix-ctl, 1)); height: calc(1.2em * var(--ix-ctl, 1)); border-radius: 999px;
+  background: var(--ix-ctl-off, var(--ix-border, #64748b)); border-color: transparent;
+}
+.ix-ctl-toggle .ix-check-input::after, .ix-ctl-toggle input::after {
+  content: ""; width: 0.85em; height: 0.85em; border: 0; border-radius: 50%; background: #fff; transform: translateX(-0.4em);
+}
+.ix-ctl-toggle .ix-check-input:checked, .ix-ctl-toggle input:checked {
+  background: var(--ix-ctl-on, var(--ix-accent, #2563eb)); border-color: transparent; box-shadow: none;
+}
+.ix-ctl-toggle .ix-check-input:checked::after, .ix-ctl-toggle input:checked::after {
+  transform: translateX(0.4em); border: 0; width: 0.85em; height: 0.85em;
+}
+.ix-ctl-tile { border: 2px solid var(--ix-ctl-off, var(--ix-border, #64748b)); border-radius: min(calc(var(--ix-radius, 14) * var(--u, 1px)), 8cqh); padding: 0.35em 0.65em; background: transparent; }
+.ix-ctl-tile:has(:checked) { background: var(--ix-ctl-on, var(--ix-accent, #2563eb)); border-color: var(--ix-ctl-on, var(--ix-accent, #2563eb)); color: var(--ix-accent-text, #fff); }
+.ix-ctl-image .ix-check-input, .ix-ctl-image input {
+  border: 0; border-radius: 0; background-color: transparent; box-shadow: none;
+  background-image: var(--ix-img-off); background-position: center; background-repeat: no-repeat; background-size: contain;
+}
+.ix-ctl-image .ix-check-input:checked, .ix-ctl-image input:checked {
+  background-color: transparent; border: 0; box-shadow: none;
+  background-image: var(--ix-img-on, var(--ix-img-off)); background-position: center; background-repeat: no-repeat; background-size: contain;
+}
+.ix-ctl-image .ix-check-input::after, .ix-ctl-image .ix-check-input:checked::after, .ix-ctl-image input::after, .ix-ctl-image input:checked::after { content: none; }
 .ix-button {
   font-weight: 800; border: 0; width: 100%; max-width: 100%; box-sizing: border-box;
   min-height: 0; max-height: 100%; height: 100%;

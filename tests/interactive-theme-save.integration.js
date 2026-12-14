@@ -59,6 +59,27 @@ const theme = { version: 1, preset: 'dark', accent: '#2563eb', surface: '#0f172a
   assert.strictEqual(sent[2].body.interactive_theme, null);
   const classic = context.normalizeLayoutForApi({ name: 'Old', widgets: [] });
   assert.strictEqual(Object.prototype.hasOwnProperty.call(classic, 'interactive_theme'), false);
+
+  const choiceProps = {
+    label: 'I agree',
+    control_style: 'toggle',
+    control_size: 1.5,
+    control_checked_color: '#112233',
+    control_unchecked_color: '#445566',
+    control_image_off: '/uploads/images/off.png',
+    control_image_on: '/uploads/images/on.png',
+  };
+  const styled = context.normalizeLayoutForApi({
+    name: 'Choices',
+    widgets: [{ id: 'box', type: 'checkbox', x: 0, y: 0, w: 10, h: 10, z: 1, props: choiceProps }],
+  });
+  assert.deepStrictEqual(styled.widgets[0].props, choiceProps);
+  assert.strictEqual(styled.widgets[0].widget_type, 'checkbox');
+  assert.strictEqual(styled.widgets[0].type, undefined);
+  await context.API.saveLayout({
+    id: 'layout-1', name: 'Choices', interactive: true, widgets: styled.widgets,
+  });
+  assert.deepStrictEqual(sent[3].body.widgets[0].props, choiceProps);
 })().catch((error) => {
   console.error(error);
   process.exit(1);

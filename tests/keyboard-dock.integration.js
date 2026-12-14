@@ -233,3 +233,16 @@ assert.match(editor, /Keyboard open/);
 assert.match(editor, /open_state/);
 assert.match(editor, /prefers-reduced-motion/);
 assert.match(editor, /ease-out/);
+
+assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey(';', true), true);
+assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey("'", true), true);
+assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey('h', true), false);
+assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey('k', true), false);
+assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey(';', false), false);
+assert.strictEqual(playerContext.ripleyHideDuplicateSymbolKey("'", false), false);
+const symbolRow = ['shift', 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', "'", 'enter'];
+const visibleSymbols = symbolRow.filter(key => !playerContext.ripleyHideDuplicateSymbolKey(key, true));
+assert.deepStrictEqual(visibleSymbols, ['shift', 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'enter']);
+assert.match(sharedPlain, /data-interactive-key=";"/);
+assert.match(sharedPlain, /data-interactive-key="&#39;"/);
+assert.doesNotMatch(sharedPlain, /data-interactive-key=";"[^>]*display:\s*none/);

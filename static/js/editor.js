@@ -1179,6 +1179,61 @@ const Editor = {
     if (options.rerenderProps !== false) this.renderProps();
   },
 
+  _choiceAppearanceFields(p, kind, coversAll) {
+    const field = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    const styles = kind === 'radio'
+      ? [['standard', 'Standard dot'], ['ring', 'Filled ring'], ['tile', 'Large tile'], ['toggle', 'Toggle switch'], ['image', 'Image']]
+      : [['standard', 'Standard'], ['rounded', 'Rounded'], ['circle', 'Circle'], ['toggle', 'Toggle switch'], ['tile', 'Large tile'], ['mark', 'Check mark only'], ['image', 'Image']];
+    const current = styles.some(pair => pair[0] === p.control_style) ? p.control_style : 'standard';
+    const sizeNum = Number(p.control_size);
+    const customSize = p.control_size != null && p.control_size !== '' && p.control_size !== 'auto' && Number.isFinite(sizeNum);
+    const scale = customSize ? Math.max(0.5, Math.min(3, sizeNum)) : 1;
+    const colorsOn = !!(p.control_checked_color || p.control_unchecked_color);
+    const on = /^#[0-9a-f]{6}$/i.test(String(p.control_checked_color || '')) ? p.control_checked_color : '#2563eb';
+    const off = /^#[0-9a-f]{6}$/i.test(String(p.control_unchecked_color || '')) ? p.control_unchecked_color : '#64748b';
+    const styleOpts = styles.map(([value, label]) => `<option value="${value}" ${current === value ? 'selected' : ''}>${label}</option>`).join('');
+    const shared = coversAll ? '<small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">One setting covers every option.</small>' : '';
+    return `
+      <div class="prop-group"><label>Control size</label>
+        <select data-prop="control_size_mode" data-choice-size-mode class="select" style="${field}">
+          <option value="auto" ${customSize ? '' : 'selected'}>Auto (match text)</option>
+          <option value="custom" ${customSize ? 'selected' : ''}>Custom</option>
+        </select>
+        <div data-choice-size-custom ${customSize ? '' : 'hidden'}>
+          <input type="range" data-prop="control_size" min="0.5" max="3" step="0.1" value="${scale}" style="width:100%;margin-top:.4rem;">
+          <small data-choice-size-readout class="tpl-field-help" style="display:block;color:#888;">${scale.toFixed(1)}× the text size (0.5×–3×).</small>
+        </div>
+        <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Auto follows the label text. The row stays at least 44px on the kiosk when the widget is tall enough.</small>
+      </div>
+      <div class="prop-group"><label>Style</label>
+        <select data-prop="control_style" data-choice-style class="select" style="${field}">${styleOpts}</select>
+        ${shared}
+      </div>
+      <div class="prop-group"><label><input type="checkbox" data-prop="control_colors" data-choice-color-toggle ${colorsOn ? 'checked' : ''}> Custom colors</label>
+        <small class="tpl-field-help" style="display:block;color:#888;">Uses the theme accent when checked. Turn this on to override the checked and unchecked colors.</small>
+      </div>
+      <div data-choice-colors ${colorsOn ? '' : 'hidden'}>
+        <div class="prop-group"><label>Checked color</label><input type="color" data-prop="control_checked_color" data-choice-on value="${this.esc(on)}" style="width:100%;height:36px;"></div>
+        <div class="prop-group"><label>Unchecked color</label><input type="color" data-prop="control_unchecked_color" data-choice-off value="${this.esc(off)}" style="width:100%;height:36px;"></div>
+      </div>
+      <div data-choice-images ${current === 'image' ? '' : 'hidden'}>
+        <div class="prop-group"><label>Unchecked image</label>
+          <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="browse-control-image" data-which="off">Choose or upload…</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="clear-control-image" data-which="off">Clear</button>
+          </div>
+          <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${p.control_image_off ? this.esc(p.control_image_off) : 'No image yet.'}</small>
+        </div>
+        <div class="prop-group"><label>Checked image</label>
+          <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="browse-control-image" data-which="on">Choose or upload…</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="clear-control-image" data-which="on">Clear</button>
+          </div>
+          <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${p.control_image_on ? this.esc(p.control_image_on) : 'No image yet. If either image is missing, the control stays Standard.'}</small>
+        </div>
+      </div>`;
+  },
+
   _fitTextControl(p) {
     if (typeof RipleyInteractive === 'undefined' || !RipleyInteractive.isModern(this._previewLayout())) return '';
     const fit = p.fit === 'none' ? 'none' : 'shrink';
@@ -1244,7 +1299,8 @@ const Editor = {
     if (!canvas || !preview || typeof RipleyInteractive === 'undefined') return;
     const frame = { width: canvas.clientWidth, height: canvas.clientHeight };
     if (!RipleyInteractive.isModern(layout)) {
-      ['--u', '--ix-accent', '--ix-accent-text', '--ix-surface', '--ix-surface-text', '--ix-border', '--ix-danger', '--ix-radius', '--ix-touch', '--ix-font', '--ix-fast', '--ix-med'].forEach(name => canvas.style.removeProperty(name));
+      ['--ix-accent', '--ix-accent-text', '--ix-surface', '--ix-surface-text', '--ix-border', '--ix-danger', '--ix-radius', '--ix-touch', '--ix-font', '--ix-fast', '--ix-med'].forEach(name => canvas.style.removeProperty(name));
+      if (frame.width && frame.height && preview) canvas.style.setProperty('--u', RipleyInteractive.displayUnit(layout, preview, frame) + 'px');
       return;
     }
     if (!frame.width || !frame.height) return;
@@ -1842,7 +1898,8 @@ const Editor = {
     const transform = dockClosed ? `translateY(110%) rotate(${rotation}deg)` : `rotate(${rotation}deg)`;
     const opacity = dockClosed ? 0 : (shown.hidden ? 0.2 : 1);
     const events = dockClosed ? 'none' : 'auto';
-    const modernShell = sharedInteractive && previewLayout && RipleyInteractive.isModern(previewLayout);
+    const choiceShell = sharedInteractive && RipleyInteractive.choiceStyled && RipleyInteractive.choiceStyled(w);
+    const modernShell = choiceShell || (sharedInteractive && previewLayout && RipleyInteractive.isModern(previewLayout));
     return `<div class="interactive-widget${modernShell ? ' ix-shell' : ''} ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" data-wtype="${this.esc(w.type || w.widget_type || '')}" style="left:${x}%;top:${y}%;width:${drawWidth}%;height:${drawHeight}%;z-index:${z};transform:${transform};transform-origin:center center;opacity:${opacity};pointer-events:${events};will-change:transform,opacity${modernShell ? ';overflow:hidden' : ''}">
       <div class="interactive-widget-content${sharedInteractive ? ' ix-shared' : ''}">${this.layoutWidgetInner(w)}</div>
       ${touchBadge}
@@ -3662,12 +3719,14 @@ const Editor = {
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'I agree')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="checked" ${p.checked ? 'checked' : ''}> Checked by default</label></div>
+        ${this._choiceAppearanceFields(p, 'checkbox', false)}
       `;
     } else if (w.type === 'checkbox-list') {
       const optionsVal = Array.isArray(p.options) ? p.options.join('\n') : (p.options || '');
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Select items')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Options (one per line)</label><textarea data-prop-options rows="4" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(optionsVal)}</textarea></div>
+        ${this._choiceAppearanceFields(p, 'checkbox', true)}
       `;
     } else if (w.type === 'radio') {
       const optionsVal = Array.isArray(p.options) ? p.options.join('\n') : (p.options || '');
@@ -3675,6 +3734,7 @@ const Editor = {
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Pick one')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Options (one per line)</label><textarea data-prop-options rows="4" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(optionsVal)}</textarea></div>
         <div class="prop-group"><label>Default selected</label><input data-prop="selected" value="${this.esc(p.selected || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        ${this._choiceAppearanceFields(p, 'radio', true)}
       `;
     } else if (w.type === 'textbox') {
       defaultsHtml = `
@@ -3995,7 +4055,37 @@ const Editor = {
         // keep hitting the object the canvas is actually rendering, even
         // if a previous save round-trip swapped the array contents.
         const live = (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
-        if (i.type === 'checkbox') live.props[k] = i.checked;
+        const choiceType = live.type || live.widget_type;
+        const choiceStyles = choiceType === 'radio'
+          ? { ring: 1, tile: 1, toggle: 1, image: 1 }
+          : { rounded: 1, circle: 1, toggle: 1, tile: 1, mark: 1, image: 1 };
+        if (k === 'control_size_mode') {
+          if (i.value === 'custom') {
+            const range = this.el.props.querySelector('[data-prop="control_size"]');
+            const n = Number(range && range.value);
+            live.props.control_size = Number.isFinite(n) ? Math.max(0.5, Math.min(3, Math.round(n * 100) / 100)) : 1;
+          } else delete live.props.control_size;
+        } else if (k === 'control_size') {
+          const n = Number(i.value);
+          live.props.control_size = Number.isFinite(n) ? Math.max(0.5, Math.min(3, Math.round(n * 100) / 100)) : 1;
+          const readout = this.el.props.querySelector('[data-choice-size-readout]');
+          if (readout) readout.textContent = Number(live.props.control_size).toFixed(1) + '× the text size (0.5×–3×).';
+        } else if (k === 'control_style') {
+          if (choiceStyles[i.value]) live.props.control_style = i.value;
+          else delete live.props.control_style;
+        } else if (k === 'control_colors') {
+          if (!i.checked) {
+            delete live.props.control_checked_color;
+            delete live.props.control_unchecked_color;
+          } else {
+            const on = this.el.props.querySelector('[data-choice-on]');
+            const off = this.el.props.querySelector('[data-choice-off]');
+            if (on && /^#[0-9a-fA-F]{6}$/.test(on.value)) live.props.control_checked_color = on.value;
+            if (off && /^#[0-9a-fA-F]{6}$/.test(off.value)) live.props.control_unchecked_color = off.value;
+          }
+        } else if (k === 'control_checked_color' || k === 'control_unchecked_color') {
+          if (/^#[0-9a-fA-F]{6}$/.test(i.value)) live.props[k] = i.value;
+        } else if (i.type === 'checkbox') live.props[k] = i.checked;
         else if (k === 'output_fps') {
           const parsed = Number(i.value);
           live.props[k] = Number.isFinite(parsed) ? Math.max(1, Math.min(30, Math.round(parsed))) : 5;
@@ -4321,6 +4411,49 @@ const Editor = {
         this.renderCanvas();
         this.renderProps();
       };
+    }
+    if (w.type === 'checkbox' || w.type === 'checkbox-list' || w.type === 'radio') {
+      const liveChoice = () => (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
+      const styleSel = E.props.querySelector('[data-choice-style]');
+      const sizeSel = E.props.querySelector('[data-choice-size-mode]');
+      const customSize = E.props.querySelector('[data-choice-size-custom]');
+      const images = E.props.querySelector('[data-choice-images]');
+      const colors = E.props.querySelector('[data-choice-colors]');
+      const colorToggle = E.props.querySelector('[data-choice-color-toggle]');
+      const syncChoice = () => {
+        if (customSize) customSize.hidden = !sizeSel || sizeSel.value !== 'custom';
+        if (images) images.hidden = !styleSel || styleSel.value !== 'image';
+        if (colors) colors.hidden = !colorToggle || !colorToggle.checked;
+      };
+      if (styleSel) styleSel.addEventListener('change', syncChoice);
+      if (sizeSel) sizeSel.addEventListener('change', syncChoice);
+      if (colorToggle) colorToggle.addEventListener('change', syncChoice);
+      syncChoice();
+      E.props.querySelectorAll('[data-action="browse-control-image"]').forEach(button => {
+        button.onclick = () => {
+          if (typeof FileBrowser === 'undefined') return;
+          const which = button.dataset.which === 'on' ? 'control_image_on' : 'control_image_off';
+          FileBrowser.open('images', (url) => {
+            const live = liveChoice();
+            live.props[which] = url;
+            live.props.control_style = 'image';
+            this.selectedWidget = live;
+            this.saveCurrent();
+            this.renderCanvas();
+            this.renderProps();
+          });
+        };
+      });
+      E.props.querySelectorAll('[data-action="clear-control-image"]').forEach(button => {
+        button.onclick = () => {
+          const live = liveChoice();
+          delete live.props[button.dataset.which === 'on' ? 'control_image_on' : 'control_image_off'];
+          this.selectedWidget = live;
+          this.saveCurrent();
+          this.renderCanvas();
+          this.renderProps();
+        };
+      });
     }
     E.props.querySelectorAll('button[data-action="browse-font"]').forEach(b => {
       b.onclick = (ev) => {
