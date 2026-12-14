@@ -832,7 +832,7 @@ pub fn templates() -> Value {
             {"label": "Would you recommend us?", "type": "bool"},
             {"label": "Comments", "type": "long_text"}
         ]},
-        {"id": "staff-sign-out", "name": "Staff sign-out", "description": "Pick a name from the Google Workspace directory instead of typing it.", "pii_level": "personal", "fields": [
+        {"id": "staff-sign-out", "name": "Staff sign-out", "description": "Directory search box: pick a name from the Google Workspace directory instead of typing it.", "pii_level": "personal", "fields": [
             {"label": "Name", "type": "directory_person", "required": true, "pii": true, "config": {"include_email": false, "min_chars": 2}},
             {"label": "Note", "type": "text"}
         ]},

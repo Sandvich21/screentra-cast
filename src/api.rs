@@ -12649,14 +12649,14 @@ fn validate_payload(widget_type: &str, payload: &serde_json::Value) -> Result<St
                 let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
                 let email = obj.get("email").and_then(|v| v.as_str()).unwrap_or("").trim();
                 if name.is_empty() || name.len() > 200 || name.chars().any(char::is_control) {
-                    return Err("directory person needs a name".into());
+                    return Err("directory search box needs a name".into());
                 }
                 if !email.is_empty() && (email.len() > 254 || email.chars().any(char::is_control)) {
-                    return Err("directory person email is not valid".into());
+                    return Err("directory search box email is not valid".into());
                 }
                 if email.is_empty() { json!({"name": name}) } else { json!({"name": name, "email": email}) }
             } else {
-                return Err(format!("payload shape mismatch: expected a name for directory-person, got {}", payload_type(payload)));
+                return Err(format!("payload shape mismatch: expected a name for a directory search box, got {}", payload_type(payload)));
             }
         }
         "textbox" | "dropdown" | "radio" => {

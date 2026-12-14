@@ -57,7 +57,7 @@ If Google returns 403, the usual cause is a missing or mistyped domain-wide dele
 
 ## Kiosk forms
 
-1. In **Data Tables**, add a field of type **Directory person** (the Staff sign-out template already has one), or drop a **Directory person** widget on an interactive layout and bind it to that field.
+1. In **Data Tables**, add a field of type **Directory search box** (the Staff sign-out template already has one), or drop a **Directory search box** widget on an interactive layout and bind it to that field.
 2. Optional field settings: include the email in the submission, limit matches to a department or org unit, and require 2 or 3 characters before suggestions appear (the server never returns matches for fewer than 2 characters, and it returns at most 10).
 3. Put an **On-screen Keyboard** on the layout. The directory field is a normal text input, so the keyboard types into it and suggestions update as the name grows.
 4. Publish the layout and assign it to an adopted player.

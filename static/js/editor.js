@@ -1060,7 +1060,7 @@ const Editor = {
       { type: 'checkbox-list', icon: '☑', label: 'Checkbox List' },
       { type: 'radio', icon: '◉', label: 'Radio Buttons' },
       { type: 'textbox', icon: '⌨️', label: 'Text Box' },
-      { type: 'directory-person', icon: '👤', label: 'Directory person' },
+      { type: 'directory-person', icon: '👤', label: 'Directory search box' },
       { type: 'keyboard', icon: '🗝', label: 'On-screen Keyboard' },
     ];
     const normalWidgets = [
@@ -3304,7 +3304,7 @@ const Editor = {
       </div>
       <div style="font-size:.75rem;color:var(--text-dim);margin:0 0 .5rem 0;">Selected: <strong style="color:var(--text);">${this.esc(wTypeLabel)}</strong></div>
       ${presetHtml}${defaultsHtml ? `<details class="tpl-prop-section" open>
-        <summary><span>Defaults</span><small>${this.esc(w.type)} default values</small></summary>
+        <summary><span>Defaults</span><small>${this.esc(wTypeLabel)} default values</small></summary>
         <div class="tpl-prop-section-body">${defaultsHtml}</div>
       </details>` : ''}
       <details class="tpl-prop-section">
@@ -3985,7 +3985,7 @@ const Editor = {
       webpage: 'Web Page', calendar: 'Calendar', news: 'News Ticker', music: 'Music',
       rectangle: 'Shape', button: 'Button', dropdown: 'Drop-down',
       checkbox: 'Checkbox', 'checkbox-list': 'Checkbox List', radio: 'Radio Buttons',
-      textbox: 'Text Box', 'directory-person': 'Directory person', keyboard: 'Keyboard',
+      textbox: 'Text Box', 'directory-person': 'Directory search box', keyboard: 'Keyboard',
     };
     return labels[t] || t;
   },
