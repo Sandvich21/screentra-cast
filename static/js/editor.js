@@ -1059,6 +1059,7 @@ const Editor = {
       { type: 'checkbox-list', icon: '☑', label: 'Checkbox List' },
       { type: 'radio', icon: '◉', label: 'Radio Buttons' },
       { type: 'textbox', icon: '⌨️', label: 'Text Box' },
+      { type: 'directory-person', icon: '👤', label: 'Directory person' },
       { type: 'keyboard', icon: '🗝', label: 'On-screen Keyboard' },
     ];
     const normalWidgets = [
@@ -1932,12 +1933,29 @@ const Editor = {
       return `<div style="width:100%;height:100%;background:${this.esc(p.color || '#e94560')};border-radius:${this.esc(radiusCss)};opacity:${op};${lineStyle}${clip ? 'clip-path:'+this.esc(clip)+';-webkit-clip-path:'+this.esc(clip)+';' : ''}"></div>`;
     }
     // Interactive widgets
-    if (w.type === 'button') { const buttonLabel = p.action === 'page_switch' && /^go to page$/i.test(String(p.label || '')) ? 'Go to layout' : (p.label || 'Button'); return `<button class="interactive-preview-button ${this.esc(p.style || 'primary')}">${this.esc(buttonLabel)}</button>`; }
+    if (w.type === 'button') {
+      const buttonLabel = p.action === 'page_switch' && /^go to page$/i.test(String(p.label || '')) ? 'Go to layout' : (p.label || 'Button');
+      const appearance = p.appearance === 'color' || p.appearance === 'image' ? p.appearance : 'default';
+      let style = '';
+      let cls = 'interactive-preview-button';
+      if (appearance === 'image' && p.image_url && /^(\/|https?:)/i.test(String(p.image_url)) && !/^(javascript|data):/i.test(String(p.image_url))) {
+        cls += ' image-button';
+        style = `background:#0f172a center/cover no-repeat url('${this.esc(p.image_url)}');color:transparent;`;
+      } else if (appearance === 'color') {
+        const bg = /^#[0-9a-f]{3,8}$/i.test(String(p.background || '')) ? p.background : '#2563eb';
+        const explicit = p.text_color_auto !== true && /^#[0-9a-f]{3,8}$/i.test(String(p.text_color || ''));
+        const fg = explicit ? p.text_color : this._buttonContrast(bg);
+        style = `background:${this.esc(bg)};color:${this.esc(fg)};`;
+      }
+      const hidden = appearance === 'image' && style ? ' style="position:absolute;width:1px;height:1px;overflow:hidden;"' : '';
+      return `<button type="button" class="${cls}" aria-label="${this.esc(buttonLabel)}" style="${style}">${hidden ? `<span${hidden}>${this.esc(buttonLabel)}</span>` : this.esc(buttonLabel)}</button>`;
+    }
     if (w.type === 'dropdown') return `<label>${this.esc(p.label || 'Drop-down')}<select>${(p.options || []).map(o => `<option>${this.esc(o)}</option>`).join('')}</select></label>`;
     if (w.type === 'checkbox') return `<label class="interactive-check"><input type="checkbox" ${p.checked ? 'checked' : ''}> ${this.esc(p.label || 'Checkbox')}</label>`;
     if (w.type === 'checkbox-list') return `<fieldset><legend>${this.esc(p.label || 'Checkbox List')}</legend>${(p.options || []).map(o => `<label class="interactive-check"><input type="checkbox"> ${this.esc(o)}</label>`).join('')}</fieldset>`;
     if (w.type === 'radio') return `<fieldset><legend>${this.esc(p.label || 'Radio')}</legend>${(p.options || []).map(o => `<label class="interactive-check"><input name="${this.esc(w.id)}" type="radio" ${o === p.selected ? 'checked' : ''}> ${this.esc(o)}</label>`).join('')}</fieldset>`;
     if (w.type === 'textbox') return `<label>${this.esc(p.label || 'Text Box')}<input type="text" placeholder="${this.esc(p.placeholder || '')}" value="${this.esc(p.value || '')}"></label>`;
+    if (w.type === 'directory-person') return `<label>${this.esc(p.label || 'Name')}<input type="text" placeholder="${this.esc(p.placeholder || 'Type a name')}" value=""></label>`;
     if (w.type === 'keyboard') return this._keyboardPreviewHtml(w);
     return `<div style="font-size:12px;color:#888;">${this.esc(w.type)}</div>`;
   },
@@ -2294,6 +2312,7 @@ const Editor = {
     if (type === 'checkbox-list') return { ...base, w: 30, h: 18, props: { label: 'Select items', options: ['First', 'Second', 'Third'] } };
     if (type === 'radio') return { ...base, w: 30, h: 18, props: { label: 'Pick one', options: ['One', 'Two', 'Three'], selected: 'One' } };
     if (type === 'textbox') return { ...base, w: 30, h: 9, props: { label: 'Text Input', placeholder: 'Type here...', value: '' } };
+    if (type === 'directory-person') return { ...base, w: 36, h: 12, props: { label: 'Name', placeholder: 'Type a name', include_email: false, department: '', org_unit: '', min_chars: 2, sources: 'directory', open_table_id: '', open_name_key: '', close_open: true } };
     if (type === 'keyboard') return { ...base, w: 60, h: 30, props: { label: 'Keyboard', mode: 'full', visibility: 'on_focus' } };
     return base;
   },
@@ -2948,6 +2967,29 @@ const Editor = {
           <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Used when the button action is Play sound.</small>
         </div>
         <div class="prop-group"><label>Font Size</label><input type="number" data-prop="fontSize" value="${this.esc(String(p.fontSize || 28))}" min="8" max="200" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Look</label>
+          <select data-prop="appearance" data-button-appearance class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
+            <option value="default" ${(p.appearance || 'default') === 'default' ? 'selected' : ''}>Default blue</option>
+            <option value="color" ${p.appearance === 'color' ? 'selected' : ''}>Custom color</option>
+            <option value="image" ${p.appearance === 'image' ? 'selected' : ''}>Image</option>
+          </select>
+          <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Existing buttons stay blue until you choose a color or an image.</small>
+        </div>
+        <div data-button-color ${p.appearance === 'color' ? '' : 'hidden'}>
+          <div class="prop-group"><label>Background</label><input type="color" data-prop="background" value="${this.esc(/^#[0-9a-f]{6}$/i.test(String(p.background || '')) ? p.background : '#2563eb')}" style="width:100%;height:36px;"></div>
+          <div class="prop-group"><label><input type="checkbox" data-prop="text_color_auto" ${p.text_color_auto !== false && !p.text_color ? 'checked' : ''}> Auto text color</label></div>
+          <div class="prop-group"><label>Text color</label><input type="color" data-prop="text_color" value="${this.esc(/^#[0-9a-f]{6}$/i.test(String(p.text_color || '')) ? p.text_color : '#ffffff')}" style="width:100%;height:36px;"></div>
+        </div>
+        <div data-button-image ${p.appearance === 'image' ? '' : 'hidden'}>
+          <div class="prop-group"><label>Button image</label>
+            <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary btn-sm" data-action="browse-button-image">Choose or upload…</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="clear-button-image">Clear</button>
+            </div>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${p.image_url ? this.esc(p.image_url) : 'No image yet. The library is the same one used by image widgets.'}</small>
+          </div>
+          <div class="prop-group"><label>Accessible label</label><input data-prop="label" value="${this.esc(p.label || 'Button')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help" style="display:block;color:#888;">Kept as the button name even when the image is shown. Pressed and disabled states stay visible.</small></div>
+        </div>
       `;
     } else if (w.type === 'dropdown') {
       const optionsVal = Array.isArray(p.options) ? p.options.join('\n') : (p.options || '');
@@ -2981,6 +3023,20 @@ const Editor = {
         <div class="prop-group"><label>Placeholder</label><input data-prop="placeholder" value="${this.esc(p.placeholder || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Default value</label><input data-prop="value" value="${this.esc(p.value || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="multiline" ${p.multiline ? 'checked' : ''}> Multi-line</label></div>
+        <div class="prop-group"><label>Fill from directory</label><select data-prop="fill_from" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="none" ${(p.fill_from || 'none') === 'none' ? 'selected' : ''}>None</option><option value="email" ${p.fill_from === 'email' ? 'selected' : ''}>Email</option><option value="department" ${p.fill_from === 'department' ? 'selected' : ''}>Department</option></select><small class="tpl-field-help" style="display:block;color:#888;">When someone picks a directory name, this box is filled only if you choose an attribute here.</small></div>
+      `;
+    } else if (w.type === 'directory-person') {
+      defaultsHtml = `
+        <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Name')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Placeholder</label><input data-prop="placeholder" value="${this.esc(p.placeholder || 'Type a name')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label><input type="checkbox" data-prop="include_email" ${p.include_email ? 'checked' : ''}> Store email on this name</label><small class="tpl-field-help" style="display:block;color:#888;">Suggestions appear after 2–3 characters. Email and department are sent to the screen only when this box, or another field, asks for them.</small></div>
+        <div class="prop-group"><label>Suggestions from</label><select data-prop="sources" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="directory" ${(p.sources || 'directory') === 'directory' ? 'selected' : ''}>Google directory</option><option value="open" ${p.sources === 'open' ? 'selected' : ''}>Today's open entries</option><option value="both" ${p.sources === 'both' ? 'selected' : ''}>Directory and open entries</option></select></div>
+        <div class="prop-group"><label>Sign-in table id</label><input data-prop="open_table_id" value="${this.esc(p.open_table_id || '')}" placeholder="Blank uses this form's table" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help" style="display:block;color:#888;">Open entries are people who submitted that form today and have not been signed out.</small></div>
+        <div class="prop-group"><label>Name field key on that form</label><input data-prop="open_name_key" value="${this.esc(p.open_name_key || '')}" placeholder="full_name" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label><input type="checkbox" data-prop="close_open" ${p.close_open !== false ? 'checked' : ''}> Close the open entry when this form is submitted</label></div>
+        <div class="prop-group"><label>Characters before suggestions</label><select data-prop="min_chars" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="2" ${String(p.min_chars || 2) === '2' ? 'selected' : ''}>2</option><option value="3" ${String(p.min_chars) === '3' ? 'selected' : ''}>3</option></select></div>
+        <div class="prop-group"><label>Department filter</label><input data-prop="department" value="${this.esc(p.department || '')}" placeholder="Optional" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Org unit filter</label><input data-prop="org_unit" value="${this.esc(p.org_unit || '')}" placeholder="/Engineering" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
       `;
     } else if (w.type === 'keyboard') {
       defaultsHtml = `
@@ -3559,6 +3615,41 @@ const Editor = {
     // Font picker "Browse…" buttons live in the props panel next to
     // the font_family input. We delegate the click here (rather than
     // inline onclick) so the handler survives prop-panel re-renders.
+    if (w.type === 'button') {
+      const liveButton = () => (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
+      const appearance = E.props.querySelector('[data-button-appearance]');
+      const colorBox = E.props.querySelector('[data-button-color]');
+      const imageBox = E.props.querySelector('[data-button-image]');
+      const syncLook = () => {
+        const mode = appearance ? appearance.value : 'default';
+        if (colorBox) colorBox.hidden = mode !== 'color';
+        if (imageBox) imageBox.hidden = mode !== 'image';
+      };
+      if (appearance) appearance.addEventListener('change', () => { syncLook(); this.renderCanvas(); });
+      syncLook();
+      const browse = E.props.querySelector('[data-action="browse-button-image"]');
+      if (browse) browse.onclick = () => {
+        if (typeof FileBrowser === 'undefined') return;
+        FileBrowser.open('images', (url) => {
+          const live = liveButton();
+          live.props.image_url = url;
+          live.props.appearance = 'image';
+          this.selectedWidget = live;
+          this.saveCurrent();
+          this.renderCanvas();
+          this.renderProps();
+        });
+      };
+      const clear = E.props.querySelector('[data-action="clear-button-image"]');
+      if (clear) clear.onclick = () => {
+        const live = liveButton();
+        delete live.props.image_url;
+        this.selectedWidget = live;
+        this.saveCurrent();
+        this.renderCanvas();
+        this.renderProps();
+      };
+    }
     E.props.querySelectorAll('button[data-action="browse-font"]').forEach(b => {
       b.onclick = (ev) => {
         ev.preventDefault();
@@ -3630,6 +3721,15 @@ const Editor = {
     });
   },
 
+  _buttonContrast(color) {
+    const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(color || '').trim());
+    if (!m) return '#ffffff';
+    let h = m[1];
+    if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    const r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.58 ? '#0f172a' : '#ffffff';
+  },
+
   getWidgetLabel(t) {
     const labels = {
       text: 'Text', image: 'Image', video: 'Video', clock: 'Clock', date: 'Date',
@@ -3637,7 +3737,7 @@ const Editor = {
       webpage: 'Web Page', calendar: 'Calendar', news: 'News Ticker', music: 'Music',
       rectangle: 'Shape', button: 'Button', dropdown: 'Drop-down',
       checkbox: 'Checkbox', 'checkbox-list': 'Checkbox List', radio: 'Radio Buttons',
-      textbox: 'Text Box', keyboard: 'Keyboard',
+      textbox: 'Text Box', 'directory-person': 'Directory person', keyboard: 'Keyboard',
     };
     return labels[t] || t;
   },

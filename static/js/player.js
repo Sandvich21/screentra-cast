@@ -972,6 +972,69 @@ function ripleyGeometryIsFraction(x, y, w, h) {
   return [x, y, w, h].every(function(v) { return Number.isFinite(v) && v >= 0 && v <= 1; });
 }
 
+function ripleyButtonContrast(color) {
+  var m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(color || '').trim());
+  if (!m) return '#ffffff';
+  var h = m[1];
+  if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+  var r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+  var luminance = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+  return luminance > 0.58 ? '#0f172a' : '#ffffff';
+}
+function ripleyButtonImageUrl(value) {
+  var s = ripleySafeUrl(value);
+  if (!s || /[()"'\s]/.test(s)) return '';
+  return s;
+}
+function ripleyButtonLabel(p) {
+  return (p.action === 'page_switch' && /^go to page$/i.test(String(p.label || ''))) ? 'Go to layout' : (p.label || 'Button');
+}
+function ensureButtonStyles() {
+  try {
+    if (typeof document === 'undefined' || !document.getElementById || !document.createElement) return;
+    if (document.getElementById('ripley-button-styles')) return;
+    var style = document.createElement('style');
+    if (!style) return;
+    style.id = 'ripley-button-styles';
+    style.textContent = '.interactive-live-button{cursor:pointer;position:relative;}'
+      + '.interactive-live-button:active:not(:disabled){filter:brightness(.82);transform:translateY(1px);}'
+      + '.interactive-live-button:disabled{opacity:.55;filter:grayscale(.35) brightness(.9);cursor:default;}'
+      + '.interactive-button-label-hidden{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0;}';
+    var parent = document.head || document.documentElement;
+    if (parent && parent.appendChild) parent.appendChild(style);
+  } catch (_) {}
+}
+function ripleyInteractiveButtonHTML(w) {
+  ensureButtonStyles();
+  var p = w.props || {};
+  var label = ripleyButtonLabel(p);
+  var appearance = p.appearance === 'color' || p.appearance === 'image' ? p.appearance : 'default';
+  var action = p.action === 'submit_page' ? 'submit_page' : (p.action === 'play_sound' ? 'play_sound' : 'page_switch');
+  var attrs = ' data-interactive-action="' + action + '" data-interactive-target-page="' + ripleyTplEsc(p.targetPageId || p.targetLayoutId || '') + '" data-interactive-sound-id="' + ripleyTplEsc(p.targetSoundWidgetId || '') + '"';
+  // Unstyled buttons match the 0.1.21-rc.1 markup: content-sized, centered by the
+  // widget flex box, so a two-line label is not clipped by a stretched button.
+  if (appearance === 'image') {
+    var url = ripleyButtonImageUrl(p.image_url || p.imageUrl || '');
+    if (!url) appearance = 'default';
+  }
+  if (appearance === 'default') {
+    return '<button class="interactive-live-button"' + attrs + ' style="font-size:' + ripleyResponsiveFontCss(Number(p.fontSize||28)) + ';padding:.7em 1.1em;border:0;border-radius:.7em;background:#2563eb;color:white;font-weight:800;">' + ripleyTplEsc(label) + '</button>';
+  }
+  var style = 'font-size:' + ripleyResponsiveFontCss(Number(p.fontSize || 28)) + ';padding:.4em .6em;border:0;border-radius:.7em;font-weight:800;width:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;text-align:center;white-space:normal;line-height:1.15;';
+  var extra = '';
+  if (appearance === 'image') {
+    extra = ' interactive-button-image';
+    style += 'background:#0f172a center/cover no-repeat url("' + ripleyTplEsc(ripleyButtonImageUrl(p.image_url || p.imageUrl || '')) + '");color:transparent;';
+  } else {
+    var bg = ripleyCssColor(p.background || p.background_color, '#2563eb');
+    var fg = String(p.text_color || '').trim();
+    if (!/^#[0-9a-f]{3,8}$/i.test(fg) || p.text_color_auto === true) fg = ripleyButtonContrast(bg);
+    else fg = ripleyCssColor(fg, ripleyButtonContrast(bg));
+    style += 'background:' + bg + ';color:' + fg + ';';
+  }
+  var hidden = appearance === 'image' ? ' interactive-button-label-hidden' : '';
+  return '<button type="button" class="interactive-live-button' + extra + '" aria-label="' + ripleyTplEsc(label) + '"' + attrs + ' style="' + style + '"><span class="interactive-button-label' + hidden + '" style="white-space:normal;text-align:center;">' + ripleyTplEsc(label) + '</span></button>';
+}
 function buildWidgetHTML(w) {
   // Layout editor responses historically used `type`/`embed`, while the
   // server/player contract uses `widget_type`/`webpage`. Normalize both forms
@@ -981,7 +1044,7 @@ function buildWidgetHTML(w) {
   var p = w.props || {};
   // Interactive widgets get a wrapping class so wireInteractiveRuntime can
   // find them, plus the data-interactive-* attributes the runtime uses.
-  var interactive = {button:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1, textbox:1, keyboard:1}[w.widget_type];
+  var interactive = {button:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1, textbox:1, 'directory-person':1, keyboard:1}[w.widget_type];
   var wrapClass = interactive ? ' class="interactive-live-widget"' : '';
   var wrapAttrs = ' data-ripley-widget-id="' + ripleyTplEsc(w.id || '') + '" data-ripley-widget-type="' + ripleyTplEsc(w.widget_type || '') + '"';
   if (interactive) {
@@ -1002,8 +1065,9 @@ function buildWidgetHTML(w) {
   var runtimeAttrs = w.widget_type === 'countdown' ? ' data-countdown-widget="1" data-countdown-widget-id="' + ripleyTplEsc(w.id || '') + '" data-countdown-mode="' + ripleyTplEsc(p.countdown_mode || 'date') + '" data-countdown-target="' + ripleyTplEsc(p.targetDate || '') + '" data-countdown-duration-value="' + ripleyTplEsc(String(Math.max(1, Number(p.duration_value || 1)))) + '" data-countdown-duration-unit="' + ripleyTplEsc(p.duration_unit || 'minutes') + '" data-countdown-font-size="' + ripleyTplEsc(String(countdownFontSize)) + '" data-countdown-expiry-text="' + ripleyTplEsc(p.expiry_text || '') + '" data-countdown-action="' + ripleyTplEsc(p.expiry_action || 'none') + '" data-countdown-target-layout="' + ripleyTplEsc(p.expiry_target_layout || '') + '"' : '';
   var html = '<div' + wrapClass + wrapAttrs + runtimeAttrs + ' style="' + styleStr + '">';
   if (interactive) {
-    if (w.widget_type === 'textbox') {
-      html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || 'Text') + '</span>' + (p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value"' + (p.masked ? ' type="password" inputmode="numeric" autocomplete="off"' : '') + ' value="' + (p.masked ? '' : ripleyTplEsc(p.value||'')) + '" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
+    if (w.widget_type === 'textbox' || w.widget_type === 'directory-person') {
+      var directory = w.widget_type === 'directory-person';
+      html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : ripleyTplEsc(p.value||'')) + '" placeholder="' + ripleyTplEsc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
     } else if (w.widget_type === 'dropdown') {
       html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || 'Choose') + '</span><select data-interactive-value="selected" style="font:inherit;padding:.5em;border-radius:.5em;">' + [''].concat(p.options||[]).map(function(o){return '<option value="'+ripleyTplEsc(o)+'" '+(o===(p.selected||'')?'selected':'')+'>'+ripleyTplEsc(o||'— Select —')+'</option>';}).join('') + '</select></label>';
     } else if (w.widget_type === 'checkbox') {
@@ -1013,7 +1077,7 @@ function buildWidgetHTML(w) {
     } else if (w.widget_type === 'radio') {
       html += '<fieldset style="width:100%;height:100%;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';border:0;"><legend>'+ripleyTplEsc(p.label||'Pick one')+'</legend>'+(p.options||[]).map(function(o){return '<label style="display:block"><input data-interactive-value="selected" name="'+ripleyTplEsc(w.id)+'" value="'+ripleyTplEsc(o)+'" type="radio" '+(o===(p.selected||'')?'checked':'')+'> '+ripleyTplEsc(o)+'</label>';}).join('')+'</fieldset>';
     } else if (w.widget_type === 'button') {
-      html += '<button class="interactive-live-button" data-interactive-action="' + (p.action === 'submit_page' ? 'submit_page' : (p.action === 'play_sound' ? 'play_sound' : 'page_switch')) + '" data-interactive-target-page="' + ripleyTplEsc(p.targetPageId || p.targetLayoutId || '') + '" data-interactive-sound-id="' + ripleyTplEsc(p.targetSoundWidgetId || '') + '" style="font-size:' + ripleyResponsiveFontCss(Number(p.fontSize||28)) + ';padding:.7em 1.1em;border:0;border-radius:.7em;background:#2563eb;color:white;font-weight:800;">' + ripleyTplEsc((p.action === 'page_switch' && /^go to page$/i.test(String(p.label || ''))) ? 'Go to layout' : (p.label || 'Button')) + '</button>';
+      html += ripleyInteractiveButtonHTML(w);
     } else if (w.widget_type === 'keyboard') {
       html += buildInteractiveKeyboardHTML(w);
     }
@@ -1211,9 +1275,24 @@ function buildWidgetHTML(w) {
 }
 
 
+function directoryFieldValue(input) {
+  if (!input || input.dataset.directoryLookup !== '1') return null;
+  var name = String(input.value || '').trim();
+  if (input.dataset.directoryIncludeEmail === '1') {
+    var email = input.dataset.directoryEmail || '';
+    if (!name && !email) return '';
+    return email ? { name: name, email: email } : name;
+  }
+  return name;
+}
 function interactiveWidgetValue(w, node) {
   var type = w.widget_type, p = w.props || {};
-  if (type === 'textbox') return (node.querySelector('[data-interactive-value="value"]')||{}).value || '';
+  if (type === 'textbox' || type === 'directory-person') {
+    var input = node.querySelector('[data-interactive-value="value"]');
+    var looked = directoryFieldValue(input);
+    if (looked !== null) return looked;
+    return (input || {}).value || '';
+  }
   if (type === 'dropdown') return (node.querySelector('[data-interactive-value="selected"]')||{}).value || '';
   if (type === 'radio') return (node.querySelector('[data-interactive-value="selected"]:checked')||{}).value || '';
   if (type === 'checkbox') return !!((node.querySelector('[data-interactive-value="checked"]')||{}).checked);
@@ -1322,7 +1401,7 @@ function bindInteractiveKeyboardRuntime(root) {
 // version, fields, thank-you, idle reset). One submit = one atomic request
 // with a client UUID that is kept for retries, so a retry can never create a
 // second record. Layouts without it use the legacy per-widget endpoint.
-var INTERACTIVE_VALUE_TYPES = {textbox:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1};
+var INTERACTIVE_VALUE_TYPES = {textbox:1, 'directory-person':1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1};
 
 function interactiveUuid() {
   if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
@@ -1443,7 +1522,8 @@ function bindEsignAvailability(root, layout) {
 
 function interactiveResetForm(root) {
   interactiveClearErrors(root);
-  root.querySelectorAll('[data-interactive-value="value"]').forEach(function(i){ i.value = ''; });
+  root.querySelectorAll('[data-interactive-value="value"]').forEach(function(i){ i.value = ''; delete i.dataset.directoryEmail; delete i.dataset.directoryPicked; delete i.dataset.directoryCloseId; });
+  document.querySelectorAll('[data-directory-panel]').forEach(function(n){ n.hidden = true; n.innerHTML = ''; });
   root.querySelectorAll('select[data-interactive-value="selected"]').forEach(function(s){ s.selectedIndex = 0; });
   root.querySelectorAll('input[data-interactive-value="selected"]').forEach(function(r){ r.checked = false; });
   root.querySelectorAll('[data-interactive-value="checked"]').forEach(function(c){ c.checked = false; });
@@ -1487,7 +1567,11 @@ function interactiveValidateLocally(capture, values) {
       if (typeof cfg.min === 'number' && n < cfg.min) return err('Must be at least ' + cfg.min);
       if (typeof cfg.max === 'number' && n > cfg.max) return err('Must be at most ' + cfg.max);
     }
-    if (type === 'text' || type === 'long_text') {
+    if (type === 'directory_person') {
+      var person = (raw && typeof raw === 'object') ? raw.name : text;
+      if (!person || String(person).trim() === '') err('Pick a name from the list');
+      else if (Array.from(String(person)).length > 200) err('Name is too long');
+    } else if (type === 'text' || type === 'long_text') {
       var hard = type === 'long_text' ? 4000 : 500, max = Math.min(Number(cfg.max_len) || hard, hard);
       var bad = type === 'long_text' ? /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/ : /[\u0000-\u001f\u007f]/;
       if (bad.test(String(raw))) err('Contains control characters');
@@ -1533,6 +1617,8 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
     consent: capture.consent_text ? true : undefined,
   };
   if (capture.schema_version != null) body.schema_version = capture.schema_version;
+  var closeEl = root.querySelector('[data-directory-lookup="1"]');
+  if (closeEl && closeEl.dataset.directoryCloseId) body.close_record_id = closeEl.dataset.directoryCloseId;
   if (capture.destinations && capture.destinations.length) body.widget_values = collected.widgets;
   // Offline (the cached renderer, or a hand-off to it) nobody else validates the record before it is spooled.
   var localErrors = interactiveValidateLocally(capture, collected.values);
@@ -2094,10 +2180,154 @@ async function init() {
   // Called after every layout render. If the layout is interactive, bind
   // button click handlers (using the cached layouts) and form submission
   // for the interactive_submissions endpoint.
+  function directorySpec(layout, w) {
+    var field = interactiveFieldForWidget(layout && layout.data_capture, w);
+    var props = w.props || {};
+    var fromField = field && (field.type || field.field_type) === 'directory_person';
+    if (!fromField && w.widget_type !== 'directory-person') return null;
+    var cfg = fromField && field.config ? field.config : {};
+    var min = Number(fromField ? cfg.min_chars : props.min_chars);
+    if (!(min === 2 || min === 3)) min = 2;
+    var sources = String((fromField ? cfg.sources : props.sources) || 'directory');
+    if (sources !== 'open' && sources !== 'both') sources = 'directory';
+    return {
+      includeEmail: !!(fromField ? cfg.include_email : props.include_email),
+      sources: sources,
+      closeOpen: (fromField ? cfg.close_open : props.close_open) !== false,
+      fieldKey: fromField ? field.key : '',
+      min: min
+    };
+  }
+  function directoryFills(layout) {
+    var email = false, department = false;
+    (layout.widgets || []).forEach(function(w) {
+      var props = w.props || {};
+      var field = interactiveFieldForWidget(layout.data_capture, w);
+      var from = (field && field.config && field.config.fill_from) || props.fill_from || 'none';
+      if (from === 'email') email = true;
+      if (from === 'department') department = true;
+      if ((field && field.config && field.config.include_email) || props.include_email) email = true;
+    });
+    (layout.data_capture && layout.data_capture.fields || []).forEach(function(field) {
+      var from = field && field.config && field.config.fill_from;
+      if (from === 'email') email = true;
+      if (from === 'department') department = true;
+    });
+    return { email: email, department: department };
+  }
+  function applyDirectoryFill(root, layout, item) {
+    (layout.widgets || []).forEach(function(w) {
+      var props = w.props || {};
+      var field = interactiveFieldForWidget(layout.data_capture, w);
+      var from = (field && field.config && field.config.fill_from) || props.fill_from || 'none';
+      if (from !== 'email' && from !== 'department') return;
+      if (!item[from]) return;
+      var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(w.id) + '"]');
+      if (!node) return;
+      var el = node.querySelector('[data-interactive-value="value"], textarea, input');
+      if (el) el.value = item[from];
+    });
+  }
+  function bindDirectoryLookup(root, layout, clientId) {
+    document.querySelectorAll('[data-directory-panel]').forEach(function(n){ n.remove(); });
+    var panel = document.createElement('div');
+    panel.setAttribute('data-directory-panel', '1');
+    panel.hidden = true;
+    panel.style.cssText = 'position:fixed;z-index:80;max-height:240px;overflow:auto;background:#0f172a;border:1px solid #64748b;border-radius:10px;box-shadow:0 12px 28px rgba(0,0,0,.35);';
+    document.body.appendChild(panel);
+    var timer = null, aborter = null;
+    function hide(){ panel.hidden = true; panel.innerHTML = ''; }
+    function place(input) {
+      var r = input.getBoundingClientRect();
+      panel.style.left = Math.max(8, r.left) + 'px';
+      panel.style.top = (r.bottom + 4) + 'px';
+      panel.style.width = Math.max(r.width, 280) + 'px';
+    }
+    (layout.widgets || []).forEach(function(w) {
+      var spec = directorySpec(layout, w);
+      if (!spec) return;
+      var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(w.id) + '"]');
+      if (!node) return;
+      var input = node.querySelector('[data-interactive-value="value"]');
+      if (!input) return;
+      input.dataset.directoryLookup = '1';
+      input.dataset.directoryIncludeEmail = spec.includeEmail ? '1' : '0';
+      input.setAttribute('autocomplete', 'off');
+      input.addEventListener('input', function() {
+        if (input.dataset.directoryPicked !== input.value) delete input.dataset.directoryEmail;
+        else { hide(); return; }
+        clearTimeout(timer);
+        var q = String(input.value || '').trim();
+        if (Array.from(q).length < spec.min) { hide(); return; }
+        timer = setTimeout(function(){ lookup(input, spec, q); }, 250);
+      });
+      input.addEventListener('blur', function(){ setTimeout(hide, 200); });
+      input.addEventListener('keydown', function(e){ if (e.key === 'Escape') hide(); });
+    });
+    async function lookup(input, spec, q) {
+      if (aborter) { try { aborter.abort(); } catch (_) {} }
+      aborter = typeof AbortController === 'function' ? new AbortController() : null;
+      var id = clientId || (typeof PLAYER_CLIENT_ID !== 'undefined' ? PLAYER_CLIENT_ID : '');
+      var url = '/api/directory/search?client_id=' + encodeURIComponent(id) + '&q=' + encodeURIComponent(q) + '&limit=8';
+      if (layout && layout.id) url += '&layout_id=' + encodeURIComponent(layout.id);
+      if (spec.fieldKey) url += '&field=' + encodeURIComponent(spec.fieldKey);
+      var res;
+      try {
+        res = await playerFetch(url, aborter ? { signal: aborter.signal } : {});
+      } catch (_) { return; }
+      if (!res.ok || document.activeElement !== input) { hide(); return; }
+      var data = {};
+      try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (_) { hide(); return; }
+      var matches = (data && data.matches) || [];
+      place(input);
+      panel.innerHTML = '';
+      if (!matches.length) {
+        var empty = document.createElement('div');
+        empty.textContent = 'No matches';
+        empty.style.cssText = 'padding:.55rem .7rem;color:#94a3b8;font:600 16px system-ui,sans-serif;';
+        panel.appendChild(empty);
+        panel.hidden = false;
+        return;
+      }
+      matches.forEach(function(item) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.style.cssText = 'display:block;width:100%;text-align:left;border:0;border-bottom:1px solid #1e293b;background:transparent;color:#f8fafc;padding:.55rem .7rem;font:600 18px system-ui,sans-serif;cursor:pointer;';
+        var title = document.createElement('div');
+        title.textContent = item.name || '';
+        btn.appendChild(title);
+        var sub = document.createElement('div');
+        var bits = [];
+        bits.push(item.source === 'open' ? 'Signed in today' : 'Directory');
+        if (item.email) bits.push(item.email);
+        if (item.department) bits.push(item.department);
+        sub.textContent = bits.join(' · ');
+        sub.style.cssText = 'color:#94a3b8;font-size:.8em;font-weight:500;';
+        btn.appendChild(sub);
+        btn.addEventListener('mousedown', function(e) {
+          e.preventDefault();
+          input.value = item.name || '';
+          input.dataset.directoryPicked = input.value;
+          if (spec.includeEmail && item.email) input.dataset.directoryEmail = item.email;
+          else delete input.dataset.directoryEmail;
+          if (item.source === 'open' && spec.closeOpen && item.record_id) input.dataset.directoryCloseId = item.record_id;
+          else delete input.dataset.directoryCloseId;
+          applyDirectoryFill(root, layout, item);
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          hide();
+          input.focus();
+        });
+        panel.appendChild(btn);
+      });
+      panel.hidden = false;
+    }
+  }
+
   async function wireInteractiveRuntime(root, currentLayout, clientId) {
     if (!currentLayout || !(currentLayout.interactive || currentLayout.data_capture)) return;
     var widgets = currentLayout.widgets || [];
     bindInteractiveKeyboardRuntime(root);
+    bindDirectoryLookup(root, currentLayout, clientId);
     bindInteractiveIdleReset(root, currentLayout);
     bindEsignAvailability(root, currentLayout);
 
@@ -2110,9 +2340,24 @@ async function init() {
         }
         if (btn.dataset.interactiveAction === 'submit_page') {
           if (btn.disabled) return;
-          var old = btn.textContent; btn.disabled = true; btn.textContent = 'Sending…';
+          var labelEl = btn.querySelector('.interactive-button-label');
+          var imageButton = btn.classList.contains('interactive-button-image');
+          var previousLabel = labelEl ? labelEl.textContent : btn.textContent;
+          btn.disabled = true;
+          btn.setAttribute('aria-busy', 'true');
+          if (!imageButton) {
+            if (labelEl) labelEl.textContent = 'Sending…';
+            else btn.textContent = 'Sending…';
+          }
           try { await runInteractiveSubmit(clientId, currentLayout, widgets, root); }
-          finally { btn.disabled = false; btn.textContent = old; }
+          finally {
+            btn.disabled = false;
+            btn.removeAttribute('aria-busy');
+            if (!imageButton) {
+              if (labelEl) labelEl.textContent = previousLabel;
+              else btn.textContent = previousLabel;
+            }
+          }
           return;
         }
         var targetId = btn.dataset.interactiveTargetPage;

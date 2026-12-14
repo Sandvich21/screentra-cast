@@ -147,7 +147,7 @@ async fn fixture(dests: &[&str], google_columns: bool) -> Fx {
 fn entry(layout_id: &str, rev: i64, values: Value) -> SubmitPayload {
     SubmitPayload {
         id: Uuid::new_v4().to_string(), client_id: "lobby-1".into(), display_index: Some(0), layout_id: layout_id.into(), layout_revision: Some(rev),
-        values: values.as_object().cloned().unwrap(), collected_at: Some("2026-12-08T14:00:00Z".into()), consent: None, session_id: None, widget_values: Default::default(),
+        values: values.as_object().cloned().unwrap(), collected_at: Some("2026-12-08T14:00:00Z".into()), consent: None, session_id: None, widget_values: Default::default(), close_record_id: None,
     }
 }
 

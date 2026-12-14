@@ -15,7 +15,7 @@
 
 use crate::api::ClientRepository;
 use crate::interactive_data::{
-    audit_stmt, now, q, revision_snapshot, tx, validate_record, version_fields, x, DVal, FieldError, OpError, Principal, SubmitOutcome, SubmitPayload,
+    audit_stmt, check_submitted, now, q, revision_snapshot, tx, version_fields, x, DVal, FieldError, OpError, Principal, SubmitOutcome, SubmitPayload,
 };
 use axum::{
     extract::{Path, State},
@@ -622,7 +622,7 @@ pub(crate) async fn submit(repo: &ClientRepository, p: SubmitPayload, verified: 
         let table_id = plan.entry["table_id"].as_str().unwrap_or("");
         let version = plan.entry["schema_version"].as_i64().unwrap_or(0);
         let fields = version_fields(repo, table_id, version).await.map_err(internal)?.unwrap_or_default();
-        if let Err(list) = validate_record(&fields, &plan.payload.values) {
+        if let Err(list) = check_submitted(repo, &fields, &plan.payload.values).await {
             for mut e in list {
                 if let Some(w) = widget_for_key(&plan.entry, &e.key) { e.key = format!("w:{w}"); }
                 errors.push(e);
@@ -788,7 +788,7 @@ pub(crate) async fn test_submit(repo: &ClientRepository, p: &SubmitPayload) -> R
     let mut errors: Vec<FieldError> = Vec::new();
     for entry in entries.iter().filter(|e| entry_id(e) == "data") {
         let fields = version_fields(repo, entry["table_id"].as_str().unwrap_or(""), entry["schema_version"].as_i64().unwrap_or(0)).await.map_err(|e| OpError::Internal(e).into_response())?.unwrap_or_default();
-        if let Err(list) = validate_record(&fields, &payload_for(entry).values) {
+        if let Err(list) = check_submitted(repo, &fields, &payload_for(entry).values).await {
             for mut e in list {
                 if !legacy { if let Some(w) = widget_for_key(entry, &e.key) { e.key = format!("w:{w}"); } }
                 errors.push(e);

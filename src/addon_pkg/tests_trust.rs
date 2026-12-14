@@ -190,6 +190,30 @@ fn bundled_first_party_manifests_pass_package_validation() {
 }
 
 #[test]
+fn first_party_seed_packages_cover_a_release_candidate_and_its_final_release() {
+    // The crate version is the base version of the release (0.1.21) while release-tag.txt carries the rc suffix
+    // (v0.1.21-rc.1). The bundled packages must be accepted by the base version, and max_server_version is exclusive,
+    // so the window has to reach past it.
+    use super::semver::Version;
+    let server = Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version");
+    let final_release = Version::parse(&format!("{}.{}.{}", server.major, server.minor, server.patch)).unwrap();
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+    for name in ["screentra-weather", "screentra-traffic", "screentra-camera", "screentra-esign-bridge"] {
+        let path = root.join(format!("addon-packages/{name}/package/manifest.json"));
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let max = Version::parse(v["compat"]["max_server_version"].as_str().unwrap()).unwrap();
+        let min = Version::parse(v["compat"]["min_server_version"].as_str().unwrap()).unwrap();
+        assert!(min <= server, "{name}: min_server_version above the server");
+        assert!(final_release < max, "{name}: max_server_version {max:?} would reject the final {final_release:?} after this release candidate");
+        // Seeding replaces an installed copy only with a strictly newer package: rc.1 > the previous final, final > rc.N.
+        let pkg = Version::parse(v["version"].as_str().unwrap()).unwrap();
+        assert_eq!((pkg.major, pkg.minor, pkg.patch), (server.major, server.minor, server.patch), "{name}: package base version tracks the server");
+    }
+    let rc = |s: &str| Version::parse(s).unwrap();
+    assert!(rc("0.1.20") < rc("0.1.21-rc.1") && rc("0.1.21-rc.1") < rc("0.1.21-rc.2") && rc("0.1.21-rc.2") < rc("0.1.21"));
+}
+
+#[test]
 fn compatibility_uses_real_semver_including_release_candidates() {
     let (key, trust) = first_party();
     let build = |min: Option<&str>, max: Option<&str>| {

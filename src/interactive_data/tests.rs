@@ -160,15 +160,42 @@ fn legacy_grouping_and_fallback_key() {
 fn templates_have_valid_fields() {
     let ts = templates();
     let ts = ts.as_array().unwrap();
-    assert_eq!(ts.len(), 4);
+    // visitor sign-in, contact, survey, staff sign-out, event check-in
+    assert_eq!(ts.len(), 5);
+    let mut ids = Vec::new();
     for t in ts {
-        assert!(t["id"].is_string() && t["name"].is_string());
-        let fs = t["fields"].as_array().unwrap();
-        assert!(!fs.is_empty());
-        for f in fs {
-            assert!(valid_key(&sanitize_key(f["label"].as_str().unwrap())));
+        let id = t["id"].as_str().expect("template id");
+        let name = t["name"].as_str().expect("template name");
+        assert!(!name.is_empty(), "{id} has no name");
+        assert!(!ids.contains(&id), "duplicate template {id}");
+        ids.push(id);
+        let inputs: Vec<FieldInput> = serde_json::from_value(t["fields"].clone()).unwrap_or_else(|e| panic!("{id} fields: {e}"));
+        assert!(!inputs.is_empty(), "{id} has no fields");
+        let mut taken = Vec::new();
+        for input in &inputs {
+            let spec = build_field(input, &taken, 1, taken.len() as i64).unwrap_or_else(|e| panic!("{id}: {e}"));
+            assert!(FIELD_TYPES.contains(&spec.field_type.as_str()), "{id} field {} has unknown type {}", spec.label, spec.field_type);
+            assert!(valid_key(&spec.key), "{id} key {}", spec.key);
+            taken.push(spec.key);
         }
     }
+    let sign_out = ts.iter().find(|t| t["id"] == "staff-sign-out").expect("staff sign-out template");
+    assert_eq!(sign_out["pii_level"], "personal");
+    let inputs: Vec<FieldInput> = serde_json::from_value(sign_out["fields"].clone()).unwrap();
+    assert_eq!(inputs.len(), 2);
+    let name = build_field(&inputs[0], &[], 1, 0).unwrap();
+    assert_eq!(name.label, "Name");
+    assert_eq!(name.key, "name");
+    assert_eq!(name.field_type, "directory_person");
+    assert!(name.required);
+    assert!(name.pii);
+    assert_eq!(name.config["include_email"], false);
+    assert_eq!(name.config["min_chars"], 2);
+    assert_eq!(name.config["sources"], "directory");
+    let note = build_field(&inputs[1], &[name.key.clone()], 1, 1).unwrap();
+    assert_eq!(note.field_type, "text");
+    assert_eq!(note.key, "note");
+    assert!(!note.required);
 }
 
 #[tokio::test]
@@ -333,6 +360,7 @@ fn submit(id: &str, layout_id: &str, revision: Option<i64>, values: Value) -> Su
         consent: None,
         session_id: None,
         widget_values: Default::default(),
+        close_record_id: None,
     }
 }
 

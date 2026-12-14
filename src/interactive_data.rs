@@ -42,6 +42,7 @@ pub fn legacy_submit_requires_capability() -> bool {
 
 pub const FIELD_TYPES: &[&str] = &[
     "text", "long_text", "integer", "number", "bool", "date", "datetime", "email", "phone", "select", "multiselect",
+    "directory_person",
 ];
 const MAX_FIELDS: usize = 200;
 const MAX_LABEL_LEN: usize = 120;
@@ -371,6 +372,48 @@ pub fn clean_field_config(field_type: &str, config: &Value) -> Result<Value, Str
                 out.insert("max_len".into(), json!(n.clamp(1, hard)));
             }
         }
+        if matches!(field_type, "text" | "long_text" | "email") {
+            let fill = obj.get("fill_from").and_then(Value::as_str).unwrap_or("none");
+            if matches!(fill, "email" | "department") {
+                out.insert("fill_from".into(), json!(fill));
+            }
+        }
+        if field_type == "directory_person" {
+            out.insert("include_email".into(), json!(obj.get("include_email").and_then(Value::as_bool).unwrap_or(false)));
+            let sources = obj.get("sources").and_then(Value::as_str).unwrap_or("directory");
+            out.insert("sources".into(), json!(if matches!(sources, "open" | "both") { sources } else { "directory" }));
+            out.insert("close_open".into(), json!(obj.get("close_open").and_then(Value::as_bool).unwrap_or(true)));
+            if let Some(id) = obj.get("open_table_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if id.len() > 64 || id.chars().any(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')) {
+                    return Err("The linked form id is not valid".into());
+                }
+                out.insert("open_table_id".into(), json!(id));
+            }
+            if let Some(key) = obj.get("open_name_key").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                if !valid_key(key) {
+                    return Err("The sign-in name field key must be a lowercase storage key".into());
+                }
+                out.insert("open_name_key".into(), json!(key));
+            }
+            for key in ["department", "org_unit"] {
+                if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                    let s = s.trim();
+                    let max = if key == "org_unit" { 400 } else { 200 };
+                    if s.is_empty() { continue; }
+                    if s.chars().count() > max || s.chars().any(char::is_control) {
+                        return Err(format!("The {key} filter must be printable and at most {max} characters"));
+                    }
+                    out.insert(key.into(), json!(s));
+                }
+            }
+            let min = obj.get("min_chars").and_then(Value::as_u64).unwrap_or(2).clamp(2, 3);
+            out.insert("min_chars".into(), json!(min));
+        }
+    } else if field_type == "directory_person" {
+        out.insert("include_email".into(), json!(false));
+        out.insert("sources".into(), json!("directory"));
+        out.insert("close_open".into(), json!(true));
+        out.insert("min_chars".into(), json!(2));
     }
     Ok(Value::Object(out))
 }
@@ -524,6 +567,33 @@ pub fn validate_value(field: &FieldSpec, value: &Value) -> Result<Value, String>
             }
             Ok(json!(out))
         }
+        "directory_person" => {
+            let (name, email) = match value {
+                Value::String(s) => (s.clone(), None),
+                Value::Object(m) => {
+                    let name = m.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                    let email = m.get("email").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+                    (name, email)
+                }
+                _ => return Err("Pick a name from the directory".into()),
+            };
+            let name = name.trim().to_string();
+            if name.is_empty() || name.chars().count() > 200 || name.chars().any(char::is_control) {
+                return Err("Pick a name from the directory".into());
+            }
+            if let Some(email) = email.as_deref() {
+                if email.len() > 254 || email.chars().any(|c| c.is_whitespace() || c.is_control()) || email.matches('@').count() != 1 {
+                    return Err("That email address is not valid".into());
+                }
+            }
+            let include_email = field.config.get("include_email").and_then(Value::as_bool).unwrap_or(false);
+            if include_email {
+                let email = email.ok_or("Pick a person from the list so the email is included")?;
+                Ok(json!({"name": name, "email": email}))
+            } else {
+                Ok(json!(name))
+            }
+        }
         other => Err(format!("Unknown field type {other}")),
     }
 }
@@ -586,6 +656,12 @@ pub fn validate_record(fields: &[FieldSpec], values: &Map<String, Value>) -> Res
         extras.insert(key, value.clone());
     }
     if errors.is_empty() { Ok((clean, extras)) } else { Err(errors) }
+}
+
+/// Directory fields are matched against the synced staff list before the usual checks.
+pub(crate) async fn check_submitted(repo: &ClientRepository, fields: &[FieldSpec], values: &Map<String, Value>) -> Result<(Map<String, Value>, Map<String, Value>), Vec<FieldError>> {
+    let resolved = crate::google_directory::resolve_directory_fields(repo, fields, values).await?;
+    validate_record(fields, &resolved)
 }
 
 /// Infer a field type from sample values (for "New data" and legacy fields).
@@ -706,7 +782,13 @@ pub fn value_to_cell(value: Option<&Value>) -> String {
         Some(Value::Bool(b)) => (if *b { "Yes" } else { "No" }).to_string(),
         Some(Value::String(s)) => csv_cell(s),
         Some(Value::Array(items)) => csv_cell(&items.iter().filter_map(as_text).collect::<Vec<_>>().join("; ")),
-        Some(other) => csv_cell(&other.to_string()),
+        Some(Value::Object(map)) => {
+            let name = map.get("name").and_then(Value::as_str).unwrap_or("");
+            let email = map.get("email").and_then(Value::as_str).filter(|s| !s.is_empty());
+            if name.is_empty() { csv_cell(&Value::Object(map.clone()).to_string()) }
+            else if let Some(email) = email { csv_cell(&format!("{name} <{email}>")) }
+            else { csv_cell(name) }
+        }
     }
 }
 
@@ -749,6 +831,10 @@ pub fn templates() -> Value {
             {"label": "What did you like?", "type": "multiselect", "config": {"options": ["Staff", "Speed", "Price", "Quality", "Location"]}},
             {"label": "Would you recommend us?", "type": "bool"},
             {"label": "Comments", "type": "long_text"}
+        ]},
+        {"id": "staff-sign-out", "name": "Staff sign-out", "description": "Pick a name from the Google Workspace directory instead of typing it.", "pii_level": "personal", "fields": [
+            {"label": "Name", "type": "directory_person", "required": true, "pii": true, "config": {"include_email": false, "min_chars": 2}},
+            {"label": "Note", "type": "text"}
         ]},
         {"id": "event-check-in", "name": "Event check-in", "description": "Attendee check-in with ticket number and session.", "pii_level": "personal", "fields": [
             {"label": "Ticket number", "type": "text", "required": true, "unique": true},
@@ -829,12 +915,12 @@ pub fn build_field(input: &FieldInput, taken: &[String], version: i64, position:
         id: Uuid::new_v4().to_string(),
         key,
         label,
-        field_type,
+        field_type: field_type.clone(),
         required: input.required.unwrap_or(false),
         unique: input.unique.unwrap_or(false),
         default: None,
         config,
-        pii: input.pii.unwrap_or(false),
+        pii: input.pii.unwrap_or(field_type == "directory_person"),
         position,
         added_in_version: version,
         hidden_in_version: None,
@@ -1117,7 +1203,7 @@ pub(crate) fn widget_type_name(widget: &crate::models::Widget) -> String {
     serde_json::to_value(&widget.widget_type).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
 }
 
-pub(crate) const FORM_WIDGETS: &[&str] = &["textbox", "dropdown", "radio", "checkbox", "checkbox-list"];
+pub(crate) const FORM_WIDGETS: &[&str] = &["textbox", "dropdown", "radio", "checkbox", "checkbox-list", "directory-person"];
 
 /// Rebuild the used-by index for one layout. Called after every layout save.
 pub(crate) async fn sync_layout_bindings(repo: &ClientRepository, layout: &crate::models::Layout) -> Result<(), String> {
@@ -1509,6 +1595,7 @@ fn legacy_field_type(widget_type: &str) -> &'static str {
         "checkbox" => "bool",
         "checkbox-list" => "multiselect",
         "dropdown" | "radio" | "textbox" => "text",
+        "directory-person" => "directory_person",
         _ => "long_text",
     }
 }
@@ -1690,6 +1777,9 @@ pub struct SubmitPayload {
     pub consent: Option<bool>,
     #[serde(default)]
     pub session_id: Option<String>,
+    /// Open sign-in row to close when this submission is saved.
+    #[serde(default)]
+    pub close_record_id: Option<String>,
 }
 
 pub(crate) enum SubmitOutcome {
@@ -1758,7 +1848,7 @@ pub(crate) async fn submit_to_capture(repo: &ClientRepository, p: SubmitPayload,
         }
         return Ok(SubmitOutcome::Duplicate(json!({"status": "duplicate", "id": p.id, "table_id": table_id})));
     }
-    let (values, extras) = match validate_record(&fields, &p.values) {
+    let (values, extras) = match check_submitted(repo, &fields, &p.values).await {
         Ok(v) => v,
         Err(errors) => return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": "Please check the highlighted fields", "errors": errors}))).into_response()),
     };
@@ -1792,7 +1882,14 @@ pub(crate) async fn submit_to_capture(repo: &ClientRepository, p: SubmitPayload,
         }
     }
     match tx(repo, &statements).await {
-        Ok(_) => Ok(SubmitOutcome::Saved(json!({"status": "saved", "id": p.id, "table_id": table_id, "schema_version": version, "layout_revision": revision}))),
+        Ok(_) => {
+            if let Some(close_id) = p.close_record_id.as_deref().filter(|id| valid_record_id(id)) {
+                if let Err(error) = crate::google_directory::close_open_entry(repo, &fields, &table_id, close_id, &values).await {
+                    log::warn!("could not close open entry {close_id}: {error}");
+                }
+            }
+            Ok(SubmitOutcome::Saved(json!({"status": "saved", "id": p.id, "table_id": table_id, "schema_version": version, "layout_revision": revision})))
+        }
         Err(TxError::Expectation(0)) => Ok(SubmitOutcome::Duplicate(json!({"status": "duplicate", "id": p.id, "table_id": table_id}))),
         Err(TxError::Expectation(index)) => {
             let f = unique_fields.get(index - 1);
@@ -2038,7 +2135,8 @@ pub fn form_layout_for(table: &TableRow, fields: &[FieldSpec], layout_id: &str, 
             "select" => ("dropdown", json!({"label": f.label, "options": options})),
             "multiselect" => ("checkbox-list", json!({"label": f.label, "options": options})),
             "long_text" => ("textbox", json!({"label": f.label, "placeholder": "", "value": "", "multiline": true})),
-            _ => ("textbox", json!({"label": f.label, "placeholder": "", "value": ""})),
+            "directory_person" => ("directory-person", json!({"label": f.label, "placeholder": "Type a name", "include_email": f.config.get("include_email").and_then(Value::as_bool).unwrap_or(false), "department": f.config.get("department").and_then(Value::as_str).unwrap_or(""), "org_unit": f.config.get("org_unit").and_then(Value::as_str).unwrap_or(""), "min_chars": f.config.get("min_chars").and_then(Value::as_u64).unwrap_or(2), "sources": f.config.get("sources").and_then(Value::as_str).unwrap_or("directory")})),
+            _ => ("textbox", json!({"label": f.label, "placeholder": "", "value": "", "fill_from": f.config.get("fill_from").and_then(Value::as_str).unwrap_or("none")})),
         };
         props["data_field_id"] = json!(f.id);
         let h = if matches!(widget_type, "radio" | "checkbox-list") { (row_h * 1.0).max(10.0) } else { row_h };
@@ -2047,7 +2145,7 @@ pub fn form_layout_for(table: &TableRow, fields: &[FieldSpec], layout_id: &str, 
     let bottom = 14.0 + rows_per_col as f64 * (row_h + 1.0);
     widgets.push(json!({"id": Uuid::new_v4().to_string(), "widget_type": "button", "x": 38.0, "y": (bottom + 1.0).min(59.0), "w": 24.0, "h": 8.0, "z": 3,
         "props": {"label": "Submit", "action": "submit_page", "style": "primary", "targetPageId": ""}}));
-    if visible.iter().any(|f| matches!(f.field_type.as_str(), "text" | "long_text" | "email" | "phone" | "integer" | "number" | "date" | "datetime")) {
+    if visible.iter().any(|f| matches!(f.field_type.as_str(), "text" | "long_text" | "email" | "phone" | "integer" | "number" | "date" | "datetime" | "directory_person")) {
         widgets.push(json!({"id": Uuid::new_v4().to_string(), "widget_type": "keyboard", "x": 10.0, "y": 69.0, "w": 80.0, "h": 30.0, "z": 5,
             "props": {"label": "Keyboard", "mode": "full", "visibility": "on_focus"}}));
     }
@@ -2525,8 +2623,16 @@ fn field_input_for_widget(widget: &crate::models::Widget) -> Option<FieldInput> 
         "checkbox" => ("bool", json!({})),
         "checkbox-list" => ("multiselect", json!({"options": options})),
         "dropdown" | "radio" => ("select", json!({"options": options})),
+        "directory-person" => ("directory_person", json!({
+            "include_email": widget.props.get("include_email").and_then(Value::as_bool).unwrap_or(false),
+            "sources": widget.props.get("sources").and_then(Value::as_str).unwrap_or("directory"),
+            "open_table_id": widget.props.get("open_table_id").and_then(Value::as_str).unwrap_or(""),
+            "open_name_key": widget.props.get("open_name_key").and_then(Value::as_str).unwrap_or(""),
+            "close_open": widget.props.get("close_open").and_then(Value::as_bool).unwrap_or(true),
+            "min_chars": widget.props.get("min_chars").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(2),
+        })),
         _ if widget.props.get("multiline").and_then(Value::as_bool) == Some(true) => ("long_text", json!({})),
-        _ => ("text", json!({})),
+        _ => ("text", json!({"fill_from": widget.props.get("fill_from").and_then(Value::as_str).unwrap_or("none")})),
     };
     Some(FieldInput { label: Some(label.chars().take(MAX_LABEL_LEN).collect()), field_type: Some(field_type.into()), config: Some(config), ..Default::default() })
 }

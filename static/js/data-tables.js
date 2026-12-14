@@ -5,8 +5,8 @@
 (function () {
   'use strict';
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"'`]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' })[c]);
-  const TYPE_LABELS = { text: 'Text', long_text: 'Long text', integer: 'Whole number', number: 'Number', bool: 'Yes / No', date: 'Date', datetime: 'Date & time', email: 'Email', phone: 'Phone', select: 'Choice', multiselect: 'Multiple choice' };
-  const TYPE_ICONS = { text: 'Aa', long_text: '¶', integer: '#', number: '1.5', bool: '☑', date: '📅', datetime: '🕑', email: '@', phone: '☎', select: '◉', multiselect: '☰' };
+  const TYPE_LABELS = { text: 'Text', long_text: 'Long text', integer: 'Whole number', number: 'Number', bool: 'Yes / No', date: 'Date', datetime: 'Date & time', email: 'Email', phone: 'Phone', select: 'Choice', multiselect: 'Multiple choice', directory_person: 'Directory person' };
+  const TYPE_ICONS = { text: 'Aa', long_text: '¶', integer: '#', number: '1.5', bool: '☑', date: '📅', datetime: '🕑', email: '@', phone: '☎', select: '◉', multiselect: '☰', directory_person: '👤' };
   const typeLabel = (t) => TYPE_LABELS[t] || t;
 
   async function api(method, url, body) {
@@ -299,6 +299,18 @@
         <label class="dt-label">Type<select class="dt-input" id="dtf-type">${types.map((t) => `<option value="${esc(t)}" ${(f ? f.type : 'text') === t ? 'selected' : ''}>${esc(typeLabel(t))}</option>`).join('')}</select></label>
         <div id="dtf-convert"></div>
         <label class="dt-label dtf-options" style="${['select', 'multiselect'].includes(f ? f.type : 'text') ? '' : 'display:none;'}">Choices (one per line)<textarea class="dt-input" id="dtf-options" rows="5">${esc(this.optionsText(f))}</textarea></label>
+        <div class="dtf-directory" style="${(f ? f.type : 'text') === 'directory_person' ? '' : 'display:none;'}">
+          <p class="dt-sub">On the kiosk, suggestions appear only after a few characters. The full staff list is never shown. Set this up under Google Workspace.</p>
+          <label class="dt-check-label"><input type="checkbox" id="dtf-dir-email" ${f && f.config && f.config.include_email ? 'checked' : ''}> Store email on this name</label>
+          <label class="dt-label">Suggestions from<select class="dt-input" id="dtf-dir-sources"><option value="directory" ${(f && f.config && f.config.sources) === 'directory' || !(f && f.config && f.config.sources) ? 'selected' : ''}>Google directory</option><option value="open" ${f && f.config && f.config.sources === 'open' ? 'selected' : ''}>Today's open entries</option><option value="both" ${f && f.config && f.config.sources === 'both' ? 'selected' : ''}>Directory and open entries</option></select></label>
+          <label class="dt-label">Sign-in table id (blank = this table)<input class="dt-input" id="dtf-dir-table" value="${esc(f && f.config && f.config.open_table_id || '')}"></label>
+          <label class="dt-label">Name field key on that form<input class="dt-input" id="dtf-dir-namekey" value="${esc(f && f.config && f.config.open_name_key || '')}" placeholder="full_name"></label>
+          <label class="dt-check-label"><input type="checkbox" id="dtf-dir-close" ${!(f && f.config) || f.config.close_open !== false ? 'checked' : ''}> Close that entry when this form is submitted</label>
+          <label class="dt-label">Characters before suggestions<select class="dt-input" id="dtf-dir-min"><option value="2" ${!f || !f.config || String(f.config.min_chars || 2) === '2' ? 'selected' : ''}>2</option><option value="3" ${f && f.config && String(f.config.min_chars) === '3' ? 'selected' : ''}>3</option></select></label>
+          <label class="dt-label">Department filter (optional)<input class="dt-input" id="dtf-dir-dept" value="${esc(f && f.config && f.config.department || '')}" placeholder="Engineering"></label>
+          <label class="dt-label">Org unit filter (optional)<input class="dt-input" id="dtf-dir-ou" value="${esc(f && f.config && f.config.org_unit || '')}" placeholder="/Engineering"></label>
+        </div>
+        <label class="dt-label dtf-fill" style="${['text', 'long_text', 'email'].includes(f ? f.type : 'text') ? '' : 'display:none;'}">Fill from directory<select class="dt-input" id="dtf-fill"><option value="none" ${(f && f.config && f.config.fill_from) === 'email' || (f && f.config && f.config.fill_from) === 'department' ? '' : 'selected'}>None</option><option value="email" ${f && f.config && f.config.fill_from === 'email' ? 'selected' : ''}>Email</option><option value="department" ${f && f.config && f.config.fill_from === 'department' ? 'selected' : ''}>Department</option></select></label>
         <label class="dt-check-label"><input type="checkbox" id="dtf-required" ${f && f.required ? 'checked' : ''}> Required</label>
         <label class="dt-check-label"><input type="checkbox" id="dtf-unique" ${f && f.unique ? 'checked' : ''}> No duplicates (e.g. one sign-up per email)</label>
         <label class="dt-check-label"><input type="checkbox" id="dtf-pii" ${f && f.pii ? 'checked' : ''}> Personal data (masked for non-admins)</label>
@@ -309,12 +321,34 @@
         ${f ? `<div class="dt-sub">Added in table version v${esc(f.added_in_version)}${f.hidden_in_version != null ? `, hidden in v${esc(f.hidden_in_version)}` : ''}.</div>` : ''}`);
       const typeSel = p.querySelector('#dtf-type');
       const optsLabel = p.querySelector('.dtf-options');
+      const dirBox = p.querySelector('.dtf-directory');
       const convertBox = p.querySelector('#dtf-convert');
       const saveBtn = p.querySelector('#dtf-save');
-      const readConfig = (type) => (['select', 'multiselect'].includes(type) ? { options: p.querySelector('#dtf-options').value.split('\n').map((s) => s.trim()).filter(Boolean) } : {});
+      const readConfig = (type) => {
+        if (['select', 'multiselect'].includes(type)) return { options: p.querySelector('#dtf-options').value.split('\n').map((s) => s.trim()).filter(Boolean) };
+        if (type === 'directory_person') return {
+          include_email: !!(p.querySelector('#dtf-dir-email') && p.querySelector('#dtf-dir-email').checked),
+          sources: (p.querySelector('#dtf-dir-sources') || {}).value || 'directory',
+          open_table_id: ((p.querySelector('#dtf-dir-table') || {}).value || '').trim(),
+          open_name_key: ((p.querySelector('#dtf-dir-namekey') || {}).value || '').trim(),
+          close_open: !!(p.querySelector('#dtf-dir-close') && p.querySelector('#dtf-dir-close').checked),
+          min_chars: Number((p.querySelector('#dtf-dir-min') || {}).value || 2),
+          department: ((p.querySelector('#dtf-dir-dept') || {}).value || '').trim(),
+          org_unit: ((p.querySelector('#dtf-dir-ou') || {}).value || '').trim(),
+        };
+        if (['text', 'long_text', 'email'].includes(type)) {
+          const fill = (p.querySelector('#dtf-fill') || {}).value || 'none';
+          return fill === 'none' ? {} : { fill_from: fill };
+        }
+        return {};
+      };
       typeSel.onchange = async () => {
         const type = typeSel.value;
         optsLabel.style.display = ['select', 'multiselect'].includes(type) ? '' : 'none';
+        if (dirBox) dirBox.style.display = type === 'directory_person' ? '' : 'none';
+        const fillLabel = p.querySelector('.dtf-fill');
+        if (fillLabel) fillLabel.style.display = ['text', 'long_text', 'email'].includes(type) ? '' : 'none';
+        if (isNew && type === 'directory_person') { const pii = p.querySelector('#dtf-pii'); if (pii) pii.checked = true; }
         convertBox.innerHTML = '';
         saveBtn.disabled = false;
         if (!f || type === f.type) return;
