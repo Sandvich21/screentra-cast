@@ -1980,9 +1980,15 @@ fn validate_layout_payload(layout: &Layout) -> Result<(), (StatusCode, String)> 
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid layout".to_string()));
     }
-    for widget in &layout.widgets {
+    for (index, widget) in layout.widgets.iter().enumerate() {
         if widget.id.trim().is_empty() || widget.id.len() > 128 {
             return Err((StatusCode::BAD_REQUEST, "Invalid layout widget".to_string()));
+        }
+        if layout.widgets[..index].iter().any(|other| other.id == widget.id) {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Layout widgets must have unique ids".to_string(),
+            ));
         }
         let props_bytes = serde_json::to_vec(&widget.props)
             .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid layout widget".to_string()))?;
@@ -9838,6 +9844,39 @@ mod tests {
         let mut oversized = valid;
         oversized.name = "x".repeat(257);
         assert!(validate_layout_payload(&oversized).is_err());
+    }
+
+    #[test]
+    fn duplicate_widget_ids_are_rejected_before_the_layout_is_saved() {
+        let widget = |id: &str| crate::models::Widget {
+            id: id.to_string(),
+            widget_type: crate::models::WidgetType::Text,
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            z: 1,
+            props: serde_json::json!({}),
+        };
+        let layout = Layout {
+            id: "layout-1".to_string(),
+            name: "Lobby".to_string(),
+            widgets: vec![widget("same"), widget("same")],
+            interactive: false,
+            canvas_orientation: "landscape".to_string(),
+            folder_id: None,
+            page_type: "single".to_string(),
+            timing_mode: "global".to_string(),
+            duration: 15,
+            shuffle: false,
+            items: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            data_capture: None,
+        };
+        let err = validate_layout_payload(&layout).unwrap_err();
+        assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.1.contains("unique"));
     }
 
     #[test]

@@ -577,6 +577,14 @@ async fn people_named(
         .collect())
 }
 
+/// Directory lookup runs for "directory" and "both". "open" is today's sign-ins only.
+fn uses_directory_source(field: &FieldSpec) -> bool {
+    !matches!(
+        field.config.get("sources").and_then(Value::as_str).unwrap_or("directory"),
+        "open"
+    )
+}
+
 fn field_filter(field: &FieldSpec, key: &str) -> String {
     field
         .config
@@ -622,6 +630,8 @@ fn submitted_parts(value: &Value) -> Option<(String, Option<String>)> {
 
 /// Replace directory-person values with the canonical directory record.
 /// Unknown names are rejected. Email is stored only when the field asks for it.
+/// Fields whose suggestion source is only today's open entries are stored as submitted
+/// and do not require a Google sync.
 pub async fn resolve_directory_fields(
     repo: &ClientRepository,
     fields: &[FieldSpec],
@@ -631,7 +641,7 @@ pub async fn resolve_directory_fields(
     let mut errors = Vec::new();
     let directory_fields: Vec<&FieldSpec> = fields
         .iter()
-        .filter(|f| f.visible() && f.field_type == "directory_person")
+        .filter(|f| f.visible() && f.field_type == "directory_person" && uses_directory_source(f))
         .collect();
     if directory_fields.is_empty() {
         return Ok(out);

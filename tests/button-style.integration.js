@@ -28,9 +28,26 @@ function button(props) {
 const plain = button();
 assert.match(plain, /background:#2563eb/);
 assert.match(plain, /color:white/);
-assert.match(plain, /aria-label="Submit"/);
+assert.match(plain, />Submit</);
+assert.doesNotMatch(plain, /width:100%/);
+assert.doesNotMatch(plain, /height:100%/);
+assert.doesNotMatch(plain, /interactive-button-label/);
 assert.doesNotMatch(plain, /background-image|url\(/);
 assert.doesNotMatch(plain, /interactive-button-image/);
+
+const twoLine = button({ label: 'Sign Out Laptop' });
+assert.match(twoLine, />Sign Out Laptop</);
+assert.match(twoLine, /padding:\.7em 1\.1em;border:0;border-radius:\.7em;background:#2563eb;color:white;font-weight:800;/);
+assert.doesNotMatch(twoLine, /width:100%/);
+assert.doesNotMatch(twoLine, /height:100%/);
+assert.doesNotMatch(twoLine, /interactive-button-label/);
+
+const wrapped = button({ label: 'Sign Out Laptop', appearance: 'color', background: '#112233' });
+assert.match(wrapped, />Sign Out Laptop</);
+assert.match(wrapped, /white-space:normal/);
+assert.match(wrapped, /align-items:center/);
+assert.match(wrapped, /text-align:center/);
+assert.doesNotMatch(wrapped, /height:100%/);
 
 const dark = button({ appearance: 'color', background: '#112233' });
 assert.match(dark, /background:#112233/);

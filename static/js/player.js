@@ -1009,26 +1009,31 @@ function ripleyInteractiveButtonHTML(w) {
   var p = w.props || {};
   var label = ripleyButtonLabel(p);
   var appearance = p.appearance === 'color' || p.appearance === 'image' ? p.appearance : 'default';
-  var style = 'font-size:' + ripleyResponsiveFontCss(Number(p.fontSize || 28)) + ';padding:.7em 1.1em;border:0;border-radius:.7em;font-weight:800;width:100%;height:100%;box-sizing:border-box;';
-  var extra = '';
+  var action = p.action === 'submit_page' ? 'submit_page' : (p.action === 'play_sound' ? 'play_sound' : 'page_switch');
+  var attrs = ' data-interactive-action="' + action + '" data-interactive-target-page="' + ripleyTplEsc(p.targetPageId || p.targetLayoutId || '') + '" data-interactive-sound-id="' + ripleyTplEsc(p.targetSoundWidgetId || '') + '"';
+  // Unstyled buttons match the 0.1.21-rc.1 markup: content-sized, centered by the
+  // widget flex box, so a two-line label is not clipped by a stretched button.
   if (appearance === 'image') {
     var url = ripleyButtonImageUrl(p.image_url || p.imageUrl || '');
-    if (url) {
-      extra = ' interactive-button-image';
-      style += 'background:#0f172a center/cover no-repeat url("' + ripleyTplEsc(url) + '");color:transparent;';
-    } else appearance = 'default';
+    if (!url) appearance = 'default';
   }
-  if (appearance === 'color') {
+  if (appearance === 'default') {
+    return '<button class="interactive-live-button"' + attrs + ' style="font-size:' + ripleyResponsiveFontCss(Number(p.fontSize||28)) + ';padding:.7em 1.1em;border:0;border-radius:.7em;background:#2563eb;color:white;font-weight:800;">' + ripleyTplEsc(label) + '</button>';
+  }
+  var style = 'font-size:' + ripleyResponsiveFontCss(Number(p.fontSize || 28)) + ';padding:.4em .6em;border:0;border-radius:.7em;font-weight:800;width:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;text-align:center;white-space:normal;line-height:1.15;';
+  var extra = '';
+  if (appearance === 'image') {
+    extra = ' interactive-button-image';
+    style += 'background:#0f172a center/cover no-repeat url("' + ripleyTplEsc(ripleyButtonImageUrl(p.image_url || p.imageUrl || '')) + '");color:transparent;';
+  } else {
     var bg = ripleyCssColor(p.background || p.background_color, '#2563eb');
     var fg = String(p.text_color || '').trim();
     if (!/^#[0-9a-f]{3,8}$/i.test(fg) || p.text_color_auto === true) fg = ripleyButtonContrast(bg);
     else fg = ripleyCssColor(fg, ripleyButtonContrast(bg));
     style += 'background:' + bg + ';color:' + fg + ';';
-  } else if (appearance === 'default') {
-    style += 'background:#2563eb;color:white;';
   }
   var hidden = appearance === 'image' ? ' interactive-button-label-hidden' : '';
-  return '<button type="button" class="interactive-live-button' + extra + '" aria-label="' + ripleyTplEsc(label) + '" data-interactive-action="' + (p.action === 'submit_page' ? 'submit_page' : (p.action === 'play_sound' ? 'play_sound' : 'page_switch')) + '" data-interactive-target-page="' + ripleyTplEsc(p.targetPageId || p.targetLayoutId || '') + '" data-interactive-sound-id="' + ripleyTplEsc(p.targetSoundWidgetId || '') + '" style="' + style + '"><span class="interactive-button-label' + hidden + '">' + ripleyTplEsc(label) + '</span></button>';
+  return '<button type="button" class="interactive-live-button' + extra + '" aria-label="' + ripleyTplEsc(label) + '"' + attrs + ' style="' + style + '"><span class="interactive-button-label' + hidden + '" style="white-space:normal;text-align:center;">' + ripleyTplEsc(label) + '</span></button>';
 }
 function buildWidgetHTML(w) {
   // Layout editor responses historically used `type`/`embed`, while the
@@ -2337,14 +2342,21 @@ async function init() {
           if (btn.disabled) return;
           var labelEl = btn.querySelector('.interactive-button-label');
           var imageButton = btn.classList.contains('interactive-button-image');
+          var previousLabel = labelEl ? labelEl.textContent : btn.textContent;
           btn.disabled = true;
           btn.setAttribute('aria-busy', 'true');
-          if (!imageButton && labelEl) labelEl.textContent = 'Sending…';
+          if (!imageButton) {
+            if (labelEl) labelEl.textContent = 'Sending…';
+            else btn.textContent = 'Sending…';
+          }
           try { await runInteractiveSubmit(clientId, currentLayout, widgets, root); }
           finally {
             btn.disabled = false;
             btn.removeAttribute('aria-busy');
-            if (!imageButton && labelEl) labelEl.textContent = btn.getAttribute('aria-label') || 'Submit';
+            if (!imageButton) {
+              if (labelEl) labelEl.textContent = previousLabel;
+              else btn.textContent = previousLabel;
+            }
           }
           return;
         }

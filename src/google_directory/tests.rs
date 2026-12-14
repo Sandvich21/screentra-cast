@@ -229,6 +229,44 @@ async fn sync_pages_skips_suspended_users_and_removes_people_google_deleted() {
     assert_eq!(with_email["name"]["email"], json!("dee@example.com"));
 }
 
+#[tokio::test]
+async fn open_entries_only_fields_save_without_a_directory_sync() {
+    let repo = crate::test_db::repo().await;
+    let mut open_only = field(false);
+    open_only.config = json!({"include_email": false, "sources": "open", "min_chars": 2});
+    let mut values = serde_json::Map::new();
+    values.insert("name".into(), json!("Pat Visitor"));
+    let saved = resolve_directory_fields(&repo, &[open_only], &values)
+        .await
+        .unwrap();
+    assert_eq!(saved["name"], json!("Pat Visitor"));
+
+    let mut both = field(false);
+    both.config = json!({"include_email": false, "sources": "both", "min_chars": 2});
+    values.insert("name".into(), json!("Pat Visitor"));
+    let err = resolve_directory_fields(&repo, &[both], &values)
+        .await
+        .unwrap_err();
+    assert!(
+        err[0].message.contains("not in the staff directory")
+            || err[0].message.contains("not been synced"),
+        "{}",
+        err[0].message
+    );
+
+    let mut directory = field(false);
+    directory.config = json!({"sources": "directory"});
+    let err = resolve_directory_fields(&repo, &[directory], &values)
+        .await
+        .unwrap_err();
+    assert!(
+        err[0].message.contains("not in the staff directory")
+            || err[0].message.contains("not been synced"),
+        "{}",
+        err[0].message
+    );
+}
+
 fn generated_json() -> String {
     let path = std::env::temp_dir().join(format!("gdir-sa-{}.pem", uuid::Uuid::new_v4()));
     let status = std::process::Command::new("openssl")
