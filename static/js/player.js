@@ -1941,7 +1941,10 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
   if (closeEl && closeEl.dataset.directoryCloseId) body.close_record_id = closeEl.dataset.directoryCloseId;
   var checkinEl = root.querySelector('[data-checkin-record]');
   if (!body.close_record_id && checkinEl && checkinEl.dataset.checkinRecord) body.close_record_id = checkinEl.dataset.checkinRecord;
-  if ((capture.destinations && capture.destinations.length) || root.querySelector('[data-checkin-lookup]')) body.widget_values = collected.widgets;
+  // Several destinations map each widget by id. A single-table check-in still
+  // needs that map so the server can match the scan and close the open checkout.
+  if (capture.destinations && capture.destinations.length) body.widget_values = collected.widgets;
+  if (root.querySelector('[data-checkin-lookup]')) body.widget_values = collected.widgets;
   // Offline (the cached renderer, or a hand-off to it) nobody else validates the record before it is spooled.
   var localErrors = interactiveValidateLocally(capture, collected.values);
   function rejectLocally() {
