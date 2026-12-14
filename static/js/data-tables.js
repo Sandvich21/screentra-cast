@@ -5,7 +5,7 @@
 (function () {
   'use strict';
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"'`]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' })[c]);
-  const TYPE_LABELS = { text: 'Text', long_text: 'Long text', integer: 'Whole number', number: 'Number', bool: 'Yes / No', date: 'Date', datetime: 'Date & time', email: 'Email', phone: 'Phone', select: 'Choice', multiselect: 'Multiple choice', directory_person: 'Directory person' };
+  const TYPE_LABELS = { text: 'Text', long_text: 'Long text', integer: 'Whole number', number: 'Number', bool: 'Yes / No', date: 'Date', datetime: 'Date & time', email: 'Email', phone: 'Phone', select: 'Choice', multiselect: 'Multiple choice', directory_person: 'Directory search box' };
   const TYPE_ICONS = { text: 'Aa', long_text: '¶', integer: '#', number: '1.5', bool: '☑', date: '📅', datetime: '🕑', email: '@', phone: '☎', select: '◉', multiselect: '☰', directory_person: '👤' };
   const typeLabel = (t) => TYPE_LABELS[t] || t;
 

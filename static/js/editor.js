@@ -53,6 +53,7 @@ const Editor = {
   dragState: null,
   resizeState: null,
   rotationState: null,
+  keyboardPreview: 'closed',
 
   // Simple widget types: use hardcoded defaults from makeLayoutWidget().
   // Widget Templates (presets) are not allowed for these — the API rejects
@@ -1059,7 +1060,7 @@ const Editor = {
       { type: 'checkbox-list', icon: '☑', label: 'Checkbox List' },
       { type: 'radio', icon: '◉', label: 'Radio Buttons' },
       { type: 'textbox', icon: '⌨️', label: 'Text Box' },
-      { type: 'directory-person', icon: '👤', label: 'Directory person' },
+      { type: 'directory-person', icon: '👤', label: 'Directory search box' },
       { type: 'keyboard', icon: '🗝', label: 'On-screen Keyboard' },
     ];
     const normalWidgets = [
@@ -1289,17 +1290,166 @@ const Editor = {
     }
   },
 
+  // Same rules as player.js ripleyKeyboardConfig. Kept here because the editor
+  // page does not load the player script.
+  normalizeKeyboardDock(raw) {
+    raw = raw && typeof raw === 'object' ? raw : {};
+    const mode = raw.mode === 'overlay' || raw.mode === 'custom' ? raw.mode : 'shift';
+    let idle = Number(raw.idle_seconds);
+    if (!Number.isFinite(idle)) idle = 30;
+    idle = Math.max(5, Math.min(600, idle));
+    let duration = Number(raw.duration_ms);
+    if (!Number.isFinite(duration)) duration = 250;
+    duration = Math.max(0, Math.min(2000, Math.round(duration)));
+    if (raw.animate === false) duration = 0;
+    let scale = Number(raw.key_scale);
+    if (!Number.isFinite(scale)) scale = 1;
+    scale = Math.max(0.6, Math.min(1.6, scale));
+    const color = v => /^#[0-9a-fA-F]{3,8}$/.test(String(v || '')) ? String(v) : '';
+    return {
+      mode, idle, duration, animate: raw.animate !== false,
+      panel: raw.panel === 'centered' || raw.panel === 'full' ? raw.panel : 'placed',
+      key_color: color(raw.key_color), key_text: color(raw.key_text), panel_color: color(raw.panel_color),
+      key_scale: scale,
+    };
+  },
+
+  _keyboardWidgets() {
+    return (this.currentLayout?.widgets || []).filter(w => (w.type || w.widget_type) === 'keyboard');
+  },
+
+  _keyboardMode() {
+    const kb = this._keyboardWidgets()[0];
+    return this.normalizeKeyboardDock(kb?.props?.dock).mode;
+  },
+
+  _keyboardDock() {
+    const kb = this._keyboardWidgets()[0];
+    return this.normalizeKeyboardDock(kb?.props?.dock);
+  },
+
+  _keyboardEditingOpen() {
+    return this.keyboardPreview === 'open' && this._keyboardMode() === 'custom';
+  },
+
+  // Closed geometry stays on the widget. Custom open edits go to props.open_state.
+  _keyboardEditBox(w) {
+    if (!w) return w;
+    if (!this._keyboardEditingOpen()) return w;
+    w.props = w.props || {};
+    const o = w.props.open_state;
+    if (!o || typeof o !== 'object' || Array.isArray(o)) {
+      w.props.open_state = { x: Number(w.x) || 0, y: Number(w.y) || 0, w: Number(w.w) || 0, h: Number(w.h) || 0, hidden: false };
+    }
+    return w.props.open_state;
+  },
+
+  displayBox(w) {
+    const custom = this._keyboardEditingOpen();
+    const o = w && w.props && w.props.open_state;
+    const num = (v, fallback) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : fallback;
+    };
+    if (custom && o && !o.hidden && typeof o === 'object') {
+      return {
+        x: num(o.x, Number(w.x) || 0), y: num(o.y, Number(w.y) || 0),
+        w: num(o.w, Number(w.w) || 1), h: num(o.h, Number(w.h) || 1),
+        hidden: false,
+      };
+    }
+    return {
+      x: Number(w?.x) || 0, y: Number(w?.y) || 0,
+      w: Number(w?.w) || 1, h: Number(w?.h) || 1,
+      hidden: !!(custom && o && o.hidden),
+    };
+  },
+
+  _keyboardMotionMs() {
+    const dock = this._keyboardDock();
+    if (dock.animate === false) return 0;
+    try {
+      if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return 0;
+    } catch (e) {}
+    return dock.duration;
+  },
+
+  _writeKeyboardDock(patch) {
+    this._keyboardWidgets().forEach(w => {
+      w.props = w.props || {};
+      w.props.dock = Object.assign({}, w.props.dock || {}, patch);
+    });
+    this.saveCurrent();
+  },
+
+  _setKeyboardPreview(next) {
+    const canvas = this.el && this.el.canvas;
+    const first = new Map();
+    if (canvas) {
+      canvas.querySelectorAll('.interactive-widget').forEach(n => {
+        let opacity = '1';
+        try { opacity = getComputedStyle(n).opacity; } catch (e) {}
+        first.set(n.dataset.id, { rect: n.getBoundingClientRect(), opacity });
+      });
+    }
+    this.keyboardPreview = next === 'open' ? 'open' : 'closed';
+    this.renderCanvas();
+    this.renderProps();
+    const ms = this._keyboardMotionMs();
+    if (!canvas || !ms || !first.size) return;
+    const nodes = Array.from(canvas.querySelectorAll('.interactive-widget'));
+    const base = new Map();
+    nodes.forEach(n => {
+      const prev = first.get(n.dataset.id);
+      if (!prev) return;
+      const b = n.getBoundingClientRect();
+      const dx = prev.rect.left - b.left;
+      const dy = prev.rect.top - b.top;
+      base.set(n, { transform: n.style.transform || '', opacity: n.style.opacity });
+      n.style.transition = 'none';
+      n.style.opacity = prev.opacity;
+      if (dx || dy) n.style.transform = `translate(${dx}px, ${dy}px) ${n.style.transform || ''}`;
+    });
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      nodes.forEach(n => {
+        const home = base.get(n);
+        if (!home) return;
+        n.style.transition = `transform ${ms}ms ease-out, opacity ${ms}ms ease-out`;
+        n.style.transform = home.transform;
+        n.style.opacity = home.opacity;
+      });
+    }));
+  },
+
   renderLayoutWidget(w) {
     const selectedIds = this._selectionIds();
     const sel = selectedIds.includes(w.id) ? (selectedIds.length > 1 ? (w.id === this.selectedWidgetId ? 'selected multi-selected primary-selected' : 'selected multi-selected') : 'selected') : '';
     const label = w.props?._addon_label || (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
     const rotation = Math.max(-180, Math.min(180, Number.isFinite(Number(w.props?.rotation)) ? Number(w.props.rotation) : 0));
-    const x = Math.max(0, Math.min(100, Number(w.x) || 0));
-    const y = Math.max(0, Math.min(100, Number(w.y) || 0));
+    const shown = this.displayBox(w);
+    // Closed geometry and the keyboard-open override are both clamped before they become CSS.
     const width = Math.max(0.1, Math.min(100, Number(w.w) || 1));
     const height = Math.max(0.1, Math.min(100, Number(w.h) || 1));
+    const openWidth = Math.max(0.1, Math.min(100, Number(w.props?.open_state?.w ?? w.w) || 1));
+    const openHeight = Math.max(0.1, Math.min(100, Number(w.props?.open_state?.h ?? w.h) || 1));
+    const useOpen = this._keyboardEditingOpen() && w.props?.open_state && !w.props.open_state.hidden;
+    let x = Math.max(0, Math.min(100, Number(useOpen ? (w.props.open_state.x ?? w.x) : w.x) || 0));
+    let y = Math.max(0, Math.min(100, Number(useOpen ? (w.props.open_state.y ?? w.y) : w.y) || 0));
+    let drawWidth = useOpen ? openWidth : width;
+    let drawHeight = useOpen ? openHeight : height;
+    const previewOpen = this.keyboardPreview === 'open';
+    const isKeyboard = (w.type || w.widget_type) === 'keyboard';
+    if (isKeyboard && previewOpen && this._keyboardMode() !== 'custom') {
+      const panel = this._keyboardDock().panel;
+      if (panel === 'full') { x = 0; drawWidth = 100; }
+      else if (panel === 'centered') { x = 10; drawWidth = 80; }
+    }
+    const dockClosed = isKeyboard && !previewOpen;
     const z = Math.max(0, Math.min(100000, Number(w.z) || 0));
-    return `<div class="interactive-widget ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" style="left:${x}%;top:${y}%;width:${width}%;height:${height}%;z-index:${z};transform:rotate(${rotation}deg);transform-origin:center center">
+    const transform = dockClosed ? `translateY(110%) rotate(${rotation}deg)` : `rotate(${rotation}deg)`;
+    const opacity = dockClosed ? 0 : (shown.hidden ? 0.2 : 1);
+    const events = dockClosed ? 'none' : 'auto';
+    return `<div class="interactive-widget ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" data-wtype="${this.esc(w.type || w.widget_type || '')}" style="left:${x}%;top:${y}%;width:${drawWidth}%;height:${drawHeight}%;z-index:${z};transform:${transform};transform-origin:center center;opacity:${opacity};pointer-events:${events};will-change:transform,opacity">
       <div class="interactive-widget-content">${this.layoutWidgetInner(w)}</div>
       <div class="rotation-handle" title="Drag to rotate" aria-label="Drag to rotate">↻</div>
       <div class="interactive-widget-label"><span class="interactive-widget-label-text">${this.esc(label)}</span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>
@@ -1806,6 +1956,11 @@ const Editor = {
 
   _keyboardPreviewHtml(w) {
     const p = w.props || {};
+    const dock = this.normalizeKeyboardDock(p.dock);
+    const keyBg = dock.key_color || '#334155';
+    const keyFg = dock.key_text || '#fff';
+    const panelBg = dock.panel_color || 'rgba(15,23,42,.94)';
+    const scale = dock.key_scale || 1;
     const mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
     const rows = mode === 'number'
       ? [['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9'], ['−', '0', '.', '⌫'], ['Clear', 'Enter']]
@@ -1813,8 +1968,8 @@ const Editor = {
         ? [['`', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '='], ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'], ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'], ['Z', 'X', 'C', 'V', 'B', 'N', 'M', ',', '.', '/'], ['Shift', 'Space', '⌫', 'Enter']]
         : [['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'], ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'], ['Z', 'X', 'C', 'V', 'B', 'N', 'M', '⌫'], ['Space', 'Clear', 'Enter']];
     const label = this.esc(p.label || 'Keyboard');
-    const keyHtml = key => `<span style="flex:1;min-width:0;display:flex;align-items:center;justify-content:center;border-radius:6px;background:#334155;color:#fff;font:700 clamp(8px,1.6cqw,18px) system-ui,sans-serif;">${this.esc(key)}</span>`;
-    return `<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:.25rem;padding:.35rem;box-sizing:border-box;background:rgba(15,23,42,.94);border:1px solid rgba(148,163,184,.45);border-radius:8px;pointer-events:none;overflow:hidden;">
+    const keyHtml = key => `<span style="flex:1;min-width:0;display:flex;align-items:center;justify-content:center;border-radius:6px;background:${this.esc(keyBg)};color:${this.esc(keyFg)};font:700 clamp(${Math.round(8 * scale)}px,${(1.6 * scale).toFixed(2)}cqw,${Math.round(18 * scale)}px) system-ui,sans-serif;">${this.esc(key)}</span>`;
+    return `<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:.25rem;padding:.35rem;box-sizing:border-box;background:${this.esc(panelBg)};border:1px solid rgba(148,163,184,.45);border-radius:8px;pointer-events:none;overflow:hidden;">
       <div style="color:#e2e8f0;font:700 clamp(9px,1.8cqw,16px) system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;flex:0 0 auto;"><span>${label}</span><small style="color:#94a3b8;font-weight:600;">${mode === 'number' ? 'number pad' : 'input keys'}</small></div>
       <div style="display:flex;flex-direction:column;gap:.25rem;flex:1;min-height:0;">${rows.map(row => `<div style="display:flex;gap:.25rem;flex:1;min-height:0;">${row.map(keyHtml).join('')}</div>`).join('')}</div>
     </div>`;
@@ -1974,8 +2129,9 @@ const Editor = {
   // Snap a proposed widget position to matching edges/centers of widgets at the same z-index.
   // candidateX/candidateY and thresholds are percentages of the canvas.
   snapToWidgetEdges(candidateX, candidateY, w, thresholdX, thresholdY) {
-    const wW = Number(w.w) || 0;
-    const wH = Number(w.h) || 0;
+    const shown = this.displayBox ? this.displayBox(w) : w;
+    const wW = Number(shown.w) || 0;
+    const wH = Number(shown.h) || 0;
     const snap = this._tplSnapGrid || { enabled: true, visible: true, size: 10, snap_size: 10 };
     if (!snap.enabled || typeof window.LayoutModel === 'undefined') {
       const nx = Math.max(0, Math.min(100 - wW, candidateX));
@@ -1983,7 +2139,10 @@ const Editor = {
       return { nx, ny, snapped: false };
     }
     const myZ = Number(w.z) || 0;
-    const others = (this.currentLayout?.widgets || []).filter(other => other.id !== w.id && other.id != null && Math.abs((Number(other.z) || 0) - myZ) < 0.5);
+    const others = (this.currentLayout?.widgets || []).filter(other => other.id !== w.id && other.id != null && Math.abs((Number(other.z) || 0) - myZ) < 0.5).map(other => {
+      const b = this.displayBox ? this.displayBox(other) : other;
+      return Object.assign({}, other, { x: b.x, y: b.y, w: b.w, h: b.h });
+    });
     const result = window.LayoutModel.snapPosition(candidateX, candidateY, wW, wH, others, thresholdX, thresholdY);
     return { nx: result.x, ny: result.y, snapped: result.snapped, snappedX: result.snappedX, snappedY: result.snappedY };
   },
@@ -2031,31 +2190,26 @@ const Editor = {
             startAngle: Math.atan2(e.clientY - centerY, e.clientX - centerX) * 180 / Math.PI,
             rotation: Math.max(-180, Math.min(180, Number(w?.props?.rotation) || 0)),
           };
-        } else if (e.target.classList.contains('resize-handle')) {
+        } else if (e.target.classList.contains('resize-handle') || e.target.classList.contains('interactive-widget-label-arrow')) {
           const resizeHandles = ['nw','ne','sw','se','n','e','s','w'];
           const side = [...e.target.classList].find(c => resizeHandles.includes(c)) || 'se';
+          const g = this.displayBox(w);
           this.resizeState = {
             id, side,
             startX: e.clientX, startY: e.clientY,
-            x: w?.x || 0, y: w?.y || 0,
-            w: w?.w || 20, h: w?.h || 10,
-            rect,
-          };
-        } else if (e.target.classList.contains('interactive-widget-label-arrow')) {
-          const resizeHandles = ['nw','ne','sw','se','n','e','s','w'];
-          const side = [...e.target.classList].find(c => resizeHandles.includes(c)) || 'se';
-          this.resizeState = {
-            id, side,
-            startX: e.clientX, startY: e.clientY,
-            x: w?.x || 0, y: w?.y || 0,
-            w: w?.w || 20, h: w?.h || 10,
+            x: g.x || 0, y: g.y || 0,
+            w: g.w || 20, h: g.h || 10,
             rect,
           };
         } else {
           const group = ids.length > 1
-            ? ids.map(gid => this.currentLayout?.widgets?.find(x => x.id === gid)).filter(Boolean).map(g => ({ id: g.id, x: Number(g.x) || 0, y: Number(g.y) || 0, w: Number(g.w) || 0, h: Number(g.h) || 0 }))
+            ? ids.map(gid => this.currentLayout?.widgets?.find(x => x.id === gid)).filter(Boolean).map(g => {
+                const b = this.displayBox(g);
+                return { id: g.id, x: Number(b.x) || 0, y: Number(b.y) || 0, w: Number(b.w) || 0, h: Number(b.h) || 0 };
+              })
             : null;
-          this.dragState = { id, startX: e.clientX, startY: e.clientY, x: w?.x || 0, y: w?.y || 0, rect, group };
+          const g = this.displayBox(w);
+          this.dragState = { id, startX: e.clientX, startY: e.clientY, x: g.x || 0, y: g.y || 0, rect, group };
         }
         node.setPointerCapture(e.pointerId);
         this.renderProps();
@@ -2085,6 +2239,8 @@ const Editor = {
         let dy = ((e.clientY - s.startY) / s.rect.height) * 100;
         if (!s.moved && Math.abs(e.clientX - s.startX) < 2 && Math.abs(e.clientY - s.startY) < 2) return;
         s.moved = true;
+        const box = this._keyboardEditBox(w);
+        if (box !== w && box.hidden) box.hidden = false;
         const snap = this._tplSnapGrid || { enabled: true, visible: true, size: 10, snap_size: 10 };
         if (this.dragState?.id === id && s.group) {
           // Group drag: move every selected widget by the same offset, kept inside the canvas as a block.
@@ -2095,16 +2251,18 @@ const Editor = {
           for (const g of s.group) {
             const gw = this.currentLayout?.widgets?.find(x => x.id === g.id);
             if (!gw) continue;
-            gw.x = g.x + dx;
-            gw.y = g.y + dy;
+            const gbox = this._keyboardEditBox(gw);
+            if (gbox !== gw) gbox.hidden = false;
+            gbox.x = g.x + dx;
+            gbox.y = g.y + dy;
             const gnode = this._widgetNode(g.id);
-            if (gnode) { gnode.style.left = gw.x + '%'; gnode.style.top = gw.y + '%'; }
+            if (gnode) { gnode.style.left = gbox.x + '%'; gnode.style.top = gbox.y + '%'; }
           }
           return;
         }
         if (this.dragState?.id === id) {
-          let nx = Math.max(0, Math.min(100 - w.w, s.x + dx));
-          let ny = Math.max(0, Math.min(100 - w.h, s.y + dy));
+          let nx = Math.max(0, Math.min(100 - box.w, s.x + dx));
+          let ny = Math.max(0, Math.min(100 - box.h, s.y + dy));
           if (snap.enabled) {
             // Convert pixel snap settings to %: size/snap_size are in px, rect in px
             const gridCellX = (snap.size / s.rect.width) * 100;
@@ -2116,8 +2274,8 @@ const Editor = {
             nx = edgeSnap.snappedX ? edgeSnap.nx : this.snapToGrid(nx, gridCellX, threshX);
             ny = edgeSnap.snappedY ? edgeSnap.ny : this.snapToGrid(ny, gridCellY, threshY);
           }
-          w.x = nx;
-          w.y = ny;
+          box.x = nx;
+          box.y = ny;
         } else if (this.resizeState?.id === id) {
           const c = s.side || 'se';
           if (c === 'nw') {
@@ -2127,49 +2285,49 @@ const Editor = {
             const gridCellY = snap.enabled ? (snap.size / s.rect.height) * 100 : 0;
             const threshX = snap.enabled ? (snap.snap_size / s.rect.width) * 100 : 0;
             const threshY = snap.enabled ? (snap.snap_size / s.rect.height) * 100 : 0;
-            w.w = Math.max(6, s.w + (s.x - nx0));
-            w.h = Math.max(5, s.h + (s.y - ny0));
-            w.x = snap.enabled ? this.snapToGrid(nx0, gridCellX, threshX) : nx0;
-            w.y = snap.enabled ? this.snapToGrid(ny0, gridCellY, threshY) : ny0;
+            box.w = Math.max(6, s.w + (s.x - nx0));
+            box.h = Math.max(5, s.h + (s.y - ny0));
+            box.x = snap.enabled ? this.snapToGrid(nx0, gridCellX, threshX) : nx0;
+            box.y = snap.enabled ? this.snapToGrid(ny0, gridCellY, threshY) : ny0;
           } else if (c === 'ne') {
             const ny0 = Math.max(0, Math.min(s.y + s.h - 5, s.y + dy));
             const gridCellY = snap.enabled ? (snap.size / s.rect.height) * 100 : 0;
             const threshY = snap.enabled ? (snap.snap_size / s.rect.height) * 100 : 0;
-            w.w = Math.max(6, Math.min(100 - s.x, s.w + dx));
-            w.h = Math.max(5, s.h + (s.y - ny0));
-            w.y = snap.enabled ? this.snapToGrid(ny0, gridCellY, threshY) : ny0;
+            box.w = Math.max(6, Math.min(100 - s.x, s.w + dx));
+            box.h = Math.max(5, s.h + (s.y - ny0));
+            box.y = snap.enabled ? this.snapToGrid(ny0, gridCellY, threshY) : ny0;
           } else if (c === 'sw') {
             const nx0 = Math.max(0, Math.min(s.x + s.w - 6, s.x + dx));
             const gridCellX = snap.enabled ? (snap.size / s.rect.width) * 100 : 0;
             const threshX = snap.enabled ? (snap.snap_size / s.rect.width) * 100 : 0;
-            w.w = Math.max(6, s.w + (s.x - nx0));
-            w.h = Math.max(5, Math.min(100 - s.y, s.h + dy));
-            w.x = snap.enabled ? this.snapToGrid(nx0, gridCellX, threshX) : nx0;
+            box.w = Math.max(6, s.w + (s.x - nx0));
+            box.h = Math.max(5, Math.min(100 - s.y, s.h + dy));
+            box.x = snap.enabled ? this.snapToGrid(nx0, gridCellX, threshX) : nx0;
           } else if (c === 'w') {
             const nx0 = Math.max(0, Math.min(s.x + s.w - 6, s.x + dx));
             const gridCellX = snap.enabled ? (snap.size / s.rect.width) * 100 : 0;
             const threshX = snap.enabled ? (snap.snap_size / s.rect.width) * 100 : 0;
-            w.w = Math.max(6, s.w + (s.x - nx0));
-            w.x = snap.enabled ? this.snapToGrid(nx0, gridCellX, threshX) : nx0;
+            box.w = Math.max(6, s.w + (s.x - nx0));
+            box.x = snap.enabled ? this.snapToGrid(nx0, gridCellX, threshX) : nx0;
           } else if (c === 'n') {
             const ny0 = Math.max(0, Math.min(s.y + s.h - 5, s.y + dy));
             const gridCellY = snap.enabled ? (snap.size / s.rect.height) * 100 : 0;
             const threshY = snap.enabled ? (snap.snap_size / s.rect.height) * 100 : 0;
-            w.h = Math.max(5, s.h + (s.y - ny0));
-            w.y = snap.enabled ? this.snapToGrid(ny0, gridCellY, threshY) : ny0;
+            box.h = Math.max(5, s.h + (s.y - ny0));
+            box.y = snap.enabled ? this.snapToGrid(ny0, gridCellY, threshY) : ny0;
           } else if (c === 'e') {
-            w.w = Math.max(6, Math.min(100 - s.x, s.w + dx));
+            box.w = Math.max(6, Math.min(100 - s.x, s.w + dx));
           } else if (c === 's') {
-            w.h = Math.max(5, Math.min(100 - s.y, s.h + dy));
+            box.h = Math.max(5, Math.min(100 - s.y, s.h + dy));
           } else {
-            w.w = Math.max(6, Math.min(100 - s.x, s.w + dx));
-            w.h = Math.max(5, Math.min(100 - s.y, s.h + dy));
+            box.w = Math.max(6, Math.min(100 - s.x, s.w + dx));
+            box.h = Math.max(5, Math.min(100 - s.y, s.h + dy));
           }
         }
-        node.style.left = w.x + '%';
-        node.style.top = w.y + '%';
-        node.style.width = w.w + '%';
-        node.style.height = w.h + '%';
+        node.style.left = box.x + '%';
+        node.style.top = box.y + '%';
+        node.style.width = box.w + '%';
+        node.style.height = box.h + '%';
       };
       node.onpointerup = () => {
         const changed = !!(this.dragState?.moved || this.resizeState?.moved || this.rotationState?.moved);
@@ -2641,6 +2799,51 @@ const Editor = {
         </div>
       </details>
     ` : '';
+    const hasKeyboard = widgets.some(w => (w.type || w.widget_type) === 'keyboard');
+    const rawDock = (widgets.find(w => (w.type || w.widget_type) === 'keyboard')?.props?.dock) || {};
+    const dock = hasKeyboard ? this.normalizeKeyboardDock(rawDock) : null;
+    const preview = this.keyboardPreview === 'open' ? 'open' : 'closed';
+    const fieldStyle = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    const idleShown = Number.isFinite(Number(rawDock.idle_seconds)) ? Number(rawDock.idle_seconds) : 30;
+    const durationShown = Number.isFinite(Number(rawDock.duration_ms)) ? Number(rawDock.duration_ms) : 250;
+    const scaleShown = Number.isFinite(Number(rawDock.key_scale)) ? Number(rawDock.key_scale) : 1;
+    const keyboardSection = hasKeyboard ? `
+      <details class="tpl-prop-section" open>
+        <summary><span>On-screen keyboard</span><small>${preview === 'open' ? 'Keyboard open' : 'Keyboard closed'}</small></summary>
+        <div class="tpl-prop-section-body">
+          <div class="prop-group" style="display:flex;gap:.5rem;">
+            <button type="button" data-keyboard-preview="closed" class="btn ${preview === 'closed' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">Keyboard closed</button>
+            <button type="button" data-keyboard-preview="open" class="btn ${preview === 'open' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">Keyboard open</button>
+          </div>
+          <div class="prop-group"><label>When a text field is focused</label>
+            <select data-keyboard-dock="mode" class="select" style="${fieldStyle}">
+              <option value="shift" ${dock.mode === 'shift' ? 'selected' : ''}>Shift content up</option>
+              <option value="overlay" ${dock.mode === 'overlay' ? 'selected' : ''}>Cover the bottom</option>
+              <option value="custom" ${dock.mode === 'custom' ? 'selected' : ''}>Custom arrangement</option>
+            </select>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${dock.mode === 'custom' ? 'In Keyboard open, drag, resize, or hide widgets. Anything you leave alone keeps its closed place.' : 'Shift slides the focused field above the keyboard. Overlay leaves the layout where it is and covers the bottom.'}</small>
+          </div>
+          <div class="prop-row" style="display:flex;gap:8px;">
+            <div class="prop-group" style="flex:1;"><label>Idle close (seconds)</label><input type="number" min="5" max="600" step="1" data-keyboard-dock="idle_seconds" value="${idleShown}" class="text-input" style="${fieldStyle}"></div>
+            <div class="prop-group" style="flex:1;"><label>Slide (ms)</label><input type="number" min="0" max="2000" step="10" data-keyboard-dock="duration_ms" value="${durationShown}" class="text-input" style="${fieldStyle}"></div>
+          </div>
+          <div class="prop-group"><label style="display:flex;align-items:center;gap:.5rem;cursor:pointer;"><input type="checkbox" data-keyboard-dock="animate" ${rawDock.animate === false ? '' : 'checked'}> <span>Animate between closed and open</span></label><small class="tpl-field-help" style="display:block;color:#888;">About 250ms ease-out. Turning this off, or a reduced-motion setting, snaps instead. Toggling the preview plays the same animation.</small></div>
+          <div class="prop-group"><label>Panel</label>
+            <select data-keyboard-dock="panel" class="select" style="${fieldStyle}">
+              <option value="placed" ${dock.panel === 'placed' ? 'selected' : ''}>As placed</option>
+              <option value="full" ${dock.panel === 'full' ? 'selected' : ''}>Full width</option>
+              <option value="centered" ${dock.panel === 'centered' ? 'selected' : ''}>Centered</option>
+            </select>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Used while the keyboard is open in shift and overlay. Custom uses the keyboard's place on the canvas.</small>
+          </div>
+          <div class="prop-row" style="display:flex;gap:8px;">
+            <div class="prop-group" style="flex:1;"><label>Key color</label><input type="color" data-keyboard-dock="key_color" value="${this.esc(dock.key_color || '#334155')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+            <div class="prop-group" style="flex:1;"><label>Key text</label><input type="color" data-keyboard-dock="key_text" value="${this.esc(dock.key_text || '#ffffff')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+            <div class="prop-group" style="flex:1;"><label>Panel</label><input type="color" data-keyboard-dock="panel_color" value="${this.esc(dock.panel_color || '#0f172a')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+          </div>
+          <div class="prop-group"><label>Key size <span data-keyboard-scale-readout>${scaleShown.toFixed(2)}</span></label><input type="range" min="0.6" max="1.6" step="0.05" data-keyboard-dock="key_scale" value="${scaleShown}" style="width:100%;"></div>
+        </div>
+      </details>` : '';
     E.props.insertAdjacentHTML('beforeend', `
       <details class="tpl-prop-section" open>
         <summary><span>Canvas</span><small>${widgets.length} widget${widgets.length === 1 ? '' : 's'}</small></summary>
@@ -2667,8 +2870,28 @@ const Editor = {
           </div>
         </div>
       </details>
+      ${keyboardSection}
       ${widgetList}
     `);
+    E.props.querySelectorAll('[data-keyboard-preview]').forEach(btn => {
+      btn.onclick = () => this._setKeyboardPreview(btn.getAttribute('data-keyboard-preview'));
+    });
+    E.props.querySelectorAll('[data-keyboard-dock]').forEach(el => {
+      const write = () => {
+        const key = el.getAttribute('data-keyboard-dock');
+        const patch = {};
+        if (el.type === 'checkbox') patch[key] = !!el.checked;
+        else if (key === 'idle_seconds' || key === 'duration_ms' || key === 'key_scale') patch[key] = Number(el.value);
+        else patch[key] = el.value;
+        this._writeKeyboardDock(patch);
+        const readout = E.props.querySelector('[data-keyboard-scale-readout]');
+        if (readout && key === 'key_scale') readout.textContent = Number(el.value).toFixed(2);
+        this.renderCanvas();
+        if (key === 'mode') this.renderProps();
+      };
+      el.onchange = write;
+      if (el.type === 'range') el.oninput = write;
+    });
     const typeSel = E.props.querySelector('#prop-canvas-layout-type');
     if (typeSel) typeSel.onchange = e => { layout.page_type = e.target.value; this.saveCurrent(); };
     const orientationSel = document.getElementById('prop-layout-orientation');
@@ -2969,13 +3192,12 @@ const Editor = {
         <div class="prop-group"><label>Font Size</label><input type="number" data-prop="fontSize" value="${this.esc(String(p.fontSize || 28))}" min="8" max="200" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Look</label>
           <select data-prop="appearance" data-button-appearance class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
-            <option value="default" ${(p.appearance || 'default') === 'default' ? 'selected' : ''}>Default blue</option>
-            <option value="color" ${p.appearance === 'color' ? 'selected' : ''}>Custom color</option>
+            <option value="color" ${p.appearance === 'image' ? '' : 'selected'}>Custom color</option>
             <option value="image" ${p.appearance === 'image' ? 'selected' : ''}>Image</option>
           </select>
-          <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Existing buttons stay blue until you choose a color or an image.</small>
+          <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Choose a color or an image. The label stays the button’s name.</small>
         </div>
-        <div data-button-color ${p.appearance === 'color' ? '' : 'hidden'}>
+        <div data-button-color ${p.appearance === 'image' ? 'hidden' : ''}>
           <div class="prop-group"><label>Background</label><input type="color" data-prop="background" value="${this.esc(/^#[0-9a-f]{6}$/i.test(String(p.background || '')) ? p.background : '#2563eb')}" style="width:100%;height:36px;"></div>
           <div class="prop-group"><label><input type="checkbox" data-prop="text_color_auto" ${p.text_color_auto !== false && !p.text_color ? 'checked' : ''}> Auto text color</label></div>
           <div class="prop-group"><label>Text color</label><input type="color" data-prop="text_color" value="${this.esc(/^#[0-9a-f]{6}$/i.test(String(p.text_color || '')) ? p.text_color : '#ffffff')}" style="width:100%;height:36px;"></div>
@@ -3041,13 +3263,14 @@ const Editor = {
     } else if (w.type === 'keyboard') {
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Keyboard')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
-        <div class="prop-group"><label>Mode</label>
+        <div class="prop-group"><label>Keys</label>
           <select data-prop="mode" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
-            <option value="full" ${(p.mode || 'full') === 'full' ? 'selected' : ''}>Full keyboard</option>
+            <option value="full" ${(p.mode || 'full') === 'full' ? 'selected' : ''}>Letters</option>
             <option value="number" ${p.mode === 'number' ? 'selected' : ''}>Number pad</option>
-            <option value="full_keyboard" ${p.mode === 'full_keyboard' ? 'selected' : ''}>Full keyboard + symbols</option>
+            <option value="full_keyboard" ${p.mode === 'full_keyboard' ? 'selected' : ''}>Letters and symbols</option>
           </select>
         </div>
+        <p class="tpl-field-help" style="color:#888;margin:.25rem 0 0;">Slide, colors, and the Keyboard open preview are under Canvas → On-screen keyboard.</p>
       `;
     }
     // Preset metadata is normalized to lowercase when it is fetched. Layouts
@@ -3070,6 +3293,10 @@ const Editor = {
     // immediate (no confirm) per the editor UI; Duplicate offsets by +2
     // in both axes so the copy is visibly distinct from the source.
     const wTypeLabel = this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type;
+    const geom = this.displayBox(w);
+    const openHide = this._keyboardEditingOpen()
+      ? `<div class="prop-group"><label style="display:flex;align-items:center;gap:.5rem;cursor:pointer;"><input type="checkbox" data-open-hidden ${geom.hidden ? 'checked' : ''}> <span>Hide while the keyboard is open</span></label><small class="tpl-field-help" style="display:block;color:#888;">This applies only to the keyboard-open arrangement. The closed layout is unchanged.</small></div>`
+      : '';
     E.props.insertAdjacentHTML('beforeend', `
       <div class="tpl-widget-actions" style="display:flex;gap:.5rem;margin:0 0 .75rem 0;">
         <button type="button" id="btn-duplicate-widget" class="btn btn-secondary" style="flex:1;">\u2398 Duplicate</button>
@@ -3077,22 +3304,23 @@ const Editor = {
       </div>
       <div style="font-size:.75rem;color:var(--text-dim);margin:0 0 .5rem 0;">Selected: <strong style="color:var(--text);">${this.esc(wTypeLabel)}</strong></div>
       ${presetHtml}${defaultsHtml ? `<details class="tpl-prop-section" open>
-        <summary><span>Defaults</span><small>${this.esc(w.type)} default values</small></summary>
+        <summary><span>Defaults</span><small>${this.esc(wTypeLabel)} default values</small></summary>
         <div class="tpl-prop-section-body">${defaultsHtml}</div>
       </details>` : ''}
       <details class="tpl-prop-section">
-        <summary><span>Position</span><small>x:${w.x.toFixed(1)} y:${w.y.toFixed(1)} w:${w.w.toFixed(1)} h:${w.h.toFixed(1)} z:${w.z}</small></summary>
+        <summary><span>Position</span><small>x:${geom.x.toFixed(1)} y:${geom.y.toFixed(1)} w:${geom.w.toFixed(1)} h:${geom.h.toFixed(1)} z:${w.z}${this._keyboardEditingOpen() ? ' · keyboard open' : ''}</small></summary>
         <div class="tpl-prop-section-body">
           <div class="prop-row" style="display:flex;gap:8px;">
-            <div class="prop-group" style="flex:1;"><label>X %</label><input type="number" data-field="x" value="${w.x.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
-            <div class="prop-group" style="flex:1;"><label>Y %</label><input type="number" data-field="y" value="${w.y.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+            <div class="prop-group" style="flex:1;"><label>X %</label><input type="number" data-field="x" value="${geom.x.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+            <div class="prop-group" style="flex:1;"><label>Y %</label><input type="number" data-field="y" value="${geom.y.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
           </div>
           <div class="prop-row" style="display:flex;gap:8px;">
-            <div class="prop-group" style="flex:1;"><label>W %</label><input type="number" data-field="w" value="${w.w.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
-            <div class="prop-group" style="flex:1;"><label>H %</label><input type="number" data-field="h" value="${w.h.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+            <div class="prop-group" style="flex:1;"><label>W %</label><input type="number" data-field="w" value="${geom.w.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+            <div class="prop-group" style="flex:1;"><label>H %</label><input type="number" data-field="h" value="${geom.h.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
           </div>
           <div class="prop-group"><label>Z Index</label><input type="number" min="0" step="1" data-field="z" value="${Math.max(0, Number(w.z ?? 0))}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
           <div class="prop-group"><label>Rotation (degrees)</label><input type="number" min="-180" max="180" step="1" data-prop="rotation" value="${rotation}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help">Rotate this widget around its center. Range: −180° to 180°.</small></div>
+          ${openHide}
         </div>
       </details>
     `);
@@ -3352,6 +3580,11 @@ const Editor = {
           live.props[k] = radius;
           i.value = String(radius);
         } else live.props[k] = i.value;
+        // A color edit on a button that has never stored a look is the moment it becomes a custom color.
+        // Opening the panel shows Custom color and #2563eb without writing appearance.
+        if (live.type === 'button' && (k === 'background' || k === 'text_color' || k === 'text_color_auto') && live.props.appearance !== 'image' && live.props.appearance !== 'color') {
+          live.props.appearance = 'color';
+        }
         if ((w.type === 'rectangle' || w.type === 'image') && k === 'radius') {
           const radius = Math.max(0, Math.min(999, Number(i.value) || 0));
           live.props.radius = radius;
@@ -3621,7 +3854,7 @@ const Editor = {
       const colorBox = E.props.querySelector('[data-button-color]');
       const imageBox = E.props.querySelector('[data-button-image]');
       const syncLook = () => {
-        const mode = appearance ? appearance.value : 'default';
+        const mode = appearance && appearance.value === 'image' ? 'image' : 'color';
         if (colorBox) colorBox.hidden = mode !== 'color';
         if (imageBox) imageBox.hidden = mode !== 'image';
       };
@@ -3713,12 +3946,27 @@ const Editor = {
       i.oninput = () => {
         const k = i.dataset.field;
         const live = (this.currentLayout?.widgets)?.find(x => x.id === w.id) || w;
-        live[k] = k === 'z' ? Math.max(0, parseInt(i.value || '1', 10)) : parseFloat(i.value || '0');
+        const value = k === 'z' ? Math.max(0, parseInt(i.value || '1', 10)) : parseFloat(i.value || '0');
+        if (k === 'z' || !this._keyboardEditingOpen()) live[k] = value;
+        else {
+          const box = this._keyboardEditBox(live);
+          box[k] = value;
+          if (box !== live) box.hidden = false;
+        }
         this.selectedWidget = live;
         this.saveCurrent();
         this.renderCanvas();
       };
     });
+    const openHidden = E.props.querySelector('[data-open-hidden]');
+    if (openHidden) openHidden.onchange = () => {
+      const live = (this.currentLayout?.widgets)?.find(x => x.id === w.id) || w;
+      const box = this._keyboardEditBox(live);
+      if (box !== live) box.hidden = !!openHidden.checked;
+      this.selectedWidget = live;
+      this.saveCurrent();
+      this.renderCanvas();
+    };
   },
 
   _buttonContrast(color) {
@@ -3737,7 +3985,7 @@ const Editor = {
       webpage: 'Web Page', calendar: 'Calendar', news: 'News Ticker', music: 'Music',
       rectangle: 'Shape', button: 'Button', dropdown: 'Drop-down',
       checkbox: 'Checkbox', 'checkbox-list': 'Checkbox List', radio: 'Radio Buttons',
-      textbox: 'Text Box', 'directory-person': 'Directory person', keyboard: 'Keyboard',
+      textbox: 'Text Box', 'directory-person': 'Directory search box', keyboard: 'Keyboard',
     };
     return labels[t] || t;
   },

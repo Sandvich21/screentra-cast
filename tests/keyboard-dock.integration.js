@@ -1,0 +1,171 @@
+// On-screen keyboard dock: closed layouts stay put, open state is an override,
+// and the player keeps suggestions above the keyboard.
+const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
+const vm = require('vm');
+
+const root = path.join(__dirname, '..');
+const player = fs.readFileSync(path.join(root, 'static/js/player.js'), 'utf8');
+const editor = fs.readFileSync(path.join(root, 'static/js/editor.js'), 'utf8');
+
+const playerContext = {
+  console,
+  URLSearchParams,
+  window: { location: { pathname: '/preview.html', search: '', hash: '' }, matchMedia: () => ({ matches: false }) },
+  location: { pathname: '/preview.html', search: '', hash: '' },
+  document: { documentElement: { dataset: {} }, querySelector: () => null, getElementById: () => null },
+};
+vm.runInNewContext(player, playerContext, { filename: 'player.js' });
+
+const defaults = playerContext.ripleyKeyboardConfig(undefined);
+assert.strictEqual(defaults.mode, 'shift');
+assert.strictEqual(defaults.idle, 30);
+assert.strictEqual(defaults.duration, 250);
+assert.strictEqual(defaults.animate, true);
+assert.strictEqual(defaults.panel, 'placed');
+assert.strictEqual(defaults.key_scale, 1);
+
+const off = playerContext.ripleyKeyboardConfig({ keyboard: { animate: false, idle_seconds: 45, mode: 'nope', key_color: 'red', key_scale: 9 } });
+assert.strictEqual(off.duration, 0);
+assert.strictEqual(off.idle, 45);
+assert.strictEqual(off.mode, 'shift');
+assert.strictEqual(off.key_color, '');
+assert.strictEqual(off.key_scale, 1.6);
+
+const fromWidget = playerContext.ripleyKeyboardConfig({
+  widgets: [{ widget_type: 'keyboard', props: { dock: { mode: 'overlay', idle_seconds: 12, panel: 'centered', key_color: '#abc', duration_ms: 400 } } }],
+});
+assert.strictEqual(fromWidget.mode, 'overlay');
+assert.strictEqual(fromWidget.idle, 12);
+assert.strictEqual(fromWidget.panel, 'centered');
+assert.strictEqual(playerContext.ripleyKeyboardConfig({ keyboard: { panel: 'full' } }).panel, 'full');
+assert.strictEqual(fromWidget.key_color, '#abc');
+assert.strictEqual(fromWidget.duration, 400);
+
+const motion = playerContext.ripleyKeyboardMotion({ x: 10, y: 60, w: 40, h: 10 }, { x: 10, y: 20, w: 80, h: 10 }, 1920, 1080);
+assert.strictEqual(motion.hidden, false);
+assert.strictEqual(motion.opacity, 1);
+assert.ok(motion.transform.includes('translate(384.00px, -432.00px)'));
+assert.ok(motion.transform.includes('scale(2.0000, 1.0000)'));
+assert.strictEqual(playerContext.ripleyKeyboardMotion({ x: 0, y: 0, w: 10, h: 10 }, { hidden: true }, 100, 100).opacity, 0);
+assert.strictEqual(playerContext.ripleyShiftDistance(800, 700, 16), 116);
+assert.strictEqual(playerContext.ripleyShiftDistance(400, 700, 16), 0);
+const suggestion = playerContext.ripleySuggestionTop(900, 80, 820, 8);
+assert.ok(suggestion + 80 <= 820 - 8, 'suggestions stay above the keyboard');
+assert.strictEqual(playerContext.ripleySuggestionTop(100, 40, 800, 8), 104);
+
+const closed = { id: 'name', widget_type: 'textbox', x: 10, y: 64, w: 40, h: 8, props: {} };
+const openBox = playerContext.ripleyOpenBox(closed, { y: 20 });
+assert.strictEqual(openBox.y, 20);
+assert.strictEqual(closed.y, 64);
+assert.strictEqual(playerContext.ripleyOpenBox(closed, { hidden: true }).hidden, true);
+assert.ok(playerContext.ripleyComposeTransform(0, 'translateY(-40px)').startsWith('translateY(-40px) rotate('));
+
+const html = playerContext.buildWidgetHTML({
+  id: 'keys', widget_type: 'keyboard', x: 0, y: 70, w: 100, h: 28, z: 4,
+  props: { label: 'Keyboard', mode: 'full', visibility: 'on_focus', dock: { key_color: '#112233', key_text: '#f8fafc', panel_color: '#0b1220', key_scale: 1.2 } },
+});
+assert.match(html, /translateY\(110%\)/);
+assert.match(html, /opacity:0/);
+assert.match(html, /data-keyboard-visibility="on_focus"/);
+assert.match(html, /background:#112233/);
+assert.match(html, /#0b1220/);
+const always = playerContext.buildWidgetHTML({
+  id: 'keys2', widget_type: 'keyboard', x: 0, y: 70, w: 100, h: 28, z: 4,
+  props: { visibility: 'always' },
+});
+assert.doesNotMatch(always, /translateY\(110%\)/);
+
+assert.match(player, /function bindInteractiveKeyboardRuntime\(root, layout\)/);
+assert.match(player, /__hideOnScreenKeyboard/);
+assert.match(player, /screentra-keyboard/);
+assert.match(player, /ripleyShiftDistance/);
+assert.match(player, /ripleySuggestionTop/);
+assert.strictEqual(playerContext.ripleyReducedMotion(), false);
+playerContext.window.matchMedia = () => ({ matches: true });
+assert.strictEqual(playerContext.ripleyReducedMotion(), true);
+assert.match(player, /prefers-reduced-motion/);
+assert.match(player, /ease-out/);
+assert.match(player, /willChange/);
+
+const editorContext = { Date, Map, window: { matchMedia: () => ({ matches: true }) }, document: {}, console };
+vm.runInNewContext(`${editor}; globalThis.__Editor = Editor;`, editorContext);
+const Editor = editorContext.__Editor;
+const editorDock = Editor.normalizeKeyboardDock({ mode: 'custom', idle_seconds: 12, animate: false, panel: 'centered', key_scale: 1.25, key_color: '#abc' });
+assert.strictEqual(editorDock.mode, 'custom');
+assert.strictEqual(editorDock.idle, 12);
+assert.strictEqual(editorDock.duration, 0);
+assert.strictEqual(editorDock.panel, 'centered');
+assert.strictEqual(editorDock.key_color, '#abc');
+assert.strictEqual(editorDock.key_scale, 1.25);
+const editorDefaults = Editor.normalizeKeyboardDock({});
+assert.strictEqual(editorDefaults.mode, defaults.mode);
+assert.strictEqual(editorDefaults.idle, defaults.idle);
+assert.strictEqual(editorDefaults.duration, defaults.duration);
+assert.strictEqual(editorDefaults.panel, defaults.panel);
+assert.strictEqual(editorDefaults.animate, defaults.animate);
+
+Editor.keyboardPreview = 'closed';
+Editor.layouts = [{ id: 'lobby', widgets: [{ id: 'keys', type: 'keyboard', props: { dock: { mode: 'custom' } } }] }];
+Editor.currentLayoutId = 'lobby';
+const field = { id: 'name', type: 'textbox', x: 10, y: 64, w: 40, h: 8, props: { open_state: { x: 12, y: 18, w: 36, h: 8, hidden: false } } };
+assert.strictEqual(Editor.displayBox(field).y, 64);
+Editor.keyboardPreview = 'open';
+assert.strictEqual(Editor.displayBox(field).y, 18);
+assert.strictEqual(Editor.displayBox(field).x, 12);
+const untouched = { id: 'logo', type: 'image', x: 4, y: 6, w: 20, h: 10, props: {} };
+assert.strictEqual(Editor.displayBox(untouched).y, 6);
+assert.strictEqual(Editor.displayBox(untouched).hidden, false);
+
+const created = { id: 'note', type: 'text', x: 8, y: 50, w: 30, h: 10, props: {} };
+const box = Editor._keyboardEditBox(created);
+box.y = 22;
+box.hidden = false;
+assert.strictEqual(created.y, 50, 'closed geometry stays on the widget');
+assert.strictEqual(created.props.open_state.y, 22);
+Editor.keyboardPreview = 'closed';
+const closedBox = Editor._keyboardEditBox(created);
+closedBox.x = 9;
+assert.strictEqual(created.x, 9);
+assert.strictEqual(created.props.open_state.y, 22);
+
+const hidden = { id: 'banner', type: 'text', x: 1, y: 2, w: 3, h: 4, props: { open_state: { hidden: true } } };
+Editor.keyboardPreview = 'open';
+assert.strictEqual(Editor.displayBox(hidden).hidden, true);
+assert.strictEqual(Editor.displayBox(hidden).y, 2);
+
+assert.strictEqual(Editor._keyboardMotionMs(), 0, 'reduced motion skips the preview animation');
+editorContext.window.matchMedia = () => ({ matches: false });
+Editor.currentLayout.widgets[0].props.dock.animate = false;
+assert.strictEqual(Editor._keyboardMotionMs(), 0);
+Editor.currentLayout.widgets[0].props.dock = { mode: 'custom', duration_ms: 250, animate: true };
+assert.strictEqual(Editor._keyboardMotionMs(), 250);
+
+Editor.selectedWidgetId = null;
+const huge = {
+  id: 'huge', type: 'text', x: -50, y: 400, w: 10000, h: 0,
+  props: { text: 'Hi', open_state: { x: 10, y: 20, w: 5000, h: -4, hidden: false } },
+};
+Editor.keyboardPreview = 'closed';
+const closedHtml = Editor.renderLayoutWidget(huge);
+assert.match(closedHtml, /width:100%/);
+assert.match(closedHtml, /height:1%/);
+assert.match(closedHtml, /left:0%/);
+assert.match(closedHtml, /top:100%/);
+assert.doesNotMatch(closedHtml, /10000/);
+Editor.keyboardPreview = 'open';
+const openHtml = Editor.renderLayoutWidget(huge);
+assert.match(openHtml, /width:100%/);
+assert.match(openHtml, /height:0\.1%/);
+assert.match(openHtml, /left:10%/);
+assert.match(openHtml, /top:20%/);
+assert.doesNotMatch(openHtml, /5000/);
+
+assert.match(editor, /data-keyboard-preview="closed"/);
+assert.match(editor, /data-keyboard-preview="open"/);
+assert.match(editor, /Keyboard closed/);
+assert.match(editor, /Keyboard open/);
+assert.match(editor, /open_state/);
+assert.match(editor, /prefers-reduced-motion/);
+assert.match(editor, /ease-out/);

@@ -14,5 +14,9 @@ assert.doesNotMatch(source, /displaySel\.innerHTML\s*=.*\$\{/);
 assert.match(source, /color:\$\{this\.esc\(p\.color/);
 assert.match(source, /const width = Math\.max\(0\.1, Math\.min\(100, Number\(w\.w\)/);
 assert.match(source, /const height = Math\.max\(0\.1, Math\.min\(100, Number\(w\.h\)/);
+// Keyboard-open overrides are a second geometry. They get the same 0.1–100 clamp
+// before they are written into the canvas style.
+assert.match(source, /const openWidth = Math\.max\(0\.1, Math\.min\(100, Number\(w\.props\?\.open_state\?\.w \?\? w\.w\)/);
+assert.match(source, /const openHeight = Math\.max\(0\.1, Math\.min\(100, Number\(w\.props\?\.open_state\?\.h \?\? w\.h\)/);
 
 console.log('editor stored-data rendering security checks passed');
