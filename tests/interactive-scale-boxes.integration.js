@@ -92,6 +92,16 @@ function pieces(root, widget) {
     control: pick('.ix-input, .ix-select, .ix-check-input, .ix-button, .ix-key')
   };
 }
+function sheetsReady(root) {
+  var links = Array.from(root.querySelectorAll('link[rel="stylesheet"]'));
+  return Promise.all(links.map(function (link) {
+    if (link.sheet) return Promise.resolve();
+    return new Promise(function (resolve) {
+      link.addEventListener('load', resolve, { once: true });
+      link.addEventListener('error', function () { resolve(); }, { once: true });
+    });
+  }));
+}
 function measure(vp) {
   return new Promise(function (resolve) {
     layout.canvas_orientation = vp.id === 'portrait' ? 'portrait' : 'landscape';
@@ -103,6 +113,7 @@ function measure(vp) {
       return buildWidgetHTML(Object.assign({}, w, { _interactiveLayout: layout }));
     }).join('');
     RipleyInteractive.mount(stage, layout, vp, vp);
+    sheetsReady(editorRoot).then(function () { return sheetsReady(playerRoot); }).then(function () {
     requestAnimationFrame(function () {
       Editor._applyInteractivePreviewScale();
       RipleyInteractive.fitAll(stage);
@@ -112,8 +123,11 @@ function measure(vp) {
         var rows = widgets.map(function (w) {
           return { id: w.id, editor: pieces(editorRoot, w), player: pieces(playerRoot, w) };
         });
-        resolve({ id: vp.id, width: vp.width, height: vp.height, editorBox: { w: canvas.clientWidth, h: canvas.clientHeight }, playerBox: { w: stage.clientWidth, h: stage.clientHeight }, editorUnit: editorUnit, playerUnit: playerUnit, rows: rows });
+        var sample = editorRoot.querySelector('.interactive-widget');
+        var positioned = sample ? getComputedStyle(sample).position : '';
+        resolve({ id: vp.id, width: vp.width, height: vp.height, editorPosition: positioned, editorBox: { w: canvas.clientWidth, h: canvas.clientHeight }, playerBox: { w: stage.clientWidth, h: stage.clientHeight }, editorUnit: editorUnit, playerUnit: playerUnit, rows: rows });
       });
+    });
     });
   });
 }
@@ -225,6 +239,7 @@ function inside(inner, outer, slack) {
   if (report.error) throw new Error(report.error);
   const slack = 2;
   for (const vp of report) {
+    assert.strictEqual(vp.editorPosition, 'absolute', vp.id + ' editor widgets were measured before their stylesheet applied');
     assert.strictEqual(vp.editorUnit, vp.playerUnit, vp.id + ' scale unit ' + vp.editorUnit + ' vs ' + vp.playerUnit);
     assert.ok(vp.editorUnit.endsWith('px') && parseFloat(vp.editorUnit) > 0, vp.id + ' missing --u');
     for (const row of vp.rows) {
