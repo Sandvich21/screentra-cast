@@ -2559,34 +2559,52 @@ async function init() {
   // Prefer fetching THIS client's displays (DP-2/DP-4 etc. on the player box
   // rather than the server's own outputs). Fall back to /api/displays when
   // we don't know the client_id, or when the client-scoped endpoint fails.
+  // Wake/startup race fix: the target display may be missing from the list
+  // for a short while (e.g. right after a display wakes from sleep the server
+  // still has it marked disconnected until the next client heartbeat), or the
+  // list request may fail transiently. Keep polling every few seconds until
+  // the display shows up instead of giving up; the normal initialisation and
+  // renderLoop below then run exactly once (no timers are started in here).
   var displays = null;
-  if (clientId) {
-    try {
-      var r = await playerFetch('/api/clients/' + encodeURIComponent(clientId) + '/displays');
-      if (r.ok) displays = await readPlayerJsonBounded(r);
-    } catch (_e) { /* fall through */ }
-  }
-  if (!displays) {
-    displays = await playerFetch('/api/displays').then(function(r){return readPlayerJsonBounded(r);});
-  }
-  var activeDisplays = displays.filter(function(d){
-    var status = String(d.status || 'connected').toLowerCase();
-    var statusOk = (status === 'connected' || status === 'online' || status === 'active');
-    return statusOk && (d.enabled===undefined || d.enabled);
-  });
+  var activeDisplays = [];
+  var myDisplay = null;
+  var displayWaitAttempts = 0;
+  while (!myDisplay) {
+    displays = null;
+    if (clientId) {
+      try {
+        var r = await playerFetch('/api/clients/' + encodeURIComponent(clientId) + '/displays', {cache:'no-store'});
+        if (r.ok) displays = await readPlayerJsonBounded(r);
+      } catch (_e) { /* fall through */ }
+    }
+    if (!Array.isArray(displays)) {
+      try {
+        displays = await playerFetch('/api/displays', {cache:'no-store'}).then(function(r){return readPlayerJsonBounded(r);});
+      } catch (_e2) { displays = null; }
+    }
+    activeDisplays = (Array.isArray(displays) ? displays : []).filter(function(d){
+      var status = String(d.status || 'connected').toLowerCase();
+      var statusOk = (status === 'connected' || status === 'online' || status === 'active');
+      return statusOk && (d.enabled===undefined || d.enabled);
+    });
 
-  var myDisplay;
-  if (targetDisplay) {
-    myDisplay = activeDisplays.find(function(d){return d.connector === targetDisplay;});
-  } else {
-    myDisplay = activeDisplays[0];
-  }
+    if (targetDisplay) {
+      myDisplay = activeDisplays.find(function(d){return d.connector === targetDisplay;});
+    } else {
+      myDisplay = activeDisplays[0];
+    }
+    if (myDisplay) break;
 
-  if (!myDisplay) {
-    lg('ERROR: No valid display found for target: ' + targetDisplay);
-    document.getElementById('player').innerHTML = '<div style="color:white;padding:20px;font-size:32px;">No valid display found for: ' + (targetDisplay || 'none') + '</div>';
-    return;
+    displayWaitAttempts++;
+    if (displayWaitAttempts === 1 || displayWaitAttempts % 15 === 0) {
+      lg('Display not ready for target: ' + targetDisplay + ' (attempt ' + displayWaitAttempts + '); retrying every 4s');
+    }
+    if (displayWaitAttempts === 1) {
+      document.getElementById('player').innerHTML = '<div style="color:white;padding:20px;font-size:32px;">Waiting for display: ' + (targetDisplay || 'none') + '</div>';
+    }
+    await new Promise(function(resolve){ setTimeout(resolve, 4000); });
   }
+  if (displayWaitAttempts > 0) lg('Display ' + (targetDisplay || myDisplay.connector) + ' became ready after ' + displayWaitAttempts + ' retries');
 
   if (myDisplay.display_index != null && myDisplay.display_index !== '' && Number.isInteger(Number(myDisplay.display_index))) playerDisplayIndex = Number(myDisplay.display_index);
 

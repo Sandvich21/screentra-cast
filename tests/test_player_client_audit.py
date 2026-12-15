@@ -571,11 +571,13 @@ class PlayerClientAuditTests(unittest.TestCase):
             with mock.patch.object(actor, '_preview_wayland_env', return_value={'SWAYSOCK': '/run/board/sway.sock'}), \
                     mock.patch.object(actor.shutil, 'which', return_value='/usr/bin/swaymsg'), \
                     mock.patch.object(actor, 'display_renderer_active', return_value=True), \
-                    mock.patch.object(actor, '_run_list', side_effect=[(0, '', ''), (0, 'ok', '')]), \
+                    mock.patch.object(actor, '_run_list', side_effect=[(0, '', ''), (0, 'ok', ''), (1, '0', '')]), \
                     mock.patch.object(actor, 'restart_display_renderer', return_value=(True, 'restarted')) as restart:
                 ok, message, details = actor.apply_display_power(cache, 0, 'on')
         self.assertTrue(ok)
         self.assertTrue(details['renderer_restarted'])
+        self.assertIn('wake_output_enabled', details)
+        self.assertIn('wake_heartbeat_sent', details)
         restart.assert_called_once_with(0)
 
     def test_display_power_off_keeps_compositor_and_suspends_renderer(self):

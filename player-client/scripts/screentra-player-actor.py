@@ -1283,6 +1283,63 @@ def start_display_renderer(display_index: int) -> tuple[bool, str]:
     return True, _bound_hardware_message('; '.join(messages))
 
 
+def _drm_output_enabled(connector: str) -> bool | None:
+    """Return the kernel's DRM enabled state for a connector, or None when unknown."""
+    if not re.fullmatch(r'[A-Za-z0-9-]{1,32}', connector or ''):
+        return None
+    try:
+        for node in sorted(Path('/sys/class/drm').glob(f'card*-{connector}/enabled')):
+            return node.read_text(errors='replace').strip().lower() == 'enabled'
+    except OSError:
+        pass
+    return None
+
+
+def wait_for_output_enabled(connector: str, timeout: float = 5.0, interval: float = 0.25) -> bool | None:
+    """Wake-race fix: poll DRM until the re-enabled output reports 'enabled' (bounded)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        state = _drm_output_enabled(connector)
+        if state is None or state or time.monotonic() >= deadline:
+            return state
+        time.sleep(interval)
+
+
+def send_immediate_heartbeat(timeout: int = 25) -> tuple[bool, str]:
+    """Wake-race fix: push one heartbeat to the server now so it sees the output as enabled again.
+
+    The server marks a DRM-disabled (sleeping) display as disconnected until the next heartbeat; the heartbeat
+    service only reports every ~30s, so a kiosk restarted right after wake could load the player page before the
+    server knew the display was back. This re-runs the running heartbeat service's own command line with --once
+    (same server/client-id/name/version), so no identity or settings are duplicated here.
+    """
+    try:
+        rc, out, err = _run_list(['systemctl', 'show', 'screentra-client-heartbeat.service', '-p', 'MainPID', '--value'], timeout=5)
+        pid = int((out or '0').strip() or 0)
+        if rc != 0 or pid <= 1:
+            return False, 'heartbeat service is not running'
+        with open(f'/proc/{pid}/cmdline', 'rb') as stream:
+            raw = stream.read(16384)
+        argv = [a.decode('utf-8', errors='replace') for a in raw.split(b'\0') if a]
+        if not any(os.path.basename(a) == 'screentra-client-heartbeat.py' for a in argv):
+            return False, 'unexpected heartbeat service command line'
+        if '--once' not in argv:
+            argv.append('--once')
+        result = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=timeout)
+        return result.returncode == 0, f'immediate heartbeat rc={result.returncode}'
+    except Exception as e:
+        return False, _bound_hardware_message(f'immediate heartbeat skipped: {e}')
+
+
+def prepare_display_wake(connector: str, details: dict) -> None:
+    """Before restarting the renderer after a wake: wait for DRM enabled, then refresh the server's view."""
+    enabled = wait_for_output_enabled(connector)
+    hb_ok, hb_message = send_immediate_heartbeat()
+    details['wake_output_enabled'] = enabled
+    details['wake_heartbeat_sent'] = hb_ok
+    details['wake_heartbeat_message'] = hb_message
+
+
 def restart_display_renderer(display_index: int) -> tuple[bool, str]:
     """Refresh one display's rendering after an in-place power transition."""
     if display_index == 0:
@@ -1402,6 +1459,7 @@ def apply_display_power(cache_dir: Path, display_index: int | None, state: str) 
         }
         if rc != 0:
             return False, message, details
+        prepare_display_wake(connector, details)
         if display_index == 0:
             renderer_ok, renderer_message = restart_display_renderer(display_index)
             renderer_action = 'restarted'
@@ -1438,6 +1496,7 @@ def apply_display_power(cache_dir: Path, display_index: int | None, state: str) 
                 f'{message}; renderer suspend failed: {renderer_message}'
             ), details
         return True, _bound_hardware_message(f'{message}; renderer suspended'), details
+    prepare_display_wake(connector, details)
     renderer_ok, renderer_message, renderer_action = refresh_or_start_display_renderer(display_index)
     details[f'renderer_{renderer_action}'] = renderer_ok
     details[f'renderer_{renderer_action}_message'] = renderer_message
