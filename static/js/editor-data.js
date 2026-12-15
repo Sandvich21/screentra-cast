@@ -131,6 +131,16 @@
       layoutId: layout.id, destinations: dests, multi: !!b.multi || dests.length > 1, table_id: b.table_id || null, esign: JSON.parse(JSON.stringify(eb)),
       google: JSON.parse(JSON.stringify(g)), thank_you_message: b.thank_you_message || 'Thank you!', thank_you_seconds: b.thank_you_seconds || 4,
       idle_seconds: b.idle_seconds == null ? 60 : b.idle_seconds, consent_text: b.consent_text || '', dirty: false,
+      row_update: {
+        mode: (b.row_update && b.row_update.mode) === 'update' ? 'update' : 'insert',
+        match_key: (b.row_update && b.row_update.match_key) || '',
+        match_widget_id: (b.row_update && b.row_update.match_widget_id) || '',
+        on_occupied: (b.row_update && b.row_update.on_occupied) === 'overwrite' ? 'overwrite' : 'refuse',
+        guard_key: (b.row_update && b.row_update.guard_key) || '',
+        clear_keys: (b.row_update && b.row_update.clear_keys) || [],
+        log_table_id: (b.row_update && b.row_update.log_table_id) || '',
+        stamp_key: (b.row_update && b.row_update.stamp_key) || '',
+      },
     };
   }
 
@@ -156,6 +166,12 @@
     if (!document.body.contains(root) || this.currentLayout !== layout) return;
     let D = this._ixDraft && this._ixDraft.layoutId === layout.id && !force ? this._ixDraft : null;
     if (!D) D = this._ixDraft = draftFrom(info, layout);
+    if (D.row_update && D.row_update.mode === 'update' && D.table_id && !(D._fields && D._fields.tableId === D.table_id)) {
+      try {
+        const detail = await api('GET', `/api/data/tables/${encodeURIComponent(D.table_id)}`);
+        D._fields = { tableId: D.table_id, fields: (detail.fields || []).filter((f) => f && f.hidden_in_version == null) };
+      } catch (_) { D._fields = { tableId: D.table_id, fields: [] }; }
+    }
     this.ixPaintDestMenu(root, layout, info, tables, forms, D);
   };
 
@@ -213,13 +229,37 @@
     const dataPanel = () => {
       const t = info.data && info.data.table;
       const mapped = formWidgets.filter((w) => mapOf(w, 'data')).length;
+      const ru = D.row_update || { mode: 'insert' };
+      const updating = ru.mode === 'update';
+      const shownTables = updating ? tables.filter((x) => x.kind === 'directory' || x.id === D.table_id) : tables;
+      const logs = tables.filter((x) => x.kind !== 'directory');
+      const fields = (D._fields && D._fields.tableId === D.table_id && D._fields.fields) || [];
+      const col = (selected, blank) => `<option value="">${blank}</option>` + fields.map((f) => `<option value="${esc(f.key)}" ${selected === f.key ? 'selected' : ''}>${esc(f.label || f.key)}</option>`).join('');
+      const widgetOpts = `<option value="">Choose a widget</option>` + formWidgets.map((w) => `<option value="${esc(w.id)}" ${ru.match_widget_id === w.id ? 'selected' : ''}>${esc(widgetName(w))}</option>`).join('');
+      const clears = new Set(ru.clear_keys || []);
       return sectionBox('data', 'Data collection', `
-        <div class="prop-group"><label>Save submissions to</label>
-          <select id="ix-table" style="${inputStyle}">
-            <option value="">— Don't save to a table —</option>
-            ${tables.map((x) => `<option value="${esc(x.id)}" ${D.table_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}
+        <div class="prop-group"><label>When the form is submitted</label>
+          <select id="ix-submit-mode" style="${inputStyle}">
+            <option value="insert" ${updating ? '' : 'selected'}>Add a new row</option>
+            <option value="update" ${updating ? 'selected' : ''}>Update the matching row</option>
           </select>
-          ${formWidgets.length ? `<button type="button" class="btn btn-secondary btn-sm" id="ix-from-layout" style="width:100%;margin-top:6px;">＋ Create a table from this form</button>` : ''}
+          <small class="tpl-field-help" style="display:block;color:#888;">Update finds one directory row, for example the laptop number, and writes the mapped fields onto it.</small>
+        </div>
+        <div class="prop-group"><label>${updating ? 'Directory table to update' : 'Save submissions to'}</label>
+          <select id="ix-table" style="${inputStyle}">
+            <option value="">${updating ? '— Choose a directory table —' : "— Don't save to a table —"}</option>
+            ${(shownTables.length ? shownTables : tables).map((x) => `<option value="${esc(x.id)}" ${D.table_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}
+          </select>
+          ${!updating && formWidgets.length ? `<button type="button" class="btn btn-secondary btn-sm" id="ix-from-layout" style="width:100%;margin-top:6px;">＋ Create a table from this form</button>` : ''}
+        </div>
+        <div id="ix-update-box" ${updating ? '' : 'hidden'}>
+          <div class="prop-group"><label>Match column</label><select id="ix-match-key" style="${inputStyle}">${col(ru.match_key, 'Choose a column')}</select></div>
+          <div class="prop-group"><label>Match this widget</label><select id="ix-match-widget" style="${inputStyle}">${widgetOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">The kiosk looks up the row whose match column equals this widget, usually the laptop drop-down.</small></div>
+          <div class="prop-group"><label>If the field already has a value</label><select id="ix-occupied" style="${inputStyle}"><option value="refuse" ${ru.on_occupied === 'overwrite' ? '' : 'selected'}>Refuse and say it is already checked out</option><option value="overwrite" ${ru.on_occupied === 'overwrite' ? 'selected' : ''}>Overwrite it</option></select></div>
+          <div class="prop-group" id="ix-guard-wrap" ${ru.on_occupied === 'overwrite' ? 'hidden' : ''}><label>Field to check</label><select id="ix-guard-key" style="${inputStyle}">${col(ru.guard_key, 'Choose a column')}</select><small class="tpl-field-help" style="display:block;color:#888;">Refuse when this column is already filled. A checkout uses Checked-OUT Name.</small></div>
+          <div class="prop-group"><label>Clear these fields</label>${fields.length ? fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0;"><input type="checkbox" data-clear-key="${esc(f.key)}" ${clears.has(f.key) ? 'checked' : ''}> ${esc(f.label || f.key)}</label>`).join('') : '<small class="tpl-field-help">Choose the directory table to pick columns. A check-in clears Checked-OUT Name.</small>'}</div>
+          <div class="prop-group"><label>Write the time to</label><select id="ix-stamp-key" style="${inputStyle}">${col(ru.stamp_key, "Don't write a time")}</select></div>
+          <div class="prop-group"><label>Also log a new row to</label><select id="ix-log-table" style="${inputStyle}"><option value="">Don't keep a separate log</option>${logs.map((x) => `<option value="${esc(x.id)}" ${ru.log_table_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional submissions table. Each checkout or check-in also appends one history row.</small></div>
         </div>
         ${t && t.id === D.table_id ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 6px;">${mapped} of ${formWidgets.length} form widget${formWidgets.length === 1 ? '' : 's'} saved to a field. Table version v${esc(t.schema_version)}. Select a widget to choose its field.</small>` : ''}
         ${(info.data && info.data.errors || []).map((m) => `<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ ${esc(m)}</div>`).join('')}
@@ -315,7 +355,37 @@
       on('#ix-idle', () => { D.idle_seconds = Number(val('#ix-idle')) || 0; markDirty(); }, 'oninput');
       on('#ix-consent', () => { D.consent_text = val('#ix-consent'); markDirty(); }, 'oninput');
       // data
-      on('#ix-table', () => { D.table_id = val('#ix-table') || null; markDirty(); });
+      on('#ix-table', async () => {
+        D.table_id = val('#ix-table') || null;
+        D._fields = null;
+        markDirty();
+        if (D.row_update && D.row_update.mode === 'update' && D.table_id) {
+          try {
+            const detail = await api('GET', `/api/data/tables/${encodeURIComponent(D.table_id)}`);
+            D._fields = { tableId: D.table_id, fields: (detail.fields || []).filter((f) => f && f.hidden_in_version == null) };
+          } catch (_) { D._fields = { tableId: D.table_id, fields: [] }; }
+        }
+        repaint();
+      });
+      on('#ix-submit-mode', () => {
+        D.row_update = D.row_update || {};
+        D.row_update.mode = val('#ix-submit-mode') === 'update' ? 'update' : 'insert';
+        markDirty();
+        repaint();
+      });
+      const ru = D.row_update || {};
+      on('#ix-match-key', () => { ru.match_key = val('#ix-match-key'); markDirty(); });
+      on('#ix-match-widget', () => { ru.match_widget_id = val('#ix-match-widget'); markDirty(); });
+      on('#ix-occupied', () => { ru.on_occupied = val('#ix-occupied') === 'overwrite' ? 'overwrite' : 'refuse'; markDirty(); repaint(); });
+      on('#ix-guard-key', () => { ru.guard_key = val('#ix-guard-key'); markDirty(); });
+      on('#ix-stamp-key', () => { ru.stamp_key = val('#ix-stamp-key'); markDirty(); });
+      on('#ix-log-table', () => { ru.log_table_id = val('#ix-log-table'); markDirty(); });
+      body.querySelectorAll('[data-clear-key]').forEach((box) => {
+        box.onchange = () => {
+          ru.clear_keys = Array.from(body.querySelectorAll('[data-clear-key]:checked')).map((el) => el.getAttribute('data-clear-key'));
+          markDirty();
+        };
+      });
       const fromBtn = body.querySelector('#ix-from-layout');
       if (fromBtn) fromBtn.onclick = async () => {
         const name = window.prompt('Name for the new table', `${layout.name} data`);
@@ -435,6 +505,16 @@
       thank_you_seconds: Number(D.thank_you_seconds) || 4,
       idle_seconds: Number(D.idle_seconds) || 0,
       consent_text: (D.consent_text || '').trim() || null,
+      row_update: D.row_update && D.row_update.mode === 'update' ? {
+        mode: 'update',
+        match_key: D.row_update.match_key || '',
+        match_widget_id: D.row_update.match_widget_id || '',
+        on_occupied: D.row_update.on_occupied === 'overwrite' ? 'overwrite' : 'refuse',
+        guard_key: D.row_update.guard_key || '',
+        clear_keys: D.row_update.clear_keys || [],
+        log_table_id: D.row_update.log_table_id || null,
+        stamp_key: D.row_update.stamp_key || '',
+      } : { mode: 'insert' },
     };
   }
   IX.bindingPayload = bindingPayload;

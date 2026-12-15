@@ -9,6 +9,9 @@ use super::{
     unique_hash, unique_key, valid_key, DVal, FieldInput, FieldSpec, OpError, TableRow, TxError, RECORD_COLUMNS,
 };
 use crate::api::ClientRepository;
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
+use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -1255,4 +1258,315 @@ pub async fn close_checkin_entry(
         return Ok(true);
     }
     Ok(false)
+}
+
+#[derive(Clone, Debug)]
+pub struct DropdownOptions {
+    pub table_id: String,
+    pub value_key: String,
+    pub label_key: String,
+    pub sort: String,
+    pub dedupe: bool,
+    pub hide_filled: bool,
+    pub filled_key: String,
+}
+
+pub fn dropdown_options_from_widget(widget: &Value) -> Option<DropdownOptions> {
+    let props = widget.get("props")?;
+    if props.get("options_from").and_then(Value::as_str) != Some("table") {
+        return None;
+    }
+    let table_id = props.get("options_table_id").and_then(Value::as_str).unwrap_or("").trim();
+    let value_key = props.get("options_value_key").and_then(Value::as_str).unwrap_or("").trim();
+    if table_id.is_empty() || !valid_key(value_key) {
+        return None;
+    }
+    if table_id.len() > 64 || !table_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return None;
+    }
+    let label_key = props.get("options_label_key").and_then(Value::as_str).unwrap_or("").trim();
+    let label_key = if valid_key(label_key) { label_key.to_string() } else { String::new() };
+    let sort = match props.get("options_sort").and_then(Value::as_str) {
+        Some("value") => "value",
+        Some("label") => "label",
+        _ => "natural",
+    };
+    let filled_key = props.get("options_filled_key").and_then(Value::as_str).unwrap_or("").trim();
+    let hide_filled = props.get("options_hide_filled").and_then(Value::as_bool).unwrap_or(false) && valid_key(filled_key);
+    Some(DropdownOptions {
+        table_id: table_id.to_string(),
+        value_key: value_key.to_string(),
+        label_key,
+        sort: sort.to_string(),
+        dedupe: props.get("options_dedupe").and_then(Value::as_bool).unwrap_or(true),
+        hide_filled,
+        filled_key: if hide_filled { filled_key.to_string() } else { String::new() },
+    })
+}
+
+fn doc_text(doc: &Value, key: &str) -> String {
+    doc.get(key).and_then(plain).unwrap_or_default()
+}
+
+fn natural_rank(value: &str) -> String {
+    let mut out = String::new();
+    let chars: Vec<char> = value.to_lowercase().chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_ascii_digit() {
+            let start = i;
+            while i < chars.len() && chars[i].is_ascii_digit() {
+                i += 1;
+            }
+            let digits: String = chars[start..i].iter().collect();
+            out.push_str(&format!("{:0>12}", digits));
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Value/label pairs for a published dropdown. Other columns stay on the server.
+pub async fn dropdown_options(repo: &ClientRepository, spec: &DropdownOptions) -> Result<Vec<Value>, String> {
+    if spec.table_id.is_empty() || spec.value_key.is_empty() {
+        return Ok(Vec::new());
+    }
+    let Some(table) = load_table(repo, &spec.table_id).await? else { return Ok(Vec::new()) };
+    if table.archived_at.is_some() {
+        return Ok(Vec::new());
+    }
+    let fields = load_fields(repo, &table.id).await?;
+    let visible = |key: &str| fields.iter().any(|f| f.visible() && f.key == key);
+    if !visible(&spec.value_key) {
+        return Ok(Vec::new());
+    }
+    let label_key = if !spec.label_key.is_empty() && visible(&spec.label_key) { spec.label_key.as_str() } else { "" };
+    let sql = "SELECT values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL \
+        AND trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?2), '')) <> '' \
+        AND (?3 = '0' OR trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?4), '')) = '') \
+        LIMIT 2000";
+    let rows = q(repo, sql, &[
+        DVal::t(&spec.table_id),
+        DVal::t(&spec.value_key),
+        DVal::t(if spec.hide_filled { "1" } else { "0" }),
+        DVal::t(if spec.filled_key.is_empty() { spec.value_key.as_str() } else { spec.filled_key.as_str() }),
+    ]).await?;
+    let mut options: Vec<(String, String)> = Vec::new();
+    for row in rows {
+        let doc: Value = row[0].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
+        let value = doc_text(&doc, &spec.value_key);
+        if value.is_empty() {
+            continue;
+        }
+        let label = if label_key.is_empty() { value.clone() } else {
+            let label = doc_text(&doc, label_key);
+            if label.is_empty() { value.clone() } else { label }
+        };
+        options.push((value, label));
+    }
+    options.sort_by(|a, b| {
+        let (left, right) = match spec.sort.as_str() {
+            "label" => (natural_rank(&a.1), natural_rank(&b.1)),
+            "value" => (a.0.to_lowercase(), b.0.to_lowercase()),
+            _ => (natural_rank(&a.0), natural_rank(&b.0)),
+        };
+        left.cmp(&right).then_with(|| a.0.to_lowercase().cmp(&b.0.to_lowercase()))
+    });
+    if spec.dedupe {
+        let mut seen = HashSet::new();
+        options.retain(|(value, _)| seen.insert(value.to_lowercase()));
+    }
+    options.truncate(500);
+    Ok(options.into_iter().map(|(value, label)| json!({"value": value, "label": label})).collect())
+}
+
+fn cell_text(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.trim().to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(true) => "Yes".into(),
+        Value::Bool(false) => "No".into(),
+        Value::Object(map) => map.get("name").map(cell_text).unwrap_or_default(),
+        _ => String::new(),
+    }
+}
+
+/// Lock the matching directory row and write the patch in one statement.
+/// A second kiosk waits on the row, then sees the value the first one stored.
+pub async fn apply_kiosk_update(
+    repo: &ClientRepository,
+    payload: &super::SubmitPayload,
+    verified: bool,
+    client_address: Option<&str>,
+    revision: i64,
+    capture: &Value,
+    table: &TableRow,
+    fields: &[super::FieldSpec],
+) -> Result<super::SubmitOutcome, axum::response::Response> {
+    use super::{FieldError, SubmitOutcome};
+    let bad = |code: StatusCode, msg: String| (code, Json(json!({"error": msg}))).into_response();
+    let Some(update) = capture.get("row_update").and_then(|v| serde_json::from_value::<super::RowUpdate>(v.clone()).ok()) else {
+        return Err(bad(StatusCode::CONFLICT, "This layout does not update a row".into()));
+    };
+    if !is_directory(table) || table.archived_at.is_some() {
+        return Err(bad(StatusCode::CONFLICT, "The directory table for this layout is not available".into()));
+    }
+    let widget_keys = capture.get("widget_keys").and_then(Value::as_object);
+    let from_widget = payload.widget_values.get(&update.match_widget_id).map(cell_text).filter(|s| !s.is_empty());
+    let from_key = widget_keys
+        .and_then(|keys| keys.get(&update.match_widget_id))
+        .and_then(Value::as_str)
+        .and_then(|key| payload.values.get(key))
+        .map(cell_text)
+        .filter(|s| !s.is_empty());
+    let from_column = payload.values.get(&update.match_key).map(cell_text).filter(|s| !s.is_empty());
+    let match_value = from_widget.or(from_key).or(from_column).unwrap_or_default();
+    if match_value.is_empty() || match_value.chars().count() > 200 {
+        return Err(bad(StatusCode::UNPROCESSABLE_ENTITY, "Choose a value before submitting".into()));
+    }
+    let mut patch = Map::new();
+    let mut errors = Vec::new();
+    for field in fields.iter().filter(|f| f.visible()) {
+        let Some(raw) = payload.values.get(&field.key) else { continue };
+        if update.clear_keys.iter().any(|k| k == &field.key) {
+            continue;
+        }
+        match super::validate_value(field, raw) {
+            Ok(Value::Null) => {}
+            Ok(value) => { patch.insert(field.key.clone(), value); }
+            Err(message) => errors.push(FieldError { key: field.key.clone(), label: field.label.clone(), message }),
+        }
+    }
+    if !errors.is_empty() {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": "Please check the highlighted fields", "errors": errors}))).into_response());
+    }
+    for key in &update.clear_keys {
+        if fields.iter().any(|f| f.visible() && &f.key == key) {
+            patch.insert(key.clone(), json!(""));
+        }
+    }
+    if !update.stamp_key.is_empty() {
+        if let Some(field) = fields.iter().find(|f| f.visible() && f.key == update.stamp_key) {
+            let stamp = payload.collected_at.clone().unwrap_or_else(now);
+            match super::validate_value(field, &json!(stamp)) {
+                Ok(Value::Null) => {}
+                Ok(value) => { patch.insert(field.key.clone(), value); }
+                Err(_) if field.field_type == "text" || field.field_type == "long_text" => {
+                    patch.insert(field.key.clone(), json!(stamp));
+                }
+                Err(message) => {
+                    return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": "Please check the highlighted fields", "errors": [FieldError { key: field.key.clone(), label: field.label.clone(), message }] }))).into_response());
+                }
+            }
+        }
+    }
+    let log_table = update.log_table_id.clone().unwrap_or_default();
+    let (log_version, log_values) = if log_table.is_empty() {
+        (0, Map::new())
+    } else {
+        match load_table(repo, &log_table).await {
+            Ok(Some(log)) if log.archived_at.is_none() && !is_directory(&log) => {
+                let log_fields = load_fields(repo, &log.id).await.unwrap_or_default();
+                let mut kept = Map::new();
+                for (key, value) in &patch {
+                    if log_fields.iter().any(|f| f.visible() && &f.key == key) {
+                        kept.insert(key.clone(), value.clone());
+                    }
+                }
+                if kept.is_empty() {
+                    kept.insert(update.match_key.clone(), json!(match_value));
+                }
+                (log.schema_version, kept)
+            }
+            _ => (0, Map::new()),
+        }
+    };
+    let log_table = if log_values.is_empty() && log_version == 0 { String::new() } else { log_table };
+    let detail = json!({
+        "submission_id": payload.id,
+        "match_key": update.match_key,
+        "match_value": match_value,
+        "fields": patch.keys().collect::<Vec<_>>(),
+        "client_id": payload.client_id,
+        "layout_id": payload.layout_id,
+    });
+    let sql = "WITH prior AS ( \
+            SELECT 1 AS hit FROM data_audit \
+            WHERE action = 'record.kiosk_update' AND table_id = ?1 \
+              AND (CASE WHEN left(ltrim(detail_json), 1) = '{' THEN detail_json::jsonb ELSE '{}'::jsonb END ->> 'submission_id') = ?2 \
+            LIMIT 1 \
+        ), locked AS ( \
+            SELECT id, (CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END) AS doc \
+            FROM data_records \
+            WHERE table_id = ?1 AND deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM prior) \
+              AND lower(trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?3), ''))) = lower(?4) \
+            ORDER BY received_at DESC, id DESC \
+            LIMIT 1 \
+            FOR UPDATE \
+        ), decided AS ( \
+            SELECT id, doc, CASE WHEN ?5 = '1' OR ?6 = '' OR trim(coalesce(doc ->> ?6, '')) = '' THEN 'update' ELSE 'occupied' END AS action \
+            FROM locked \
+        ), updated AS ( \
+            UPDATE data_records r \
+            SET values_json = (d.doc || ((?7)::text)::jsonb)::text, received_at = ?8 \
+            FROM decided d \
+            WHERE r.id = d.id AND d.action = 'update' \
+            RETURNING r.id \
+        ), logged AS ( \
+            INSERT INTO data_records (id, table_id, schema_version, layout_id, layout_revision, values_json, extras_json, client_id, client_address, session_id, consent_version, collected_at, received_at, source, verified, legacy_ids, deleted_at) \
+            SELECT ?9, ?10, ?11, ?12, ?13, ?14, NULL, ?15, ?16, NULL, NULL, ?17, ?8, 'player', ?18, NULL, NULL \
+            WHERE ?10 <> '' AND EXISTS (SELECT 1 FROM updated) \
+            RETURNING id \
+        ), audited AS ( \
+            INSERT INTO data_audit (id, at, actor, action, table_id, target, detail_json) \
+            SELECT ?19, ?8, ?20, 'record.kiosk_update', ?1, u.id, ?21 \
+            FROM updated u \
+            RETURNING id \
+        ) \
+        SELECT CASE \
+            WHEN EXISTS (SELECT 1 FROM prior) THEN 'duplicate' \
+            WHEN NOT EXISTS (SELECT 1 FROM locked) THEN 'missing' \
+            WHEN EXISTS (SELECT 1 FROM updated) THEN 'updated' \
+            ELSE 'occupied' END, \
+            coalesce((SELECT id FROM updated), ''), \
+            coalesce((SELECT id FROM logged), '')";
+    let rows = match q(repo, sql, &[
+        DVal::t(&table.id),
+        DVal::t(&payload.id),
+        DVal::t(&update.match_key),
+        DVal::t(&match_value),
+        DVal::t(if update.on_occupied == "overwrite" { "1" } else { "0" }),
+        DVal::t(&update.guard_key),
+        DVal::t(Value::Object(patch).to_string()),
+        DVal::t(now()),
+        DVal::t(Uuid::new_v4().to_string()),
+        DVal::t(&log_table),
+        DVal::i(log_version),
+        DVal::t(&payload.layout_id),
+        DVal::i(revision),
+        DVal::t(Value::Object(log_values).to_string()),
+        DVal::t(&payload.client_id),
+        DVal::ot(client_address),
+        DVal::t(payload.collected_at.clone().unwrap_or_else(now)),
+        DVal::i(verified as i64),
+        DVal::t(Uuid::new_v4().to_string()),
+        DVal::t(&payload.client_id),
+        DVal::t(detail.to_string()),
+    ]).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            log::error!("kiosk row update: {error}");
+            return Err(bad(StatusCode::INTERNAL_SERVER_ERROR, "Could not update the row".into()));
+        }
+    };
+    let status = rows.first().map(|row| row[0].s()).unwrap_or_else(|| "missing".into());
+    let record_id = rows.first().map(|row| row[1].s()).unwrap_or_default();
+    match status.as_str() {
+        "updated" => Ok(SubmitOutcome::Saved(json!({"status": "saved", "id": payload.id, "table_id": table.id, "record_id": record_id, "schema_version": table.schema_version, "layout_revision": revision}))),
+        "duplicate" => Ok(SubmitOutcome::Duplicate(json!({"status": "duplicate", "id": payload.id, "table_id": table.id}))),
+        "occupied" => Err(bad(StatusCode::CONFLICT, format!("{match_value} is already checked out"))),
+        _ => Err(bad(StatusCode::CONFLICT, format!("No row matches {match_value}"))),
+    }
 }

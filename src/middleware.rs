@@ -43,6 +43,9 @@ pub const OPEN_ROUTES: &[&str] = &[
     // Check-in scan lookup: same kiosk auth as directory search. The handler
     // returns only the columns the published layout asked to show.
     "/api/checkin/lookup",
+    // Dropdown options: same kiosk auth. The handler returns only the value
+    // and label columns the published dropdown asked for.
+    "/api/data/options",
     // Open download routes for anonymous installer access
     "/install/screentra-cast-installers.tar.gz",
     "/install/player-client.sh",
@@ -177,7 +180,7 @@ fn is_open_path(path: &str, method: &str) -> bool {
     if OPEN_ROUTES.contains(&path) {
         let public_method = match path {
             "/api/auth/login" | "/api/setup" | "/api/clients/register" | "/api/log" | "/api/interactive/submit" | "/api/data/submit" => method == "POST",
-            "/api/auth/status" | "/api/setup/status" | "/api/system" | "/api/system/time" | "/api/system/liveness" | "/api/system/readiness" | "/api/ics-proxy" | "/api/weather/forecast" | "/api/traffic/events" | "/api/traffic/map.png" | "/api/esign-bridge/available" | "/api/directory/search" | "/api/checkin/lookup" | "/camera-stream.mjpeg" | "/install/screentra-cast-installers.tar.gz" | "/install/player-client.sh" | "/install/player-client.sh.sig" | "/install/player-client-bundle.tar.gz" | "/install/player-client-bundle-install.sh" | "/install/screentra-cast-signage-ca.crt" => method == "GET",
+            "/api/auth/status" | "/api/setup/status" | "/api/system" | "/api/system/time" | "/api/system/liveness" | "/api/system/readiness" | "/api/ics-proxy" | "/api/weather/forecast" | "/api/traffic/events" | "/api/traffic/map.png" | "/api/esign-bridge/available" | "/api/directory/search" | "/api/checkin/lookup" | "/api/data/options" | "/camera-stream.mjpeg" | "/install/screentra-cast-installers.tar.gz" | "/install/player-client.sh" | "/install/player-client.sh.sig" | "/install/player-client-bundle.tar.gz" | "/install/player-client-bundle-install.sh" | "/install/screentra-cast-signage-ca.crt" => method == "GET",
             _ => false,
         };
         if public_method {
@@ -853,6 +856,8 @@ mod authorization_tests {
         assert!(!is_open_path("/api/directory/search", "POST"));
         assert!(is_open_path("/api/checkin/lookup", "GET"));
         assert!(!is_open_path("/api/checkin/lookup", "POST"));
+        assert!(is_open_path("/api/data/options", "GET"));
+        assert!(!is_open_path("/api/data/options", "POST"));
         assert_eq!(required_capability("/api/data/tables/t1/purge", "POST"), "server_admin");
         assert!(!role_has_capability("layout-manager", "server_admin"));
         assert!(!is_open_path("/api/google-directory", "GET"));
