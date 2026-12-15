@@ -17,6 +17,7 @@ const page = `<!doctype html>
 <script>window.addEventListener('error', function (event) { var node = document.getElementById('result'); if (node && node.textContent === 'pending') node.textContent = JSON.stringify({ error: String(event.message) + ' @ ' + event.lineno }); });</script>
 <script src="/js/interactive-widgets.js"></script>
 <script src="/js/player.js"></script>
+<script src="/js/inspector-schema.js"></script>
 <script src="/js/editor.js"></script>
 <script>
 try {

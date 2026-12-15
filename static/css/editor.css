@@ -162,6 +162,9 @@
     overflow-y: auto;
 }
 .properties h3 { font-size: .85rem; color: var(--text-dim); margin-bottom: .75rem; }
+.inspector-tab { flex: 1; padding: .35rem .4rem; border-radius: 6px; border: 1px solid var(--border, #30363d); background: transparent; color: var(--text, #e6edf3); cursor: pointer; font-weight: 600; }
+.inspector-tab.active { background: rgba(167, 139, 250, .18); }
+.inspector-search { margin: 0 0 .6rem; }
 .props-empty { color: var(--text-dim); font-size: .85rem; }
 .prop-group { margin-bottom: 1rem; }
 .prop-group label {
