@@ -1062,7 +1062,7 @@ function buildWidgetHTML(w) {
   rotation = Math.max(-180, Math.min(180, rotation));
   // On-focus keyboards start below their box so the dock can slide them up.
   // Always-on keyboards stay where the layout put them.
-  var keyboardStartsClosed = w.widget_type === 'keyboard' && (p.visibility || 'on_focus') === 'on_focus';
+  var keyboardStartsClosed = w.widget_type === 'keyboard' && (p.visibility || 'on_focus') === 'on_focus' && !(p.dock && p.dock.show === 'always');
   var transform = (keyboardStartsClosed ? 'translateY(110%) ' : '') + 'rotate(' + rotation + 'deg)';
   var imageWrapStyle = w.widget_type === 'image' ? 'border-radius:' + ripleyCornerRadiusCss(p) + ';clip-path:' + ripleyCornerRadiusClipCss(p) + ';-webkit-clip-path:' + ripleyCornerRadiusClipCss(p) + ';' : '';
   var fontFamily = ripleyCssFontFamily(p.font_family || p.fontFamily);
@@ -1397,8 +1397,15 @@ function ripleyKeyboardConfig(layout) {
     key_color: color(raw.key_color),
     key_text: color(raw.key_text),
     panel_color: color(raw.panel_color),
-    key_scale: scale
+    key_scale: scale,
+    // 'typing' (default) shows the dock on focus. 'always' keeps the Keyboard open arrangement from page load.
+    show: raw.show === 'always' ? 'always' : 'typing'
   };
+}
+
+function ripleyKeyboardInk(dock) {
+  var text = dock && dock.key_text;
+  return /^#[0-9a-fA-F]{3,8}$/.test(String(text || '')) ? String(text) : '#fff';
 }
 
 function ripleyReducedMotion() {
@@ -1478,25 +1485,27 @@ function buildInteractiveKeyboardHTML(w) {
   var p = w.props || {};
   var dock = ripleyKeyboardConfig({ keyboard: (p.dock && typeof p.dock === 'object') ? p.dock : {} });
   var mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
-  var hidden = (p.visibility || 'on_focus') === 'on_focus';
+  var alwaysOpen = dock.show === 'always';
+  var hidden = !alwaysOpen && (p.visibility || 'on_focus') === 'on_focus';
   var rows = interactiveKeyboardRows(mode, p);
   function labelFor(k){ return ({backspace:'⌫', space:'Space', clear:'Clear', enter: mode === 'full_keyboard' ? 'Enter' : 'Done', shift:'Shift', symbols:'?123', tab:'Tab', arrowleft:'←', arrowright:'→'}[k] || k); }
   function flexFor(k){ return k === 'space' ? 5 : (k === 'backspace' || k === 'enter' || k === 'shift' || k === 'symbols' || k === 'clear' ? 1.7 : 1); }
   var title = p.label || (mode === 'number' ? 'Number Pad' : (mode === 'full_keyboard' ? 'Full Keyboard' : 'Keyboard'));
   var keyBg = dock.key_color || '#334155';
   var modifierBg = dock.key_color ? keyBg : '#475569';
-  var keyFg = dock.key_text || '#fff';
+  var keyFg = ripleyKeyboardInk(dock);
   var panelBg = dock.panel_color || 'rgba(15,23,42,.94)';
   var scale = dock.key_scale || 1;
   var keyFont = 'font:800 clamp(' + Math.round(12 * scale) + 'px,' + (1.65 * scale).toFixed(2) + 'vw,' + Math.round(24 * scale) + 'px) system-ui,sans-serif;';
-  return '<div class="interactive-live-keyboard ' + (hidden ? 'keyboard-hidden-until-focus' : '') + '" data-interactive-keyboard="1" data-keyboard-mode="' + ripleyTplEsc(mode) + '" data-keyboard-visibility="' + ripleyTplEsc(p.visibility || 'on_focus') + '" data-keyboard-shift="0" data-keyboard-symbols="0" style="width:100%;height:100%;display:flex;flex-direction:column;gap:.35rem;padding:.45rem;box-sizing:border-box;background:' + panelBg + ';border:1px solid rgba(148,163,184,.45);border-radius:14px;box-shadow:0 12px 28px rgba(0,0,0,.32);">' +
+  return '<div class="interactive-live-keyboard ' + (hidden ? 'keyboard-hidden-until-focus' : '') + '" data-interactive-keyboard="1" data-keyboard-mode="' + ripleyTplEsc(mode) + '" data-keyboard-visibility="' + ripleyTplEsc(alwaysOpen ? 'always' : (p.visibility || 'on_focus')) + '" data-keyboard-shift="0" data-keyboard-symbols="0" style="--kb-key-text:' + ripleyTplEsc(keyFg) + ';width:100%;height:100%;display:flex;flex-direction:column;gap:.35rem;padding:.45rem;box-sizing:border-box;background:' + panelBg + ';border:1px solid rgba(148,163,184,.45);border-radius:14px;box-shadow:0 12px 28px rgba(0,0,0,.32);">' +
     '<div style="color:#e2e8f0;font:700 clamp(12px,1.5vw,18px) system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;"><span>' + ripleyTplEsc(title) + '</span><small style="color:#94a3b8;font-weight:600;">' + (hidden ? 'tap input' : 'always on') + '</small></div>' +
-    rows.map(function(row){ return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function(k){ return '<button type="button" data-interactive-key="' + ripleyTplEsc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? modifierBg : keyBg) + ';color:' + keyFg + ';' + keyFont + 'touch-action:manipulation;">' + ripleyTplEsc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
+    rows.map(function(row){ return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function(k){ return '<button type="button" data-interactive-key="' + ripleyTplEsc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? modifierBg : keyBg) + ';' + keyFont + 'color:' + keyFg + ';touch-action:manipulation;">' + ripleyTplEsc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
     '</div>';
 }
 
 function bindInteractiveKeyboardRuntime(root, layout) {
   var cfg = ripleyKeyboardConfig(layout || {});
+  var alwaysOpen = cfg.show === 'always';
   var active = root.querySelector('[data-interactive-value="value"]');
   var idleTimer = null;
   function motionMs() { return ripleyReducedMotion() ? 0 : cfg.duration; }
@@ -1596,26 +1605,38 @@ function bindInteractiveKeyboardRuntime(root, layout) {
   }
   function armIdle() {
     clearTimeout(idleTimer);
-    if (!root.__keyboardOpen) return;
+    if (alwaysOpen || !root.__keyboardOpen) return;
     idleTimer = setTimeout(function() { hideDock(true); }, cfg.idle * 1000);
   }
   function showDock() {
     if (!keyboardShells().length) return;
+    if (alwaysOpen && root.__keyboardOpen) return;
     root.__keyboardOpen = true;
     paint(true);
     armIdle();
   }
   function hideDock(blurField) {
+    if (alwaysOpen) return;
     root.__keyboardOpen = false;
     clearTimeout(idleTimer);
     paint(false);
     if (blurField && active && active.blur) { try { active.blur(); } catch (e) {} }
   }
+  // A scan box never becomes the keyboard target. With nothing focused, the first ordinary text field does.
+  function typingTarget() {
+    if (active && active.dataset.scanMode !== '1' && root.contains(active)) return active;
+    var inputs = root.querySelectorAll('[data-interactive-value="value"]');
+    for (var i = 0; i < inputs.length; i++) {
+      if (inputs[i].dataset.scanMode === '1') continue;
+      return inputs[i];
+    }
+    return null;
+  }
   root.__hideOnScreenKeyboard = function() { hideDock(false); };
   root.querySelectorAll('[data-interactive-value="value"]').forEach(function(input){
     input.setAttribute('autocomplete','off');
-    input.addEventListener('focus', function(){ active = input; if (input.dataset.scanMode === '1') return; showDock(); });
-    input.addEventListener('pointerdown', function(){ active = input; if (input.dataset.scanMode === '1') return; showDock(); });
+    input.addEventListener('focus', function(){ if (input.dataset.scanMode === '1') return; active = input; showDock(); });
+    input.addEventListener('pointerdown', function(){ if (input.dataset.scanMode === '1') return; active = input; showDock(); });
     input.addEventListener('keydown', function(e){
       if (input.dataset.scanMode !== '1' || e.key !== 'Enter') return;
       e.preventDefault();
@@ -1646,8 +1667,9 @@ function bindInteractiveKeyboardRuntime(root, layout) {
       btn.addEventListener('click', function(e){
         e.preventDefault();
         armIdle();
-        if (!active) active = root.querySelector('[data-interactive-value="value"]');
+        active = typingTarget();
         if (!active) return;
+        if (active.dataset.scanMode === '1') return;
         var key = btn.dataset.interactiveKey;
         var start = active.selectionStart == null ? active.value.length : active.selectionStart;
         var end = active.selectionEnd == null ? active.value.length : active.selectionEnd;
@@ -1667,9 +1689,22 @@ function bindInteractiveKeyboardRuntime(root, layout) {
           if (/^[a-z]$/.test(key)) return shifted ? key.toUpperCase() : key;
           return key;
         }
+        function paintKeyInk(button, ink) {
+          button.style.color = ink;
+          button.querySelectorAll('svg, svg *').forEach(function(node) {
+            node.style.fill = ink;
+            node.style.stroke = ink;
+          });
+        }
         function relabelKeys(kbd) {
           var shifted = kbd.dataset.keyboardShift === '1';
           var symbols = kbd.dataset.keyboardSymbols === '1';
+          var shell = kbd.closest && kbd.closest('[data-ripley-widget-id]');
+          var widget = shell && widgetRecord(shell.getAttribute('data-ripley-widget-id'));
+          var dock = widget && widget.props && widget.props.dock;
+          var ink = ripleyKeyboardInk(dock);
+          var rawColor = dock && dock.key_color;
+          var chosen = /^#[0-9a-fA-F]{3,8}$/.test(String(rawColor || '')) ? String(rawColor) : '';
           kbd.querySelectorAll('[data-interactive-key]').forEach(function(b){
             var k = b.dataset.interactiveKey;
             if (ripleyHideDuplicateSymbolKey(k, symbols)) { b.style.display = 'none'; return; }
@@ -1678,24 +1713,14 @@ function bindInteractiveKeyboardRuntime(root, layout) {
             if (k === 'shift' || k === 'symbols') {
               var latched = k === 'shift' ? shifted : symbols;
               b.textContent = k === 'shift' ? (latched ? 'Shift ✓' : 'Shift') : (latched ? 'ABC' : '?123');
-              var chosen = '';
-              var shell = kbd.closest && kbd.closest('[data-ripley-widget-id]');
-              var widget = shell && widgetRecord(shell.getAttribute('data-ripley-widget-id'));
-              var rawColor = widget && widget.props && widget.props.dock && widget.props.dock.key_color;
-              if (/^#[0-9a-fA-F]{3,8}$/.test(String(rawColor || ''))) chosen = String(rawColor);
-              if (!chosen) {
-                b.style.background = latched ? '#2563eb' : '#475569';
-                b.style.color = '';
-                b.style.boxShadow = '';
-                return;
-              }
-              var latchedBg = ripleyKeyboardLatchColor(chosen);
-              b.style.background = latched ? latchedBg : chosen;
-              b.style.color = latched ? ripleyContrastHex(latchedBg) : '';
-              b.style.boxShadow = latched ? 'inset 0 0 0 3px ' + ripleyContrastHex(latchedBg) : '';
-              return;
+              var face = chosen || '#475569';
+              var latchedBg = chosen ? ripleyKeyboardLatchColor(chosen) : '#2563eb';
+              b.style.background = latched ? latchedBg : face;
+              b.style.boxShadow = latched ? 'inset 0 0 0 3px ' + ink : '';
+            } else {
+              b.textContent = staticLabels[k] || keyToChar(kbd, k);
             }
-            b.textContent = staticLabels[k] || keyToChar(kbd, k);
+            paintKeyInk(b, ink);
           });
         }
         if (key === 'shift') { kbd.dataset.keyboardShift = kbd.dataset.keyboardShift === '1' ? '0' : '1'; relabelKeys(kbd); return; }
@@ -1714,6 +1739,13 @@ function bindInteractiveKeyboardRuntime(root, layout) {
       });
     });
   });
+  if (alwaysOpen) {
+    var held = cfg.duration;
+    cfg.duration = 0;
+    root.__keyboardOpen = true;
+    paint(true);
+    cfg.duration = held;
+  }
 }
 
 // ── Interactive data capture (v2) ────────────────────────────────────────

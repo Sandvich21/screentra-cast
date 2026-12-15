@@ -1514,6 +1514,7 @@ const Editor = {
       panel: raw.panel === 'centered' || raw.panel === 'full' ? raw.panel : 'placed',
       key_color: color(raw.key_color), key_text: color(raw.key_text), panel_color: color(raw.panel_color),
       key_scale: scale,
+      show: raw.show === 'always' ? 'always' : 'typing',
     };
   },
 
@@ -1531,8 +1532,12 @@ const Editor = {
     return this.normalizeKeyboardDock(kb?.props?.dock);
   },
 
+  _keyboardShownOpen() {
+    return this.keyboardPreview === 'open' || this._keyboardDock().show === 'always';
+  },
+
   _keyboardEditingOpen() {
-    return this.keyboardPreview === 'open' && this._keyboardMode() === 'custom';
+    return this._keyboardShownOpen() && this._keyboardMode() === 'custom';
   },
 
   // Closed geometry stays on the widget. Custom open edits go to props.open_state.
@@ -1655,7 +1660,7 @@ const Editor = {
     if (!hasKeyboard) return '';
     const rawDock = (widgets.find(w => (w.type || w.widget_type) === 'keyboard')?.props?.dock) || {};
     const dock = this.normalizeKeyboardDock(rawDock);
-    const preview = this.keyboardPreview === 'open' ? 'open' : 'closed';
+    const preview = this._keyboardShownOpen() ? 'open' : 'closed';
     const fieldStyle = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
     const idleShown = Number.isFinite(Number(rawDock.idle_seconds)) ? Number(rawDock.idle_seconds) : 30;
     const durationShown = Number.isFinite(Number(rawDock.duration_ms)) ? Number(rawDock.duration_ms) : 250;
@@ -1667,6 +1672,13 @@ const Editor = {
           <div class="prop-group" style="display:flex;gap:.5rem;">
             <button type="button" data-keyboard-preview="closed" class="btn ${preview === 'closed' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">Keyboard closed</button>
             <button type="button" data-keyboard-preview="open" class="btn ${preview === 'open' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">Keyboard open</button>
+          </div>
+          <div class="prop-group"><label>Show the keyboard</label>
+            <select data-keyboard-dock="show" class="select" style="${fieldStyle}">
+              <option value="typing" ${dock.show !== 'always' ? 'selected' : ''}>Show when typing</option>
+              <option value="always" ${dock.show === 'always' ? 'selected' : ''}>Always open</option>
+            </select>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${dock.show === 'always' ? 'The kiosk keeps the keyboard docked from page load, in this Keyboard open arrangement, and does not hide it. A scan box still ignores the keyboard.' : 'The keyboard stays hidden until someone taps a text field, then slides away after they stop typing.'}</small>
           </div>
           <div class="prop-group"><label>When a text field is focused</label>
             <select data-keyboard-dock="mode" class="select" style="${fieldStyle}">
@@ -1709,6 +1721,12 @@ const Editor = {
     const scale = Number.isFinite(Number(rawDock.key_scale)) ? Number(rawDock.key_scale) : 1;
     const color = value => /^#[0-9a-fA-F]{6}$/.test(String(value || '')) ? value : '';
     return `
+      <div class="prop-group"><label>Show the keyboard</label>
+        <select data-keyboard-dock="show" class="select" style="${field}">
+          <option value="typing" ${dock.show !== 'always' ? 'selected' : ''}>Show when typing</option>
+          <option value="always" ${dock.show === 'always' ? 'selected' : ''}>Always open</option>
+        </select>
+      </div>
       <div class="prop-group"><label>When a text field is focused</label>
         <select data-keyboard-dock="mode" class="select" style="${field}">
           <option value="shift" ${dock.mode === 'shift' ? 'selected' : ''}>Shift content up</option>
@@ -1743,7 +1761,8 @@ const Editor = {
         const readout = root.querySelector('[data-keyboard-scale-readout]');
         if (readout && key === 'key_scale') readout.textContent = Number(el.value).toFixed(2);
         this.renderCanvas();
-        if (key === 'mode' || key === 'key_color' || key === 'key_text' || key === 'panel_color') this.renderProps();
+        if (key === 'show' && el.value === 'always') this.keyboardPreview = 'open';
+        if (key === 'mode' || key === 'show' || key === 'key_color' || key === 'key_text' || key === 'panel_color') this.renderProps();
         this._updateKeyboardToolbar();
       };
       el.onchange = write;
@@ -1814,8 +1833,9 @@ const Editor = {
       return;
     }
     toggle.dataset.mode = 'preview';
-    const open = this.keyboardPreview === 'open';
-    toggle.textContent = open ? '⌨ Keyboard: Open' : '⌨ Keyboard: Closed';
+    const always = this._keyboardDock().show === 'always';
+    const open = always || this.keyboardPreview === 'open';
+    toggle.textContent = always ? '⌨ Keyboard: Always open' : (open ? '⌨ Keyboard: Open' : '⌨ Keyboard: Closed');
     toggle.title = 'Preview keyboard (K)';
     toggle.setAttribute('aria-pressed', open ? 'true' : 'false');
     if (arrow) arrow.hidden = false;
@@ -1831,7 +1851,7 @@ const Editor = {
         first.set(n.dataset.id, { rect: n.getBoundingClientRect(), opacity });
       });
     }
-    this.keyboardPreview = next === 'open' ? 'open' : 'closed';
+    this.keyboardPreview = (next === 'open' || this._keyboardDock().show === 'always') ? 'open' : 'closed';
     this._updateKeyboardToolbar();
     this.renderCanvas();
     this.renderProps();
@@ -1877,7 +1897,7 @@ const Editor = {
     let y = Math.max(0, Math.min(100, Number(useOpen ? (w.props.open_state.y ?? w.y) : w.y) || 0));
     let drawWidth = useOpen ? openWidth : width;
     let drawHeight = useOpen ? openHeight : height;
-    const previewOpen = this.keyboardPreview === 'open';
+    const previewOpen = this._keyboardShownOpen();
     const isKeyboard = (w.type || w.widget_type) === 'keyboard';
     const sharedInteractive = typeof RipleyInteractive !== 'undefined' && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard'].includes(w.type);
     const previewFrame = sharedInteractive ? this._previewViewport() : null;
@@ -2426,7 +2446,7 @@ const Editor = {
     const keyHtml = key => {
       const modifier = !dock.key_color && (key === 'Shift' || key === '?123');
       const bg = modifier ? '#475569' : keyBg;
-      return `<span style="flex:1;min-width:0;display:flex;align-items:center;justify-content:center;border-radius:6px;background:${this.esc(bg)};color:${this.esc(keyFg)};font:700 clamp(${Math.round(8 * scale)}px,${(1.6 * scale).toFixed(2)}cqw,${Math.round(18 * scale)}px) system-ui,sans-serif;">${this.esc(key)}</span>`;
+      return `<span style="flex:1;min-width:0;display:flex;align-items:center;justify-content:center;border-radius:6px;background:${this.esc(bg)};font:700 clamp(${Math.round(8 * scale)}px,${(1.6 * scale).toFixed(2)}cqw,${Math.round(18 * scale)}px) system-ui,sans-serif;color:${this.esc(keyFg)};">${this.esc(key)}</span>`;
     };
     return `<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:.25rem;padding:.35rem;box-sizing:border-box;background:${this.esc(panelBg)};border:1px solid rgba(148,163,184,.45);border-radius:8px;pointer-events:none;overflow:hidden;">
       <div style="color:#e2e8f0;font:700 clamp(9px,1.8cqw,16px) system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;flex:0 0 auto;"><span>${label}</span><small style="color:#94a3b8;font-weight:600;">${mode === 'number' ? 'number pad' : 'input keys'}</small></div>
@@ -3598,7 +3618,8 @@ const Editor = {
         const readout = E.props.querySelector('[data-keyboard-scale-readout]');
         if (readout && key === 'key_scale') readout.textContent = Number(el.value).toFixed(2);
         this.renderCanvas();
-        if (key === 'mode') this.renderProps();
+        if (key === 'show' && el.value === 'always') this.keyboardPreview = 'open';
+        if (key === 'mode' || key === 'show' || key === 'key_color' || key === 'key_text' || key === 'panel_color') this.renderProps();
       };
       el.onchange = write;
       if (el.type === 'range') el.oninput = write;

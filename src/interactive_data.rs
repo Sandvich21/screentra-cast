@@ -1970,6 +1970,12 @@ pub struct RecordQuery {
     pub include_deleted: Option<bool>,
     #[serde(default)]
     pub include_hidden: Option<bool>,
+    /// Field key to sort by. Absent keeps the stored order (newest first).
+    #[serde(default)]
+    pub sort: Option<String>,
+    /// `asc` or `desc`. Blanks stay last either way.
+    #[serde(default)]
+    pub dir: Option<String>,
 }
 
 fn bounded_filter(value: Option<&String>) -> Result<Option<String>, OpError> {
@@ -1980,35 +1986,184 @@ fn bounded_filter(value: Option<&String>) -> Result<Option<String>, OpError> {
     }
 }
 
-/// Records newest first; cursor = "received_at|id" of the last row.
-pub(crate) async fn list_records(repo: &ClientRepository, table_id: &str, query: &RecordQuery, limit: i64) -> Result<Vec<Value>, OpError> {
-    let mut sql = format!("SELECT {RECORD_COLUMNS} FROM data_records WHERE table_id = ?1");
+/// One page of records and the cursor for the following page, if this page is full.
+/// Without `sort`, the order is newest first and the cursor is `received_at|id`.
+/// With `sort`, the order is that column (blanks last) and the cursor continues it.
+pub(crate) async fn list_records(repo: &ClientRepository, table_id: &str, query: &RecordQuery, fields: &[FieldSpec], limit: i64) -> Result<(Vec<Value>, Option<String>), OpError> {
+    let sort = record_sort(query, fields)?;
+    let mut filters = String::new();
     let mut params = vec![DVal::t(table_id)];
     if !query.include_deleted.unwrap_or(false) {
-        sql.push_str(" AND deleted_at IS NULL");
+        filters.push_str(" AND deleted_at IS NULL");
     }
-    if let Some(cursor) = bounded_filter(query.before.as_ref())? {
-        let (at, id) = cursor.split_once('|').ok_or_else(|| OpError::Invalid("invalid cursor".into()))?;
-        params.push(DVal::t(at));
-        params.push(DVal::t(id));
-        sql.push_str(&format!(" AND (received_at < ?{} OR (received_at = ?{} AND id < ?{}))", params.len() - 1, params.len() - 1, params.len()));
+    if sort.is_none() {
+        if let Some(cursor) = bounded_filter(query.before.as_ref())? {
+            if cursor.starts_with("s1|") {
+                return Err(OpError::Invalid("invalid cursor".into()));
+            }
+            let (at, id) = cursor.split_once('|').ok_or_else(|| OpError::Invalid("invalid cursor".into()))?;
+            params.push(DVal::t(at));
+            params.push(DVal::t(id));
+            filters.push_str(&format!(" AND (received_at < ?{} OR (received_at = ?{} AND id < ?{}))", params.len() - 1, params.len() - 1, params.len()));
+        }
     }
     if let Some(layout) = bounded_filter(query.layout_id.as_ref())? {
         params.push(DVal::t(layout));
-        sql.push_str(&format!(" AND layout_id = ?{}", params.len()));
+        filters.push_str(&format!(" AND layout_id = ?{}", params.len()));
     }
     if let Some(client) = bounded_filter(query.client_id.as_ref())? {
         params.push(DVal::t(client));
-        sql.push_str(&format!(" AND client_id = ?{}", params.len()));
+        filters.push_str(&format!(" AND client_id = ?{}", params.len()));
     }
     if let Some(text) = bounded_filter(query.q.as_ref())? {
         params.push(DVal::t(format!("%{}%", text.to_lowercase().replace(['%', '_'], ""))));
-        sql.push_str(&format!(" AND (LOWER(values_json) LIKE ?{0} OR LOWER(COALESCE(extras_json, '')) LIKE ?{0})", params.len()));
+        filters.push_str(&format!(" AND (LOWER(values_json) LIKE ?{0} OR LOWER(COALESCE(extras_json, '')) LIKE ?{0})", params.len()));
     }
-    params.push(DVal::i(limit));
-    sql.push_str(&format!(" ORDER BY received_at DESC, id DESC LIMIT ?{}", params.len()));
+    let sql = match &sort {
+        None => {
+            params.push(DVal::i(limit));
+            format!("SELECT {RECORD_COLUMNS} FROM data_records WHERE table_id = ?1{filters} ORDER BY received_at DESC, id DESC LIMIT ?{}", params.len())
+        }
+        Some(spec) => sorted_record_sql(&filters, &mut params, spec, query.before.as_deref(), limit)?,
+    };
     let rows = q(repo, &sql, &params).await?;
-    Ok(rows.iter().map(|r| record_from_row(r)).collect())
+    let mut records = Vec::with_capacity(rows.len());
+    let mut tails = Vec::with_capacity(rows.len());
+    for row in &rows {
+        if sort.is_some() {
+            tails.push((row.get(17).and_then(DVal::text).unwrap_or_default(), row.get(18).and_then(DVal::text).unwrap_or_default(), row[0].s()));
+        }
+        records.push(record_from_row(row));
+    }
+    let full = records.len() as i64 == limit;
+    let next = if !full {
+        None
+    } else if let Some(spec) = &sort {
+        let (blank, key, id) = tails.last().cloned().unwrap_or_default();
+        Some(encode_sort_cursor(spec, &blank, &key, &id))
+    } else {
+        records.last().map(|r| format!("{}|{}", r["received_at"].as_str().unwrap_or(""), r["id"].as_str().unwrap_or("")))
+    };
+    Ok((records, next))
+}
+
+struct RecordSort {
+    key: String,
+    mode: &'static str,
+    desc: bool,
+}
+
+fn record_sort(query: &RecordQuery, fields: &[FieldSpec]) -> Result<Option<RecordSort>, OpError> {
+    let Some(key) = bounded_filter(query.sort.as_ref())? else { return Ok(None) };
+    if !valid_key(&key) {
+        return Err(OpError::Invalid("invalid sort column".into()));
+    }
+    let field = fields.iter().find(|f| f.key == key).ok_or_else(|| OpError::Invalid("invalid sort column".into()))?;
+    let dir = query.dir.as_deref().unwrap_or("asc").trim();
+    let desc = match dir {
+        "" | "asc" => false,
+        "desc" => true,
+        _ => return Err(OpError::Invalid("sort direction must be asc or desc".into())),
+    };
+    Ok(Some(RecordSort { key, mode: sort_mode(&field.field_type), desc }))
+}
+
+fn sort_mode(field_type: &str) -> &'static str {
+    match field_type {
+        "integer" | "number" => "number",
+        "date" | "datetime" => "date",
+        _ => "text",
+    }
+}
+
+fn encode_sort_cursor(spec: &RecordSort, blank: &str, key: &str, id: &str) -> String {
+    let dir = if spec.desc { "desc" } else { "asc" };
+    format!("s1|{dir}|{}|{}|{blank}|{}|{id}", spec.mode, spec.key, base64_sort_key(key))
+}
+
+fn base64_sort_key(key: &str) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(key.as_bytes())
+}
+
+fn decode_sort_key(encoded: &str) -> Result<String, OpError> {
+    use base64::Engine;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(encoded).map_err(|_| OpError::Invalid("invalid cursor".into()))?;
+    String::from_utf8(bytes).map_err(|_| OpError::Invalid("invalid cursor".into()))
+}
+
+fn sorted_record_sql(filters: &str, params: &mut Vec<DVal>, spec: &RecordSort, before: Option<&str>, limit: i64) -> Result<String, OpError> {
+    params.push(DVal::t(&spec.key));
+    let key_param = params.len();
+    let cell = format!("btrim(COALESCE((CASE WHEN left(ltrim(values_json), 1) = '{{' THEN values_json::jsonb ELSE '{{}}'::jsonb END ->> ?{key_param}), ''))");
+    let (blank_sql, key_sql) = match spec.mode {
+        "number" => (
+            format!("(CASE WHEN {cell} ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN 0 ELSE 1 END)"),
+            format!("(CASE WHEN {cell} ~ '^-?[0-9]+(\\.[0-9]+)?$' THEN ({cell})::numeric::text ELSE '' END)"),
+        ),
+        "date" => (
+            format!("(CASE WHEN {cell} ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}' THEN 0 ELSE 1 END)"),
+            format!("(CASE WHEN {cell} ~ '^[0-9]{{4}}-[0-9]{{2}}-[0-9]{{2}}' THEN {cell} ELSE '' END)"),
+        ),
+        _ => (
+            format!("(CASE WHEN {cell} = '' THEN 1 ELSE 0 END)"),
+            format!("(CASE WHEN {cell} = '' THEN '' ELSE data_natural_key({cell}) END)"),
+        ),
+    };
+    let mut cursor_sql = String::new();
+    if let Some(cursor) = before.map(str::trim).filter(|s| !s.is_empty()) {
+        let (blank, sort_key, id) = decode_sort_cursor(spec, cursor)?;
+        params.push(DVal::t(blank));
+        let blank_p = params.len();
+        params.push(DVal::t(sort_key));
+        let key_p = params.len();
+        params.push(DVal::t(id));
+        let id_p = params.len();
+        let cmp = if spec.desc { "<" } else { ">" };
+        let key_cmp = if spec.mode == "number" {
+            format!("NULLIF(sort_key, '')::numeric {cmp} NULLIF(?{key_p}, '')::numeric")
+        } else {
+            format!("sort_key {cmp} ?{key_p}")
+        };
+        let key_eq = if spec.mode == "number" {
+            format!("NULLIF(sort_key, '')::numeric = NULLIF(?{key_p}, '')::numeric")
+        } else {
+            format!("sort_key = ?{key_p}")
+        };
+        // blank is the text '0' or '1', compared as text so the cursor parameter stays text.
+        cursor_sql = format!(
+            " WHERE blank > ?{blank_p} OR (blank = ?{blank_p} AND blank = '0' AND {key_cmp}) OR (blank = ?{blank_p} AND blank = '0' AND {key_eq} AND id > ?{id_p}) OR (blank = ?{blank_p} AND blank = '1' AND id > ?{id_p})"
+        );
+    }
+    let order_key = if spec.mode == "number" {
+        format!("NULLIF(sort_key, '')::numeric {}", if spec.desc { "DESC" } else { "ASC" })
+    } else {
+        format!("sort_key {}", if spec.desc { "DESC" } else { "ASC" })
+    };
+    params.push(DVal::i(limit));
+    let limit_p = params.len();
+    Ok(format!(
+        "SELECT {RECORD_COLUMNS}, blank, sort_key FROM (SELECT {RECORD_COLUMNS}, ({blank_sql})::text AS blank, ({key_sql}) AS sort_key FROM data_records WHERE table_id = ?1{filters}) sorted{cursor_sql} ORDER BY blank::int ASC, {order_key} NULLS LAST, id ASC LIMIT ?{limit_p}"
+    ))
+}
+
+fn decode_sort_cursor(spec: &RecordSort, cursor: &str) -> Result<(String, String, String), OpError> {
+    let mut parts = cursor.split('|');
+    let tag = parts.next().unwrap_or("");
+    let dir = parts.next().unwrap_or("");
+    let mode = parts.next().unwrap_or("");
+    let key = parts.next().unwrap_or("");
+    let blank = parts.next().unwrap_or("");
+    let encoded = parts.next().unwrap_or("");
+    let id = parts.next().unwrap_or("");
+    if parts.next().is_some() || tag != "s1" || key != spec.key || mode != spec.mode || id.is_empty() || (blank != "0" && blank != "1") {
+        return Err(OpError::Invalid("invalid cursor".into()));
+    }
+    let want = if spec.desc { "desc" } else { "asc" };
+    if dir != want {
+        return Err(OpError::Invalid("invalid cursor".into()));
+    }
+    Ok((blank.to_string(), decode_sort_key(encoded)?, id.to_string()))
 }
 
 pub(crate) fn mask_pii(record: &mut Value, fields: &[FieldSpec]) {
@@ -2104,7 +2259,7 @@ pub(crate) async fn export_csv(repo: &ClientRepository, table: &TableRow, fields
     let mut cursor: Option<String> = None;
     let mut written = 0i64;
     loop {
-        let page = list_records(repo, &table.id, &RecordQuery { before: cursor.clone(), ..Default::default() }, MAX_PAGE).await?;
+        let (page, _) = list_records(repo, &table.id, &RecordQuery { before: cursor.clone(), ..Default::default() }, &[], MAX_PAGE).await?;
         if page.is_empty() {
             break;
         }
@@ -2562,7 +2717,7 @@ pub(crate) async fn records_handler(State(repo): State<ClientRepository>, Extens
     table_or_404(&repo, &id).await?;
     let limit = query.limit.unwrap_or(100).clamp(1, MAX_PAGE);
     let fields = load_fields(&repo, &id).await?;
-    let mut records = list_records(&repo, &id, &query, limit).await?;
+    let (mut records, next) = list_records(&repo, &id, &query, &fields, limit).await?;
     let ids: Vec<String> = records.iter().filter_map(|r| r["id"].as_str().map(str::to_string)).collect();
     let mut deliveries = crate::destinations::deliveries_for(&repo, &ids).await;
     for r in records.iter_mut() {
@@ -2574,7 +2729,6 @@ pub(crate) async fn records_handler(State(repo): State<ClientRepository>, Extens
             mask_pii(r, &fields);
         }
     }
-    let next = (records.len() as i64 == limit).then(|| records.last().map(|r| format!("{}|{}", r["received_at"].as_str().unwrap_or(""), r["id"].as_str().unwrap_or("")))).flatten();
     if masked && fields.iter().any(|f| f.pii) {
         let _ = tx(&repo, &[audit_stmt(Some(&principal.username), "records.view_masked", Some(&id), None, &json!({"count": records.len()}))]).await;
     } else if fields.iter().any(|f| f.pii) {

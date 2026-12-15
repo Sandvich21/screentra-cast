@@ -55,6 +55,10 @@ assert.strictEqual(defaults.duration, 250);
 assert.strictEqual(defaults.animate, true);
 assert.strictEqual(defaults.panel, 'placed');
 assert.strictEqual(defaults.key_scale, 1);
+assert.strictEqual(defaults.show, 'typing');
+assert.strictEqual(playerContext.ripleyKeyboardConfig({ keyboard: { show: 'always' } }).show, 'always');
+assert.strictEqual(playerContext.ripleyKeyboardInk({ key_text: '#abcdef' }), '#abcdef');
+assert.strictEqual(playerContext.ripleyKeyboardInk({}), '#fff');
 
 const off = playerContext.ripleyKeyboardConfig({ keyboard: { animate: false, idle_seconds: 45, mode: 'nope', key_color: 'red', key_scale: 9 } });
 assert.strictEqual(off.duration, 0);
@@ -156,6 +160,8 @@ assert.strictEqual(editorDefaults.idle, defaults.idle);
 assert.strictEqual(editorDefaults.duration, defaults.duration);
 assert.strictEqual(editorDefaults.panel, defaults.panel);
 assert.strictEqual(editorDefaults.animate, defaults.animate);
+assert.strictEqual(editorDefaults.show, 'typing');
+assert.strictEqual(Editor.normalizeKeyboardDock({ show: 'always' }).show, 'always');
 assert.match(editor, /Preview keyboard \(K\)/);
 assert.match(editor, /⌨ Add keyboard/);
 assert.match(editor, /_keyboardPreviewAuto/);
@@ -247,3 +253,48 @@ assert.deepStrictEqual(visibleSymbols, ['shift', 'a', 's', 'd', 'f', 'g', 'h', '
 assert.match(sharedPlain, /data-interactive-key=";"/);
 assert.match(sharedPlain, /data-interactive-key="&#39;"/);
 assert.doesNotMatch(sharedPlain, /data-interactive-key=";"[^>]*display:\s*none/);
+
+const ink = '#abcdef';
+const coloredKeys = playerContext.buildWidgetHTML({
+  id: 'keys', widget_type: 'keyboard', x: 0, y: 0, w: 100, h: 40, z: 1,
+  props: { mode: 'full_keyboard', visibility: 'always', dock: { key_color: '#112233', key_text: ink } },
+});
+function keyStyle(html, key) {
+  const found = html.match(new RegExp('data-interactive-key="' + key + '" style="([^"]*)"'));
+  assert.ok(found, key + ' is drawn');
+  return found[1];
+}
+for (const key of ['shift', 'symbols', 'backspace', 'enter', 'space', 'clear', 'tab', 'q']) {
+  assert.ok(keyStyle(coloredKeys, key).includes('color:' + ink), key + ' uses the text color');
+}
+const modernInk = sharedContext.RipleyInteractive.controlHTML({
+  id: 'keys', widget_type: 'keyboard', props: { mode: 'full_keyboard', visibility: 'always', dock: { key_text: ink, key_color: '#112233' } },
+}, { interactive_theme: sharedContext.RipleyInteractive.defaultTheme('dark') });
+assert.match(modernInk, new RegExp('--ix-key-text:' + ink));
+for (const key of ['shift', 'symbols', 'backspace', 'enter', 'space', 'clear']) {
+  const at = modernInk.indexOf('data-interactive-key="' + key + '"');
+  assert.ok(at > 0, key);
+  assert.match(modernInk.slice(Math.max(0, at - 120), at), /class="ix-key/, key + ' uses the key text color');
+}
+const previewInk = Editor.layoutWidgetInner({ id: 'k', type: 'keyboard', props: { mode: 'full_keyboard', dock: { key_text: ink, key_color: '#112233' } } });
+for (const label of ['Shift', '?123', 'Enter', 'Space']) {
+  assert.match(previewInk, new RegExp('color:' + ink + ';">' + label.replace('?', '\\?') + '<'), label + ' in the editor preview');
+}
+
+const alwaysHtml = playerContext.buildWidgetHTML({
+  id: 'keys', widget_type: 'keyboard', x: 0, y: 70, w: 100, h: 28, z: 4,
+  props: { visibility: 'on_focus', dock: { show: 'always' } },
+});
+assert.doesNotMatch(alwaysHtml, /translateY\(110%\)/);
+assert.match(alwaysHtml, /data-keyboard-visibility="always"/);
+assert.match(player, /if \(alwaysOpen\) return/);
+assert.match(editor, /Always open/);
+assert.match(editor, /Show when typing/);
+
+Editor.keyboardPreview = 'closed';
+Editor.layouts = [{ id: 'lobby', widgets: [{ id: 'keys', type: 'keyboard', props: { dock: { mode: 'custom', show: 'always' } } }] }];
+Editor.currentLayoutId = 'lobby';
+const pinned = { id: 'name', type: 'textbox', x: 10, y: 64, w: 40, h: 8, props: { open_state: { x: 12, y: 18, w: 36, h: 8, hidden: false } } };
+assert.strictEqual(Editor.displayBox(pinned).y, 18, 'Always open uses the Keyboard open arrangement');
+const pinnedKeyboard = Editor.renderLayoutWidget({ id: 'keys', type: 'keyboard', x: 0, y: 70, w: 100, h: 28, z: 1, props: { visibility: 'on_focus', dock: { show: 'always', mode: 'custom' } } });
+assert.doesNotMatch(pinnedKeyboard, /translateY\(110%\)/);

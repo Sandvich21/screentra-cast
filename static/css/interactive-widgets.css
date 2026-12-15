@@ -130,6 +130,8 @@
   font-weight: 800; font-size: min(calc(18 * var(--ix-key-scale, 1) * var(--ix-font, 1) * var(--u, 1px)), 16cqh);
   touch-action: manipulation; overflow: hidden;
 }
+.ix-key svg, .interactive-live-keyboard [data-interactive-key] svg { fill: currentColor; stroke: currentColor; }
+.interactive-live-keyboard [data-interactive-key] { color: var(--kb-key-text, #fff); }
 .ix-key:active { filter: brightness(0.82); transform: scale(0.97); }
 .ix-key-wide { flex: 1.7; }
 .ix-key-space { flex: 5; }

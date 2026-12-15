@@ -145,7 +145,8 @@
       key_color: hex(raw.key_color),
       key_text: hex(raw.key_text),
       panel_color: hex(raw.panel_color),
-      key_scale: scale
+      key_scale: scale,
+      show: raw.show === 'always' ? 'always' : 'typing'
     };
   }
   function legacyButton(w, layout) {
@@ -179,7 +180,8 @@
     var p = w.props || {};
     var dock = dockOf(w);
     var mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
-    var hidden = (p.visibility || 'on_focus') === 'on_focus';
+    var alwaysOpen = dock.show === 'always';
+    var hidden = !alwaysOpen && (p.visibility || 'on_focus') === 'on_focus';
     var rows = keyboardRows(mode, p);
     function labelFor(k) { return ({ backspace: '⌫', space: 'Space', clear: 'Clear', enter: mode === 'full_keyboard' ? 'Enter' : 'Done', shift: 'Shift', symbols: '?123', tab: 'Tab', arrowleft: '←', arrowright: '→' }[k] || k); }
     function flexFor(k) { return k === 'space' ? 5 : (k === 'backspace' || k === 'enter' || k === 'shift' || k === 'symbols' || k === 'clear' ? 1.7 : 1); }
@@ -192,7 +194,7 @@
     var keyFont = 'font:800 clamp(' + Math.round(12 * scale) + 'px,' + (1.65 * scale).toFixed(2) + 'vw,' + Math.round(24 * scale) + 'px) system-ui,sans-serif;';
     return '<div class="interactive-live-keyboard ' + (hidden ? 'keyboard-hidden-until-focus' : '') + '" data-interactive-keyboard="1" data-keyboard-mode="' + esc(mode) + '" data-keyboard-visibility="' + esc(p.visibility || 'on_focus') + '" data-keyboard-shift="0" data-keyboard-symbols="0" style="width:100%;height:100%;display:flex;flex-direction:column;gap:.35rem;padding:.45rem;box-sizing:border-box;background:' + panelBg + ';border:1px solid rgba(148,163,184,.45);border-radius:14px;box-shadow:0 12px 28px rgba(0,0,0,.32);">' +
       '<div style="color:#e2e8f0;font:700 clamp(12px,1.5vw,18px) system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;"><span>' + esc(title) + '</span><small style="color:#94a3b8;font-weight:600;">' + (hidden ? 'tap input' : 'always on') + '</small></div>' +
-      rows.map(function (row) { return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function (k) { return '<button type="button" data-interactive-key="' + esc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? modifierBg : keyBg) + ';color:' + keyFg + ';' + keyFont + 'touch-action:manipulation;">' + esc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
+      rows.map(function (row) { return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function (k) { return '<button type="button" data-interactive-key="' + esc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? modifierBg : keyBg) + ';' + keyFont + 'color:' + keyFg + ';touch-action:manipulation;">' + esc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
       '</div>';
   }
   function legacyControlHTML(w, layout) {
@@ -314,7 +316,7 @@
     if (type === 'keyboard') {
       var dock = dockOf(w);
       var mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
-      var hiddenK = (p.visibility || 'on_focus') === 'on_focus';
+      var hiddenK = dock.show !== 'always' && (p.visibility || 'on_focus') === 'on_focus';
       var rows = keyboardRows(mode, p);
       function labelFor(k) { return ({ backspace: '⌫', space: 'Space', clear: 'Clear', enter: mode === 'full_keyboard' ? 'Enter' : 'Done', shift: 'Shift', symbols: '?123', tab: 'Tab', arrowleft: '←', arrowright: '→' }[k] || k); }
       var title = p.label || (mode === 'number' ? 'Number Pad' : 'Keyboard');

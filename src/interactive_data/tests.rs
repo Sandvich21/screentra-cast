@@ -545,7 +545,7 @@ async fn publish_pin_and_atomic_submit_round_trip() {
     .await
     .is_err());
 
-    let records = list_records(&repo, &table.id, &RecordQuery::default(), 10)
+    let (records, _) = list_records(&repo, &table.id, &RecordQuery::default(), &[], 10)
         .await
         .unwrap();
     assert_eq!(records.len(), 1);
@@ -1035,4 +1035,97 @@ async fn a_scan_shows_the_open_checkout_and_check_in_closes_it() {
     assert_eq!(directory::lookup_checkin(&repo, &spec, "missing").await.unwrap()["status"], json!("unknown"));
     let known_closed = directory::CheckinSpec { directory_table_id: String::new(), device_name_key: String::new(), ..spec };
     assert_eq!(directory::lookup_checkin(&repo, &known_closed, "OLD").await.unwrap()["status"], json!("not_checked_out"));
+}
+
+#[tokio::test]
+async fn sorting_rows_is_a_view_and_an_edit_uses_the_sorted_row_id() {
+    let repo = temp_repo().await;
+    let (table, fields) = create_table(
+        &repo,
+        NewTable {
+            name: "Devices",
+            description: None,
+            fields: vec![
+                FieldInput { label: Some("Badge".into()), field_type: Some("text".into()), required: Some(true), unique: Some(true), ..Default::default() },
+                FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() },
+                FieldInput { label: Some("Qty".into()), field_type: Some("integer".into()), ..Default::default() },
+                FieldInput { label: Some("When".into()), field_type: Some("date".into()), ..Default::default() },
+            ],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "directory",
+            key_field: Some("badge"),
+        },
+        Some("ada"),
+    )
+    .await
+    .unwrap();
+    let samples = [
+        ("b1", "Laptop 10", Some(10_i64), "2024-01-10"),
+        ("b2", "Laptop 2", Some(2), "2024-01-02"),
+        ("b3", "apple", Some(30), "2024-03-01"),
+        ("b4", "Banana", Some(2), "2024-01-02"),
+        ("b5", "", None, ""),
+    ];
+    for (badge, name, qty, when) in samples {
+        let mut values = Map::new();
+        values.insert("badge".into(), json!(badge));
+        if !name.is_empty() {
+            values.insert("name".into(), json!(name));
+        }
+        if let Some(qty) = qty {
+            values.insert("qty".into(), json!(qty));
+        }
+        if !when.is_empty() {
+            values.insert("when".into(), json!(when));
+        }
+        directory::save_directory_record(&repo, &table.id, None, values, false, Some("ada")).await.unwrap();
+    }
+    let cell = |rows: &[Value], key: &str| -> Vec<String> {
+        rows.iter().map(|r| r["values"].get(key).and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string()))).unwrap_or_default()).collect()
+    };
+    let id = table.id.as_str();
+    let (by_name, _) = sorted_page(&repo, id, &fields, "name", "asc", None, 10).await;
+    assert_eq!(cell(&by_name, "name"), vec!["apple", "Banana", "Laptop 2", "Laptop 10", ""], "text is case-insensitive and natural, blanks last");
+    let (by_name_desc, _) = sorted_page(&repo, id, &fields, "name", "desc", None, 10).await;
+    assert_eq!(cell(&by_name_desc, "name"), vec!["Laptop 10", "Laptop 2", "Banana", "apple", ""]);
+    let (by_qty, _) = sorted_page(&repo, id, &fields, "qty", "asc", None, 10).await;
+    assert_eq!(cell(&by_qty, "qty"), vec!["2", "2", "10", "30", ""]);
+    let (by_qty_desc, _) = sorted_page(&repo, id, &fields, "qty", "desc", None, 10).await;
+    assert_eq!(cell(&by_qty_desc, "qty"), vec!["30", "10", "2", "2", ""]);
+    let (by_when, _) = sorted_page(&repo, id, &fields, "when", "asc", None, 10).await;
+    assert_eq!(cell(&by_when, "when"), vec!["2024-01-02", "2024-01-02", "2024-01-10", "2024-03-01", ""]);
+    let (stored_before, _) = list_records(&repo, &table.id, &RecordQuery::default(), &fields, 10).await.unwrap();
+    let (stored_after_sort, _) = list_records(&repo, &table.id, &RecordQuery::default(), &fields, 10).await.unwrap();
+    assert_eq!(cell(&stored_before, "badge"), cell(&stored_after_sort, "badge"), "sorting is a view and does not rewrite stored order");
+    assert_ne!(cell(&stored_before, "name"), cell(&by_name, "name"));
+
+    let (first, cursor) = sorted_page(&repo, id, &fields, "name", "asc", None, 2).await;
+    assert_eq!(cell(&first, "name"), vec!["apple", "Banana"]);
+    let (second, cursor) = sorted_page(&repo, id, &fields, "name", "asc", cursor, 2).await;
+    assert_eq!(cell(&second, "name"), vec!["Laptop 2", "Laptop 10"]);
+    let (third, cursor) = sorted_page(&repo, id, &fields, "name", "asc", cursor, 2).await;
+    assert_eq!(cell(&third, "name"), vec![""]);
+    assert!(cursor.is_none());
+
+    let target = by_name[0]["id"].as_str().unwrap();
+    assert_eq!(by_name[0]["values"]["name"], json!("apple"));
+    let mut edit = Map::new();
+    edit.insert("badge".into(), by_name[0]["values"]["badge"].clone());
+    edit.insert("name".into(), json!("apricot"));
+    edit.insert("qty".into(), by_name[0]["values"]["qty"].clone());
+    edit.insert("when".into(), by_name[0]["values"]["when"].clone());
+    directory::save_directory_record(&repo, &table.id, Some(target), edit, false, Some("ada")).await.unwrap();
+    let (after, _) = sorted_page(&repo, id, &fields, "name", "asc", None, 10).await;
+    assert_eq!(after.iter().find(|r| r["id"] == json!(target)).unwrap()["values"]["name"], json!("apricot"));
+    assert_eq!(after.iter().find(|r| r["values"]["name"] == json!("Laptop 10")).unwrap()["values"]["badge"], json!("b1"));
+    assert_eq!(after.iter().find(|r| r["values"]["name"] == json!("Laptop 2")).unwrap()["values"]["badge"], json!("b2"));
+
+}
+
+async fn sorted_page(repo: &ClientRepository, id: &str, fields: &[FieldSpec], sort: &str, dir: &str, before: Option<String>, limit: i64) -> (Vec<Value>, Option<String>) {
+    list_records(repo, id, &RecordQuery { sort: Some(sort.into()), dir: Some(dir.into()), before, ..Default::default() }, fields, limit).await.unwrap()
 }
