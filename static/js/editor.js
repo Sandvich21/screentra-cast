@@ -53,6 +53,9 @@ const Editor = {
   dragState: null,
   resizeState: null,
   rotationState: null,
+  keyboardPreview: 'closed',
+  previewResolution: '1080p',
+  _lookPreview: '',
 
   // Simple widget types: use hardcoded defaults from makeLayoutWidget().
   // Widget Templates (presets) are not allowed for these — the API rejects
@@ -384,6 +387,7 @@ const Editor = {
         this.selectedWidgetIds = [];
         this.selectedWidget = null;
         this._syncSelectionClasses();
+        this._syncKeyboardPreviewForSelection();
         this.renderProps();
       }
     };
@@ -479,10 +483,16 @@ const Editor = {
       this.renderProps();
       return;
     }
+    if (!command && !e.altKey && key === 'k' && this._keyboardWidgets().length) {
+      e.preventDefault();
+      this._toggleKeyboardPreviewManual();
+      return;
+    }
     if (e.key === 'Escape' && this.selectedWidgetId && !document.querySelector('.interactive-context-menu')) {
       this.selectedWidgetId = null;
       this.selectedWidgetIds = [];
       this.selectedWidget = null;
+      this._syncKeyboardPreviewForSelection();
       this.renderCanvas();
       this.renderProps();
       return;
@@ -1059,6 +1069,8 @@ const Editor = {
       { type: 'checkbox-list', icon: '☑', label: 'Checkbox List' },
       { type: 'radio', icon: '◉', label: 'Radio Buttons' },
       { type: 'textbox', icon: '⌨️', label: 'Text Box' },
+      { type: 'directory-person', icon: '👤', label: 'Directory search box' },
+      { type: 'checkin-lookup', icon: '🔖', label: 'Check-in lookup' },
       { type: 'keyboard', icon: '🗝', label: 'On-screen Keyboard' },
     ];
     const normalWidgets = [
@@ -1119,6 +1131,188 @@ const Editor = {
     this.renderLayoutCanvas();
   },
 
+  _previewViewport() {
+    const list = (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.RESOLUTIONS) || [{ id: '1080p', label: '1080p', width: 1920, height: 1080 }];
+    return list.find(r => r.id === this.previewResolution) || list[0];
+  },
+
+  _previewLayout() {
+    const layout = this.currentLayout;
+    if (!layout) return null;
+    if (this._lookPreview === 'before') return Object.assign({}, layout, { interactive_theme: null });
+    const modern = layout.interactive_theme && Number(layout.interactive_theme.version) >= 1;
+    if (this._lookPreview === 'after' && !modern && typeof RipleyInteractive !== 'undefined') {
+      return Object.assign({}, layout, { interactive_theme: RipleyInteractive.defaultTheme('dark') });
+    }
+    return layout;
+  },
+
+  _modernizeLook() {
+    const layout = this.currentLayout;
+    if (!layout || typeof RipleyInteractive === 'undefined') return;
+    this._recordHistory();
+    layout.interactive_theme = RipleyInteractive.defaultTheme('dark');
+    this._lookPreview = '';
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
+  },
+
+  _revertLook() {
+    const layout = this.currentLayout;
+    if (!layout) return;
+    this._recordHistory();
+    layout.interactive_theme = null;
+    this._lookPreview = '';
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
+  },
+
+  _writeTheme(patch, options = {}) {
+    const layout = this.currentLayout;
+    if (!layout || typeof RipleyInteractive === 'undefined') return;
+    const current = RipleyInteractive.normalizeTheme({ interactive_theme: Object.assign({ version: 1, preset: 'dark' }, layout.interactive_theme || {}) });
+    layout.interactive_theme = Object.assign({}, current, patch, { version: 1 });
+    this._lookPreview = '';
+    this.saveCurrent();
+    this.renderCanvas();
+    if (options.rerenderProps !== false) this.renderProps();
+  },
+
+  _choiceAppearanceFields(p, kind, coversAll) {
+    const field = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    const styles = kind === 'radio'
+      ? [['standard', 'Standard dot'], ['ring', 'Filled ring'], ['tile', 'Large tile'], ['toggle', 'Toggle switch'], ['image', 'Image']]
+      : [['standard', 'Standard'], ['rounded', 'Rounded'], ['circle', 'Circle'], ['toggle', 'Toggle switch'], ['tile', 'Large tile'], ['mark', 'Check mark only'], ['image', 'Image']];
+    const current = styles.some(pair => pair[0] === p.control_style) ? p.control_style : 'standard';
+    const sizeNum = Number(p.control_size);
+    const customSize = p.control_size != null && p.control_size !== '' && p.control_size !== 'auto' && Number.isFinite(sizeNum);
+    const scale = customSize ? Math.max(0.5, Math.min(3, sizeNum)) : 1;
+    const colorsOn = !!(p.control_checked_color || p.control_unchecked_color);
+    const on = /^#[0-9a-f]{6}$/i.test(String(p.control_checked_color || '')) ? p.control_checked_color : '#2563eb';
+    const off = /^#[0-9a-f]{6}$/i.test(String(p.control_unchecked_color || '')) ? p.control_unchecked_color : '#64748b';
+    const styleOpts = styles.map(([value, label]) => `<option value="${value}" ${current === value ? 'selected' : ''}>${label}</option>`).join('');
+    const shared = coversAll ? '<small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">One setting covers every option.</small>' : '';
+    return `
+      <div class="prop-group"><label>Control size</label>
+        <select data-prop="control_size_mode" data-choice-size-mode class="select" style="${field}">
+          <option value="auto" ${customSize ? '' : 'selected'}>Auto (match text)</option>
+          <option value="custom" ${customSize ? 'selected' : ''}>Custom</option>
+        </select>
+        <div data-choice-size-custom ${customSize ? '' : 'hidden'}>
+          <input type="range" data-prop="control_size" min="0.5" max="3" step="0.1" value="${scale}" style="width:100%;margin-top:.4rem;">
+          <small data-choice-size-readout class="tpl-field-help" style="display:block;color:#888;">${scale.toFixed(1)}× the text size (0.5×–3×).</small>
+        </div>
+        <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Auto follows the label text. The row stays at least 44px on the kiosk when the widget is tall enough.</small>
+      </div>
+      <div class="prop-group"><label>Style</label>
+        <select data-prop="control_style" data-choice-style class="select" style="${field}">${styleOpts}</select>
+        ${shared}
+      </div>
+      <div class="prop-group"><label><input type="checkbox" data-prop="control_colors" data-choice-color-toggle ${colorsOn ? 'checked' : ''}> Custom colors</label>
+        <small class="tpl-field-help" style="display:block;color:#888;">Uses the theme accent when checked. Turn this on to override the checked and unchecked colors.</small>
+      </div>
+      <div data-choice-colors ${colorsOn ? '' : 'hidden'}>
+        <div class="prop-group"><label>Checked color</label><input type="color" data-prop="control_checked_color" data-choice-on value="${this.esc(on)}" style="width:100%;height:36px;"></div>
+        <div class="prop-group"><label>Unchecked color</label><input type="color" data-prop="control_unchecked_color" data-choice-off value="${this.esc(off)}" style="width:100%;height:36px;"></div>
+      </div>
+      <div data-choice-images ${current === 'image' ? '' : 'hidden'}>
+        <div class="prop-group"><label>Unchecked image</label>
+          <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="browse-control-image" data-which="off">Choose or upload…</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="clear-control-image" data-which="off">Clear</button>
+          </div>
+          <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${p.control_image_off ? this.esc(p.control_image_off) : 'No image yet.'}</small>
+        </div>
+        <div class="prop-group"><label>Checked image</label>
+          <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
+            <button type="button" class="btn btn-secondary btn-sm" data-action="browse-control-image" data-which="on">Choose or upload…</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-action="clear-control-image" data-which="on">Clear</button>
+          </div>
+          <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${p.control_image_on ? this.esc(p.control_image_on) : 'No image yet. If either image is missing, the control stays Standard.'}</small>
+        </div>
+      </div>`;
+  },
+
+  _fitTextControl(p) {
+    if (typeof RipleyInteractive === 'undefined' || !RipleyInteractive.isModern(this._previewLayout())) return '';
+    const fit = p.fit === 'none' ? 'none' : 'shrink';
+    return `<div class="prop-group"><label>Fit text</label><select data-prop="fit" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="shrink" ${fit === 'shrink' ? 'selected' : ''}>Shrink to fit</option><option value="none" ${fit === 'none' ? 'selected' : ''}>Fixed size</option></select></div>`;
+  },
+
+  _interactiveThemeSection(layout) {
+    if (!layout || !layout.interactive || typeof RipleyInteractive === 'undefined') return '';
+    const preview = this._previewViewport();
+    const resolutions = RipleyInteractive.RESOLUTIONS.map(r => `<option value="${r.id}" ${r.id === preview.id ? 'selected' : ''}>${this.esc(r.label)} (${r.width}×${r.height})</option>`).join('');
+    const storedModern = RipleyInteractive.isModern(layout);
+    const shown = RipleyInteractive.isModern(this._previewLayout());
+    const theme = shown ? RipleyInteractive.normalizeTheme(this._previewLayout()) : null;
+    const field = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    const ratio = theme ? RipleyInteractive.contrastRatio(theme.surface, theme.surface_text) : 0;
+    const warn = theme && ratio < 4.5 ? `<small style="display:block;color:#facc15;margin-top:.35rem;">Surface text contrast is ${ratio.toFixed(1)}:1. Aim for 4.5:1.</small><button type="button" data-theme-fix class="btn btn-secondary" style="margin-top:.4rem;">Fix automatically</button>` : '';
+    const pickers = storedModern && theme ? `
+      <div class="prop-group"><label>Preset</label>
+        <select data-theme="preset" class="select" style="${field}">
+          <option value="dark" ${theme.preset === 'dark' ? 'selected' : ''}>Dark</option>
+          <option value="light" ${theme.preset === 'light' ? 'selected' : ''}>Light</option>
+          <option value="brand" ${theme.preset === 'brand' ? 'selected' : ''}>Brand</option>
+        </select>
+      </div>
+      <div class="prop-row" style="display:flex;gap:8px;flex-wrap:wrap;">
+        ${[['accent', 'Accent'], ['surface', 'Surface'], ['surface_text', 'Text'], ['border', 'Border'], ['danger', 'Danger']].map(([key, label]) => `<div class="prop-group" style="flex:1;min-width:90px;"><label>${label}</label><input type="color" data-theme="${key}" value="${this.esc(theme[key])}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>`).join('')}
+      </div>
+      <div class="prop-group"><label>Label background</label>
+        <select data-theme="label_scrim" class="select" style="${field}">
+          <option value="none" ${theme.label_scrim === 'none' ? 'selected' : ''}>None</option>
+          <option value="subtle" ${theme.label_scrim === 'subtle' ? 'selected' : ''}>Subtle</option>
+          <option value="solid" ${theme.label_scrim === 'solid' ? 'selected' : ''}>Solid</option>
+        </select>
+      </div>
+      <div class="prop-group"><label>Font scale <span data-theme-scale-readout>${theme.font_scale.toFixed(2)}</span></label><input type="range" min="0.8" max="1.6" step="0.05" data-theme="font_scale" value="${theme.font_scale}" style="width:100%;"></div>
+      ${warn}
+      <button type="button" data-look-revert class="btn btn-secondary" style="margin-top:.5rem;">Use classic look</button>
+    ` : `
+      <p style="color:#888;margin:.2rem 0 .6rem;">This layout keeps the classic widget look until you modernize it. Before and After preview the change without saving.</p>
+      <div class="prop-group" style="display:flex;gap:.5rem;">
+        <button type="button" data-look-preview="before" class="btn ${this._lookPreview === 'after' ? 'btn-secondary' : 'btn-primary'}" style="flex:1;">Before</button>
+        <button type="button" data-look-preview="after" class="btn ${this._lookPreview === 'after' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">After</button>
+      </div>
+      <button type="button" data-look-modernize class="btn btn-primary" style="margin-top:.4rem;">Modernize look</button>
+    `;
+    return `
+      <details class="tpl-prop-section" open>
+        <summary><span>Interactive theme</span><small>${storedModern ? 'Modern' : 'Classic'}</small></summary>
+        <div class="tpl-prop-section-body">
+          <div class="prop-group"><label>Preview resolution</label>
+            <select data-preview-resolution class="select" style="${field}">${resolutions}</select>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">1080p, 4K, 2560×1600, and portrait. The canvas matches that screen shape, and widgets use the player’s drawing code.</small>
+          </div>
+          ${pickers}
+        </div>
+      </details>`;
+  },
+
+  _applyInteractivePreviewScale() {
+    const canvas = this.el?.canvas;
+    const preview = (typeof RipleyInteractive !== 'undefined') ? this._previewViewport() : null;
+    const layout = this._previewLayout ? this._previewLayout() : this.currentLayout;
+    if (!canvas || !preview || typeof RipleyInteractive === 'undefined') return;
+    const frame = { width: canvas.clientWidth, height: canvas.clientHeight };
+    if (!RipleyInteractive.isModern(layout)) {
+      ['--ix-accent', '--ix-accent-text', '--ix-surface', '--ix-surface-text', '--ix-border', '--ix-danger', '--ix-radius', '--ix-touch', '--ix-font', '--ix-fast', '--ix-med'].forEach(name => canvas.style.removeProperty(name));
+      if (frame.width && frame.height && preview) canvas.style.setProperty('--u', RipleyInteractive.displayUnit(layout, preview, frame) + 'px');
+      if (RipleyInteractive.fitAll) RipleyInteractive.fitAll(canvas);
+      return;
+    }
+    if (!frame.width || !frame.height) return;
+    RipleyInteractive.cssVars(layout, preview, frame).split(';').forEach(part => {
+      const cut = part.indexOf(':');
+      if (cut > 0) canvas.style.setProperty(part.slice(0, cut).trim(), part.slice(cut + 1).trim());
+    });
+    if (RipleyInteractive.fitAll) RipleyInteractive.fitAll(canvas);
+  },
+
   renderLayoutCanvas() {
     const E = this.el;
     const snapFromSettings = this._tplSnapGrid || { enabled: true, visible: true, size: 10, snap_size: 10 };
@@ -1131,7 +1325,16 @@ const Editor = {
     const orientation = layout.canvas_orientation === 'portrait' ? 'portrait' : 'landscape';
     E.canvas.classList.toggle('orientation-portrait', orientation === 'portrait');
     E.canvas.classList.toggle('orientation-landscape', orientation === 'landscape');
-    E.canvas.style.aspectRatio = orientation === 'portrait' ? '9 / 16' : '16 / 9';
+    const previewFrame = (typeof RipleyInteractive !== 'undefined') ? this._previewViewport() : null;
+    const previewLayout = this._previewLayout();
+    E.canvas.classList.toggle('ix-preview-resolution', !!previewFrame);
+    if (previewFrame) E.canvas.style.setProperty('--ix-frame-aspect', previewFrame.width + ' / ' + previewFrame.height);
+    E.canvas.style.aspectRatio = previewFrame ? (previewFrame.width + ' / ' + previewFrame.height) : (orientation === 'portrait' ? '9 / 16' : '16 / 9');
+    E.canvas.style.containerType = 'size';
+    const modernPreview = !!(previewFrame && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(previewLayout));
+    E.canvas.classList.toggle('ix-root', modernPreview);
+    this._applyInteractivePreviewScale();
+    requestAnimationFrame(() => this._applyInteractivePreviewScale());
     const widgets = layout.widgets || [];
     if (!widgets.length) {
       E.canvas.innerHTML = '<div class="canvas-empty">Drag or click a Widget to add it</div>';
@@ -1151,11 +1354,13 @@ const Editor = {
     // Installed fonts (e.g. Lobster) must be loaded in the editor document for the canvas to look like the player.
     if (typeof this._fetchInstalledFonts === 'function' && !this._installedFontsPromise) this._fetchInstalledFonts().catch?.(() => {});
     E.canvas.innerHTML = widgets.slice().sort((a, b) => a.z - b.z).map(w => this.renderLayoutWidget(w)).join('');
+    if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.bindChoiceImages) RipleyInteractive.bindChoiceImages(E.canvas);
     this._fitTrafficTemplateText();
     this.bindLayoutWidgetNodes();
     this._refreshWeatherEditorPreviews();
     this._refreshTrafficEditorPreviews();
     this._refreshCalendarEditorPreviews();
+    this._updateKeyboardToolbar();
   },
 
   _weatherIconHtml(code, isNight, props = {}) {
@@ -1288,18 +1493,439 @@ const Editor = {
     }
   },
 
+  // Same rules as player.js ripleyKeyboardConfig. Kept here because the editor
+  // page does not load the player script.
+  normalizeKeyboardDock(raw) {
+    raw = raw && typeof raw === 'object' ? raw : {};
+    const mode = raw.mode === 'overlay' || raw.mode === 'custom' ? raw.mode : 'shift';
+    let idle = Number(raw.idle_seconds);
+    if (!Number.isFinite(idle)) idle = 30;
+    idle = Math.max(5, Math.min(600, idle));
+    let duration = Number(raw.duration_ms);
+    if (!Number.isFinite(duration)) duration = 250;
+    duration = Math.max(0, Math.min(2000, Math.round(duration)));
+    if (raw.animate === false) duration = 0;
+    let scale = Number(raw.key_scale);
+    if (!Number.isFinite(scale)) scale = 1;
+    scale = Math.max(0.6, Math.min(1.6, scale));
+    const color = v => /^#[0-9a-fA-F]{3,8}$/.test(String(v || '')) ? String(v) : '';
+    return {
+      mode, idle, duration, animate: raw.animate !== false,
+      panel: raw.panel === 'centered' || raw.panel === 'full' ? raw.panel : 'placed',
+      key_color: color(raw.key_color), key_text: color(raw.key_text), panel_color: color(raw.panel_color),
+      key_scale: scale,
+      show: raw.show === 'always' ? 'always' : 'typing',
+    };
+  },
+
+  _keyboardWidgets() {
+    return (this.currentLayout?.widgets || []).filter(w => (w.type || w.widget_type) === 'keyboard');
+  },
+
+  _keyboardMode() {
+    const kb = this._keyboardWidgets()[0];
+    return this.normalizeKeyboardDock(kb?.props?.dock).mode;
+  },
+
+  _keyboardDock() {
+    const kb = this._keyboardWidgets()[0];
+    return this.normalizeKeyboardDock(kb?.props?.dock);
+  },
+
+  _keyboardShownOpen() {
+    return this.keyboardPreview === 'open' || this._keyboardDock().show === 'always';
+  },
+
+  _keyboardEditingOpen() {
+    return this._keyboardShownOpen() && this._keyboardMode() === 'custom';
+  },
+
+  // Closed geometry stays on the widget. Custom open edits go to props.open_state.
+  _keyboardEditBox(w) {
+    if (!w) return w;
+    if (!this._keyboardEditingOpen()) return w;
+    w.props = w.props || {};
+    const o = w.props.open_state;
+    if (!o || typeof o !== 'object' || Array.isArray(o)) {
+      w.props.open_state = { x: Number(w.x) || 0, y: Number(w.y) || 0, w: Number(w.w) || 0, h: Number(w.h) || 0, hidden: false };
+    }
+    return w.props.open_state;
+  },
+
+  displayBox(w) {
+    const custom = this._keyboardEditingOpen();
+    const o = w && w.props && w.props.open_state;
+    const num = (v, fallback) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : fallback;
+    };
+    if (custom && o && !o.hidden && typeof o === 'object') {
+      return {
+        x: num(o.x, Number(w.x) || 0), y: num(o.y, Number(w.y) || 0),
+        w: num(o.w, Number(w.w) || 1), h: num(o.h, Number(w.h) || 1),
+        hidden: false,
+      };
+    }
+    return {
+      x: Number(w?.x) || 0, y: Number(w?.y) || 0,
+      w: Number(w?.w) || 1, h: Number(w?.h) || 1,
+      hidden: !!(custom && o && o.hidden),
+    };
+  },
+
+  _keyboardMotionMs() {
+    const dock = this._keyboardDock();
+    if (dock.animate === false) return 0;
+    try {
+      if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) return 0;
+    } catch (e) {}
+    return dock.duration;
+  },
+
+  _writeKeyboardDock(patch) {
+    this._keyboardWidgets().forEach(w => {
+      w.props = w.props || {};
+      w.props.dock = Object.assign({}, w.props.dock || {}, patch);
+    });
+    this.saveCurrent();
+  },
+
+  _textEntryWidget(w) {
+    const type = w && (w.type || w.widget_type);
+    return type === 'textbox' || type === 'directory-person' || type === 'keyboard';
+  },
+
+  _layoutHasTextInput() {
+    return (this.currentLayout?.widgets || []).some(w => {
+      const type = w.type || w.widget_type;
+      return type === 'textbox' || type === 'directory-person';
+    });
+  },
+
+  _markKeyboardPreviewManual() {
+    this._keyboardPreviewManual = true;
+    this._keyboardPreviewAuto = false;
+  },
+
+  _syncKeyboardPreviewForSelection() {
+    const wantsOpen = this._textEntryWidget(this.selectedWidget) && this._keyboardWidgets().length > 0;
+    if (wantsOpen) {
+      this._scrollKeyboardSection = true;
+      if (this.keyboardPreview !== 'open') {
+        this._keyboardPreviewAuto = true;
+        this._setKeyboardPreview('open');
+        return;
+      }
+      this.renderProps();
+      return;
+    }
+    if (this._keyboardPreviewAuto && !this._keyboardPreviewManual && this.keyboardPreview === 'open') {
+      this._keyboardPreviewAuto = false;
+      this._setKeyboardPreview('closed');
+    }
+  },
+
+  _toggleKeyboardPreviewManual() {
+    if (!this._keyboardWidgets().length) return;
+    this._markKeyboardPreviewManual();
+    this._setKeyboardPreview(this.keyboardPreview === 'open' ? 'closed' : 'open');
+  },
+
+  _addKeyboardWidget() {
+    if (!this.currentLayout || this._keyboardWidgets().length) return;
+    const id = this.uid();
+    const widget = this.makeLayoutWidget('keyboard', id, 4, 64);
+    widget.w = 92;
+    widget.h = 32;
+    widget.y = 66;
+    const existingZ = (this.currentLayout.widgets || []).reduce((max, item) => Math.max(max, Number(item.z) || 0), -1);
+    widget.z = existingZ + 1;
+    (this.currentLayout.widgets = this.currentLayout.widgets || []).push(widget);
+    this.selectedWidgetId = id;
+    this.selectedWidgetIds = [id];
+    this.selectedWidget = widget;
+    this.paneMode = 'widget';
+    this._keyboardPreviewAuto = true;
+    this._keyboardPreviewManual = false;
+    this.keyboardPreview = 'open';
+    this._scrollKeyboardSection = true;
+    this.saveCurrent();
+    this.renderCanvas();
+    this.renderProps();
+  },
+
+  _keyboardSectionHtml() {
+    const widgets = this.currentLayout?.widgets || [];
+    const hasKeyboard = widgets.some(w => (w.type || w.widget_type) === 'keyboard');
+    if (!hasKeyboard) return '';
+    const rawDock = (widgets.find(w => (w.type || w.widget_type) === 'keyboard')?.props?.dock) || {};
+    const dock = this.normalizeKeyboardDock(rawDock);
+    const preview = this._keyboardShownOpen() ? 'open' : 'closed';
+    const fieldStyle = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    const idleShown = Number.isFinite(Number(rawDock.idle_seconds)) ? Number(rawDock.idle_seconds) : 30;
+    const durationShown = Number.isFinite(Number(rawDock.duration_ms)) ? Number(rawDock.duration_ms) : 250;
+    const scaleShown = Number.isFinite(Number(rawDock.key_scale)) ? Number(rawDock.key_scale) : 1;
+    return `
+      <details class="tpl-prop-section" open data-keyboard-section>
+        <summary><span>On-screen keyboard</span><small>${preview === 'open' ? 'Keyboard open' : 'Keyboard closed'}</small></summary>
+        <div class="tpl-prop-section-body">
+          <div class="prop-group" style="display:flex;gap:.5rem;">
+            <button type="button" data-keyboard-preview="closed" class="btn ${preview === 'closed' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">Keyboard closed</button>
+            <button type="button" data-keyboard-preview="open" class="btn ${preview === 'open' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">Keyboard open</button>
+          </div>
+          <div class="prop-group"><label>Show the keyboard</label>
+            <select data-keyboard-dock="show" class="select" style="${fieldStyle}">
+              <option value="typing" ${dock.show !== 'always' ? 'selected' : ''}>Show when typing</option>
+              <option value="always" ${dock.show === 'always' ? 'selected' : ''}>Always open</option>
+            </select>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${dock.show === 'always' ? 'The kiosk keeps the keyboard docked from page load, in this Keyboard open arrangement, and does not hide it. A scan box still ignores the keyboard.' : 'The keyboard stays hidden until someone taps a text field, then slides away after they stop typing.'}</small>
+          </div>
+          <div class="prop-group"><label>When a text field is focused</label>
+            <select data-keyboard-dock="mode" class="select" style="${fieldStyle}">
+              <option value="shift" ${dock.mode === 'shift' ? 'selected' : ''}>Shift content up</option>
+              <option value="overlay" ${dock.mode === 'overlay' ? 'selected' : ''}>Cover the bottom</option>
+              <option value="custom" ${dock.mode === 'custom' ? 'selected' : ''}>Custom arrangement</option>
+            </select>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${dock.mode === 'custom' ? 'In Keyboard open, drag, resize, or hide widgets. Anything you leave alone keeps its closed place.' : 'Shift slides the focused field above the keyboard. Overlay leaves the layout where it is and covers the bottom.'}</small>
+          </div>
+          <div class="prop-row" style="display:flex;gap:8px;">
+            <div class="prop-group" style="flex:1;"><label>Idle close (seconds)</label><input type="number" min="5" max="600" step="1" data-keyboard-dock="idle_seconds" value="${idleShown}" class="text-input" style="${fieldStyle}"></div>
+            <div class="prop-group" style="flex:1;"><label>Slide (ms)</label><input type="number" min="0" max="2000" step="10" data-keyboard-dock="duration_ms" value="${durationShown}" class="text-input" style="${fieldStyle}"></div>
+          </div>
+          <div class="prop-group"><label style="display:flex;align-items:center;gap:.5rem;cursor:pointer;"><input type="checkbox" data-keyboard-dock="animate" ${rawDock.animate === false ? '' : 'checked'}> <span>Animate between closed and open</span></label><small class="tpl-field-help" style="display:block;color:#888;">About 250ms ease-out. Turning this off, or a reduced-motion setting, snaps instead. Toggling the preview plays the same animation.</small></div>
+          <div class="prop-group"><label>Panel</label>
+            <select data-keyboard-dock="panel" class="select" style="${fieldStyle}">
+              <option value="placed" ${dock.panel === 'placed' ? 'selected' : ''}>As placed</option>
+              <option value="full" ${dock.panel === 'full' ? 'selected' : ''}>Full width</option>
+              <option value="centered" ${dock.panel === 'centered' ? 'selected' : ''}>Centered</option>
+            </select>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Used while the keyboard is open in shift and overlay. Custom uses the keyboard's place on the canvas.</small>
+          </div>
+          <div class="prop-row" style="display:flex;gap:8px;">
+            <div class="prop-group" style="flex:1;"><label>Key color</label><input type="color" data-keyboard-dock="key_color" value="${this.esc(/^#[0-9a-fA-F]{6}$/.test(String(dock.key_color || '')) ? dock.key_color : '#334155')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+            <div class="prop-group" style="flex:1;"><label>Key text</label><input type="color" data-keyboard-dock="key_text" value="${this.esc(/^#[0-9a-fA-F]{6}$/.test(String(dock.key_text || '')) ? dock.key_text : '#ffffff')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+            <div class="prop-group" style="flex:1;"><label>Panel</label><input type="color" data-keyboard-dock="panel_color" value="${this.esc(/^#[0-9a-fA-F]{6}$/.test(String(dock.panel_color || '')) ? dock.panel_color : '#0f172a')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+          </div>
+          <div class="prop-group"><label>Key size <span data-keyboard-scale-readout>${scaleShown.toFixed(2)}</span></label><input type="range" min="0.6" max="1.6" step="0.05" data-keyboard-dock="key_scale" value="${scaleShown}" style="width:100%;"></div>
+        </div>
+      </details>`;
+  },
+
+  _keyboardPopoverHtml() {
+    const widgets = this.currentLayout?.widgets || [];
+    const rawDock = (widgets.find(w => (w.type || w.widget_type) === 'keyboard')?.props?.dock) || {};
+    const dock = this.normalizeKeyboardDock(rawDock);
+    const field = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    const idle = Number.isFinite(Number(rawDock.idle_seconds)) ? Number(rawDock.idle_seconds) : 30;
+    const duration = Number.isFinite(Number(rawDock.duration_ms)) ? Number(rawDock.duration_ms) : 250;
+    const scale = Number.isFinite(Number(rawDock.key_scale)) ? Number(rawDock.key_scale) : 1;
+    const color = value => /^#[0-9a-fA-F]{6}$/.test(String(value || '')) ? value : '';
+    return `
+      <div class="prop-group"><label>Show the keyboard</label>
+        <select data-keyboard-dock="show" class="select" style="${field}">
+          <option value="typing" ${dock.show !== 'always' ? 'selected' : ''}>Show when typing</option>
+          <option value="always" ${dock.show === 'always' ? 'selected' : ''}>Always open</option>
+        </select>
+      </div>
+      <div class="prop-group"><label>When a text field is focused</label>
+        <select data-keyboard-dock="mode" class="select" style="${field}">
+          <option value="shift" ${dock.mode === 'shift' ? 'selected' : ''}>Shift content up</option>
+          <option value="overlay" ${dock.mode === 'overlay' ? 'selected' : ''}>Cover the bottom</option>
+          <option value="custom" ${dock.mode === 'custom' ? 'selected' : ''}>Custom arrangement</option>
+        </select>
+      </div>
+      <div class="prop-row" style="display:flex;gap:8px;">
+        <div class="prop-group" style="flex:1;"><label>Idle close (seconds)</label><input type="number" min="5" max="600" step="1" data-keyboard-dock="idle_seconds" value="${idle}" class="text-input" style="${field}"></div>
+        <div class="prop-group" style="flex:1;"><label>Slide (ms)</label><input type="number" min="0" max="2000" step="10" data-keyboard-dock="duration_ms" value="${duration}" class="text-input" style="${field}"></div>
+      </div>
+      <div class="prop-group"><label>Key size <span data-keyboard-scale-readout>${scale.toFixed(2)}</span></label><input type="range" min="0.6" max="1.6" step="0.05" data-keyboard-dock="key_scale" value="${scale}" style="width:100%;"></div>
+      <div class="prop-row" style="display:flex;gap:8px;">
+        <div class="prop-group" style="flex:1;"><label>Key color</label><input type="color" data-keyboard-dock="key_color" value="${this.esc(color(dock.key_color) || '#334155')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+        <div class="prop-group" style="flex:1;"><label>Key text</label><input type="color" data-keyboard-dock="key_text" value="${this.esc(color(dock.key_text) || '#ffffff')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+        <div class="prop-group" style="flex:1;"><label>Panel</label><input type="color" data-keyboard-dock="panel_color" value="${this.esc(color(dock.panel_color) || '#0f172a')}" style="width:100%;height:36px;padding:0;border:0;background:transparent;"></div>
+      </div>`;
+  },
+
+  _wireKeyboardDockControls(root) {
+    if (!root) return;
+    root.querySelectorAll('[data-keyboard-dock]').forEach(el => {
+      if (el.dataset.keyboardWired === '1') return;
+      el.dataset.keyboardWired = '1';
+      const write = () => {
+        const key = el.getAttribute('data-keyboard-dock');
+        const patch = {};
+        if (el.type === 'checkbox') patch[key] = !!el.checked;
+        else if (key === 'idle_seconds' || key === 'duration_ms' || key === 'key_scale') patch[key] = Number(el.value);
+        else patch[key] = el.value;
+        this._writeKeyboardDock(patch);
+        const readout = root.querySelector('[data-keyboard-scale-readout]');
+        if (readout && key === 'key_scale') readout.textContent = Number(el.value).toFixed(2);
+        this.renderCanvas();
+        if (key === 'show' && el.value === 'always') this.keyboardPreview = 'open';
+        if (key === 'mode' || key === 'show' || key === 'key_color' || key === 'key_text' || key === 'panel_color') this.renderProps();
+        this._updateKeyboardToolbar();
+      };
+      el.onchange = write;
+      if (el.type === 'range') el.oninput = write;
+    });
+  },
+
+  _bindKeyboardToolbar() {
+    if (this._keyboardToolbarBound || !document.getElementById) return;
+    const toggle = document.getElementById('keyboard-preview-toggle');
+    const arrow = document.getElementById('keyboard-settings-toggle');
+    const pop = document.getElementById('keyboard-settings-popover');
+    const resolution = document.getElementById('canvas-preview-resolution');
+    if (!toggle || !arrow || !pop) return;
+    this._keyboardToolbarBound = true;
+    toggle.addEventListener('click', () => {
+      if (toggle.dataset.mode === 'add') this._addKeyboardWidget();
+      else this._toggleKeyboardPreviewManual();
+    });
+    arrow.addEventListener('click', (event) => {
+      event.stopPropagation();
+      const open = pop.hidden;
+      pop.hidden = !open;
+      arrow.setAttribute('aria-expanded', open ? 'true' : 'false');
+      if (open) {
+        pop.innerHTML = this._keyboardPopoverHtml();
+        this._wireKeyboardDockControls(pop);
+      }
+    });
+    document.addEventListener('click', (event) => {
+      const bar = document.getElementById('keyboard-toolbar');
+      if (!bar || bar.contains(event.target)) return;
+      pop.hidden = true;
+      arrow.setAttribute('aria-expanded', 'false');
+    });
+    if (resolution) resolution.addEventListener('change', () => {
+      this.previewResolution = resolution.value;
+      this.renderCanvas();
+      this.renderProps();
+    });
+  },
+
+  _updateKeyboardToolbar() {
+    if (!document.getElementById) return;
+    this._bindKeyboardToolbar();
+    const bar = document.getElementById('keyboard-toolbar');
+    const toggle = document.getElementById('keyboard-preview-toggle');
+    const arrow = document.getElementById('keyboard-settings-toggle');
+    const resolution = document.getElementById('canvas-preview-resolution');
+    if (resolution && typeof RipleyInteractive !== 'undefined') {
+      const current = this.previewResolution || '1080p';
+      const options = RipleyInteractive.RESOLUTIONS.map(item => `<option value="${item.id}" ${item.id === current ? 'selected' : ''}>${item.label}</option>`).join('');
+      if (resolution.dataset.options !== options) {
+        resolution.innerHTML = options;
+        resolution.dataset.options = options;
+      }
+      resolution.value = current;
+    }
+    if (!bar || !toggle) return;
+    const hasKeyboard = this._keyboardWidgets().length > 0;
+    const hasText = this._layoutHasTextInput();
+    bar.hidden = !(hasKeyboard || hasText);
+    if (!hasKeyboard) {
+      toggle.dataset.mode = 'add';
+      toggle.textContent = '⌨ Add keyboard';
+      toggle.title = 'Add an on-screen keyboard';
+      if (arrow) arrow.hidden = true;
+      return;
+    }
+    toggle.dataset.mode = 'preview';
+    const always = this._keyboardDock().show === 'always';
+    const open = always || this.keyboardPreview === 'open';
+    toggle.textContent = always ? '⌨ Keyboard: Always open' : (open ? '⌨ Keyboard: Open' : '⌨ Keyboard: Closed');
+    toggle.title = 'Preview keyboard (K)';
+    toggle.setAttribute('aria-pressed', open ? 'true' : 'false');
+    if (arrow) arrow.hidden = false;
+  },
+
+  _setKeyboardPreview(next) {
+    const canvas = this.el && this.el.canvas;
+    const first = new Map();
+    if (canvas) {
+      canvas.querySelectorAll('.interactive-widget').forEach(n => {
+        let opacity = '1';
+        try { opacity = getComputedStyle(n).opacity; } catch (e) {}
+        first.set(n.dataset.id, { rect: n.getBoundingClientRect(), opacity });
+      });
+    }
+    this.keyboardPreview = (next === 'open' || this._keyboardDock().show === 'always') ? 'open' : 'closed';
+    this._updateKeyboardToolbar();
+    this.renderCanvas();
+    this.renderProps();
+    const ms = this._keyboardMotionMs();
+    if (!canvas || !ms || !first.size) return;
+    const nodes = Array.from(canvas.querySelectorAll('.interactive-widget'));
+    const base = new Map();
+    nodes.forEach(n => {
+      const prev = first.get(n.dataset.id);
+      if (!prev) return;
+      const b = n.getBoundingClientRect();
+      const dx = prev.rect.left - b.left;
+      const dy = prev.rect.top - b.top;
+      base.set(n, { transform: n.style.transform || '', opacity: n.style.opacity });
+      n.style.transition = 'none';
+      n.style.opacity = prev.opacity;
+      if (dx || dy) n.style.transform = `translate(${dx}px, ${dy}px) ${n.style.transform || ''}`;
+    });
+    requestAnimationFrame(() => requestAnimationFrame(() => {
+      nodes.forEach(n => {
+        const home = base.get(n);
+        if (!home) return;
+        n.style.transition = `transform ${ms}ms ease-out, opacity ${ms}ms ease-out`;
+        n.style.transform = home.transform;
+        n.style.opacity = home.opacity;
+      });
+    }));
+  },
+
   renderLayoutWidget(w) {
     const selectedIds = this._selectionIds();
     const sel = selectedIds.includes(w.id) ? (selectedIds.length > 1 ? (w.id === this.selectedWidgetId ? 'selected multi-selected primary-selected' : 'selected multi-selected') : 'selected') : '';
     const label = w.props?._addon_label || (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
     const rotation = Math.max(-180, Math.min(180, Number.isFinite(Number(w.props?.rotation)) ? Number(w.props.rotation) : 0));
-    const x = Math.max(0, Math.min(100, Number(w.x) || 0));
-    const y = Math.max(0, Math.min(100, Number(w.y) || 0));
+    const shown = this.displayBox(w);
+    // Closed geometry and the keyboard-open override are both clamped before they become CSS.
     const width = Math.max(0.1, Math.min(100, Number(w.w) || 1));
     const height = Math.max(0.1, Math.min(100, Number(w.h) || 1));
+    const openWidth = Math.max(0.1, Math.min(100, Number(w.props?.open_state?.w ?? w.w) || 1));
+    const openHeight = Math.max(0.1, Math.min(100, Number(w.props?.open_state?.h ?? w.h) || 1));
+    const useOpen = this._keyboardEditingOpen() && w.props?.open_state && !w.props.open_state.hidden;
+    let x = Math.max(0, Math.min(100, Number(useOpen ? (w.props.open_state.x ?? w.x) : w.x) || 0));
+    let y = Math.max(0, Math.min(100, Number(useOpen ? (w.props.open_state.y ?? w.y) : w.y) || 0));
+    let drawWidth = useOpen ? openWidth : width;
+    let drawHeight = useOpen ? openHeight : height;
+    const previewOpen = this._keyboardShownOpen();
+    const isKeyboard = (w.type || w.widget_type) === 'keyboard';
+    const sharedInteractive = typeof RipleyInteractive !== 'undefined' && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard'].includes(w.type);
+    const previewFrame = sharedInteractive ? this._previewViewport() : null;
+    const previewLayout = sharedInteractive ? this._previewLayout() : null;
+    let touchBadge = '';
+    if (sharedInteractive && previewFrame && RipleyInteractive.isModern(previewLayout)) {
+      const theme = RipleyInteractive.normalizeTheme(previewLayout);
+      const unit = RipleyInteractive.unitScale(previewLayout, previewFrame);
+      const cssHeight = (drawHeight / 100) * previewFrame.height;
+      if (theme.touch && cssHeight + 0.5 < theme.min_touch * unit) touchBadge += '<span class="ix-touch-warn">Below touch size</span>';
+      const labelText = String(w.props?.label || '');
+      if (labelText.length > 28 && cssHeight < theme.min_touch * unit * 1.4) touchBadge += '<span class="ix-touch-warn" style="top:18px;background:#fb923c;">Text shrinks</span>';
+    }
+    if (isKeyboard && previewOpen && this._keyboardMode() !== 'custom') {
+      const panel = this._keyboardDock().panel;
+      if (panel === 'full') { x = 0; drawWidth = 100; }
+      else if (panel === 'centered') { x = 10; drawWidth = 80; }
+    }
+    const dockClosed = isKeyboard && !previewOpen;
     const z = Math.max(0, Math.min(100000, Number(w.z) || 0));
-    return `<div class="interactive-widget ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" style="left:${x}%;top:${y}%;width:${width}%;height:${height}%;z-index:${z};transform:rotate(${rotation}deg);transform-origin:center center">
-      <div class="interactive-widget-content">${this.layoutWidgetInner(w)}</div>
+    const transform = dockClosed ? `translateY(110%) rotate(${rotation}deg)` : `rotate(${rotation}deg)`;
+    const opacity = dockClosed ? 0 : (shown.hidden ? 0.2 : 1);
+    const events = dockClosed ? 'none' : 'auto';
+    const choiceShell = sharedInteractive && RipleyInteractive.choiceStyled && RipleyInteractive.choiceStyled(w);
+    const modernShell = choiceShell || (sharedInteractive && previewLayout && RipleyInteractive.isModern(previewLayout));
+    return `<div class="interactive-widget${modernShell ? ' ix-shell' : ''} ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" data-wtype="${this.esc(w.type || w.widget_type || '')}" style="left:${x}%;top:${y}%;width:${drawWidth}%;height:${drawHeight}%;z-index:${z};transform:${transform};transform-origin:center center;opacity:${opacity};pointer-events:${events};will-change:transform,opacity${modernShell ? ';overflow:hidden' : ''}">
+      <div class="interactive-widget-content${sharedInteractive ? ' ix-shared' : ''}">${this.layoutWidgetInner(w)}</div>
+      ${touchBadge}
       <div class="rotation-handle" title="Drag to rotate" aria-label="Drag to rotate">↻</div>
       <div class="interactive-widget-label"><span class="interactive-widget-label-text">${this.esc(label)}</span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>
       <div class="resize-handle nw"></div>
@@ -1805,15 +2431,24 @@ const Editor = {
 
   _keyboardPreviewHtml(w) {
     const p = w.props || {};
+    const dock = this.normalizeKeyboardDock(p.dock);
+    const keyBg = dock.key_color || '#334155';
+    const keyFg = dock.key_text || '#fff';
+    const panelBg = dock.panel_color || 'rgba(15,23,42,.94)';
+    const scale = dock.key_scale || 1;
     const mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
     const rows = mode === 'number'
       ? [['1', '2', '3'], ['4', '5', '6'], ['7', '8', '9'], ['−', '0', '.', '⌫'], ['Clear', 'Enter']]
       : mode === 'full_keyboard'
-        ? [['`', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '='], ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'], ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'], ['Z', 'X', 'C', 'V', 'B', 'N', 'M', ',', '.', '/'], ['Shift', 'Space', '⌫', 'Enter']]
+        ? [['`', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '='], ['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'], ['Shift', 'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', 'Enter'], ['?123', 'Z', 'X', 'C', 'V', 'B', 'N', 'M'], ['Clear', 'Space']]
         : [['Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P'], ['A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L'], ['Z', 'X', 'C', 'V', 'B', 'N', 'M', '⌫'], ['Space', 'Clear', 'Enter']];
     const label = this.esc(p.label || 'Keyboard');
-    const keyHtml = key => `<span style="flex:1;min-width:0;display:flex;align-items:center;justify-content:center;border-radius:6px;background:#334155;color:#fff;font:700 clamp(8px,1.6cqw,18px) system-ui,sans-serif;">${this.esc(key)}</span>`;
-    return `<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:.25rem;padding:.35rem;box-sizing:border-box;background:rgba(15,23,42,.94);border:1px solid rgba(148,163,184,.45);border-radius:8px;pointer-events:none;overflow:hidden;">
+    const keyHtml = key => {
+      const modifier = !dock.key_color && (key === 'Shift' || key === '?123');
+      const bg = modifier ? '#475569' : keyBg;
+      return `<span style="flex:1;min-width:0;display:flex;align-items:center;justify-content:center;border-radius:6px;background:${this.esc(bg)};font:700 clamp(${Math.round(8 * scale)}px,${(1.6 * scale).toFixed(2)}cqw,${Math.round(18 * scale)}px) system-ui,sans-serif;color:${this.esc(keyFg)};">${this.esc(key)}</span>`;
+    };
+    return `<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:.25rem;padding:.35rem;box-sizing:border-box;background:${this.esc(panelBg)};border:1px solid rgba(148,163,184,.45);border-radius:8px;pointer-events:none;overflow:hidden;">
       <div style="color:#e2e8f0;font:700 clamp(9px,1.8cqw,16px) system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;flex:0 0 auto;"><span>${label}</span><small style="color:#94a3b8;font-weight:600;">${mode === 'number' ? 'number pad' : 'input keys'}</small></div>
       <div style="display:flex;flex-direction:column;gap:.25rem;flex:1;min-height:0;">${rows.map(row => `<div style="display:flex;gap:.25rem;flex:1;min-height:0;">${row.map(keyHtml).join('')}</div>`).join('')}</div>
     </div>`;
@@ -1931,13 +2566,34 @@ const Editor = {
       const lineStyle = sm === 'line' ? 'height:' + (Number(p.line_thickness == null ? 6 : p.line_thickness) || 6) + 'px;' : '';
       return `<div style="width:100%;height:100%;background:${this.esc(p.color || '#e94560')};border-radius:${this.esc(radiusCss)};opacity:${op};${lineStyle}${clip ? 'clip-path:'+this.esc(clip)+';-webkit-clip-path:'+this.esc(clip)+';' : ''}"></div>`;
     }
+    if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard'].includes(w.type)) {
+      return RipleyInteractive.controlHTML(w, this._previewLayout ? this._previewLayout() : this.currentLayout);
+    }
     // Interactive widgets
-    if (w.type === 'button') { const buttonLabel = p.action === 'page_switch' && /^go to page$/i.test(String(p.label || '')) ? 'Go to layout' : (p.label || 'Button'); return `<button class="interactive-preview-button ${this.esc(p.style || 'primary')}">${this.esc(buttonLabel)}</button>`; }
+    if (w.type === 'button') {
+      const buttonLabel = p.action === 'page_switch' && /^go to page$/i.test(String(p.label || '')) ? 'Go to layout' : (p.label || 'Button');
+      const appearance = p.appearance === 'color' || p.appearance === 'image' ? p.appearance : 'default';
+      let style = '';
+      let cls = 'interactive-preview-button';
+      if (appearance === 'image' && p.image_url && /^(\/|https?:)/i.test(String(p.image_url)) && !/^(javascript|data):/i.test(String(p.image_url))) {
+        cls += ' image-button';
+        style = `background:#0f172a center/cover no-repeat url('${this.esc(p.image_url)}');color:transparent;`;
+      } else if (appearance === 'color') {
+        const bg = /^#[0-9a-f]{3,8}$/i.test(String(p.background || '')) ? p.background : '#2563eb';
+        const explicit = p.text_color_auto !== true && /^#[0-9a-f]{3,8}$/i.test(String(p.text_color || ''));
+        const fg = explicit ? p.text_color : this._buttonContrast(bg);
+        style = `background:${this.esc(bg)};color:${this.esc(fg)};`;
+      }
+      const hidden = appearance === 'image' && style ? ' style="position:absolute;width:1px;height:1px;overflow:hidden;"' : '';
+      return `<button type="button" class="${cls}" aria-label="${this.esc(buttonLabel)}" style="${style}">${hidden ? `<span${hidden}>${this.esc(buttonLabel)}</span>` : this.esc(buttonLabel)}</button>`;
+    }
     if (w.type === 'dropdown') return `<label>${this.esc(p.label || 'Drop-down')}<select>${(p.options || []).map(o => `<option>${this.esc(o)}</option>`).join('')}</select></label>`;
     if (w.type === 'checkbox') return `<label class="interactive-check"><input type="checkbox" ${p.checked ? 'checked' : ''}> ${this.esc(p.label || 'Checkbox')}</label>`;
     if (w.type === 'checkbox-list') return `<fieldset><legend>${this.esc(p.label || 'Checkbox List')}</legend>${(p.options || []).map(o => `<label class="interactive-check"><input type="checkbox"> ${this.esc(o)}</label>`).join('')}</fieldset>`;
     if (w.type === 'radio') return `<fieldset><legend>${this.esc(p.label || 'Radio')}</legend>${(p.options || []).map(o => `<label class="interactive-check"><input name="${this.esc(w.id)}" type="radio" ${o === p.selected ? 'checked' : ''}> ${this.esc(o)}</label>`).join('')}</fieldset>`;
     if (w.type === 'textbox') return `<label>${this.esc(p.label || 'Text Box')}<input type="text" placeholder="${this.esc(p.placeholder || '')}" value="${this.esc(p.value || '')}"></label>`;
+    if (w.type === 'directory-person') return `<label>${this.esc(p.label || 'Name')}<input type="text" placeholder="${this.esc(p.placeholder || 'Type a name')}" value=""></label>`;
+    if (w.type === 'checkin-lookup') return `<div style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;padding:.35rem .5rem;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div style="font-weight:800;font-size:1.15rem;line-height:1.2;">Checked out to Alex Rivera</div><div style="font-weight:600;color:#cbd5e1;margin-top:.25rem;">since 2:15 PM · ThinkPad T14</div><div style="color:#94a3b8;font-size:.75rem;margin-top:.35rem;">Sample preview. The kiosk fills this in after a scan.</div></div>`;
     if (w.type === 'keyboard') return this._keyboardPreviewHtml(w);
     return `<div style="font-size:12px;color:#888;">${this.esc(w.type)}</div>`;
   },
@@ -1956,8 +2612,9 @@ const Editor = {
   // Snap a proposed widget position to matching edges/centers of widgets at the same z-index.
   // candidateX/candidateY and thresholds are percentages of the canvas.
   snapToWidgetEdges(candidateX, candidateY, w, thresholdX, thresholdY) {
-    const wW = Number(w.w) || 0;
-    const wH = Number(w.h) || 0;
+    const shown = this.displayBox ? this.displayBox(w) : w;
+    const wW = Number(shown.w) || 0;
+    const wH = Number(shown.h) || 0;
     const snap = this._tplSnapGrid || { enabled: true, visible: true, size: 10, snap_size: 10 };
     if (!snap.enabled || typeof window.LayoutModel === 'undefined') {
       const nx = Math.max(0, Math.min(100 - wW, candidateX));
@@ -1965,7 +2622,10 @@ const Editor = {
       return { nx, ny, snapped: false };
     }
     const myZ = Number(w.z) || 0;
-    const others = (this.currentLayout?.widgets || []).filter(other => other.id !== w.id && other.id != null && Math.abs((Number(other.z) || 0) - myZ) < 0.5);
+    const others = (this.currentLayout?.widgets || []).filter(other => other.id !== w.id && other.id != null && Math.abs((Number(other.z) || 0) - myZ) < 0.5).map(other => {
+      const b = this.displayBox ? this.displayBox(other) : other;
+      return Object.assign({}, other, { x: b.x, y: b.y, w: b.w, h: b.h });
+    });
     const result = window.LayoutModel.snapPosition(candidateX, candidateY, wW, wH, others, thresholdX, thresholdY);
     return { nx: result.x, ny: result.y, snapped: result.snapped, snappedX: result.snappedX, snappedY: result.snappedY };
   },
@@ -2013,31 +2673,26 @@ const Editor = {
             startAngle: Math.atan2(e.clientY - centerY, e.clientX - centerX) * 180 / Math.PI,
             rotation: Math.max(-180, Math.min(180, Number(w?.props?.rotation) || 0)),
           };
-        } else if (e.target.classList.contains('resize-handle')) {
+        } else if (e.target.classList.contains('resize-handle') || e.target.classList.contains('interactive-widget-label-arrow')) {
           const resizeHandles = ['nw','ne','sw','se','n','e','s','w'];
           const side = [...e.target.classList].find(c => resizeHandles.includes(c)) || 'se';
+          const g = this.displayBox(w);
           this.resizeState = {
             id, side,
             startX: e.clientX, startY: e.clientY,
-            x: w?.x || 0, y: w?.y || 0,
-            w: w?.w || 20, h: w?.h || 10,
-            rect,
-          };
-        } else if (e.target.classList.contains('interactive-widget-label-arrow')) {
-          const resizeHandles = ['nw','ne','sw','se','n','e','s','w'];
-          const side = [...e.target.classList].find(c => resizeHandles.includes(c)) || 'se';
-          this.resizeState = {
-            id, side,
-            startX: e.clientX, startY: e.clientY,
-            x: w?.x || 0, y: w?.y || 0,
-            w: w?.w || 20, h: w?.h || 10,
+            x: g.x || 0, y: g.y || 0,
+            w: g.w || 20, h: g.h || 10,
             rect,
           };
         } else {
           const group = ids.length > 1
-            ? ids.map(gid => this.currentLayout?.widgets?.find(x => x.id === gid)).filter(Boolean).map(g => ({ id: g.id, x: Number(g.x) || 0, y: Number(g.y) || 0, w: Number(g.w) || 0, h: Number(g.h) || 0 }))
+            ? ids.map(gid => this.currentLayout?.widgets?.find(x => x.id === gid)).filter(Boolean).map(g => {
+                const b = this.displayBox(g);
+                return { id: g.id, x: Number(b.x) || 0, y: Number(b.y) || 0, w: Number(b.w) || 0, h: Number(b.h) || 0 };
+              })
             : null;
-          this.dragState = { id, startX: e.clientX, startY: e.clientY, x: w?.x || 0, y: w?.y || 0, rect, group };
+          const g = this.displayBox(w);
+          this.dragState = { id, startX: e.clientX, startY: e.clientY, x: g.x || 0, y: g.y || 0, rect, group };
         }
         node.setPointerCapture(e.pointerId);
         this.renderProps();
@@ -2067,6 +2722,8 @@ const Editor = {
         let dy = ((e.clientY - s.startY) / s.rect.height) * 100;
         if (!s.moved && Math.abs(e.clientX - s.startX) < 2 && Math.abs(e.clientY - s.startY) < 2) return;
         s.moved = true;
+        const box = this._keyboardEditBox(w);
+        if (box !== w && box.hidden) box.hidden = false;
         const snap = this._tplSnapGrid || { enabled: true, visible: true, size: 10, snap_size: 10 };
         if (this.dragState?.id === id && s.group) {
           // Group drag: move every selected widget by the same offset, kept inside the canvas as a block.
@@ -2077,16 +2734,18 @@ const Editor = {
           for (const g of s.group) {
             const gw = this.currentLayout?.widgets?.find(x => x.id === g.id);
             if (!gw) continue;
-            gw.x = g.x + dx;
-            gw.y = g.y + dy;
+            const gbox = this._keyboardEditBox(gw);
+            if (gbox !== gw) gbox.hidden = false;
+            gbox.x = g.x + dx;
+            gbox.y = g.y + dy;
             const gnode = this._widgetNode(g.id);
-            if (gnode) { gnode.style.left = gw.x + '%'; gnode.style.top = gw.y + '%'; }
+            if (gnode) { gnode.style.left = gbox.x + '%'; gnode.style.top = gbox.y + '%'; }
           }
           return;
         }
         if (this.dragState?.id === id) {
-          let nx = Math.max(0, Math.min(100 - w.w, s.x + dx));
-          let ny = Math.max(0, Math.min(100 - w.h, s.y + dy));
+          let nx = Math.max(0, Math.min(100 - box.w, s.x + dx));
+          let ny = Math.max(0, Math.min(100 - box.h, s.y + dy));
           if (snap.enabled) {
             // Convert pixel snap settings to %: size/snap_size are in px, rect in px
             const gridCellX = (snap.size / s.rect.width) * 100;
@@ -2098,8 +2757,8 @@ const Editor = {
             nx = edgeSnap.snappedX ? edgeSnap.nx : this.snapToGrid(nx, gridCellX, threshX);
             ny = edgeSnap.snappedY ? edgeSnap.ny : this.snapToGrid(ny, gridCellY, threshY);
           }
-          w.x = nx;
-          w.y = ny;
+          box.x = nx;
+          box.y = ny;
         } else if (this.resizeState?.id === id) {
           const c = s.side || 'se';
           if (c === 'nw') {
@@ -2109,49 +2768,49 @@ const Editor = {
             const gridCellY = snap.enabled ? (snap.size / s.rect.height) * 100 : 0;
             const threshX = snap.enabled ? (snap.snap_size / s.rect.width) * 100 : 0;
             const threshY = snap.enabled ? (snap.snap_size / s.rect.height) * 100 : 0;
-            w.w = Math.max(6, s.w + (s.x - nx0));
-            w.h = Math.max(5, s.h + (s.y - ny0));
-            w.x = snap.enabled ? this.snapToGrid(nx0, gridCellX, threshX) : nx0;
-            w.y = snap.enabled ? this.snapToGrid(ny0, gridCellY, threshY) : ny0;
+            box.w = Math.max(6, s.w + (s.x - nx0));
+            box.h = Math.max(5, s.h + (s.y - ny0));
+            box.x = snap.enabled ? this.snapToGrid(nx0, gridCellX, threshX) : nx0;
+            box.y = snap.enabled ? this.snapToGrid(ny0, gridCellY, threshY) : ny0;
           } else if (c === 'ne') {
             const ny0 = Math.max(0, Math.min(s.y + s.h - 5, s.y + dy));
             const gridCellY = snap.enabled ? (snap.size / s.rect.height) * 100 : 0;
             const threshY = snap.enabled ? (snap.snap_size / s.rect.height) * 100 : 0;
-            w.w = Math.max(6, Math.min(100 - s.x, s.w + dx));
-            w.h = Math.max(5, s.h + (s.y - ny0));
-            w.y = snap.enabled ? this.snapToGrid(ny0, gridCellY, threshY) : ny0;
+            box.w = Math.max(6, Math.min(100 - s.x, s.w + dx));
+            box.h = Math.max(5, s.h + (s.y - ny0));
+            box.y = snap.enabled ? this.snapToGrid(ny0, gridCellY, threshY) : ny0;
           } else if (c === 'sw') {
             const nx0 = Math.max(0, Math.min(s.x + s.w - 6, s.x + dx));
             const gridCellX = snap.enabled ? (snap.size / s.rect.width) * 100 : 0;
             const threshX = snap.enabled ? (snap.snap_size / s.rect.width) * 100 : 0;
-            w.w = Math.max(6, s.w + (s.x - nx0));
-            w.h = Math.max(5, Math.min(100 - s.y, s.h + dy));
-            w.x = snap.enabled ? this.snapToGrid(nx0, gridCellX, threshX) : nx0;
+            box.w = Math.max(6, s.w + (s.x - nx0));
+            box.h = Math.max(5, Math.min(100 - s.y, s.h + dy));
+            box.x = snap.enabled ? this.snapToGrid(nx0, gridCellX, threshX) : nx0;
           } else if (c === 'w') {
             const nx0 = Math.max(0, Math.min(s.x + s.w - 6, s.x + dx));
             const gridCellX = snap.enabled ? (snap.size / s.rect.width) * 100 : 0;
             const threshX = snap.enabled ? (snap.snap_size / s.rect.width) * 100 : 0;
-            w.w = Math.max(6, s.w + (s.x - nx0));
-            w.x = snap.enabled ? this.snapToGrid(nx0, gridCellX, threshX) : nx0;
+            box.w = Math.max(6, s.w + (s.x - nx0));
+            box.x = snap.enabled ? this.snapToGrid(nx0, gridCellX, threshX) : nx0;
           } else if (c === 'n') {
             const ny0 = Math.max(0, Math.min(s.y + s.h - 5, s.y + dy));
             const gridCellY = snap.enabled ? (snap.size / s.rect.height) * 100 : 0;
             const threshY = snap.enabled ? (snap.snap_size / s.rect.height) * 100 : 0;
-            w.h = Math.max(5, s.h + (s.y - ny0));
-            w.y = snap.enabled ? this.snapToGrid(ny0, gridCellY, threshY) : ny0;
+            box.h = Math.max(5, s.h + (s.y - ny0));
+            box.y = snap.enabled ? this.snapToGrid(ny0, gridCellY, threshY) : ny0;
           } else if (c === 'e') {
-            w.w = Math.max(6, Math.min(100 - s.x, s.w + dx));
+            box.w = Math.max(6, Math.min(100 - s.x, s.w + dx));
           } else if (c === 's') {
-            w.h = Math.max(5, Math.min(100 - s.y, s.h + dy));
+            box.h = Math.max(5, Math.min(100 - s.y, s.h + dy));
           } else {
-            w.w = Math.max(6, Math.min(100 - s.x, s.w + dx));
-            w.h = Math.max(5, Math.min(100 - s.y, s.h + dy));
+            box.w = Math.max(6, Math.min(100 - s.x, s.w + dx));
+            box.h = Math.max(5, Math.min(100 - s.y, s.h + dy));
           }
         }
-        node.style.left = w.x + '%';
-        node.style.top = w.y + '%';
-        node.style.width = w.w + '%';
-        node.style.height = w.h + '%';
+        node.style.left = box.x + '%';
+        node.style.top = box.y + '%';
+        node.style.width = box.w + '%';
+        node.style.height = box.h + '%';
       };
       node.onpointerup = () => {
         const changed = !!(this.dragState?.moved || this.resizeState?.moved || this.rotationState?.moved);
@@ -2169,6 +2828,7 @@ const Editor = {
         }
         this._pendingCollapse = null;
         this.renderProps();
+        this._syncKeyboardPreviewForSelection();
       };
       node.oncontextmenu = e => {
         e.preventDefault();
@@ -2294,12 +2954,229 @@ const Editor = {
     if (type === 'checkbox-list') return { ...base, w: 30, h: 18, props: { label: 'Select items', options: ['First', 'Second', 'Third'] } };
     if (type === 'radio') return { ...base, w: 30, h: 18, props: { label: 'Pick one', options: ['One', 'Two', 'Three'], selected: 'One' } };
     if (type === 'textbox') return { ...base, w: 30, h: 9, props: { label: 'Text Input', placeholder: 'Type here...', value: '' } };
+    if (type === 'directory-person') return { ...base, w: 36, h: 12, props: { label: 'Name', placeholder: 'Type a name', include_email: false, department: '', org_unit: '', min_chars: 2, sources: 'directory', open_table_id: '', open_name_key: '', close_open: true } };
+    if (type === 'checkin-lookup') return { ...base, w: 52, h: 22, props: { scan_widget_id: '', open_table_id: '', device_key: '', name_key: '', directory_table_id: '', device_name_key: '', show_keys: [] } };
     if (type === 'keyboard') return { ...base, w: 60, h: 30, props: { label: 'Keyboard', mode: 'full', visibility: 'on_focus' } };
     return base;
   },
 
   uid() {
     return Math.random().toString(36).slice(2, 8) + '-' + Date.now().toString(36);
+  },
+
+  _directoryKind(p) {
+    return p && (p.source_kind === 'directory_table' || p.source_kind === 'signins') ? p.source_kind : 'google';
+  },
+
+  _ensureDirectoryContext() {
+    if (this._dirCtx) return;
+    this._dirCtx = { loading: true, tables: [], google: false, fields: {} };
+    Promise.all([
+      fetch('/api/data/tables').then((r) => r.ok ? r.json() : { tables: [] }).catch(() => ({ tables: [] })),
+      fetch('/api/google-directory').then((r) => r.ok ? r.json() : { configured: false }).catch(() => ({ configured: false })),
+    ]).then(([list, google]) => {
+      const fields = (this._dirCtx && this._dirCtx.fields) || {};
+      this._dirCtx = { loading: false, tables: (list && list.tables) || [], google: !!(google && google.configured), fields };
+      const selected = this.selectedWidget;
+      const selectedType = selected && (selected.type || selected.widget_type);
+      if (selectedType === 'directory-person' || selectedType === 'checkin-lookup') this.renderProps();
+    });
+  },
+
+  _directorySourceOptions(p) {
+    this._ensureDirectoryContext();
+    const kind = this._directoryKind(p);
+    const ctx = this._dirCtx;
+    const googleOn = !!(ctx && ctx.google);
+    const showGoogle = !ctx || ctx.loading || googleOn || kind === 'google';
+    let html = '';
+    if (showGoogle) {
+      const note = ctx && !ctx.loading && !googleOn ? ' (not set up)' : '';
+      html += `<option value="google" ${kind === 'google' ? 'selected' : ''}>Google directory${note}</option>`;
+    }
+    html += `<option value="directory_table" ${kind === 'directory_table' ? 'selected' : ''}>Directory table</option>`;
+    html += `<option value="signins" ${kind === 'signins' ? 'selected' : ''}>Today's sign-ins</option>`;
+    return html;
+  },
+
+  _directoryTableSourceHtml(w) {
+    this._ensureDirectoryContext();
+    const p = w.props || {};
+    const kind = this._directoryKind(p);
+    const ctx = this._dirCtx || { loading: true, tables: [], fields: {} };
+    if (ctx.loading) return '<p class="tpl-field-help" style="color:#888;">Loading tables…</p>';
+    const tables = (ctx.tables || []).filter((t) => !t.archived_at && (kind === 'signins' ? t.kind !== 'directory' : t.kind === 'directory'));
+    const options = ['<option value="">Choose a table</option>'].concat(tables.map((t) => `<option value="${this.esc(t.id)}" ${p.lookup_table_id === t.id ? 'selected' : ''}>${this.esc(t.name)}</option>`)).join('');
+    const detail = p.lookup_table_id && ctx.fields ? ctx.fields[p.lookup_table_id] : null;
+    let columns = '';
+    if (p.lookup_table_id && !detail) {
+      columns = '<p class="tpl-field-help" style="color:#888;">Loading columns…</p>';
+    } else if (detail) {
+      const fields = (detail.fields || []).filter((f) => f.hidden_in_version == null);
+      const search = new Set(p.search_keys || []);
+      const display = new Set(p.display_keys || []);
+      const checks = (name, selected) => fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0;"><input type="checkbox" data-dir-${name} value="${this.esc(f.key)}" ${selected.has(f.key) ? 'checked' : ''}> ${this.esc(f.label)}${f.pii ? ' <span style="color:#fbbf24;">PII</span>' : ''}</label>`).join('');
+      const labelOpts = fields.map((f) => `<option value="${this.esc(f.key)}" ${p.label_key === f.key ? 'selected' : ''}>${this.esc(f.label)}</option>`).join('');
+      const targets = ((this.currentLayout && this.currentLayout.widgets) || []).filter((x) => x.id !== w.id && ['textbox', 'dropdown', 'radio', 'checkbox', 'checkbox-list'].includes(x.type || x.widget_type));
+      const map = p.fill_map || {};
+      const fills = targets.map((t) => {
+        const col = map[t.id] || '';
+        const opts = ['<option value="">Do not fill</option>'].concat(fields.map((f) => `<option value="${this.esc(f.key)}" ${col === f.key ? 'selected' : ''}>${this.esc(f.label)}${f.pii ? ' (personal)' : ''}</option>`)).join('');
+        const label = (t.props && t.props.label) || t.type || 'Field';
+        return `<label style="display:block;margin:.35rem 0;">${this.esc(label)}<select data-dir-fill="${this.esc(t.id)}" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${opts}</select></label>`;
+      }).join('') || '<p class="tpl-field-help" style="color:#888;">Add another form field to this layout to fill it from a column.</p>';
+      columns = `
+        <div class="prop-group"><label>Columns to search</label>${checks('search', search) || '<p class="tpl-field-help">This table has no columns yet.</p>'}</div>
+        <div class="prop-group"><label>Main label</label><select id="dir-label-key" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="">Choose a column</option>${labelOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">This is the name that fills the search box.</small></div>
+        <div class="prop-group"><label>Also show in suggestions</label>${checks('display', display)}<small class="tpl-field-help" style="display:block;color:#888;">Personal columns are sent to the screen only when they are shown here, or chosen as the main label.</small></div>
+        <div class="prop-group"><label>Fill form fields</label>${fills}<small class="tpl-field-help" style="display:block;color:#888;">A personal column is copied into the form only when it is also shown in the suggestion.</small></div>
+      `;
+    }
+    const noun = kind === 'signins' ? 'sign-in table' : 'directory table';
+    return `
+      <div class="prop-group"><label>${kind === 'signins' ? "Today's sign-ins" : 'Directory table'}</label><select id="dir-lookup-table" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${options}</select><small class="tpl-field-help" style="display:block;color:#888;">${tables.length ? `Search matches the columns you tick on this ${noun}.` : `No ${noun} yet. Create one on the Data tables page.`}</small></div>
+      ${columns}
+    `;
+  },
+
+  _checkinLookupHtml(w) {
+    this._ensureDirectoryContext();
+    const p = w.props || {};
+    const ctx = this._dirCtx || { loading: true, tables: [], fields: {} };
+    const scans = ((this.currentLayout && this.currentLayout.widgets) || []).filter((x) => x.id !== w.id && (x.type === 'textbox' || x.type === 'directory-person' || x.widget_type === 'textbox' || x.widget_type === 'directory-person'));
+    const scanOpts = ['<option value="">Choose the scan box</option>'].concat(scans.map((s) => `<option value="${this.esc(s.id)}" ${p.scan_widget_id === s.id ? 'selected' : ''}>${this.esc((s.props && s.props.label) || s.type || 'Field')}</option>`)).join('');
+    const field = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    if (ctx.loading) {
+      return `<div class="prop-group"><label>Scan field</label><select id="checkin-scan" class="select" style="${field}">${scanOpts}</select></div><p class="tpl-field-help" style="color:#888;">Loading tables…</p>`;
+    }
+    const submissions = (ctx.tables || []).filter((t) => !t.archived_at && t.kind !== 'directory');
+    const directories = (ctx.tables || []).filter((t) => !t.archived_at && t.kind === 'directory');
+    const subOpts = ['<option value="">Choose the check-out table</option>'].concat(submissions.map((t) => `<option value="${this.esc(t.id)}" ${p.open_table_id === t.id ? 'selected' : ''}>${this.esc(t.name)}</option>`)).join('');
+    const dirOpts = ['<option value="">None</option>'].concat(directories.map((t) => `<option value="${this.esc(t.id)}" ${p.directory_table_id === t.id ? 'selected' : ''}>${this.esc(t.name)}</option>`)).join('');
+    const checkout = p.open_table_id && ctx.fields ? ctx.fields[p.open_table_id] : null;
+    const deviceTable = p.directory_table_id && ctx.fields ? ctx.fields[p.directory_table_id] : null;
+    const cols = (detail) => ((detail && detail.fields) || []).filter((f) => f.hidden_in_version == null);
+    const keyOpts = (list, selected, blank) => [blank].concat(list.map((f) => `<option value="${this.esc(f.key)}" ${selected === f.key ? 'selected' : ''}>${this.esc(f.label)}</option>`)).join('');
+    const show = new Set(p.show_keys || []);
+    const showFields = cols(deviceTable).length ? cols(deviceTable) : cols(checkout);
+    const checks = showFields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0;"><input type="checkbox" data-checkin-show value="${this.esc(f.key)}" ${show.has(f.key) ? 'checked' : ''}> ${this.esc(f.label)}</label>`).join('');
+    return `
+      <p class="tpl-field-help" style="color:#888;margin:0 0 .5rem;">After a scan, the kiosk shows who has that device. The canvas preview uses sample text.</p>
+      <div class="prop-group"><label>Scan field</label><select id="checkin-scan" class="select" style="${field}">${scanOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">Turn on Scan mode on that text box or directory search box.</small></div>
+      <div class="prop-group"><label>Check-out table</label><select id="checkin-open" class="select" style="${field}">${subOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">The submissions table the check-out form writes. The latest open row whose device column matches the scan is shown.</small></div>
+      <div class="prop-group"><label>Device column on that form</label><select id="checkin-device" class="select" style="${field}">${keyOpts(cols(checkout), p.device_key, '<option value="">Choose a column</option>')}</select></div>
+      <div class="prop-group"><label>Person column</label><select id="checkin-name" class="select" style="${field}">${keyOpts(cols(checkout), p.name_key, '<option value="">Choose a column</option>')}</select></div>
+      <div class="prop-group"><label>Device directory</label><select id="checkin-directory" class="select" style="${field}">${dirOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional. Matches the scan to the directory key and can supply the device name and model.</small></div>
+      <div class="prop-group"><label>Device name column</label><select id="checkin-device-name" class="select" style="${field}">${keyOpts(showFields, p.device_name_key, '<option value="">Choose a column</option>')}</select></div>
+      <div class="prop-group"><label>Also show</label>${checks || '<p class="tpl-field-help">Pick a table to choose columns.</p>'}</div>
+    `;
+  },
+
+  _wireCheckinLookup(w) {
+    const root = this.el && this.el.props;
+    if (!root) return;
+    const live = () => (this.currentLayout?.widgets || []).find((x) => x.id === w.id) || w;
+    const save = (render) => { this.selectedWidget = live(); this.saveCurrent(); if (render) this.renderProps(); this.renderCanvas(); };
+    const bind = (id, key, render) => {
+      const el = root.querySelector(id);
+      if (!el) return;
+      el.onchange = () => { const widget = live(); widget.props = widget.props || {}; widget.props[key] = el.value; save(render); };
+    };
+    bind('#checkin-scan', 'scan_widget_id', false);
+    bind('#checkin-open', 'open_table_id', true);
+    bind('#checkin-device', 'device_key', false);
+    bind('#checkin-name', 'name_key', false);
+    bind('#checkin-directory', 'directory_table_id', true);
+    bind('#checkin-device-name', 'device_name_key', false);
+    root.querySelectorAll('[data-checkin-show]').forEach((input) => {
+      input.onchange = () => {
+        const widget = live();
+        widget.props = widget.props || {};
+        widget.props.show_keys = Array.from(root.querySelectorAll('[data-checkin-show]:checked')).map((el) => el.value);
+        save(false);
+      };
+    });
+    const need = [live().props && live().props.open_table_id, live().props && live().props.directory_table_id].filter(Boolean);
+    need.forEach((id) => {
+      if (!this._dirCtx || this._dirCtx.loading || this._dirCtx.fields[id] || this._dirCtx.loadingField === id) return;
+      this._dirCtx.loadingField = id;
+      fetch('/api/data/tables/' + encodeURIComponent(id)).then((r) => r.ok ? r.json() : null).then((detail) => {
+        if (!this._dirCtx) return;
+        this._dirCtx.loadingField = null;
+        this._dirCtx.fields[id] = detail || { fields: [] };
+        if (this.selectedWidget && this.selectedWidget.id === w.id) this.renderProps();
+      }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
+    });
+  },
+
+  _wireDirectorySource(w) {
+    const root = this.el && this.el.props;
+    if (!root) return;
+    const live = () => (this.currentLayout?.widgets || []).find((x) => x.id === w.id) || w;
+    const save = (render) => {
+      this.selectedWidget = live();
+      this.saveCurrent();
+      if (render) this.renderProps();
+      this.renderCanvas();
+    };
+    const source = root.querySelector('#dir-source-kind');
+    if (source) source.onchange = () => {
+      const widget = live();
+      widget.props = widget.props || {};
+      widget.props.source_kind = source.value;
+      save(true);
+    };
+    const table = root.querySelector('#dir-lookup-table');
+    if (table) table.onchange = () => {
+      const widget = live();
+      widget.props = widget.props || {};
+      widget.props.lookup_table_id = table.value;
+      widget.props.search_keys = [];
+      widget.props.display_keys = [];
+      widget.props.label_key = '';
+      widget.props.fill_map = {};
+      save(true);
+    };
+    const read = (name) => Array.from(root.querySelectorAll('[data-dir-' + name + ']:checked')).map((input) => input.value);
+    root.querySelectorAll('[data-dir-search], [data-dir-display]').forEach((input) => {
+      input.onchange = () => {
+        const widget = live();
+        widget.props = widget.props || {};
+        widget.props.search_keys = read('search');
+        widget.props.display_keys = read('display');
+        save(false);
+      };
+    });
+    const label = root.querySelector('#dir-label-key');
+    if (label) label.onchange = () => {
+      const widget = live();
+      widget.props = widget.props || {};
+      widget.props.label_key = label.value;
+      const keys = widget.props.search_keys || [];
+      if (label.value && keys.indexOf(label.value) < 0) widget.props.search_keys = keys.concat([label.value]);
+      save(true);
+    };
+    root.querySelectorAll('[data-dir-fill]').forEach((sel) => {
+      sel.onchange = () => {
+        const widget = live();
+        widget.props = widget.props || {};
+        const map = Object.assign({}, widget.props.fill_map || {});
+        if (sel.value) map[sel.dataset.dirFill] = sel.value;
+        else delete map[sel.dataset.dirFill];
+        widget.props.fill_map = map;
+        save(false);
+      };
+    });
+    const id = (live().props || {}).lookup_table_id;
+    if (id && this._dirCtx && !this._dirCtx.loading && !this._dirCtx.fields[id] && this._dirCtx.loadingField !== id) {
+      this._dirCtx.loadingField = id;
+      fetch('/api/data/tables/' + encodeURIComponent(id)).then((r) => r.ok ? r.json() : null).then((detail) => {
+        if (!this._dirCtx) return;
+        this._dirCtx.loadingField = null;
+        this._dirCtx.fields[id] = detail || { fields: [] };
+        if (this.selectedWidget && this.selectedWidget.id === w.id) this.renderProps();
+      }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
+    }
   },
 
   renderProps() {
@@ -2320,18 +3197,44 @@ const Editor = {
         // Rotation / set settings live in the Slideshow pane (own ids and handlers); link to it from here.
         E.props.insertAdjacentHTML('beforeend', '<div class="prop-group" style="margin-top:10px;"><button type="button" class="btn btn-secondary btn-sm" data-open-rotation style="width:100%;">🔁 Rotation &amp; set settings…</button></div>');
         E.props.querySelector('[data-open-rotation]')?.addEventListener('click', () => { this.paneMode = 'slideshow'; this.renderProps(); });
+        this._finishProps();
         return;
       }
       const multi = this._selectionIds();
       if (multi.length > 1) {
         this.renderMultiSelectionProps(multi);
+        this._finishProps();
         return;
       }
       this.renderLayoutWidgetProps(this.selectedWidget);
+      if (this._textEntryWidget(this.selectedWidget)) {
+        const section = this._keyboardSectionHtml();
+        if (section) {
+          this.el.props.insertAdjacentHTML('beforeend', section);
+          const node = this.el.props.querySelector('[data-keyboard-section]');
+          node?.querySelectorAll('[data-keyboard-preview]').forEach(btn => {
+            btn.onclick = () => {
+              this._markKeyboardPreviewManual();
+              this._setKeyboardPreview(btn.getAttribute('data-keyboard-preview'));
+            };
+          });
+          this._wireKeyboardDockControls(node);
+        }
+      }
+      this._finishProps();
       return;
     }
     // mode === 'page' — Canvas Properties for the current layout
     this.renderLayoutCanvasProperties();
+    this._finishProps();
+  },
+
+  _finishProps() {
+    this._updateKeyboardToolbar();
+    if (!this._scrollKeyboardSection) return;
+    this._scrollKeyboardSection = false;
+    const section = this.el?.props?.querySelector('[data-keyboard-section]');
+    if (section && section.scrollIntoView) section.scrollIntoView({ block: 'nearest' });
   },
 
   renderLayoutSlideshowProperties() {
@@ -2622,6 +3525,7 @@ const Editor = {
         </div>
       </details>
     ` : '';
+    const keyboardSection = this._keyboardSectionHtml();
     E.props.insertAdjacentHTML('beforeend', `
       <details class="tpl-prop-section" open>
         <summary><span>Canvas</span><small>${widgets.length} widget${widgets.length === 1 ? '' : 's'}</small></summary>
@@ -2648,8 +3552,78 @@ const Editor = {
           </div>
         </div>
       </details>
+      ${this._interactiveThemeSection(layout)}
+      ${keyboardSection}
       ${widgetList}
     `);
+    const resolutionSel = E.props.querySelector('[data-preview-resolution]');
+    if (resolutionSel) resolutionSel.onchange = () => {
+      this.previewResolution = resolutionSel.value;
+      this.renderCanvas();
+      this.renderProps();
+    };
+    E.props.querySelectorAll('[data-look-preview]').forEach(btn => {
+      btn.onclick = () => {
+        this._lookPreview = btn.getAttribute('data-look-preview') === 'after' ? 'after' : 'before';
+        this.renderCanvas();
+        this.renderProps();
+      };
+    });
+    const modernize = E.props.querySelector('[data-look-modernize]');
+    if (modernize) modernize.onclick = () => this._modernizeLook();
+    const revert = E.props.querySelector('[data-look-revert]');
+    if (revert) revert.onclick = () => this._revertLook();
+    const fixContrast = E.props.querySelector('[data-theme-fix]');
+    if (fixContrast) fixContrast.onclick = () => {
+      const theme = RipleyInteractive.normalizeTheme(layout);
+      this._writeTheme({ surface_text: RipleyInteractive.contrastText(theme.surface) });
+    };
+    E.props.querySelectorAll('[data-theme]').forEach(el => {
+      const write = () => {
+        const key = el.getAttribute('data-theme');
+        if (key === 'preset') {
+          layout.interactive_theme = RipleyInteractive.defaultTheme(el.value);
+          this._lookPreview = '';
+          this.saveCurrent();
+          this.renderCanvas();
+          this.renderProps();
+          return;
+        }
+        if (key === 'font_scale') {
+          const readout = E.props.querySelector('[data-theme-scale-readout]');
+          if (readout) readout.textContent = Number(el.value).toFixed(2);
+          this._writeTheme({ font_scale: Number(el.value) }, { rerenderProps: false });
+          return;
+        }
+        if (key === 'accent') this._writeTheme({ accent: el.value, accent_text: RipleyInteractive.contrastText(el.value) });
+        else this._writeTheme({ [key]: el.value });
+      };
+      el.onchange = write;
+      if (el.type === 'range') el.oninput = write;
+    });
+    E.props.querySelectorAll('[data-keyboard-preview]').forEach(btn => {
+      btn.onclick = () => {
+        this._markKeyboardPreviewManual();
+        this._setKeyboardPreview(btn.getAttribute('data-keyboard-preview'));
+      };
+    });
+    E.props.querySelectorAll('[data-keyboard-dock]').forEach(el => {
+      const write = () => {
+        const key = el.getAttribute('data-keyboard-dock');
+        const patch = {};
+        if (el.type === 'checkbox') patch[key] = !!el.checked;
+        else if (key === 'idle_seconds' || key === 'duration_ms' || key === 'key_scale') patch[key] = Number(el.value);
+        else patch[key] = el.value;
+        this._writeKeyboardDock(patch);
+        const readout = E.props.querySelector('[data-keyboard-scale-readout]');
+        if (readout && key === 'key_scale') readout.textContent = Number(el.value).toFixed(2);
+        this.renderCanvas();
+        if (key === 'show' && el.value === 'always') this.keyboardPreview = 'open';
+        if (key === 'mode' || key === 'show' || key === 'key_color' || key === 'key_text' || key === 'panel_color') this.renderProps();
+      };
+      el.onchange = write;
+      if (el.type === 'range') el.oninput = write;
+    });
     const typeSel = E.props.querySelector('#prop-canvas-layout-type');
     if (typeSel) typeSel.onchange = e => { layout.page_type = e.target.value; this.saveCurrent(); };
     const orientationSel = document.getElementById('prop-layout-orientation');
@@ -2672,9 +3646,11 @@ const Editor = {
         const w = (layout.widgets || []).find(x => x.id === id);
         if (!w) return;
         this.selectedWidgetId = id;
+        this.selectedWidgetIds = [id];
         this.selectedWidget = w;
         this.paneMode = 'widget';
         this.renderProps();
+        this._syncKeyboardPreviewForSelection();
       };
     });
   },
@@ -2948,6 +3924,29 @@ const Editor = {
           <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Used when the button action is Play sound.</small>
         </div>
         <div class="prop-group"><label>Font Size</label><input type="number" data-prop="fontSize" value="${this.esc(String(p.fontSize || 28))}" min="8" max="200" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        ${this._fitTextControl(p)}
+        <div class="prop-group"><label>Look</label>
+          <select data-prop="appearance" data-button-appearance class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
+            <option value="color" ${p.appearance === 'image' ? '' : 'selected'}>Custom color</option>
+            <option value="image" ${p.appearance === 'image' ? 'selected' : ''}>Image</option>
+          </select>
+          <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Choose a color or an image. The label stays the button’s name.</small>
+        </div>
+        <div data-button-color ${p.appearance === 'image' ? 'hidden' : ''}>
+          <div class="prop-group"><label>Background</label><input type="color" data-prop="background" value="${this.esc(/^#[0-9a-f]{6}$/i.test(String(p.background || '')) ? p.background : '#2563eb')}" style="width:100%;height:36px;"></div>
+          <div class="prop-group"><label><input type="checkbox" data-prop="text_color_auto" ${p.text_color_auto !== false && !p.text_color ? 'checked' : ''}> Auto text color</label></div>
+          <div class="prop-group"><label>Text color</label><input type="color" data-prop="text_color" value="${this.esc(/^#[0-9a-f]{6}$/i.test(String(p.text_color || '')) ? p.text_color : '#ffffff')}" style="width:100%;height:36px;"></div>
+        </div>
+        <div data-button-image ${p.appearance === 'image' ? '' : 'hidden'}>
+          <div class="prop-group"><label>Button image</label>
+            <div style="display:flex;gap:.4rem;flex-wrap:wrap;">
+              <button type="button" class="btn btn-secondary btn-sm" data-action="browse-button-image">Choose or upload…</button>
+              <button type="button" class="btn btn-secondary btn-sm" data-action="clear-button-image">Clear</button>
+            </div>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${p.image_url ? this.esc(p.image_url) : 'No image yet. The library is the same one used by image widgets.'}</small>
+          </div>
+          <div class="prop-group"><label>Accessible label</label><input data-prop="label" value="${this.esc(p.label || 'Button')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help" style="display:block;color:#888;">Kept as the button name even when the image is shown. Pressed and disabled states stay visible.</small></div>
+        </div>
       `;
     } else if (w.type === 'dropdown') {
       const optionsVal = Array.isArray(p.options) ? p.options.join('\n') : (p.options || '');
@@ -2961,12 +3960,14 @@ const Editor = {
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'I agree')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="checked" ${p.checked ? 'checked' : ''}> Checked by default</label></div>
+        ${this._choiceAppearanceFields(p, 'checkbox', false)}
       `;
     } else if (w.type === 'checkbox-list') {
       const optionsVal = Array.isArray(p.options) ? p.options.join('\n') : (p.options || '');
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Select items')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Options (one per line)</label><textarea data-prop-options rows="4" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(optionsVal)}</textarea></div>
+        ${this._choiceAppearanceFields(p, 'checkbox', true)}
       `;
     } else if (w.type === 'radio') {
       const optionsVal = Array.isArray(p.options) ? p.options.join('\n') : (p.options || '');
@@ -2974,24 +3975,51 @@ const Editor = {
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Pick one')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Options (one per line)</label><textarea data-prop-options rows="4" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(optionsVal)}</textarea></div>
         <div class="prop-group"><label>Default selected</label><input data-prop="selected" value="${this.esc(p.selected || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        ${this._choiceAppearanceFields(p, 'radio', true)}
       `;
     } else if (w.type === 'textbox') {
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Text Input')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Placeholder</label><input data-prop="placeholder" value="${this.esc(p.placeholder || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        ${this._fitTextControl(p)}
         <div class="prop-group"><label>Default value</label><input data-prop="value" value="${this.esc(p.value || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="multiline" ${p.multiline ? 'checked' : ''}> Multi-line</label></div>
+        <div class="prop-group"><label><input type="checkbox" data-prop="scan_mode" ${p.scan_mode ? 'checked' : ''}> Scan mode</label><small class="tpl-field-help" style="display:block;color:#888;">A barcode or asset-tag scanner types here. The on-screen keyboard stays hidden, the box keeps focus, and Enter looks the device up instead of submitting the form.</small></div>
+        <div class="prop-group"><label>Fill from directory</label><select data-prop="fill_from" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="none" ${(p.fill_from || 'none') === 'none' ? 'selected' : ''}>None</option><option value="email" ${p.fill_from === 'email' ? 'selected' : ''}>Email</option><option value="department" ${p.fill_from === 'department' ? 'selected' : ''}>Department</option></select><small class="tpl-field-help" style="display:block;color:#888;">When someone picks a directory name, this box is filled only if you choose an attribute here.</small></div>
       `;
+    } else if (w.type === 'directory-person') {
+      const sourceKind = this._directoryKind(p);
+      defaultsHtml = `
+        <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Name')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Placeholder</label><input data-prop="placeholder" value="${this.esc(p.placeholder || 'Type a name')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        ${this._fitTextControl(p)}
+        <div class="prop-group"><label><input type="checkbox" data-prop="scan_mode" ${p.scan_mode ? 'checked' : ''}> Scan mode</label><small class="tpl-field-help" style="display:block;color:#888;">A barcode or asset-tag scanner types here. The on-screen keyboard stays hidden, the box keeps focus, and Enter looks the device up instead of submitting the form.</small></div>
+        <div class="prop-group"><label>Source</label><select id="dir-source-kind" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this._directorySourceOptions(p)}</select><small class="tpl-field-help" style="display:block;color:#888;">Google directory is offered when that add-on is set up. A directory table or today's sign-ins searches data you keep on this server.</small></div>
+        <div class="prop-group"><label><input type="checkbox" data-prop="include_email" ${p.include_email ? 'checked' : ''}> Store email on this name</label><small class="tpl-field-help" style="display:block;color:#888;">Suggestions appear after 2–3 characters. Email and department are sent to the screen only when this box, or another field, asks for them.</small></div>
+        <div id="dir-google-only" style="${sourceKind === 'google' ? '' : 'display:none'}">
+        <div class="prop-group"><label>Suggestions from</label><select data-prop="sources" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="directory" ${(p.sources || 'directory') === 'directory' ? 'selected' : ''}>Google directory</option><option value="open" ${p.sources === 'open' ? 'selected' : ''}>Today's open entries</option><option value="both" ${p.sources === 'both' ? 'selected' : ''}>Directory and open entries</option></select></div>
+        <div class="prop-group"><label>Sign-in table id</label><input data-prop="open_table_id" value="${this.esc(p.open_table_id || '')}" placeholder="Blank uses this form's table" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help" style="display:block;color:#888;">Open entries are people who submitted that form today and have not been signed out.</small></div>
+        <div class="prop-group"><label>Name field key on that form</label><input data-prop="open_name_key" value="${this.esc(p.open_name_key || '')}" placeholder="full_name" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label><input type="checkbox" data-prop="close_open" ${p.close_open !== false ? 'checked' : ''}> Close the open entry when this form is submitted</label></div>
+        <div class="prop-group"><label>Department filter</label><input data-prop="department" value="${this.esc(p.department || '')}" placeholder="Optional" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Org unit filter</label><input data-prop="org_unit" value="${this.esc(p.org_unit || '')}" placeholder="/Engineering" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        </div>
+        <div class="prop-group"><label>Characters before suggestions</label><select data-prop="min_chars" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="2" ${String(p.min_chars || 2) === '2' ? 'selected' : ''}>2</option><option value="3" ${String(p.min_chars) === '3' ? 'selected' : ''}>3</option></select></div>
+        <div id="dir-table-only" style="${sourceKind === 'google' ? 'display:none' : ''}">${this._directoryTableSourceHtml(w)}</div>
+      `;
+    } else if (w.type === 'checkin-lookup') {
+      defaultsHtml = this._checkinLookupHtml(w);
     } else if (w.type === 'keyboard') {
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Keyboard')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
-        <div class="prop-group"><label>Mode</label>
+        <div class="prop-group"><label>Keys</label>
           <select data-prop="mode" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
-            <option value="full" ${(p.mode || 'full') === 'full' ? 'selected' : ''}>Full keyboard</option>
+            <option value="full" ${(p.mode || 'full') === 'full' ? 'selected' : ''}>Letters</option>
             <option value="number" ${p.mode === 'number' ? 'selected' : ''}>Number pad</option>
-            <option value="full_keyboard" ${p.mode === 'full_keyboard' ? 'selected' : ''}>Full keyboard + symbols</option>
+            <option value="full_keyboard" ${p.mode === 'full_keyboard' ? 'selected' : ''}>Letters and symbols</option>
           </select>
         </div>
+        <p class="tpl-field-help" style="color:#888;margin:.25rem 0 0;">Slide, colors, and the Keyboard open preview are under Canvas → On-screen keyboard.</p>
       `;
     }
     // Preset metadata is normalized to lowercase when it is fetched. Layouts
@@ -3014,6 +4042,10 @@ const Editor = {
     // immediate (no confirm) per the editor UI; Duplicate offsets by +2
     // in both axes so the copy is visibly distinct from the source.
     const wTypeLabel = this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type;
+    const geom = this.displayBox(w);
+    const openHide = this._keyboardEditingOpen()
+      ? `<div class="prop-group"><label style="display:flex;align-items:center;gap:.5rem;cursor:pointer;"><input type="checkbox" data-open-hidden ${geom.hidden ? 'checked' : ''}> <span>Hide while the keyboard is open</span></label><small class="tpl-field-help" style="display:block;color:#888;">This applies only to the keyboard-open arrangement. The closed layout is unchanged.</small></div>`
+      : '';
     E.props.insertAdjacentHTML('beforeend', `
       <div class="tpl-widget-actions" style="display:flex;gap:.5rem;margin:0 0 .75rem 0;">
         <button type="button" id="btn-duplicate-widget" class="btn btn-secondary" style="flex:1;">\u2398 Duplicate</button>
@@ -3021,22 +4053,23 @@ const Editor = {
       </div>
       <div style="font-size:.75rem;color:var(--text-dim);margin:0 0 .5rem 0;">Selected: <strong style="color:var(--text);">${this.esc(wTypeLabel)}</strong></div>
       ${presetHtml}${defaultsHtml ? `<details class="tpl-prop-section" open>
-        <summary><span>Defaults</span><small>${this.esc(w.type)} default values</small></summary>
+        <summary><span>Defaults</span><small>${this.esc(wTypeLabel)} default values</small></summary>
         <div class="tpl-prop-section-body">${defaultsHtml}</div>
       </details>` : ''}
       <details class="tpl-prop-section">
-        <summary><span>Position</span><small>x:${w.x.toFixed(1)} y:${w.y.toFixed(1)} w:${w.w.toFixed(1)} h:${w.h.toFixed(1)} z:${w.z}</small></summary>
+        <summary><span>Position</span><small>x:${geom.x.toFixed(1)} y:${geom.y.toFixed(1)} w:${geom.w.toFixed(1)} h:${geom.h.toFixed(1)} z:${w.z}${this._keyboardEditingOpen() ? ' · keyboard open' : ''}</small></summary>
         <div class="tpl-prop-section-body">
           <div class="prop-row" style="display:flex;gap:8px;">
-            <div class="prop-group" style="flex:1;"><label>X %</label><input type="number" data-field="x" value="${w.x.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
-            <div class="prop-group" style="flex:1;"><label>Y %</label><input type="number" data-field="y" value="${w.y.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+            <div class="prop-group" style="flex:1;"><label>X %</label><input type="number" data-field="x" value="${geom.x.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+            <div class="prop-group" style="flex:1;"><label>Y %</label><input type="number" data-field="y" value="${geom.y.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
           </div>
           <div class="prop-row" style="display:flex;gap:8px;">
-            <div class="prop-group" style="flex:1;"><label>W %</label><input type="number" data-field="w" value="${w.w.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
-            <div class="prop-group" style="flex:1;"><label>H %</label><input type="number" data-field="h" value="${w.h.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+            <div class="prop-group" style="flex:1;"><label>W %</label><input type="number" data-field="w" value="${geom.w.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+            <div class="prop-group" style="flex:1;"><label>H %</label><input type="number" data-field="h" value="${geom.h.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
           </div>
           <div class="prop-group"><label>Z Index</label><input type="number" min="0" step="1" data-field="z" value="${Math.max(0, Number(w.z ?? 0))}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
           <div class="prop-group"><label>Rotation (degrees)</label><input type="number" min="-180" max="180" step="1" data-prop="rotation" value="${rotation}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help">Rotate this widget around its center. Range: −180° to 180°.</small></div>
+          ${openHide}
         </div>
       </details>
     `);
@@ -3272,7 +4305,37 @@ const Editor = {
         // keep hitting the object the canvas is actually rendering, even
         // if a previous save round-trip swapped the array contents.
         const live = (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
-        if (i.type === 'checkbox') live.props[k] = i.checked;
+        const choiceType = live.type || live.widget_type;
+        const choiceStyles = choiceType === 'radio'
+          ? { ring: 1, tile: 1, toggle: 1, image: 1 }
+          : { rounded: 1, circle: 1, toggle: 1, tile: 1, mark: 1, image: 1 };
+        if (k === 'control_size_mode') {
+          if (i.value === 'custom') {
+            const range = this.el.props.querySelector('[data-prop="control_size"]');
+            const n = Number(range && range.value);
+            live.props.control_size = Number.isFinite(n) ? Math.max(0.5, Math.min(3, Math.round(n * 100) / 100)) : 1;
+          } else delete live.props.control_size;
+        } else if (k === 'control_size') {
+          const n = Number(i.value);
+          live.props.control_size = Number.isFinite(n) ? Math.max(0.5, Math.min(3, Math.round(n * 100) / 100)) : 1;
+          const readout = this.el.props.querySelector('[data-choice-size-readout]');
+          if (readout) readout.textContent = Number(live.props.control_size).toFixed(1) + '× the text size (0.5×–3×).';
+        } else if (k === 'control_style') {
+          if (choiceStyles[i.value]) live.props.control_style = i.value;
+          else delete live.props.control_style;
+        } else if (k === 'control_colors') {
+          if (!i.checked) {
+            delete live.props.control_checked_color;
+            delete live.props.control_unchecked_color;
+          } else {
+            const on = this.el.props.querySelector('[data-choice-on]');
+            const off = this.el.props.querySelector('[data-choice-off]');
+            if (on && /^#[0-9a-fA-F]{6}$/.test(on.value)) live.props.control_checked_color = on.value;
+            if (off && /^#[0-9a-fA-F]{6}$/.test(off.value)) live.props.control_unchecked_color = off.value;
+          }
+        } else if (k === 'control_checked_color' || k === 'control_unchecked_color') {
+          if (/^#[0-9a-fA-F]{6}$/.test(i.value)) live.props[k] = i.value;
+        } else if (i.type === 'checkbox') live.props[k] = i.checked;
         else if (k === 'output_fps') {
           const parsed = Number(i.value);
           live.props[k] = Number.isFinite(parsed) ? Math.max(1, Math.min(30, Math.round(parsed))) : 5;
@@ -3296,6 +4359,11 @@ const Editor = {
           live.props[k] = radius;
           i.value = String(radius);
         } else live.props[k] = i.value;
+        // A color edit on a button that has never stored a look is the moment it becomes a custom color.
+        // Opening the panel shows Custom color and #2563eb without writing appearance.
+        if (live.type === 'button' && (k === 'background' || k === 'text_color' || k === 'text_color_auto') && live.props.appearance !== 'image' && live.props.appearance !== 'color') {
+          live.props.appearance = 'color';
+        }
         if ((w.type === 'rectangle' || w.type === 'image') && k === 'radius') {
           const radius = Math.max(0, Math.min(999, Number(i.value) || 0));
           live.props.radius = radius;
@@ -3309,6 +4377,8 @@ const Editor = {
         this.renderCanvas();
       };
     });
+    if (w.type === 'directory-person') this._wireDirectorySource(w);
+    if (w.type === 'checkin-lookup') this._wireCheckinLookup(w);
     if (w.type === 'image') {
       const liveImage = () => (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
       const library = E.props.querySelector('[data-image-library]');
@@ -3559,6 +4629,84 @@ const Editor = {
     // Font picker "Browse…" buttons live in the props panel next to
     // the font_family input. We delegate the click here (rather than
     // inline onclick) so the handler survives prop-panel re-renders.
+    if (w.type === 'button') {
+      const liveButton = () => (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
+      const appearance = E.props.querySelector('[data-button-appearance]');
+      const colorBox = E.props.querySelector('[data-button-color]');
+      const imageBox = E.props.querySelector('[data-button-image]');
+      const syncLook = () => {
+        const mode = appearance && appearance.value === 'image' ? 'image' : 'color';
+        if (colorBox) colorBox.hidden = mode !== 'color';
+        if (imageBox) imageBox.hidden = mode !== 'image';
+      };
+      if (appearance) appearance.addEventListener('change', () => { syncLook(); this.renderCanvas(); });
+      syncLook();
+      const browse = E.props.querySelector('[data-action="browse-button-image"]');
+      if (browse) browse.onclick = () => {
+        if (typeof FileBrowser === 'undefined') return;
+        FileBrowser.open('images', (url) => {
+          const live = liveButton();
+          live.props.image_url = url;
+          live.props.appearance = 'image';
+          this.selectedWidget = live;
+          this.saveCurrent();
+          this.renderCanvas();
+          this.renderProps();
+        });
+      };
+      const clear = E.props.querySelector('[data-action="clear-button-image"]');
+      if (clear) clear.onclick = () => {
+        const live = liveButton();
+        delete live.props.image_url;
+        this.selectedWidget = live;
+        this.saveCurrent();
+        this.renderCanvas();
+        this.renderProps();
+      };
+    }
+    if (w.type === 'checkbox' || w.type === 'checkbox-list' || w.type === 'radio') {
+      const liveChoice = () => (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
+      const styleSel = E.props.querySelector('[data-choice-style]');
+      const sizeSel = E.props.querySelector('[data-choice-size-mode]');
+      const customSize = E.props.querySelector('[data-choice-size-custom]');
+      const images = E.props.querySelector('[data-choice-images]');
+      const colors = E.props.querySelector('[data-choice-colors]');
+      const colorToggle = E.props.querySelector('[data-choice-color-toggle]');
+      const syncChoice = () => {
+        if (customSize) customSize.hidden = !sizeSel || sizeSel.value !== 'custom';
+        if (images) images.hidden = !styleSel || styleSel.value !== 'image';
+        if (colors) colors.hidden = !colorToggle || !colorToggle.checked;
+      };
+      if (styleSel) styleSel.addEventListener('change', syncChoice);
+      if (sizeSel) sizeSel.addEventListener('change', syncChoice);
+      if (colorToggle) colorToggle.addEventListener('change', syncChoice);
+      syncChoice();
+      E.props.querySelectorAll('[data-action="browse-control-image"]').forEach(button => {
+        button.onclick = () => {
+          if (typeof FileBrowser === 'undefined') return;
+          const which = button.dataset.which === 'on' ? 'control_image_on' : 'control_image_off';
+          FileBrowser.open('images', (url) => {
+            const live = liveChoice();
+            live.props[which] = url;
+            live.props.control_style = 'image';
+            this.selectedWidget = live;
+            this.saveCurrent();
+            this.renderCanvas();
+            this.renderProps();
+          });
+        };
+      });
+      E.props.querySelectorAll('[data-action="clear-control-image"]').forEach(button => {
+        button.onclick = () => {
+          const live = liveChoice();
+          delete live.props[button.dataset.which === 'on' ? 'control_image_on' : 'control_image_off'];
+          this.selectedWidget = live;
+          this.saveCurrent();
+          this.renderCanvas();
+          this.renderProps();
+        };
+      });
+    }
     E.props.querySelectorAll('button[data-action="browse-font"]').forEach(b => {
       b.onclick = (ev) => {
         ev.preventDefault();
@@ -3622,12 +4770,36 @@ const Editor = {
       i.oninput = () => {
         const k = i.dataset.field;
         const live = (this.currentLayout?.widgets)?.find(x => x.id === w.id) || w;
-        live[k] = k === 'z' ? Math.max(0, parseInt(i.value || '1', 10)) : parseFloat(i.value || '0');
+        const value = k === 'z' ? Math.max(0, parseInt(i.value || '1', 10)) : parseFloat(i.value || '0');
+        if (k === 'z' || !this._keyboardEditingOpen()) live[k] = value;
+        else {
+          const box = this._keyboardEditBox(live);
+          box[k] = value;
+          if (box !== live) box.hidden = false;
+        }
         this.selectedWidget = live;
         this.saveCurrent();
         this.renderCanvas();
       };
     });
+    const openHidden = E.props.querySelector('[data-open-hidden]');
+    if (openHidden) openHidden.onchange = () => {
+      const live = (this.currentLayout?.widgets)?.find(x => x.id === w.id) || w;
+      const box = this._keyboardEditBox(live);
+      if (box !== live) box.hidden = !!openHidden.checked;
+      this.selectedWidget = live;
+      this.saveCurrent();
+      this.renderCanvas();
+    };
+  },
+
+  _buttonContrast(color) {
+    const m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(color || '').trim());
+    if (!m) return '#ffffff';
+    let h = m[1];
+    if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+    const r = parseInt(h.slice(0, 2), 16), g = parseInt(h.slice(2, 4), 16), b = parseInt(h.slice(4, 6), 16);
+    return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.58 ? '#0f172a' : '#ffffff';
   },
 
   getWidgetLabel(t) {
@@ -3637,7 +4809,7 @@ const Editor = {
       webpage: 'Web Page', calendar: 'Calendar', news: 'News Ticker', music: 'Music',
       rectangle: 'Shape', button: 'Button', dropdown: 'Drop-down',
       checkbox: 'Checkbox', 'checkbox-list': 'Checkbox List', radio: 'Radio Buttons',
-      textbox: 'Text Box', keyboard: 'Keyboard',
+      textbox: 'Text Box', 'directory-person': 'Directory search box', 'checkin-lookup': 'Check-in lookup', keyboard: 'Keyboard',
     };
     return labels[t] || t;
   },
@@ -3647,7 +4819,7 @@ const Editor = {
     const name = prompt('Layout name:', 'Untitled Layout');
     if (!name) return;
     // `layouts` columns: id, name, interactive, page_type, timing_mode, duration, shuffle, items, created_at, updated_at
-    const layout = { id: '', name: name.trim(), interactive: false, page_type: 'single', timing_mode: 'global', duration: 15, shuffle: false, folder_id: this.browserFolderId || null, items: [], widgets: [] };
+    const layout = { id: '', name: name.trim(), interactive: false, page_type: 'single', timing_mode: 'global', duration: 15, shuffle: false, folder_id: this.browserFolderId || null, items: [], widgets: [], interactive_theme: (typeof RipleyInteractive !== 'undefined' ? RipleyInteractive.defaultTheme('dark') : { version: 1, preset: 'dark' }) };
     try {
       const saved = await API.saveLayout(layout);
       this.layouts.unshift(saved);
@@ -3986,6 +5158,7 @@ const Editor = {
     }
     this._updateZoomLabel();
     this._fitTrafficTemplateText?.();
+    this._applyInteractivePreviewScale?.();
     this._setZoomMenuOpen(false);
   },
 

@@ -67,6 +67,13 @@ pub enum WidgetType {
     Radio,
     Textbox,
     Keyboard,
+    /// Kiosk name lookup against the synced Google Workspace directory.
+    /// The player shows matches only after a few characters, never the whole list.
+    #[serde(rename = "directory-person")]
+    DirectoryPerson,
+    /// Shows who currently has a scanned device, from the latest open checkout.
+    #[serde(rename = "checkin-lookup")]
+    CheckinLookup,
 }
 
 fn default_canvas_orientation() -> String { "landscape".to_string() }
@@ -108,6 +115,10 @@ pub struct Layout {
     /// publish time so every revision snapshot records what it collects.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_capture: Option<serde_json::Value>,
+    /// Interactive look. Absent or version 0 keeps the classic widget markup.
+    /// Version 1 is the shared theme (scale, controls, preview).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interactive_theme: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -426,4 +437,102 @@ pub struct NewsHeadline {
     pub pub_date: String,
     #[serde(default)]
     pub source: String,
+}
+
+#[cfg(test)]
+mod keyboard_layout_compat {
+    use super::*;
+    use serde_json::json;
+
+    fn layout(value: serde_json::Value) -> Layout {
+        serde_json::from_value(value).expect("layout json")
+    }
+
+    #[test]
+    fn old_layouts_without_a_keyboard_dock_keep_their_geometry() {
+        let raw = json!({
+            "id": "lobby", "name": "Lobby",
+            "widgets": [{
+                "id": "keys", "widget_type": "keyboard",
+                "x": 0.0, "y": 70.0, "w": 100.0, "h": 28.0, "z": 5,
+                "props": {"label": "Keyboard", "mode": "full", "visibility": "on_focus"}
+            }, {
+                "id": "name", "type": "textbox",
+                "x": 10.0, "y": 60.0, "w": 40.0, "h": 8.0, "z": 2,
+                "props": {"label": "Name"}
+            }]
+        });
+        let parsed = layout(raw);
+        assert_eq!(parsed.widgets[0].widget_type, WidgetType::Keyboard);
+        assert_eq!(parsed.widgets[1].widget_type, WidgetType::Textbox);
+        assert_eq!(parsed.widgets[1].y, 60.0);
+        assert!(parsed.widgets[1].props.get("open_state").is_none());
+        assert!(parsed.widgets[0].props.get("dock").is_none());
+        let back = serde_json::to_value(&parsed).unwrap();
+        assert!(back.get("keyboard").is_none());
+        let again = layout(back);
+        assert_eq!(again.widgets[1].x, 10.0);
+        assert_eq!(again.widgets[0].h, 28.0);
+    }
+
+    #[test]
+    fn keyboard_dock_and_open_state_round_trip_without_moving_the_closed_layout() {
+        let raw = json!({
+            "id": "lobby", "name": "Lobby",
+            "widgets": [{
+                "id": "keys", "widget_type": "keyboard",
+                "x": 0.0, "y": 72.0, "w": 100.0, "h": 26.0, "z": 8,
+                "props": {
+                    "mode": "full", "visibility": "on_focus",
+                    "dock": {
+                        "mode": "custom", "idle_seconds": 30, "duration_ms": 250,
+                        "animate": true, "panel": "centered",
+                        "key_color": "#334155", "key_text": "#ffffff", "key_scale": 1.1
+                    }
+                }
+            }, {
+                "id": "name", "widget_type": "textbox",
+                "x": 10.0, "y": 64.0, "w": 40.0, "h": 8.0, "z": 2,
+                "props": {"label": "Name", "open_state": {"x": 10.0, "y": 20.0, "w": 40.0, "h": 8.0, "hidden": false}}
+            }, {
+                "id": "logo", "widget_type": "image",
+                "x": 4.0, "y": 4.0, "w": 20.0, "h": 12.0, "z": 1,
+                "props": {"url": "/uploads/images/logo.png", "open_state": {"hidden": true}}
+            }]
+        });
+        let parsed = layout(raw);
+        assert_eq!(parsed.widgets[1].x, 10.0);
+        assert_eq!(parsed.widgets[1].y, 64.0);
+        assert_eq!(parsed.widgets[1].props["open_state"]["y"], 20.0);
+        assert_eq!(parsed.widgets[0].props["dock"]["mode"], "custom");
+        assert_eq!(parsed.widgets[0].props["dock"]["idle_seconds"], 30);
+        assert_eq!(parsed.widgets[2].props["open_state"]["hidden"], true);
+        assert_eq!(parsed.widgets[2].y, 4.0);
+        let back = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(back["widgets"][1]["x"], 10.0);
+        assert_eq!(back["widgets"][1]["y"], 64.0);
+        assert_eq!(back["widgets"][1]["props"]["open_state"]["y"], 20.0);
+        assert_eq!(back["widgets"][0]["props"]["dock"]["panel"], "centered");
+        let again = layout(back);
+        assert_eq!(again.widgets[0].props["dock"]["duration_ms"], 250);
+        assert!(again.widgets[1].props["label"].as_str().unwrap() == "Name");
+    }
+
+    #[test]
+    fn interactive_theme_is_optional_and_round_trips() {
+        let classic = json!({"id": "l", "name": "Classic", "widgets": []});
+        let parsed = layout(classic);
+        assert!(parsed.interactive_theme.is_none());
+        let back = serde_json::to_value(&parsed).unwrap();
+        assert!(back.get("interactive_theme").is_none());
+        let modern = json!({
+            "id": "l", "name": "Modern", "widgets": [],
+            "interactive_theme": {"version": 1, "preset": "dark", "accent": "#2563eb"}
+        });
+        let parsed_modern = layout(modern);
+        assert_eq!(parsed_modern.interactive_theme.as_ref().unwrap()["version"], 1);
+        assert_eq!(parsed_modern.interactive_theme.as_ref().unwrap()["preset"], "dark");
+        let again = serde_json::to_value(&parsed_modern).unwrap();
+        assert_eq!(again["interactive_theme"]["accent"], "#2563eb");
+    }
 }

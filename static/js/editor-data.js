@@ -3,7 +3,7 @@
 (function () {
   'use strict';
   if (typeof Editor === 'undefined') return;
-  const FORM_TYPES = { textbox: 1, dropdown: 1, radio: 1, checkbox: 1, 'checkbox-list': 1 };
+  const FORM_TYPES = { textbox: 1, dropdown: 1, radio: 1, checkbox: 1, 'checkbox-list': 1, 'directory-person': 1 };
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"'`]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' })[c]);
   const inputStyle = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);box-sizing:border-box;';
 
@@ -57,9 +57,12 @@
     },
     fieldTypeFor(w) {
       const p = w.props || {};
-      if (w.type === 'checkbox') return { type: 'bool', config: {} };
-      if (w.type === 'checkbox-list') return { type: 'multiselect', config: { options: p.options || [] } };
-      if (w.type === 'dropdown' || w.type === 'radio') return { type: 'select', config: { options: p.options || [] } };
+      const type = w.type || w.widget_type;
+      if (type === 'checkbox') return { type: 'bool', config: {} };
+      if (type === 'checkbox-list') return { type: 'multiselect', config: { options: p.options || [] } };
+      if (type === 'dropdown' || type === 'radio') return { type: 'select', config: { options: p.options || [] } };
+      // The directory search box saves the display name into a text column.
+      if (type === 'directory-person') return { type: 'text', config: {} };
       return { type: p.multiline ? 'long_text' : 'text', config: {} };
     },
   };
@@ -88,7 +91,7 @@
   const FORM_LABEL_STYLE = 'display:block;margin:6px 0 2px;font-size:.78rem;color:var(--text-dim,#888);';
 
   function formWidgetsOf(layout) {
-    return (layout.widgets || []).filter((w) => FORM_TYPES[w.type]).slice().sort((a, b) => (Number(a.y) || 0) - (Number(b.y) || 0) || (Number(a.x) || 0) - (Number(b.x) || 0));
+    return (layout.widgets || []).filter((w) => FORM_TYPES[w.type || w.widget_type]).slice().sort((a, b) => (Number(a.y) || 0) - (Number(b.y) || 0) || (Number(a.x) || 0) - (Number(b.x) || 0));
   }
   const widgetName = (w) => (w.props && (w.props.label || w.props.placeholder)) || w.type;
 
@@ -114,7 +117,7 @@
     if (primary) w.props.data_field_id = primary; else delete w.props.data_field_id;
     if (dest === 'esign' && value === '$pin' && w.type === 'textbox') w.props.masked = true;
   }
-  IX.mapOf = mapOf; IX.setMap = setMap;
+  IX.mapOf = mapOf; IX.setMap = setMap; IX.formWidgetsOf = formWidgetsOf;
 
   function draftFrom(info, layout) {
     const b = info.binding || {};
@@ -466,7 +469,7 @@
   Editor.renderLayoutWidgetProps = function (w) {
     origWidget.apply(this, arguments);
     const layout = this.currentLayout;
-    if (!layout || !w || !FORM_TYPES[w.type] || !this.el.props) return;
+    if (!layout || !w || !FORM_TYPES[w.type || w.widget_type] || !this.el.props) return;
     this.el.props.insertAdjacentHTML('beforeend', `
       <details class="tpl-prop-section" open id="ix-field-section">
         <summary><span>Saves to field</span><small id="ix-field-summary"></small></summary>
@@ -475,29 +478,73 @@
     this.ixRenderFieldBinding(layout, w);
   };
 
+  // The table the inspector can bind into: the saved binding, or the table
+  // currently chosen under Send data to (even before that choice is saved).
+  async function chosenDataTable(info, layout) {
+    const saved = (info && (info.table || (info.data && info.data.table))) || null;
+    const savedFields = ((info && info.data && info.data.fields) || (info && info.fields) || []).filter((f) => f && f.hidden_in_version == null);
+    if (saved && saved.id) return { table: saved, fields: savedFields };
+    const draft = (typeof Editor !== 'undefined' && Editor._ixDraft) || null;
+    const destinations = (draft && draft.destinations) || (info && info.destinations) || ['data'];
+    const tableId = draft && draft.layoutId === layout.id && destinations.includes('data') ? draft.table_id : null;
+    if (!tableId) return null;
+    try {
+      const detail = await api('GET', `/api/data/tables/${encodeURIComponent(tableId)}`);
+      const table = detail.table || { id: tableId, name: tableId };
+      return { table, fields: (detail.fields || []).filter((f) => f && f.hidden_in_version == null) };
+    } catch (_) {
+      return null;
+    }
+  }
+  IX.chosenDataTable = chosenDataTable;
+
+  function fieldOptions(fields, current, usedHere) {
+    return fields.map((x) => `<option value="${esc(x.id)}" ${x.id === current ? 'selected' : ''}>${esc(x.label)} · ${esc(x.type)}${usedHere.has(x.id) ? ' (used by another widget)' : ''}</option>`).join('');
+  }
+
   /* Per-widget: one "saves to" line for each destination saved on the layout. */
   Editor.ixRenderFieldBinding = async function (layout, w, force) {
     const body = document.getElementById('ix-field-body');
     if (!body) return;
     let info;
     try { info = await IX.binding(layout.id, force); } catch (e) { body.innerHTML = `<small style="color:#fca5a5;">${esc(e.message)}</small>`; return; }
-    if (!document.body.contains(body) || this.selectedWidget !== w) return;
+    const selected = this.selectedWidget;
+    if (!document.body.contains(body) || !selected || (selected !== w && selected.id !== w.id)) return;
     const dests = orderDests(info.destinations || ['data']);
     const summary = document.getElementById('ix-field-summary');
     const parts = [];
-    const used = (dest) => new Set((layout.widgets || []).filter((x) => x !== w && mapOf(x, dest)).map((x) => mapOf(x, dest)));
+    const used = (dest) => new Set((layout.widgets || []).filter((x) => x !== w && x.id !== w.id && mapOf(x, dest)).map((x) => mapOf(x, dest)));
     const labels = [];
+    const widgetType = w.type || w.widget_type;
     if (dests.includes('data')) {
-      if (!info.table) parts.push('<small class="tpl-field-help" style="color:#888;display:block;">Data collection: choose a table under “Send data to” (above) to save this widget into a field.</small>');
+      const chosen = await chosenDataTable(info, layout);
+      if (!document.body.contains(body) || !this.selectedWidget || (this.selectedWidget !== w && this.selectedWidget.id !== w.id)) return;
+      if (!chosen) {
+        body.__chosenTable = null;
+        parts.push('<small class="tpl-field-help" style="color:#888;display:block;">Data collection: choose a table under “Send data to” (above) to save this widget into a field.</small>');
+      }
       else {
-        const fields = ((info.data && info.data.fields) || info.fields || []).filter((f) => f.hidden_in_version == null);
+        const fields = chosen.fields;
         const cur = mapOf(w, 'data'), usedHere = used('data'), f = fields.find((x) => x.id === cur);
         labels.push(f ? f.label : '');
-        parts.push(`<div class="prop-group"><label>${dests.length > 1 ? 'Data collection · ' : ''}Field in “${esc(info.table.name)}”</label>
+        const nameLabel = widgetType === 'directory-person' ? 'Name' : 'Field';
+        parts.push(`<div class="prop-group"><label>${dests.length > 1 ? 'Data collection · ' : ''}${nameLabel} in “${esc(chosen.table.name)}”</label>
           <select data-map="data" style="${inputStyle}"><option value="">— Not saved (goes to “New data”) —</option>
-          ${fields.map((x) => `<option value="${esc(x.id)}" ${x.id === cur ? 'selected' : ''}>${esc(x.label)} · ${esc(x.type)}${usedHere.has(x.id) ? ' (used by another widget)' : ''}</option>`).join('')}</select>
+          ${fieldOptions(fields, cur, usedHere)}</select>
           ${cur && !f ? '<div style="color:#fde68a;font-size:.8rem;">⚠ The field this widget saved to is hidden or gone. Pick another one.</div>' : ''}
           <button type="button" class="btn btn-secondary btn-sm" id="ix-add-field" style="width:100%;margin-top:4px;">＋ Add a field for this</button></div>`);
+        if (widgetType === 'directory-person' && w.props && w.props.include_email) {
+          const attrs = w.props.attribute_fields || {};
+          const emailCur = attrs.email || '';
+          const emailField = fields.find((x) => x.id === emailCur);
+          if (emailField) labels.push(emailField.label);
+          parts.push(`<div class="prop-group"><label>Email in “${esc(chosen.table.name)}”</label>
+            <select data-attr="email" style="${inputStyle}"><option value="">— Do not save email —</option>
+            ${fieldOptions(fields, emailCur, usedHere)}</select>
+            <small class="tpl-field-help" style="display:block;color:#888;">Saved when a suggestion includes an email. The name above is still the display name.</small>
+            <button type="button" class="btn btn-secondary btn-sm" data-add-attr="email" style="width:100%;margin-top:4px;">＋ Add a field for email</button></div>`);
+        }
+        body.__chosenTable = chosen.table;
       }
     }
     if (dests.includes('esign')) {
@@ -528,13 +575,14 @@
       this.saveCurrent({ silent: true });
       this.ixRenderFieldBinding(layout, w);
     });
+    const tableId = body.__chosenTable && body.__chosenTable.id;
     const add = body.querySelector('#ix-add-field');
     if (add) add.onclick = async () => {
       const label = window.prompt('Field label', (w.props && w.props.label) || 'New field');
-      if (label == null || !label.trim()) return;
+      if (label == null || !label.trim() || !tableId) return;
       const t = IX.fieldTypeFor(w);
       try {
-        const res = await api('POST', `/api/data/tables/${encodeURIComponent(info.table.id)}/fields`, { label: label.trim(), type: t.type, config: t.config });
+        const res = await api('POST', `/api/data/tables/${encodeURIComponent(tableId)}/fields`, { label: label.trim(), type: t.type, config: t.config });
         const field = res.field || (res.fields || []).slice(-1)[0];
         if (field && field.id) setMap(w, 'data', field.id, dests);
         await this.saveCurrent({ silent: true });
@@ -542,6 +590,29 @@
         this.ixRenderFieldBinding(layout, w);
       } catch (e) { window.alert(`Could not add the field: ${e.message}`); }
     };
+    const setAttr = (name, value) => {
+      w.props = w.props || {};
+      const attrs = Object.assign({}, w.props.attribute_fields || {});
+      if (value) attrs[name] = value; else delete attrs[name];
+      if (Object.keys(attrs).length) w.props.attribute_fields = attrs; else delete w.props.attribute_fields;
+    };
+    body.querySelectorAll('[data-attr]').forEach((sel) => sel.onchange = (e) => {
+      setAttr(sel.dataset.attr, e.target.value);
+      this.saveCurrent({ silent: true });
+      this.ixRenderFieldBinding(layout, w);
+    });
+    body.querySelectorAll('[data-add-attr]').forEach((btn) => btn.onclick = async () => {
+      const label = window.prompt('Field label', btn.dataset.addAttr === 'email' ? 'Email' : 'Field');
+      if (label == null || !label.trim() || !tableId) return;
+      try {
+        const res = await api('POST', `/api/data/tables/${encodeURIComponent(tableId)}/fields`, { label: label.trim(), type: btn.dataset.addAttr === 'email' ? 'email' : 'text', config: {} });
+        const field = res.field || (res.fields || []).slice(-1)[0];
+        if (field && field.id) setAttr(btn.dataset.addAttr, field.id);
+        await this.saveCurrent({ silent: true });
+        await IX.binding(layout.id, true);
+        this.ixRenderFieldBinding(layout, w);
+      } catch (e) { window.alert(`Could not add the field: ${e.message}`); }
+    });
   };
 
   Editor.ixShowRevisions = async function () {

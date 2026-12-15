@@ -524,6 +524,42 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
     }
 
     #[tokio::test]
+    async fn interactive_theme_round_trips_and_classic_rows_omit_it() {
+        let db = crate::test_db::store().await;
+        let classic = Layout {
+            id: "classic-theme".into(),
+            name: "Classic".into(),
+            widgets: vec![],
+            interactive: true,
+            canvas_orientation: "landscape".into(),
+            folder_id: None,
+            page_type: "single".into(),
+            timing_mode: "global".into(),
+            duration: 15,
+            shuffle: false,
+            items: vec![],
+            created_at: "2026-10-01T00:00:00Z".into(),
+            updated_at: "2026-10-01T00:00:00Z".into(),
+            data_capture: None,
+            interactive_theme: None,
+        };
+        db.save_layout(&classic).await.expect("save classic");
+        let stored = db.get_layout(&classic.id).await.expect("get classic").expect("classic row");
+        assert!(stored.interactive_theme.is_none());
+        let modern = Layout {
+            id: "modern-theme".into(),
+            name: "Modern".into(),
+            interactive_theme: Some(serde_json::json!({"version": 1, "preset": "light", "accent": "#1d4ed8"})),
+            ..classic
+        };
+        db.save_layout(&modern).await.expect("save modern");
+        let again = db.get_layout(&modern.id).await.expect("get modern").expect("modern row");
+        assert_eq!(again.interactive_theme.as_ref().unwrap()["version"], 1);
+        assert_eq!(again.interactive_theme.as_ref().unwrap()["preset"], "light");
+        assert_eq!(again.interactive_theme.as_ref().unwrap()["accent"], "#1d4ed8");
+    }
+
+    #[tokio::test]
     async fn list_layouts_is_bounded() {
         let db = crate::test_db::store().await;
         sql(&db, "INSERT INTO layouts (id, name, created_at, updated_at) SELECT format('layout-%s', lpad(i::text, 5, '0')), 'bounded layout', '2026-10-01T00:00:00Z', '2026-10-01T00:00:00Z' FROM generate_series(0, 10000) AS g(i)").await;
@@ -549,7 +585,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             items: vec![],
             created_at: "2026-10-01T00:00:00Z".into(),
             updated_at: "2026-10-01T00:00:00Z".into(),
-            data_capture: None,
+            data_capture: None, interactive_theme: None,
         };
         let snapshot = serde_json::to_string(&layout).expect("encode snapshot");
         db.db().await.expect("test connection")

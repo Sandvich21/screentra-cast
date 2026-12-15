@@ -1051,6 +1051,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
                 .delete(crate::interactive_data::archive_table_handler),
         )
         .route("/api/data/tables/{id}/restore", post(crate::interactive_data::restore_table_handler))
+        .route("/api/data/tables/{id}/purge", post(crate::interactive_data::purge_table_handler))
         .route("/api/data/tables/{id}/fields", post(crate::interactive_data::add_field_handler))
         .route("/api/data/tables/{id}/fields/{field}", axum::routing::patch(crate::interactive_data::patch_field_handler))
         .route("/api/data/tables/{id}/fields/{field}/hide", post(crate::interactive_data::hide_field_handler))
@@ -1063,8 +1064,13 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/api/data/tables/{id}/used-by", get(crate::interactive_data::used_by_handler))
         .route(
             "/api/data/tables/{id}/records",
-            get(crate::interactive_data::records_handler).delete(crate::interactive_data::delete_records_handler),
+            get(crate::interactive_data::records_handler)
+                .post(crate::interactive_data::create_record_handler)
+                .delete(crate::interactive_data::delete_records_handler),
         )
+        .route("/api/data/tables/{id}/records/{record}", axum::routing::patch(crate::interactive_data::update_record_handler))
+        .route("/api/data/tables/{id}/import/preview", post(crate::interactive_data::import_preview_handler))
+        .route("/api/data/tables/{id}/import", post(crate::interactive_data::import_handler))
         .route("/api/data/tables/{id}/unmatched", get(crate::interactive_data::unmatched_handler))
         .route("/api/data/tables/{id}/unmatched/promote", post(crate::interactive_data::promote_handler))
         .route("/api/data/tables/{id}/export.csv", get(crate::interactive_data::export_handler))
@@ -1669,6 +1675,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         // E-sign bridge (screentra.esign-bridge package): a separate e-sign server (src/esign_bridge).
         .merge(crate::esign_bridge::api::router())
+        .merge(crate::google_directory::router())
         .layer(axum::middleware::from_fn_with_state(
             rate_limit_state,
             crate::api::rate_limit_files_layer,
@@ -1979,9 +1986,15 @@ fn validate_layout_payload(layout: &Layout) -> Result<(), (StatusCode, String)> 
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid layout".to_string()));
     }
-    for widget in &layout.widgets {
+    for (index, widget) in layout.widgets.iter().enumerate() {
         if widget.id.trim().is_empty() || widget.id.len() > 128 {
             return Err((StatusCode::BAD_REQUEST, "Invalid layout widget".to_string()));
+        }
+        if layout.widgets[..index].iter().any(|other| other.id == widget.id) {
+            return Err((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "Layout widgets must have unique ids".to_string(),
+            ));
         }
         let props_bytes = serde_json::to_vec(&widget.props)
             .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid layout widget".to_string()))?;
@@ -9711,7 +9724,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None,
+            data_capture: None, interactive_theme: None,
         };
 
         assert_eq!(
@@ -9752,7 +9765,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None,
+            data_capture: None, interactive_theme: None,
         };
         let mut redacted = existing.clone();
         redact_calendar_sources(&mut redacted);
@@ -9831,12 +9844,45 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None,
+            data_capture: None, interactive_theme: None,
         };
         assert!(validate_layout_payload(&valid).is_ok());
         let mut oversized = valid;
         oversized.name = "x".repeat(257);
         assert!(validate_layout_payload(&oversized).is_err());
+    }
+
+    #[test]
+    fn duplicate_widget_ids_are_rejected_before_the_layout_is_saved() {
+        let widget = |id: &str| crate::models::Widget {
+            id: id.to_string(),
+            widget_type: crate::models::WidgetType::Text,
+            x: 0.0,
+            y: 0.0,
+            w: 10.0,
+            h: 10.0,
+            z: 1,
+            props: serde_json::json!({}),
+        };
+        let layout = Layout {
+            id: "layout-1".to_string(),
+            name: "Lobby".to_string(),
+            widgets: vec![widget("same"), widget("same")],
+            interactive: false,
+            canvas_orientation: "landscape".to_string(),
+            folder_id: None,
+            page_type: "single".to_string(),
+            timing_mode: "global".to_string(),
+            duration: 15,
+            shuffle: false,
+            items: Vec::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            data_capture: None, interactive_theme: None,
+        };
+        let err = validate_layout_payload(&layout).unwrap_err();
+        assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(err.1.contains("unique"));
     }
 
     #[test]
@@ -12598,6 +12644,26 @@ fn validate_payload(widget_type: &str, payload: &serde_json::Value) -> Result<St
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
             json!({ "values": values, "acknowledged": acknowledged })
+        }
+        "directory-person" => {
+            if let Some(s) = payload.as_str() {
+                if s.len() > MAX_PAYLOAD_BYTES_SMALL {
+                    return Err(format!("payload string exceeds {} bytes", MAX_PAYLOAD_BYTES_SMALL));
+                }
+                json!(s)
+            } else if let Some(obj) = payload.as_object() {
+                let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let email = obj.get("email").and_then(|v| v.as_str()).unwrap_or("").trim();
+                if name.is_empty() || name.len() > 200 || name.chars().any(char::is_control) {
+                    return Err("directory search box needs a name".into());
+                }
+                if !email.is_empty() && (email.len() > 254 || email.chars().any(char::is_control)) {
+                    return Err("directory search box email is not valid".into());
+                }
+                if email.is_empty() { json!({"name": name}) } else { json!({"name": name, "email": email}) }
+            } else {
+                return Err(format!("payload shape mismatch: expected a name for a directory search box, got {}", payload_type(payload)));
+            }
         }
         "textbox" | "dropdown" | "radio" => {
             let s = payload.as_str().ok_or_else(|| {

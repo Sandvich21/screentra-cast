@@ -19,6 +19,7 @@ mod layout_normalize;
 mod golden;
 mod interactive_data;
 mod github_update;
+mod google_directory;
 mod middleware;
 mod models;
 mod news;
@@ -713,6 +714,8 @@ async fn main() {
     crate::destinations::spawn_worker(runtime_state.client_repository());
     // E-sign bridge health: pings the paired e-sign server and drains waiting entries when it comes back (idle while off).
     crate::esign_bridge::spawn_monitor(runtime_state.client_repository());
+    // Google Workspace directory: pulls the staff list for kiosk name lookup. Idle until an admin saves a key.
+    crate::google_directory::spawn(runtime_state.client_repository());
 
     // Background task: periodic maintenance. Every 15 minutes:
     // purge expired sessions and count stale clients. Both calls

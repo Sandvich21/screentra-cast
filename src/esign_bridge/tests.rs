@@ -234,7 +234,7 @@ async fn publish(repo: &ClientRepository, identity: &str) -> (String, i64, Value
 
 fn entry(layout: &str, rev: i64, values: Value) -> SubmitPayload {
     SubmitPayload { id: uuid::Uuid::new_v4().to_string(), client_id: "display-1".into(), display_index: Some(0), layout_id: layout.into(), layout_revision: Some(rev),
-        values: values.as_object().cloned().unwrap(), widget_values: Default::default(), collected_at: Some("2026-12-07T15:00:00Z".into()), consent: None, session_id: None }
+        values: values.as_object().cloned().unwrap(), widget_values: Default::default(), collected_at: Some("2026-12-07T15:00:00Z".into()), consent: None, session_id: None, close_record_id: None }
 }
 
 fn clone_payload(p: &SubmitPayload) -> SubmitPayload { serde_json::from_value(serde_json::to_value(p).unwrap()).unwrap() }
@@ -523,7 +523,7 @@ async fn displays_are_synced_and_kiosk_availability_is_a_bare_boolean() {
 async fn publish_multi(repo: &ClientRepository, identity: &str) -> (String, i64, Map<String, Value>) {
     use crate::interactive_data::{self as idata, FieldInput, NewTable};
     let (table, fields) = idata::create_table(repo, NewTable {
-        name: "Visitors", description: None, source: "test", template_id: None, pii_level: None, slug: None, id: None,
+        name: "Visitors", description: None, source: "test", template_id: None, pii_level: None, slug: None, id: None, kind: "submissions", key_field: None,
         fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), required: Some(true), ..Default::default() }],
     }, None).await.unwrap();
     let b: EsignBinding = serde_json::from_value(json!({"template_id": "timesheet", "mode": "entry", "identity": identity, "period": "none"})).unwrap();

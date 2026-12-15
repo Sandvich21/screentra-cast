@@ -702,7 +702,7 @@ mod tests {
             folder_id: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
-            data_capture: None,
+            data_capture: None, interactive_theme: None,
         };
         db.save_layout(&layout).await.expect("create layout");
         id.to_string()

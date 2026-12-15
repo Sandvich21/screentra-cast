@@ -110,7 +110,7 @@ fn layout_json(layout_id: &str, widgets: Vec<Value>) -> crate::models::Layout {
 async fn fixture(dests: &[&str], google_columns: bool) -> Fx {
     let repo = crate::test_db::repo().await;
     let (table, fields) = idata::create_table(&repo, NewTable {
-        name: "Front desk log", description: None, source: "test", template_id: None, pii_level: None, slug: None, id: None,
+        name: "Front desk log", description: None, source: "test", template_id: None, pii_level: None, slug: None, id: None, kind: "submissions", key_field: None,
         fields: vec![
             FieldInput { label: Some("Name".into()), field_type: Some("text".into()), required: Some(true), ..Default::default() },
             FieldInput { label: Some("Department".into()), field_type: Some("text".into()), ..Default::default() },
@@ -147,7 +147,7 @@ async fn fixture(dests: &[&str], google_columns: bool) -> Fx {
 fn entry(layout_id: &str, rev: i64, values: Value) -> SubmitPayload {
     SubmitPayload {
         id: Uuid::new_v4().to_string(), client_id: "lobby-1".into(), display_index: Some(0), layout_id: layout_id.into(), layout_revision: Some(rev),
-        values: values.as_object().cloned().unwrap(), collected_at: Some("2026-12-08T14:00:00Z".into()), consent: None, session_id: None, widget_values: Default::default(),
+        values: values.as_object().cloned().unwrap(), collected_at: Some("2026-12-08T14:00:00Z".into()), consent: None, session_id: None, widget_values: Default::default(), close_record_id: None,
     }
 }
 
@@ -482,7 +482,7 @@ async fn old_bindings_move_to_the_matching_destination() {
     assert!(idata::get_binding(&repo, "l3").await.unwrap().is_none());
     assert_eq!(LayoutBinding::default().effective_destinations(), vec!["data"]);
     // 4. A form binding on a layout that had written data records keeps both.
-    let (table, _) = idata::create_table(&repo, NewTable { name: "Old", description: None, source: "test", template_id: None, pii_level: None, slug: None, id: None,
+    let (table, _) = idata::create_table(&repo, NewTable { name: "Old", description: None, source: "test", template_id: None, pii_level: None, slug: None, id: None, kind: "submissions", key_field: None,
         fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() }] }, None).await.unwrap();
     idata::x(&repo, "INSERT INTO data_records (id, table_id, schema_version, layout_id, layout_revision, values_json, extras_json, client_id, client_address, session_id, consent_version, collected_at, received_at, source, verified, legacy_ids, deleted_at) VALUES ('r1', ?1, 1, 'l4', 1, '{}', NULL, 'c', NULL, NULL, NULL, '2026-12-01T00:00:00Z', '2026-12-01T00:00:00Z', 'player', 1, NULL, NULL)", &[idata::DVal::t(&table.id)]).await.unwrap();
     idata::set_binding(&repo, "l4", &LayoutBinding { esign: Some(eb), ..Default::default() }).await.unwrap();

@@ -92,6 +92,41 @@ assert.deepStrictEqual(JSON.parse(JSON.stringify(got.values)), { 'f.name': 'Ada'
 assert.deepStrictEqual(JSON.parse(JSON.stringify(got.widgets)), { w1: 'Ada', w2: 'Front desk' });
 assert.strictEqual(got.nodes['w:w1'], nodes.w1, 'errors for a widget come back as w:<id>');
 assert.strictEqual(got.nodes['f.name'], nodes.w1);
+
+// A directory search box is a form widget. Creating a column for it, or binding
+// it to an existing table, stores the display name in a text field.
+const directoryBox = { id: 'who', widget_type: 'directory-person', y: 4, x: 2, props: { label: 'Full name' } };
+const emailBox = { id: 'mail', type: 'textbox', y: 20, x: 2, props: { label: 'Email', fill_from: 'email' } };
+const form = IX.formWidgetsOf({ widgets: [directoryBox, emailBox, { id: 'keys', type: 'keyboard', y: 80, x: 0 }] });
+assert.deepStrictEqual(Array.from(form.map((w) => w.id)), ['who', 'mail']);
+const nameType = IX.fieldTypeFor(directoryBox);
+assert.strictEqual(nameType.type, 'text');
+assert.deepStrictEqual(Array.from(Object.keys(nameType.config)), []);
+const collected = {
+  INTERACTIVE_VALUE_TYPES: { textbox: 1, 'directory-person': 1 },
+  CSS: { escape: (s) => s },
+  interactiveWidgetValue: (w, node) => (w.widget_type === 'directory-person' ? { name: 'ignored', email: 'nope@example.com' } : node.value),
+  interactiveFallbackKey: ctx.interactiveFallbackKey,
+  interactiveFieldForWidget: ctx.interactiveFieldForWidget,
+};
+vm.createContext(collected);
+vm.runInContext(grab('interactiveCollectValues'), collected);
+const nameNode = { value: 'Ada Lovelace', dataset: { directoryEmail: 'ada@example.com' }, querySelector: () => nameNode };
+const emailNode = { value: 'ada@example.com', querySelector: () => null };
+const collectRoot = { querySelector: (sel) => (/who/.test(sel) ? nameNode : /mail/.test(sel) ? emailNode : null) };
+const collectLayout = { data_capture: { fields: [{ id: 'f-name', key: 'full_name', type: 'text' }, { id: 'f-mail', key: 'email', type: 'email' }, { id: 'f-mail2', key: 'work_email', type: 'email' }] } };
+const collectWidgets = [
+  { id: 'who', widget_type: 'directory-person', props: { data_field_id: 'f-name', label: 'Full name', include_email: true, attribute_fields: { email: 'f-mail2' } } },
+  { id: 'mail', widget_type: 'textbox', props: { data_field_id: 'f-mail', label: 'Email', fill_from: 'email' } },
+];
+const saved = collected.interactiveCollectValues(collectLayout, collectWidgets, collectRoot);
+assert.strictEqual(saved.values.full_name, 'Ada Lovelace', 'the directory box submits the display name, not the lookup object');
+assert.strictEqual(saved.values.email, 'ada@example.com');
+assert.strictEqual(saved.values.work_email, 'ada@example.com', 'an email mapped on the directory box is saved to that column');
+const typedNode = { value: 'ZZ typed', querySelector: () => typedNode };
+const typedRoot = { querySelector: () => typedNode };
+const typed = collected.interactiveCollectValues(collectLayout, [collectWidgets[0]], typedRoot);
+assert.strictEqual(typed.values.full_name, 'ZZ typed', 'free-typed text is saved when no suggestion was picked');
 assert.match(player, /if \(capture\.destinations && capture\.destinations\.length\) body\.widget_values = collected\.widgets/);
 assert.doesNotMatch(player, /esign_test/, 'the built-in e-sign test page and its player test mode were removed in 0.1.20');
 
@@ -102,4 +137,49 @@ assert.match(preview, /\/test-submit/);
 assert.ok(!/fetch\('\/api\/interactive\/submit'/.test(preview), 'no real writes from the preview');
 assert.match(preview, /action==='submit_page'\)\{return previewTestSubmit/);
 
-console.log('destinations.integration.js: ok');
+// Directory search box uses the same field picker as a text box once Send data to
+// has a table, including a table chosen in the panel but not saved yet.
+const fieldBody = { id: 'ix-field-body', innerHTML: '', querySelector() { return null; }, querySelectorAll() { return []; } };
+sandbox.document.getElementById = (id) => (id === 'ix-field-body' ? fieldBody : id === 'ix-field-summary' ? { textContent: '' } : null);
+sandbox.document.body.contains = () => true;
+sandbox.fetch = async (url) => ({
+  ok: true,
+  status: 200,
+  async text() {
+    if (String(url).includes('/api/data/tables/t1')) {
+      return JSON.stringify({
+        table: { id: 't1', name: 'Visitors' },
+        fields: [{ id: 'f-name', label: 'Full name', type: 'text' }, { id: 'f-mail', label: 'Email', type: 'email' }],
+      });
+    }
+    return JSON.stringify({});
+  },
+});
+IX.binding = async () => ({ table: null, destinations: ['data'], fields: [], data: { table: null, fields: [] } });
+const lobby = { id: 'lobby', widgets: [] };
+const directoryWidget = { id: 'who', type: 'directory-person', props: { label: 'Full name', include_email: true } };
+const textWidget = { id: 'note', type: 'textbox', props: { label: 'Note' } };
+Editor.selectedWidget = directoryWidget;
+Editor._ixDraft = { layoutId: 'lobby', destinations: ['data'], table_id: 't1' };
+Editor.saveCurrent = () => {};
+
+(async () => {
+  await Editor.ixRenderFieldBinding(lobby, directoryWidget);
+  assert.match(fieldBody.innerHTML, /data-map="data"/, 'directory box gets the field dropdown');
+  assert.match(fieldBody.innerHTML, /id="ix-add-field"/, 'directory box can add a field');
+  assert.match(fieldBody.innerHTML, /data-attr="email"/, 'email is mapped when the box stores it');
+  assert.doesNotMatch(fieldBody.innerHTML, /choose a table under/);
+  Editor.selectedWidget = textWidget;
+  await Editor.ixRenderFieldBinding(lobby, textWidget);
+  assert.match(fieldBody.innerHTML, /data-map="data"/, 'text box still gets the field dropdown');
+  assert.match(fieldBody.innerHTML, /id="ix-add-field"/);
+  assert.doesNotMatch(fieldBody.innerHTML, /data-attr="email"/);
+  Editor._ixDraft = { layoutId: 'lobby', destinations: ['data'], table_id: null };
+  Editor.selectedWidget = directoryWidget;
+  await Editor.ixRenderFieldBinding(lobby, directoryWidget);
+  assert.match(fieldBody.innerHTML, /choose a table under/);
+  console.log('destinations.integration.js: ok');
+})().catch((error) => {
+  console.error(error);
+  process.exit(1);
+});

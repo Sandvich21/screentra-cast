@@ -1,0 +1,166 @@
+/* Shared interactive-widget theme. Loaded by the player and the layout editor.
+   Legacy layouts (no interactive_theme.version) do not use these classes. */
+.ix-root { container-type: size; }
+.ix-field, .ix-check, .ix-choice, .ix-button, .ix-keys {
+  font-family: system-ui, sans-serif;
+  color: var(--ix-surface-text, #f8fafc);
+}
+.ix-shell { container-type: size; overflow: hidden; align-items: stretch; justify-content: stretch; }
+.ix-shell > .ix-field,
+.ix-shell > .ix-check,
+.ix-shell > .ix-choice,
+.ix-shell > .ix-button,
+.ix-shell > .ix-keys,
+.ix-shell > .interactive-widget-content {
+  width: 100%; height: 100%; max-width: 100%; max-height: 100%;
+  min-width: 0; min-height: 0; box-sizing: border-box;
+}
+.ix-shell > .ix-check,
+.ix-shell > .ix-choice,
+.ix-shell .ix-check,
+.ix-shell .ix-choice {
+  min-height: min(100%, max(calc(1.2em * var(--ix-ctl, 1)), calc(22 * var(--u, 1px))));
+}
+.ix-shell > .interactive-widget-content > .ix-field,
+.ix-shell > .interactive-widget-content > .ix-check,
+.ix-shell > .interactive-widget-content > .ix-choice,
+.ix-shell > .interactive-widget-content > .ix-button,
+.ix-shell > .interactive-widget-content > .ix-keys {
+  width: 100%; height: 100%; max-width: 100%; max-height: 100%;
+  min-width: 0; min-height: 0; box-sizing: border-box;
+}
+.ix-field {
+  width: 100%; display: flex; flex-direction: column; justify-content: center;
+  gap: min(calc(0.35 * var(--u, 1px)), 8cqh);
+  font-size: min(calc(16 * var(--ix-font, 1) * var(--u, 1px)), 34cqh);
+  overflow: hidden;
+}
+.ix-label { line-height: 1.15; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.ix-scrim-subtle { background: color-mix(in srgb, var(--ix-surface, #0f172a) 72%, transparent); padding: 0.15em 0.35em; border-radius: 0.35em; }
+.ix-scrim-solid { background: var(--ix-surface, #0f172a); color: var(--ix-surface-text, #f8fafc); padding: 0.15em 0.35em; border-radius: 0.35em; }
+.ix-input, .ix-select {
+  font: inherit; width: 100%; box-sizing: border-box;
+  min-height: 0;
+  height: auto;
+  flex: 1 1 auto;
+  max-height: min(calc(var(--ix-touch, 48) * var(--u, 1px)), 62cqh);
+  padding: min(0.45em, 4cqh) min(0.6em, 3cqw);
+  border-radius: min(calc(var(--ix-radius, 14) * var(--u, 1px)), 8cqh);
+  border: 2px solid var(--ix-border, #64748b);
+  background: var(--ix-surface, #0f172a); color: var(--ix-surface-text, #f8fafc);
+}
+.ix-select { appearance: none; background-image: linear-gradient(45deg, transparent 50%, var(--ix-surface-text, #f8fafc) 50%), linear-gradient(135deg, var(--ix-surface-text, #f8fafc) 50%, transparent 50%); background-position: calc(100% - 1.1em) 55%, calc(100% - 0.7em) 55%; background-size: 0.4em 0.4em, 0.4em 0.4em; background-repeat: no-repeat; padding-right: 1.8em; }
+.ix-input:focus-visible, .ix-select:focus-visible, .ix-check-input:focus-visible, .ix-button:focus-visible, .ix-key:focus-visible {
+  outline: 3px solid var(--ix-accent, #2563eb); outline-offset: 2px;
+}
+.ix-check, .ix-choice { display: flex; align-items: center; gap: calc(0.55em * var(--ix-ctl, 1)); min-height: min(100%, max(calc(1.2em * var(--ix-ctl, 1)), calc(22 * var(--u, 1px)))); max-height: 100%; font-size: min(calc(16 * var(--ix-font, 1) * var(--u, 1px)), 40cqh); width: 100%; overflow: hidden; box-sizing: border-box; touch-action: manipulation; }
+.ix-field > .ix-check, .ix-field > .ix-choice { flex: 1 1 auto; }
+.ix-check-input, .ix-choice input {
+  appearance: none; font-size: inherit; width: calc(1.2em * var(--ix-ctl, 1)); height: calc(1.2em * var(--ix-ctl, 1)); margin: 0; flex: 0 0 auto;
+  border: 2px solid var(--ix-ctl-off, var(--ix-border, #64748b)); background: var(--ix-surface, #0f172a);
+  display: grid; place-items: center;
+}
+.ix-check-input { border-radius: 0.3em; }
+.ix-choice input { border-radius: 50%; }
+.ix-check-input:checked { background: var(--ix-ctl-on, var(--ix-accent, #2563eb)); border-color: var(--ix-ctl-on, var(--ix-accent, #2563eb)); }
+.ix-check-input:checked::after { content: ""; width: 0.35em; height: 0.65em; border: solid var(--ix-accent-text, #fff); border-width: 0 0.16em 0.16em 0; transform: rotate(40deg) translateY(-0.05em); }
+.ix-choice input:checked { box-shadow: inset 0 0 0 0.28em var(--ix-surface, #0f172a); background: var(--ix-ctl-on, var(--ix-accent, #2563eb)); border-color: var(--ix-ctl-on, var(--ix-accent, #2563eb)); }
+.ix-ctl-rounded .ix-check-input { border-radius: 0.55em; }
+.ix-ctl-circle .ix-check-input { border-radius: 50%; }
+.ix-ctl-mark .ix-check-input, .ix-ctl-mark .ix-check-input:checked { background: transparent; border-color: transparent; }
+.ix-ctl-mark .ix-check-input:checked::after { border-color: var(--ix-ctl-on, var(--ix-accent, #2563eb)); }
+.ix-ctl-ring input:checked { background: var(--ix-ctl-on, var(--ix-accent, #2563eb)); border-color: var(--ix-ctl-on, var(--ix-accent, #2563eb)); box-shadow: 0 0 0 0.12em var(--ix-surface, #0f172a), 0 0 0 0.22em var(--ix-ctl-on, var(--ix-accent, #2563eb)); }
+.ix-ctl-toggle .ix-check-input, .ix-ctl-toggle input {
+  width: calc(2.1em * var(--ix-ctl, 1)); height: calc(1.2em * var(--ix-ctl, 1)); border-radius: 999px;
+  background: var(--ix-ctl-off, var(--ix-border, #64748b)); border-color: transparent;
+}
+.ix-ctl-toggle .ix-check-input::after, .ix-ctl-toggle input::after {
+  content: ""; width: 0.85em; height: 0.85em; border: 0; border-radius: 50%; background: #fff; transform: translateX(-0.4em);
+}
+.ix-ctl-toggle .ix-check-input:checked, .ix-ctl-toggle input:checked {
+  background: var(--ix-ctl-on, var(--ix-accent, #2563eb)); border-color: transparent; box-shadow: none;
+}
+.ix-ctl-toggle .ix-check-input:checked::after, .ix-ctl-toggle input:checked::after {
+  transform: translateX(0.4em); border: 0; width: 0.85em; height: 0.85em;
+}
+.ix-ctl-tile { border: 2px solid var(--ix-ctl-off, var(--ix-border, #64748b)); border-radius: min(calc(var(--ix-radius, 14) * var(--u, 1px)), 8cqh); padding: 0.35em 0.65em; background: transparent; }
+.ix-ctl-tile:has(:checked) { background: var(--ix-ctl-on, var(--ix-accent, #2563eb)); border-color: var(--ix-ctl-on, var(--ix-accent, #2563eb)); color: var(--ix-accent-text, #fff); }
+.ix-ctl-face { position: relative; width: calc(1.2em * var(--ix-ctl, 1)); height: calc(1.2em * var(--ix-ctl, 1)); flex: 0 0 auto; font-size: inherit; }
+.ix-ctl-face .ix-check-input, .ix-ctl-face input { width: 100%; height: 100%; }
+.ix-ctl-face img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; display: none; }
+.ix-ctl-image:not(.ix-off-bad):not(:has(:checked)) .ix-ctl-off { display: block; }
+.ix-ctl-image:not(.ix-on-bad):has(:checked) .ix-ctl-on { display: block; }
+.ix-ctl-image:not(.ix-off-bad):not(:has(:checked)) .ix-check-input,
+.ix-ctl-image:not(.ix-off-bad):not(:has(:checked)) input,
+.ix-ctl-image:not(.ix-on-bad):has(:checked) .ix-check-input,
+.ix-ctl-image:not(.ix-on-bad):has(:checked) input {
+  background: transparent; border-color: transparent; box-shadow: none;
+}
+.ix-ctl-image:not(.ix-off-bad):not(:has(:checked)) .ix-check-input::after,
+.ix-ctl-image:not(.ix-off-bad):not(:has(:checked)) input::after,
+.ix-ctl-image:not(.ix-on-bad):has(:checked) .ix-check-input::after,
+.ix-ctl-image:not(.ix-on-bad):has(:checked) input::after { content: none; }
+.ix-button {
+  font-weight: 800; border: 0; width: 100%; max-width: 100%; box-sizing: border-box;
+  min-height: 0; max-height: 100%; height: 100%;
+  border-radius: min(calc(var(--ix-radius, 14) * var(--u, 1px)), 12cqh);
+  padding: min(0.35em, 6cqh) min(0.6em, 4cqw); display: flex; align-items: center; justify-content: center;
+  text-align: center; white-space: normal; line-height: 1.15; overflow: hidden;
+  background: var(--ix-btn, var(--ix-accent, #2563eb)); color: var(--ix-btn-text, #fff);
+  font-size: min(calc(var(--ix-btn-font, 28) * var(--ix-font, 1) * var(--u, 1px)), 42cqh);
+  transition: transform var(--ix-fast, 120ms) ease-out, filter var(--ix-fast, 120ms) ease-out;
+}
+.ix-button .interactive-button-label { max-width: 100%; overflow: hidden; }
+.ix-button:active:not(:disabled) { transform: scale(0.97); filter: brightness(0.82); }
+.ix-button:disabled { opacity: 0.5; filter: grayscale(0.35); }
+.ix-keys {
+  width: 100%; height: 100%; max-height: 100%; display: flex; flex-direction: column;
+  gap: min(calc(0.35 * var(--u, 1px)), 4cqh);
+  padding: min(calc(0.45 * var(--u, 1px)), 4cqh); box-sizing: border-box; overflow: hidden;
+  background: var(--ix-panel, rgba(15,23,42,.94));
+  border: 1px solid var(--ix-border, #64748b);
+  border-radius: min(calc(var(--ix-radius, 14) * var(--u, 1px)), 8cqh);
+  color: var(--ix-surface-text, #f8fafc);
+}
+.ix-keys-title { display: flex; justify-content: space-between; font-weight: 700; font-size: min(calc(14 * var(--ix-font, 1) * var(--u, 1px)), 12cqh); min-height: 0; overflow: hidden; }
+.ix-key-row { display: flex; gap: min(calc(0.3 * var(--u, 1px)), 2cqh); flex: 1; min-height: 0; }
+.ix-key {
+  flex: 1; min-width: 0; min-height: 0; border: 0; border-radius: min(calc(0.45 * var(--u, 1px)), 4cqh);
+  background: var(--ix-key, #334155); color: var(--ix-key-text, #fff);
+  font-weight: 800; font-size: min(calc(18 * var(--ix-key-scale, 1) * var(--ix-font, 1) * var(--u, 1px)), 16cqh);
+  touch-action: manipulation; overflow: hidden;
+}
+.ix-key svg, .interactive-live-keyboard [data-interactive-key] svg { fill: currentColor; stroke: currentColor; }
+.interactive-live-keyboard [data-interactive-key] { color: var(--kb-key-text, #fff); }
+.ix-key:active,
+.interactive-live-keyboard [data-interactive-key]:active {
+  color: var(--kb-key-text, var(--ix-key-text, #fff));
+  filter: brightness(0.82);
+  transform: scale(0.97);
+}
+.ix-key-wide { flex: 1.7; }
+.ix-key-space { flex: 5; }
+.ix-suggest {
+  position: fixed; z-index: 80; overflow: auto;
+  background: var(--ix-surface, #0f172a); color: var(--ix-surface-text, #f8fafc);
+  border: 1px solid var(--ix-border, #64748b);
+  border-radius: calc(0.6 * var(--u, 1px));
+  box-shadow: 0 12px 28px rgba(0,0,0,.35);
+  transition: opacity var(--ix-med, 250ms) ease-out;
+}
+.ix-suggest button {
+  display: block; width: 100%; text-align: left; border: 0; border-bottom: 1px solid var(--ix-border, #1e293b);
+  background: transparent; color: inherit; cursor: pointer;
+  min-height: calc(var(--ix-touch, 48) * var(--u, 1px));
+  padding: 0.4em 0.7em; font-weight: 600;
+  font-size: calc(15 * var(--ix-font, 1) * var(--u, 1px));
+}
+.ix-suggest button > :first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ix-suggest button small { display: block; color: var(--ix-border, #94a3b8); font-size: 0.8em; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ix-suggest .ix-empty { padding: 0.55em 0.7em; color: var(--ix-border, #94a3b8); font-weight: 600; }
+.ix-invalid { outline: calc(0.18 * var(--u, 1px)) solid var(--ix-danger, #ef4444) !important; }
+.ix-error { color: #fff; background: var(--ix-danger, #ef4444); font-weight: 600; font-size: calc(12 * var(--u, 1px)); padding: 0.2em 0.45em; border-radius: 0.4em; }
+.ix-touch-warn { position: absolute; left: 2px; top: 2px; z-index: 5; background: #facc15; color: #1c1917; font: 700 10px system-ui, sans-serif; padding: 1px 4px; border-radius: 4px; pointer-events: none; }
+@media (prefers-reduced-motion: reduce) {
+  .ix-button, .ix-key, .ix-suggest { transition: none; }
+}
