@@ -1110,6 +1110,35 @@ pub struct LayoutBinding {
     /// Google apps destination (append a row to a Google Sheet).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub google: Option<crate::destinations::GoogleBinding>,
+    /// `None` adds a row, which is what every layout saved before this did.
+    /// `Some` updates one directory row instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub row_update: Option<RowUpdate>,
+}
+
+/// A kiosk submit that changes the directory row whose match column equals one widget's value.
+#[derive(Clone, Debug, Serialize, Deserialize, Default, PartialEq)]
+pub struct RowUpdate {
+    /// `insert` (ignored) or `update`.
+    #[serde(default)]
+    pub mode: String,
+    #[serde(default)]
+    pub match_key: String,
+    #[serde(default)]
+    pub match_widget_id: String,
+    /// `refuse` or `overwrite`.
+    #[serde(default)]
+    pub on_occupied: String,
+    /// When refusing, this column must be empty. A checkout uses the name column.
+    #[serde(default)]
+    pub guard_key: String,
+    #[serde(default)]
+    pub clear_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_table_id: Option<String>,
+    /// Optional column that receives the submit time.
+    #[serde(default)]
+    pub stamp_key: String,
 }
 
 impl LayoutBinding {
@@ -1154,7 +1183,56 @@ impl LayoutBinding {
         }
         self.thank_you_seconds = self.thank_you_seconds.map(|s| s.clamp(1, 60));
         self.idle_seconds = self.idle_seconds.map(|s| s.clamp(0, 3600));
+        self.row_update = match self.row_update.take() {
+            Some(update) => update.clean()?,
+            None => None,
+        };
         Ok(self)
+    }
+}
+
+impl RowUpdate {
+    fn clean(mut self) -> Result<Option<Self>, String> {
+        let mode = self.mode.trim().to_string();
+        if mode.is_empty() || mode == "insert" {
+            return Ok(None);
+        }
+        if mode != "update" {
+            return Err("Submit mode must be add a new row or update the matching row".into());
+        }
+        if !valid_key(&self.match_key) {
+            return Err("Choose the column to match".into());
+        }
+        let widget = self.match_widget_id.trim().to_string();
+        if widget.is_empty() || widget.len() > 64 || widget.chars().any(char::is_control) {
+            return Err("Choose the widget whose value is matched".into());
+        }
+        self.match_widget_id = widget;
+        self.on_occupied = if self.on_occupied.trim() == "overwrite" { "overwrite".into() } else { "refuse".into() };
+        if self.on_occupied == "refuse" && !valid_key(&self.guard_key) {
+            return Err("Choose the field that must be empty, or allow overwriting".into());
+        }
+        if !self.guard_key.is_empty() && !valid_key(&self.guard_key) {
+            return Err("The field to check is not a column".into());
+        }
+        if !self.stamp_key.is_empty() && !valid_key(&self.stamp_key) {
+            return Err("The time column is not a column".into());
+        }
+        let mut clear = Vec::new();
+        for key in self.clear_keys.drain(..) {
+            if valid_key(&key) && !clear.contains(&key) && clear.len() < 40 {
+                clear.push(key);
+            }
+        }
+        self.clear_keys = clear;
+        if let Some(id) = self.log_table_id.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            if id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                return Err("The log table is not valid".into());
+            }
+            self.log_table_id = Some(id);
+        }
+        self.mode = "update".into();
+        Ok(Some(self))
     }
 }
 
@@ -1409,6 +1487,20 @@ pub(crate) async fn attach_data_capture(repo: &ClientRepository, layout: &mut cr
     errors.extend(parts.data_errors.clone());
     errors.extend(parts.esign_errors.clone());
     errors.extend(parts.google_errors.clone());
+    if let Some(update) = binding.row_update.as_ref() {
+        match &parts.data {
+            Some((table, _)) if table.kind == directory::KIND_DIRECTORY => {}
+            Some(_) => errors.push("Update the matching row needs a directory table.".into()),
+            None => errors.push("Choose the directory table to update.".into()),
+        }
+        if let Some(log_id) = update.log_table_id.as_deref() {
+            match load_table(repo, log_id).await? {
+                Some(table) if table.archived_at.is_none() && table.kind != directory::KIND_DIRECTORY => {}
+                Some(_) => errors.push("Also log to needs a submissions table.".into()),
+                None => errors.push("The log table is not available.".into()),
+            }
+        }
+    }
     if !errors.is_empty() {
         return Err(OpError::Conflict(errors.join(" ")));
     }
@@ -1454,6 +1546,11 @@ pub(crate) async fn attach_data_capture(repo: &ClientRepository, layout: &mut cr
             "schema_version": 1, "spreadsheet": g.spreadsheet, "sheet": g.sheet, "include_meta": g.include_meta, "columns": g.columns,
             "fields": [], "consent_version": 1, "widget_keys": g.widget_keys(),
         })));
+    }
+    if let Some(update) = binding.row_update.clone() {
+        if let Some(entry) = entries.iter_mut().find(|e| e.get("id").and_then(Value::as_str) == Some("data")) {
+            entry["row_update"] = serde_json::to_value(&update).unwrap_or(Value::Null);
+        }
     }
     if entries.is_empty() { return Ok(warnings); }
     layout.interactive = true;
@@ -1885,6 +1982,9 @@ pub(crate) async fn submit_to_capture(repo: &ClientRepository, p: SubmitPayload,
             return Err(bad(StatusCode::CONFLICT, "id already used"));
         }
         return Ok(SubmitOutcome::Duplicate(json!({"status": "duplicate", "id": p.id, "table_id": table_id})));
+    }
+    if capture.get("row_update").and_then(|v| v.get("mode")).and_then(Value::as_str) == Some("update") {
+        return directory::apply_kiosk_update(repo, &p, verified, client_address, revision, capture, &table, &fields).await;
     }
     let (values, extras) = match check_submitted(repo, &fields, &p.values).await {
         Ok(v) => v,
@@ -2945,7 +3045,7 @@ pub(crate) async fn form_layout_handler(State(repo): State<ClientRepository>, Pa
     let mut layout: crate::models::Layout = serde_json::from_value(form_layout_for(&table, &fields, &layout_id, &name)).map_err(|e| OpError::Internal(e.to_string()))?;
     crate::layout_normalize::normalize_layout(&mut layout);
     repo.save_layout(&layout).await?;
-    let binding = LayoutBinding { table_id: Some(table.id.clone()), thank_you_message: Some("Thank you!".into()), thank_you_seconds: Some(4), idle_seconds: Some(60), consent_text: None, esign: None, destinations: None, multi: false, google: None };
+    let binding = LayoutBinding { table_id: Some(table.id.clone()), thank_you_message: Some("Thank you!".into()), thank_you_seconds: Some(4), idle_seconds: Some(60), consent_text: None, esign: None, destinations: None, multi: false, google: None, row_update: None };
     set_binding(&repo, &layout.id, &binding).await?;
     sync_layout_bindings(&repo, &layout).await?;
     Ok(Json(json!({"layout": layout, "binding": binding})))
@@ -3089,7 +3189,10 @@ pub(crate) async fn restore_draft_handler(State(repo): State<ClientRepository>, 
 }
 
 mod directory;
-pub(crate) use directory::{checkin_spec_from_widget, lookup_checkin, lookup_from, search_table, table_source_config, TableLookup};
+pub(crate) use directory::{
+    checkin_spec_from_widget,     dropdown_options, dropdown_options_from_widget, lookup_checkin, lookup_from, search_table,
+    table_source_config, TableLookup,
+};
 
 fn directory_widget_props(f: &FieldSpec) -> Value {
     let mut props = json!({

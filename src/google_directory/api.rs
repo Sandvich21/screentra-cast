@@ -34,6 +34,7 @@ where
         .route("/api/google-directory/sync", post(sync_settings))
         .route("/api/directory/search", get(search))
         .route("/api/checkin/lookup", get(checkin_lookup))
+        .route("/api/data/options", get(dropdown_options))
 }
 
 fn admin_only(principal: &crate::middleware::AuthenticatedPrincipal) -> Result<(), Response> {
@@ -409,6 +410,59 @@ async fn checkin_lookup(
         Err(e) => {
             log::error!("check-in lookup: {e}");
             json_err(StatusCode::INTERNAL_SERVER_ERROR, "Device lookup is not available right now".into())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct OptionsParams {
+    client_id: String,
+    #[serde(default)]
+    layout_id: String,
+    #[serde(default)]
+    widget: String,
+}
+
+async fn dropdown_options(
+    State(repo): State<ClientRepository>,
+    Extension(auth): Extension<crate::auth::AuthState>,
+    Query(params): Query<OptionsParams>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_player(&repo, &auth, &params.client_id, &headers).await {
+        return response;
+    }
+    if !allow_lookup(&params.client_id) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Too many lookups. Wait a moment and try again.".into());
+    }
+    if params.layout_id.is_empty() || params.widget.is_empty() {
+        return Json(json!({"options": []})).into_response();
+    }
+    let snapshot = match crate::interactive_data::revision_snapshot(&repo, &params.layout_id, None).await {
+        Ok(Some((_, snapshot))) => snapshot,
+        Ok(None) => return Json(json!({"options": []})).into_response(),
+        Err(e) => {
+            log::error!("dropdown options layout: {e}");
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "The list is not available right now".into());
+        }
+    };
+    let widget = snapshot.get("widgets").and_then(Value::as_array).and_then(|widgets| {
+        widgets.iter().find(|w| {
+            w.get("id").and_then(Value::as_str) == Some(params.widget.as_str())
+                && w.get("widget_type").or_else(|| w.get("type")).and_then(Value::as_str) == Some("dropdown")
+        })
+    });
+    let Some(widget) = widget else {
+        return Json(json!({"options": []})).into_response();
+    };
+    let Some(spec) = crate::interactive_data::dropdown_options_from_widget(widget) else {
+        return Json(json!({"options": []})).into_response();
+    };
+    match crate::interactive_data::dropdown_options(&repo, &spec).await {
+        Ok(options) => Json(json!({"options": options})).into_response(),
+        Err(e) => {
+            log::error!("dropdown options: {e}");
+            json_err(StatusCode::INTERNAL_SERVER_ERROR, "The list is not available right now".into())
         }
     }
 }

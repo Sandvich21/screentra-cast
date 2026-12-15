@@ -1243,3 +1243,172 @@ async fn directory_search_box_submits_the_display_name() {
 async fn sorted_page(repo: &ClientRepository, id: &str, fields: &[FieldSpec], sort: &str, dir: &str, before: Option<String>, limit: i64) -> (Vec<Value>, Option<String>) {
     list_records(repo, id, &RecordQuery { sort: Some(sort.into()), dir: Some(dir.into()), before, ..Default::default() }, fields, limit).await.unwrap()
 }
+
+fn text_field(label: &str, key: &str) -> FieldInput {
+    FieldInput { label: Some(label.into()), field_type: Some("text".into()), key: Some(key.into()), ..Default::default() }
+}
+
+async fn laptop_directory(repo: &ClientRepository) -> (TableRow, Vec<FieldSpec>) {
+    create_table(repo, NewTable {
+        name: "LaptopNumber Directory",
+        description: None,
+        fields: vec![
+            text_field("Laptop number", "laptop_number"),
+            text_field("Checked-OUT Name", "checked_out_name"),
+            text_field("Checked out at", "checked_out_at"),
+            FieldInput { label: Some("With charger".into()), field_type: Some("bool".into()), key: Some("with_charger".into()), ..Default::default() },
+        ],
+        source: "test",
+        template_id: None,
+        pii_level: None,
+        slug: None,
+        id: None,
+        kind: "directory",
+        key_field: Some("laptop_number"),
+    }, Some("ada")).await.unwrap()
+}
+
+fn row_values(number: &str, name: &str) -> Map<String, Value> {
+    let mut values = Map::new();
+    values.insert("laptop_number".into(), json!(number));
+    if !name.is_empty() { values.insert("checked_out_name".into(), json!(name)); }
+    values
+}
+
+async fn value_of(repo: &ClientRepository, table_id: &str, number: &str, key: &str) -> String {
+    let (rows, _) = list_records(repo, table_id, &RecordQuery::default(), &[], 50).await.unwrap();
+    rows.iter().find(|r| r["values"]["laptop_number"] == json!(number)).map(|r| r["values"][key].as_str().unwrap_or("").to_string()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn dropdown_options_hide_rows_that_already_have_a_value() {
+    let repo = temp_repo().await;
+    let (table, _) = laptop_directory(&repo).await;
+    directory::save_directory_record(&repo, &table.id, None, row_values("2", ""), false, Some("ada")).await.unwrap();
+    directory::save_directory_record(&repo, &table.id, None, row_values("10", "Ada"), false, Some("ada")).await.unwrap();
+    directory::save_directory_record(&repo, &table.id, None, row_values("3", ""), false, Some("ada")).await.unwrap();
+    let widget = json!({"id": "laptops", "widget_type": "dropdown", "props": {
+        "options_from": "table", "options_table_id": table.id, "options_value_key": "laptop_number",
+        "options_sort": "natural", "options_dedupe": true, "options_hide_filled": true, "options_filled_key": "checked_out_name"
+    }});
+    let spec = directory::dropdown_options_from_widget(&widget).unwrap();
+    let options = directory::dropdown_options(&repo, &spec).await.unwrap();
+    let values: Vec<&str> = options.iter().filter_map(|o| o["value"].as_str()).collect();
+    assert_eq!(values, vec!["2", "3"], "Laptop 10 is checked out, and 2 sorts before 10");
+    let mut open = widget;
+    open["props"]["options_hide_filled"] = json!(false);
+    let all = directory::dropdown_options(&repo, &directory::dropdown_options_from_widget(&open).unwrap()).await.unwrap();
+    let all_values: Vec<&str> = all.iter().filter_map(|o| o["value"].as_str()).collect();
+    assert_eq!(all_values, vec!["2", "3", "10"]);
+}
+
+#[tokio::test]
+async fn update_matching_row_refuses_overwrites_clears_and_does_not_race() {
+    let repo = temp_repo().await;
+    let (table, fields) = laptop_directory(&repo).await;
+    for number in ["2", "3", "4"] {
+        directory::save_directory_record(&repo, &table.id, None, row_values(number, ""), false, Some("ada")).await.unwrap();
+    }
+    let (log, _) = create_table(&repo, NewTable {
+        name: "Laptop log",
+        description: None,
+        fields: vec![text_field("Laptop number", "laptop_number"), text_field("Checked-OUT Name", "checked_out_name")],
+        source: "test", template_id: None, pii_level: None, slug: None, id: None, kind: "submissions", key_field: None,
+    }, Some("ada")).await.unwrap();
+    let layout_id = uuid::Uuid::new_v4().to_string();
+    let mut layout: crate::models::Layout = serde_json::from_value(json!({
+        "id": layout_id, "name": "Checkout", "interactive": true, "canvas_orientation": "landscape",
+        "widgets": [
+            {"id": "laptop-drop", "widget_type": "dropdown", "x": 8.0, "y": 10.0, "w": 30.0, "h": 10.0, "z": 1, "props": {"label": "Laptop", "options_from": "table", "data_field_id": fields[0].id}},
+            {"id": "name-box", "widget_type": "textbox", "x": 8.0, "y": 24.0, "w": 40.0, "h": 10.0, "z": 2, "props": {"label": "Name", "data_field_id": fields[1].id}},
+            {"id": "go", "widget_type": "button", "x": 8.0, "y": 40.0, "w": 20.0, "h": 8.0, "z": 3, "props": {"label": "Submit", "action": "submit_page"}}
+        ]
+    })).unwrap();
+    repo.save_layout(&layout).await.unwrap();
+    let update = RowUpdate {
+        mode: "update".into(),
+        match_key: "laptop_number".into(),
+        match_widget_id: "laptop-drop".into(),
+        on_occupied: "refuse".into(),
+        guard_key: "checked_out_name".into(),
+        clear_keys: vec![],
+        log_table_id: Some(log.id.clone()),
+        stamp_key: "checked_out_at".into(),
+    };
+    set_binding(&repo, &layout_id, &LayoutBinding { table_id: Some(table.id.clone()), row_update: Some(update), ..Default::default() }).await.unwrap();
+    attach_data_capture(&repo, &mut layout).await.unwrap();
+    assert_eq!(layout.data_capture.as_ref().unwrap()["row_update"]["mode"], json!("update"));
+    let rev = repo.publish_layout_revision(&layout, Some("tester")).await.unwrap().revision;
+
+    let mut checkout = submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(rev), json!({"laptop_number": "3", "checked_out_name": "Ada"}));
+    checkout.widget_values.insert("laptop-drop".into(), json!("3"));
+    let saved = match submit_record(&repo, checkout.clone(), true, None).await {
+        Ok(saved) => saved,
+        Err(resp) => {
+            let body = axum::body::to_bytes(resp.into_body(), 8000).await.unwrap();
+            panic!("{}", String::from_utf8_lossy(&body));
+        }
+    };
+    assert!(matches!(saved, SubmitOutcome::Saved(_)));
+    assert_eq!(value_of(&repo, &table.id, "3", "checked_out_name").await, "Ada");
+    assert!(value_of(&repo, &table.id, "3", "checked_out_at").await.contains("2026"));
+    let (logs, _) = list_records(&repo, &log.id, &RecordQuery::default(), &[], 10).await.unwrap();
+    assert_eq!(logs.len(), 1, "the checkout is also appended to the log");
+
+    let replay = submit_record(&repo, checkout, true, None).await.unwrap();
+    assert!(matches!(replay, SubmitOutcome::Duplicate(_)));
+    let (logs_after, _) = list_records(&repo, &log.id, &RecordQuery::default(), &[], 10).await.unwrap();
+    assert_eq!(logs_after.len(), 1, "a replay does not write a second log row");
+
+    let mut again = submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(rev), json!({"laptop_number": "3", "checked_out_name": "Bea"}));
+    again.widget_values.insert("laptop-drop".into(), json!("3"));
+    let Err(refused) = submit_record(&repo, again, true, None).await else { panic!("a filled name must be refused") };
+    let body = axum::body::to_bytes(refused.into_body(), 4096).await.unwrap();
+    let message = String::from_utf8_lossy(&body);
+    assert!(message.contains("already checked out"), "{message}");
+    assert_eq!(value_of(&repo, &table.id, "3", "checked_out_name").await, "Ada");
+
+    let mut missing = submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(rev), json!({"laptop_number": "99", "checked_out_name": "Cara"}));
+    missing.widget_values.insert("laptop-drop".into(), json!("99"));
+    let Err(missing) = submit_record(&repo, missing, true, None).await else { panic!("an unknown laptop must not be inserted") };
+    let body = axum::body::to_bytes(missing.into_body(), 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("No row matches"));
+    assert_eq!(value_of(&repo, &table.id, "2", "checked_out_name").await, "");
+
+    set_binding(&repo, &layout_id, &LayoutBinding {
+        table_id: Some(table.id.clone()),
+        row_update: Some(RowUpdate { mode: "update".into(), match_key: "laptop_number".into(), match_widget_id: "laptop-drop".into(), on_occupied: "overwrite".into(), guard_key: "checked_out_name".into(), clear_keys: vec![], log_table_id: None, stamp_key: String::new() }),
+        ..Default::default()
+    }).await.unwrap();
+    attach_data_capture(&repo, &mut layout).await.unwrap();
+    let over_rev = repo.publish_layout_revision(&layout, Some("tester")).await.unwrap().revision;
+    let mut over = submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(over_rev), json!({"laptop_number": "3", "checked_out_name": "Bea"}));
+    over.widget_values.insert("laptop-drop".into(), json!("3"));
+    assert!(matches!(submit_record(&repo, over, true, None).await.unwrap(), SubmitOutcome::Saved(_)));
+    assert_eq!(value_of(&repo, &table.id, "3", "checked_out_name").await, "Bea");
+
+    set_binding(&repo, &layout_id, &LayoutBinding {
+        table_id: Some(table.id.clone()),
+        row_update: Some(RowUpdate { mode: "update".into(), match_key: "laptop_number".into(), match_widget_id: "laptop-drop".into(), on_occupied: "overwrite".into(), guard_key: String::new(), clear_keys: vec!["checked_out_name".into(), "checked_out_at".into()], log_table_id: None, stamp_key: String::new() }),
+        ..Default::default()
+    }).await.unwrap();
+    attach_data_capture(&repo, &mut layout).await.unwrap();
+    let in_rev = repo.publish_layout_revision(&layout, Some("tester")).await.unwrap().revision;
+    let mut back = submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(in_rev), json!({"laptop_number": "3"}));
+    back.widget_values.insert("laptop-drop".into(), json!("3"));
+    assert!(matches!(submit_record(&repo, back, true, None).await.unwrap(), SubmitOutcome::Saved(_)));
+    assert_eq!(value_of(&repo, &table.id, "3", "checked_out_name").await, "");
+
+    let left = submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(rev), json!({"laptop_number": "4", "checked_out_name": "Left"}));
+    let mut right = left.clone();
+    right.id = uuid::Uuid::new_v4().to_string();
+    right.values.insert("checked_out_name".into(), json!("Right"));
+    let mut left = left;
+    left.widget_values.insert("laptop-drop".into(), json!("4"));
+    right.widget_values.insert("laptop-drop".into(), json!("4"));
+    let (a, b) = tokio::join!(submit_record(&repo, left, true, None), submit_record(&repo, right, true, None));
+    let wins = [a.is_ok(), b.is_ok()].into_iter().filter(|ok| *ok).count();
+    assert_eq!(wins, 1, "two kiosks cannot both claim the same laptop");
+    let name = value_of(&repo, &table.id, "4", "checked_out_name").await;
+    assert!(name == "Left" || name == "Right", "{name}");
+}

@@ -619,6 +619,9 @@ pub(crate) async fn submit(repo: &ClientRepository, p: SubmitPayload, verified: 
     // 1. What the person can fix is refused before anything is written.
     let mut errors: Vec<FieldError> = Vec::new();
     for plan in plans.iter().filter(|pl| pl.kind == "table") {
+        if plan.entry.get("row_update").and_then(|v| v.get("mode")).and_then(Value::as_str) == Some("update") {
+            continue;
+        }
         let table_id = plan.entry["table_id"].as_str().unwrap_or("");
         let version = plan.entry["schema_version"].as_i64().unwrap_or(0);
         let fields = version_fields(repo, table_id, version).await.map_err(internal)?.unwrap_or_default();
