@@ -71,6 +71,9 @@ pub enum WidgetType {
     /// The player shows matches only after a few characters, never the whole list.
     #[serde(rename = "directory-person")]
     DirectoryPerson,
+    /// Shows who currently has a scanned device, from the latest open checkout.
+    #[serde(rename = "checkin-lookup")]
+    CheckinLookup,
 }
 
 fn default_canvas_orientation() -> String { "landscape".to_string() }

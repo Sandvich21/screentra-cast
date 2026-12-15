@@ -1044,7 +1044,7 @@ function buildWidgetHTML(w) {
   var p = w.props || {};
   // Interactive widgets get a wrapping class so wireInteractiveRuntime can
   // find them, plus the data-interactive-* attributes the runtime uses.
-  var interactive = {button:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1, textbox:1, 'directory-person':1, keyboard:1}[w.widget_type];
+  var interactive = {button:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1, textbox:1, 'directory-person':1, keyboard:1, 'checkin-lookup':1}[w.widget_type];
   var choiceShell = interactive && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.choiceStyled && RipleyInteractive.choiceStyled(w);
   var modernInteractive = interactive && ((w._interactiveLayout && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(w._interactiveLayout)) || choiceShell);
   var wrapClass = interactive ? ' class="interactive-live-widget' + (modernInteractive ? ' ix-shell' : '') + '"' : '';
@@ -1062,7 +1062,7 @@ function buildWidgetHTML(w) {
   rotation = Math.max(-180, Math.min(180, rotation));
   // On-focus keyboards start below their box so the dock can slide them up.
   // Always-on keyboards stay where the layout put them.
-  var keyboardStartsClosed = w.widget_type === 'keyboard' && (p.visibility || 'on_focus') === 'on_focus';
+  var keyboardStartsClosed = w.widget_type === 'keyboard' && (p.visibility || 'on_focus') === 'on_focus' && !(p.dock && p.dock.show === 'always');
   var transform = (keyboardStartsClosed ? 'translateY(110%) ' : '') + 'rotate(' + rotation + 'deg)';
   var imageWrapStyle = w.widget_type === 'image' ? 'border-radius:' + ripleyCornerRadiusCss(p) + ';clip-path:' + ripleyCornerRadiusClipCss(p) + ';-webkit-clip-path:' + ripleyCornerRadiusClipCss(p) + ';' : '';
   var fontFamily = ripleyCssFontFamily(p.font_family || p.fontFamily);
@@ -1070,12 +1070,15 @@ function buildWidgetHTML(w) {
   var countdownFontSize = w.widget_type === 'countdown' ? ripleyCountdownFontSize(p.font_size) : 0;
   var runtimeAttrs = w.widget_type === 'countdown' ? ' data-countdown-widget="1" data-countdown-widget-id="' + ripleyTplEsc(w.id || '') + '" data-countdown-mode="' + ripleyTplEsc(p.countdown_mode || 'date') + '" data-countdown-target="' + ripleyTplEsc(p.targetDate || '') + '" data-countdown-duration-value="' + ripleyTplEsc(String(Math.max(1, Number(p.duration_value || 1)))) + '" data-countdown-duration-unit="' + ripleyTplEsc(p.duration_unit || 'minutes') + '" data-countdown-font-size="' + ripleyTplEsc(String(countdownFontSize)) + '" data-countdown-expiry-text="' + ripleyTplEsc(p.expiry_text || '') + '" data-countdown-action="' + ripleyTplEsc(p.expiry_action || 'none') + '" data-countdown-target-layout="' + ripleyTplEsc(p.expiry_target_layout || '') + '"' : '';
   var html = '<div' + wrapClass + wrapAttrs + runtimeAttrs + ' style="' + styleStr + '">';
-  if (interactive && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML) {
+  // Check-in lookup is interactive (so the runtime can find it) but it is not a
+  // form control. controlHTML does not draw it, and the kiosk always loads that
+  // helper, so this widget keeps its own markup.
+  if (interactive && w.widget_type !== 'checkin-lookup' && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML) {
     html += RipleyInteractive.controlHTML(w, w._interactiveLayout || null);
   } else if (interactive) {
     if (w.widget_type === 'textbox' || w.widget_type === 'directory-person') {
       var directory = w.widget_type === 'directory-person';
-      html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : ripleyTplEsc(p.value||'')) + '" placeholder="' + ripleyTplEsc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
+      html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : ripleyTplEsc(p.value||'')) + '" placeholder="' + ripleyTplEsc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
     } else if (w.widget_type === 'dropdown') {
       html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || 'Choose') + '</span><select data-interactive-value="selected" style="font:inherit;padding:.5em;border-radius:.5em;">' + [''].concat(p.options||[]).map(function(o){return '<option value="'+ripleyTplEsc(o)+'" '+(o===(p.selected||'')?'selected':'')+'>'+ripleyTplEsc(o||'— Select —')+'</option>';}).join('') + '</select></label>';
     } else if (w.widget_type === 'checkbox') {
@@ -1088,6 +1091,8 @@ function buildWidgetHTML(w) {
       html += ripleyInteractiveButtonHTML(w);
     } else if (w.widget_type === 'keyboard') {
       html += buildInteractiveKeyboardHTML(w);
+    } else if (w.widget_type === 'checkin-lookup') {
+      html += '<div data-checkin-lookup="1" data-checkin-widget="' + ripleyTplEsc(w.id || '') + '" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.35em;padding:.4em .6em;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div data-checkin-headline style="font-weight:800;font-size:clamp(28px,4.2vw,64px);line-height:1.15;">Scan a device</div><div data-checkin-detail style="font-weight:600;font-size:clamp(16px,2.2vw,32px);color:#cbd5e1;"></div></div>';
     }
   } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
     // Phase 5: a camera of the screentra.camera add-on.
@@ -1347,7 +1352,9 @@ function ripleyContrastHex(hex) {
   return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.58 ? '#0f172a' : '#ffffff';
 }
 function ripleyHideDuplicateSymbolKey(key, symbols) {
-  return !!(symbols && (key === ';' || key === "'"));
+  // The ?123 layer already prints these on letter keys (a s c v f h k).
+  // Hide the punctuation keys that would show the same character again.
+  return !!(symbols && (key === '-' || key === '=' || key === '[' || key === ']' || key === '\\' || key === ';' || key === "'"));
 }
 function ripleyKeyboardLatchColor(hex) {
   var h = String(hex || '').replace('#', '');
@@ -1390,8 +1397,15 @@ function ripleyKeyboardConfig(layout) {
     key_color: color(raw.key_color),
     key_text: color(raw.key_text),
     panel_color: color(raw.panel_color),
-    key_scale: scale
+    key_scale: scale,
+    // 'typing' (default) shows the dock on focus. 'always' keeps the Keyboard open arrangement from page load.
+    show: raw.show === 'always' ? 'always' : 'typing'
   };
+}
+
+function ripleyKeyboardInk(dock) {
+  var text = dock && dock.key_text;
+  return /^#[0-9a-fA-F]{3,8}$/.test(String(text || '')) ? String(text) : '#fff';
 }
 
 function ripleyReducedMotion() {
@@ -1471,18 +1485,19 @@ function buildInteractiveKeyboardHTML(w) {
   var p = w.props || {};
   var dock = ripleyKeyboardConfig({ keyboard: (p.dock && typeof p.dock === 'object') ? p.dock : {} });
   var mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
-  var hidden = (p.visibility || 'on_focus') === 'on_focus';
+  var alwaysOpen = dock.show === 'always';
+  var hidden = !alwaysOpen && (p.visibility || 'on_focus') === 'on_focus';
   var rows = interactiveKeyboardRows(mode, p);
   function labelFor(k){ return ({backspace:'⌫', space:'Space', clear:'Clear', enter: mode === 'full_keyboard' ? 'Enter' : 'Done', shift:'Shift', symbols:'?123', tab:'Tab', arrowleft:'←', arrowright:'→'}[k] || k); }
   function flexFor(k){ return k === 'space' ? 5 : (k === 'backspace' || k === 'enter' || k === 'shift' || k === 'symbols' || k === 'clear' ? 1.7 : 1); }
   var title = p.label || (mode === 'number' ? 'Number Pad' : (mode === 'full_keyboard' ? 'Full Keyboard' : 'Keyboard'));
   var keyBg = dock.key_color || '#334155';
   var modifierBg = dock.key_color ? keyBg : '#475569';
-  var keyFg = dock.key_text || '#fff';
+  var keyFg = ripleyKeyboardInk(dock);
   var panelBg = dock.panel_color || 'rgba(15,23,42,.94)';
   var scale = dock.key_scale || 1;
   var keyFont = 'font:800 clamp(' + Math.round(12 * scale) + 'px,' + (1.65 * scale).toFixed(2) + 'vw,' + Math.round(24 * scale) + 'px) system-ui,sans-serif;';
-  return '<div class="interactive-live-keyboard ' + (hidden ? 'keyboard-hidden-until-focus' : '') + '" data-interactive-keyboard="1" data-keyboard-mode="' + ripleyTplEsc(mode) + '" data-keyboard-visibility="' + ripleyTplEsc(p.visibility || 'on_focus') + '" data-keyboard-shift="0" data-keyboard-symbols="0" style="width:100%;height:100%;display:flex;flex-direction:column;gap:.35rem;padding:.45rem;box-sizing:border-box;background:' + panelBg + ';border:1px solid rgba(148,163,184,.45);border-radius:14px;box-shadow:0 12px 28px rgba(0,0,0,.32);">' +
+  return '<div class="interactive-live-keyboard ' + (hidden ? 'keyboard-hidden-until-focus' : '') + '" data-interactive-keyboard="1" data-keyboard-mode="' + ripleyTplEsc(mode) + '" data-keyboard-visibility="' + ripleyTplEsc(alwaysOpen ? 'always' : (p.visibility || 'on_focus')) + '" data-keyboard-shift="0" data-keyboard-symbols="0" style="width:100%;height:100%;display:flex;flex-direction:column;gap:.35rem;padding:.45rem;box-sizing:border-box;background:' + panelBg + ';border:1px solid rgba(148,163,184,.45);border-radius:14px;box-shadow:0 12px 28px rgba(0,0,0,.32);">' +
     '<div style="color:#e2e8f0;font:700 clamp(12px,1.5vw,18px) system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;"><span>' + ripleyTplEsc(title) + '</span><small style="color:#94a3b8;font-weight:600;">' + (hidden ? 'tap input' : 'always on') + '</small></div>' +
     rows.map(function(row){ return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function(k){ return '<button type="button" data-interactive-key="' + ripleyTplEsc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? modifierBg : keyBg) + ';color:' + keyFg + ';' + keyFont + 'touch-action:manipulation;">' + ripleyTplEsc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
     '</div>';
@@ -1490,6 +1505,7 @@ function buildInteractiveKeyboardHTML(w) {
 
 function bindInteractiveKeyboardRuntime(root, layout) {
   var cfg = ripleyKeyboardConfig(layout || {});
+  var alwaysOpen = cfg.show === 'always';
   var active = root.querySelector('[data-interactive-value="value"]');
   var idleTimer = null;
   function motionMs() { return ripleyReducedMotion() ? 0 : cfg.duration; }
@@ -1589,26 +1605,109 @@ function bindInteractiveKeyboardRuntime(root, layout) {
   }
   function armIdle() {
     clearTimeout(idleTimer);
-    if (!root.__keyboardOpen) return;
+    if (alwaysOpen || !root.__keyboardOpen) return;
     idleTimer = setTimeout(function() { hideDock(true); }, cfg.idle * 1000);
   }
   function showDock() {
     if (!keyboardShells().length) return;
+    if (alwaysOpen && root.__keyboardOpen) return;
     root.__keyboardOpen = true;
     paint(true);
     armIdle();
   }
   function hideDock(blurField) {
+    if (alwaysOpen) return;
     root.__keyboardOpen = false;
     clearTimeout(idleTimer);
     paint(false);
     if (blurField && active && active.blur) { try { active.blur(); } catch (e) {} }
   }
+  // A scan box never becomes the keyboard target. While one is focused, on-screen
+  // keys are ignored (they do not fall through to another field). This is the
+  // same for Show when typing and Always open. With nothing focused, the first
+  // ordinary text field receives the key.
+  function focusedValue() {
+    var el = document.activeElement;
+    if (!el || !root.contains(el)) return null;
+    if (el.getAttribute && el.getAttribute('data-interactive-value') === 'value') return el;
+    return null;
+  }
+  function scanBlocksKeys() {
+    var el = focusedValue();
+    return !!(el && el.dataset && el.dataset.scanMode === '1');
+  }
+  function typingTarget() {
+    var focused = focusedValue();
+    if (focused) return focused.dataset.scanMode === '1' ? null : focused;
+    if (active && active.dataset.scanMode !== '1' && root.contains(active)) return active;
+    var inputs = root.querySelectorAll('[data-interactive-value="value"]');
+    for (var i = 0; i < inputs.length; i++) {
+      if (inputs[i].dataset.scanMode === '1') continue;
+      return inputs[i];
+    }
+    return null;
+  }
+  function rememberCaret(input) {
+    if (!input || input.selectionStart == null) return;
+    var end = input.selectionEnd == null ? input.selectionStart : input.selectionEnd;
+    input.__ripleyCaret = { start: input.selectionStart, end: end };
+  }
+  function placeCaret(input, start, end) {
+    input.__ripleyCaret = { start: start, end: end };
+    try { input.setSelectionRange(start, end); } catch (e) {}
+  }
+  // Chromium reports selectionStart 0 after the field blurs, which is what a
+  // key tap does. Use the live caret only while the field is still focused.
+  function caretRange(input) {
+    if (document.activeElement === input && input.selectionStart != null) {
+      var end = input.selectionEnd == null ? input.selectionStart : input.selectionEnd;
+      return { start: input.selectionStart, end: end };
+    }
+    if (input.__ripleyCaret && isFinite(input.__ripleyCaret.start)) return input.__ripleyCaret;
+    var n = String(input.value || '').length;
+    return { start: n, end: n };
+  }
   root.__hideOnScreenKeyboard = function() { hideDock(false); };
   root.querySelectorAll('[data-interactive-value="value"]').forEach(function(input){
     input.setAttribute('autocomplete','off');
-    input.addEventListener('focus', function(){ active = input; showDock(); });
-    input.addEventListener('pointerdown', function(){ active = input; showDock(); });
+    input.addEventListener('focus', function(){
+      if (input.dataset.scanMode === '1') return;
+      active = input;
+      showDock();
+      if (input.__ripleyKeyFocus) return;
+      // A tap that focuses the field puts the caret at the end. A later tap,
+      // while it is already focused, leaves the browser's caret where it landed.
+      var n = String(input.value || '').length;
+      placeCaret(input, n, n);
+      setTimeout(function() {
+        if (input.__ripleyKeyFocus || active !== input) return;
+        placeCaret(input, n, n);
+      }, 0);
+    });
+    input.addEventListener('pointerdown', function(){
+      if (input.dataset.scanMode === '1') return;
+      var gaining = document.activeElement !== input;
+      active = input;
+      showDock();
+      setTimeout(function() {
+        if (active !== input) return;
+        if (gaining) placeCaret(input, String(input.value || '').length, String(input.value || '').length);
+        else rememberCaret(input);
+      }, 0);
+    });
+    input.addEventListener('keydown', function(e){
+      if (input.dataset.scanMode !== '1' || e.key !== 'Enter') return;
+      e.preventDefault();
+      e.stopPropagation();
+      try { input.dispatchEvent(new CustomEvent('screentra-scan', { bubbles: true, detail: { value: String(input.value || '').trim(), widgetId: input.closest('[data-ripley-widget-id]') && input.closest('[data-ripley-widget-id]').getAttribute('data-ripley-widget-id') } })); } catch (err) {}
+      // Leave the code visible for the lookup, but select it so the next scan
+      // replaces it instead of typing onto the end.
+      function selectScan() {
+        try { input.focus(); input.setSelectionRange(0, String(input.value || '').length); } catch (err) {}
+      }
+      selectScan();
+      setTimeout(selectScan, 0);
+    });
     input.addEventListener('input', armIdle);
   });
   if (root.__keyboardDocDown && document.removeEventListener) document.removeEventListener('pointerdown', root.__keyboardDocDown, true);
@@ -1622,15 +1721,26 @@ function bindInteractiveKeyboardRuntime(root, layout) {
   if (document.addEventListener) document.addEventListener('pointerdown', root.__keyboardDocDown, true);
   root.querySelectorAll('[data-interactive-keyboard]').forEach(function(kbd){
     kbd.querySelectorAll('[data-interactive-key]').forEach(function(btn){
-      btn.addEventListener('pointerdown', function(e){ e.preventDefault(); armIdle(); });
+      btn.addEventListener('pointerdown', function(e){
+        e.preventDefault();
+        armIdle();
+        // Capture this before the key's click blurs a scan box or text field.
+        kbd.__ignoreKey = scanBlocksKeys();
+        if (!kbd.__ignoreKey) {
+          var held = focusedValue() || (active && document.activeElement === active ? active : null);
+          if (held && held.dataset.scanMode !== '1') rememberCaret(held);
+        }
+      });
       btn.addEventListener('click', function(e){
         e.preventDefault();
         armIdle();
-        if (!active) active = root.querySelector('[data-interactive-value="value"]');
-        if (!active) return;
+        if (kbd.__ignoreKey || scanBlocksKeys()) return;
+        active = typingTarget();
+        if (!active || active.dataset.scanMode === '1') return;
         var key = btn.dataset.interactiveKey;
-        var start = active.selectionStart == null ? active.value.length : active.selectionStart;
-        var end = active.selectionEnd == null ? active.value.length : active.selectionEnd;
+        var range = caretRange(active);
+        var start = range.start;
+        var end = range.end;
         var before = active.value.slice(0,start), after = active.value.slice(end);
         var next = active.value, pos = start;
         function keyToChar(kbd, key) {
@@ -1647,9 +1757,22 @@ function bindInteractiveKeyboardRuntime(root, layout) {
           if (/^[a-z]$/.test(key)) return shifted ? key.toUpperCase() : key;
           return key;
         }
+        function paintKeyInk(button, ink) {
+          button.style.color = ink;
+          button.querySelectorAll('svg, svg *').forEach(function(node) {
+            node.style.fill = ink;
+            node.style.stroke = ink;
+          });
+        }
         function relabelKeys(kbd) {
           var shifted = kbd.dataset.keyboardShift === '1';
           var symbols = kbd.dataset.keyboardSymbols === '1';
+          var shell = kbd.closest && kbd.closest('[data-ripley-widget-id]');
+          var widget = shell && widgetRecord(shell.getAttribute('data-ripley-widget-id'));
+          var dock = widget && widget.props && widget.props.dock;
+          var ink = ripleyKeyboardInk(dock);
+          var rawColor = dock && dock.key_color;
+          var chosen = /^#[0-9a-fA-F]{3,8}$/.test(String(rawColor || '')) ? String(rawColor) : '';
           kbd.querySelectorAll('[data-interactive-key]').forEach(function(b){
             var k = b.dataset.interactiveKey;
             if (ripleyHideDuplicateSymbolKey(k, symbols)) { b.style.display = 'none'; return; }
@@ -1657,43 +1780,72 @@ function bindInteractiveKeyboardRuntime(root, layout) {
             var staticLabels = {backspace:'⌫', space:'Space', clear:'Clear', enter: (kbd.dataset.keyboardMode === 'full_keyboard' ? 'Enter' : 'Done'), tab:'Tab', arrowleft:'←', arrowright:'→'};
             if (k === 'shift' || k === 'symbols') {
               var latched = k === 'shift' ? shifted : symbols;
-              b.textContent = k === 'shift' ? (latched ? 'Shift ✓' : 'Shift') : (latched ? 'ABC' : '?123');
-              var chosen = '';
-              var shell = kbd.closest && kbd.closest('[data-ripley-widget-id]');
-              var widget = shell && widgetRecord(shell.getAttribute('data-ripley-widget-id'));
-              var rawColor = widget && widget.props && widget.props.dock && widget.props.dock.key_color;
-              if (/^#[0-9a-fA-F]{3,8}$/.test(String(rawColor || ''))) chosen = String(rawColor);
-              if (!chosen) {
-                b.style.background = latched ? '#2563eb' : '#475569';
-                b.style.color = '';
-                b.style.boxShadow = '';
-                return;
-              }
-              var latchedBg = ripleyKeyboardLatchColor(chosen);
-              b.style.background = latched ? latchedBg : chosen;
-              b.style.color = latched ? ripleyContrastHex(latchedBg) : '';
-              b.style.boxShadow = latched ? 'inset 0 0 0 3px ' + ripleyContrastHex(latchedBg) : '';
-              return;
+              b.textContent = k === 'shift' ? (kbd.dataset.keyboardCaps === '1' ? 'Caps' : (latched ? 'Shift ✓' : 'Shift')) : (latched ? 'ABC' : '?123');
+              var face = chosen || '#475569';
+              var latchedBg = chosen ? ripleyKeyboardLatchColor(chosen) : '#2563eb';
+              b.style.background = latched ? latchedBg : face;
+              b.style.boxShadow = latched ? 'inset 0 0 0 3px ' + ink : '';
+            } else {
+              b.textContent = staticLabels[k] || keyToChar(kbd, k);
             }
-            b.textContent = staticLabels[k] || keyToChar(kbd, k);
+            paintKeyInk(b, ink);
           });
         }
-        if (key === 'shift') { kbd.dataset.keyboardShift = kbd.dataset.keyboardShift === '1' ? '0' : '1'; relabelKeys(kbd); return; }
-        if (key === 'symbols') { kbd.dataset.keyboardSymbols = kbd.dataset.keyboardSymbols === '1' ? '0' : '1'; relabelKeys(kbd); return; }
+        // One tap of Shift capitalises the next character, then turns off.
+        // A second tap before that character locks caps until Shift is tapped again.
+        function releaseOneShotShift() {
+          kbd.dataset.shiftArm = '0';
+          if (kbd.dataset.keyboardCaps === '1' || kbd.dataset.keyboardShift !== '1') return;
+          kbd.dataset.keyboardShift = '0';
+          relabelKeys(kbd);
+        }
+        if (key === 'shift') {
+          var now = Date.now();
+          var last = Number(kbd.dataset.shiftAt || 0);
+          if (kbd.dataset.keyboardCaps === '1') {
+            kbd.dataset.keyboardCaps = '0';
+            kbd.dataset.keyboardShift = '0';
+            kbd.dataset.shiftArm = '0';
+          } else if (kbd.dataset.keyboardShift === '1' && kbd.dataset.shiftArm === '1' && now - last <= 450) {
+            kbd.dataset.keyboardCaps = '1';
+            kbd.dataset.shiftArm = '0';
+          } else if (kbd.dataset.keyboardShift === '1') {
+            kbd.dataset.keyboardShift = '0';
+            kbd.dataset.shiftArm = '0';
+          } else {
+            kbd.dataset.keyboardShift = '1';
+            kbd.dataset.shiftArm = '1';
+          }
+          kbd.dataset.shiftAt = String(now);
+          relabelKeys(kbd);
+          return;
+        }
+        if (key === 'symbols') { kbd.dataset.shiftArm = '0'; kbd.dataset.keyboardSymbols = kbd.dataset.keyboardSymbols === '1' ? '0' : '1'; relabelKeys(kbd); return; }
+        var typed = false;
         if (key === 'backspace') { next = (start === end && start > 0) ? active.value.slice(0,start-1) + after : before + after; pos = (start === end) ? Math.max(0,start-1) : start; }
         else if (key === 'clear') { next = ''; pos = 0; }
         else if (key === 'enter' && active.tagName === 'TEXTAREA') { next = before + '\n' + after; pos = start + 1; }
         else if (key === 'enter') { active.blur(); hideDock(false); return; }
-        else if (key === 'arrowleft') { pos = Math.max(0, start-1); try { active.setSelectionRange(pos,pos); } catch(_e) {} return; }
-        else if (key === 'arrowright') { pos = Math.min(active.value.length, end+1); try { active.setSelectionRange(pos,pos); } catch(_e) {} return; }
-        else { var ch = keyToChar(kbd, key); next = before + ch + after; pos = start + ch.length; }
+        else if (key === 'arrowleft') { pos = Math.max(0, start - 1); placeCaret(active, pos, pos); return; }
+        else if (key === 'arrowright') { pos = Math.min(active.value.length, end + 1); placeCaret(active, pos, pos); return; }
+        else { var ch = keyToChar(kbd, key); next = before + ch + after; pos = start + ch.length; typed = true; }
         active.value = next;
         active.dispatchEvent(new Event('input', {bubbles:true}));
-        active.focus();
-        try { active.setSelectionRange(pos,pos); } catch(_e) {}
+        active.__ripleyKeyFocus = true;
+        try { active.focus(); } catch (err) {}
+        active.__ripleyKeyFocus = false;
+        placeCaret(active, pos, pos);
+        if (typed) releaseOneShotShift();
       });
     });
   });
+  if (alwaysOpen) {
+    var held = cfg.duration;
+    cfg.duration = 0;
+    root.__keyboardOpen = true;
+    paint(true);
+    cfg.duration = held;
+  }
 }
 
 // ── Interactive data capture (v2) ────────────────────────────────────────
@@ -1734,6 +1886,22 @@ function interactiveCollectValues(layout, widgets, root) {
     var field = interactiveFieldForWidget(capture, w);
     var key = field ? field.key : interactiveFallbackKey(w);
     var value = interactiveWidgetValue(w, node);
+    // A directory search box saves its display name, the same way a text box
+    // saves what was typed. A picked suggestion's email or other columns stay
+    // on the fields they were mapped to. An older directory_person column still
+    // receives the name/email object when that column asks for the email.
+    if ((w.widget_type || w.type) === 'directory-person' && (!field || (field.type || field.field_type) !== 'directory_person')) {
+      var nameBox = node.querySelector('[data-interactive-value="value"]');
+      if (nameBox) value = String(nameBox.value || '');
+      else if (value && typeof value === 'object' && value.name != null) value = String(value.name);
+      var attrs = (w.props || {}).attribute_fields || {};
+      var emailId = attrs.email;
+      var emailText = nameBox && nameBox.dataset ? nameBox.dataset.directoryEmail : '';
+      if (emailId && emailText) {
+        var emailField = ((capture && capture.fields) || []).filter(function (f) { return f && f.id === emailId; })[0];
+        if (emailField && emailField.key) values[emailField.key] = String(emailText).trim();
+      }
+    }
     if (typeof value === 'string') value = value.trim();
     values[key] = value;
     byKey[key] = node;
@@ -1832,8 +2000,17 @@ function interactiveResetForm(root) {
   root.querySelectorAll('[data-interactive-list="checkedValues"]').forEach(function(c){ c.checked = false; });
   if (typeof root.__hideOnScreenKeyboard === 'function') root.__hideOnScreenKeyboard();
   else root.querySelectorAll('[data-interactive-keyboard][data-keyboard-visibility="on_focus"]').forEach(function(k){ k.style.visibility = 'hidden'; k.style.pointerEvents = 'none'; k.style.opacity = '0'; });
+  root.querySelectorAll('[data-checkin-lookup]').forEach(function(node){
+    var head = node.querySelector('[data-checkin-headline]');
+    var detail = node.querySelector('[data-checkin-detail]');
+    if (head) { head.textContent = 'Scan a device'; head.style.color = '#f8fafc'; }
+    if (detail) detail.textContent = '';
+    delete node.dataset.checkinRecord;
+  });
   if (document.activeElement && root.contains(document.activeElement)) { try { document.activeElement.blur(); } catch (_e) {} }
   root.__interactiveSubmitId = null;
+  var scan = root.querySelector('[data-scan-mode="1"]');
+  if (scan) setTimeout(function(){ try { scan.focus(); } catch (_e) {} }, 0);
 }
 
 function interactiveThankYou(root, capture) {
@@ -1922,7 +2099,12 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
   if (capture.schema_version != null) body.schema_version = capture.schema_version;
   var closeEl = root.querySelector('[data-directory-lookup="1"]');
   if (closeEl && closeEl.dataset.directoryCloseId) body.close_record_id = closeEl.dataset.directoryCloseId;
+  var checkinEl = root.querySelector('[data-checkin-record]');
+  if (!body.close_record_id && checkinEl && checkinEl.dataset.checkinRecord) body.close_record_id = checkinEl.dataset.checkinRecord;
+  // Several destinations map each widget by id. A single-table check-in still
+  // needs that map so the server can match the scan and close the open checkout.
   if (capture.destinations && capture.destinations.length) body.widget_values = collected.widgets;
+  if (root.querySelector('[data-checkin-lookup]')) body.widget_values = collected.widgets;
   // Offline (the cached renderer, or a hand-off to it) nobody else validates the record before it is spooled.
   var localErrors = interactiveValidateLocally(capture, collected.values);
   function rejectLocally() {
@@ -2489,13 +2671,18 @@ async function init() {
     var fromField = field && (field.type || field.field_type) === 'directory_person';
     if (!fromField && w.widget_type !== 'directory-person') return null;
     var cfg = fromField && field.config ? field.config : {};
-    var min = Number(fromField ? cfg.min_chars : props.min_chars);
+    var propsKind = String(props.source_kind || '');
+    var cfgKind = String(cfg.source_kind || '');
+    var sourceKind = (propsKind === 'directory_table' || propsKind === 'signins') ? propsKind : ((cfgKind === 'directory_table' || cfgKind === 'signins') ? cfgKind : 'google');
+    var min = Number(fromField && sourceKind === 'google' ? cfg.min_chars : props.min_chars);
+    if (!(min === 2 || min === 3)) min = Number(cfg.min_chars);
     if (!(min === 2 || min === 3)) min = 2;
     var sources = String((fromField ? cfg.sources : props.sources) || 'directory');
     if (sources !== 'open' && sources !== 'both') sources = 'directory';
     return {
       includeEmail: !!(fromField ? cfg.include_email : props.include_email),
       sources: sources,
+      sourceKind: sourceKind,
       closeOpen: (fromField ? cfg.close_open : props.close_open) !== false,
       fieldKey: fromField ? field.key : '',
       min: min
@@ -2579,7 +2766,7 @@ async function init() {
       var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(w.id) + '"]');
       if (!node) return;
       var input = node.querySelector('[data-interactive-value="value"]');
-      if (!input) return;
+      if (!input || input.dataset.scanMode === '1') return;
       input.dataset.directoryLookup = '1';
       input.dataset.directoryIncludeEmail = spec.includeEmail ? '1' : '0';
       input.setAttribute('autocomplete', 'off');
@@ -2598,7 +2785,8 @@ async function init() {
       if (aborter) { try { aborter.abort(); } catch (_) {} }
       aborter = typeof AbortController === 'function' ? new AbortController() : null;
       var id = clientId || (typeof PLAYER_CLIENT_ID !== 'undefined' ? PLAYER_CLIENT_ID : '');
-      var url = '/api/directory/search?client_id=' + encodeURIComponent(id) + '&q=' + encodeURIComponent(q) + '&limit=8';
+      var limit = spec.sourceKind && spec.sourceKind !== 'google' ? 10 : 8;
+      var url = '/api/directory/search?client_id=' + encodeURIComponent(id) + '&q=' + encodeURIComponent(q) + '&limit=' + limit;
       if (layout && layout.id) url += '&layout_id=' + encodeURIComponent(layout.id);
       if (spec.fieldKey) url += '&field=' + encodeURIComponent(spec.fieldKey);
       var res;
@@ -2635,9 +2823,17 @@ async function init() {
         btn.appendChild(title);
         var sub = document.createElement(modernSuggestions ? 'small' : 'div');
         var bits = [];
-        bits.push(item.source === 'open' ? 'Signed in today' : 'Directory');
-        if (item.email) bits.push(item.email);
-        if (item.department) bits.push(item.department);
+        if (item.source === 'table' || item.source === 'signins') {
+          if (item.source === 'signins') bits.push('Signed in today');
+          var cols = item.columns || {};
+          Object.keys(cols).forEach(function (key) {
+            if (cols[key] != null && String(cols[key]) !== '') bits.push(String(cols[key]));
+          });
+        } else {
+          bits.push(item.source === 'open' ? 'Signed in today' : 'Directory');
+          if (item.email) bits.push(item.email);
+          if (item.department) bits.push(item.department);
+        }
         sub.textContent = bits.join(' · ');
         if (!modernSuggestions) sub.style.cssText = 'color:#94a3b8;font-size:.8em;font-weight:500;';
         btn.appendChild(sub);
@@ -2649,6 +2845,15 @@ async function init() {
           else delete input.dataset.directoryEmail;
           if (item.source === 'open' && spec.closeOpen && item.record_id) input.dataset.directoryCloseId = item.record_id;
           else delete input.dataset.directoryCloseId;
+          if (item.fills && typeof item.fills === 'object') {
+            Object.keys(item.fills).forEach(function (widgetId) {
+              var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(widgetId) + '"]');
+              if (!node) return;
+              var el = node.querySelector('[data-interactive-value="value"], textarea, input, select');
+              if (!el || el === input || item.fills[widgetId] == null) return;
+              el.value = String(item.fills[widgetId]);
+            });
+          }
           applyDirectoryFill(root, layout, item);
           input.dispatchEvent(new Event('input', { bubbles: true }));
           hide();
@@ -2659,6 +2864,76 @@ async function init() {
       panel.hidden = false;
       place(input);
     }
+  }
+
+  function bindCheckinLookup(root, layout, clientId) {
+    var boxes = Array.prototype.slice.call(root.querySelectorAll('[data-checkin-lookup]'));
+    if (!boxes.length) return;
+    function widgetById(id) {
+      return ((layout && layout.widgets) || []).filter(function(w){ return String(w.id) === String(id); })[0] || null;
+    }
+    function paint(node, data) {
+      var head = node.querySelector('[data-checkin-headline]');
+      var detail = node.querySelector('[data-checkin-detail]');
+      delete node.dataset.checkinRecord;
+      var status = data && data.status;
+      if (!status) {
+        if (head) { head.textContent = 'Scan a device'; head.style.color = '#f8fafc'; }
+        if (detail) detail.textContent = '';
+        return;
+      }
+      if (status === 'checked_out') {
+        if (head) { head.textContent = 'Checked out to ' + (data.name || 'someone'); head.style.color = '#f8fafc'; }
+        var since = '';
+        if (data.since) {
+          var when = new Date(data.since);
+          since = isNaN(when.getTime()) ? data.since : when.toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+        }
+        var bits = [];
+        if (since) bits.push('since ' + since);
+        if (data.device) bits.push(data.device);
+        var cols = data.columns || {};
+        Object.keys(cols).forEach(function(key){ if (cols[key] && bits.indexOf(String(cols[key])) < 0 && String(cols[key]) !== data.device) bits.push(String(cols[key])); });
+        if (detail) { detail.textContent = bits.join(' · '); detail.style.color = '#cbd5e1'; }
+        if (data.record_id) node.dataset.checkinRecord = data.record_id;
+      } else if (status === 'not_checked_out') {
+        if (head) { head.textContent = 'Not checked out'; head.style.color = '#fbbf24'; }
+        if (detail) { detail.textContent = data.device || ''; detail.style.color = '#fde68a'; }
+      } else {
+        if (head) { head.textContent = 'Unknown device'; head.style.color = '#fca5a5'; }
+        if (detail) detail.textContent = '';
+      }
+    }
+    async function lookup(box, code) {
+      var spec = widgetById(box.getAttribute('data-checkin-widget'));
+      var props = (spec && spec.props) || {};
+      if (props.scan_widget_id) {
+        var scanNode = root.querySelector('[data-ripley-widget-id="' + CSS.escape(props.scan_widget_id) + '"] [data-scan-mode="1"]');
+        if (scanNode && document.activeElement && document.activeElement !== scanNode && scanNode !== document.activeElement) {
+          /* still look up; the scanner may have moved focus */
+        }
+      }
+      var id = clientId || (typeof PLAYER_CLIENT_ID !== 'undefined' ? PLAYER_CLIENT_ID : '');
+      var url = '/api/checkin/lookup?client_id=' + encodeURIComponent(id) + '&q=' + encodeURIComponent(code) + '&widget=' + encodeURIComponent(box.getAttribute('data-checkin-widget') || '');
+      if (layout && layout.id) url += '&layout_id=' + encodeURIComponent(layout.id);
+      var res;
+      try { res = await playerFetch(url); } catch (e) { paint(box, { status: 'unknown' }); return; }
+      if (!res.ok) { paint(box, { status: 'unknown' }); return; }
+      var data = {};
+      try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (e) { paint(box, { status: 'unknown' }); return; }
+      paint(box, data);
+    }
+    root.addEventListener('screentra-scan', function(e) {
+      var code = e.detail && e.detail.value ? String(e.detail.value).trim() : '';
+      var from = e.detail && e.detail.widgetId;
+      boxes.forEach(function(box) {
+        var spec = widgetById(box.getAttribute('data-checkin-widget'));
+        var watch = spec && spec.props && spec.props.scan_widget_id;
+        if (watch && from && String(watch) !== String(from)) return;
+        if (!code) { paint(box, {}); return; }
+        lookup(box, code);
+      });
+    });
   }
 
   async function wireInteractiveRuntime(root, currentLayout, clientId) {
@@ -2685,6 +2960,9 @@ async function init() {
     var widgets = currentLayout.widgets || [];
     bindInteractiveKeyboardRuntime(root, currentLayout);
     bindDirectoryLookup(root, currentLayout, clientId);
+    bindCheckinLookup(root, currentLayout, clientId);
+    var scanField = root.querySelector('[data-scan-mode="1"]');
+    if (scanField) setTimeout(function(){ try { scanField.focus(); } catch (e) {} }, 0);
     bindInteractiveIdleReset(root, currentLayout);
     bindEsignAvailability(root, currentLayout);
 

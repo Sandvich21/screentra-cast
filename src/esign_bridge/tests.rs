@@ -523,7 +523,7 @@ async fn displays_are_synced_and_kiosk_availability_is_a_bare_boolean() {
 async fn publish_multi(repo: &ClientRepository, identity: &str) -> (String, i64, Map<String, Value>) {
     use crate::interactive_data::{self as idata, FieldInput, NewTable};
     let (table, fields) = idata::create_table(repo, NewTable {
-        name: "Visitors", description: None, source: "test", template_id: None, pii_level: None, slug: None, id: None,
+        name: "Visitors", description: None, source: "test", template_id: None, pii_level: None, slug: None, id: None, kind: "submissions", key_field: None,
         fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), required: Some(true), ..Default::default() }],
     }, None).await.unwrap();
     let b: EsignBinding = serde_json::from_value(json!({"template_id": "timesheet", "mode": "entry", "identity": identity, "period": "none"})).unwrap();

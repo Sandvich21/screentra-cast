@@ -33,6 +33,7 @@ where
         .route("/api/google-directory/test", post(test_settings))
         .route("/api/google-directory/sync", post(sync_settings))
         .route("/api/directory/search", get(search))
+        .route("/api/checkin/lookup", get(checkin_lookup))
 }
 
 fn admin_only(principal: &crate::middleware::AuthenticatedPrincipal) -> Result<(), Response> {
@@ -291,6 +292,7 @@ async fn search(
                     open_name_key: String::new(),
                     close_open: false,
                     include_email: false,
+                    table: None,
                 },
                 Err(e) => {
                     log::error!("google directory layout: {e}");
@@ -314,6 +316,7 @@ async fn search(
             open_name_key: String::new(),
             close_open: false,
             include_email: false,
+            table: None,
         },
     };
     if query.chars().count() < policy.min_chars.max(SEARCH_MIN_CHARS) {
@@ -323,6 +326,18 @@ async fn search(
         .limit
         .unwrap_or(SEARCH_DEFAULT_LIMIT)
         .clamp(1, SEARCH_MAX_LIMIT);
+    if let Some(table) = &policy.table {
+        return match crate::interactive_data::search_table(&repo, table, query, limit).await {
+            Ok(matches) => Json(json!({"matches": matches})).into_response(),
+            Err(e) => {
+                log::error!("directory table search: {e}");
+                json_err(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "The directory is not available right now".into(),
+                )
+            }
+        };
+    }
     match suggest(&repo, &policy, query, limit).await {
         Ok(people) => {
             let matches: Vec<Value> = people.iter().map(|p| p.to_json(policy.fills)).collect();
@@ -334,6 +349,66 @@ async fn search(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "The staff directory is not available right now".into(),
             )
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct CheckinParams {
+    client_id: String,
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    layout_id: Option<String>,
+    #[serde(default)]
+    widget: Option<String>,
+}
+
+async fn checkin_lookup(
+    State(repo): State<ClientRepository>,
+    Extension(auth): Extension<crate::auth::AuthState>,
+    Query(params): Query<CheckinParams>,
+    headers: HeaderMap,
+) -> Response {
+    if let Err(response) = authorize_player(&repo, &auth, &params.client_id, &headers).await {
+        return response;
+    }
+    if !allow_lookup(&params.client_id) {
+        return json_err(StatusCode::TOO_MANY_REQUESTS, "Too many lookups. Wait a moment and try again.".into());
+    }
+    let code = params.q.trim();
+    if code.chars().count() > 80 || code.chars().any(char::is_control) {
+        return json_err(StatusCode::BAD_REQUEST, "That scan is too long".into());
+    }
+    let Some(layout_id) = params.layout_id.as_deref().filter(|id| !id.is_empty()) else {
+        return Json(json!({"status": "unknown"})).into_response();
+    };
+    let snapshot = match crate::interactive_data::revision_snapshot(&repo, layout_id, None).await {
+        Ok(Some((_, snapshot))) => snapshot,
+        Ok(None) => return Json(json!({"status": "unknown"})).into_response(),
+        Err(e) => {
+            log::error!("check-in layout: {e}");
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "Device lookup is not available right now".into());
+        }
+    };
+    let wanted = params.widget.as_deref().filter(|id| !id.is_empty());
+    let widget = snapshot.get("widgets").and_then(|v| v.as_array()).and_then(|widgets| {
+        widgets.iter().find(|w| {
+            w.get("widget_type").or_else(|| w.get("type")).and_then(|v| v.as_str()) == Some("checkin-lookup")
+                && wanted.map(|id| w.get("id").and_then(|v| v.as_str()) == Some(id)).unwrap_or(true)
+        })
+    });
+    let Some(widget) = widget else {
+        return Json(json!({"status": "unknown"})).into_response();
+    };
+    let Some(spec) = crate::interactive_data::checkin_spec_from_widget(widget) else {
+        return Json(json!({"status": "unknown"})).into_response();
+    };
+    match crate::interactive_data::lookup_checkin(&repo, &spec, code).await {
+        Ok(value) => Json(value).into_response(),
+        Err(e) => {
+            log::error!("check-in lookup: {e}");
+            json_err(StatusCode::INTERNAL_SERVER_ERROR, "Device lookup is not available right now".into())
         }
     }
 }

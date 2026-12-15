@@ -145,7 +145,8 @@
       key_color: hex(raw.key_color),
       key_text: hex(raw.key_text),
       panel_color: hex(raw.panel_color),
-      key_scale: scale
+      key_scale: scale,
+      show: raw.show === 'always' ? 'always' : 'typing'
     };
   }
   function legacyButton(w, layout) {
@@ -179,7 +180,8 @@
     var p = w.props || {};
     var dock = dockOf(w);
     var mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
-    var hidden = (p.visibility || 'on_focus') === 'on_focus';
+    var alwaysOpen = dock.show === 'always';
+    var hidden = !alwaysOpen && (p.visibility || 'on_focus') === 'on_focus';
     var rows = keyboardRows(mode, p);
     function labelFor(k) { return ({ backspace: '⌫', space: 'Space', clear: 'Clear', enter: mode === 'full_keyboard' ? 'Enter' : 'Done', shift: 'Shift', symbols: '?123', tab: 'Tab', arrowleft: '←', arrowright: '→' }[k] || k); }
     function flexFor(k) { return k === 'space' ? 5 : (k === 'backspace' || k === 'enter' || k === 'shift' || k === 'symbols' || k === 'clear' ? 1.7 : 1); }
@@ -202,7 +204,7 @@
     var font18 = fontCss(18, portraitOf(layout));
     if (type === 'textbox' || type === 'directory-person') {
       var directory = type === 'directory-person';
-      return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + esc(p.value || '') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
+      return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + esc(p.value || '') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
     }
     if (type === 'dropdown') {
       return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || 'Choose') + '</span><select data-interactive-value="selected" style="font:inherit;padding:.5em;border-radius:.5em;">' + [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('') + '</select></label>';
@@ -270,7 +272,7 @@
     var scrim = scrimClass(theme);
     if (type === 'textbox' || type === 'directory-person') {
       var directory = type === 'directory-person';
-      var input = '<input class="ix-input" data-interactive-value="value" autocomplete="off"' + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '">';
+      var input = '<input class="ix-input" data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '">';
       if (!directory && p.multiline) input = '<textarea class="ix-input" data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '">' + esc(p.value || '') + '</textarea>';
       return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + input + '</label>';
     }
@@ -314,7 +316,7 @@
     if (type === 'keyboard') {
       var dock = dockOf(w);
       var mode = p.mode === 'number' ? 'number' : (p.mode === 'full_keyboard' ? 'full_keyboard' : 'full');
-      var hiddenK = (p.visibility || 'on_focus') === 'on_focus';
+      var hiddenK = dock.show !== 'always' && (p.visibility || 'on_focus') === 'on_focus';
       var rows = keyboardRows(mode, p);
       function labelFor(k) { return ({ backspace: '⌫', space: 'Space', clear: 'Clear', enter: mode === 'full_keyboard' ? 'Enter' : 'Done', shift: 'Shift', symbols: '?123', tab: 'Tab', arrowleft: '←', arrowright: '→' }[k] || k); }
       var title = p.label || (mode === 'number' ? 'Number Pad' : 'Keyboard');

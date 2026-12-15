@@ -8,6 +8,61 @@
   const TYPE_LABELS = { text: 'Text', long_text: 'Long text', integer: 'Whole number', number: 'Number', bool: 'Yes / No', date: 'Date', datetime: 'Date & time', email: 'Email', phone: 'Phone', select: 'Choice', multiselect: 'Multiple choice', directory_person: 'Directory search box' };
   const TYPE_ICONS = { text: 'Aa', long_text: '¶', integer: '#', number: '1.5', bool: '☑', date: '📅', datetime: '🕑', email: '@', phone: '☎', select: '◉', multiselect: '☰', directory_person: '👤' };
   const typeLabel = (t) => TYPE_LABELS[t] || t;
+  function importWillWrite(res) {
+    if (!res) return false;
+    const adds = Number(res.adds) || 0;
+    const updates = Number(res.updates) || 0;
+    const fields = Array.isArray(res.new_fields) ? res.new_fields.length : 0;
+    return adds > 0 || updates > 0 || fields > 0;
+  }
+  function inferImportType(samples) {
+    const vals = samples.map((s) => String(s == null ? '' : s).trim()).filter(Boolean).slice(0, 200);
+    if (!vals.length) return 'text';
+    const email = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+    if (vals.every((v) => email.test(v) && v.length <= 254)) return 'email';
+    if (vals.every((v) => { const d = v.replace(/\D/g, '').length; return d >= 7 && d <= 20 && /^[0-9 +\-().]+$/.test(v); })) return 'phone';
+    if (vals.every((v) => /^-?\d+$/.test(v))) return 'integer';
+    if (vals.every((v) => /^-?\d+(\.\d+)?$/.test(v))) return 'number';
+    if (vals.every((v) => /^(yes|no|true|false|y|n)$/i.test(v))) return 'bool';
+    if (vals.every((v) => /^\d{4}-\d{2}-\d{2}$/.test(v))) return 'date';
+    if (vals.some((v) => v.length > 200 || v.includes('\n'))) return 'long_text';
+    return 'text';
+  }
+  function kindBadge(t) {
+    const directory = t && t.kind === 'directory';
+    return `<span class="dt-badge ${directory ? 'dt-badge-directory' : 'dt-badge-submissions'}">${directory ? 'Directory' : 'Submissions'}</span>`;
+  }
+  function parseCsv(text) {
+    const src = String(text || '').replace(/^\uFEFF/, '');
+    const rows = [];
+    let row = [];
+    let cell = '';
+    let quoted = false;
+    for (let i = 0; i < src.length; i++) {
+      const c = src[i];
+      if (quoted) {
+        if (c === '"') {
+          if (src[i + 1] === '"') { cell += '"'; i++; continue; }
+          quoted = false;
+          continue;
+        }
+        cell += c;
+        continue;
+      }
+      if (c === '"' && cell === '') { quoted = true; continue; }
+      if (c === ',') { row.push(cell); cell = ''; continue; }
+      if (c === '\n' || c === '\r') {
+        row.push(cell); cell = '';
+        rows.push(row); row = [];
+        if (c === '\r' && src[i + 1] === '\n') i++;
+        continue;
+      }
+      cell += c;
+    }
+    if (cell !== '' || row.length) { row.push(cell); rows.push(row); }
+    while (rows.length && rows[rows.length - 1].every((c) => !String(c).trim())) rows.pop();
+    return rows;
+  }
 
   async function api(method, url, body) {
     const init = { method, headers: {} };
@@ -40,8 +95,106 @@
     return esc(v);
   }
 
+  function nextSort(current, key) {
+    if (!current || current.key !== key) return { key, dir: 'asc' };
+    if (current.dir === 'asc') return { key, dir: 'desc' };
+    return null;
+  }
+
+  function sortLabels(type) {
+    if (type === 'integer' || type === 'number') return ['Lowest first', 'Highest first'];
+    if (type === 'date' || type === 'datetime') return ['Oldest first', 'Newest first'];
+    return ['Sort A–Z', 'Sort Z–A'];
+  }
+
+  function draftIsBlank(values) {
+    if (!values) return true;
+    return !Object.keys(values).some((key) => {
+      const value = values[key];
+      if (value == null || value === false) return false;
+      return String(value).trim() !== '';
+    });
+  }
+
+  function recordById(records, id) {
+    return (records || []).find((row) => row.id === id) || null;
+  }
+
+  function buildGridHtml(view) {
+    const fields = view.fields || [];
+    const records = view.records || [];
+    const sort = view.sort || null;
+    const draft = view.draft || null;
+    const hasExtras = records.some((r) => r.extras && Object.keys(r.extras).length);
+    const head = fields.map((f) => {
+      const active = sort && sort.key === f.key;
+      const arrow = active ? `<span class="dt-sort-arrow" aria-hidden="true">${sort.dir === 'desc' ? '▼' : '▲'}</span>` : '';
+      const labels = sortLabels(f.type);
+      const menu = `<button type="button" class="dt-col-menu" data-col-menu="${esc(f.key)}" title="Column menu">⋮</button>
+        <div class="dt-col-pop" data-col-pop="${esc(f.key)}" hidden>
+          <button type="button" data-sort-dir="asc" data-sort-key="${esc(f.key)}">${esc(labels[0])}</button>
+          <button type="button" data-sort-dir="desc" data-sort-key="${esc(f.key)}">${esc(labels[1])}</button>
+          ${active ? `<button type="button" data-sort-dir="" data-sort-key="${esc(f.key)}">Clear sort</button>` : ''}
+          <button type="button" data-edit-field="${esc(f.id)}">Edit field</button>
+        </div>`;
+      return `<th class="dt-col${f.hidden_in_version != null ? ' dt-col-hidden' : ''}${active ? ' dt-col-sorted' : ''}" data-field-id="${esc(f.id)}" data-field-key="${esc(f.key)}" title="Click to sort · stored as ${esc(f.key)}">
+          <span class="dt-type">${esc(TYPE_ICONS[f.type] || '?')}</span> ${esc(f.label)}
+          ${f.required ? '<span class="dt-flag" title="Required">*</span>' : ''}${f.unique ? '<span class="dt-flag" title="Unique">U</span>' : ''}${f.pii ? '<span class="dt-flag" title="Personal data">PII</span>' : ''}
+          ${f.hidden_in_version != null ? '<span class="dt-flag">hidden</span>' : ''}${arrow}
+          <button type="button" class="dt-col-edit" data-edit-field="${esc(f.id)}" title="Edit field">✎</button>
+          ${menu}
+        </th>`;
+    }).join('');
+    const cellHtml = (record) => fields.map((f) => `<td>${fmtValue(record.values ? record.values[f.key] : undefined, f)}</td>`).join('');
+    const body = records.map((r) => `
+        <tr data-record-id="${esc(r.id)}">
+          <td class="dt-check"><input type="checkbox" data-select="${esc(r.id)}" ${view.selected && view.selected.has(r.id) ? 'checked' : ''}></td>
+          ${cellHtml(r)}
+          ${hasExtras ? `<td class="dt-extras">${r.extras && Object.keys(r.extras).length ? Object.entries(r.extras).map(([k, v]) => `<span class="dt-chip dt-chip-new" title="Not a field yet">${esc(k)}: ${esc(Array.isArray(v) ? v.join(', ') : (typeof v === 'object' && v !== null ? JSON.stringify(v) : v))}</span>`).join(' ') : ''}</td>` : ''}
+          <td class="dt-metacell">${fmtTime(r.collected_at)}</td>
+          <td class="dt-metacell">${r.layout_revision != null ? 'rev ' + esc(r.layout_revision) : '—'} · v${esc(r.schema_version)}</td>
+          <td class="dt-metacell">${esc(r.client_id || '')}${r.verified ? '' : ' <span class="dt-flag" title="Sent without a player credential (legacy)">unverified</span>'}</td>
+        </tr>`).join('');
+    const draftCells = (values, focus) => fields.map((f) => {
+      const value = values && values[f.key] != null ? String(values[f.key]) : '';
+      if (f.type === 'bool') {
+        return `<td><input type="checkbox" data-draft-key="${esc(f.key)}" ${value === 'Yes' || value === 'true' ? 'checked' : ''}></td>`;
+      }
+      if (f.type === 'select') {
+        const options = ((f.config && f.config.options) || []).map((o) => `<option value="${esc(o)}" ${value === o ? 'selected' : ''}>${esc(o)}</option>`).join('');
+        return `<td><select class="dt-input dt-cell-input" data-draft-key="${esc(f.key)}" ${focus === f.key ? 'data-draft-focus="1"' : ''}><option value=""></option>${options}</select></td>`;
+      }
+      return `<td><input class="dt-input dt-cell-input" data-draft-key="${esc(f.key)}" value="${esc(value)}" ${focus === f.key ? 'data-draft-focus="1"' : ''}></td>`;
+    }).join('');
+    const draftRow = draft ? `
+        <tr data-draft-row="1" class="dt-draft">
+          <td class="dt-check"></td>
+          ${draftCells(draft.values, draft.focus)}
+          <td></td>${hasExtras ? '<td></td>' : ''}<td></td><td></td><td></td>
+        </tr>` : '';
+    const ghost = view.showGhost && !draft ? `
+        <tr class="dt-ghost" data-ghost-row="1">
+          <td class="dt-check"></td>
+          ${fields.map((f) => `<td data-ghost-key="${esc(f.key)}" title="Add a row">${esc(f.label)}</td>`).join('')}
+          <td></td>${hasExtras ? '<td></td>' : ''}<td></td><td></td><td></td>
+        </tr>` : '';
+    const empty = !records.length && !draft && !view.showGhost
+      ? `<tr><td colspan="${fields.length + 6}" class="dt-empty-row">${view.directory ? 'No rows yet. Import a CSV or add a row.' : 'No records yet. Bind a form layout to this table and publish it — submissions will appear here.'}</td></tr>`
+      : '';
+    return `
+        <table class="dt-grid">
+          <thead><tr><th class="dt-check"></th>${head}
+            <th class="dt-col dt-col-add" id="dt-add-field" title="Add a field">＋</th>
+            ${hasExtras ? '<th class="dt-col dt-col-new">✨ New data</th>' : ''}
+            <th class="dt-metacol">Collected</th><th class="dt-metacol">Layout / table version</th><th class="dt-metacol">Player</th></tr></thead>
+          <tbody>${body}${draftRow}${ghost}${empty}</tbody>
+        </table>
+        ${view.piiMasked ? '<div class="dt-note">Personal data is masked for your role.</div>' : ''}
+        ${view.next ? '<button class="btn btn-secondary" id="dt-more">Load more</button>' : ''}`;
+  }
+
   const DT = {
-    state: { tables: [], templates: [], fieldTypes: Object.keys(TYPE_LABELS), current: null, records: [], next: null, q: '', showHidden: false, tab: 'records', selected: new Set() },
+    state: { tables: [], templates: [], fieldTypes: Object.keys(TYPE_LABELS), current: null, records: [], next: null, q: '', showHidden: false, tab: 'records', selected: new Set(), kindFilter: 'all', sort: null, draft: null },
     root() { return document.getElementById('data-tables-root'); },
 
     toast(msg, kind) {
@@ -73,11 +226,14 @@
     renderList() {
       const root = this.root();
       const tables = this.state.tables;
-      const active = tables.filter((t) => !t.archived_at);
-      const archived = tables.filter((t) => t.archived_at);
+      const filter = this.state.kindFilter || 'all';
+      const matchKind = (t) => filter === 'all' || (filter === 'directory' ? t.kind === 'directory' : t.kind !== 'directory');
+      const active = tables.filter((t) => !t.archived_at && matchKind(t));
+      const archived = tables.filter((t) => t.archived_at && matchKind(t));
+      const anyActive = tables.some((t) => !t.archived_at);
       const row = (t) => `
         <tr data-table-id="${esc(t.id)}" class="dt-table-row">
-          <td><strong>${esc(t.name)}</strong>${t.source === 'legacy' ? ' <span class="dt-badge dt-badge-legacy">Imported</span>' : ''}${t.archived_at ? ' <span class="dt-badge">Archived</span>' : ''}<div class="dt-sub">${esc(t.description || '')}</div></td>
+          <td><strong>${esc(t.name)}</strong> ${kindBadge(t)}${t.source === 'legacy' ? ' <span class="dt-badge dt-badge-legacy">Imported</span>' : ''}${t.archived_at ? ' <span class="dt-badge">Archived</span>' : ''}<div class="dt-sub">${esc(t.description || '')}</div></td>
           <td class="dt-num">${Number(t.record_count || 0).toLocaleString()}</td>
           <td class="dt-num">v${esc(t.schema_version)}</td>
           <td>${fmtTime(t.updated_at)}</td>
@@ -87,11 +243,14 @@
           <div><h2 class="dt-title">🗂 Data tables</h2><div class="dt-sub">Tables that your interactive layouts save into. Every record remembers the layout revision and table version it was collected with.</div></div>
           <div class="dt-actions"><button class="btn btn-secondary" id="dt-refresh">↻ Refresh</button><button class="btn btn-primary" id="dt-new">＋ New table</button></div>
         </div>
-        ${active.length ? '' : '<div class="dt-emptystate"><div class="dt-emptystate-icon">🗂</div><h3>No data tables yet</h3><p>Start from a template (visitor sign-in, contact form, survey, event check-in) or a blank table, then bind a form layout to it.</p><button class="btn btn-primary" id="dt-new-empty">＋ New table</button></div>'}
+        ${anyActive ? `<div class="dt-filters"><button type="button" class="dt-tab${filter === 'all' ? ' active' : ''}" data-kind="all">All</button><button type="button" class="dt-tab${filter === 'submissions' ? ' active' : ''}" data-kind="submissions">Submissions</button><button type="button" class="dt-tab${filter === 'directory' ? ' active' : ''}" data-kind="directory">Directories</button></div>` : ''}
+        ${anyActive ? '' : '<div class="dt-emptystate"><div class="dt-emptystate-icon">🗂</div><h3>No data tables yet</h3><p>Start from a template (visitor sign-in, contact form, survey, event check-in) or a blank table, then bind a form layout to it. A directory table holds imported names the kiosk can search without Google.</p><button class="btn btn-primary" id="dt-new-empty">＋ New table</button></div>'}
+        ${anyActive && !active.length ? '<div class="dt-emptystate"><h3>Nothing in this view</h3><p>Switch All, Submissions, or Directories to see other tables.</p></div>' : ''}
         ${active.length ? `<table class="dt-list"><thead><tr><th>Table</th><th class="dt-num">Records</th><th class="dt-num">Version</th><th>Updated</th></tr></thead><tbody>${active.map(row).join('')}</tbody></table>` : ''}
         ${archived.length ? `<details class="dt-archived"><summary>Archived (${archived.length})</summary><table class="dt-list"><tbody>${archived.map(row).join('')}</tbody></table></details>` : ''}`;
       root.querySelector('#dt-refresh').onclick = () => this.load();
       root.querySelector('#dt-new').onclick = () => this.showNewTable();
+      root.querySelectorAll('[data-kind]').forEach((b) => { b.onclick = () => { this.state.kindFilter = b.dataset.kind; this.renderList(); }; });
       const empty = root.querySelector('#dt-new-empty');
       if (empty) empty.onclick = () => this.showNewTable();
       root.querySelectorAll('.dt-table-row').forEach((tr) => { tr.onclick = () => this.openTable(tr.dataset.tableId); });
@@ -115,24 +274,41 @@
       this.modal(`
         <h3>New data table</h3>
         <label class="dt-label">Name<input id="dt-new-name" class="dt-input" maxlength="120" placeholder="e.g. Lobby visitors"></label>
+        <div class="dt-label">Kind</div>
+        <div class="dt-kind">
+          <label class="dt-check-label"><input type="radio" name="dt-kind" value="submissions" checked> Kiosk submissions</label>
+          <label class="dt-check-label"><input type="radio" name="dt-kind" value="directory"> Directory / imported data</label>
+        </div>
+        <p class="dt-sub" id="dt-kind-help">Submissions are filled in by a kiosk form. A directory is a list you import or edit, with one unique key column.</p>
+        <div id="dt-template-block">
         <div class="dt-label">Start from</div>
         <div class="dt-templates">${cards.map((t, i) => `
           <button type="button" class="dt-template${i === 1 || (i === 0 && cards.length === 1) ? ' selected' : ''}" data-template="${esc(t.id)}">
             <strong>${esc(t.name)}</strong><span>${esc(t.description || '')}</span>
             <small>${(t.fields || []).map((f) => esc(f.label)).join(' · ') || 'No fields yet'}</small>
           </button>`).join('')}</div>
+        </div>
         <div class="dt-modal-actions"><button class="btn btn-secondary" data-dt-close>Cancel</button><button class="btn btn-primary" id="dt-create">Create table</button></div>`,
       (box, close) => {
+        const templatesBox = box.querySelector('#dt-template-block');
+        const help = box.querySelector('#dt-kind-help');
+        const syncKind = () => {
+          const directory = (box.querySelector('input[name="dt-kind"]:checked') || {}).value === 'directory';
+          if (templatesBox) templatesBox.style.display = directory ? 'none' : '';
+          if (help) help.textContent = directory ? 'A directory starts blank. Add columns, pick a unique key, then import a CSV or type rows. The kiosk can search it without Google.' : 'Submissions are filled in by a kiosk form. A directory is a list you import or edit, with one unique key column.';
+        };
+        box.querySelectorAll('input[name="dt-kind"]').forEach((input) => { input.onchange = syncKind; });
         box.querySelectorAll('.dt-template').forEach((b) => {
           b.onclick = () => { box.querySelectorAll('.dt-template').forEach((x) => x.classList.remove('selected')); b.classList.add('selected'); };
         });
         box.querySelector('#dt-new-name').focus();
         box.querySelector('#dt-create').onclick = async () => {
-          const template = (box.querySelector('.dt-template.selected') || {}).dataset?.template || '';
+          const directory = (box.querySelector('input[name="dt-kind"]:checked') || {}).value === 'directory';
+          const template = directory ? '' : ((box.querySelector('.dt-template.selected') || {}).dataset?.template || '');
           const name = box.querySelector('#dt-new-name').value.trim();
-          if (!template && !name) { this.toast('Give the blank table a name', 'err'); return; }
+          if (!template && !name) { this.toast('Give the table a name', 'err'); return; }
           try {
-            const res = await api('POST', '/api/data/tables', template ? { template, name: name || undefined } : { name, fields: [] });
+            const res = await api('POST', '/api/data/tables', directory ? { name, kind: 'directory', fields: [] } : (template ? { template, name: name || undefined } : { name, kind: 'submissions', fields: [] }));
             close();
             this.toast(`Created “${res.table.name}”`);
             this.openTable(res.table.id);
@@ -145,9 +321,13 @@
       const root = this.root();
       try {
         const detail = await api('GET', `/api/data/tables/${encodeURIComponent(id)}`);
+        const same = this.state.current && this.state.current.table && this.state.current.table.id === id;
+        const sort = same ? this.state.sort : null;
         this.state.current = detail;
         this.state.selected = new Set();
         this.state.records = []; this.state.next = null;
+        this.state.sort = sort;
+        this.state.draft = null;
         this.renderTable();
         if (this.state.tab === 'history') this.loadHistory(); else await this.loadRecords(true);
       } catch (e) {
@@ -165,24 +345,30 @@
     renderTable() {
       const root = this.root();
       const { table, used_by: usedBy = [], record_count: count = 0, unmatched = [] } = this.state.current;
+      const directory = table.kind === 'directory';
       const hidden = this.fields(true).filter((f) => f.hidden_in_version != null);
       const layouts = [];
       usedBy.forEach((u) => { if (!layouts.find((l) => l.layout_id === u.layout_id)) layouts.push(u); });
+      const keyFields = this.fields(false);
+      const keySelect = directory ? `<label class="dt-key">Key column <select id="dt-key-field" class="dt-input"><option value="" ${table.key_field_id ? '' : 'selected'}>Choose a key</option>${keyFields.map((f) => `<option value="${esc(f.id)}" ${table.key_field_id === f.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></label>` : '';
       root.innerHTML = `
         <div class="dt-toolbar">
           <div>
             <button class="dt-link" id="dt-back">← All tables</button>
-            <h2 class="dt-title">${esc(table.name)} <button class="dt-icon-btn" id="dt-rename" title="Rename table">✎</button>${table.source === 'legacy' ? ' <span class="dt-badge dt-badge-legacy">Imported</span>' : ''}${table.archived_at ? ' <span class="dt-badge">Archived</span>' : ''}</h2>
+            <h2 class="dt-title">${esc(table.name)} <button class="dt-icon-btn" id="dt-rename" title="Rename table">✎</button> ${kindBadge(table)}${table.source === 'legacy' ? ' <span class="dt-badge dt-badge-legacy">Imported</span>' : ''}${table.archived_at ? ' <span class="dt-badge">Archived</span>' : ''}</h2>
             <div class="dt-meta">
               <span>${Number(count).toLocaleString()} record${count === 1 ? '' : 's'}</span>
               <span>Table version v${esc(table.schema_version)}</span>
+              ${keySelect}
               <span class="dt-usedby">Used by: ${layouts.length ? layouts.map((l) => `<span class="dt-chip" title="${esc(l.layout_id)}">${esc(l.layout_name || l.layout_id)}</span>`).join(' ') : '<em>no layouts yet</em>'}</span>
             </div>
           </div>
           <div class="dt-actions">
+            ${directory ? '<button class="btn btn-secondary" id="dt-import">⬆ Import CSV</button>' : ''}
             <button class="btn btn-secondary" id="dt-form-layout" title="Make a ready-to-publish kiosk form layout bound to this table">🧾 Create form layout</button>
             <button class="btn btn-secondary" id="dt-export">⬇ Export CSV</button>
             ${table.archived_at ? '<button class="btn btn-secondary" id="dt-restore-table">Restore table</button>' : '<button class="btn btn-secondary" id="dt-archive">Archive</button>'}
+            ${table.archived_at && this.state.current.can_purge ? '<button class="btn btn-danger" id="dt-purge">Delete permanently</button>' : ''}
           </div>
         </div>
         <div class="dt-tabs">
@@ -193,6 +379,7 @@
           ${unmatched.length ? `<button class="dt-pill dt-pill-new" id="dt-unmatched">✨ New data (${unmatched.length}) — fields the form sent that the table doesn't have yet</button>` : ''}
           ${hidden.length ? `<button class="dt-pill" id="dt-hidden-toggle">${this.state.showHidden ? 'Hide' : 'Show'} ${hidden.length} hidden field${hidden.length === 1 ? '' : 's'}</button>` : ''}
           <input class="dt-input dt-search" id="dt-search" placeholder="Search records…" value="${esc(this.state.q)}">
+          ${directory ? '<button class="btn btn-secondary btn-sm" id="dt-add-row">＋ Add row</button>' : ''}
           <button class="btn btn-secondary btn-sm" id="dt-delete-selected" disabled>Delete selected</button>
         </div>
         <div class="dt-body"><div class="dt-grid-wrap" id="dt-grid-wrap"></div><aside class="dt-panel" id="dt-panel" hidden></aside></div>`;
@@ -200,10 +387,18 @@
       root.querySelector('#dt-rename').onclick = () => this.renameTable();
       root.querySelector('#dt-form-layout').onclick = () => this.createFormLayout();
       root.querySelector('#dt-export').onclick = () => this.exportCsv();
+      const importBtn = root.querySelector('#dt-import');
+      if (importBtn) importBtn.onclick = () => this.showImport();
+      const addRow = root.querySelector('#dt-add-row');
+      if (addRow) addRow.onclick = () => this.editRecord(null);
+      const keySel = root.querySelector('#dt-key-field');
+      if (keySel) keySel.onchange = () => this.setKey(keySel.value);
       const archive = root.querySelector('#dt-archive');
       if (archive) archive.onclick = () => this.archiveTable(true);
       const restore = root.querySelector('#dt-restore-table');
       if (restore) restore.onclick = () => this.archiveTable(false);
+      const purge = root.querySelector('#dt-purge');
+      if (purge) purge.onclick = () => this.purgeTable();
       root.querySelectorAll('.dt-tab').forEach((b) => { b.onclick = () => { this.state.tab = b.dataset.tab; this.renderTable(); if (b.dataset.tab === 'history') this.loadHistory(); else this.loadRecords(true); }; });
       const un = root.querySelector('#dt-unmatched');
       if (un) un.onclick = () => this.showUnmatched();
@@ -219,6 +414,7 @@
       const t = this.state.current.table;
       const params = new URLSearchParams({ limit: '100' });
       if (this.state.q) params.set('q', this.state.q);
+      if (this.state.sort) { params.set('sort', this.state.sort.key); params.set('dir', this.state.sort.dir); }
       if (!reset && this.state.next) params.set('before', this.state.next);
       try {
         const res = await api('GET', `/api/data/tables/${encodeURIComponent(t.id)}/records?${params}`);
@@ -236,41 +432,172 @@
       const wrap = document.getElementById('dt-grid-wrap');
       if (!wrap) return;
       const fields = this.fields(this.state.showHidden);
-      const records = this.state.records;
-      const hasExtras = records.some((r) => r.extras && Object.keys(r.extras).length);
-      const head = fields.map((f) => `
-        <th class="dt-col${f.hidden_in_version != null ? ' dt-col-hidden' : ''}" data-field-id="${esc(f.id)}" title="Click to edit · stored as ${esc(f.key)}">
-          <span class="dt-type">${esc(TYPE_ICONS[f.type] || '?')}</span> ${esc(f.label)}
-          ${f.required ? '<span class="dt-flag" title="Required">*</span>' : ''}${f.unique ? '<span class="dt-flag" title="Unique">U</span>' : ''}${f.pii ? '<span class="dt-flag" title="Personal data">PII</span>' : ''}
-          ${f.hidden_in_version != null ? '<span class="dt-flag">hidden</span>' : ''}
-        </th>`).join('');
-      const body = records.map((r) => `
-        <tr data-record-id="${esc(r.id)}">
-          <td class="dt-check"><input type="checkbox" data-select="${esc(r.id)}" ${this.state.selected.has(r.id) ? 'checked' : ''}></td>
-          ${fields.map((f) => `<td>${fmtValue(r.values ? r.values[f.key] : undefined, f)}</td>`).join('')}
-          ${hasExtras ? `<td class="dt-extras">${r.extras && Object.keys(r.extras).length ? Object.entries(r.extras).map(([k, v]) => `<span class="dt-chip dt-chip-new" title="Not a field yet">${esc(k)}: ${esc(Array.isArray(v) ? v.join(', ') : (typeof v === 'object' && v !== null ? JSON.stringify(v) : v))}</span>`).join(' ') : ''}</td>` : ''}
-          <td class="dt-metacell">${fmtTime(r.collected_at)}</td>
-          <td class="dt-metacell">${r.layout_revision != null ? 'rev ' + esc(r.layout_revision) : '—'} · v${esc(r.schema_version)}</td>
-          <td class="dt-metacell">${esc(r.client_id || '')}${r.verified ? '' : ' <span class="dt-flag" title="Sent without a player credential (legacy)">unverified</span>'}</td>
-        </tr>`).join('');
-      wrap.innerHTML = `
-        <table class="dt-grid">
-          <thead><tr><th class="dt-check"></th>${head}
-            <th class="dt-col dt-col-add" id="dt-add-field" title="Add a field">＋</th>
-            ${hasExtras ? '<th class="dt-col dt-col-new">✨ New data</th>' : ''}
-            <th class="dt-metacol">Collected</th><th class="dt-metacol">Layout / table version</th><th class="dt-metacol">Player</th></tr></thead>
-          <tbody>${body || `<tr><td colspan="${fields.length + 6}" class="dt-empty-row">No records yet. Bind a form layout to this table and publish it — submissions will appear here.</td></tr>`}</tbody>
-        </table>
-        ${this.state.piiMasked ? '<div class="dt-note">Personal data is masked for your role.</div>' : ''}
-        ${this.state.next ? '<button class="btn btn-secondary" id="dt-more">Load more</button>' : ''}`;
-      wrap.querySelectorAll('th[data-field-id]').forEach((th) => { th.onclick = () => this.editField(th.dataset.fieldId); });
-      wrap.querySelector('#dt-add-field').onclick = () => this.editField(null);
+      const table = (this.state.current && this.state.current.table) || {};
+      const directory = table.kind === 'directory';
+      const handEdit = directory && !table.archived_at && fields.length > 0;
+      wrap.innerHTML = buildGridHtml({
+        fields,
+        records: this.state.records,
+        directory,
+        sort: this.state.sort,
+        draft: handEdit ? this.state.draft : null,
+        showGhost: handEdit,
+        selected: this.state.selected,
+        piiMasked: this.state.piiMasked,
+        next: this.state.next,
+      });
+      wrap.querySelectorAll('th[data-field-key]').forEach((th) => {
+        th.onclick = (e) => {
+          if (e.target.closest('[data-col-menu], [data-col-pop], [data-sort-dir], [data-edit-field]')) return;
+          this.cycleSort(th.dataset.fieldKey);
+        };
+      });
+      wrap.querySelectorAll('[data-col-menu]').forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          const pop = btn.parentElement.querySelector('[data-col-pop]');
+          const wasHidden = pop.hidden;
+          wrap.querySelectorAll('[data-col-pop]').forEach((node) => { node.hidden = true; });
+          pop.hidden = !wasHidden;
+        };
+      });
+      wrap.querySelectorAll('[data-sort-dir]').forEach((btn) => {
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          this.setSort(btn.dataset.sortKey, btn.dataset.sortDir || null);
+        };
+      });
+      wrap.querySelectorAll('[data-edit-field]').forEach((btn) => {
+        btn.onclick = (e) => { e.stopPropagation(); this.editField(btn.dataset.editField); };
+      });
+      const addField = wrap.querySelector('#dt-add-field');
+      if (addField) addField.onclick = () => this.editField(null);
       const more = wrap.querySelector('#dt-more');
       if (more) more.onclick = () => this.loadRecords(false);
       wrap.querySelectorAll('[data-select]').forEach((cb) => {
         cb.onchange = () => { if (cb.checked) this.state.selected.add(cb.dataset.select); else this.state.selected.delete(cb.dataset.select); this.updateDeleteButton(); };
       });
+      if (directory) {
+        wrap.querySelectorAll('tr[data-record-id]').forEach((tr) => {
+          tr.classList.add('dt-row-edit');
+          tr.title = 'Click to edit this row';
+          tr.onclick = (e) => { if (e.target.closest('input, button, a, select, textarea')) return; this.editRecord(tr.dataset.recordId); };
+        });
+      }
+      wrap.querySelectorAll('[data-ghost-key]').forEach((cell) => {
+        cell.onclick = () => this.beginDraft(cell.dataset.ghostKey);
+      });
+      this.bindDraft(wrap);
       this.updateDeleteButton();
+    },
+
+    beginDraft(key) {
+      if (!this.state.draft) {
+        const values = {};
+        this.fields(false).forEach((f) => { values[f.key] = ''; });
+        this.state.draft = { values, focus: key || '' };
+      } else {
+        this.state.draft.focus = key || this.state.draft.focus;
+      }
+      this.renderGrid();
+    },
+
+    bindDraft(wrap) {
+      const row = wrap.querySelector('[data-draft-row]');
+      if (!row || !this.state.draft) return;
+      const draft = this.state.draft;
+      const inputs = Array.prototype.slice.call(row.querySelectorAll('[data-draft-key]'));
+      const owns = () => row.isConnected && this.state.draft === draft;
+      const read = () => {
+        if (!owns()) return;
+        inputs.forEach((el) => {
+          if (!el.isConnected) return;
+          draft.values[el.dataset.draftKey] = el.type === 'checkbox' ? (el.checked ? 'Yes' : '') : el.value;
+        });
+      };
+      const noteEdit = () => {
+        if (!owns()) return;
+        draft.edited = true;
+        read();
+      };
+      inputs.forEach((el, index) => {
+        el.addEventListener('input', noteEdit);
+        el.addEventListener('change', noteEdit);
+        el.addEventListener('keydown', (e) => {
+          if (this.state.draft !== draft) return;
+          if (e.key === 'Escape') {
+            e.preventDefault();
+            this.state.draft = null;
+            this.renderGrid();
+            return;
+          }
+          if (e.key !== 'Enter' && e.key !== 'Tab') return;
+          if (e.key === 'Tab' && e.shiftKey) return;
+          const last = index === inputs.length - 1;
+          if (e.key === 'Tab' && !last) return;
+          e.preventDefault();
+          read();
+          if (!last && e.key === 'Enter') { inputs[index + 1].focus(); return; }
+          const follow = e.key === 'Enter' ? el.dataset.draftKey : inputs[0].dataset.draftKey;
+          this.commitDraft(follow);
+        });
+      });
+      row.addEventListener('focusout', () => {
+        setTimeout(() => {
+          if (!owns() || row.contains(document.activeElement) || this._draftBusy) return;
+          if (!draft.edited) {
+            this.state.draft = null;
+            this.renderGrid();
+            return;
+          }
+          this.commitDraft();
+        }, 0);
+      });
+      const focus = row.querySelector('[data-draft-focus]') || inputs[0];
+      if (focus) { try { focus.focus(); } catch (_) {} }
+    },
+
+    async commitDraft(followKey) {
+      if (this._draftBusy || !this.state.draft) return;
+      const draft = this.state.draft;
+      const values = Object.assign({}, draft.values);
+      if (draftIsBlank(values)) {
+        this.state.draft = null;
+        this.renderGrid();
+        return;
+      }
+      this._draftBusy = true;
+      this.state.draft = null;
+      try {
+        await api('POST', `/api/data/tables/${encodeURIComponent(this.state.current.table.id)}/records`, { values });
+        this.toast('Row added');
+        if (followKey) {
+          const blank = {};
+          this.fields(false).forEach((f) => { blank[f.key] = ''; });
+          this.state.draft = { values: blank, focus: followKey };
+        }
+        await this.loadRecords(true);
+      } catch (e) {
+        this.state.draft = { values, focus: draft.focus };
+        this.toast(e.message, 'err');
+        this.renderGrid();
+      } finally {
+        this._draftBusy = false;
+      }
+    },
+
+    async cycleSort(key) {
+      await this.commitDraft();
+      this.state.sort = nextSort(this.state.sort, key);
+      this.state.next = null;
+      this.loadRecords(true);
+    },
+
+    async setSort(key, dir) {
+      await this.commitDraft();
+      this.state.sort = dir ? { key, dir } : null;
+      this.state.next = null;
+      this.loadRecords(true);
     },
 
     updateDeleteButton() {
@@ -452,7 +779,11 @@
               <ol class="dt-timeline">${(versions.versions || []).map((v) => `<li><strong>v${esc(v.version)}</strong> · ${fmtTime(v.created_at)} · ${esc(v.created_by || 'system')}<div class="dt-sub">${describe(v.changes)}</div></li>`).join('')}</ol>
             </section>
             <section><h3>Activity</h3>
-              <ol class="dt-timeline">${(history.history || []).map((h) => `<li>${fmtTime(h.at)} · <strong>${esc(h.actor || 'system')}</strong> · ${esc(h.action)}${h.target ? ` · ${esc(h.target)}` : ''}</li>`).join('') || '<li>No activity yet.</li>'}</ol>
+              <ol class="dt-timeline">${(history.history || []).map((h) => {
+                const d = h.detail || {};
+                const extra = h.action === 'records.import' ? ` — ${d.adds || 0} added, ${d.updates || 0} updated, ${d.unchanged || 0} unchanged, ${d.removed || 0} removed, ${d.skips || 0} skipped, ${d.errors || 0} errors` : '';
+                return `<li>${fmtTime(h.at)} · <strong>${esc(h.actor || 'system')}</strong> · ${esc(h.action)}${h.target ? ` · ${esc(h.target)}` : ''}${esc(extra)}</li>`;
+              }).join('') || '<li>No activity yet.</li>'}</ol>
             </section>
           </div>`;
       } catch (e) { wrap.innerHTML = `<div class="dt-error">${esc(e.message)}</div>`; }
@@ -464,6 +795,31 @@
       if (name == null || !name.trim() || name.trim() === t.name) return;
       try { await api('PATCH', `/api/data/tables/${encodeURIComponent(t.id)}`, { name: name.trim() }); this.toast('Table renamed'); this.openTable(t.id); }
       catch (e) { this.toast(e.message, 'err'); }
+    },
+
+    purgeTable() {
+      const t = this.state.current.table;
+      this.modal(`
+        <h3>Delete “${esc(t.name)}” permanently</h3>
+        <p class="dt-sub">This removes the table, its columns, and every row. It cannot be undone. A published layout that still uses this table must be published again without it first.</p>
+        <label class="dt-label">Type the table name to confirm<input id="dt-purge-name" class="dt-input" autocomplete="off"></label>
+        <div class="dt-modal-actions"><button class="btn btn-secondary" data-dt-close>Cancel</button><button class="btn btn-danger" id="dt-purge-go" disabled>Delete permanently</button></div>`,
+      (box, close) => {
+        const input = box.querySelector('#dt-purge-name');
+        const go = box.querySelector('#dt-purge-go');
+        input.oninput = () => { go.disabled = input.value.trim() !== t.name; };
+        input.focus();
+        go.onclick = async () => {
+          go.disabled = true;
+          try {
+            await api('POST', `/api/data/tables/${encodeURIComponent(t.id)}/purge`, { confirm_name: input.value.trim() });
+            this.toast(`Deleted “${t.name}”`);
+            close();
+            this.state.current = null;
+            this.load();
+          } catch (e) { this.toast(e.message, 'err'); go.disabled = input.value.trim() !== t.name; }
+        };
+      });
     },
 
     async archiveTable(archive) {
@@ -513,6 +869,194 @@
       } catch (e) { this.toast(e.message, 'err'); }
     },
 
+    async setKey(fieldId) {
+      const t = this.state.current.table;
+      if (!fieldId) return;
+      try {
+        await api('PATCH', `/api/data/tables/${encodeURIComponent(t.id)}`, { key_field: fieldId });
+        this.toast('Key column saved');
+        this.openTable(t.id);
+      } catch (e) { this.toast(e.message, 'err'); this.openTable(t.id); }
+    },
+
+    editRecord(recordId) {
+      const directory = this.state.current.table.kind === 'directory';
+      if (!directory) return;
+      const fields = this.fields(false);
+      const record = recordId ? recordById(this.state.records, recordId) : null;
+      const masked = !!this.state.piiMasked;
+      const valueOf = (f) => {
+        const raw = record && record.values ? record.values[f.key] : '';
+        if (raw == null) return '';
+        if (Array.isArray(raw)) return raw.join('; ');
+        if (typeof raw === 'object') return raw.name || JSON.stringify(raw);
+        return String(raw);
+      };
+      const inputFor = (f) => {
+        const value = valueOf(f);
+        const lock = masked && record && f.pii ? 'disabled' : '';
+        if (f.type === 'bool') {
+          const checked = value === 'true' || value === 'Yes';
+          return `<label class="dt-check-label"><input type="checkbox" data-rec-key="${esc(f.key)}" ${checked ? 'checked' : ''} ${lock}> ${esc(f.label)}</label>`;
+        }
+        if (f.type === 'long_text') return `<label class="dt-label">${esc(f.label)}${f.required ? ' *' : ''}<textarea class="dt-input" data-rec-key="${esc(f.key)}" rows="3" ${lock}>${esc(value === '•••' ? '' : value)}</textarea></label>`;
+        if (f.type === 'select') {
+          const options = ((f.config && f.config.options) || []).map((o) => `<option value="${esc(o)}" ${value === o ? 'selected' : ''}>${esc(o)}</option>`).join('');
+          return `<label class="dt-label">${esc(f.label)}${f.required ? ' *' : ''}<select class="dt-input" data-rec-key="${esc(f.key)}" ${lock}><option value="">—</option>${options}</select></label>`;
+        }
+        return `<label class="dt-label">${esc(f.label)}${f.required ? ' *' : ''}${f.pii ? ' <span class="dt-flag">PII</span>' : ''}${this.state.current.table.key_field_id === f.id ? ' <span class="dt-flag">Key</span>' : ''}<input class="dt-input" data-rec-key="${esc(f.key)}" value="${esc(value === '•••' ? '' : value)}" ${lock}></label>`;
+      };
+      const p = this.panel(`
+        <h3>${record ? 'Edit row' : 'Add row'}</h3>
+        ${masked && record ? '<div class="dt-note">Personal columns stay as they are. An administrator can see and change them.</div>' : ''}
+        ${fields.map(inputFor).join('') || '<p class="dt-sub">Add a column before entering rows.</p>'}
+        <div class="dt-panel-actions"><button class="btn btn-primary" id="dt-save-row" ${fields.length ? '' : 'disabled'}>Save row</button></div>`);
+      const save = p.querySelector('#dt-save-row');
+      if (!save) return;
+      save.onclick = async () => {
+        const values = {};
+        p.querySelectorAll('[data-rec-key]').forEach((el) => {
+          if (el.disabled) return;
+          if (el.type === 'checkbox') values[el.dataset.recKey] = el.checked ? 'Yes' : 'No';
+          else values[el.dataset.recKey] = el.value;
+        });
+        try {
+          const url = `/api/data/tables/${encodeURIComponent(this.state.current.table.id)}/records${record ? '/' + encodeURIComponent(record.id) : ''}`;
+          await api(record ? 'PATCH' : 'POST', url, { values });
+          this.toast(record ? 'Row updated' : 'Row added');
+          this.openTable(this.state.current.table.id);
+        } catch (e) { this.toast(e.message, 'err'); }
+      };
+    },
+
+    showImport() {
+      const table = this.state.current.table;
+      const fields = this.fields(false);
+      this.modal(`
+        <h3>Import CSV</h3>
+        <p class="dt-sub">Map each column to a field. New fields take their type from the cells. Append / update matches the key column. Replace all removes the current rows, then adds the file.</p>
+        <label class="dt-label">CSV file<input id="dt-csv-file" type="file" accept=".csv,text/csv"></label>
+        <div class="dt-kind">
+          <label class="dt-check-label"><input type="radio" name="dt-import-mode" value="upsert" checked> Append / update</label>
+          <label class="dt-check-label"><input type="radio" name="dt-import-mode" value="replace"> Replace all</label>
+        </div>
+        <div id="dt-import-map"></div>
+        <div id="dt-import-preview"></div>
+        <div class="dt-modal-actions"><button class="btn btn-secondary" data-dt-close>Close</button><button class="btn btn-secondary" id="dt-import-preview-btn" disabled>Preview</button><button class="btn btn-primary" id="dt-import-commit" disabled>Import</button></div>`,
+      (box) => {
+        let csvText = '';
+        let headers = [];
+        let csvRows = [];
+        const mapBox = box.querySelector('#dt-import-map');
+        const previewBox = box.querySelector('#dt-import-preview');
+        const previewBtn = box.querySelector('#dt-import-preview-btn');
+        const commitBtn = box.querySelector('#dt-import-commit');
+        const keyField = fields.find((f) => f.id === table.key_field_id);
+        const fieldOptions = (selected, inferred) => {
+          const createLabel = inferred ? `Create field (${typeLabel(inferred)})` : 'Create field';
+          return [`<option value="" ${selected === '' ? 'selected' : ''}>Ignore</option>`, `<option value="__create__" ${selected === '__create__' ? 'selected' : ''}>${esc(createLabel)}</option>`].concat(fields.map((f) => `<option value="${esc(f.key)}" ${selected === f.key ? 'selected' : ''}>${esc(f.label)}</option>`)).join('');
+        };
+        const guess = (header) => {
+          const hit = fields.find((f) => f.label.toLowerCase() === header.trim().toLowerCase() || f.key === header.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, ''));
+          return hit ? hit.key : '__create__';
+        };
+        const inferredFor = (index) => inferImportType(csvRows.map((row) => row[index]));
+        const readMapping = () => {
+          const mapping = [];
+          let key = keyField ? keyField.key : '';
+          box.querySelectorAll('[data-csv-col]').forEach((sel) => {
+            const index = Number(sel.dataset.csvCol);
+            const choice = sel.value;
+            if (!choice) return;
+            const header = headers[index] || '';
+            if (choice === '__create__') mapping.push({ header, index, create: true, type: sel.dataset.inferred || undefined, field: header.trim().toLowerCase().replace(/[^a-z0-9]+/g, '_').replace(/^_|_$/g, '').replace(/^([^a-z])/, 'f_$1') || 'field' });
+            else mapping.push({ header, index, field: choice });
+          });
+          const keySel = box.querySelector('#dt-import-key');
+          if (keySel) key = keySel.value;
+          return { mapping, key };
+        };
+        const renderMap = () => {
+          commitBtn.disabled = true;
+          commitBtn.textContent = 'Import';
+          previewBox.innerHTML = '';
+          if (!headers.length) { mapBox.innerHTML = ''; previewBtn.disabled = true; return; }
+          const keyChoices = fields.map((f) => f.key);
+          mapBox.innerHTML = `
+            <table class="dt-import-map"><thead><tr><th>CSV column</th><th>Field</th></tr></thead><tbody>
+            ${headers.map((h, i) => { const selected = guess(h); const inferred = selected === '__create__' ? inferredFor(i) : ''; return `<tr><td>${esc(h || '(blank)')}</td><td><select class="dt-input" data-csv-col="${i}" data-inferred="${esc(inferred)}">${fieldOptions(selected, inferred)}</select></td></tr>`; }).join('')}
+            </tbody></table>
+            <label class="dt-label">Key column<select id="dt-import-key" class="dt-input" ${keyField ? 'disabled' : ''}>${(keyField ? [keyField.key] : keyChoices).map((k) => `<option value="${esc(k)}" ${keyField && keyField.key === k ? 'selected' : ''}>${esc((fields.find((f) => f.key === k) || {}).label || k)}</option>`).join('')}${keyField ? '' : '<option value="">A new field from the file — set it after you map columns</option>'}</select></label>
+            <p class="dt-sub">The key has to be one of the mapped fields. Create the column above, then pick it here if this directory does not have a key yet.</p>`;
+          const keySel = box.querySelector('#dt-import-key');
+          const refreshKey = () => {
+            if (keyField || !keySel) return;
+            const mapped = readMapping().mapping.map((m) => m.field).filter(Boolean);
+            const current = keySel.value;
+            const opts = mapped.map((k) => `<option value="${esc(k)}">${esc(k)}</option>`).join('');
+            keySel.innerHTML = opts || '<option value="">Map a column first</option>';
+            if (mapped.includes(current)) keySel.value = current;
+          };
+          mapBox.querySelectorAll('select').forEach((sel) => { sel.onchange = () => { commitBtn.disabled = true; commitBtn.textContent = 'Import'; previewBox.innerHTML = ''; refreshKey(); }; });
+          refreshKey();
+          previewBtn.disabled = false;
+        };
+        box.querySelector('#dt-csv-file').onchange = () => {
+          const file = box.querySelector('#dt-csv-file').files[0];
+          csvText = '';
+          headers = [];
+          commitBtn.disabled = true;
+          if (!file) { renderMap(); return; }
+          const reader = new FileReader();
+          reader.onload = () => {
+            csvText = String(reader.result || '');
+            const rows = parseCsv(csvText);
+            headers = (rows[0] || []).map((h) => String(h).trim());
+            csvRows = rows.slice(1);
+            renderMap();
+          };
+          reader.readAsText(file);
+        };
+        const armCommit = (res) => {
+          const write = importWillWrite(res);
+          commitBtn.disabled = !write;
+          commitBtn.textContent = write ? 'Import' : 'Nothing to import';
+        };
+        const payload = () => {
+          const { mapping, key } = readMapping();
+          const mode = (box.querySelector('input[name="dt-import-mode"]:checked') || {}).value || 'upsert';
+          return { csv: csvText, mode, key, mapping };
+        };
+        previewBtn.onclick = async () => {
+          const body = payload();
+          if (!body.key) { this.toast('Choose the key column', 'err'); return; }
+          if (!body.mapping.length) { this.toast('Map at least the key column', 'err'); return; }
+          previewBtn.disabled = true;
+          try {
+            const res = await api('POST', `/api/data/tables/${encodeURIComponent(table.id)}/import/preview`, body);
+            const line = (rows, empty) => (rows && rows.length) ? rows.map((r) => `<li>Row ${esc(r.row)}: ${esc(r.message || r.key || '')}</li>`).join('') : `<li>${empty}</li>`;
+            previewBox.innerHTML = `
+              <div class="dt-note"><strong>${res.adds || 0}</strong> to add, <strong>${res.updates || 0}</strong> to update, <strong>${res.unchanged || 0}</strong> unchanged, <strong>${res.skips || 0}</strong> skipped, <strong>${res.errors || 0}</strong> with errors${res.mode === 'replace' ? `, <strong>${res.removed || 0}</strong> existing rows will be removed` : ''}.</div>
+              ${(res.new_fields || []).length ? `<p class="dt-sub">New fields: ${res.new_fields.map((f) => esc(f.label + ' (' + typeLabel(f.type) + ')')).join(', ')}</p>` : ''}
+              <div class="dt-history"><section><h3>Skipped</h3><ul>${line(res.skip_rows, 'None')}</ul></section><section><h3>Errors</h3><ul>${line(res.error_rows, 'None')}</ul></section></div>`;
+            armCommit(res);
+            this._importBody = body;
+          } catch (e) { previewBox.innerHTML = `<div class="dt-error">${esc(e.message)}</div>`; commitBtn.disabled = true; }
+          finally { previewBtn.disabled = false; }
+        };
+        commitBtn.onclick = async () => {
+          if (!this._importBody) return;
+          commitBtn.disabled = true;
+          try {
+            const res = await api('POST', `/api/data/tables/${encodeURIComponent(table.id)}/import`, this._importBody);
+            this.toast(`Imported ${res.adds || 0} added, ${res.updates || 0} updated, ${res.unchanged || 0} unchanged`);
+            box.closest('.dt-modal-overlay').remove();
+            this.openTable(table.id);
+          } catch (e) { this.toast(e.message, 'err'); commitBtn.disabled = false; }
+        };
+      });
+    },
+
     async openInEditor(layoutId) {
       const link = document.querySelector('.nav-link[data-page="editor"]');
       if (link) link.click();
@@ -522,5 +1066,11 @@
     },
   };
 
+  DT.importWillWrite = importWillWrite;
+  DT.nextSort = nextSort;
+  DT.sortLabels = sortLabels;
+  DT.draftIsBlank = draftIsBlank;
+  DT.recordById = recordById;
+  DT.buildGridHtml = buildGridHtml;
   window.DataTables = DT;
 })();

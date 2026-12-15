@@ -225,6 +225,8 @@ async fn schema_versions_round_trip() {
             pii_level: None,
             slug: None,
             id: None,
+            kind: "submissions",
+            key_field: None,
         },
         None,
     )
@@ -395,6 +397,8 @@ async fn publish_pin_and_atomic_submit_round_trip() {
             pii_level: None,
             slug: None,
             id: None,
+            kind: "submissions",
+            key_field: None,
         },
         None,
     )
@@ -541,7 +545,7 @@ async fn publish_pin_and_atomic_submit_round_trip() {
     .await
     .is_err());
 
-    let records = list_records(&repo, &table.id, &RecordQuery::default(), 10)
+    let (records, _) = list_records(&repo, &table.id, &RecordQuery::default(), &[], 10)
         .await
         .unwrap();
     assert_eq!(records.len(), 1);
@@ -588,6 +592,8 @@ fn generated_form_keeps_fields_and_submit_clear_of_keyboard() {
         created_at: String::new(),
         updated_at: String::new(),
         created_by: None,
+        kind: "submissions".into(),
+        key_field_id: None,
     };
     for count in 1..=10 {
         let fields: Vec<FieldSpec> = (0..count)
@@ -633,4 +639,607 @@ fn required_bool_must_be_checked() {
         validate_record(&[optional], &v).unwrap().0["news"],
         json!(false)
     );
+}
+
+fn import_col(header: &str, index: usize, field: &str) -> directory::ImportColumn {
+    directory::ImportColumn { header: header.into(), index: Some(index), field: Some(field.into()), create: false, label: None, field_type: None }
+}
+
+#[test]
+fn csv_import_parses_quotes() {
+    let (header, rows) = directory::parse_csv("name,note\n\"Ada, Lovelace\",\"say \"\"hi\"\"\"\n").unwrap();
+    assert_eq!(header, vec!["name".to_string(), "note".to_string()]);
+    assert_eq!(rows[0][0], "Ada, Lovelace");
+    assert_eq!(rows[0][1], "say \"hi\"");
+    assert!(directory::parse_csv("\"open").is_err());
+}
+
+#[test]
+fn a_google_directory_box_is_unchanged_until_it_picks_a_table() {
+    let name_only = json!({
+        "data_capture": {"table_id": "sign-out", "fields": [
+            {"key": "name", "type": "directory_person", "config": {"include_email": false, "sources": "directory", "min_chars": 2}}
+        ]},
+        "widgets": [{"id": "w1", "widget_type": "directory-person", "props": {"label": "Name", "data_field_id": "f1"}}]
+    });
+    let policy = crate::google_directory::policy_from_snapshot(&name_only, Some("name"));
+    assert!(policy.table.is_none());
+    assert_eq!(policy.sources, "directory");
+    assert!(!policy.fills.email && !policy.fills.department);
+    let local = json!({
+        "widgets": [{
+            "id": "box",
+            "widget_type": "directory-person",
+            "props": {
+                "source_kind": "directory_table",
+                "lookup_table_id": "people",
+                "label_key": "name",
+                "search_keys": ["name", "phone"],
+                "display_keys": ["department"],
+                "fill_map": {"email-box": "email"},
+                "min_chars": "2"
+            }
+        }]
+    });
+    let policy = crate::google_directory::policy_from_snapshot(&local, None);
+    assert_eq!(policy.sources, "table");
+    let table = policy.table.expect("table source");
+    assert_eq!(table.mode, "directory_table");
+    assert_eq!(table.table_id, "people");
+    assert_eq!(table.label_key, "name");
+    assert_eq!(table.fill_map.get("email-box").and_then(|v| v.as_str()), Some("email"));
+}
+
+async fn make_directory(repo: &ClientRepository) -> (TableRow, Vec<FieldSpec>) {
+    create_table(
+        repo,
+        NewTable {
+            name: "Staff",
+            description: None,
+            fields: vec![
+                FieldInput { label: Some("Badge".into()), field_type: Some("text".into()), ..Default::default() },
+                FieldInput { label: Some("Name".into()), field_type: Some("text".into()), required: Some(true), ..Default::default() },
+                FieldInput { label: Some("Email".into()), field_type: Some("email".into()), pii: Some(true), ..Default::default() },
+                FieldInput { label: Some("Phone".into()), field_type: Some("phone".into()), pii: Some(true), ..Default::default() },
+                FieldInput { label: Some("Department".into()), field_type: Some("text".into()), ..Default::default() },
+            ],
+            source: "test",
+            template_id: None,
+            pii_level: Some("personal"),
+            slug: None,
+            id: None,
+            kind: "directory",
+            key_field: Some("badge"),
+        },
+        Some("ada"),
+    )
+    .await
+    .unwrap()
+}
+
+fn import_payload(csv: &str, mode: &str, mapping: Vec<directory::ImportColumn>) -> directory::ImportPayload {
+    directory::ImportPayload { csv: csv.into(), mode: mode.into(), key: "badge".into(), mapping }
+}
+
+#[tokio::test]
+async fn directory_tables_import_upsert_replace_and_reject_bad_rows() {
+    let repo = temp_repo().await;
+    let (subs, _) = create_table(
+        &repo,
+        NewTable {
+            name: "Visitors",
+            description: None,
+            fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() }],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "submissions",
+            key_field: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(subs.kind, "submissions");
+    assert!(subs.key_field_id.is_none());
+    let rejected = directory::commit_import(
+        &repo,
+        &subs.id,
+        &import_payload("badge,name\n1,Ada\n", "upsert", vec![import_col("badge", 0, "badge"), import_col("name", 1, "name")]),
+        None,
+    )
+    .await;
+    assert!(matches!(rejected, Err(OpError::Conflict(_))));
+
+    let (table, fields) = make_directory(&repo).await;
+    assert_eq!(table.kind, "directory");
+    let badge = fields.iter().find(|f| f.key == "badge").unwrap();
+    assert!(badge.unique);
+    assert_eq!(table.key_field_id.as_deref(), Some(badge.id.as_str()));
+    let mapping = vec![
+        import_col("badge", 0, "badge"),
+        import_col("name", 1, "name"),
+        import_col("email", 2, "email"),
+        directory::ImportColumn { header: "title".into(), index: Some(3), field: Some("title".into()), create: true, label: Some("Title".into()), field_type: None },
+    ];
+    let csv = "badge,name,email,title\n1,Ada,ada@example.com,Engineer\n,Skip,skip@example.com,Intern\n2,Grace,not-an-email,Manager\n3,Alan,alan@example.com,Scientist\n";
+    let payload = import_payload(csv, "upsert", mapping.clone());
+    let preview = directory::preview_import(&repo, &table.id, &payload, false).await.unwrap();
+    assert_eq!(preview["committed"], json!(false));
+    assert_eq!(preview["adds"], json!(2));
+    assert_eq!(preview["skips"], json!(1));
+    assert_eq!(preview["errors"], json!(1));
+    assert_eq!(preview["new_fields"][0]["key"], json!("title"));
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 0, "preview does not write");
+    let committed = directory::commit_import(&repo, &table.id, &payload, Some("ada")).await.unwrap();
+    assert_eq!(committed["committed"], json!(true));
+    assert_eq!(committed["adds"], json!(2));
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 2);
+    let titles = load_fields(&repo, &table.id).await.unwrap();
+    assert!(titles.iter().any(|f| f.key == "title" && f.field_type == "text"));
+
+    let csv2 = "badge,name,email,title\n1,Ada Lovelace,ada@example.com,Engineer\n4,Edsger,edsger@example.com,Pioneer\n2,Grace,still-bad,Manager\n1,Ada Again,ada@example.com,Engineer\n";
+    let payload2 = import_payload(csv2, "append", mapping.clone());
+    let again = directory::commit_import(&repo, &table.id, &payload2, Some("ada")).await.unwrap();
+    assert_eq!(again["adds"], json!(1));
+    assert_eq!(again["updates"], json!(1));
+    assert_eq!(again["errors"], json!(2), "bad email and a repeated key");
+    let ada = q(&repo, "SELECT values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL AND values_json LIKE '%Ada Lovelace%'", &[DVal::t(&table.id)]).await.unwrap();
+    assert_eq!(ada.len(), 1);
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 3);
+
+    let csv3 = "badge,name,email,title\n9,Grace Hopper,grace@example.com,Admiral\n";
+    let replaced = directory::commit_import(&repo, &table.id, &import_payload(csv3, "replace", mapping.clone()), Some("ada")).await.unwrap();
+    assert_eq!(replaced["adds"], json!(1));
+    assert_eq!(replaced["removed"], json!(3));
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 1);
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1 AND deleted_at IS NOT NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].int().unwrap(), 3);
+    let actions: Vec<String> = q(&repo, "SELECT action FROM data_audit WHERE table_id = ?1 AND action = 'records.import'", &[DVal::t(&table.id)]).await.unwrap().iter().map(|r| r[0].s()).collect();
+    assert_eq!(actions.len(), 3);
+    let before = q(&repo, "SELECT received_at FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].s();
+    let same = directory::commit_import(&repo, &table.id, &import_payload(csv3, "upsert", mapping), Some("ada")).await.unwrap();
+    assert_eq!(same["adds"], json!(0));
+    assert_eq!(same["updates"], json!(0));
+    assert_eq!(same["unchanged"], json!(1));
+    assert_eq!(q(&repo, "SELECT received_at FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(&table.id)]).await.unwrap()[0][0].s(), before);
+    let actions_after: Vec<String> = q(&repo, "SELECT action FROM data_audit WHERE table_id = ?1 AND action = 'records.import'", &[DVal::t(&table.id)]).await.unwrap().iter().map(|r| r[0].s()).collect();
+    assert_eq!(actions_after.len(), 3, "an unchanged re-import does not write history");
+}
+
+#[tokio::test]
+async fn directory_rows_are_edited_by_hand_and_personal_values_stay_put() {
+    let repo = temp_repo().await;
+    let (table, _) = make_directory(&repo).await;
+    let mut values = Map::new();
+    values.insert("badge".into(), json!("7"));
+    values.insert("name".into(), json!("Katherine"));
+    values.insert("email".into(), json!("kj@example.com"));
+    let saved = directory::save_directory_record(&repo, &table.id, None, values, false, Some("ada")).await.unwrap();
+    let id = saved["id"].as_str().unwrap().to_string();
+    let mut edit = Map::new();
+    edit.insert("badge".into(), json!("7"));
+    edit.insert("name".into(), json!("Katherine Johnson"));
+    edit.insert("email".into(), json!("•••"));
+    let kept = directory::save_directory_record(&repo, &table.id, Some(&id), edit, true, Some("clerk")).await.unwrap();
+    assert_eq!(kept["values"]["name"], json!("Katherine Johnson"));
+    assert_eq!(kept["values"]["email"], json!("kj@example.com"));
+    let actions: Vec<String> = q(&repo, "SELECT action FROM data_audit WHERE table_id = ?1 ORDER BY at", &[DVal::t(&table.id)]).await.unwrap().iter().map(|r| r[0].s()).collect();
+    assert!(actions.iter().any(|a| a == "records.create"));
+    assert!(actions.iter().any(|a| a == "records.update"));
+    let (subs, _) = create_table(
+        &repo,
+        NewTable {
+            name: "Kiosk",
+            description: None,
+            fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() }],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "",
+            key_field: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(subs.kind, "submissions");
+    let err = directory::save_directory_record(&repo, &subs.id, None, Map::new(), false, Some("ada")).await.unwrap_err();
+    assert!(matches!(err, OpError::Conflict(_)));
+}
+
+#[tokio::test]
+async fn directory_search_is_a_contains_match_and_hides_personal_columns() {
+    let repo = temp_repo().await;
+    let (table, _) = make_directory(&repo).await;
+    for n in 1..=12 {
+        let mut values = Map::new();
+        values.insert("badge".into(), json!(format!("{n:02}")));
+        values.insert("name".into(), json!(format!("Ada {n:02}")));
+        values.insert("department".into(), json!("Lab"));
+        values.insert("phone".into(), json!("555-0100"));
+        directory::save_directory_record(&repo, &table.id, None, values, false, Some("ada")).await.unwrap();
+    }
+    let mut sam = Map::new();
+    sam.insert("badge".into(), json!("99"));
+    sam.insert("name".into(), json!("Sam"));
+    sam.insert("department".into(), json!("Lobby"));
+    sam.insert("phone".into(), json!("555-0199"));
+    directory::save_directory_record(&repo, &table.id, None, sam, false, Some("ada")).await.unwrap();
+    let lookup = directory::TableLookup {
+        mode: "directory_table".into(),
+        table_id: table.id.clone(),
+        search_keys: vec!["name".into(), "phone".into()],
+        label_key: "name".into(),
+        display_keys: vec!["department".into(), "phone".into()],
+        fill_map: Map::from_iter([("w-phone".into(), json!("phone")), ("w-dept".into(), json!("department"))]),
+    };
+    // Phone is personal. It is displayed, so the suggestion may include it.
+    // A second lookup hides it when it is not a display column.
+    let shown = directory::search_table(&repo, &lookup, "0199", 10).await.unwrap();
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0]["name"], json!("Sam"));
+    assert_eq!(shown[0]["source"], json!("table"));
+    assert_eq!(shown[0]["columns"]["phone"], json!("555-0199"));
+    assert_eq!(shown[0]["fills"]["w-dept"], json!("Lobby"));
+    let mut hidden = lookup.clone();
+    hidden.display_keys.retain(|k| k != "phone");
+    let hidden_hit = directory::search_table(&repo, &hidden, "0199", 10).await.unwrap();
+    assert!(hidden_hit[0]["columns"].get("phone").is_none(), "personal columns stay out unless shown");
+    assert!(hidden_hit[0]["fills"].get("w-phone").is_none(), "personal columns are not filled unless shown");
+    assert_eq!(hidden_hit[0]["fills"]["w-dept"], json!("Lobby"));
+    let adas = directory::search_table(&repo, &lookup, "aDa", 10).await.unwrap();
+    assert_eq!(adas.len(), 10);
+    let names: Vec<&str> = adas.iter().filter_map(|m| m["name"].as_str()).collect();
+    assert!(names.contains(&"Ada 01"));
+    assert!(!names.contains(&"Ada 12"));
+    assert!(!names.iter().any(|n| *n == "Sam"));
+
+    let (signins, sign_fields) = create_table(
+        &repo,
+        NewTable {
+            name: "Sign-ins",
+            description: None,
+            fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() }],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "submissions",
+            key_field: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    let yesterday = (chrono::Utc::now() - chrono::Duration::hours(30)).to_rfc3339();
+    let name_key = &sign_fields[0].key;
+    for (id, at, who) in [("11111111-1111-1111-1111-111111111111", now, "Pat Today"), ("22222222-2222-2222-2222-222222222222", yesterday, "Pat Yesterday")] {
+        let values = json!({ name_key: who }).to_string();
+        x(&repo, "INSERT INTO data_records (id, table_id, schema_version, values_json, collected_at, received_at, source, verified) VALUES (?1, ?2, 1, ?3, ?4, ?4, 'player', 1)", &[DVal::t(id), DVal::t(&signins.id), DVal::t(&values), DVal::t(&at)]).await.unwrap();
+    }
+    let today = directory::TableLookup {
+        mode: "signins".into(),
+        table_id: signins.id,
+        search_keys: vec![name_key.clone()],
+        label_key: name_key.clone(),
+        display_keys: vec![],
+        fill_map: Map::new(),
+    };
+    let hits = directory::search_table(&repo, &today, "pat", 10).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["name"], json!("Pat Today"));
+    assert_eq!(hits[0]["source"], json!("signins"));
+}
+
+#[tokio::test]
+async fn archived_tables_can_be_purged_unless_a_published_layout_uses_them() {
+    let repo = temp_repo().await;
+    let (table, _) = make_directory(&repo).await;
+    let err = directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "admin").await.unwrap_err();
+    assert!(matches!(err, OpError::Conflict(_)), "live tables stay archived-only");
+    x(&repo, "UPDATE data_tables SET archived_at = ?1 WHERE id = ?2", &[DVal::t("2026-12-14T00:00:00Z"), DVal::t(&table.id)]).await.unwrap();
+    let wrong = directory::purge_table(&repo, &table.id, "something else", Some("ada"), "admin").await.unwrap_err();
+    assert!(matches!(wrong, OpError::Invalid(_)));
+    let denied = directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "layout-manager").await.unwrap_err();
+    assert!(matches!(denied, OpError::Forbidden(_)));
+    let layout_id = uuid::Uuid::new_v4().to_string();
+    let layout: crate::models::Layout = serde_json::from_value(json!({
+        "id": layout_id, "name": "Laptop check-in", "widgets": [{"id": "look", "widget_type": "checkin-lookup", "x": 1.0, "y": 1.0, "w": 40.0, "h": 20.0, "z": 1, "props": {"open_table_id": table.id}}],
+        "interactive": true, "canvas_orientation": "landscape", "page_type": "single", "timing_mode": "global", "duration": 15, "shuffle": false, "items": [],
+        "created_at": "2026-12-14T00:00:00Z", "updated_at": "2026-12-14T00:00:00Z"
+    })).unwrap();
+    repo.save_layout(&layout).await.unwrap();
+    repo.publish_layout_revision(&layout, Some("ada")).await.unwrap();
+    let blocked = directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "admin").await.unwrap_err();
+    assert!(matches!(blocked, OpError::Conflict(_)));
+    x(&repo, "DELETE FROM layout_revisions WHERE layout_id = ?1", &[DVal::t(&layout_id)]).await.unwrap();
+    directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "admin").await.unwrap();
+    assert!(load_table(&repo, &table.id).await.unwrap().is_none());
+    let audit = repo.list_audit_events(20).await.unwrap();
+    assert!(audit.iter().any(|event| event.event_type == "table.purge" && event.target.as_deref() == Some(table.name.as_str())));
+}
+
+#[tokio::test]
+async fn a_scan_shows_the_open_checkout_and_check_in_closes_it() {
+    let repo = temp_repo().await;
+    let (devices, _) = make_directory(&repo).await;
+    let mut device = Map::new();
+    device.insert("badge".into(), json!("LT14"));
+    device.insert("name".into(), json!("ThinkPad T14"));
+    device.insert("department".into(), json!("Lobby"));
+    device.insert("email".into(), json!("desk@example.com"));
+    directory::save_directory_record(&repo, &devices.id, None, device, false, Some("ada")).await.unwrap();
+    let (checkout, _) = create_table(
+        &repo,
+        NewTable {
+            name: "Laptop check-out",
+            description: None,
+            fields: vec![
+                FieldInput { label: Some("Device".into()), field_type: Some("text".into()), ..Default::default() },
+                FieldInput { label: Some("Person".into()), field_type: Some("text".into()), ..Default::default() },
+            ],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "submissions",
+            key_field: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let open_id = "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa";
+    let closed_id = "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb";
+    let now = chrono::Utc::now().to_rfc3339();
+    x(&repo, "INSERT INTO data_records (id, table_id, schema_version, values_json, collected_at, received_at, source, verified) VALUES (?1, ?2, 1, ?3, ?4, ?4, 'player', 1)", &[DVal::t(open_id), DVal::t(&checkout.id), DVal::t(json!({"device": "LT14", "person": "Ada Lovelace"}).to_string()), DVal::t(&now)]).await.unwrap();
+    x(&repo, "INSERT INTO data_records (id, table_id, schema_version, values_json, collected_at, received_at, source, verified, closed_at) VALUES (?1, ?2, 1, ?3, ?4, ?4, 'player', 1, ?4)", &[DVal::t(closed_id), DVal::t(&checkout.id), DVal::t(json!({"device": "OLD", "person": "Grace"}).to_string()), DVal::t(&now)]).await.unwrap();
+    let spec = directory::CheckinSpec {
+        scan_widget_id: "scan".into(),
+        open_table_id: checkout.id.clone(),
+        device_key: "device".into(),
+        name_key: "person".into(),
+        directory_table_id: devices.id.clone(),
+        device_name_key: "name".into(),
+        show_keys: vec!["department".into()],
+    };
+    let hit = directory::lookup_checkin(&repo, &spec, "lt14").await.unwrap();
+    assert_eq!(hit["status"], json!("checked_out"));
+    assert_eq!(hit["name"], json!("Ada Lovelace"));
+    assert_eq!(hit["device"], json!("ThinkPad T14"));
+    assert_eq!(hit["record_id"], json!(open_id));
+    assert_eq!(hit["columns"]["department"], json!("Lobby"));
+    assert!(hit["columns"].get("email").is_none(), "columns that were not chosen stay hidden");
+    let snapshot = json!({
+        "widgets": [{
+            "id": "look",
+            "widget_type": "checkin-lookup",
+            "props": {"scan_widget_id": "scan", "open_table_id": checkout.id, "device_key": "device", "name_key": "person", "directory_table_id": devices.id, "device_name_key": "name", "show_keys": ["department"]}
+        }],
+        "data_capture": {"fields": [{"id": "f-scan", "key": "asset"}]}
+    });
+    let mut widgets = Map::new();
+    widgets.insert("scan".into(), json!("LT14"));
+    assert!(directory::close_checkin_entry(&repo, &snapshot, open_id, &Map::new(), &widgets).await.unwrap());
+    let after = directory::lookup_checkin(&repo, &spec, "LT14").await.unwrap();
+    assert_eq!(after["status"], json!("not_checked_out"));
+    assert_eq!(after["device"], json!("ThinkPad T14"));
+    assert!(after.get("record_id").is_none());
+    assert_eq!(directory::lookup_checkin(&repo, &spec, "missing").await.unwrap()["status"], json!("unknown"));
+    let known_closed = directory::CheckinSpec { directory_table_id: String::new(), device_name_key: String::new(), ..spec };
+    assert_eq!(directory::lookup_checkin(&repo, &known_closed, "OLD").await.unwrap()["status"], json!("not_checked_out"));
+}
+
+#[tokio::test]
+async fn sorting_rows_is_a_view_and_an_edit_uses_the_sorted_row_id() {
+    let repo = temp_repo().await;
+    let (table, fields) = create_table(
+        &repo,
+        NewTable {
+            name: "Devices",
+            description: None,
+            fields: vec![
+                FieldInput { label: Some("Badge".into()), field_type: Some("text".into()), required: Some(true), unique: Some(true), ..Default::default() },
+                FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() },
+                FieldInput { label: Some("Qty".into()), field_type: Some("integer".into()), ..Default::default() },
+                FieldInput { label: Some("When".into()), field_type: Some("date".into()), ..Default::default() },
+            ],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "directory",
+            key_field: Some("badge"),
+        },
+        Some("ada"),
+    )
+    .await
+    .unwrap();
+    let samples = [
+        ("b1", "Laptop 10", Some(10_i64), "2024-01-10"),
+        ("b2", "Laptop 2", Some(2), "2024-01-02"),
+        ("b3", "apple", Some(30), "2024-03-01"),
+        ("b4", "Banana", Some(2), "2024-01-02"),
+        ("b5", "", None, ""),
+    ];
+    for (badge, name, qty, when) in samples {
+        let mut values = Map::new();
+        values.insert("badge".into(), json!(badge));
+        if !name.is_empty() {
+            values.insert("name".into(), json!(name));
+        }
+        if let Some(qty) = qty {
+            values.insert("qty".into(), json!(qty));
+        }
+        if !when.is_empty() {
+            values.insert("when".into(), json!(when));
+        }
+        directory::save_directory_record(&repo, &table.id, None, values, false, Some("ada")).await.unwrap();
+    }
+    let cell = |rows: &[Value], key: &str| -> Vec<String> {
+        rows.iter().map(|r| r["values"].get(key).and_then(|v| v.as_str().map(str::to_string).or_else(|| v.as_i64().map(|n| n.to_string()))).unwrap_or_default()).collect()
+    };
+    let id = table.id.as_str();
+    let (by_name, _) = sorted_page(&repo, id, &fields, "name", "asc", None, 10).await;
+    assert_eq!(cell(&by_name, "name"), vec!["apple", "Banana", "Laptop 2", "Laptop 10", ""], "text is case-insensitive and natural, blanks last");
+    let (by_name_desc, _) = sorted_page(&repo, id, &fields, "name", "desc", None, 10).await;
+    assert_eq!(cell(&by_name_desc, "name"), vec!["Laptop 10", "Laptop 2", "Banana", "apple", ""]);
+    let (by_qty, _) = sorted_page(&repo, id, &fields, "qty", "asc", None, 10).await;
+    assert_eq!(cell(&by_qty, "qty"), vec!["2", "2", "10", "30", ""]);
+    let (by_qty_desc, _) = sorted_page(&repo, id, &fields, "qty", "desc", None, 10).await;
+    assert_eq!(cell(&by_qty_desc, "qty"), vec!["30", "10", "2", "2", ""]);
+    let (by_when, _) = sorted_page(&repo, id, &fields, "when", "asc", None, 10).await;
+    assert_eq!(cell(&by_when, "when"), vec!["2024-01-02", "2024-01-02", "2024-01-10", "2024-03-01", ""]);
+    let (stored_before, _) = list_records(&repo, &table.id, &RecordQuery::default(), &fields, 10).await.unwrap();
+    let (stored_after_sort, _) = list_records(&repo, &table.id, &RecordQuery::default(), &fields, 10).await.unwrap();
+    assert_eq!(cell(&stored_before, "badge"), cell(&stored_after_sort, "badge"), "sorting is a view and does not rewrite stored order");
+    assert_ne!(cell(&stored_before, "name"), cell(&by_name, "name"));
+
+    let (first, cursor) = sorted_page(&repo, id, &fields, "name", "asc", None, 2).await;
+    assert_eq!(cell(&first, "name"), vec!["apple", "Banana"]);
+    let (second, cursor) = sorted_page(&repo, id, &fields, "name", "asc", cursor, 2).await;
+    assert_eq!(cell(&second, "name"), vec!["Laptop 2", "Laptop 10"]);
+    let (third, cursor) = sorted_page(&repo, id, &fields, "name", "asc", cursor, 2).await;
+    assert_eq!(cell(&third, "name"), vec![""]);
+    assert!(cursor.is_none());
+
+    let target = by_name[0]["id"].as_str().unwrap();
+    assert_eq!(by_name[0]["values"]["name"], json!("apple"));
+    let mut edit = Map::new();
+    edit.insert("badge".into(), by_name[0]["values"]["badge"].clone());
+    edit.insert("name".into(), json!("apricot"));
+    edit.insert("qty".into(), by_name[0]["values"]["qty"].clone());
+    edit.insert("when".into(), by_name[0]["values"]["when"].clone());
+    directory::save_directory_record(&repo, &table.id, Some(target), edit, false, Some("ada")).await.unwrap();
+    let (after, _) = sorted_page(&repo, id, &fields, "name", "asc", None, 10).await;
+    assert_eq!(after.iter().find(|r| r["id"] == json!(target)).unwrap()["values"]["name"], json!("apricot"));
+    assert_eq!(after.iter().find(|r| r["values"]["name"] == json!("Laptop 10")).unwrap()["values"]["badge"], json!("b1"));
+    assert_eq!(after.iter().find(|r| r["values"]["name"] == json!("Laptop 2")).unwrap()["values"]["badge"], json!("b2"));
+
+}
+
+/// A directory search box is bound like a text box. Creating a submissions
+/// table from the layout, or binding the box to an existing text column,
+/// stores the display name. A picked email stays on the field it was mapped to.
+/// Free-typed text is stored too. A local directory source does not require a
+/// Google staff match.
+#[tokio::test]
+async fn directory_search_box_submits_the_display_name() {
+    let repo = temp_repo().await;
+    let name_box: crate::models::Widget = serde_json::from_value(json!({
+        "id": "name-box", "widget_type": "directory-person",
+        "x": 8.0, "y": 10.0, "w": 40.0, "h": 12.0, "z": 2,
+        "props": {"label": "Full name", "source_kind": "directory_table", "lookup_table_id": "people", "label_key": "name", "include_email": true, "fill_map": {"email-box": "email"}}
+    })).unwrap();
+    let email_box: crate::models::Widget = serde_json::from_value(json!({
+        "id": "email-box", "widget_type": "textbox",
+        "x": 8.0, "y": 24.0, "w": 40.0, "h": 12.0, "z": 2,
+        "props": {"label": "Email", "fill_from": "email"}
+    })).unwrap();
+    let name_input = field_input_for_widget(&name_box).unwrap();
+    assert_eq!(name_input.field_type.as_deref(), Some("text"), "creating a column for the search box stores text");
+    let email_input = field_input_for_widget(&email_box).unwrap();
+    assert_eq!(email_input.config.as_ref().unwrap()["fill_from"], json!("email"));
+
+    let layout_id = uuid::Uuid::new_v4().to_string();
+    let mut layout: crate::models::Layout = serde_json::from_value(json!({
+        "id": layout_id, "name": "Lobby", "interactive": true, "duration": 15,
+        "widgets": [
+            name_box, email_box,
+            {"id": "go", "widget_type": "button", "x": 8.0, "y": 40.0, "w": 20.0, "h": 8.0, "z": 3, "props": {"label": "Submit", "action": "submit_page"}}
+        ]
+    })).unwrap();
+    repo.save_layout(&layout).await.unwrap();
+    let picked: Vec<(String, FieldInput)> = layout.widgets.iter().filter_map(|w| field_input_for_widget(w).map(|input| (w.id.clone(), input))).collect();
+    assert!(picked.iter().any(|(id, _)| id == "name-box"));
+    let (table, fields) = create_table(&repo, NewTable {
+        name: "Lobby data",
+        description: Some("Created from a form layout."),
+        fields: picked.iter().map(|(_, f)| f.clone()).collect(),
+        source: "layout",
+        template_id: None,
+        pii_level: None,
+        slug: None,
+        id: None,
+        kind: "submissions",
+        key_field: None,
+    }, Some("ada")).await.unwrap();
+    let name_field = fields.iter().find(|f| f.label == "Full name").unwrap();
+    let email_field = fields.iter().find(|f| f.label == "Email").unwrap();
+    assert_eq!(name_field.field_type, "text");
+    assert_eq!(email_field.config["fill_from"], json!("email"));
+    for ((widget_id, _), field) in picked.iter().zip(fields.iter()) {
+        let widget = layout.widgets.iter_mut().find(|w| &w.id == widget_id).unwrap();
+        widget.props["data_field_id"] = json!(field.id);
+    }
+    set_binding(&repo, &layout_id, &LayoutBinding { table_id: Some(table.id.clone()), ..Default::default() }).await.unwrap();
+    repo.save_layout(&layout).await.unwrap();
+    attach_data_capture(&repo, &mut layout).await.unwrap();
+    let rev = repo.publish_layout_revision(&layout, Some("tester")).await.unwrap().revision;
+
+    let typed = submit_record(&repo, submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(rev), json!({"full_name": "ZZ typed", "email": ""})), true, None).await;
+    assert!(matches!(typed, Ok(SubmitOutcome::Saved(_))), "free-typed text is stored");
+    let picked_name = submit_record(
+        &repo,
+        submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(rev), json!({"full_name": {"name": "Ada Lovelace", "email": "ada@example.com"}, "email": "ada@example.com"})),
+        true,
+        None,
+    ).await;
+    assert!(matches!(picked_name, Ok(SubmitOutcome::Saved(_))), "picked name is stored");
+    let rows = q(&repo, "SELECT values_json FROM data_records WHERE table_id = ?1 ORDER BY received_at", &[DVal::t(&table.id)]).await.unwrap();
+    let stored: Vec<Value> = rows.iter().map(|r| serde_json::from_str(&r[0].s()).unwrap()).collect();
+    assert_eq!(stored[0]["full_name"], json!("ZZ typed"));
+    assert_eq!(stored[1]["full_name"], json!("Ada Lovelace"));
+    assert_eq!(stored[1]["email"], json!("ada@example.com"));
+
+    // Binding the same box to a text column that already exists.
+    let (existing, existing_fields) = create_table(&repo, NewTable {
+        name: "Already there",
+        description: None,
+        fields: vec![FieldInput { label: Some("Visitor".into()), field_type: Some("text".into()), ..Default::default() }],
+        source: "test",
+        template_id: None,
+        pii_level: None,
+        slug: None,
+        id: None,
+        kind: "submissions",
+        key_field: None,
+    }, Some("ada")).await.unwrap();
+    let other_id = uuid::Uuid::new_v4().to_string();
+    let mut other: crate::models::Layout = serde_json::from_value(json!({
+        "id": other_id, "name": "Bind", "interactive": true, "duration": 15,
+        "widgets": [{
+            "id": "visitor-box", "widget_type": "directory-person",
+            "x": 8.0, "y": 10.0, "w": 40.0, "h": 12.0, "z": 2,
+            "props": {"label": "Full name", "data_field_id": existing_fields[0].id, "source_kind": "directory_table"}
+        }, {
+            "id": "go-bind", "widget_type": "button", "x": 8.0, "y": 40.0, "w": 20.0, "h": 8.0, "z": 3,
+            "props": {"label": "Submit", "action": "submit_page"}
+        }]
+    })).unwrap();
+    repo.save_layout(&other).await.unwrap();
+    set_binding(&repo, &other_id, &LayoutBinding { table_id: Some(existing.id.clone()), ..Default::default() }).await.unwrap();
+    attach_data_capture(&repo, &mut other).await.unwrap();
+    let other_rev = repo.publish_layout_revision(&other, Some("tester")).await.unwrap().revision;
+    let bound = submit_record(&repo, submit(&uuid::Uuid::new_v4().to_string(), &other_id, Some(other_rev), json!({"visitor": "Kiosk Tester"})), true, None).await;
+    assert!(matches!(bound, Ok(SubmitOutcome::Saved(_))), "binding to an existing text column stores the name");
+
+    let mut local = field("name", "directory_person");
+    local.config = json!({"source_kind": "directory_table", "sources": "directory", "include_email": false, "min_chars": 2});
+    let mut values = Map::new();
+    values.insert("name".into(), json!("ZZ typed"));
+    let (clean, _) = check_submitted(&repo, &[local], &values).await.unwrap();
+    assert_eq!(clean.get("name"), Some(&json!("ZZ typed")));
+}
+
+async fn sorted_page(repo: &ClientRepository, id: &str, fields: &[FieldSpec], sort: &str, dir: &str, before: Option<String>, limit: i64) -> (Vec<Value>, Option<String>) {
+    list_records(repo, id, &RecordQuery { sort: Some(sort.into()), dir: Some(dir.into()), before, ..Default::default() }, fields, limit).await.unwrap()
 }

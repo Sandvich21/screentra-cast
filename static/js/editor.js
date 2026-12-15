@@ -1070,6 +1070,7 @@ const Editor = {
       { type: 'radio', icon: '◉', label: 'Radio Buttons' },
       { type: 'textbox', icon: '⌨️', label: 'Text Box' },
       { type: 'directory-person', icon: '👤', label: 'Directory search box' },
+      { type: 'checkin-lookup', icon: '🔖', label: 'Check-in lookup' },
       { type: 'keyboard', icon: '🗝', label: 'On-screen Keyboard' },
     ];
     const normalWidgets = [
@@ -1513,6 +1514,7 @@ const Editor = {
       panel: raw.panel === 'centered' || raw.panel === 'full' ? raw.panel : 'placed',
       key_color: color(raw.key_color), key_text: color(raw.key_text), panel_color: color(raw.panel_color),
       key_scale: scale,
+      show: raw.show === 'always' ? 'always' : 'typing',
     };
   },
 
@@ -1530,8 +1532,12 @@ const Editor = {
     return this.normalizeKeyboardDock(kb?.props?.dock);
   },
 
+  _keyboardShownOpen() {
+    return this.keyboardPreview === 'open' || this._keyboardDock().show === 'always';
+  },
+
   _keyboardEditingOpen() {
-    return this.keyboardPreview === 'open' && this._keyboardMode() === 'custom';
+    return this._keyboardShownOpen() && this._keyboardMode() === 'custom';
   },
 
   // Closed geometry stays on the widget. Custom open edits go to props.open_state.
@@ -1654,7 +1660,7 @@ const Editor = {
     if (!hasKeyboard) return '';
     const rawDock = (widgets.find(w => (w.type || w.widget_type) === 'keyboard')?.props?.dock) || {};
     const dock = this.normalizeKeyboardDock(rawDock);
-    const preview = this.keyboardPreview === 'open' ? 'open' : 'closed';
+    const preview = this._keyboardShownOpen() ? 'open' : 'closed';
     const fieldStyle = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
     const idleShown = Number.isFinite(Number(rawDock.idle_seconds)) ? Number(rawDock.idle_seconds) : 30;
     const durationShown = Number.isFinite(Number(rawDock.duration_ms)) ? Number(rawDock.duration_ms) : 250;
@@ -1666,6 +1672,13 @@ const Editor = {
           <div class="prop-group" style="display:flex;gap:.5rem;">
             <button type="button" data-keyboard-preview="closed" class="btn ${preview === 'closed' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">Keyboard closed</button>
             <button type="button" data-keyboard-preview="open" class="btn ${preview === 'open' ? 'btn-primary' : 'btn-secondary'}" style="flex:1;">Keyboard open</button>
+          </div>
+          <div class="prop-group"><label>Show the keyboard</label>
+            <select data-keyboard-dock="show" class="select" style="${fieldStyle}">
+              <option value="typing" ${dock.show !== 'always' ? 'selected' : ''}>Show when typing</option>
+              <option value="always" ${dock.show === 'always' ? 'selected' : ''}>Always open</option>
+            </select>
+            <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${dock.show === 'always' ? 'The kiosk keeps the keyboard docked from page load, in this Keyboard open arrangement, and does not hide it. A scan box still ignores the keyboard.' : 'The keyboard stays hidden until someone taps a text field, then slides away after they stop typing.'}</small>
           </div>
           <div class="prop-group"><label>When a text field is focused</label>
             <select data-keyboard-dock="mode" class="select" style="${fieldStyle}">
@@ -1708,6 +1721,12 @@ const Editor = {
     const scale = Number.isFinite(Number(rawDock.key_scale)) ? Number(rawDock.key_scale) : 1;
     const color = value => /^#[0-9a-fA-F]{6}$/.test(String(value || '')) ? value : '';
     return `
+      <div class="prop-group"><label>Show the keyboard</label>
+        <select data-keyboard-dock="show" class="select" style="${field}">
+          <option value="typing" ${dock.show !== 'always' ? 'selected' : ''}>Show when typing</option>
+          <option value="always" ${dock.show === 'always' ? 'selected' : ''}>Always open</option>
+        </select>
+      </div>
       <div class="prop-group"><label>When a text field is focused</label>
         <select data-keyboard-dock="mode" class="select" style="${field}">
           <option value="shift" ${dock.mode === 'shift' ? 'selected' : ''}>Shift content up</option>
@@ -1742,7 +1761,8 @@ const Editor = {
         const readout = root.querySelector('[data-keyboard-scale-readout]');
         if (readout && key === 'key_scale') readout.textContent = Number(el.value).toFixed(2);
         this.renderCanvas();
-        if (key === 'mode' || key === 'key_color' || key === 'key_text' || key === 'panel_color') this.renderProps();
+        if (key === 'show' && el.value === 'always') this.keyboardPreview = 'open';
+        if (key === 'mode' || key === 'show' || key === 'key_color' || key === 'key_text' || key === 'panel_color') this.renderProps();
         this._updateKeyboardToolbar();
       };
       el.onchange = write;
@@ -1813,8 +1833,9 @@ const Editor = {
       return;
     }
     toggle.dataset.mode = 'preview';
-    const open = this.keyboardPreview === 'open';
-    toggle.textContent = open ? '⌨ Keyboard: Open' : '⌨ Keyboard: Closed';
+    const always = this._keyboardDock().show === 'always';
+    const open = always || this.keyboardPreview === 'open';
+    toggle.textContent = always ? '⌨ Keyboard: Always open' : (open ? '⌨ Keyboard: Open' : '⌨ Keyboard: Closed');
     toggle.title = 'Preview keyboard (K)';
     toggle.setAttribute('aria-pressed', open ? 'true' : 'false');
     if (arrow) arrow.hidden = false;
@@ -1830,7 +1851,7 @@ const Editor = {
         first.set(n.dataset.id, { rect: n.getBoundingClientRect(), opacity });
       });
     }
-    this.keyboardPreview = next === 'open' ? 'open' : 'closed';
+    this.keyboardPreview = (next === 'open' || this._keyboardDock().show === 'always') ? 'open' : 'closed';
     this._updateKeyboardToolbar();
     this.renderCanvas();
     this.renderProps();
@@ -1876,7 +1897,7 @@ const Editor = {
     let y = Math.max(0, Math.min(100, Number(useOpen ? (w.props.open_state.y ?? w.y) : w.y) || 0));
     let drawWidth = useOpen ? openWidth : width;
     let drawHeight = useOpen ? openHeight : height;
-    const previewOpen = this.keyboardPreview === 'open';
+    const previewOpen = this._keyboardShownOpen();
     const isKeyboard = (w.type || w.widget_type) === 'keyboard';
     const sharedInteractive = typeof RipleyInteractive !== 'undefined' && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard'].includes(w.type);
     const previewFrame = sharedInteractive ? this._previewViewport() : null;
@@ -2425,7 +2446,7 @@ const Editor = {
     const keyHtml = key => {
       const modifier = !dock.key_color && (key === 'Shift' || key === '?123');
       const bg = modifier ? '#475569' : keyBg;
-      return `<span style="flex:1;min-width:0;display:flex;align-items:center;justify-content:center;border-radius:6px;background:${this.esc(bg)};color:${this.esc(keyFg)};font:700 clamp(${Math.round(8 * scale)}px,${(1.6 * scale).toFixed(2)}cqw,${Math.round(18 * scale)}px) system-ui,sans-serif;">${this.esc(key)}</span>`;
+      return `<span style="flex:1;min-width:0;display:flex;align-items:center;justify-content:center;border-radius:6px;background:${this.esc(bg)};font:700 clamp(${Math.round(8 * scale)}px,${(1.6 * scale).toFixed(2)}cqw,${Math.round(18 * scale)}px) system-ui,sans-serif;color:${this.esc(keyFg)};">${this.esc(key)}</span>`;
     };
     return `<div style="width:100%;height:100%;display:flex;flex-direction:column;gap:.25rem;padding:.35rem;box-sizing:border-box;background:${this.esc(panelBg)};border:1px solid rgba(148,163,184,.45);border-radius:8px;pointer-events:none;overflow:hidden;">
       <div style="color:#e2e8f0;font:700 clamp(9px,1.8cqw,16px) system-ui,sans-serif;display:flex;justify-content:space-between;align-items:center;flex:0 0 auto;"><span>${label}</span><small style="color:#94a3b8;font-weight:600;">${mode === 'number' ? 'number pad' : 'input keys'}</small></div>
@@ -2572,6 +2593,7 @@ const Editor = {
     if (w.type === 'radio') return `<fieldset><legend>${this.esc(p.label || 'Radio')}</legend>${(p.options || []).map(o => `<label class="interactive-check"><input name="${this.esc(w.id)}" type="radio" ${o === p.selected ? 'checked' : ''}> ${this.esc(o)}</label>`).join('')}</fieldset>`;
     if (w.type === 'textbox') return `<label>${this.esc(p.label || 'Text Box')}<input type="text" placeholder="${this.esc(p.placeholder || '')}" value="${this.esc(p.value || '')}"></label>`;
     if (w.type === 'directory-person') return `<label>${this.esc(p.label || 'Name')}<input type="text" placeholder="${this.esc(p.placeholder || 'Type a name')}" value=""></label>`;
+    if (w.type === 'checkin-lookup') return `<div style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;padding:.35rem .5rem;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div style="font-weight:800;font-size:1.15rem;line-height:1.2;">Checked out to Alex Rivera</div><div style="font-weight:600;color:#cbd5e1;margin-top:.25rem;">since 2:15 PM · ThinkPad T14</div><div style="color:#94a3b8;font-size:.75rem;margin-top:.35rem;">Sample preview. The kiosk fills this in after a scan.</div></div>`;
     if (w.type === 'keyboard') return this._keyboardPreviewHtml(w);
     return `<div style="font-size:12px;color:#888;">${this.esc(w.type)}</div>`;
   },
@@ -2933,12 +2955,228 @@ const Editor = {
     if (type === 'radio') return { ...base, w: 30, h: 18, props: { label: 'Pick one', options: ['One', 'Two', 'Three'], selected: 'One' } };
     if (type === 'textbox') return { ...base, w: 30, h: 9, props: { label: 'Text Input', placeholder: 'Type here...', value: '' } };
     if (type === 'directory-person') return { ...base, w: 36, h: 12, props: { label: 'Name', placeholder: 'Type a name', include_email: false, department: '', org_unit: '', min_chars: 2, sources: 'directory', open_table_id: '', open_name_key: '', close_open: true } };
+    if (type === 'checkin-lookup') return { ...base, w: 52, h: 22, props: { scan_widget_id: '', open_table_id: '', device_key: '', name_key: '', directory_table_id: '', device_name_key: '', show_keys: [] } };
     if (type === 'keyboard') return { ...base, w: 60, h: 30, props: { label: 'Keyboard', mode: 'full', visibility: 'on_focus' } };
     return base;
   },
 
   uid() {
     return Math.random().toString(36).slice(2, 8) + '-' + Date.now().toString(36);
+  },
+
+  _directoryKind(p) {
+    return p && (p.source_kind === 'directory_table' || p.source_kind === 'signins') ? p.source_kind : 'google';
+  },
+
+  _ensureDirectoryContext() {
+    if (this._dirCtx) return;
+    this._dirCtx = { loading: true, tables: [], google: false, fields: {} };
+    Promise.all([
+      fetch('/api/data/tables').then((r) => r.ok ? r.json() : { tables: [] }).catch(() => ({ tables: [] })),
+      fetch('/api/google-directory').then((r) => r.ok ? r.json() : { configured: false }).catch(() => ({ configured: false })),
+    ]).then(([list, google]) => {
+      const fields = (this._dirCtx && this._dirCtx.fields) || {};
+      this._dirCtx = { loading: false, tables: (list && list.tables) || [], google: !!(google && google.configured), fields };
+      const selected = this.selectedWidget;
+      const selectedType = selected && (selected.type || selected.widget_type);
+      if (selectedType === 'directory-person' || selectedType === 'checkin-lookup') this.renderProps();
+    });
+  },
+
+  _directorySourceOptions(p) {
+    this._ensureDirectoryContext();
+    const kind = this._directoryKind(p);
+    const ctx = this._dirCtx;
+    const googleOn = !!(ctx && ctx.google);
+    const showGoogle = !ctx || ctx.loading || googleOn || kind === 'google';
+    let html = '';
+    if (showGoogle) {
+      const note = ctx && !ctx.loading && !googleOn ? ' (not set up)' : '';
+      html += `<option value="google" ${kind === 'google' ? 'selected' : ''}>Google directory${note}</option>`;
+    }
+    html += `<option value="directory_table" ${kind === 'directory_table' ? 'selected' : ''}>Directory table</option>`;
+    html += `<option value="signins" ${kind === 'signins' ? 'selected' : ''}>Today's sign-ins</option>`;
+    return html;
+  },
+
+  _directoryTableSourceHtml(w) {
+    this._ensureDirectoryContext();
+    const p = w.props || {};
+    const kind = this._directoryKind(p);
+    const ctx = this._dirCtx || { loading: true, tables: [], fields: {} };
+    if (ctx.loading) return '<p class="tpl-field-help" style="color:#888;">Loading tables…</p>';
+    const tables = (ctx.tables || []).filter((t) => !t.archived_at && (kind === 'signins' ? t.kind !== 'directory' : t.kind === 'directory'));
+    const options = ['<option value="">Choose a table</option>'].concat(tables.map((t) => `<option value="${this.esc(t.id)}" ${p.lookup_table_id === t.id ? 'selected' : ''}>${this.esc(t.name)}</option>`)).join('');
+    const detail = p.lookup_table_id && ctx.fields ? ctx.fields[p.lookup_table_id] : null;
+    let columns = '';
+    if (p.lookup_table_id && !detail) {
+      columns = '<p class="tpl-field-help" style="color:#888;">Loading columns…</p>';
+    } else if (detail) {
+      const fields = (detail.fields || []).filter((f) => f.hidden_in_version == null);
+      const search = new Set(p.search_keys || []);
+      const display = new Set(p.display_keys || []);
+      const checks = (name, selected) => fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0;"><input type="checkbox" data-dir-${name} value="${this.esc(f.key)}" ${selected.has(f.key) ? 'checked' : ''}> ${this.esc(f.label)}${f.pii ? ' <span style="color:#fbbf24;">PII</span>' : ''}</label>`).join('');
+      const labelOpts = fields.map((f) => `<option value="${this.esc(f.key)}" ${p.label_key === f.key ? 'selected' : ''}>${this.esc(f.label)}</option>`).join('');
+      const targets = ((this.currentLayout && this.currentLayout.widgets) || []).filter((x) => x.id !== w.id && ['textbox', 'dropdown', 'radio', 'checkbox', 'checkbox-list'].includes(x.type || x.widget_type));
+      const map = p.fill_map || {};
+      const fills = targets.map((t) => {
+        const col = map[t.id] || '';
+        const opts = ['<option value="">Do not fill</option>'].concat(fields.map((f) => `<option value="${this.esc(f.key)}" ${col === f.key ? 'selected' : ''}>${this.esc(f.label)}${f.pii ? ' (personal)' : ''}</option>`)).join('');
+        const label = (t.props && t.props.label) || t.type || 'Field';
+        return `<label style="display:block;margin:.35rem 0;">${this.esc(label)}<select data-dir-fill="${this.esc(t.id)}" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${opts}</select></label>`;
+      }).join('') || '<p class="tpl-field-help" style="color:#888;">Add another form field to this layout to fill it from a column.</p>';
+      columns = `
+        <div class="prop-group"><label>Columns to search</label>${checks('search', search) || '<p class="tpl-field-help">This table has no columns yet.</p>'}</div>
+        <div class="prop-group"><label>Main label</label><select id="dir-label-key" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="">Choose a column</option>${labelOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">This is the name that fills the search box.</small></div>
+        <div class="prop-group"><label>Also show in suggestions</label>${checks('display', display)}<small class="tpl-field-help" style="display:block;color:#888;">Personal columns are sent to the screen only when they are shown here, or chosen as the main label.</small></div>
+        <div class="prop-group"><label>Fill form fields</label>${fills}<small class="tpl-field-help" style="display:block;color:#888;">A personal column is copied into the form only when it is also shown in the suggestion.</small></div>
+      `;
+    }
+    const noun = kind === 'signins' ? 'sign-in table' : 'directory table';
+    return `
+      <div class="prop-group"><label>${kind === 'signins' ? "Today's sign-ins" : 'Directory table'}</label><select id="dir-lookup-table" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${options}</select><small class="tpl-field-help" style="display:block;color:#888;">${tables.length ? `Search matches the columns you tick on this ${noun}.` : `No ${noun} yet. Create one on the Data tables page.`}</small></div>
+      ${columns}
+    `;
+  },
+
+  _checkinLookupHtml(w) {
+    this._ensureDirectoryContext();
+    const p = w.props || {};
+    const ctx = this._dirCtx || { loading: true, tables: [], fields: {} };
+    const scans = ((this.currentLayout && this.currentLayout.widgets) || []).filter((x) => x.id !== w.id && (x.type === 'textbox' || x.type === 'directory-person' || x.widget_type === 'textbox' || x.widget_type === 'directory-person'));
+    const scanOpts = ['<option value="">Choose the scan box</option>'].concat(scans.map((s) => `<option value="${this.esc(s.id)}" ${p.scan_widget_id === s.id ? 'selected' : ''}>${this.esc((s.props && s.props.label) || s.type || 'Field')}</option>`)).join('');
+    const field = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    if (ctx.loading) {
+      return `<div class="prop-group"><label>Scan field</label><select id="checkin-scan" class="select" style="${field}">${scanOpts}</select></div><p class="tpl-field-help" style="color:#888;">Loading tables…</p>`;
+    }
+    const submissions = (ctx.tables || []).filter((t) => !t.archived_at && t.kind !== 'directory');
+    const directories = (ctx.tables || []).filter((t) => !t.archived_at && t.kind === 'directory');
+    const subOpts = ['<option value="">Choose the check-out table</option>'].concat(submissions.map((t) => `<option value="${this.esc(t.id)}" ${p.open_table_id === t.id ? 'selected' : ''}>${this.esc(t.name)}</option>`)).join('');
+    const dirOpts = ['<option value="">None</option>'].concat(directories.map((t) => `<option value="${this.esc(t.id)}" ${p.directory_table_id === t.id ? 'selected' : ''}>${this.esc(t.name)}</option>`)).join('');
+    const checkout = p.open_table_id && ctx.fields ? ctx.fields[p.open_table_id] : null;
+    const deviceTable = p.directory_table_id && ctx.fields ? ctx.fields[p.directory_table_id] : null;
+    const cols = (detail) => ((detail && detail.fields) || []).filter((f) => f.hidden_in_version == null);
+    const keyOpts = (list, selected, blank) => [blank].concat(list.map((f) => `<option value="${this.esc(f.key)}" ${selected === f.key ? 'selected' : ''}>${this.esc(f.label)}</option>`)).join('');
+    const show = new Set(p.show_keys || []);
+    const showFields = cols(deviceTable).length ? cols(deviceTable) : cols(checkout);
+    const checks = showFields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0;"><input type="checkbox" data-checkin-show value="${this.esc(f.key)}" ${show.has(f.key) ? 'checked' : ''}> ${this.esc(f.label)}</label>`).join('');
+    return `
+      <p class="tpl-field-help" style="color:#888;margin:0 0 .5rem;">After a scan, the kiosk shows who has that device. The canvas preview uses sample text.</p>
+      <div class="prop-group"><label>Scan field</label><select id="checkin-scan" class="select" style="${field}">${scanOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">Turn on Scan mode on that text box or directory search box.</small></div>
+      <div class="prop-group"><label>Check-out table</label><select id="checkin-open" class="select" style="${field}">${subOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">The submissions table the check-out form writes. The latest open row whose device column matches the scan is shown.</small></div>
+      <div class="prop-group"><label>Device column on that form</label><select id="checkin-device" class="select" style="${field}">${keyOpts(cols(checkout), p.device_key, '<option value="">Choose a column</option>')}</select></div>
+      <div class="prop-group"><label>Person column</label><select id="checkin-name" class="select" style="${field}">${keyOpts(cols(checkout), p.name_key, '<option value="">Choose a column</option>')}</select></div>
+      <div class="prop-group"><label>Device directory</label><select id="checkin-directory" class="select" style="${field}">${dirOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional. Matches the scan to the directory key and can supply the device name and model.</small></div>
+      <div class="prop-group"><label>Device name column</label><select id="checkin-device-name" class="select" style="${field}">${keyOpts(showFields, p.device_name_key, '<option value="">Choose a column</option>')}</select></div>
+      <div class="prop-group"><label>Also show</label>${checks || '<p class="tpl-field-help">Pick a table to choose columns.</p>'}</div>
+    `;
+  },
+
+  _wireCheckinLookup(w) {
+    const root = this.el && this.el.props;
+    if (!root) return;
+    const live = () => (this.currentLayout?.widgets || []).find((x) => x.id === w.id) || w;
+    const save = (render) => { this.selectedWidget = live(); this.saveCurrent(); if (render) this.renderProps(); this.renderCanvas(); };
+    const bind = (id, key, render) => {
+      const el = root.querySelector(id);
+      if (!el) return;
+      el.onchange = () => { const widget = live(); widget.props = widget.props || {}; widget.props[key] = el.value; save(render); };
+    };
+    bind('#checkin-scan', 'scan_widget_id', false);
+    bind('#checkin-open', 'open_table_id', true);
+    bind('#checkin-device', 'device_key', false);
+    bind('#checkin-name', 'name_key', false);
+    bind('#checkin-directory', 'directory_table_id', true);
+    bind('#checkin-device-name', 'device_name_key', false);
+    root.querySelectorAll('[data-checkin-show]').forEach((input) => {
+      input.onchange = () => {
+        const widget = live();
+        widget.props = widget.props || {};
+        widget.props.show_keys = Array.from(root.querySelectorAll('[data-checkin-show]:checked')).map((el) => el.value);
+        save(false);
+      };
+    });
+    const need = [live().props && live().props.open_table_id, live().props && live().props.directory_table_id].filter(Boolean);
+    need.forEach((id) => {
+      if (!this._dirCtx || this._dirCtx.loading || this._dirCtx.fields[id] || this._dirCtx.loadingField === id) return;
+      this._dirCtx.loadingField = id;
+      fetch('/api/data/tables/' + encodeURIComponent(id)).then((r) => r.ok ? r.json() : null).then((detail) => {
+        if (!this._dirCtx) return;
+        this._dirCtx.loadingField = null;
+        this._dirCtx.fields[id] = detail || { fields: [] };
+        if (this.selectedWidget && this.selectedWidget.id === w.id) this.renderProps();
+      }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
+    });
+  },
+
+  _wireDirectorySource(w) {
+    const root = this.el && this.el.props;
+    if (!root) return;
+    const live = () => (this.currentLayout?.widgets || []).find((x) => x.id === w.id) || w;
+    const save = (render) => {
+      this.selectedWidget = live();
+      this.saveCurrent();
+      if (render) this.renderProps();
+      this.renderCanvas();
+    };
+    const source = root.querySelector('#dir-source-kind');
+    if (source) source.onchange = () => {
+      const widget = live();
+      widget.props = widget.props || {};
+      widget.props.source_kind = source.value;
+      save(true);
+    };
+    const table = root.querySelector('#dir-lookup-table');
+    if (table) table.onchange = () => {
+      const widget = live();
+      widget.props = widget.props || {};
+      widget.props.lookup_table_id = table.value;
+      widget.props.search_keys = [];
+      widget.props.display_keys = [];
+      widget.props.label_key = '';
+      widget.props.fill_map = {};
+      save(true);
+    };
+    const read = (name) => Array.from(root.querySelectorAll('[data-dir-' + name + ']:checked')).map((input) => input.value);
+    root.querySelectorAll('[data-dir-search], [data-dir-display]').forEach((input) => {
+      input.onchange = () => {
+        const widget = live();
+        widget.props = widget.props || {};
+        widget.props.search_keys = read('search');
+        widget.props.display_keys = read('display');
+        save(false);
+      };
+    });
+    const label = root.querySelector('#dir-label-key');
+    if (label) label.onchange = () => {
+      const widget = live();
+      widget.props = widget.props || {};
+      widget.props.label_key = label.value;
+      const keys = widget.props.search_keys || [];
+      if (label.value && keys.indexOf(label.value) < 0) widget.props.search_keys = keys.concat([label.value]);
+      save(true);
+    };
+    root.querySelectorAll('[data-dir-fill]').forEach((sel) => {
+      sel.onchange = () => {
+        const widget = live();
+        widget.props = widget.props || {};
+        const map = Object.assign({}, widget.props.fill_map || {});
+        if (sel.value) map[sel.dataset.dirFill] = sel.value;
+        else delete map[sel.dataset.dirFill];
+        widget.props.fill_map = map;
+        save(false);
+      };
+    });
+    const id = (live().props || {}).lookup_table_id;
+    if (id && this._dirCtx && !this._dirCtx.loading && !this._dirCtx.fields[id] && this._dirCtx.loadingField !== id) {
+      this._dirCtx.loadingField = id;
+      fetch('/api/data/tables/' + encodeURIComponent(id)).then((r) => r.ok ? r.json() : null).then((detail) => {
+        if (!this._dirCtx) return;
+        this._dirCtx.loadingField = null;
+        this._dirCtx.fields[id] = detail || { fields: [] };
+        if (this.selectedWidget && this.selectedWidget.id === w.id) this.renderProps();
+      }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
+    }
   },
 
   renderProps() {
@@ -3380,7 +3618,8 @@ const Editor = {
         const readout = E.props.querySelector('[data-keyboard-scale-readout]');
         if (readout && key === 'key_scale') readout.textContent = Number(el.value).toFixed(2);
         this.renderCanvas();
-        if (key === 'mode') this.renderProps();
+        if (key === 'show' && el.value === 'always') this.keyboardPreview = 'open';
+        if (key === 'mode' || key === 'show' || key === 'key_color' || key === 'key_text' || key === 'panel_color') this.renderProps();
       };
       el.onchange = write;
       if (el.type === 'range') el.oninput = write;
@@ -3745,22 +3984,31 @@ const Editor = {
         ${this._fitTextControl(p)}
         <div class="prop-group"><label>Default value</label><input data-prop="value" value="${this.esc(p.value || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="multiline" ${p.multiline ? 'checked' : ''}> Multi-line</label></div>
+        <div class="prop-group"><label><input type="checkbox" data-prop="scan_mode" ${p.scan_mode ? 'checked' : ''}> Scan mode</label><small class="tpl-field-help" style="display:block;color:#888;">A barcode or asset-tag scanner types here. The on-screen keyboard stays hidden, the box keeps focus, and Enter looks the device up instead of submitting the form.</small></div>
         <div class="prop-group"><label>Fill from directory</label><select data-prop="fill_from" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="none" ${(p.fill_from || 'none') === 'none' ? 'selected' : ''}>None</option><option value="email" ${p.fill_from === 'email' ? 'selected' : ''}>Email</option><option value="department" ${p.fill_from === 'department' ? 'selected' : ''}>Department</option></select><small class="tpl-field-help" style="display:block;color:#888;">When someone picks a directory name, this box is filled only if you choose an attribute here.</small></div>
       `;
     } else if (w.type === 'directory-person') {
+      const sourceKind = this._directoryKind(p);
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Name')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Placeholder</label><input data-prop="placeholder" value="${this.esc(p.placeholder || 'Type a name')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         ${this._fitTextControl(p)}
+        <div class="prop-group"><label><input type="checkbox" data-prop="scan_mode" ${p.scan_mode ? 'checked' : ''}> Scan mode</label><small class="tpl-field-help" style="display:block;color:#888;">A barcode or asset-tag scanner types here. The on-screen keyboard stays hidden, the box keeps focus, and Enter looks the device up instead of submitting the form.</small></div>
+        <div class="prop-group"><label>Source</label><select id="dir-source-kind" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this._directorySourceOptions(p)}</select><small class="tpl-field-help" style="display:block;color:#888;">Google directory is offered when that add-on is set up. A directory table or today's sign-ins searches data you keep on this server.</small></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="include_email" ${p.include_email ? 'checked' : ''}> Store email on this name</label><small class="tpl-field-help" style="display:block;color:#888;">Suggestions appear after 2–3 characters. Email and department are sent to the screen only when this box, or another field, asks for them.</small></div>
+        <div id="dir-google-only" style="${sourceKind === 'google' ? '' : 'display:none'}">
         <div class="prop-group"><label>Suggestions from</label><select data-prop="sources" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="directory" ${(p.sources || 'directory') === 'directory' ? 'selected' : ''}>Google directory</option><option value="open" ${p.sources === 'open' ? 'selected' : ''}>Today's open entries</option><option value="both" ${p.sources === 'both' ? 'selected' : ''}>Directory and open entries</option></select></div>
         <div class="prop-group"><label>Sign-in table id</label><input data-prop="open_table_id" value="${this.esc(p.open_table_id || '')}" placeholder="Blank uses this form's table" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help" style="display:block;color:#888;">Open entries are people who submitted that form today and have not been signed out.</small></div>
         <div class="prop-group"><label>Name field key on that form</label><input data-prop="open_name_key" value="${this.esc(p.open_name_key || '')}" placeholder="full_name" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="close_open" ${p.close_open !== false ? 'checked' : ''}> Close the open entry when this form is submitted</label></div>
-        <div class="prop-group"><label>Characters before suggestions</label><select data-prop="min_chars" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="2" ${String(p.min_chars || 2) === '2' ? 'selected' : ''}>2</option><option value="3" ${String(p.min_chars) === '3' ? 'selected' : ''}>3</option></select></div>
         <div class="prop-group"><label>Department filter</label><input data-prop="department" value="${this.esc(p.department || '')}" placeholder="Optional" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Org unit filter</label><input data-prop="org_unit" value="${this.esc(p.org_unit || '')}" placeholder="/Engineering" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        </div>
+        <div class="prop-group"><label>Characters before suggestions</label><select data-prop="min_chars" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="2" ${String(p.min_chars || 2) === '2' ? 'selected' : ''}>2</option><option value="3" ${String(p.min_chars) === '3' ? 'selected' : ''}>3</option></select></div>
+        <div id="dir-table-only" style="${sourceKind === 'google' ? 'display:none' : ''}">${this._directoryTableSourceHtml(w)}</div>
       `;
+    } else if (w.type === 'checkin-lookup') {
+      defaultsHtml = this._checkinLookupHtml(w);
     } else if (w.type === 'keyboard') {
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Keyboard')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
@@ -4129,6 +4377,8 @@ const Editor = {
         this.renderCanvas();
       };
     });
+    if (w.type === 'directory-person') this._wireDirectorySource(w);
+    if (w.type === 'checkin-lookup') this._wireCheckinLookup(w);
     if (w.type === 'image') {
       const liveImage = () => (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
       const library = E.props.querySelector('[data-image-library]');
@@ -4559,7 +4809,7 @@ const Editor = {
       webpage: 'Web Page', calendar: 'Calendar', news: 'News Ticker', music: 'Music',
       rectangle: 'Shape', button: 'Button', dropdown: 'Drop-down',
       checkbox: 'Checkbox', 'checkbox-list': 'Checkbox List', radio: 'Radio Buttons',
-      textbox: 'Text Box', 'directory-person': 'Directory search box', keyboard: 'Keyboard',
+      textbox: 'Text Box', 'directory-person': 'Directory search box', 'checkin-lookup': 'Check-in lookup', keyboard: 'Keyboard',
     };
     return labels[t] || t;
   },

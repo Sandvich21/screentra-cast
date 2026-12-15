@@ -59,6 +59,7 @@ pub static BUILTIN_WIDGET_TYPES: &[WidgetTypeInfo] = &[
     core("textbox", WidgetType::Textbox),
     core("keyboard", WidgetType::Keyboard),
     core("directory-person", WidgetType::DirectoryPerson),
+    core("checkin-lookup", WidgetType::CheckinLookup),
 ];
 
 /// Legacy spellings accepted when reading stored widget types, as
@@ -123,7 +124,7 @@ mod tests {
             assert_eq!(widget_type_from_wire(info.wire), info.widget_type);
             assert!(seen.insert(info.wire), "duplicate wire string {}", info.wire);
         }
-        assert_eq!(seen.len(), 23);
+        assert_eq!(seen.len(), 24);
     }
 
     #[test]

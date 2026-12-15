@@ -773,6 +773,7 @@ async fn open_entries_are_a_second_source_and_can_be_closed() {
         open_name_key: "visitor".into(),
         close_open: true,
         include_email: false,
+        table: None,
     };
     let found = super::suggest(&repo, &policy, "Pat", 8).await.unwrap();
     assert_eq!(found.len(), 1, "closed and yesterday entries stay out");

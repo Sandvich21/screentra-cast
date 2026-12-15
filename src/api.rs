@@ -1051,6 +1051,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
                 .delete(crate::interactive_data::archive_table_handler),
         )
         .route("/api/data/tables/{id}/restore", post(crate::interactive_data::restore_table_handler))
+        .route("/api/data/tables/{id}/purge", post(crate::interactive_data::purge_table_handler))
         .route("/api/data/tables/{id}/fields", post(crate::interactive_data::add_field_handler))
         .route("/api/data/tables/{id}/fields/{field}", axum::routing::patch(crate::interactive_data::patch_field_handler))
         .route("/api/data/tables/{id}/fields/{field}/hide", post(crate::interactive_data::hide_field_handler))
@@ -1063,8 +1064,13 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/api/data/tables/{id}/used-by", get(crate::interactive_data::used_by_handler))
         .route(
             "/api/data/tables/{id}/records",
-            get(crate::interactive_data::records_handler).delete(crate::interactive_data::delete_records_handler),
+            get(crate::interactive_data::records_handler)
+                .post(crate::interactive_data::create_record_handler)
+                .delete(crate::interactive_data::delete_records_handler),
         )
+        .route("/api/data/tables/{id}/records/{record}", axum::routing::patch(crate::interactive_data::update_record_handler))
+        .route("/api/data/tables/{id}/import/preview", post(crate::interactive_data::import_preview_handler))
+        .route("/api/data/tables/{id}/import", post(crate::interactive_data::import_handler))
         .route("/api/data/tables/{id}/unmatched", get(crate::interactive_data::unmatched_handler))
         .route("/api/data/tables/{id}/unmatched/promote", post(crate::interactive_data::promote_handler))
         .route("/api/data/tables/{id}/export.csv", get(crate::interactive_data::export_handler))
