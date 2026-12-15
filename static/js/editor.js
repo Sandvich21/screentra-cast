@@ -1211,7 +1211,7 @@ const Editor = {
         ${shared}
       </div>
       <div class="prop-group"><label><input type="checkbox" data-prop="control_colors" data-choice-color-toggle ${colorsOn ? 'checked' : ''}> Custom colors</label>
-        <small class="tpl-field-help" style="display:block;color:#888;">Uses the theme accent when checked. Turn this on to override the checked and unchecked colors.</small>
+        <small class="tpl-field-help" style="display:block;color:#888;">Custom colors apply when this is checked. Leave it off to keep the theme accent.</small>
       </div>
       <div data-choice-colors ${colorsOn ? '' : 'hidden'}>
         <div class="prop-group"><label>Checked color</label><input type="color" data-prop="control_checked_color" data-choice-on value="${this.esc(on)}" style="width:100%;height:36px;"></div>
@@ -1236,7 +1236,9 @@ const Editor = {
   },
 
   _fitTextControl(p) {
-    if (typeof RipleyInteractive === 'undefined' || !RipleyInteractive.isModern(this._previewLayout())) return '';
+    if (typeof RipleyInteractive === 'undefined' || !RipleyInteractive.isModern(this._previewLayout())) {
+      return '<div class="prop-group"><small class="tpl-field-help" style="display:block;color:#888;">Fit text needs the modern look. Modernize look is on the Layout tab.</small></div>';
+    }
     const fit = p.fit === 'none' ? 'none' : 'shrink';
     return `<div class="prop-group"><label>Fit text</label><select data-prop="fit" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="shrink" ${fit === 'shrink' ? 'selected' : ''}>Shrink to fit</option><option value="none" ${fit === 'none' ? 'selected' : ''}>Fixed size</option></select></div>`;
   },
@@ -1330,6 +1332,12 @@ const Editor = {
     E.canvas.classList.toggle('ix-preview-resolution', !!previewFrame);
     if (previewFrame) E.canvas.style.setProperty('--ix-frame-aspect', previewFrame.width + ' / ' + previewFrame.height);
     E.canvas.style.aspectRatio = previewFrame ? (previewFrame.width + ' / ' + previewFrame.height) : (orientation === 'portrait' ? '9 / 16' : '16 / 9');
+    const bgColor = /^#[0-9a-fA-F]{3,8}$/.test(String(layout.background_color || '')) ? layout.background_color : '';
+    const bgImage = String(layout.background_image || '');
+    E.canvas.style.backgroundColor = bgColor;
+    E.canvas.style.backgroundImage = bgImage && /^(\/|https?:)/.test(bgImage) ? `url("${bgImage.replace(/"/g, '')}")` : '';
+    E.canvas.style.backgroundSize = bgImage ? 'cover' : '';
+    E.canvas.style.backgroundPosition = bgImage ? 'center' : '';
     E.canvas.style.containerType = 'size';
     const modernPreview = !!(previewFrame && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(previewLayout));
     E.canvas.classList.toggle('ix-root', modernPreview);
@@ -2524,7 +2532,12 @@ const Editor = {
       return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;overflow:hidden;color:${color};font-family:${fontFamily};text-align:center;"><div data-editor-countdown-id="${this.esc(w.id)}" style="font-size:${fontSize};font-weight:800;line-height:1;white-space:nowrap;">${countdownText}</div></div>`;
     }
     if (w.type === 'sound') return `<div style="font-size:18px;font-weight:bold;color:#8ab4f8;text-align:center;">🔊 Sound</div>`;
-    if (w.type === 'embed') return `<div style="font-size:12px;color:#888;text-align:center;padding:4px;">🔗 Embed</div>`;
+    if (w.type === 'embed') {
+      const ratio = String((w.props && (w.props.aspect_ratio || w.props.aspectRatio)) || '');
+      const match = ratio.match(/^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/);
+      if (!match) return `<div style="font-size:12px;color:#888;text-align:center;padding:4px;">🔗 Embed</div>`;
+      return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="width:100%;max-height:100%;aspect-ratio:${match[1]} / ${match[2]};font-size:12px;color:#888;text-align:center;padding:4px;">🔗 Embed</div></div>`;
+    }
     if (w.type === 'calendar') {
       const templatePreview = this._calendarTemplatePreviewHtml(w);
       if (templatePreview) return templatePreview;
@@ -2864,6 +2877,31 @@ const Editor = {
     return (this.addonWidgetTypes || []).find(addon => `addon:${addon.addon_id}:${addon.id}` === key) || null;
   },
 
+  _addonRegistration(type) {
+    return this._addonWidgetForType(type);
+  },
+
+  _directoryOpenEntryHtml(p) {
+    this._ensureDirectoryContext();
+    const ctx = this._dirCtx || { loading: true, tables: [], fields: {} };
+    const style = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    const currentId = p.open_table_id || '';
+    const currentKey = p.open_name_key || '';
+    if (ctx.loading) {
+      return `<div class="prop-group"><label>Sign-in table</label><select id="dir-open-table" data-prop="open_table_id" class="select" style="${style}"><option value="${this.esc(currentId)}">${currentId ? this.esc(currentId) : 'Loading tables…'}</option></select></div>
+        <div class="prop-group"><label>Name column</label><select id="dir-open-name" data-prop="open_name_key" class="select" style="${style}"><option value="${this.esc(currentKey)}">${currentKey ? this.esc(currentKey) : 'Loading columns…'}</option></select></div>`;
+    }
+    const submissions = (ctx.tables || []).filter((t) => !t.archived_at && t.kind !== 'directory');
+    let opts = '<option value="">This form\'s table</option>' + submissions.map((t) => `<option value="${this.esc(t.id)}" ${t.id === currentId ? 'selected' : ''}>${this.esc(t.name)}</option>`).join('');
+    if (currentId && !submissions.some((t) => t.id === currentId)) opts += `<option value="${this.esc(currentId)}" selected>${this.esc(currentId)}</option>`;
+    const detail = currentId && ctx.fields ? ctx.fields[currentId] : null;
+    const cols = ((detail && detail.fields) || []).filter((f) => f.hidden_in_version == null);
+    let nameOpts = '<option value="">Choose a column</option>' + cols.map((f) => `<option value="${this.esc(f.key)}" ${f.key === currentKey ? 'selected' : ''}>${this.esc(f.label || f.key)}</option>`).join('');
+    if (currentKey && !cols.some((f) => f.key === currentKey)) nameOpts += `<option value="${this.esc(currentKey)}" selected>${this.esc(currentKey)}</option>`;
+    return `<div class="prop-group"><label>Sign-in table</label><select id="dir-open-table" data-prop="open_table_id" class="select" style="${style}">${opts}</select><small class="tpl-field-help" style="display:block;color:#888;">Open entries are people who submitted that form today and have not been signed out.</small></div>
+      <div class="prop-group"><label>Name column</label><select id="dir-open-name" data-prop="open_name_key" class="select" style="${style}">${nameOpts}</select>${currentId && !detail ? '<small class="tpl-field-help" style="display:block;color:#888;">Loading columns…</small>' : ''}</div>`;
+  },
+
   addWidget(type, px, py) {
     // No current layout? Make one instead of failing silently.
     if (!this.currentLayout) {
@@ -3167,8 +3205,9 @@ const Editor = {
         save(false);
       };
     });
-    const id = (live().props || {}).lookup_table_id;
-    if (id && this._dirCtx && !this._dirCtx.loading && !this._dirCtx.fields[id] && this._dirCtx.loadingField !== id) {
+    const needed = [(live().props || {}).lookup_table_id, (live().props || {}).open_table_id].filter(Boolean);
+    needed.forEach((id) => {
+      if (!this._dirCtx || this._dirCtx.loading || this._dirCtx.fields[id] || this._dirCtx.loadingField === id) return;
       this._dirCtx.loadingField = id;
       fetch('/api/data/tables/' + encodeURIComponent(id)).then((r) => r.ok ? r.json() : null).then((detail) => {
         if (!this._dirCtx) return;
@@ -3176,7 +3215,7 @@ const Editor = {
         this._dirCtx.fields[id] = detail || { fields: [] };
         if (this.selectedWidget && this.selectedWidget.id === w.id) this.renderProps();
       }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
-    }
+    });
   },
 
   renderProps() {
@@ -3185,9 +3224,15 @@ const Editor = {
     // Clear the panel and write the mode selector as the first child.
     E.props.innerHTML = this._buildPaneSelectorHtml();
     this._wirePaneSelector();
-    const mode = this.paneMode || 'widget';
-    if (mode === 'slideshow') {
+    const mode = this.paneMode === 'slideshow' ? 'page' : (this.paneMode || 'widget');
+    if (mode === 'data') {
+      this._finishProps();
+      return;
+    }
+    if (mode === 'page') {
+      this.renderLayoutCanvasProperties();
       this.renderLayoutSlideshowProperties();
+      this._finishProps();
       return;
     }
     if (mode === 'widget') {
@@ -3219,14 +3264,12 @@ const Editor = {
             };
           });
           this._wireKeyboardDockControls(node);
+          const behavior = this.el.props.querySelector('[data-section-body="behavior"]');
+          if (behavior && node) behavior.appendChild(node);
         }
       }
       this._finishProps();
-      return;
     }
-    // mode === 'page' — Canvas Properties for the current layout
-    this.renderLayoutCanvasProperties();
-    this._finishProps();
   },
 
   _finishProps() {
@@ -3474,31 +3517,30 @@ const Editor = {
 
   // Build the mode selector markup. Returns an HTML string.
   _buildPaneSelectorHtml() {
-    const mode = this.paneMode || 'widget';
+    const mode = this.paneMode === 'slideshow' ? 'page' : (this.paneMode || 'widget');
+    const on = (id) => mode === id ? ' active' : '';
     return `
-      <div class="interactive-pane-selector" style="margin-bottom:10px;">
-        <select class="select interactive-pane-select" style="width:100%;font-size:.85rem;font-weight:600;">
-          <option value="widget" ${mode === 'widget' ? 'selected' : ''}>Widget Properties</option>
-          <option value="page" ${mode === 'page' ? 'selected' : ''}>Canvas Properties</option>
-          <option value="slideshow" ${mode === 'slideshow' ? 'selected' : ''}>Slideshow Options</option>
-        </select>
+      <div class="inspector-tabs" style="display:flex;gap:4px;margin-bottom:10px;">
+        <button type="button" class="inspector-tab${on('widget')}" data-inspector-tab="widget" value="widget">Widget</button>
+        <button type="button" class="inspector-tab${on('page')}" data-inspector-tab="page" value="page">Layout</button>
+        <button type="button" class="inspector-tab${on('slideshow')}" data-inspector-tab="page" value="slideshow" hidden>Slideshow</button>
+        <button type="button" class="inspector-tab${on('data')}" data-inspector-tab="data" value="data">Data</button>
       </div>
-      <div id="ix-dest-root"></div>
+      <div id="ix-widget-summary" ${mode === 'widget' ? '' : 'hidden'}></div>
+      <div id="ix-dest-root" ${mode === 'data' ? '' : 'hidden'}></div>
     `;
   },
 
   _wirePaneSelector() {
-    const sel = this.el?.props?.querySelector('.interactive-pane-select');
-    if (!sel) return;
-    sel.onchange = () => {
-      this.paneMode = sel.value;
-      try { localStorage.setItem('signage.editorPaneMode', sel.value); } catch (e) {}
-      if (sel.value !== 'widget') {
-        this.selectedWidgetId = null;
-        this.selectedWidget = null;
-      }
-      this.renderProps();
-    };
+    const root = this.el?.props;
+    if (!root) return;
+    root.querySelectorAll('[data-inspector-tab]').forEach((btn) => {
+      btn.onclick = () => {
+        this.paneMode = btn.getAttribute('data-inspector-tab') || 'widget';
+        try { localStorage.setItem('signage.editorPaneMode', this.paneMode); } catch (e) {}
+        this.renderProps();
+      };
+    });
   },
 
   // Canvas Properties pane: shows the current layout's name, mode,
@@ -3543,6 +3585,8 @@ const Editor = {
             </select>
             <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Changes this layout's design canvas only. Display rotation correction is configured separately per display.</small>
           </div>
+          <div class="prop-group"><label>Background color</label><input type="color" data-layout="background_color" value="${this.esc(/^#[0-9a-fA-F]{6}$/.test(String(layout.background_color || '')) ? layout.background_color : '#000000')}" style="width:60px;height:32px;border:0;background:transparent;"><label style="display:flex;gap:.4rem;align-items:center;margin-top:.35rem;"><input type="checkbox" data-layout-clear="background_color" ${layout.background_color ? '' : 'checked'}> No background color</label><small class="tpl-field-help" style="display:block;color:#888;">Shapes and images already on the layout stay where they are.</small></div>
+          <div class="prop-group"><label>Background image URL</label><input data-layout="background_image" value="${this.esc(layout.background_image || '')}" placeholder="/uploads/images/…" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
           <div class="prop-group">
             <label style="display:flex;align-items:center;gap:.5rem;cursor:pointer;">
               <input type="checkbox" id="prop-layout-interactive" ${layout.interactive ? 'checked' : ''}>
@@ -3632,6 +3676,26 @@ const Editor = {
       this.saveCurrent();
       this.renderCanvas();
       this.renderProps();
+    };
+    E.props.querySelectorAll('[data-layout]').forEach((input) => {
+      input.oninput = input.onchange = () => {
+        const key = input.dataset.layout;
+        if (key === 'background_color') {
+          const box = E.props.querySelector('[data-layout-clear="background_color"]');
+          if (box) box.checked = false;
+        }
+        if (input.value === '') delete layout[key];
+        else layout[key] = input.value;
+        this.saveCurrent();
+        this.renderCanvas();
+      };
+    });
+    const clearBg = E.props.querySelector('[data-layout-clear="background_color"]');
+    if (clearBg) clearBg.onchange = () => {
+      if (clearBg.checked) delete layout.background_color;
+      else layout.background_color = E.props.querySelector('[data-layout="background_color"]')?.value || '#000000';
+      this.saveCurrent();
+      this.renderCanvas();
     };
     const interactiveCb = document.getElementById('prop-layout-interactive');
     if (interactiveCb) interactiveCb.onchange = e => {
@@ -3730,7 +3794,7 @@ const Editor = {
       defaultsHtml = `
         <div class="prop-group"><label>Content</label><textarea data-prop="content" rows="2" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(window.LayoutModel ? window.LayoutModel.textOf(p) : (p.content ?? p.text ?? ''))}</textarea></div>
         <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#ffffff')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
-        <div class="prop-group"><label>Font Size</label><input type="number" data-prop="font_size" value="${this.esc(String(p.font_size || 24))}" min="6" max="400" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Font size (px)</label><input type="number" data-prop="font_size" value="${this.esc(String(p.font_size || 24))}" min="6" max="400" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Font Family</label><div style="display:flex;gap:6px;"><select data-prop="font_family" class="font-family-select select" data-select-id="${this.esc(w.id)}" style="flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="sans-serif" selected>Loading…</option></select><input data-prop="font_family_custom" value="${this.esc(p.font_family || p.fontFamily || '')}" placeholder="CSS font-family, e.g. Arial, Helvetica, sans-serif" class="text-input font-family-custom-input" style="${'display:none;'}flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><button type="button" data-action="browse-font" class="text-input" style="padding:6px 10px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg-elev,#21262d);color:var(--text,#e6edf3);cursor:pointer;">Browse…</button></div></div>
       `;
     } else if (w.type === 'image') {
@@ -3775,7 +3839,7 @@ const Editor = {
             <option value="hh:mm:ss A" ${p.format === 'hh:mm:ss A' ? 'selected' : ''}>hh:mm:ss A (12h)</option>
           </select>
         </div>
-        <div class="prop-group"><label>Font Size</label><input type="number" data-prop="font_size" value="${this.esc(String(p.font_size || 36))}" min="6" max="400" step="1" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Font size (px)</label><input type="number" data-prop="font_size" value="${this.esc(String(p.font_size || 36))}" min="6" max="400" step="1" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Font Family</label><div style="display:flex;gap:6px;"><select data-prop="font_family" class="font-family-select select" data-select-id="${this.esc(w.id)}" style="flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="sans-serif" selected>Loading…</option></select><input data-prop="font_family_custom" value="${this.esc(p.font_family || p.fontFamily || '')}" placeholder="CSS font-family, e.g. Arial, Helvetica, sans-serif" class="text-input font-family-custom-input" style="${'display:none;'}flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><button type="button" data-action="browse-font" class="text-input" style="padding:6px 10px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg-elev,#21262d);color:var(--text,#e6edf3);cursor:pointer;">Browse…</button></div></div>
         <div class="prop-group"><label>Text Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#ffffff')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
       `;
@@ -3788,7 +3852,7 @@ const Editor = {
             <option value="MM/DD/YYYY" ${p.format === 'MM/DD/YYYY' ? 'selected' : ''}>01/01/2026</option>
           </select>
         </div>
-        <div class="prop-group"><label>Font Size</label><input type="number" data-prop="font_size" value="${this.esc(String(p.font_size || 24))}" min="6" max="400" step="1" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Font size (px)</label><input type="number" data-prop="font_size" value="${this.esc(String(p.font_size || 24))}" min="6" max="400" step="1" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Font Family</label><div style="display:flex;gap:6px;"><select data-prop="font_family" class="font-family-select select" data-select-id="${this.esc(w.id)}" style="flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="sans-serif" selected>Loading…</option></select><input data-prop="font_family_custom" value="${this.esc(p.font_family || p.fontFamily || '')}" placeholder="CSS font-family, e.g. Arial, Helvetica, sans-serif" class="text-input font-family-custom-input" style="${'display:none;'}flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><button type="button" data-action="browse-font" class="text-input" style="padding:6px 10px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg-elev,#21262d);color:var(--text,#e6edf3);cursor:pointer;">Browse…</button></div></div>
         <div class="prop-group"><label>Text Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#ffffff')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
       `;
@@ -3833,7 +3897,7 @@ const Editor = {
       defaultsHtml = `
         <div class="prop-group"><label>Countdown mode</label><select data-countdown-mode class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="date" ${(p.countdown_mode || 'date') === 'date' ? 'selected' : ''}>Count down to a date and time</option><option value="duration" ${p.countdown_mode === 'duration' ? 'selected' : ''}>Count down for a set duration</option></select></div><div data-countdown-date-settings style="display:${(p.countdown_mode || 'date') === 'date' ? 'block' : 'none'};"><div class="prop-group"><label>Target date</label><input type="date" data-countdown-date value="${this.esc(String(p.targetDate || '').slice(0,10))}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#303d3d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div><div class="prop-group"><label>Target time</label><input type="time" data-countdown-time value="${this.esc(String(p.targetDate || '').slice(11,16))}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div></div><div data-countdown-duration-settings style="display:${p.countdown_mode === 'duration' ? 'block' : 'none'};"><div class="prop-group"><label>Duration</label><div style="display:flex;gap:8px;"><input type="number" data-countdown-duration-value value="${this.esc(String(p.duration_value == null ? 5 : p.duration_value))}" min="1" max="999999" step="1" class="text-input" style="flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><select data-countdown-duration-unit class="select" style="flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="seconds" ${p.duration_unit === 'seconds' ? 'selected' : ''}>Seconds</option><option value="minutes" ${(p.duration_unit || 'minutes') === 'minutes' ? 'selected' : ''}>Minutes</option><option value="hours" ${p.duration_unit === 'hours' ? 'selected' : ''}>Hours</option><option value="days" ${p.duration_unit === 'days' ? 'selected' : ''}>Days</option></select></div></div></div><input type="hidden" data-prop="targetDate" value="${this.esc(String(p.targetDate || '').slice(0,16))}"><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">The countdown starts when this layout loads.</small></div>
         <div class="prop-group"><label>Text when timer runs out</label><input data-prop="expiry_text" value="${this.esc(p.expiry_text || '')}" placeholder="Leave blank for no text" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
-        <div class="prop-group"><label>Text Size (px)</label><input type="number" data-prop="font_size" value="${this.esc(String(Math.max(8, Math.min(160, Number(p.font_size) || 48))))}" min="8" max="160" step="1" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help">Maximum: 160 px.</small></div>
+        <div class="prop-group"><label>Font size (px)</label><input type="number" data-prop="font_size" value="${this.esc(String(Math.max(8, Math.min(160, Number(p.font_size) || 48))))}" min="8" max="160" step="1" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help">Maximum: 160 px.</small></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="hide_on_layout" ${p.hide_on_layout ? 'checked' : ''}> Hide on live layout</label><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">The countdown remains visible in the editor.</small></div>
         <div class="prop-group"><label>When countdown reaches zero</label><select data-prop="expiry_action" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="none" ${(p.expiry_action || 'none') === 'none' ? 'selected' : ''}>Do nothing</option><option value="submit_page" ${p.expiry_action === 'submit_page' ? 'selected' : ''}>Submit data</option><option value="page_switch" ${p.expiry_action === 'page_switch' ? 'selected' : ''}>Change layout</option></select></div>
         <div class="prop-group"><label>Target Layout</label><select data-prop="expiry_target_layout" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${countdownTargetOpts}</select></div>
@@ -3843,7 +3907,6 @@ const Editor = {
     } else if (w.type === 'embed') {
       defaultsHtml = `
         <div class="prop-group"><label>URL</label><input data-prop="url" value="${this.esc(p.url || '')}" placeholder="https://..." class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
-        <div class="prop-group"><label>Aspect Ratio</label><input data-prop="aspectRatio" value="${this.esc(p.aspectRatio || '16:9')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
       `;
     } else if (w.type === 'calendar') {
       const calendarOverrides = Array.isArray(p.calendar_time_overrides) ? p.calendar_time_overrides : [];
@@ -3888,7 +3951,7 @@ const Editor = {
         </div>
         <div class="prop-group"><label>Corner Radius (px)</label><input type="number" data-prop="radius" value="${this.esc(String(p.radius == null ? 0 : p.radius))}" min="0" max="999" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Per-corner radius (px)</label><div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;"><label style="font-size:.8em;">Top left<input type="number" data-prop="radius_tl" value="${this.esc(String(p.radius_tl == null ? (p.radius == null ? 0 : p.radius) : p.radius_tl))}" min="0" max="999" class="text-input" style="width:100%;padding:6px;"></label><label style="font-size:.8em;">Top right<input type="number" data-prop="radius_tr" value="${this.esc(String(p.radius_tr == null ? (p.radius == null ? 0 : p.radius) : p.radius_tr))}" min="0" max="999" class="text-input" style="width:100%;padding:6px;"></label><label style="font-size:.8em;">Bottom right<input type="number" data-prop="radius_br" value="${this.esc(String(p.radius_br == null ? (p.radius == null ? 0 : p.radius) : p.radius_br))}" min="0" max="999" class="text-input" style="width:100%;padding:6px;"></label><label style="font-size:.8em;">Bottom left<input type="number" data-prop="radius_bl" value="${this.esc(String(p.radius_bl == null ? (p.radius == null ? 0 : p.radius) : p.radius_bl))}" min="0" max="999" class="text-input" style="width:100%;padding:6px;"></label></div><small class="tpl-field-help">Changing Corner Radius sets all four corners to the same value.</small></div>
-        <div class="prop-group"><label>Opacity (0-100)</label><input type="number" data-prop="opacity" value="${this.esc(String(p.opacity == null ? 100 : p.opacity))}" min="0" max="100" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Opacity (%)</label><input type="number" data-prop="opacity" value="${this.esc(String(p.opacity == null ? 100 : p.opacity))}" min="0" max="100" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Line Thickness (px, line mode only)</label><input type="number" data-prop="line_thickness" value="${this.esc(String(p.line_thickness == null ? 6 : p.line_thickness))}" min="1" max="100" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
       `;
     } else if (w.type === 'button') {
@@ -3923,7 +3986,7 @@ const Editor = {
           </select>
           <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Used when the button action is Play sound.</small>
         </div>
-        <div class="prop-group"><label>Font Size</label><input type="number" data-prop="fontSize" value="${this.esc(String(p.fontSize || 28))}" min="8" max="200" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Font size (px)</label><input type="number" data-prop="fontSize" value="${this.esc(String(p.fontSize || 28))}" min="8" max="200" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         ${this._fitTextControl(p)}
         <div class="prop-group"><label>Look</label>
           <select data-prop="appearance" data-button-appearance class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
@@ -3945,7 +4008,7 @@ const Editor = {
             </div>
             <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">${p.image_url ? this.esc(p.image_url) : 'No image yet. The library is the same one used by image widgets.'}</small>
           </div>
-          <div class="prop-group"><label>Accessible label</label><input data-prop="label" value="${this.esc(p.label || 'Button')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help" style="display:block;color:#888;">Kept as the button name even when the image is shown. Pressed and disabled states stay visible.</small></div>
+          <small class="tpl-field-help" style="display:block;color:#888;">The label above stays the button name when the image is shown.</small>
         </div>
       `;
     } else if (w.type === 'dropdown') {
@@ -3967,6 +4030,7 @@ const Editor = {
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Select items')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Options (one per line)</label><textarea data-prop-options rows="4" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(optionsVal)}</textarea></div>
+        <div class="prop-group"><label>Checked by default (one per line)</label><textarea data-prop-checked rows="3" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(Array.isArray(p.checkedValues) ? p.checkedValues.join('\n') : '')}</textarea></div>
         ${this._choiceAppearanceFields(p, 'checkbox', true)}
       `;
     } else if (w.type === 'radio') {
@@ -3986,6 +4050,7 @@ const Editor = {
         <div class="prop-group"><label><input type="checkbox" data-prop="multiline" ${p.multiline ? 'checked' : ''}> Multi-line</label></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="scan_mode" ${p.scan_mode ? 'checked' : ''}> Scan mode</label><small class="tpl-field-help" style="display:block;color:#888;">A barcode or asset-tag scanner types here. The on-screen keyboard stays hidden, the box keeps focus, and Enter looks the device up instead of submitting the form.</small></div>
         <div class="prop-group"><label>Fill from directory</label><select data-prop="fill_from" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="none" ${(p.fill_from || 'none') === 'none' ? 'selected' : ''}>None</option><option value="email" ${p.fill_from === 'email' ? 'selected' : ''}>Email</option><option value="department" ${p.fill_from === 'department' ? 'selected' : ''}>Department</option></select><small class="tpl-field-help" style="display:block;color:#888;">When someone picks a directory name, this box is filled only if you choose an attribute here.</small></div>
+        ${((this.currentLayout && this.currentLayout.widgets) || []).filter((x) => (x.type === 'checkin-lookup' || x.widget_type === 'checkin-lookup') && x.props && x.props.scan_widget_id === w.id).map((x) => `<div class="prop-group"><button type="button" class="btn btn-secondary btn-sm" data-goto-widget="${this.esc(x.id)}">Used by check-in lookup${x.props.label ? ': ' + this.esc(x.props.label) : ''}</button></div>`).join('')}
       `;
     } else if (w.type === 'directory-person') {
       const sourceKind = this._directoryKind(p);
@@ -3998,8 +4063,7 @@ const Editor = {
         <div class="prop-group"><label><input type="checkbox" data-prop="include_email" ${p.include_email ? 'checked' : ''}> Store email on this name</label><small class="tpl-field-help" style="display:block;color:#888;">Suggestions appear after 2–3 characters. Email and department are sent to the screen only when this box, or another field, asks for them.</small></div>
         <div id="dir-google-only" style="${sourceKind === 'google' ? '' : 'display:none'}">
         <div class="prop-group"><label>Suggestions from</label><select data-prop="sources" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="directory" ${(p.sources || 'directory') === 'directory' ? 'selected' : ''}>Google directory</option><option value="open" ${p.sources === 'open' ? 'selected' : ''}>Today's open entries</option><option value="both" ${p.sources === 'both' ? 'selected' : ''}>Directory and open entries</option></select></div>
-        <div class="prop-group"><label>Sign-in table id</label><input data-prop="open_table_id" value="${this.esc(p.open_table_id || '')}" placeholder="Blank uses this form's table" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help" style="display:block;color:#888;">Open entries are people who submitted that form today and have not been signed out.</small></div>
-        <div class="prop-group"><label>Name field key on that form</label><input data-prop="open_name_key" value="${this.esc(p.open_name_key || '')}" placeholder="full_name" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        ${this._directoryOpenEntryHtml(p)}
         <div class="prop-group"><label><input type="checkbox" data-prop="close_open" ${p.close_open !== false ? 'checked' : ''}> Close the open entry when this form is submitted</label></div>
         <div class="prop-group"><label>Department filter</label><input data-prop="department" value="${this.esc(p.department || '')}" placeholder="Optional" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Org unit filter</label><input data-prop="org_unit" value="${this.esc(p.org_unit || '')}" placeholder="/Engineering" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
@@ -4019,7 +4083,7 @@ const Editor = {
             <option value="full_keyboard" ${p.mode === 'full_keyboard' ? 'selected' : ''}>Letters and symbols</option>
           </select>
         </div>
-        <p class="tpl-field-help" style="color:#888;margin:.25rem 0 0;">Slide, colors, and the Keyboard open preview are under Canvas → On-screen keyboard.</p>
+        <p class="tpl-field-help" style="color:#888;margin:.25rem 0 0;">Slide, colors, and the Keyboard open preview are in Behavior on this widget, and also under the Layout tab.</p>
       `;
     }
     // Preset metadata is normalized to lowercase when it is fetched. Layouts
@@ -4046,19 +4110,7 @@ const Editor = {
     const openHide = this._keyboardEditingOpen()
       ? `<div class="prop-group"><label style="display:flex;align-items:center;gap:.5rem;cursor:pointer;"><input type="checkbox" data-open-hidden ${geom.hidden ? 'checked' : ''}> <span>Hide while the keyboard is open</span></label><small class="tpl-field-help" style="display:block;color:#888;">This applies only to the keyboard-open arrangement. The closed layout is unchanged.</small></div>`
       : '';
-    E.props.insertAdjacentHTML('beforeend', `
-      <div class="tpl-widget-actions" style="display:flex;gap:.5rem;margin:0 0 .75rem 0;">
-        <button type="button" id="btn-duplicate-widget" class="btn btn-secondary" style="flex:1;">\u2398 Duplicate</button>
-        <button type="button" id="btn-delete-widget" class="btn btn-danger" style="flex:1;">\u2398 Delete</button>
-      </div>
-      <div style="font-size:.75rem;color:var(--text-dim);margin:0 0 .5rem 0;">Selected: <strong style="color:var(--text);">${this.esc(wTypeLabel)}</strong></div>
-      ${presetHtml}${defaultsHtml ? `<details class="tpl-prop-section" open>
-        <summary><span>Defaults</span><small>${this.esc(wTypeLabel)} default values</small></summary>
-        <div class="tpl-prop-section-body">${defaultsHtml}</div>
-      </details>` : ''}
-      <details class="tpl-prop-section">
-        <summary><span>Position</span><small>x:${geom.x.toFixed(1)} y:${geom.y.toFixed(1)} w:${geom.w.toFixed(1)} h:${geom.h.toFixed(1)} z:${w.z}${this._keyboardEditingOpen() ? ' · keyboard open' : ''}</small></summary>
-        <div class="tpl-prop-section-body">
+    const positionHtml = `
           <div class="prop-row" style="display:flex;gap:8px;">
             <div class="prop-group" style="flex:1;"><label>X %</label><input type="number" data-field="x" value="${geom.x.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
             <div class="prop-group" style="flex:1;"><label>Y %</label><input type="number" data-field="y" value="${geom.y.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
@@ -4067,12 +4119,34 @@ const Editor = {
             <div class="prop-group" style="flex:1;"><label>W %</label><input type="number" data-field="w" value="${geom.w.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
             <div class="prop-group" style="flex:1;"><label>H %</label><input type="number" data-field="h" value="${geom.h.toFixed(1)}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
           </div>
-          <div class="prop-group"><label>Z Index</label><input type="number" min="0" step="1" data-field="z" value="${Math.max(0, Number(w.z ?? 0))}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+          <div class="prop-group"><label>Z index</label><input type="number" min="0" step="1" data-field="z" value="${Math.max(0, Number(w.z ?? 0))}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
           <div class="prop-group"><label>Rotation (degrees)</label><input type="number" min="-180" max="180" step="1" data-prop="rotation" value="${rotation}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help">Rotate this widget around its center. Range: −180° to 180°.</small></div>
-          ${openHide}
-        </div>
-      </details>
+          ${openHide}`;
+    const schema = window.InspectorSchema;
+    const extras = schema ? schema.extras(w) : {};
+    const addonHtml = schema && String(w.type || '').startsWith('addon:') ? schema.addonFields(this, w) : '';
+    const sections = schema ? schema.shell({
+      content: defaultsHtml + (extras.content || '') + addonHtml,
+      data: '<div id="ix-data-slot"></div>' + (extras.data || ''),
+      behavior: extras.behavior || '',
+      appearance: extras.appearance || '',
+      text: extras.text || '',
+      border: extras.border || '',
+      position: positionHtml,
+      advanced: presetHtml + `<div class="prop-group"><label>Widget id</label><input class="text-input" value="${this.esc(w.id || '')}" readonly style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>`,
+    }) : `${defaultsHtml}<div id="ix-data-slot"></div>${positionHtml}`;
+    E.props.insertAdjacentHTML('beforeend', `
+      <div class="tpl-widget-actions" style="display:flex;gap:.5rem;margin:0 0 .75rem 0;">
+        <button type="button" id="btn-duplicate-widget" class="btn btn-secondary" style="flex:1;">\u2398 Duplicate</button>
+        <button type="button" id="btn-delete-widget" class="btn btn-danger" style="flex:1;">\u2398 Delete</button>
+      </div>
+      <div style="font-size:.75rem;color:var(--text-dim);margin:0 0 .5rem 0;">Selected: <strong style="color:var(--text);">${this.esc(wTypeLabel)}</strong></div>
+      ${sections}
     `);
+    if (schema) {
+      schema.organize(E.props, w);
+      schema.decorate(E.props, this, w);
+    }
     // Wire the widget-actions toolbar (Duplicate / Delete).
     const btnDup = E.props.querySelector('#btn-duplicate-widget');
     if (btnDup) btnDup.onclick = () => this.duplicateSelectedWidget();
@@ -4375,6 +4449,29 @@ const Editor = {
         this.selectedWidget = live;
         this.saveCurrent();
         this.renderCanvas();
+        if ({ action: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1 }[k]) this.renderProps();
+      };
+    });
+    E.props.querySelectorAll('[data-reset-prop]').forEach(btn => {
+      btn.onclick = () => {
+        const live = (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
+        delete live.props[btn.dataset.resetProp];
+        this.selectedWidget = live;
+        this.saveCurrent();
+        this.renderCanvas();
+        this.renderProps();
+      };
+    });
+    E.props.querySelectorAll('[data-goto-widget]').forEach((btn) => {
+      btn.onclick = () => {
+        const target = (this.currentLayout?.widgets || []).find((x) => x.id === btn.dataset.gotoWidget);
+        if (!target) return;
+        this.selectedWidget = target;
+        this.selectedWidgetId = target.id;
+        this.selectedWidgetIds = [target.id];
+        this.paneMode = 'widget';
+        this.renderProps();
+        this.renderCanvas();
       };
     });
     if (w.type === 'directory-person') this._wireDirectorySource(w);
@@ -4609,6 +4706,15 @@ const Editor = {
       t.oninput = () => {
         const live = (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
         live.props.options = String(t.value || '').split('\n').map(s => s.trim()).filter(Boolean);
+        this.selectedWidget = live;
+        this.saveCurrent();
+        this.renderCanvas();
+      };
+    });
+    E.props.querySelectorAll('[data-prop-checked]').forEach(t => {
+      t.oninput = () => {
+        const live = (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
+        live.props.checkedValues = String(t.value || '').split('\n').map(s => s.trim()).filter(Boolean);
         this.selectedWidget = live;
         this.saveCurrent();
         this.renderCanvas();
@@ -5289,6 +5395,32 @@ const Editor = {
     this.renderProps();
   },
 
+  _sharedSelectionFields(ids) {
+    const widgets = (this.currentLayout?.widgets || []).filter((w) => ids.includes(w.id));
+    if (widgets.length < 2) return '';
+    const types = widgets.map((w) => w.type || w.widget_type);
+    const fontTypes = { text: 1, clock: 1, date: 1, countdown: 1, button: 1, dropdown: 1, checkbox: 1, 'checkbox-list': 1, radio: 1, textbox: 1, 'directory-person': 1, keyboard: 1, weather: 1, calendar: 1, news: 1 };
+    const colorKey = { text: 'color', clock: 'color', date: 'color', countdown: 'color', button: 'text_color', calendar: 'color' };
+    const specs = [
+      { id: 'w', label: 'Width %', geom: true },
+      { id: 'h', label: 'Height %', geom: true },
+      { id: 'z', label: 'Z index', geom: true },
+    ];
+    if (types.every((t) => t === 'rectangle')) specs.push({ id: 'opacity', label: 'Opacity (%)' });
+    if (types.every((t) => fontTypes[t])) specs.push({ id: 'font_family', label: 'Font family' });
+    if (types.every((t) => colorKey[t] && colorKey[t] === colorKey[types[0]])) specs.push({ id: colorKey[types[0]], label: 'Text color', color: true });
+    const read = (w, spec) => spec.geom ? w[spec.id] : (w.props || {})[spec.id];
+    return specs.map((spec) => {
+      const values = widgets.map((w) => read(w, spec));
+      const mixed = values.some((v) => String(v ?? '') !== String(values[0] ?? ''));
+      const shown = mixed ? '' : (values[0] == null ? '' : values[0]);
+      const input = spec.color
+        ? `<input type="color" data-multi-prop="${spec.id}" value="${this.esc(/^#[0-9a-fA-F]{6}$/.test(String(shown)) ? shown : '#ffffff')}" style="width:60px;height:32px;border:0;background:transparent;">`
+        : `<input class="text-input" data-multi-prop="${spec.id}" ${spec.id === 'font_family' ? '' : 'type="number"'} value="${this.esc(shown)}" placeholder="${mixed ? 'Mixed' : ''}" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">`;
+      return `<div class="prop-group"><label>${spec.label}</label>${input}${mixed ? '<small class="tpl-field-help" style="display:block;color:#888;">Mixed</small>' : ''}</div>`;
+    }).join('');
+  },
+
   renderMultiSelectionProps(ids) {
     const E = this.el;
     const btn = (action, label, title) => `<button type="button" class="btn btn-secondary btn-sm" data-multi-action="${action}" title="${title}" style="padding:.3rem .45rem;min-width:2.1rem;">${label}</button>`;
@@ -5304,6 +5436,7 @@ const Editor = {
           ${btn('distribute:h', '⋯ Horizontally', 'Equal horizontal gaps (3+ widgets)')}${btn('distribute:v', '⋮ Vertically', 'Equal vertical gaps (3+ widgets)')}
         </div></div>
         <div style="display:flex;gap:.3rem;">${btn('delete', '🗑 Delete selected', 'Delete the selected widgets (Ctrl+Z to undo)')}</div>
+        ${this._sharedSelectionFields(ids)}
       </div>`);
     E.props.querySelectorAll('[data-multi-action]').forEach(button => {
       const [action, arg] = button.dataset.multiAction.split(':');
@@ -5312,6 +5445,21 @@ const Editor = {
         if (action === 'align') this.alignSelection(arg);
         else if (action === 'distribute') this.distributeSelection(arg);
         else if (action === 'delete') this.deleteSelectedWidget();
+      };
+    });
+    const widgets = (this.currentLayout?.widgets || []).filter((w) => ids.includes(w.id));
+    E.props.querySelectorAll('[data-multi-prop]').forEach((input) => {
+      input.onchange = () => {
+        const key = input.dataset.multiProp;
+        const geom = key === 'w' || key === 'h' || key === 'z';
+        const value = input.type === 'number' || geom ? Number(input.value) : input.value;
+        if ((input.type === 'number' || geom) && !Number.isFinite(value)) return;
+        widgets.forEach((w) => {
+          if (geom) w[key] = value;
+          else { w.props = w.props || {}; w.props[key] = value; }
+        });
+        this.saveCurrent();
+        this.renderCanvas();
       };
     });
   },

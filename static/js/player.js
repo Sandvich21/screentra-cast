@@ -135,6 +135,52 @@ async function readPlayerJsonBounded(response, maximumBytes = MAX_PLAYER_RESPONS
   return JSON.parse(await readPlayerTextBounded(response, maximumBytes));
 }
 
+function ripleyEmbedFrame(src, ratio, allow) {
+  var safe = ripleyTplEsc(ripleySafeUrl(src));
+  var plain = '<iframe src="' + safe + '" style="width:100%;height:100%;border:none;"' + (allow || '') + '></iframe>';
+  var raw = String(ratio || '').trim();
+  var match = raw.match(/^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/);
+  if (!match || !Number(match[2])) return plain;
+  return '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><iframe src="' + safe + '" style="width:100%;max-height:100%;height:auto;aspect-ratio:' + match[1] + ' / ' + match[2] + ';border:none;"' + (allow || '') + '></iframe></div>';
+}
+function ripleySecretToggle() {
+  return '<button type="button" data-secret-toggle aria-label="Show typed text" style="justify-self:end;border:0;background:transparent;color:#94a3b8;font:600 12px system-ui,sans-serif;cursor:pointer;">Show</button>';
+}
+function ripleyBindSecretToggles(root) {
+  if (!root || !root.querySelectorAll) return;
+  root.querySelectorAll('[data-secret-toggle]').forEach(function (btn) {
+    if (btn.getAttribute('data-secret-bound')) return;
+    btn.setAttribute('data-secret-bound', '1');
+    btn.addEventListener('click', function (event) {
+      event.preventDefault();
+      var scope = btn.parentElement;
+      var input = scope && scope.querySelector('[data-secret]');
+      if (!input) return;
+      var shown = input.getAttribute('data-revealed') === '1';
+      if (input.tagName === 'TEXTAREA') input.style.webkitTextSecurity = shown ? 'disc' : 'none';
+      else input.type = shown ? 'password' : 'text';
+      if (shown) input.removeAttribute('data-revealed');
+      else input.setAttribute('data-revealed', '1');
+      btn.textContent = shown ? 'Show' : 'Hide';
+      btn.setAttribute('aria-label', shown ? 'Show typed text' : 'Hide typed text');
+    });
+  });
+}
+function ripleyPaintLayoutBackground(node, layout) {
+  if (!node || !layout || !node.style) return;
+  var color = String(layout.background_color || '');
+  var image = String(layout.background_image || '');
+  node.style.backgroundColor = /^#[0-9a-fA-F]{3,8}$/.test(color) ? color : '';
+  if (image && /^(\/|https?:)/.test(image)) {
+    node.style.backgroundImage = 'url("' + image.replace(/"/g, '') + '")';
+    node.style.backgroundSize = 'cover';
+    node.style.backgroundPosition = 'center';
+  } else {
+    node.style.backgroundImage = '';
+    node.style.backgroundSize = '';
+    node.style.backgroundPosition = '';
+  }
+}
 function ripleyTextShadowStyle(p) {
   if (!p || !p.text_shadow_enabled) return '';
   return 'text-shadow:' + (Number(p.text_shadow_x == null ? 2 : p.text_shadow_x)||0) + 'px ' + (Number(p.text_shadow_y == null ? 2 : p.text_shadow_y)||0) + 'px ' + (Number(p.text_shadow_blur == null ? 4 : p.text_shadow_blur)||0) + 'px ' + ripleyCssColor(p.text_shadow_color, '#000000') + ';';
@@ -1078,7 +1124,7 @@ function buildWidgetHTML(w) {
   } else if (interactive) {
     if (w.widget_type === 'textbox' || w.widget_type === 'directory-person') {
       var directory = w.widget_type === 'directory-person';
-      html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : ripleyTplEsc(p.value||'')) + '" placeholder="' + ripleyTplEsc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
+      html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '"' + (p.masked ? ' data-secret="1"' : '') + ' style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;' + (p.masked ? '-webkit-text-security:disc;' : '') + '">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" data-secret="1" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : ripleyTplEsc(p.value||'')) + '" placeholder="' + ripleyTplEsc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + ((!directory && p.masked) ? ripleySecretToggle() : '') + '</label>';
     } else if (w.widget_type === 'dropdown') {
       html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || 'Choose') + '</span><select data-interactive-value="selected" style="font:inherit;padding:.5em;border-radius:.5em;">' + [''].concat(p.options||[]).map(function(o){return '<option value="'+ripleyTplEsc(o)+'" '+(o===(p.selected||'')?'selected':'')+'>'+ripleyTplEsc(o||'— Select —')+'</option>';}).join('') + '</select></label>';
     } else if (w.widget_type === 'checkbox') {
@@ -1274,9 +1320,9 @@ function buildWidgetHTML(w) {
       } else {
         embedUrl = '';
       }
-      html += '<iframe src="' + ripleyTplEsc(ripleySafeUrl(embedUrl)) + '" style="width:100%;height:100%;border:none;" allow="fullscreen"></iframe>';
+      html += ripleyEmbedFrame(embedUrl, p.aspect_ratio || p.aspectRatio, ' allow="fullscreen"');
     } else {
-      html += '<iframe src="' + ripleyTplEsc(ripleySafeUrl(p.url)) + '" style="width:100%;height:100%;border:none;"></iframe>';
+      html += ripleyEmbedFrame(p.url, p.aspect_ratio || p.aspectRatio, '');
     }
   } else if (ripleyWidgetRegistry.has(w.widget_type)) {
     // Generic widget slot (add-on revamp Phase 0.4): add-on provided widget
@@ -2956,6 +3002,8 @@ async function init() {
 
   async function wireInteractiveRuntime(root, currentLayout, clientId) {
     if (!currentLayout || !(currentLayout.interactive || currentLayout.data_capture)) return;
+    ripleyBindSecretToggles(root);
+    if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.bindSecretToggles) RipleyInteractive.bindSecretToggles(root);
     if (root.__ixScaleObserver) { root.__ixScaleObserver.disconnect(); root.__ixScaleObserver = null; }
     if (typeof RipleyInteractive !== 'undefined') {
       // Classic markup does not read --u. Styled choice controls do, so the
@@ -3095,6 +3143,7 @@ async function init() {
       var html = '';
       for (var j = 0; j < ws.length; j++) { html += buildWidgetHTML(Object.assign({}, ws[j], {_layout_id: ly.id, _interactiveLayout: ly})); }
       layer.innerHTML = html;
+      ripleyPaintLayoutBackground(layer.parentElement || layer, ly);
       ripleyFitTrafficTemplateText(layer);
       injectInstalledFontsIntoIframes(layer);
       initMusicWidgets(ws);

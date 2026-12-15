@@ -197,6 +197,29 @@
       rows.map(function (row) { return '<div class="interactive-key-row" style="display:flex;gap:.35rem;flex:1;">' + row.map(function (k) { return '<button type="button" data-interactive-key="' + esc(k) + '" style="flex:' + flexFor(k) + ';min-width:0;border:0;border-radius:10px;background:' + ((k === 'shift' || k === 'symbols') ? modifierBg : keyBg) + ';color:' + keyFg + ';' + keyFont + 'touch-action:manipulation;">' + esc(labelFor(k)) + '</button>'; }).join('') + '</div>'; }).join('') +
       '</div>';
   }
+  function secretToggle() {
+    return '<button type="button" data-secret-toggle aria-label="Show typed text" style="justify-self:end;border:0;background:transparent;color:#94a3b8;font:600 12px system-ui,sans-serif;cursor:pointer;">Show</button>';
+  }
+  function bindSecretToggles(root) {
+    if (!root || !root.querySelectorAll) return;
+    root.querySelectorAll('[data-secret-toggle]').forEach(function (btn) {
+      if (btn.getAttribute('data-secret-bound')) return;
+      btn.setAttribute('data-secret-bound', '1');
+      btn.addEventListener('click', function (event) {
+        event.preventDefault();
+        var scope = btn.parentElement;
+        var input = scope && scope.querySelector('[data-secret]');
+        if (!input) return;
+        var shown = input.getAttribute('data-revealed') === '1';
+        if (input.tagName === 'TEXTAREA') input.style.webkitTextSecurity = shown ? 'disc' : 'none';
+        else input.type = shown ? 'password' : 'text';
+        if (shown) input.removeAttribute('data-revealed');
+        else input.setAttribute('data-revealed', '1');
+        btn.textContent = shown ? 'Show' : 'Hide';
+        btn.setAttribute('aria-label', shown ? 'Show typed text' : 'Hide typed text');
+      });
+    });
+  }
   function legacyControlHTML(w, layout) {
     var p = w.props || {};
     var type = String(w.widget_type || w.type || '');
@@ -204,7 +227,7 @@
     var font18 = fontCss(18, portraitOf(layout));
     if (type === 'textbox' || type === 'directory-person') {
       var directory = type === 'directory-person';
-      return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">' + esc(p.value || '') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + '</label>';
+      return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '"' + (p.masked ? ' data-secret="1"' : '') + ' style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;' + (p.masked ? '-webkit-text-security:disc;' : '') + '">' + esc(p.value || '') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" data-secret="1" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + ((!directory && p.masked) ? secretToggle() : '') + '</label>';
     }
     if (type === 'dropdown') {
       return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || 'Choose') + '</span><select data-interactive-value="selected" style="font:inherit;padding:.5em;border-radius:.5em;">' + [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('') + '</select></label>';
@@ -272,9 +295,9 @@
     var scrim = scrimClass(theme);
     if (type === 'textbox' || type === 'directory-person') {
       var directory = type === 'directory-person';
-      var input = '<input class="ix-input" data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '">';
-      if (!directory && p.multiline) input = '<textarea class="ix-input" data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '">' + esc(p.value || '') + '</textarea>';
-      return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + input + '</label>';
+      var input = '<input class="ix-input" data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" data-secret="1" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '">';
+      if (!directory && p.multiline) input = '<textarea class="ix-input" data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '"' + (p.masked ? ' data-secret="1" style="-webkit-text-security:disc;"' : '') + '>' + esc(p.value || '') + '</textarea>';
+      return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + input + ((!directory && p.masked) ? secretToggle() : '') + '</label>';
     }
     if (type === 'dropdown') {
       return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + esc(p.label || 'Choose') + '</span><select class="ix-select" data-interactive-value="selected">' + [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('') + '</select></label>';
@@ -364,6 +387,7 @@
       var classicBox = frame && Number(frame.width) && Number(frame.height) ? frame : classicScreen;
       if (rootEl.style && rootEl.style.setProperty) rootEl.style.setProperty('--u', displayUnit(layout, classicScreen, classicBox) + 'px');
       fitAll(rootEl);
+      bindSecretToggles(rootEl);
       return;
     }
     if (rootEl.dataset) rootEl.dataset.ixModern = '1';
@@ -376,6 +400,7 @@
       if (cut > 0 && rootEl.style && rootEl.style.setProperty) rootEl.style.setProperty(part.slice(0, cut).trim(), part.slice(cut + 1).trim());
     });
     fitAll(rootEl);
+    bindSecretToggles(rootEl);
   }
   function fitAll(rootEl) {
     if (!rootEl || !rootEl.querySelectorAll) return;
@@ -437,6 +462,7 @@
     fitAll: fitAll,
     suggestionClass: suggestionClass,
     bindChoiceImages: bindChoiceImages,
+    bindSecretToggles: bindSecretToggles,
     choiceStyled: function (w) {
       var type = String((w && (w.widget_type || w.type)) || '');
       if (type !== 'checkbox' && type !== 'checkbox-list' && type !== 'radio') return false;

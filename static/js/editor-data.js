@@ -470,11 +470,14 @@
     origWidget.apply(this, arguments);
     const layout = this.currentLayout;
     if (!layout || !w || !FORM_TYPES[w.type || w.widget_type] || !this.el.props) return;
-    this.el.props.insertAdjacentHTML('beforeend', `
-      <details class="tpl-prop-section" open id="ix-field-section">
-        <summary><span>Saves to field</span><small id="ix-field-summary"></small></summary>
-        <div class="tpl-prop-section-body" id="ix-field-body"><p class="props-empty">Loading…</p></div>
-      </details>`);
+    const fieldHtml = `
+      <div class="prop-group" id="ix-field-section">
+        <label>Saves to field <small id="ix-field-summary"></small></label>
+        <div id="ix-field-body"><p class="props-empty">Loading…</p></div>
+      </div>`;
+    const slot = this.el.props.querySelector('#ix-data-slot');
+    if (slot) slot.insertAdjacentHTML('beforeend', fieldHtml);
+    else this.el.props.insertAdjacentHTML('beforeend', fieldHtml);
     this.ixRenderFieldBinding(layout, w);
   };
 
@@ -521,7 +524,7 @@
       if (!document.body.contains(body) || !this.selectedWidget || (this.selectedWidget !== w && this.selectedWidget.id !== w.id)) return;
       if (!chosen) {
         body.__chosenTable = null;
-        parts.push('<small class="tpl-field-help" style="color:#888;display:block;">Data collection: choose a table under “Send data to” (above) to save this widget into a field.</small>');
+        parts.push('<small class="tpl-field-help" style="color:#888;display:block;">Data collection: choose a table under Send data to on the Data tab to save this widget into a field.</small>');
       }
       else {
         const fields = chosen.fields;
@@ -548,7 +551,7 @@
       }
     }
     if (dests.includes('esign')) {
-      if (!info.esign_form) parts.push('<small class="tpl-field-help" style="color:#888;display:block;">E-signature form: pick the form under “Send data to” (above) to map this widget.</small>');
+      if (!info.esign_form) parts.push('<small class="tpl-field-help" style="color:#888;display:block;">E-signature form: pick the form on the Data tab to map this widget.</small>');
       else {
         const fields = (info.esign && info.esign.fields) || [];
         const cur = mapOf(w, 'esign'), usedHere = used('esign'), f = fields.find((x) => x.id === cur);
@@ -566,9 +569,18 @@
       const g = (info.binding && info.binding.google) || {};
       const col = (g.columns || []).find((c) => c.widget_id === w.id);
       labels.push(col ? col.header : '');
-      parts.push(`<div class="prop-group"><label>Google apps</label><div style="font-size:.82rem;">${col ? `Goes to column “${esc(col.header)}”` : 'Not sent to the sheet'}</div><small class="tpl-field-help" style="display:block;color:#888;">Choose the columns under “Send data to” (above).</small></div>`);
+      parts.push(`<div class="prop-group"><label>Google apps</label><div style="font-size:.82rem;">${col ? `Goes to column “${esc(col.header)}”` : 'Not sent to the sheet'}</div><small class="tpl-field-help" style="display:block;color:#888;">Choose the columns on the Data tab.</small></div>`);
     }
     if (summary) summary.textContent = labels.filter(Boolean).join(' · ') || 'not saved';
+    const top = document.getElementById('ix-widget-summary');
+    if (top) {
+      const saved = labels.filter(Boolean);
+      const tableName = body.__chosenTable && body.__chosenTable.name;
+      const text = saved.length ? ('Saves to: ' + (tableName ? tableName + ' > ' : '') + saved.join(', ')) : 'Not saved';
+      top.innerHTML = `<button type="button" data-open-data-tab style="width:100%;text-align:left;margin:0 0 .6rem;padding:.35rem .5rem;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;color:var(--text,#e6edf3);cursor:pointer;">${esc(text)}</button>`;
+      const open = top.querySelector('[data-open-data-tab]');
+      if (open) open.onclick = () => { this.paneMode = 'data'; this.renderProps(); };
+    }
     body.innerHTML = parts.join('') || '<small class="tpl-field-help" style="color:#888;">Choose where this layout sends its data under “Send data to”.</small>';
     body.querySelectorAll('[data-map]').forEach((sel) => sel.onchange = (e) => {
       setMap(w, sel.dataset.map, e.target.value, dests);
