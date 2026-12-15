@@ -2600,6 +2600,7 @@ const Editor = {
       const hidden = appearance === 'image' && style ? ' style="position:absolute;width:1px;height:1px;overflow:hidden;"' : '';
       return `<button type="button" class="${cls}" aria-label="${this.esc(buttonLabel)}" style="${style}">${hidden ? `<span${hidden}>${this.esc(buttonLabel)}</span>` : this.esc(buttonLabel)}</button>`;
     }
+    if (w.type === 'dropdown' && p.options_from === 'table') return `<label>${this.esc(p.label || 'Drop-down')}<select><option>Loads from the table on the kiosk</option></select></label>`;
     if (w.type === 'dropdown') return `<label>${this.esc(p.label || 'Drop-down')}<select>${(p.options || []).map(o => `<option>${this.esc(o)}</option>`).join('')}</select></label>`;
     if (w.type === 'checkbox') return `<label class="interactive-check"><input type="checkbox" ${p.checked ? 'checked' : ''}> ${this.esc(p.label || 'Checkbox')}</label>`;
     if (w.type === 'checkbox-list') return `<fieldset><legend>${this.esc(p.label || 'Checkbox List')}</legend>${(p.options || []).map(o => `<label class="interactive-check"><input type="checkbox"> ${this.esc(o)}</label>`).join('')}</fieldset>`;
@@ -2879,6 +2880,33 @@ const Editor = {
 
   _addonRegistration(type) {
     return this._addonWidgetForType(type);
+  },
+
+  _dropdownTableOptionsHtml(p) {
+    this._ensureDirectoryContext();
+    const ctx = this._dirCtx || { loading: true, tables: [], fields: {} };
+    const style = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    const tableId = p.options_table_id || '';
+    if (ctx.loading) {
+      return `<div class="prop-group"><label>Table</label><select data-prop="options_table_id" class="select" style="${style}"><option value="${this.esc(tableId)}">Loading tables…</option></select></div>`;
+    }
+    const tables = (ctx.tables || []).filter((t) => !t.archived_at);
+    let tableOpts = '<option value="">Choose a table</option>' + tables.map((t) => `<option value="${this.esc(t.id)}" ${t.id === tableId ? 'selected' : ''}>${this.esc(t.name)}</option>`).join('');
+    if (tableId && !tables.some((t) => t.id === tableId)) tableOpts += `<option value="${this.esc(tableId)}" selected>${this.esc(tableId)}</option>`;
+    const detail = tableId && ctx.fields ? ctx.fields[tableId] : null;
+    const cols = ((detail && detail.fields) || []).filter((f) => f.hidden_in_version == null);
+    const colOpts = (selected, blank) => [blank].concat(cols.map((f) => `<option value="${this.esc(f.key)}" ${selected === f.key ? 'selected' : ''}>${this.esc(f.label || f.key)}</option>`)).join('') + ((selected && !cols.some((f) => f.key === selected)) ? `<option value="${this.esc(selected)}" selected>${this.esc(selected)}</option>` : '');
+    const hide = !!p.options_hide_filled;
+    const sort = p.options_sort || 'natural';
+    return `
+      <div class="prop-group"><label>Table</label><select data-prop="options_table_id" class="select" style="${style}">${tableOpts}</select></div>
+      <div class="prop-group"><label>Value column</label><select data-prop="options_value_key" class="select" style="${style}">${colOpts(p.options_value_key || '', '<option value="">Choose a column</option>')}</select>${tableId && !detail ? '<small class="tpl-field-help" style="display:block;color:#888;">Loading columns…</small>' : ''}</div>
+      <div class="prop-group"><label>Label column</label><select data-prop="options_label_key" class="select" style="${style}">${colOpts(p.options_label_key || '', '<option value="">Same as the value</option>')}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional. The kiosk can show a name while saving the value column.</small></div>
+      <div class="prop-group"><label>Sort</label><select data-prop="options_sort" class="select" style="${style}"><option value="natural" ${sort === 'natural' ? 'selected' : ''}>Natural (Laptop 2 before Laptop 10)</option><option value="value" ${sort === 'value' ? 'selected' : ''}>Value</option><option value="label" ${sort === 'label' ? 'selected' : ''}>Label</option></select></div>
+      <div class="prop-group"><label><input type="checkbox" data-prop="options_dedupe" ${p.options_dedupe === false ? '' : 'checked'}> Hide duplicate values</label></div>
+      <div class="prop-group"><label><input type="checkbox" data-prop="options_hide_filled" ${hide ? 'checked' : ''}> Hide rows that already have a value</label><small class="tpl-field-help" style="display:block;color:#888;">Unchecked shows every row. The list refreshes after each submit.</small></div>
+      <div class="prop-group" ${hide ? '' : 'hidden'}><label>Field to check</label><select data-prop="options_filled_key" class="select" style="${style}">${colOpts(p.options_filled_key || '', '<option value="">Choose a column</option>')}</select><small class="tpl-field-help" style="display:block;color:#888;">Rows where this field is filled are left off the kiosk list. A checkout that writes Checked-OUT Name hides that device until check-in clears it.</small></div>
+    `;
   },
 
   _directoryOpenEntryHtml(p) {
@@ -3205,7 +3233,7 @@ const Editor = {
         save(false);
       };
     });
-    const needed = [(live().props || {}).lookup_table_id, (live().props || {}).open_table_id].filter(Boolean);
+    const needed = [(live().props || {}).lookup_table_id, (live().props || {}).open_table_id, (live().props || {}).options_table_id].filter(Boolean);
     needed.forEach((id) => {
       if (!this._dirCtx || this._dirCtx.loading || this._dirCtx.fields[id] || this._dirCtx.loadingField === id) return;
       this._dirCtx.loadingField = id;
@@ -4013,11 +4041,16 @@ const Editor = {
       `;
     } else if (w.type === 'dropdown') {
       const optionsVal = Array.isArray(p.options) ? p.options.join('\n') : (p.options || '');
+      const fromTable = p.options_from === 'table';
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Drop-down')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Options from</label><select data-prop="options_from" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="typed" ${fromTable ? '' : 'selected'}>Typed list</option><option value="table" ${fromTable ? 'selected' : ''}>Data table column</option></select></div>
+        <div id="dd-typed-only" ${fromTable ? 'hidden' : ''}>
         <div class="prop-group"><label>Options (one per line)</label><textarea data-prop-options rows="4" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(optionsVal)}</textarea>
           <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">One option per line. The first option is blank so the user always picks intentionally.</small>
         </div>
+        </div>
+        <div id="dd-table-only" ${fromTable ? '' : 'hidden'}>${this._dropdownTableOptionsHtml(p)}</div>
       `;
     } else if (w.type === 'checkbox') {
       defaultsHtml = `
@@ -4449,7 +4482,7 @@ const Editor = {
         this.selectedWidget = live;
         this.saveCurrent();
         this.renderCanvas();
-        if ({ action: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1 }[k]) this.renderProps();
+        if ({ action: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1, options_from: 1, options_table_id: 1, options_hide_filled: 1 }[k]) this.renderProps();
       };
     });
     E.props.querySelectorAll('[data-reset-prop]').forEach(btn => {
@@ -4475,6 +4508,19 @@ const Editor = {
       };
     });
     if (w.type === 'directory-person') this._wireDirectorySource(w);
+    if (w.type === 'dropdown' && w.props && w.props.options_from === 'table' && w.props.options_table_id) {
+      const id = w.props.options_table_id;
+      this._ensureDirectoryContext();
+      if (this._dirCtx && !this._dirCtx.loading && !this._dirCtx.fields[id] && this._dirCtx.loadingField !== id) {
+        this._dirCtx.loadingField = id;
+        fetch('/api/data/tables/' + encodeURIComponent(id)).then((r) => r.ok ? r.json() : null).then((detail) => {
+          if (!this._dirCtx) return;
+          this._dirCtx.loadingField = null;
+          this._dirCtx.fields[id] = detail || { fields: [] };
+          if (this.selectedWidget && this.selectedWidget.id === w.id) this.renderProps();
+        }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
+      }
+    }
     if (w.type === 'checkin-lookup') this._wireCheckinLookup(w);
     if (w.type === 'image') {
       const liveImage = () => (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;

@@ -230,7 +230,8 @@
       return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '"' + (p.masked ? ' data-secret="1"' : '') + ' style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;' + (p.masked ? '-webkit-text-security:disc;' : '') + '">' + esc(p.value || '') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" data-secret="1" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + ((!directory && p.masked) ? secretToggle() : '') + '</label>';
     }
     if (type === 'dropdown') {
-      return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || 'Choose') + '</span><select data-interactive-value="selected" style="font:inherit;padding:.5em;border-radius:.5em;">' + [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('') + '</select></label>';
+      var tableOptions = p.options_from === 'table';
+      return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || 'Choose') + '</span><select data-interactive-value="selected"' + (tableOptions ? ' data-options-from="table" data-options-widget="' + esc(w.id || '') + '"' : '') + ' style="font:inherit;padding:.5em;border-radius:.5em;">' + (tableOptions ? '<option value="">Loading…</option>' : [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('')) + '</select></label>';
     }
     if (type === 'checkbox') {
       if (choiceDecor(p, 'checkbox').explicit) return modernControlHTML(w, layout || { interactive_theme: { version: 1 } });
@@ -300,7 +301,8 @@
       return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + input + ((!directory && p.masked) ? secretToggle() : '') + '</label>';
     }
     if (type === 'dropdown') {
-      return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + esc(p.label || 'Choose') + '</span><select class="ix-select" data-interactive-value="selected">' + [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('') + '</select></label>';
+      var modernTable = p.options_from === 'table';
+      return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + esc(p.label || 'Choose') + '</span><select class="ix-select" data-interactive-value="selected"' + (modernTable ? ' data-options-from="table" data-options-widget="' + esc(w.id || '') + '"' : '') + '>' + (modernTable ? '<option value="">Loading…</option>' : [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('')) + '</select></label>';
     }
     if (type === 'checkbox') {
       var checkDecor = choiceDecor(p, 'checkbox');

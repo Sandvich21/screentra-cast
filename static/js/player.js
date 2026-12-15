@@ -146,6 +146,28 @@ function ripleyEmbedFrame(src, ratio, allow) {
 function ripleySecretToggle() {
   return '<button type="button" data-secret-toggle aria-label="Show typed text" style="justify-self:end;border:0;background:transparent;color:#94a3b8;font:600 12px system-ui,sans-serif;cursor:pointer;">Show</button>';
 }
+async function ripleyRefreshDropdowns(root, layout, clientId) {
+  if (!root || !root.querySelectorAll || !layout) return;
+  var selects = root.querySelectorAll('select[data-options-from="table"]');
+  for (var i = 0; i < selects.length; i++) {
+    var select = selects[i];
+    var widget = select.getAttribute('data-options-widget') || '';
+    var current = select.value;
+    var url = '/api/data/options?client_id=' + encodeURIComponent(clientId || PLAYER_CLIENT_ID || '') + '&layout_id=' + encodeURIComponent(layout.id || '') + '&widget=' + encodeURIComponent(widget);
+    try {
+      var res = await playerFetch(url);
+      if (!res.ok) continue;
+      var data = JSON.parse(await readPlayerTextBounded(res));
+      var options = (data && data.options) || [];
+      select.innerHTML = '<option value="">— Select —</option>' + options.map(function (item) {
+        var value = String(item && item.value || '');
+        var label = String(item && item.label || value);
+        return '<option value="' + ripleyTplEsc(value) + '">' + ripleyTplEsc(label) + '</option>';
+      }).join('');
+      if (current && Array.prototype.some.call(select.options, function (opt) { return opt.value === current; })) select.value = current;
+    } catch (e) { /* the list stays on Loading or the previous options */ }
+  }
+}
 function ripleyBindSecretToggles(root) {
   if (!root || !root.querySelectorAll) return;
   root.querySelectorAll('[data-secret-toggle]').forEach(function (btn) {
@@ -1126,7 +1148,8 @@ function buildWidgetHTML(w) {
       var directory = w.widget_type === 'directory-person';
       html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + ripleyTplEsc(p.placeholder||'') + '"' + (p.masked ? ' data-secret="1"' : '') + ' style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;' + (p.masked ? '-webkit-text-security:disc;' : '') + '">' + ripleyTplEsc(p.value||'') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" data-secret="1" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : ripleyTplEsc(p.value||'')) + '" placeholder="' + ripleyTplEsc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + ((!directory && p.masked) ? ripleySecretToggle() : '') + '</label>';
     } else if (w.widget_type === 'dropdown') {
-      html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || 'Choose') + '</span><select data-interactive-value="selected" style="font:inherit;padding:.5em;border-radius:.5em;">' + [''].concat(p.options||[]).map(function(o){return '<option value="'+ripleyTplEsc(o)+'" '+(o===(p.selected||'')?'selected':'')+'>'+ripleyTplEsc(o||'— Select —')+'</option>';}).join('') + '</select></label>';
+      var tableOptions = p.options_from === 'table';
+      html += '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(16) + ';"><span>' + ripleyTplEsc(p.label || 'Choose') + '</span><select data-interactive-value="selected"' + (tableOptions ? ' data-options-from="table" data-options-widget="' + ripleyTplEsc(w.id || '') + '"' : '') + ' style="font:inherit;padding:.5em;border-radius:.5em;">' + (tableOptions ? '<option value="">Loading…</option>' : [''].concat(p.options||[]).map(function(o){return '<option value="'+ripleyTplEsc(o)+'" '+(o===(p.selected||'')?'selected':'')+'>'+ripleyTplEsc(o||'— Select —')+'</option>';}).join('')) + '</select></label>';
     } else if (w.widget_type === 'checkbox') {
       html += '<label style="color:#fff;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(18) + ';"><input data-interactive-value="checked" type="checkbox" '+(p.checked?'checked':'')+'> ' + ripleyTplEsc(p.label || 'Checkbox') + '</label>';
     } else if (w.widget_type === 'checkbox-list') {
@@ -2150,6 +2173,7 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
   // Several destinations map each widget by id. A single-table check-in still
   // needs that map so the server can match the scan and close the open checkout.
   if (capture.destinations && capture.destinations.length) body.widget_values = collected.widgets;
+  if (capture.row_update) body.widget_values = collected.widgets;
   if (root.querySelector('[data-checkin-lookup]')) body.widget_values = collected.widgets;
   // Offline (the cached renderer, or a hand-off to it) nobody else validates the record before it is spooled.
   var localErrors = interactiveValidateLocally(capture, collected.values);
@@ -2247,7 +2271,11 @@ async function runInteractiveSubmit(clientId, layout, widgets, root) {
   if (layout && layout.data_capture && layout.data_capture.table_id) {
     var result = await submitInteractiveRecord(clientId, layout, widgets, root);
     if (result.ok && result.handoff) { interactiveResetForm(root); return result; }
-    if (result.ok) { interactiveThankYou(root, layout.data_capture); interactiveResetForm(root); }
+    if (result.ok) {
+      await ripleyRefreshDropdowns(root, layout, clientId);
+      interactiveThankYou(root, layout.data_capture);
+      interactiveResetForm(root);
+    }
     else if (result.unavailable) interactiveSigningUnavailable(root, result.message, 10000);
     else interactiveBanner(root, result.message);
     return result;
@@ -3003,6 +3031,7 @@ async function init() {
   async function wireInteractiveRuntime(root, currentLayout, clientId) {
     if (!currentLayout || !(currentLayout.interactive || currentLayout.data_capture)) return;
     ripleyBindSecretToggles(root);
+    ripleyRefreshDropdowns(root, currentLayout, clientId);
     if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.bindSecretToggles) RipleyInteractive.bindSecretToggles(root);
     if (root.__ixScaleObserver) { root.__ixScaleObserver.disconnect(); root.__ixScaleObserver = null; }
     if (typeof RipleyInteractive !== 'undefined') {

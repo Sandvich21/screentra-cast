@@ -32,7 +32,7 @@
     news: ['feedUrl', 'speed', 'font_family', 'rotation'],
     rectangle: ['color', 'shape_mode', 'radius', 'radius_tl', 'radius_tr', 'radius_br', 'radius_bl', 'opacity', 'line_thickness', 'rotation'],
     button: ['label', 'action', 'targetPageId', 'targetSoundWidgetId', 'fontSize', 'fit', 'appearance', 'background', 'text_color_auto', 'text_color', 'image_url', 'font_family', 'rotation'],
-    dropdown: ['label', 'options', 'selected', 'font_family', 'rotation'],
+    dropdown: ['label', 'options', 'selected', 'font_family', 'options_from', 'options_table_id', 'options_value_key', 'options_label_key', 'options_sort', 'options_dedupe', 'options_hide_filled', 'options_filled_key', 'rotation'],
     checkbox: ['label', 'checked', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
     'checkbox-list': ['label', 'options', 'checkedValues', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
     radio: ['label', 'options', 'selected', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
@@ -111,6 +111,8 @@
     masked: 'behavior', scan_mode: 'behavior', allowNegative: 'behavior', allowDecimal: 'behavior', priority: 'behavior', visibility: 'behavior',
     web_type: 'content', slide_duration: 'behavior', aspect_ratio: 'appearance',
     fill_from: 'data', include_email: 'data', source_kind: 'data',
+    options_from: 'data', options_table_id: 'data', options_value_key: 'data', options_label_key: 'data',
+    options_sort: 'data', options_dedupe: 'data', options_hide_filled: 'data', options_filled_key: 'data',
     radius: 'border', radius_tl: 'border', radius_tr: 'border', radius_br: 'border', radius_bl: 'border', opacity: 'border', line_thickness: 'border',
     rotation: 'position', x: 'position', y: 'position', w: 'position', h: 'position', z: 'position',
     preset: 'advanced',
@@ -143,6 +145,13 @@
     slide_duration: (p) => p.web_type === 'google_slides',
     allowNegative: (p) => p.mode === 'number',
     allowDecimal: (p) => p.mode === 'number',
+    options_table_id: (p) => p.options_from === 'table',
+    options_value_key: (p) => p.options_from === 'table',
+    options_label_key: (p) => p.options_from === 'table',
+    options_sort: (p) => p.options_from === 'table',
+    options_dedupe: (p) => p.options_from === 'table',
+    options_hide_filled: (p) => p.options_from === 'table',
+    options_filled_key: (p) => p.options_from === 'table' && !!p.options_hide_filled,
   };
 
   function esc(v) {
@@ -241,7 +250,7 @@
   function liftGroup(node) {
     const parent = node && node.parentElement;
     if (!parent) return node;
-    if (parent.id === 'dir-google-only' || parent.id === 'dir-table-only') return parent;
+    if (parent.id === 'dir-google-only' || parent.id === 'dir-table-only' || parent.id === 'dd-table-only') return parent;
     const wrap = ['data-choice-colors', 'data-choice-images', 'data-button-color', 'data-button-image', 'data-countdown-date-settings', 'data-countdown-duration-settings'];
     for (let i = 0; i < wrap.length; i++) if (parent.hasAttribute(wrap[i])) return parent;
     return node;
