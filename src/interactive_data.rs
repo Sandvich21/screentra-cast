@@ -456,7 +456,12 @@ pub fn validate_value(field: &FieldSpec, value: &Value) -> Result<Value, String>
     }
     match field.field_type.as_str() {
         "text" | "long_text" => {
-            let s = as_text(value).ok_or("Expected text")?;
+            // A directory search box may submit {name, email}. The column stores the display name.
+            let value = match value {
+                Value::Object(map) => map.get("name").map(|name| json!(name)).unwrap_or_else(|| Value::Object(map.clone())),
+                other => other.clone(),
+            };
+            let s = as_text(&value).ok_or("Expected text")?;
             let s = if field.field_type == "text" { s.trim().to_string() } else { s.trim_end().to_string() };
             let allow_newlines = field.field_type == "long_text";
             if s.chars().any(|c| c.is_control() && !(allow_newlines && (c == '\n' || c == '\t' || c == '\r'))) {
@@ -2885,20 +2890,10 @@ fn field_input_for_widget(widget: &crate::models::Widget) -> Option<FieldInput> 
         "checkbox" => ("bool", json!({})),
         "checkbox-list" => ("multiselect", json!({"options": options})),
         "dropdown" | "radio" => ("select", json!({"options": options})),
-        "directory-person" => {
-            let mut config = json!({
-                "include_email": widget.props.get("include_email").and_then(Value::as_bool).unwrap_or(false),
-                "sources": widget.props.get("sources").and_then(Value::as_str).unwrap_or("directory"),
-                "open_table_id": widget.props.get("open_table_id").and_then(Value::as_str).unwrap_or(""),
-                "open_name_key": widget.props.get("open_name_key").and_then(Value::as_str).unwrap_or(""),
-                "close_open": widget.props.get("close_open").and_then(Value::as_bool).unwrap_or(true),
-                "min_chars": widget.props.get("min_chars").and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok()))).unwrap_or(2),
-            });
-            if let (Some(obj), Some(out)) = (widget.props.as_object(), config.as_object_mut()) {
-                directory::merge_lookup_config(obj, out);
-            }
-            ("directory_person", config)
-        },
+        // The search box is bound like a text box: the column stores the display
+        // name (picked or typed). Lookup settings stay on the widget. Email and
+        // other attributes are saved only by the fields they are mapped to.
+        "directory-person" => ("text", json!({})),
         _ if widget.props.get("multiline").and_then(Value::as_bool) == Some(true) => ("long_text", json!({})),
         _ => ("text", json!({"fill_from": widget.props.get("fill_from").and_then(Value::as_str).unwrap_or("none")})),
     };

@@ -1126,6 +1126,120 @@ async fn sorting_rows_is_a_view_and_an_edit_uses_the_sorted_row_id() {
 
 }
 
+/// A directory search box is bound like a text box. Creating a submissions
+/// table from the layout, or binding the box to an existing text column,
+/// stores the display name. A picked email stays on the field it was mapped to.
+/// Free-typed text is stored too. A local directory source does not require a
+/// Google staff match.
+#[tokio::test]
+async fn directory_search_box_submits_the_display_name() {
+    let repo = temp_repo().await;
+    let name_box: crate::models::Widget = serde_json::from_value(json!({
+        "id": "name-box", "widget_type": "directory-person",
+        "x": 8.0, "y": 10.0, "w": 40.0, "h": 12.0, "z": 2,
+        "props": {"label": "Full name", "source_kind": "directory_table", "lookup_table_id": "people", "label_key": "name", "include_email": true, "fill_map": {"email-box": "email"}}
+    })).unwrap();
+    let email_box: crate::models::Widget = serde_json::from_value(json!({
+        "id": "email-box", "widget_type": "textbox",
+        "x": 8.0, "y": 24.0, "w": 40.0, "h": 12.0, "z": 2,
+        "props": {"label": "Email", "fill_from": "email"}
+    })).unwrap();
+    let name_input = field_input_for_widget(&name_box).unwrap();
+    assert_eq!(name_input.field_type.as_deref(), Some("text"), "creating a column for the search box stores text");
+    let email_input = field_input_for_widget(&email_box).unwrap();
+    assert_eq!(email_input.config.as_ref().unwrap()["fill_from"], json!("email"));
+
+    let layout_id = uuid::Uuid::new_v4().to_string();
+    let mut layout: crate::models::Layout = serde_json::from_value(json!({
+        "id": layout_id, "name": "Lobby", "interactive": true, "duration": 15,
+        "widgets": [
+            name_box, email_box,
+            {"id": "go", "widget_type": "button", "x": 8.0, "y": 40.0, "w": 20.0, "h": 8.0, "z": 3, "props": {"label": "Submit", "action": "submit_page"}}
+        ]
+    })).unwrap();
+    repo.save_layout(&layout).await.unwrap();
+    let picked: Vec<(String, FieldInput)> = layout.widgets.iter().filter_map(|w| field_input_for_widget(w).map(|input| (w.id.clone(), input))).collect();
+    assert!(picked.iter().any(|(id, _)| id == "name-box"));
+    let (table, fields) = create_table(&repo, NewTable {
+        name: "Lobby data",
+        description: Some("Created from a form layout."),
+        fields: picked.iter().map(|(_, f)| f.clone()).collect(),
+        source: "layout",
+        template_id: None,
+        pii_level: None,
+        slug: None,
+        id: None,
+        kind: "submissions",
+        key_field: None,
+    }, Some("ada")).await.unwrap();
+    let name_field = fields.iter().find(|f| f.label == "Full name").unwrap();
+    let email_field = fields.iter().find(|f| f.label == "Email").unwrap();
+    assert_eq!(name_field.field_type, "text");
+    assert_eq!(email_field.config["fill_from"], json!("email"));
+    for ((widget_id, _), field) in picked.iter().zip(fields.iter()) {
+        let widget = layout.widgets.iter_mut().find(|w| &w.id == widget_id).unwrap();
+        widget.props["data_field_id"] = json!(field.id);
+    }
+    set_binding(&repo, &layout_id, &LayoutBinding { table_id: Some(table.id.clone()), ..Default::default() }).await.unwrap();
+    repo.save_layout(&layout).await.unwrap();
+    attach_data_capture(&repo, &mut layout).await.unwrap();
+    let rev = repo.publish_layout_revision(&layout, Some("tester")).await.unwrap().revision;
+
+    let typed = submit_record(&repo, submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(rev), json!({"full_name": "ZZ typed", "email": ""})), true, None).await;
+    assert!(matches!(typed, Ok(SubmitOutcome::Saved(_))), "free-typed text is stored");
+    let picked_name = submit_record(
+        &repo,
+        submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(rev), json!({"full_name": {"name": "Ada Lovelace", "email": "ada@example.com"}, "email": "ada@example.com"})),
+        true,
+        None,
+    ).await;
+    assert!(matches!(picked_name, Ok(SubmitOutcome::Saved(_))), "picked name is stored");
+    let rows = q(&repo, "SELECT values_json FROM data_records WHERE table_id = ?1 ORDER BY received_at", &[DVal::t(&table.id)]).await.unwrap();
+    let stored: Vec<Value> = rows.iter().map(|r| serde_json::from_str(&r[0].s()).unwrap()).collect();
+    assert_eq!(stored[0]["full_name"], json!("ZZ typed"));
+    assert_eq!(stored[1]["full_name"], json!("Ada Lovelace"));
+    assert_eq!(stored[1]["email"], json!("ada@example.com"));
+
+    // Binding the same box to a text column that already exists.
+    let (existing, existing_fields) = create_table(&repo, NewTable {
+        name: "Already there",
+        description: None,
+        fields: vec![FieldInput { label: Some("Visitor".into()), field_type: Some("text".into()), ..Default::default() }],
+        source: "test",
+        template_id: None,
+        pii_level: None,
+        slug: None,
+        id: None,
+        kind: "submissions",
+        key_field: None,
+    }, Some("ada")).await.unwrap();
+    let other_id = uuid::Uuid::new_v4().to_string();
+    let mut other: crate::models::Layout = serde_json::from_value(json!({
+        "id": other_id, "name": "Bind", "interactive": true, "duration": 15,
+        "widgets": [{
+            "id": "visitor-box", "widget_type": "directory-person",
+            "x": 8.0, "y": 10.0, "w": 40.0, "h": 12.0, "z": 2,
+            "props": {"label": "Full name", "data_field_id": existing_fields[0].id, "source_kind": "directory_table"}
+        }, {
+            "id": "go-bind", "widget_type": "button", "x": 8.0, "y": 40.0, "w": 20.0, "h": 8.0, "z": 3,
+            "props": {"label": "Submit", "action": "submit_page"}
+        }]
+    })).unwrap();
+    repo.save_layout(&other).await.unwrap();
+    set_binding(&repo, &other_id, &LayoutBinding { table_id: Some(existing.id.clone()), ..Default::default() }).await.unwrap();
+    attach_data_capture(&repo, &mut other).await.unwrap();
+    let other_rev = repo.publish_layout_revision(&other, Some("tester")).await.unwrap().revision;
+    let bound = submit_record(&repo, submit(&uuid::Uuid::new_v4().to_string(), &other_id, Some(other_rev), json!({"visitor": "Kiosk Tester"})), true, None).await;
+    assert!(matches!(bound, Ok(SubmitOutcome::Saved(_))), "binding to an existing text column stores the name");
+
+    let mut local = field("name", "directory_person");
+    local.config = json!({"source_kind": "directory_table", "sources": "directory", "include_email": false, "min_chars": 2});
+    let mut values = Map::new();
+    values.insert("name".into(), json!("ZZ typed"));
+    let (clean, _) = check_submitted(&repo, &[local], &values).await.unwrap();
+    assert_eq!(clean.get("name"), Some(&json!("ZZ typed")));
+}
+
 async fn sorted_page(repo: &ClientRepository, id: &str, fields: &[FieldSpec], sort: &str, dir: &str, before: Option<String>, limit: i64) -> (Vec<Value>, Option<String>) {
     list_records(repo, id, &RecordQuery { sort: Some(sort.into()), dir: Some(dir.into()), before, ..Default::default() }, fields, limit).await.unwrap()
 }

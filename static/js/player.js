@@ -1622,8 +1622,23 @@ function bindInteractiveKeyboardRuntime(root, layout) {
     paint(false);
     if (blurField && active && active.blur) { try { active.blur(); } catch (e) {} }
   }
-  // A scan box never becomes the keyboard target. With nothing focused, the first ordinary text field does.
+  // A scan box never becomes the keyboard target. While one is focused, on-screen
+  // keys are ignored (they do not fall through to another field). This is the
+  // same for Show when typing and Always open. With nothing focused, the first
+  // ordinary text field receives the key.
+  function focusedValue() {
+    var el = document.activeElement;
+    if (!el || !root.contains(el)) return null;
+    if (el.getAttribute && el.getAttribute('data-interactive-value') === 'value') return el;
+    return null;
+  }
+  function scanBlocksKeys() {
+    var el = focusedValue();
+    return !!(el && el.dataset && el.dataset.scanMode === '1');
+  }
   function typingTarget() {
+    var focused = focusedValue();
+    if (focused) return focused.dataset.scanMode === '1' ? null : focused;
     if (active && active.dataset.scanMode !== '1' && root.contains(active)) return active;
     var inputs = root.querySelectorAll('[data-interactive-value="value"]');
     for (var i = 0; i < inputs.length; i++) {
@@ -1632,11 +1647,54 @@ function bindInteractiveKeyboardRuntime(root, layout) {
     }
     return null;
   }
+  function rememberCaret(input) {
+    if (!input || input.selectionStart == null) return;
+    var end = input.selectionEnd == null ? input.selectionStart : input.selectionEnd;
+    input.__ripleyCaret = { start: input.selectionStart, end: end };
+  }
+  function placeCaret(input, start, end) {
+    input.__ripleyCaret = { start: start, end: end };
+    try { input.setSelectionRange(start, end); } catch (e) {}
+  }
+  // Chromium reports selectionStart 0 after the field blurs, which is what a
+  // key tap does. Use the live caret only while the field is still focused.
+  function caretRange(input) {
+    if (document.activeElement === input && input.selectionStart != null) {
+      var end = input.selectionEnd == null ? input.selectionStart : input.selectionEnd;
+      return { start: input.selectionStart, end: end };
+    }
+    if (input.__ripleyCaret && isFinite(input.__ripleyCaret.start)) return input.__ripleyCaret;
+    var n = String(input.value || '').length;
+    return { start: n, end: n };
+  }
   root.__hideOnScreenKeyboard = function() { hideDock(false); };
   root.querySelectorAll('[data-interactive-value="value"]').forEach(function(input){
     input.setAttribute('autocomplete','off');
-    input.addEventListener('focus', function(){ if (input.dataset.scanMode === '1') return; active = input; showDock(); });
-    input.addEventListener('pointerdown', function(){ if (input.dataset.scanMode === '1') return; active = input; showDock(); });
+    input.addEventListener('focus', function(){
+      if (input.dataset.scanMode === '1') return;
+      active = input;
+      showDock();
+      if (input.__ripleyKeyFocus) return;
+      // A tap that focuses the field puts the caret at the end. A later tap,
+      // while it is already focused, leaves the browser's caret where it landed.
+      var n = String(input.value || '').length;
+      placeCaret(input, n, n);
+      setTimeout(function() {
+        if (input.__ripleyKeyFocus || active !== input) return;
+        placeCaret(input, n, n);
+      }, 0);
+    });
+    input.addEventListener('pointerdown', function(){
+      if (input.dataset.scanMode === '1') return;
+      var gaining = document.activeElement !== input;
+      active = input;
+      showDock();
+      setTimeout(function() {
+        if (active !== input) return;
+        if (gaining) placeCaret(input, String(input.value || '').length, String(input.value || '').length);
+        else rememberCaret(input);
+      }, 0);
+    });
     input.addEventListener('keydown', function(e){
       if (input.dataset.scanMode !== '1' || e.key !== 'Enter') return;
       e.preventDefault();
@@ -1663,16 +1721,26 @@ function bindInteractiveKeyboardRuntime(root, layout) {
   if (document.addEventListener) document.addEventListener('pointerdown', root.__keyboardDocDown, true);
   root.querySelectorAll('[data-interactive-keyboard]').forEach(function(kbd){
     kbd.querySelectorAll('[data-interactive-key]').forEach(function(btn){
-      btn.addEventListener('pointerdown', function(e){ e.preventDefault(); armIdle(); });
+      btn.addEventListener('pointerdown', function(e){
+        e.preventDefault();
+        armIdle();
+        // Capture this before the key's click blurs a scan box or text field.
+        kbd.__ignoreKey = scanBlocksKeys();
+        if (!kbd.__ignoreKey) {
+          var held = focusedValue() || (active && document.activeElement === active ? active : null);
+          if (held && held.dataset.scanMode !== '1') rememberCaret(held);
+        }
+      });
       btn.addEventListener('click', function(e){
         e.preventDefault();
         armIdle();
+        if (kbd.__ignoreKey || scanBlocksKeys()) return;
         active = typingTarget();
-        if (!active) return;
-        if (active.dataset.scanMode === '1') return;
+        if (!active || active.dataset.scanMode === '1') return;
         var key = btn.dataset.interactiveKey;
-        var start = active.selectionStart == null ? active.value.length : active.selectionStart;
-        var end = active.selectionEnd == null ? active.value.length : active.selectionEnd;
+        var range = caretRange(active);
+        var start = range.start;
+        var end = range.end;
         var before = active.value.slice(0,start), after = active.value.slice(end);
         var next = active.value, pos = start;
         function keyToChar(kbd, key) {
@@ -1712,7 +1780,7 @@ function bindInteractiveKeyboardRuntime(root, layout) {
             var staticLabels = {backspace:'⌫', space:'Space', clear:'Clear', enter: (kbd.dataset.keyboardMode === 'full_keyboard' ? 'Enter' : 'Done'), tab:'Tab', arrowleft:'←', arrowright:'→'};
             if (k === 'shift' || k === 'symbols') {
               var latched = k === 'shift' ? shifted : symbols;
-              b.textContent = k === 'shift' ? (latched ? 'Shift ✓' : 'Shift') : (latched ? 'ABC' : '?123');
+              b.textContent = k === 'shift' ? (kbd.dataset.keyboardCaps === '1' ? 'Caps' : (latched ? 'Shift ✓' : 'Shift')) : (latched ? 'ABC' : '?123');
               var face = chosen || '#475569';
               var latchedBg = chosen ? ripleyKeyboardLatchColor(chosen) : '#2563eb';
               b.style.background = latched ? latchedBg : face;
@@ -1723,19 +1791,51 @@ function bindInteractiveKeyboardRuntime(root, layout) {
             paintKeyInk(b, ink);
           });
         }
-        if (key === 'shift') { kbd.dataset.keyboardShift = kbd.dataset.keyboardShift === '1' ? '0' : '1'; relabelKeys(kbd); return; }
-        if (key === 'symbols') { kbd.dataset.keyboardSymbols = kbd.dataset.keyboardSymbols === '1' ? '0' : '1'; relabelKeys(kbd); return; }
+        // One tap of Shift capitalises the next character, then turns off.
+        // A second tap before that character locks caps until Shift is tapped again.
+        function releaseOneShotShift() {
+          kbd.dataset.shiftArm = '0';
+          if (kbd.dataset.keyboardCaps === '1' || kbd.dataset.keyboardShift !== '1') return;
+          kbd.dataset.keyboardShift = '0';
+          relabelKeys(kbd);
+        }
+        if (key === 'shift') {
+          var now = Date.now();
+          var last = Number(kbd.dataset.shiftAt || 0);
+          if (kbd.dataset.keyboardCaps === '1') {
+            kbd.dataset.keyboardCaps = '0';
+            kbd.dataset.keyboardShift = '0';
+            kbd.dataset.shiftArm = '0';
+          } else if (kbd.dataset.keyboardShift === '1' && kbd.dataset.shiftArm === '1' && now - last <= 450) {
+            kbd.dataset.keyboardCaps = '1';
+            kbd.dataset.shiftArm = '0';
+          } else if (kbd.dataset.keyboardShift === '1') {
+            kbd.dataset.keyboardShift = '0';
+            kbd.dataset.shiftArm = '0';
+          } else {
+            kbd.dataset.keyboardShift = '1';
+            kbd.dataset.shiftArm = '1';
+          }
+          kbd.dataset.shiftAt = String(now);
+          relabelKeys(kbd);
+          return;
+        }
+        if (key === 'symbols') { kbd.dataset.shiftArm = '0'; kbd.dataset.keyboardSymbols = kbd.dataset.keyboardSymbols === '1' ? '0' : '1'; relabelKeys(kbd); return; }
+        var typed = false;
         if (key === 'backspace') { next = (start === end && start > 0) ? active.value.slice(0,start-1) + after : before + after; pos = (start === end) ? Math.max(0,start-1) : start; }
         else if (key === 'clear') { next = ''; pos = 0; }
         else if (key === 'enter' && active.tagName === 'TEXTAREA') { next = before + '\n' + after; pos = start + 1; }
         else if (key === 'enter') { active.blur(); hideDock(false); return; }
-        else if (key === 'arrowleft') { pos = Math.max(0, start-1); try { active.setSelectionRange(pos,pos); } catch(_e) {} return; }
-        else if (key === 'arrowright') { pos = Math.min(active.value.length, end+1); try { active.setSelectionRange(pos,pos); } catch(_e) {} return; }
-        else { var ch = keyToChar(kbd, key); next = before + ch + after; pos = start + ch.length; }
+        else if (key === 'arrowleft') { pos = Math.max(0, start - 1); placeCaret(active, pos, pos); return; }
+        else if (key === 'arrowright') { pos = Math.min(active.value.length, end + 1); placeCaret(active, pos, pos); return; }
+        else { var ch = keyToChar(kbd, key); next = before + ch + after; pos = start + ch.length; typed = true; }
         active.value = next;
         active.dispatchEvent(new Event('input', {bubbles:true}));
-        active.focus();
-        try { active.setSelectionRange(pos,pos); } catch(_e) {}
+        active.__ripleyKeyFocus = true;
+        try { active.focus(); } catch (err) {}
+        active.__ripleyKeyFocus = false;
+        placeCaret(active, pos, pos);
+        if (typed) releaseOneShotShift();
       });
     });
   });
@@ -1786,6 +1886,15 @@ function interactiveCollectValues(layout, widgets, root) {
     var field = interactiveFieldForWidget(capture, w);
     var key = field ? field.key : interactiveFallbackKey(w);
     var value = interactiveWidgetValue(w, node);
+    // A directory search box saves its display name, the same way a text box
+    // saves what was typed. A picked suggestion's email or other columns stay
+    // on the fields they were mapped to. An older directory_person column still
+    // receives the name/email object when that column asks for the email.
+    if ((w.widget_type || w.type) === 'directory-person' && (!field || (field.type || field.field_type) !== 'directory_person')) {
+      var nameBox = node.querySelector('[data-interactive-value="value"]');
+      if (nameBox) value = String(nameBox.value || '');
+      else if (value && typeof value === 'object' && value.name != null) value = String(value.name);
+    }
     if (typeof value === 'string') value = value.trim();
     values[key] = value;
     byKey[key] = node;

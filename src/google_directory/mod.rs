@@ -578,7 +578,14 @@ async fn people_named(
 }
 
 /// Directory lookup runs for "directory" and "both". "open" is today's sign-ins only.
+/// A box whose source is a table on this server is not checked against Google.
 fn uses_directory_source(field: &FieldSpec) -> bool {
+    if matches!(
+        field.config.get("source_kind").and_then(Value::as_str),
+        Some("directory_table" | "signins")
+    ) {
+        return false;
+    }
     !matches!(
         field.config.get("sources").and_then(Value::as_str).unwrap_or("directory"),
         "open"

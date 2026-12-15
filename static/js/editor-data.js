@@ -57,9 +57,12 @@
     },
     fieldTypeFor(w) {
       const p = w.props || {};
-      if (w.type === 'checkbox') return { type: 'bool', config: {} };
-      if (w.type === 'checkbox-list') return { type: 'multiselect', config: { options: p.options || [] } };
-      if (w.type === 'dropdown' || w.type === 'radio') return { type: 'select', config: { options: p.options || [] } };
+      const type = w.type || w.widget_type;
+      if (type === 'checkbox') return { type: 'bool', config: {} };
+      if (type === 'checkbox-list') return { type: 'multiselect', config: { options: p.options || [] } };
+      if (type === 'dropdown' || type === 'radio') return { type: 'select', config: { options: p.options || [] } };
+      // The directory search box saves the display name into a text column.
+      if (type === 'directory-person') return { type: 'text', config: {} };
       return { type: p.multiline ? 'long_text' : 'text', config: {} };
     },
   };
@@ -88,7 +91,7 @@
   const FORM_LABEL_STYLE = 'display:block;margin:6px 0 2px;font-size:.78rem;color:var(--text-dim,#888);';
 
   function formWidgetsOf(layout) {
-    return (layout.widgets || []).filter((w) => FORM_TYPES[w.type]).slice().sort((a, b) => (Number(a.y) || 0) - (Number(b.y) || 0) || (Number(a.x) || 0) - (Number(b.x) || 0));
+    return (layout.widgets || []).filter((w) => FORM_TYPES[w.type || w.widget_type]).slice().sort((a, b) => (Number(a.y) || 0) - (Number(b.y) || 0) || (Number(a.x) || 0) - (Number(b.x) || 0));
   }
   const widgetName = (w) => (w.props && (w.props.label || w.props.placeholder)) || w.type;
 
@@ -114,7 +117,7 @@
     if (primary) w.props.data_field_id = primary; else delete w.props.data_field_id;
     if (dest === 'esign' && value === '$pin' && w.type === 'textbox') w.props.masked = true;
   }
-  IX.mapOf = mapOf; IX.setMap = setMap;
+  IX.mapOf = mapOf; IX.setMap = setMap; IX.formWidgetsOf = formWidgetsOf;
 
   function draftFrom(info, layout) {
     const b = info.binding || {};
@@ -466,7 +469,7 @@
   Editor.renderLayoutWidgetProps = function (w) {
     origWidget.apply(this, arguments);
     const layout = this.currentLayout;
-    if (!layout || !w || !FORM_TYPES[w.type] || !this.el.props) return;
+    if (!layout || !w || !FORM_TYPES[w.type || w.widget_type] || !this.el.props) return;
     this.el.props.insertAdjacentHTML('beforeend', `
       <details class="tpl-prop-section" open id="ix-field-section">
         <summary><span>Saves to field</span><small id="ix-field-summary"></small></summary>

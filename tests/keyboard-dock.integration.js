@@ -11,10 +11,12 @@ const editor = fs.readFileSync(path.join(root, 'static/js/editor.js'), 'utf8');
 
 const playerContext = {
   console,
+  Date,
+  Event,
   URLSearchParams,
   window: { location: { pathname: '/preview.html', search: '', hash: '' }, matchMedia: () => ({ matches: false }) },
   location: { pathname: '/preview.html', search: '', hash: '' },
-  document: { documentElement: { dataset: {} }, querySelector: () => null, getElementById: () => null },
+  document: { documentElement: { dataset: {} }, querySelector: () => null, getElementById: () => null, activeElement: null },
 };
 vm.runInNewContext(player, playerContext, { filename: 'player.js' });
 const sharedContext = {
@@ -357,3 +359,97 @@ shiftKey.click();
 assert.strictEqual(keyboard.dataset.keyboardShift, '0');
 assert.strictEqual(shiftKey.style.color, ink, 'Shift keeps the text color after it is turned off');
 assert.match(fs.readFileSync(path.join(root, 'static/css/interactive-widgets.css'), 'utf8'), /\[data-interactive-key\]:active[\s\S]*color: var\(--kb-key-text/);
+
+// Shift releases after one letter. A double-tap locks caps. Keys insert at the
+// caret, and a scan box that has focus does not send taps into another field.
+function typingField(value, scan) {
+  const field = {
+    dataset: { scanMode: scan ? '1' : '0' },
+    value,
+    selectionStart: 0,
+    selectionEnd: 0,
+    style: {},
+    listeners: {},
+    setAttribute() {},
+    getAttribute(name) { return name === 'data-interactive-value' ? 'value' : null; },
+    addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); },
+    focus() { playerContext.document.activeElement = this; },
+    blur() { if (playerContext.document.activeElement === this) playerContext.document.activeElement = null; },
+    setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; },
+    dispatchEvent() {},
+  };
+  return field;
+}
+function wireKeyboard(fields, show) {
+  const keys = {
+    shift: keyButton('shift'),
+    q: keyButton('q'),
+    symbols: keyButton('symbols'),
+  };
+  const keyboard = {
+    dataset: { keyboardMode: 'full_keyboard', keyboardShift: '0', keyboardSymbols: '0', keyboardCaps: '0' },
+    style: {},
+    closest: () => ({ getAttribute: () => 'keys' }),
+    querySelector() { return null; },
+    querySelectorAll(sel) { return sel === '[data-interactive-key]' ? [keys.shift, keys.q, keys.symbols] : []; },
+  };
+  const host = {
+    style: {},
+    clientWidth: 800,
+    clientHeight: 600,
+    contains(node) { return fields.includes(node); },
+    querySelector(sel) { return sel === '[data-interactive-value="value"]' ? fields.find((f) => f.dataset.scanMode !== '1') || null : null; },
+    querySelectorAll(sel) {
+      if (sel === '[data-interactive-value="value"]') return fields;
+      if (sel === '[data-interactive-keyboard]') return [keyboard];
+      if (sel === '[data-ripley-widget-id]') return [];
+      return [];
+    },
+  };
+  playerContext.document.activeElement = null;
+  playerContext.bindInteractiveKeyboardRuntime(host, {
+    keyboard: { show: show || 'typing' },
+    widgets: [{ id: 'keys', widget_type: 'keyboard', props: { mode: 'full_keyboard', dock: { key_text: ink, show: show || 'typing' } } }],
+  });
+  return { keys, keyboard };
+}
+const nameField = typingField('Kiosk Tester', false);
+const endKeys = wireKeyboard([nameField]).keys;
+endKeys.q.click();
+assert.strictEqual(nameField.value, 'Kiosk Testerq', 'a key appends when the field is not reporting a live caret');
+nameField.value = 'Kiosk Tester';
+nameField.selectionStart = 5;
+nameField.selectionEnd = 5;
+playerContext.document.activeElement = nameField;
+endKeys.q.click();
+assert.strictEqual(nameField.value, 'Kioskq Tester', 'a key inserts at the focused caret');
+
+const shiftField = typingField('', false);
+const shiftBoard = wireKeyboard([shiftField]);
+playerContext.document.activeElement = shiftField;
+shiftBoard.keys.shift.click();
+assert.strictEqual(shiftBoard.keys.shift.textContent, 'Shift ✓');
+shiftBoard.keys.q.click();
+assert.strictEqual(shiftField.value, 'Q');
+assert.strictEqual(shiftBoard.keyboard.dataset.keyboardShift, '0');
+assert.strictEqual(shiftBoard.keys.shift.textContent, 'Shift', 'one letter turns Shift off');
+shiftBoard.keys.shift.click();
+shiftBoard.keys.shift.click();
+assert.strictEqual(shiftBoard.keyboard.dataset.keyboardCaps, '1');
+assert.strictEqual(shiftBoard.keys.shift.textContent, 'Caps');
+shiftBoard.keys.q.click();
+shiftBoard.keys.q.click();
+assert.strictEqual(shiftField.value, 'QQQ', 'a double-tap keeps Shift on for the following letters');
+assert.strictEqual(shiftBoard.keyboard.dataset.keyboardShift, '1');
+
+function scanCase(show) {
+  const scan = typingField('SCAN', true);
+  const fullName = typingField('Full name', false);
+  const keys = wireKeyboard([scan, fullName], show).keys;
+  playerContext.document.activeElement = scan;
+  keys.q.click();
+  assert.strictEqual(scan.value, 'SCAN', show + ' scan box is unchanged');
+  assert.strictEqual(fullName.value, 'Full name', show + ' does not type into another field while scan mode is focused');
+}
+scanCase('typing');
+scanCase('always');
