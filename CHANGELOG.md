@@ -2,6 +2,22 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.2] — 2026-12-15 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-15-0.1.22-rc.2.md`](docs/release-notes/2026-12-15-0.1.22-rc.2.md). Not the latest stable release; `v0.1.20` is.
+
+### Added
+
+- **Properties panel redesign.** Widget, Layout, and Data tabs, one section order for every widget, setting search, per-property reset, multi-select edits, add-on widget settings, and a layout background color or image.
+- **Controls for settings that had none.** Text alignment, shadow, and outline; Hide typed text with a kiosk eye toggle; number-pad minus and decimal keys; video sound priority; embed and Google Slides settings; and more.
+- **Drop-down options from a data table column**, with an optional filter that hides rows whose chosen field is already filled.
+- **Update the matching row** on submit: match a directory row, refuse or overwrite a filled field, clear fields (check-in), write the time, and optionally log a submissions row.
+
+### Changed
+
+- An embed's aspect ratio is now applied, including the previously unused `aspectRatio` value in older layouts.
+- Versioning is unchanged from `v0.1.22-rc.1`: only `release-tag.txt` carries the suffix (`v0.1.22-rc.2`); the crate and the four first-party add-on packages are `0.1.22` (`max_server_version` 0.1.23).
+
 ## [v0.1.22-rc.1] — 2026-12-15 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-15-0.1.22-rc.1.md`](docs/release-notes/2026-12-15-0.1.22-rc.1.md). Not the latest stable release; `v0.1.20` is.
