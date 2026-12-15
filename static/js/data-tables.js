@@ -505,16 +505,26 @@
     bindDraft(wrap) {
       const row = wrap.querySelector('[data-draft-row]');
       if (!row || !this.state.draft) return;
+      const draft = this.state.draft;
       const inputs = Array.prototype.slice.call(row.querySelectorAll('[data-draft-key]'));
+      const owns = () => row.isConnected && this.state.draft === draft;
       const read = () => {
+        if (!owns()) return;
         inputs.forEach((el) => {
-          this.state.draft.values[el.dataset.draftKey] = el.type === 'checkbox' ? (el.checked ? 'Yes' : '') : el.value;
+          if (!el.isConnected) return;
+          draft.values[el.dataset.draftKey] = el.type === 'checkbox' ? (el.checked ? 'Yes' : '') : el.value;
         });
       };
+      const noteEdit = () => {
+        if (!owns()) return;
+        draft.edited = true;
+        read();
+      };
       inputs.forEach((el, index) => {
-        el.addEventListener('input', read);
-        el.addEventListener('change', read);
+        el.addEventListener('input', noteEdit);
+        el.addEventListener('change', noteEdit);
         el.addEventListener('keydown', (e) => {
+          if (this.state.draft !== draft) return;
           if (e.key === 'Escape') {
             e.preventDefault();
             this.state.draft = null;
@@ -534,7 +544,12 @@
       });
       row.addEventListener('focusout', () => {
         setTimeout(() => {
-          if (!row.isConnected || row.contains(document.activeElement) || this._draftBusy) return;
+          if (!owns() || row.contains(document.activeElement) || this._draftBusy) return;
+          if (!draft.edited) {
+            this.state.draft = null;
+            this.renderGrid();
+            return;
+          }
           this.commitDraft();
         }, 0);
       });
