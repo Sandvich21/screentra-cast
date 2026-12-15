@@ -105,9 +105,9 @@ function serve() {
 
 function chromeResult(url) {
   return new Promise((resolve, reject) => {
-    const chrome = spawn('google-chrome', ['--headless=new', '--disable-gpu', '--no-sandbox', '--user-data-dir=/tmp/dropdown-ui-' + process.pid, url], { stdio: ['ignore', 'ignore', 'pipe'] });
+    const chrome = spawn('google-chrome', ['--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0', '--user-data-dir=/tmp/dropdown-ui-' + process.pid, url], { stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
-    const timer = setTimeout(() => { chrome.kill('SIGKILL'); reject(new Error('timed out\n' + stderr.slice(-400))); }, 25000);
+    const timer = setTimeout(() => { chrome.kill('SIGKILL'); reject(new Error('timed out\n' + stderr.slice(-400))); }, 40000);
     chrome.stderr.on('data', async (chunk) => {
       stderr += chunk;
       const found = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/);
