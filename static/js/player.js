@@ -1894,6 +1894,13 @@ function interactiveCollectValues(layout, widgets, root) {
       var nameBox = node.querySelector('[data-interactive-value="value"]');
       if (nameBox) value = String(nameBox.value || '');
       else if (value && typeof value === 'object' && value.name != null) value = String(value.name);
+      var attrs = (w.props || {}).attribute_fields || {};
+      var emailId = attrs.email;
+      var emailText = nameBox && nameBox.dataset ? nameBox.dataset.directoryEmail : '';
+      if (emailId && emailText) {
+        var emailField = ((capture && capture.fields) || []).filter(function (f) { return f && f.id === emailId; })[0];
+        if (emailField && emailField.key) values[emailField.key] = String(emailText).trim();
+      }
     }
     if (typeof value === 'string') value = value.trim();
     values[key] = value;
