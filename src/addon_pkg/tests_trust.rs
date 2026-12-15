@@ -211,6 +211,7 @@ fn first_party_seed_packages_cover_a_release_candidate_and_its_final_release() {
     }
     let rc = |s: &str| Version::parse(s).unwrap();
     assert!(rc("0.1.20") < rc("0.1.21-rc.1") && rc("0.1.21-rc.1") < rc("0.1.21-rc.2") && rc("0.1.21-rc.2") < rc("0.1.21"));
+    assert!(rc("0.1.21") < rc("0.1.22-rc.1") && rc("0.1.22-rc.1") < rc("0.1.22"));
 }
 
 #[test]

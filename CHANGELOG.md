@@ -2,6 +2,26 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.1] — 2026-12-15 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-15-0.1.22-rc.1.md`](docs/release-notes/2026-12-15-0.1.22-rc.1.md). Not the latest stable release; `v0.1.20` is.
+
+### Added
+
+- **Directory tables.** A data table can be kiosk submissions or a directory you import and edit. CSV import (append/update or replace) with preview, hand add/edit/delete, history, a ghost row for new directory rows, and header sorting that does not rewrite stored order.
+- **Google Workspace directory.** Settings page, read-only sync, domain-wide delegation. Migration `0017_google_directory`.
+- **Directory search box.** Suggestions from Google staff, today's sign-ins, or a local directory table. The display name saves into a data-table column like a text box, including text typed without picking a suggestion. Email can be mapped to its own column.
+- **Modern widget theme** and Modernize look. Migration `0019_interactive_theme`.
+- **Button Look:** custom color or image.
+- **On-screen keyboard:** toolbar settings, Always open, key colors, one-shot Shift, caps lock on a double-tap, insert at the caret, and scan-field taps ignored.
+- **Scan check-in** and choice controls. Migration `0018_open_entries`.
+- **Display wake.** The player waits until the server lists the display, and the client waits for the DRM output and sends one heartbeat before restarting the renderer.
+- Migrations `0020_directory_tables` and `0021_record_sort`.
+
+### Changed
+
+- Versioning follows the repository's RC convention: only `release-tag.txt` carries the suffix (`v0.1.22-rc.1`); the crate and the four first-party add-on packages are `0.1.22` (`max_server_version` 0.1.23).
+
 ## [v0.1.21-rc.1] — 2026-12-08 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-08-0.1.21-rc.1.md`](docs/release-notes/2026-12-08-0.1.21-rc.1.md). Not the latest stable release; `v0.1.20` is.
