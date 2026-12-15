@@ -298,3 +298,62 @@ const pinned = { id: 'name', type: 'textbox', x: 10, y: 64, w: 40, h: 8, props: 
 assert.strictEqual(Editor.displayBox(pinned).y, 18, 'Always open uses the Keyboard open arrangement');
 const pinnedKeyboard = Editor.renderLayoutWidget({ id: 'keys', type: 'keyboard', x: 0, y: 70, w: 100, h: 28, z: 1, props: { visibility: 'on_focus', dock: { show: 'always', mode: 'custom' } } });
 assert.doesNotMatch(pinnedKeyboard, /translateY\(110%\)/);
+
+function keyButton(key) {
+  return {
+    dataset: { interactiveKey: key },
+    style: { color: ink, background: '#112233', display: '', boxShadow: '' },
+    textContent: key,
+    listeners: {},
+    querySelectorAll() { return []; },
+    addEventListener(type, fn) { (this.listeners[type] = this.listeners[type] || []).push(fn); },
+    click() { (this.listeners.click || []).forEach((fn) => fn({ preventDefault() {} })); },
+  };
+}
+const shiftKey = keyButton('shift');
+const symbolKey = keyButton('symbols');
+const letterKey = keyButton('q');
+const textField = { dataset: { scanMode: '0' }, value: '', style: {}, setAttribute() {}, addEventListener() {}, focus() {}, setSelectionRange() {}, dispatchEvent() {} };
+const shell = { getAttribute: () => 'keys' };
+const keyboard = {
+  dataset: { keyboardMode: 'full_keyboard', keyboardShift: '0', keyboardSymbols: '0' },
+  style: {},
+  closest: () => shell,
+  querySelector() { return null; },
+  querySelectorAll(sel) { return sel === '[data-interactive-key]' ? [shiftKey, symbolKey, letterKey] : []; },
+};
+const dockRoot = {
+  style: {},
+  clientWidth: 800,
+  clientHeight: 600,
+  contains: () => true,
+  querySelector: () => textField,
+  querySelectorAll(sel) {
+    if (sel === '[data-interactive-value="value"]') return [textField];
+    if (sel === '[data-interactive-keyboard]') return [keyboard];
+    if (sel === '[data-ripley-widget-id]') return [];
+    return [];
+  },
+};
+playerContext.clearTimeout = () => {};
+playerContext.setTimeout = () => 0;
+playerContext.document.addEventListener = () => {};
+playerContext.document.removeEventListener = () => {};
+playerContext.bindInteractiveKeyboardRuntime(dockRoot, {
+  widgets: [{ id: 'keys', widget_type: 'keyboard', props: { mode: 'full_keyboard', dock: { key_color: '#112233', key_text: ink } } }],
+});
+shiftKey.click();
+assert.strictEqual(keyboard.dataset.keyboardShift, '1');
+assert.strictEqual(shiftKey.textContent, 'Shift ✓');
+assert.strictEqual(shiftKey.style.color, ink, 'toggled Shift keeps the text color');
+assert.notStrictEqual(shiftKey.style.background, '#112233', 'the active Shift key is still visibly latched');
+assert.ok(shiftKey.style.boxShadow.includes(ink));
+symbolKey.click();
+assert.strictEqual(keyboard.dataset.keyboardSymbols, '1');
+assert.strictEqual(symbolKey.textContent, 'ABC');
+assert.strictEqual(symbolKey.style.color, ink, 'toggled ?123 keeps the text color');
+assert.strictEqual(letterKey.style.color, ink);
+shiftKey.click();
+assert.strictEqual(keyboard.dataset.keyboardShift, '0');
+assert.strictEqual(shiftKey.style.color, ink, 'Shift keeps the text color after it is turned off');
+assert.match(fs.readFileSync(path.join(root, 'static/css/interactive-widgets.css'), 'utf8'), /\[data-interactive-key\]:active[\s\S]*color: var\(--kb-key-text/);

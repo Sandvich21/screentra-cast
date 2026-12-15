@@ -132,7 +132,12 @@
 }
 .ix-key svg, .interactive-live-keyboard [data-interactive-key] svg { fill: currentColor; stroke: currentColor; }
 .interactive-live-keyboard [data-interactive-key] { color: var(--kb-key-text, #fff); }
-.ix-key:active { filter: brightness(0.82); transform: scale(0.97); }
+.ix-key:active,
+.interactive-live-keyboard [data-interactive-key]:active {
+  color: var(--kb-key-text, var(--ix-key-text, #fff));
+  filter: brightness(0.82);
+  transform: scale(0.97);
+}
 .ix-key-wide { flex: 1.7; }
 .ix-key-space { flex: 5; }
 .ix-suggest {
