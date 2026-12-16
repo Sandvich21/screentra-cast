@@ -1481,7 +1481,8 @@ pub async fn apply_kiosk_update(
             FROM locked \
         ), updated AS ( \
             UPDATE data_records r \
-            SET values_json = (d.doc || ((?7)::text)::jsonb)::text, received_at = ?8 \
+            SET values_json = (d.doc || ((?7)::text)::jsonb)::text, received_at = ?8, \
+                client_id = CASE WHEN r.client_id IS DISTINCT FROM ?15 THEN ?15 ELSE r.client_id END \
             FROM decided d \
             WHERE r.id = d.id AND d.action = 'update' \
             RETURNING r.id \

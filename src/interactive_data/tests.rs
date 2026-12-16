@@ -1371,6 +1371,11 @@ async fn value_of(repo: &ClientRepository, table_id: &str, number: &str, key: &s
     rows.iter().find(|r| r["values"]["laptop_number"] == json!(number)).map(|r| r["values"][key].as_str().unwrap_or("").to_string()).unwrap_or_default()
 }
 
+async fn player_of(repo: &ClientRepository, table_id: &str, number: &str) -> String {
+    let (rows, _) = list_records(repo, table_id, &RecordQuery::default(), &[], 50).await.unwrap();
+    rows.iter().find(|r| r["values"]["laptop_number"] == json!(number)).and_then(|r| r["client_id"].as_str()).unwrap_or("").to_string()
+}
+
 #[tokio::test]
 async fn dropdown_options_hide_rows_that_already_have_a_value() {
     let repo = temp_repo().await;
@@ -1402,6 +1407,9 @@ async fn update_matching_row_refuses_overwrites_clears_and_does_not_race() {
     for number in ["2", "3", "4"] {
         directory::save_directory_record(&repo, &table.id, None, row_values(number, ""), false, Some("ada")).await.unwrap();
     }
+    let (seeded_rows, _) = list_records(&repo, &table.id, &RecordQuery::default(), &[], 50).await.unwrap();
+    let seeded_id = seeded_rows.iter().find(|r| r["values"]["laptop_number"] == json!("3")).and_then(|r| r["id"].as_str()).unwrap().to_string();
+    x(&repo, "UPDATE data_records SET client_id = ?1 WHERE id = ?2", &[DVal::t("previous-player"), DVal::t(&seeded_id)]).await.unwrap();
     let (log, _) = create_table(&repo, NewTable {
         name: "Laptop log",
         description: None,
@@ -1445,6 +1453,7 @@ async fn update_matching_row_refuses_overwrites_clears_and_does_not_race() {
     };
     assert!(matches!(saved, SubmitOutcome::Saved(_)));
     assert_eq!(value_of(&repo, &table.id, "3", "checked_out_name").await, "Ada");
+    assert_eq!(player_of(&repo, &table.id, "3").await, "kiosk-1", "the player that changed the row becomes its recorded player");
     assert!(value_of(&repo, &table.id, "3", "checked_out_at").await.contains("2026"));
     let (logs, _) = list_records(&repo, &log.id, &RecordQuery::default(), &[], 10).await.unwrap();
     assert_eq!(logs.len(), 1, "the checkout is also appended to the log");
@@ -1480,6 +1489,14 @@ async fn update_matching_row_refuses_overwrites_clears_and_does_not_race() {
     over.widget_values.insert("laptop-drop".into(), json!("3"));
     assert!(matches!(submit_record(&repo, over, true, None).await.unwrap(), SubmitOutcome::Saved(_)));
     assert_eq!(value_of(&repo, &table.id, "3", "checked_out_name").await, "Bea");
+    assert_eq!(player_of(&repo, &table.id, "3").await, "kiosk-1", "resubmitting from the same player keeps that player recorded");
+
+    let mut handoff = submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(over_rev), json!({"laptop_number": "3", "checked_out_name": "Cy"}));
+    handoff.client_id = "kiosk-2".into();
+    handoff.widget_values.insert("laptop-drop".into(), json!("3"));
+    assert!(matches!(submit_record(&repo, handoff, true, None).await.unwrap(), SubmitOutcome::Saved(_)));
+    assert_eq!(value_of(&repo, &table.id, "3", "checked_out_name").await, "Cy");
+    assert_eq!(player_of(&repo, &table.id, "3").await, "kiosk-2", "a different player taking over the row replaces the recorded player");
 
     set_binding(&repo, &layout_id, &LayoutBinding {
         table_id: Some(table.id.clone()),
