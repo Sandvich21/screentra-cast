@@ -313,20 +313,6 @@
         paint();
       });
     });
-    root.querySelectorAll('[data-prop]').forEach((input) => {
-      const key = input.dataset.prop;
-      if (!key || props[key] == null || props[key] === '') return;
-      const group = input.closest('.prop-group');
-      if (!group || group.querySelector('[data-reset-prop]')) return;
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'btn btn-secondary btn-sm';
-      btn.textContent = 'Reset';
-      btn.title = 'Use the usual value';
-      btn.dataset.resetProp = key;
-      btn.style.marginTop = '4px';
-      group.appendChild(btn);
-    });
     const search = root.querySelector('[data-inspector-search]');
     if (search) search.oninput = () => {
       const q = search.value.trim().toLowerCase();

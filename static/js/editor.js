@@ -4630,16 +4630,6 @@ const Editor = {
         if ({ action: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1, options_from: 1, options_table_id: 1, options_hide_filled: 1 }[k]) this.renderProps();
       };
     });
-    E.props.querySelectorAll('[data-reset-prop]').forEach(btn => {
-      btn.onclick = () => {
-        const live = (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
-        delete live.props[btn.dataset.resetProp];
-        this.selectedWidget = live;
-        this.saveCurrent();
-        this.renderCanvas();
-        this.renderProps();
-      };
-    });
     E.props.querySelectorAll('[data-goto-widget]').forEach((btn) => {
       btn.onclick = () => {
         const target = (this.currentLayout?.widgets || []).find((x) => x.id === btn.dataset.gotoWidget);
