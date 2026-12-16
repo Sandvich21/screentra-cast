@@ -156,7 +156,11 @@
   Editor.ixRenderDestMenu = async function (force) {
     const root = this.el && this.el.props && this.el.props.querySelector('#ix-dest-root');
     const layout = this.currentLayout;
-    if (!root || !layout || !layout.interactive) return;
+    if (!root) return;
+    if (!layout) {
+      root.innerHTML = '<div class="ix-dest"><small class="tpl-field-help" style="color:#888;">Select a layout to view its data settings.</small></div>';
+      return;
+    }
     root.innerHTML = '<div class="ix-dest"><label class="ix-dest-title">Send data to</label><small class="tpl-field-help" style="color:#888;">Loading…</small></div>';
     let info, tables, forms = [];
     try {
@@ -191,6 +195,7 @@
     const widgetMode = !!this.selectedWidget && (this.paneMode || 'widget') === 'widget';
     const open = widgetMode ? this._ixOpenState.widget : this._ixOpenState.canvas;
     root.innerHTML = `
+      ${layout.interactive ? '' : '<div role="status" style="margin:0 0 8px;padding:7px 8px;border-radius:6px;background:rgba(245,158,11,.12);border:1px solid #b45309;color:#fde68a;font-size:.8rem;">Data settings are available here, but submissions require Interactive to be enabled in Layout properties.</div>'}
       <div class="ix-dest" id="ix-dest" style="margin:0 0 10px;padding:8px;border:1px solid var(--border,#30363d);border-radius:8px;">
         <label class="ix-dest-title" for="${D.multi ? 'ix-pick-summary' : 'ix-pick'}" style="display:block;font-weight:700;font-size:.85rem;margin-bottom:4px;">Send data to</label>
         ${pickHtml}
