@@ -49,8 +49,9 @@
       catch (_) { this.forms = []; }
       return this.forms;
     },
-    async tableList(force) {
-      if (!force && this.tables) return this.tables;
+    async tableList() {
+      // Data tables can be created or restored elsewhere in the single-page app.
+      // Re-fetch whenever the selector opens so it never relies on a stale list.
       const data = await api('GET', '/api/data/tables');
       this.tables = (data.tables || []).filter((t) => !t.archived_at);
       return this.tables;
