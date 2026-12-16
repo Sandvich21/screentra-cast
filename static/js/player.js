@@ -1103,6 +1103,10 @@ function ripleyInteractiveButtonHTML(w) {
   var hidden = appearance === 'image' ? ' interactive-button-label-hidden' : '';
   return '<button type="button" class="interactive-live-button' + extra + '" aria-label="' + ripleyTplEsc(label) + '"' + attrs + ' style="' + style + '"><span class="interactive-button-label' + hidden + '" style="white-space:normal;text-align:center;">' + ripleyTplEsc(label) + '</span></button>';
 }
+function ripleyButtonOpacity(value) {
+  var n = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
+  return Number.isFinite(n) ? Math.round(Math.max(0, Math.min(100, n))) / 100 : 1;
+}
 function buildWidgetHTML(w) {
   // Layout editor responses historically used `type`/`embed`, while the
   // server/player contract uses `widget_type`/`webpage`. Normalize both forms
@@ -1135,6 +1139,13 @@ function buildWidgetHTML(w) {
   var imageWrapStyle = w.widget_type === 'image' ? 'border-radius:' + ripleyCornerRadiusCss(p) + ';clip-path:' + ripleyCornerRadiusClipCss(p) + ';-webkit-clip-path:' + ripleyCornerRadiusClipCss(p) + ';' : '';
   var fontFamily = ripleyCssFontFamily(p.font_family || p.fontFamily);
   var styleStr = 'position:absolute;left:' + (x*100) + '%;top:' + (y*100) + '%;width:' + (width*100) + '%;height:' + (height*100) + '%;z-index:' + Math.max(0, Number(w.z) || 0) + ';overflow:hidden;transform:' + transform + ';transform-origin:center center;' + (fontFamily ? 'font-family:' + ripleyTplEsc(fontFamily) + ';' : '') + imageWrapStyle + ((w.widget_type === 'countdown' && p.hide_on_layout) || w.widget_type === 'sound' ? 'display:none;' : '') + (keyboardStartsClosed ? 'opacity:0;pointer-events:none;' : '') + (interactive ? 'display:flex;align-items:' + (modernInteractive ? 'stretch' : 'center') + ';justify-content:' + (modernInteractive ? 'stretch' : 'center') + ';' : '');
+  if (w.widget_type === 'button') {
+    var buttonOpacity = ripleyButtonOpacity(p.opacity);
+    if (buttonOpacity !== 1) {
+      wrapAttrs += ' data-ripley-button-opacity="' + buttonOpacity + '"';
+      styleStr += 'opacity:' + buttonOpacity + ';';
+    }
+  }
   var countdownFontSize = w.widget_type === 'countdown' ? ripleyCountdownFontSize(p.font_size) : 0;
   var runtimeAttrs = w.widget_type === 'countdown' ? ' data-countdown-widget="1" data-countdown-widget-id="' + ripleyTplEsc(w.id || '') + '" data-countdown-mode="' + ripleyTplEsc(p.countdown_mode || 'date') + '" data-countdown-target="' + ripleyTplEsc(p.targetDate || '') + '" data-countdown-duration-value="' + ripleyTplEsc(String(Math.max(1, Number(p.duration_value || 1)))) + '" data-countdown-duration-unit="' + ripleyTplEsc(p.duration_unit || 'minutes') + '" data-countdown-font-size="' + ripleyTplEsc(String(countdownFontSize)) + '" data-countdown-expiry-text="' + ripleyTplEsc(p.expiry_text || '') + '" data-countdown-action="' + ripleyTplEsc(p.expiry_action || 'none') + '" data-countdown-target-layout="' + ripleyTplEsc(p.expiry_target_layout || '') + '"' : '';
   var html = '<div' + wrapClass + wrapAttrs + runtimeAttrs + ' style="' + styleStr + '">';
@@ -1633,7 +1644,8 @@ function bindInteractiveKeyboardRuntime(root, layout) {
       el.style.transition = 'transform ' + duration + 'ms ease-out, opacity ' + duration + 'ms ease-out';
       el.style.willChange = 'transform, opacity';
       var extra = '';
-      var opacity = '1';
+      // Keyboard motion temporarily hides widgets; restoring them must retain authored opacity.
+      var opacity = el.getAttribute('data-ripley-button-opacity') || '1';
       var events = '';
       if (isKeyboard && onFocus) {
         applyPanel(el, open);

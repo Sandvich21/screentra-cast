@@ -233,6 +233,10 @@ function renderInteractive(w){
  const rotation=Math.max(-180,Math.min(180,Number.isFinite(Number(p.rotation))?Number(p.rotation):0));
  const el=document.createElement('div'); el.className='widget interactive-preview-widget'; el.style.left=(Number(w.x)||0)+'%'; el.style.top=(Number(w.y)||0)+'%'; el.style.width=(Number(w.w)||0.1)+'%'; el.style.height=(Number(w.h)||0.1)+'%'; el.style.zIndex=Number(w.z)||1; el.style.transform='rotate('+rotation+'deg)'; el.style.transformOrigin='center center';
  const box=document.createElement('div'); box.className='interactive-preview-box'; el.appendChild(box);
+ if(t==='button'){
+  const n=typeof p.opacity==='number'||(typeof p.opacity==='string'&&p.opacity.trim())?Number(p.opacity):NaN;
+  box.style.opacity=String(Number.isFinite(n)?Math.round(Math.max(0,Math.min(100,n)))/100:1);
+ }
  if(t==='textbox'){box.innerHTML='<label>'+esc(p.label||'Text')+'<input data-preview-value="value" value="'+esc(p.value||'')+'" placeholder="'+esc(p.placeholder||'')+'"></label>';box.querySelector('input').addEventListener('change',function(){submitInteractive(w,{value:this.value},el);});}
  else if(t==='dropdown'){box.innerHTML='<label>'+esc(p.label||'Choose')+'<select data-preview-value="selected"><option value="">— Select —</option>'+((p.options||[]).map(function(o){return '<option value="'+esc(o)+'">'+esc(o)+'</option>';}).join(''))+'</select></label>';box.querySelector('select').addEventListener('change',function(){submitInteractive(w,{selected:this.value},el);});}
  else if(t==='checkbox'){box.innerHTML='<label><input type="checkbox" data-preview-value="checked"> '+esc(p.label||'Checkbox')+'</label>';box.querySelector('input').addEventListener('change',function(){submitInteractive(w,{checked:this.checked},el);});}

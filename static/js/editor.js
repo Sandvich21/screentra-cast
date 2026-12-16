@@ -1932,7 +1932,7 @@ const Editor = {
     const choiceShell = sharedInteractive && RipleyInteractive.choiceStyled && RipleyInteractive.choiceStyled(w);
     const modernShell = choiceShell || (sharedInteractive && previewLayout && RipleyInteractive.isModern(previewLayout));
     return `<div class="interactive-widget${modernShell ? ' ix-shell' : ''} ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" data-wtype="${this.esc(w.type || w.widget_type || '')}" style="left:${x}%;top:${y}%;width:${drawWidth}%;height:${drawHeight}%;z-index:${z};transform:${transform};transform-origin:center center;opacity:${opacity};pointer-events:${events};will-change:transform,opacity${modernShell ? ';overflow:hidden' : ''}">
-      <div class="interactive-widget-content${sharedInteractive ? ' ix-shared' : ''}">${this.layoutWidgetInner(w)}</div>
+      <div class="interactive-widget-content${sharedInteractive ? ' ix-shared' : ''}"${w.type === 'button' ? ` style="opacity:${this._buttonOpacityPercent(w.props?.opacity) / 100};"` : ''}>${this.layoutWidgetInner(w)}</div>
       ${touchBadge}
       <div class="rotation-handle" title="Drag to rotate" aria-label="Drag to rotate">↻</div>
       <div class="interactive-widget-label"><span class="interactive-widget-label-text">${this.esc(label)}</span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>
@@ -3014,7 +3014,7 @@ const Editor = {
     // radius, radius_tl/tr/br/bl, opacity, line_thickness.
     if (type === 'rectangle') return { ...base, w: 30, h: 20, props: { color: '#e94560', shape_mode: 'rectangle', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0, opacity: 100, line_thickness: 6 } };
     // Interactive widgets
-    if (type === 'button') return { ...base, w: 24, h: 10, props: { label: 'Go to layout', targetPageId: '', style: 'primary', action: 'page_switch' } };
+    if (type === 'button') return { ...base, w: 24, h: 10, props: { label: 'Go to layout', targetPageId: '', style: 'primary', action: 'page_switch', opacity: 100 } };
     if (type === 'dropdown') return { ...base, w: 28, h: 9, props: { label: 'Choose option', options: ['Option A', 'Option B', 'Option C'] } };
     if (type === 'checkbox') return { ...base, w: 24, h: 8, props: { label: 'I agree', checked: false } };
     if (type === 'checkbox-list') return { ...base, w: 30, h: 18, props: { label: 'Select items', options: ['First', 'Second', 'Third'] } };
@@ -3818,6 +3818,7 @@ const Editor = {
     const apiType = w.type === 'date' ? 'datetime' : (w.type === 'embed' ? 'webpage' : w.type);
     // Defaults content per type for layout widgets.
     let defaultsHtml = '';
+    let appearanceHtml = '';
     if (w.type === 'text') {
       defaultsHtml = `
         <div class="prop-group"><label>Content</label><textarea data-prop="content" rows="2" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(window.LayoutModel ? window.LayoutModel.textOf(p) : (p.content ?? p.text ?? ''))}</textarea></div>
@@ -3992,6 +3993,7 @@ const Editor = {
         const sel = (p.targetPageId || '') === l.id ? ' selected' : '';
         return `<option value="${this.esc(l.id)}"${sel}>${this.esc(l.interactive ? '🕹️ ' : '📐 ') + this.esc(l.name)}</option>`;
       })).join('');
+      appearanceHtml = `<div class="prop-group"><label>Opacity (%)<input type="number" data-prop="opacity" value="${this._buttonOpacityPercent(p.opacity)}" min="0" max="100" step="1" class="text-input" style="width:100%;padding:6px;"></label><small class="tpl-field-help">At 0%, the button is invisible but still responds to taps.</small></div>`;
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Button')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Action</label>
@@ -4162,12 +4164,12 @@ const Editor = {
       content: defaultsHtml + (extras.content || '') + addonHtml,
       data: '<div id="ix-data-slot"></div>' + (extras.data || ''),
       behavior: extras.behavior || '',
-      appearance: extras.appearance || '',
+      appearance: appearanceHtml + (extras.appearance || ''),
       text: extras.text || '',
       border: extras.border || '',
       position: positionHtml,
       advanced: presetHtml + `<div class="prop-group"><label>Widget id</label><input class="text-input" value="${this.esc(w.id || '')}" readonly style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>`,
-    }) : `${defaultsHtml}<div id="ix-data-slot"></div>${positionHtml}`;
+    }) : `${defaultsHtml}${appearanceHtml}<div id="ix-data-slot"></div>${positionHtml}`;
     E.props.insertAdjacentHTML('beforeend', `
       <div class="tpl-widget-actions" style="display:flex;gap:.5rem;margin:0 0 .75rem 0;">
         <button type="button" id="btn-duplicate-widget" class="btn btn-secondary" style="flex:1;">\u2398 Duplicate</button>
@@ -4406,7 +4408,7 @@ const Editor = {
       };
     });
     E.props.querySelectorAll('[data-prop]').forEach(i => {
-      i.oninput = i.onchange = () => {
+      i.oninput = i.onchange = (event) => {
         const k = i.dataset.prop;
         // Re-resolve `w` from the live layout each event so prop edits
         // keep hitting the object the canvas is actually rendering, even
@@ -4442,6 +4444,10 @@ const Editor = {
           }
         } else if (k === 'control_checked_color' || k === 'control_unchecked_color') {
           if (/^#[0-9a-fA-F]{6}$/.test(i.value)) live.props[k] = i.value;
+        } else if (choiceType === 'button' && k === 'opacity') {
+          if (event?.type === 'input' && i.value === '') return;
+          live.props.opacity = this._buttonOpacityPercent(i.value);
+          if (event?.type !== 'input') i.value = String(live.props.opacity);
         } else if (i.type === 'checkbox') live.props[k] = i.checked;
         else if (k === 'output_fps') {
           const parsed = Number(i.value);
@@ -4943,6 +4949,11 @@ const Editor = {
       this.saveCurrent();
       this.renderCanvas();
     };
+  },
+
+  _buttonOpacityPercent(value) {
+    const n = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
+    return Number.isFinite(n) ? Math.round(Math.max(0, Math.min(100, n))) : 100;
   },
 
   _buttonContrast(color) {

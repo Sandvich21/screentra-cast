@@ -31,7 +31,7 @@
     calendar: ['max_events', 'time_format', 'color', 'font_family', 'template', 'accent_color', 'include_weather', 'lat', 'lon', 'rotation'],
     news: ['feedUrl', 'speed', 'font_family', 'rotation'],
     rectangle: ['color', 'shape_mode', 'radius', 'radius_tl', 'radius_tr', 'radius_br', 'radius_bl', 'opacity', 'line_thickness', 'rotation'],
-    button: ['label', 'action', 'targetPageId', 'targetSoundWidgetId', 'fontSize', 'fit', 'appearance', 'background', 'text_color_auto', 'text_color', 'image_url', 'font_family', 'rotation'],
+    button: ['label', 'action', 'targetPageId', 'targetSoundWidgetId', 'fontSize', 'fit', 'appearance', 'opacity', 'background', 'text_color_auto', 'text_color', 'image_url', 'font_family', 'rotation'],
     dropdown: ['label', 'options', 'selected', 'font_family', 'options_from', 'options_table_id', 'options_value_key', 'options_label_key', 'options_sort', 'options_dedupe', 'options_hide_filled', 'options_filled_key', 'rotation'],
     checkbox: ['label', 'checked', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
     'checkbox-list': ['label', 'options', 'checkedValues', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
@@ -263,7 +263,8 @@
       const key = input.dataset.prop || input.dataset.field || (input.hasAttribute('data-prop-options') ? 'options' : '');
       const group = input.closest('.prop-group') || input.closest('[data-inspector-key]');
       const moving = liftGroup(group);
-      const target = root.querySelector(`[data-section-body="${groupFor(key)}"]`);
+      const section = key === 'opacity' && (w.type || w.widget_type) === 'button' ? 'appearance' : groupFor(key);
+      const target = root.querySelector(`[data-section-body="${section}"]`);
       if (moving && target && moving.parentElement !== target && !target.contains(moving)) target.appendChild(moving);
       const rule = showIf[key];
       if (group && rule) group.hidden = !rule(props);
