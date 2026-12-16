@@ -1,8 +1,7 @@
-//! Directory tables: a unique key, CSV import, hand edits, and kiosk search.
+//! Shared data-table features: unique keys, CSV import, hand edits, and kiosk search.
 //!
-//! Submission tables never reach this module's write paths. Search reads the
-//! columns a published directory box asked to show, and leaves every other
-//! personal column out of the response.
+//! All data tables share these capabilities. Search reads only the columns a
+//! published widget asked to show, and leaves every other personal column out.
 
 use super::{
     audit_stmt, build_field, commit_schema, is_blank, load_fields, load_table, now, q, st, st_expect, tx, tx_err, x,
@@ -39,14 +38,9 @@ pub struct TableLookup {
 
 pub fn normalize_kind(kind: &str) -> Result<&'static str, String> {
     match kind.trim() {
-        "" | "submissions" => Ok(KIND_SUBMISSIONS),
-        "directory" => Ok(KIND_DIRECTORY),
-        _ => Err("Table kind must be submissions or directory".into()),
+        "" | KIND_SUBMISSIONS | KIND_DIRECTORY => Ok(KIND_DIRECTORY),
+        _ => Err("Unrecognized legacy table kind".into()),
     }
-}
-
-pub fn is_directory(table: &TableRow) -> bool {
-    table.kind == KIND_DIRECTORY
 }
 
 fn is_table_source(value: &Value) -> bool {
@@ -220,11 +214,6 @@ pub async fn search_table(repo: &ClientRepository, lookup: &TableLookup, query: 
         return Ok(Vec::new());
     };
     if table.archived_at.is_some() {
-        return Ok(Vec::new());
-    }
-    let expect_directory = lookup.mode != "signins";
-    if is_directory(&table) != expect_directory {
-        log::warn!("directory search table {} is not a {} table", table.id, lookup.mode);
         return Ok(Vec::new());
     }
     let fields = load_fields(repo, &table.id).await?;
@@ -687,7 +676,7 @@ fn plan_json(plan: &ImportPlan, fields: &[FieldSpec], mask: bool, committed: boo
 async fn live_rows(repo: &ClientRepository, table_id: &str) -> Result<Vec<LiveRow>, OpError> {
     let rows = q(repo, "SELECT id, values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL ORDER BY received_at, id LIMIT ?2", &[DVal::t(table_id), DVal::i((MAX_LIVE_ROWS + 1) as i64)]).await?;
     if rows.len() > MAX_LIVE_ROWS {
-        return Err(OpError::Invalid(format!("This directory has more than {MAX_LIVE_ROWS} rows. Split the import.")));
+        return Err(OpError::Invalid(format!("This table has more than {MAX_LIVE_ROWS} rows. Split the import.")));
     }
     Ok(rows
         .iter()
@@ -697,9 +686,6 @@ async fn live_rows(repo: &ClientRepository, table_id: &str) -> Result<Vec<LiveRo
 
 async fn prepare(repo: &ClientRepository, table_id: &str, payload: &ImportPayload) -> Result<(TableRow, Vec<FieldSpec>, Vec<LiveRow>, ImportPlan), OpError> {
     let table = load_table(repo, table_id).await?.ok_or_else(|| OpError::NotFound("Table not found".into()))?;
-    if !is_directory(&table) {
-        return Err(OpError::Conflict("Import a CSV into a directory table. Kiosk submission tables only grow when a form is submitted.".into()));
-    }
     if table.archived_at.is_some() {
         return Err(OpError::Conflict("Restore this table before importing".into()));
     }
@@ -712,7 +698,7 @@ async fn prepare(repo: &ClientRepository, table_id: &str, payload: &ImportPayloa
         let fields = load_fields(repo, table_id).await?;
         let locked = fields.iter().find(|f| f.id == table.key_field_id.as_deref().unwrap_or(""));
         if locked.is_some_and(|f| f.key != key) {
-            return Err(OpError::Invalid(format!("This directory's key column is \"{}\"", locked.map(|f| f.label.as_str()).unwrap_or("the chosen field"))));
+            return Err(OpError::Invalid(format!("This table's key column is \"{}\"", locked.map(|f| f.label.as_str()).unwrap_or("the chosen field"))));
         }
     }
     let (header, csv_rows) = parse_csv(&payload.csv).map_err(OpError::Invalid)?;
@@ -869,9 +855,6 @@ pub async fn commit_import(repo: &ClientRepository, table_id: &str, payload: &Im
 }
 
 pub async fn set_directory_key(repo: &ClientRepository, table: &TableRow, key: &str, actor: Option<&str>) -> Result<TableRow, OpError> {
-    if !is_directory(table) {
-        return Err(OpError::Conflict("Only a directory table has a key column".into()));
-    }
     let key = key.trim();
     if key.is_empty() {
         return Err(OpError::Invalid("Choose a key column".into()));
@@ -919,10 +902,7 @@ pub async fn set_directory_key(repo: &ClientRepository, table: &TableRow, key: &
     load_table(repo, &table.id).await?.ok_or_else(|| OpError::Internal("table vanished".into()))
 }
 
-fn directory_table(table: &TableRow) -> Result<&TableRow, OpError> {
-    if !is_directory(table) {
-        return Err(OpError::Conflict("Add and edit rows by hand on a directory table. Kiosk submissions stay as they were submitted.".into()));
-    }
+fn editable_table(table: &TableRow) -> Result<&TableRow, OpError> {
     if table.archived_at.is_some() {
         return Err(OpError::Conflict("Restore this table before changing its rows".into()));
     }
@@ -939,7 +919,7 @@ pub async fn save_directory_record(
     actor: Option<&str>,
 ) -> Result<Value, OpError> {
     let table = load_table(repo, table_id).await?.ok_or_else(|| OpError::NotFound("Table not found".into()))?;
-    directory_table(&table)?;
+    editable_table(&table)?;
     let fields = load_fields(repo, table_id).await?;
     let existing = if let Some(id) = record_id {
         if !super::valid_record_id(id) {
@@ -1155,7 +1135,7 @@ async fn directory_device(repo: &ClientRepository, table_id: &str, code: &str) -
         return Ok(None);
     }
     let Some(table) = load_table(repo, table_id).await? else { return Ok(None) };
-    if !is_directory(&table) || table.archived_at.is_some() {
+    if table.archived_at.is_some() {
         return Ok(None);
     }
     let fields = load_fields(repo, table_id).await?;
@@ -1410,8 +1390,8 @@ pub async fn apply_kiosk_update(
     let Some(update) = capture.get("row_update").and_then(|v| serde_json::from_value::<super::RowUpdate>(v.clone()).ok()) else {
         return Err(bad(StatusCode::CONFLICT, "This layout does not update a row".into()));
     };
-    if !is_directory(table) || table.archived_at.is_some() {
-        return Err(bad(StatusCode::CONFLICT, "The directory table for this layout is not available".into()));
+    if table.archived_at.is_some() {
+        return Err(bad(StatusCode::CONFLICT, "The table for this layout is not available".into()));
     }
     let widget_keys = capture.get("widget_keys").and_then(Value::as_object);
     let from_widget = payload.widget_values.get(&update.match_widget_id).map(cell_text).filter(|s| !s.is_empty());
@@ -1467,7 +1447,7 @@ pub async fn apply_kiosk_update(
         (0, Map::new())
     } else {
         match load_table(repo, &log_table).await {
-            Ok(Some(log)) if log.archived_at.is_none() && !is_directory(&log) => {
+            Ok(Some(log)) if log.archived_at.is_none() => {
                 let log_fields = load_fields(repo, &log.id).await.unwrap_or_default();
                 let mut kept = Map::new();
                 for (key, value) in &patch {

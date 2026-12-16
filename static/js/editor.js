@@ -2928,9 +2928,9 @@ const Editor = {
       return `<div class="prop-group"><label>Sign-in table</label><select id="dir-open-table" data-prop="open_table_id" class="select" style="${style}"><option value="${this.esc(currentId)}">${currentId ? this.esc(currentId) : 'Loading tables…'}</option></select></div>
         <div class="prop-group"><label>Name column</label><select id="dir-open-name" data-prop="open_name_key" class="select" style="${style}"><option value="${this.esc(currentKey)}">${currentKey ? this.esc(currentKey) : 'Loading columns…'}</option></select></div>`;
     }
-    const submissions = (ctx.tables || []).filter((t) => !t.archived_at && t.kind !== 'directory');
-    let opts = '<option value="">This form\'s table</option>' + submissions.map((t) => `<option value="${this.esc(t.id)}" ${t.id === currentId ? 'selected' : ''}>${this.esc(t.name)}</option>`).join('');
-    if (currentId && !submissions.some((t) => t.id === currentId)) opts += `<option value="${this.esc(currentId)}" selected>${this.esc(currentId)}</option>`;
+    const tables = (ctx.tables || []).filter((t) => !t.archived_at);
+    let opts = '<option value="">This form\'s table</option>' + tables.map((t) => `<option value="${this.esc(t.id)}" ${t.id === currentId ? 'selected' : ''}>${this.esc(t.name)}</option>`).join('');
+    if (currentId && !tables.some((t) => t.id === currentId)) opts += `<option value="${this.esc(currentId)}" selected>${this.esc(currentId)}</option>`;
     const detail = currentId && ctx.fields ? ctx.fields[currentId] : null;
     const cols = ((detail && detail.fields) || []).filter((f) => f.hidden_in_version == null);
     let nameOpts = '<option value="">Choose a column</option>' + cols.map((f) => `<option value="${this.esc(f.key)}" ${f.key === currentKey ? 'selected' : ''}>${this.esc(f.label || f.key)}</option>`).join('');
@@ -3070,7 +3070,7 @@ const Editor = {
       const note = ctx && !ctx.loading && !googleOn ? ' (not set up)' : '';
       html += `<option value="google" ${kind === 'google' ? 'selected' : ''}>Google directory${note}</option>`;
     }
-    html += `<option value="directory_table" ${kind === 'directory_table' ? 'selected' : ''}>Directory table</option>`;
+    html += `<option value="directory_table" ${kind === 'directory_table' ? 'selected' : ''}>Table lookup</option>`;
     html += `<option value="signins" ${kind === 'signins' ? 'selected' : ''}>Today's sign-ins</option>`;
     return html;
   },
@@ -3081,7 +3081,7 @@ const Editor = {
     const kind = this._directoryKind(p);
     const ctx = this._dirCtx || { loading: true, tables: [], fields: {} };
     if (ctx.loading) return '<p class="tpl-field-help" style="color:#888;">Loading tables…</p>';
-    const tables = (ctx.tables || []).filter((t) => !t.archived_at && (kind === 'signins' ? t.kind !== 'directory' : t.kind === 'directory'));
+    const tables = (ctx.tables || []).filter((t) => !t.archived_at);
     const options = ['<option value="">Choose a table</option>'].concat(tables.map((t) => `<option value="${this.esc(t.id)}" ${p.lookup_table_id === t.id ? 'selected' : ''}>${this.esc(t.name)}</option>`)).join('');
     const detail = p.lookup_table_id && ctx.fields ? ctx.fields[p.lookup_table_id] : null;
     let columns = '';
@@ -3108,9 +3108,9 @@ const Editor = {
         <div class="prop-group"><label>Fill form fields</label>${fills}<small class="tpl-field-help" style="display:block;color:#888;">A personal column is copied into the form only when it is also shown in the suggestion.</small></div>
       `;
     }
-    const noun = kind === 'signins' ? 'sign-in table' : 'directory table';
+    const noun = kind === 'signins' ? 'sign-in table' : 'table';
     return `
-      <div class="prop-group"><label>${kind === 'signins' ? "Today's sign-ins" : 'Directory table'}</label><select id="dir-lookup-table" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${options}</select><small class="tpl-field-help" style="display:block;color:#888;">${tables.length ? `Search matches the columns you tick on this ${noun}.` : `No ${noun} yet. Create one on the Data tables page.`}</small></div>
+      <div class="prop-group"><label>${kind === 'signins' ? "Today's sign-ins" : 'Table lookup'}</label><select id="dir-lookup-table" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${options}</select><small class="tpl-field-help" style="display:block;color:#888;">${tables.length ? `Search matches the columns you tick on this ${noun}.` : `No ${noun} yet. Create one on the Data tables page.`}</small></div>
       ${columns}
     `;
   },
@@ -3197,10 +3197,9 @@ const Editor = {
     if (ctx.loading) {
       return `<div class="prop-group"><label>Scan field</label><select id="checkin-scan" class="select" style="${field}">${scanOpts}</select></div><p class="tpl-field-help" style="color:#888;">Loading tables…</p>`;
     }
-    const submissions = (ctx.tables || []).filter((t) => !t.archived_at && t.kind !== 'directory');
-    const directories = (ctx.tables || []).filter((t) => !t.archived_at && t.kind === 'directory');
-    const subOpts = ['<option value="">Choose the check-out table</option>'].concat(submissions.map((t) => `<option value="${this.esc(t.id)}" ${p.open_table_id === t.id ? 'selected' : ''}>${this.esc(t.name)}</option>`)).join('');
-    const dirOpts = ['<option value="">None</option>'].concat(directories.map((t) => `<option value="${this.esc(t.id)}" ${p.directory_table_id === t.id ? 'selected' : ''}>${this.esc(t.name)}</option>`)).join('');
+    const tables = (ctx.tables || []).filter((t) => !t.archived_at);
+    const subOpts = ['<option value="">Choose the check-out table</option>'].concat(tables.map((t) => `<option value="${this.esc(t.id)}" ${p.open_table_id === t.id ? 'selected' : ''}>${this.esc(t.name)}</option>`)).join('');
+    const dirOpts = ['<option value="">None</option>'].concat(tables.map((t) => `<option value="${this.esc(t.id)}" ${p.directory_table_id === t.id ? 'selected' : ''}>${this.esc(t.name)}</option>`)).join('');
     const checkout = p.open_table_id && ctx.fields ? ctx.fields[p.open_table_id] : null;
     const deviceTable = p.directory_table_id && ctx.fields ? ctx.fields[p.directory_table_id] : null;
     const cols = (detail) => ((detail && detail.fields) || []).filter((f) => f.hidden_in_version == null);
@@ -3211,10 +3210,10 @@ const Editor = {
     return `
       <p class="tpl-field-help" style="color:#888;margin:0 0 .5rem;">After a scan, the kiosk shows who has that device. The canvas preview uses sample text.</p>
       <div class="prop-group"><label>Scan field</label><select id="checkin-scan" class="select" style="${field}">${scanOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">Turn on Scan mode on that text box or directory search box.</small></div>
-      <div class="prop-group"><label>Check-out table</label><select id="checkin-open" class="select" style="${field}">${subOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">The submissions table the check-out form writes. The latest open row whose device column matches the scan is shown.</small></div>
+      <div class="prop-group"><label>Check-out table</label><select id="checkin-open" class="select" style="${field}">${subOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">The table the check-out form writes. The latest open row whose device column matches the scan is shown.</small></div>
       <div class="prop-group"><label>Device column on that form</label><select id="checkin-device" class="select" style="${field}">${keyOpts(cols(checkout), p.device_key, '<option value="">Choose a column</option>')}</select></div>
       <div class="prop-group"><label>Person column</label><select id="checkin-name" class="select" style="${field}">${keyOpts(cols(checkout), p.name_key, '<option value="">Choose a column</option>')}</select></div>
-      <div class="prop-group"><label>Device directory</label><select id="checkin-directory" class="select" style="${field}">${dirOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional. Matches the scan to the directory key and can supply the device name and model.</small></div>
+      <div class="prop-group"><label>Device lookup table</label><select id="checkin-directory" class="select" style="${field}">${dirOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional. Matches the scan to a key column and can supply the device name and model.</small></div>
       <div class="prop-group"><label>Device name column</label><select id="checkin-device-name" class="select" style="${field}">${keyOpts(showFields, p.device_name_key, '<option value="">Choose a column</option>')}</select></div>
       <div class="prop-group"><label>Also show</label>${checks || '<p class="tpl-field-help">Pick a table to choose columns.</p>'}</div>
     `;
@@ -3241,7 +3240,7 @@ const Editor = {
     if (type === 'directory-person') {
       const sourceKind = this._directoryKind(p);
       return `
-        <div class="prop-group"><label>Source</label><select id="dir-source-kind" data-prop="source_kind" class="select" style="${style}">${this._directorySourceOptions(p)}</select><small class="tpl-field-help" style="display:block;color:#888;">Google directory is offered when that add-on is set up. A directory table or today's sign-ins searches data you keep on this server.</small></div>
+        <div class="prop-group"><label>Source</label><select id="dir-source-kind" data-prop="source_kind" class="select" style="${style}">${this._directorySourceOptions(p)}</select><small class="tpl-field-help" style="display:block;color:#888;">Google directory is offered when that add-on is set up. Table lookup and today's sign-ins search data you keep on this server.</small></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="include_email" ${p.include_email ? 'checked' : ''}> Store email on this name</label><small class="tpl-field-help" style="display:block;color:#888;">Suggestions appear after 2–3 characters. Email and department are sent to the screen only when this box, or another field, asks for them.</small></div>
         <div id="dir-google-only" style="${sourceKind === 'google' ? '' : 'display:none'}">
           <div class="prop-group"><label>Suggestions from</label><select data-prop="sources" class="select" style="${style}"><option value="directory" ${(p.sources || 'directory') === 'directory' ? 'selected' : ''}>Google directory</option><option value="open" ${p.sources === 'open' ? 'selected' : ''}>Today's open entries</option><option value="both" ${p.sources === 'both' ? 'selected' : ''}>Directory and open entries</option></select></div>

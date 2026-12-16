@@ -729,7 +729,10 @@ async fn directory_tables_import_upsert_replace_and_reject_bad_rows() {
         NewTable {
             name: "Visitors",
             description: None,
-            fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() }],
+            fields: vec![
+                FieldInput { label: Some("Badge".into()), field_type: Some("text".into()), ..Default::default() },
+                FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() },
+            ],
             source: "test",
             template_id: None,
             pii_level: None,
@@ -742,16 +745,16 @@ async fn directory_tables_import_upsert_replace_and_reject_bad_rows() {
     )
     .await
     .unwrap();
-    assert_eq!(subs.kind, "submissions");
+    assert_eq!(subs.kind, "directory", "the legacy submissions request creates the unified table model");
     assert!(subs.key_field_id.is_none());
-    let rejected = directory::commit_import(
+    let accepted = directory::commit_import(
         &repo,
         &subs.id,
         &import_payload("badge,name\n1,Ada\n", "upsert", vec![import_col("badge", 0, "badge"), import_col("name", 1, "name")]),
         None,
     )
     .await;
-    assert!(matches!(rejected, Err(OpError::Conflict(_))));
+    assert_eq!(accepted.unwrap()["adds"], json!(1));
 
     let (table, fields) = make_directory(&repo).await;
     assert_eq!(table.kind, "directory");
@@ -809,6 +812,53 @@ async fn directory_tables_import_upsert_replace_and_reject_bad_rows() {
 }
 
 #[tokio::test]
+async fn submission_tables_share_directory_import_and_row_editing() {
+    let repo = temp_repo().await;
+    let (table, _) = create_table(
+        &repo,
+        NewTable {
+            name: "Laptop inventory",
+            description: None,
+            fields: vec![
+                FieldInput { label: Some("Laptop number".into()), field_type: Some("integer".into()), ..Default::default() },
+                FieldInput { label: Some("Assigned to".into()), field_type: Some("text".into()), ..Default::default() },
+            ],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "submissions",
+            key_field: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    // An existing table may still carry its old kind value in storage.
+    x(&repo, "UPDATE data_tables SET kind = 'submissions' WHERE id = ?1", &[DVal::t(&table.id)]).await.unwrap();
+    assert_eq!(load_table(&repo, &table.id).await.unwrap().unwrap().kind, "directory");
+
+    let payload = directory::ImportPayload {
+        csv: "laptop_number,assigned_to\n1,\n2,\n".into(),
+        mode: "append".into(),
+        key: "laptop_number".into(),
+        mapping: vec![import_col("laptop_number", 0, "laptop_number"), import_col("assigned_to", 1, "assigned_to")],
+    };
+    let imported = directory::commit_import(&repo, &table.id, &payload, None).await.unwrap();
+    assert_eq!(imported["adds"], json!(2));
+
+    let (rows, _) = list_records(&repo, &table.id, &RecordQuery::default(), &[], 10).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    let id = rows[0]["id"].as_str().unwrap().to_string();
+    let mut values = Map::new();
+    values.insert("laptop_number".into(), rows[0]["values"]["laptop_number"].clone());
+    values.insert("assigned_to".into(), json!("Ada"));
+    let updated = directory::save_directory_record(&repo, &table.id, Some(&id), values, false, Some("clerk")).await.unwrap();
+    assert_eq!(updated["values"]["assigned_to"], json!("Ada"));
+}
+
+#[tokio::test]
 async fn directory_rows_are_edited_by_hand_and_personal_values_stay_put() {
     let repo = temp_repo().await;
     let (table, _) = make_directory(&repo).await;
@@ -846,9 +896,9 @@ async fn directory_rows_are_edited_by_hand_and_personal_values_stay_put() {
     )
     .await
     .unwrap();
-    assert_eq!(subs.kind, "submissions");
-    let err = directory::save_directory_record(&repo, &subs.id, None, Map::new(), false, Some("ada")).await.unwrap_err();
-    assert!(matches!(err, OpError::Conflict(_)));
+    assert_eq!(subs.kind, "directory");
+    let added = directory::save_directory_record(&repo, &subs.id, None, Map::new(), false, Some("ada")).await.unwrap();
+    assert!(added["id"].as_str().is_some());
 }
 
 #[tokio::test]
@@ -1306,6 +1356,8 @@ async fn dropdown_options_hide_rows_that_already_have_a_value() {
 async fn update_matching_row_refuses_overwrites_clears_and_does_not_race() {
     let repo = temp_repo().await;
     let (table, fields) = laptop_directory(&repo).await;
+    // Simulate pre-unification records: the runtime must treat these as normal tables.
+    x(&repo, "UPDATE data_tables SET kind = 'submissions' WHERE id = ?1", &[DVal::t(&table.id)]).await.unwrap();
     for number in ["2", "3", "4"] {
         directory::save_directory_record(&repo, &table.id, None, row_values(number, ""), false, Some("ada")).await.unwrap();
     }
@@ -1315,6 +1367,7 @@ async fn update_matching_row_refuses_overwrites_clears_and_does_not_race() {
         fields: vec![text_field("Laptop number", "laptop_number"), text_field("Checked-OUT Name", "checked_out_name")],
         source: "test", template_id: None, pii_level: None, slug: None, id: None, kind: "submissions", key_field: None,
     }, Some("ada")).await.unwrap();
+    x(&repo, "UPDATE data_tables SET kind = 'submissions' WHERE id = ?1", &[DVal::t(&log.id)]).await.unwrap();
     let layout_id = uuid::Uuid::new_v4().to_string();
     let mut layout: crate::models::Layout = serde_json::from_value(json!({
         "id": layout_id, "name": "Checkout", "interactive": true, "canvas_orientation": "landscape",

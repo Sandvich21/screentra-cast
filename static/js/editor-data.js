@@ -236,8 +236,8 @@
       const mapped = formWidgets.filter((w) => mapOf(w, 'data')).length;
       const ru = D.row_update || { mode: 'insert' };
       const updating = ru.mode === 'update';
-      const shownTables = updating ? tables.filter((x) => x.kind === 'directory' || x.id === D.table_id) : tables;
-      const logs = tables.filter((x) => x.kind !== 'directory');
+      const shownTables = tables.filter((x) => !x.archived_at || x.id === D.table_id);
+      const logs = tables.filter((x) => !x.archived_at);
       const fields = (D._fields && D._fields.tableId === D.table_id && D._fields.fields) || [];
       const col = (selected, blank) => `<option value="">${blank}</option>` + fields.map((f) => `<option value="${esc(f.key)}" ${selected === f.key ? 'selected' : ''}>${esc(f.label || f.key)}</option>`).join('');
       const clears = new Set(ru.clear_keys || []);
@@ -247,11 +247,11 @@
             <option value="insert" ${updating ? '' : 'selected'}>Add a new row</option>
             <option value="update" ${updating ? 'selected' : ''}>Update the matching row</option>
           </select>
-          <small class="tpl-field-help" style="display:block;color:#888;">Update finds one directory row, for example the laptop number, and writes the mapped fields onto it.</small>
+          <small class="tpl-field-help" style="display:block;color:#888;">Update finds one row by its key column, for example a laptop number, and writes the mapped fields onto it.</small>
         </div>
-        <div class="prop-group"><label>${updating ? 'Directory table to update' : 'Save submissions to'}</label>
+        <div class="prop-group"><label>${updating ? 'Table to update' : 'Save to table'}</label>
           <select id="ix-table" style="${inputStyle}">
-            <option value="">${updating ? '— Choose a directory table —' : "— Don't save to a table —"}</option>
+            <option value="">${updating ? '— Choose a table —' : "— Don't save to a table —"}</option>
             ${(shownTables.length ? shownTables : tables).map((x) => `<option value="${esc(x.id)}" ${D.table_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}
           </select>
           ${!updating && formWidgets.length ? `<button type="button" class="btn btn-secondary btn-sm" id="ix-from-layout" style="width:100%;margin-top:6px;">＋ Create a table from this form</button>` : ''}
@@ -260,9 +260,9 @@
           <small class="tpl-field-help" style="display:block;color:#888;margin:2px 0 6px;">Choose a widget's role as <b>Match key</b> in the Widget mapping section below. Its match column can be set in that row's More panel.</small>
           <div class="prop-group"><label>If the field already has a value</label><select id="ix-occupied" style="${inputStyle}"><option value="refuse" ${ru.on_occupied === 'overwrite' ? '' : 'selected'}>Refuse and say it is already checked out</option><option value="overwrite" ${ru.on_occupied === 'overwrite' ? 'selected' : ''}>Overwrite it</option></select></div>
           <div class="prop-group" id="ix-guard-wrap" ${ru.on_occupied === 'overwrite' ? 'hidden' : ''}><label>Field to check</label><select id="ix-guard-key" style="${inputStyle}">${col(ru.guard_key, 'Choose a column')}</select><small class="tpl-field-help" style="display:block;color:#888;">Refuse when this column is already filled. A checkout uses Checked-OUT Name.</small></div>
-          <div class="prop-group"><label>Clear these fields</label>${fields.length ? fields.map((f) => { const source = formWidgets.filter((w) => { const mapped = mapOf(w, 'data'); const field = (D._fields && D._fields.fields || []).find((x) => (x.id || x.key) === mapped); return field && (field.key || field.id) === f.key; }).map(widgetName); return `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0;"><input type="checkbox" data-clear-key="${esc(f.key)}" ${clears.has(f.key) ? 'checked' : ''}> <span>${esc(f.label || f.key)}${source.length ? `<small class="ix-map-muted"> · filled by ${esc(source.join(', '))}</small>` : ''}</span></label>`; }).join('') : '<small class="tpl-field-help">Choose the directory table to pick columns. A check-in clears Checked-OUT Name.</small>'}</div>
+          <div class="prop-group"><label>Clear these fields</label>${fields.length ? fields.map((f) => { const source = formWidgets.filter((w) => { const mapped = mapOf(w, 'data'); const field = (D._fields && D._fields.fields || []).find((x) => (x.id || x.key) === mapped); return field && (field.key || field.id) === f.key; }).map(widgetName); return `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0;"><input type="checkbox" data-clear-key="${esc(f.key)}" ${clears.has(f.key) ? 'checked' : ''}> <span>${esc(f.label || f.key)}${source.length ? `<small class="ix-map-muted"> · filled by ${esc(source.join(', '))}</small>` : ''}</span></label>`; }).join('') : '<small class="tpl-field-help">Choose a table to pick columns. A check-in clears the checked-out name.</small>'}</div>
           <div class="prop-group"><label>Write the time to</label><select id="ix-stamp-key" style="${inputStyle}">${col(ru.stamp_key, "Don't write a time")}</select></div>
-          <div class="prop-group"><label>Also log a new row to</label><select id="ix-log-table" style="${inputStyle}"><option value="">Don't keep a separate log</option>${logs.map((x) => `<option value="${esc(x.id)}" ${ru.log_table_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional submissions table. Each checkout or check-in also appends one history row.</small></div>
+          <div class="prop-group"><label>Also log a new row to</label><select id="ix-log-table" style="${inputStyle}"><option value="">Don't keep a separate log</option>${logs.map((x) => `<option value="${esc(x.id)}" ${ru.log_table_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional separate table for a checkout or check-in history row.</small></div>
         </div>
         ${t && t.id === D.table_id ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 6px;">Table version v${esc(t.schema_version)}.</small>` : ''}
         ${(info.data && info.data.errors || []).map((m) => `<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ ${esc(m)}</div>`).join('')}
@@ -856,7 +856,7 @@
         const kind = this._directoryKind ? this._directoryKind(p) : p.source_kind;
         const table = (this._dirCtx && this._dirCtx.tables || []).find((t) => t.id === p.lookup_table_id);
         const key = p.label_key || (p.search_keys || [])[0];
-        source = 'Source: ' + (kind === 'google' ? 'Google staff directory' : kind === 'signins' ? 'Today’s sign-ins' : 'directory table' + (table ? ' ' + table.name : '') + (key ? ' > ' + key : ''));
+        source = 'Source: ' + (kind === 'google' ? 'Google staff directory' : kind === 'signins' ? 'Today’s sign-ins' : 'table lookup' + (table ? ' ' + table.name : '') + (key ? ' > ' + key : ''));
       }
       if (source) lines.push(`<small class="ix-map-muted">${esc(source)}</small>`);
       if (type === 'textbox' && p.fill_from && p.fill_from !== 'none') lines.push(`<small class="ix-map-muted">Filled from directory: ${esc(p.fill_from)}</small>`);

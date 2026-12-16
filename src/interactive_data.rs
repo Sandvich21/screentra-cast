@@ -34,8 +34,8 @@ pub const STORE_CLIENT_ADDRESS: bool = false;
 pub const DEFAULT_RETENTION_DAYS: Option<i64> = None;
 /// Q6: only published revisions write data (drafts and previews never do).
 pub const REQUIRE_PUBLISHED_REVISION: bool = true;
-/// Q2: records are read-only for admins (soft delete only, audited).
-pub const RECORDS_EDITABLE: bool = false;
+/// Shared tables support audited record editing, regardless of original kind.
+pub const RECORDS_EDITABLE: bool = true;
 /// Legacy `/api/interactive/submit` stays open for old players (Q10: enforcement
 /// can be switched on with SIGNAGE_LEGACY_SUBMIT_REQUIRE_CAPABILITY=1).
 pub fn legacy_submit_requires_capability() -> bool {
@@ -226,7 +226,7 @@ pub struct TableRow {
     pub created_at: String,
     pub updated_at: String,
     pub created_by: Option<String>,
-    /// `submissions` (kiosk forms) or `directory` (imported / hand-edited rows).
+    /// Compatibility field: persisted legacy kinds are exposed as the shared model.
     pub kind: String,
     pub key_field_id: Option<String>,
 }
@@ -252,7 +252,9 @@ fn table_from_row(r: &[DVal]) -> TableRow {
         created_at: r[12].s(),
         updated_at: r[13].s(),
         created_by: r[14].text(),
-        kind: r.get(15).map(|v| v.s()).filter(|k| k == "directory").unwrap_or_else(|| "submissions".into()),
+        // Preserve one runtime type while old SQLite/Postgres rows may still
+        // carry either legacy kind value in storage.
+        kind: directory::KIND_DIRECTORY.into(),
         key_field_id: r.get(16).and_then(|v| v.text()).filter(|s| !s.is_empty()),
     }
 }
@@ -1004,9 +1006,9 @@ pub(crate) struct NewTable<'a> {
     pub pii_level: Option<&'a str>,
     pub slug: Option<String>,
     pub id: Option<String>,
-    /// `submissions` or `directory`. Empty means submissions.
+    /// Legacy input accepted for compatibility; all new tables use the shared model.
     pub kind: &'a str,
-    /// Field key of the directory table's unique key column.
+    /// Optional field key for this table's unique key column.
     pub key_field: Option<&'a str>,
 }
 
@@ -1491,14 +1493,14 @@ pub(crate) async fn attach_data_capture(repo: &ClientRepository, layout: &mut cr
     errors.extend(parts.google_errors.clone());
     if let Some(update) = binding.row_update.as_ref() {
         match &parts.data {
-            Some((table, _)) if table.kind == directory::KIND_DIRECTORY => {}
-            Some(_) => errors.push("Update the matching row needs a directory table.".into()),
-            None => errors.push("Choose the directory table to update.".into()),
+            Some((table, _)) if table.archived_at.is_none() => {}
+            Some(_) => errors.push("Restore the table before updating a matching row.".into()),
+            None => errors.push("Choose the table to update.".into()),
         }
         if let Some(log_id) = update.log_table_id.as_deref() {
             match load_table(repo, log_id).await? {
-                Some(table) if table.archived_at.is_none() && table.kind != directory::KIND_DIRECTORY => {}
-                Some(_) => errors.push("Also log to needs a submissions table.".into()),
+                Some(table) if table.archived_at.is_none() => {}
+                Some(_) => errors.push("Restore the log table before using it.".into()),
                 None => errors.push("The log table is not available.".into()),
             }
         }
@@ -2495,7 +2497,7 @@ pub(crate) struct CreateTablePayload {
     fields: Vec<FieldInput>,
     #[serde(default)]
     template: Option<String>,
-    /// `submissions` (default) or `directory`. Ignored when a template is chosen.
+    /// Legacy input accepted for compatibility; ignored when a template is chosen.
     #[serde(default)]
     kind: Option<String>,
     #[serde(default)]
@@ -2522,7 +2524,7 @@ pub(crate) async fn get_table_handler(State(repo): State<ClientRepository>, Exte
     let used = used_by(&repo, &id).await?;
     let count = count_records(&repo).await?.into_iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or(0);
     let unmatched = unmatched(&repo, &id).await?;
-    Ok(Json(json!({"table": table, "fields": fields, "used_by": used, "record_count": count, "unmatched": unmatched, "records_editable": table.kind == directory::KIND_DIRECTORY || RECORDS_EDITABLE, "can_purge": principal.role == "admin"})))
+    Ok(Json(json!({"table": table, "fields": fields, "used_by": used, "record_count": count, "unmatched": unmatched, "records_editable": RECORDS_EDITABLE, "can_purge": principal.role == "admin"})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2537,7 +2539,7 @@ pub(crate) struct PatchTablePayload {
     pii_level: Option<String>,
     #[serde(default)]
     consent_text: Option<String>,
-    /// Directory tables: field id or field key of the unique key column.
+    /// Optional field id or key for this table's unique key column.
     #[serde(default)]
     key_field: Option<String>,
 }

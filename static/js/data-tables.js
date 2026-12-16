@@ -28,10 +28,7 @@
     if (vals.some((v) => v.length > 200 || v.includes('\n'))) return 'long_text';
     return 'text';
   }
-  function kindBadge(t) {
-    const directory = t && t.kind === 'directory';
-    return `<span class="dt-badge ${directory ? 'dt-badge-directory' : 'dt-badge-submissions'}">${directory ? 'Directory' : 'Submissions'}</span>`;
-  }
+
   function parseCsv(text) {
     const src = String(text || '').replace(/^\uFEFF/, '');
     const rows = [];
@@ -179,7 +176,7 @@
           <td></td>${hasExtras ? '<td></td>' : ''}<td></td><td></td><td></td>
         </tr>` : '';
     const empty = !records.length && !draft && !view.showGhost
-      ? `<tr><td colspan="${fields.length + 6}" class="dt-empty-row">${view.directory ? 'No rows yet. Import a CSV or add a row.' : 'No records yet. Bind a form layout to this table and publish it — submissions will appear here.'}</td></tr>`
+      ? `<tr><td colspan="${fields.length + 6}" class="dt-empty-row">No rows yet. Import a CSV, add a row, or bind a kiosk form to this table.</td></tr>`
       : '';
     return `
         <table class="dt-grid">
@@ -194,7 +191,7 @@
   }
 
   const DT = {
-    state: { tables: [], templates: [], fieldTypes: Object.keys(TYPE_LABELS), current: null, records: [], next: null, q: '', showHidden: false, tab: 'records', selected: new Set(), kindFilter: 'all', sort: null, draft: null },
+    state: { tables: [], templates: [], fieldTypes: Object.keys(TYPE_LABELS), current: null, records: [], next: null, q: '', showHidden: false, tab: 'records', selected: new Set(), sort: null, draft: null },
     root() { return document.getElementById('data-tables-root'); },
 
     toast(msg, kind) {
@@ -226,31 +223,27 @@
     renderList() {
       const root = this.root();
       const tables = this.state.tables;
-      const filter = this.state.kindFilter || 'all';
-      const matchKind = (t) => filter === 'all' || (filter === 'directory' ? t.kind === 'directory' : t.kind !== 'directory');
-      const active = tables.filter((t) => !t.archived_at && matchKind(t));
-      const archived = tables.filter((t) => t.archived_at && matchKind(t));
+      const active = tables.filter((t) => !t.archived_at);
+      const archived = tables.filter((t) => t.archived_at);
       const anyActive = tables.some((t) => !t.archived_at);
       const row = (t) => `
         <tr data-table-id="${esc(t.id)}" class="dt-table-row">
-          <td><strong>${esc(t.name)}</strong> ${kindBadge(t)}${t.source === 'legacy' ? ' <span class="dt-badge dt-badge-legacy">Imported</span>' : ''}${t.archived_at ? ' <span class="dt-badge">Archived</span>' : ''}<div class="dt-sub">${esc(t.description || '')}</div></td>
+          <td><strong>${esc(t.name)}</strong>${t.source === 'legacy' ? ' <span class="dt-badge dt-badge-legacy">Imported</span>' : ''}${t.archived_at ? ' <span class="dt-badge">Archived</span>' : ''}<div class="dt-sub">${esc(t.description || '')}</div></td>
           <td class="dt-num">${Number(t.record_count || 0).toLocaleString()}</td>
           <td class="dt-num">v${esc(t.schema_version)}</td>
           <td>${fmtTime(t.updated_at)}</td>
         </tr>`;
       root.innerHTML = `
         <div class="dt-toolbar">
-          <div><h2 class="dt-title">🗂 Data tables</h2><div class="dt-sub">Tables that your interactive layouts save into. Every record remembers the layout revision and table version it was collected with.</div></div>
+          <div><h2 class="dt-title">🗂 Data tables</h2><div class="dt-sub">One table can hold imported or hand-entered rows and kiosk form submissions. Set a key column when you need matching-row updates or CSV upserts.</div></div>
           <div class="dt-actions"><button class="btn btn-secondary" id="dt-refresh">↻ Refresh</button><button class="btn btn-primary" id="dt-new">＋ New table</button></div>
         </div>
-        ${anyActive ? `<div class="dt-filters"><button type="button" class="dt-tab${filter === 'all' ? ' active' : ''}" data-kind="all">All</button><button type="button" class="dt-tab${filter === 'submissions' ? ' active' : ''}" data-kind="submissions">Submissions</button><button type="button" class="dt-tab${filter === 'directory' ? ' active' : ''}" data-kind="directory">Directories</button></div>` : ''}
-        ${anyActive ? '' : '<div class="dt-emptystate"><div class="dt-emptystate-icon">🗂</div><h3>No data tables yet</h3><p>Start from a template (visitor sign-in, contact form, survey, event check-in) or a blank table, then bind a form layout to it. A directory table holds imported names the kiosk can search without Google.</p><button class="btn btn-primary" id="dt-new-empty">＋ New table</button></div>'}
-        ${anyActive && !active.length ? '<div class="dt-emptystate"><h3>Nothing in this view</h3><p>Switch All, Submissions, or Directories to see other tables.</p></div>' : ''}
+        ${anyActive ? '' : '<div class="dt-emptystate"><div class="dt-emptystate-icon">🗂</div><h3>No data tables yet</h3><p>Start from a template or a blank table. Import or enter rows directly, then bind a kiosk form to read from or write to the same table.</p><button class="btn btn-primary" id="dt-new-empty">＋ New table</button></div>'}
         ${active.length ? `<table class="dt-list"><thead><tr><th>Table</th><th class="dt-num">Records</th><th class="dt-num">Version</th><th>Updated</th></tr></thead><tbody>${active.map(row).join('')}</tbody></table>` : ''}
         ${archived.length ? `<details class="dt-archived"><summary>Archived (${archived.length})</summary><table class="dt-list"><tbody>${archived.map(row).join('')}</tbody></table></details>` : ''}`;
       root.querySelector('#dt-refresh').onclick = () => this.load();
       root.querySelector('#dt-new').onclick = () => this.showNewTable();
-      root.querySelectorAll('[data-kind]').forEach((b) => { b.onclick = () => { this.state.kindFilter = b.dataset.kind; this.renderList(); }; });
+
       const empty = root.querySelector('#dt-new-empty');
       if (empty) empty.onclick = () => this.showNewTable();
       root.querySelectorAll('.dt-table-row').forEach((tr) => { tr.onclick = () => this.openTable(tr.dataset.tableId); });
@@ -274,12 +267,7 @@
       this.modal(`
         <h3>New data table</h3>
         <label class="dt-label">Name<input id="dt-new-name" class="dt-input" maxlength="120" placeholder="e.g. Lobby visitors"></label>
-        <div class="dt-label">Kind</div>
-        <div class="dt-kind">
-          <label class="dt-check-label"><input type="radio" name="dt-kind" value="submissions" checked> Kiosk submissions</label>
-          <label class="dt-check-label"><input type="radio" name="dt-kind" value="directory"> Directory / imported data</label>
-        </div>
-        <p class="dt-sub" id="dt-kind-help">Submissions are filled in by a kiosk form. A directory is a list you import or edit, with one unique key column.</p>
+        <p class="dt-sub">Every table supports kiosk submissions, imported data, manual row edits, and lookup sources. Choose a key column later if you need row matching or CSV upsert.</p>
         <div id="dt-template-block">
         <div class="dt-label">Start from</div>
         <div class="dt-templates">${cards.map((t, i) => `
@@ -290,25 +278,16 @@
         </div>
         <div class="dt-modal-actions"><button class="btn btn-secondary" data-dt-close>Cancel</button><button class="btn btn-primary" id="dt-create">Create table</button></div>`,
       (box, close) => {
-        const templatesBox = box.querySelector('#dt-template-block');
-        const help = box.querySelector('#dt-kind-help');
-        const syncKind = () => {
-          const directory = (box.querySelector('input[name="dt-kind"]:checked') || {}).value === 'directory';
-          if (templatesBox) templatesBox.style.display = directory ? 'none' : '';
-          if (help) help.textContent = directory ? 'A directory starts blank. Add columns, pick a unique key, then import a CSV or type rows. The kiosk can search it without Google.' : 'Submissions are filled in by a kiosk form. A directory is a list you import or edit, with one unique key column.';
-        };
-        box.querySelectorAll('input[name="dt-kind"]').forEach((input) => { input.onchange = syncKind; });
         box.querySelectorAll('.dt-template').forEach((b) => {
           b.onclick = () => { box.querySelectorAll('.dt-template').forEach((x) => x.classList.remove('selected')); b.classList.add('selected'); };
         });
         box.querySelector('#dt-new-name').focus();
         box.querySelector('#dt-create').onclick = async () => {
-          const directory = (box.querySelector('input[name="dt-kind"]:checked') || {}).value === 'directory';
-          const template = directory ? '' : ((box.querySelector('.dt-template.selected') || {}).dataset?.template || '');
+          const template = (box.querySelector('.dt-template.selected') || {}).dataset?.template || '';
           const name = box.querySelector('#dt-new-name').value.trim();
           if (!template && !name) { this.toast('Give the table a name', 'err'); return; }
           try {
-            const res = await api('POST', '/api/data/tables', directory ? { name, kind: 'directory', fields: [] } : (template ? { template, name: name || undefined } : { name, kind: 'submissions', fields: [] }));
+            const res = await api('POST', '/api/data/tables', template ? { template, name: name || undefined } : { name, kind: 'directory', fields: [] });
             close();
             this.toast(`Created “${res.table.name}”`);
             this.openTable(res.table.id);
@@ -345,17 +324,16 @@
     renderTable() {
       const root = this.root();
       const { table, used_by: usedBy = [], record_count: count = 0, unmatched = [] } = this.state.current;
-      const directory = table.kind === 'directory';
       const hidden = this.fields(true).filter((f) => f.hidden_in_version != null);
       const layouts = [];
       usedBy.forEach((u) => { if (!layouts.find((l) => l.layout_id === u.layout_id)) layouts.push(u); });
       const keyFields = this.fields(false);
-      const keySelect = directory ? `<label class="dt-key">Key column <select id="dt-key-field" class="dt-input"><option value="" ${table.key_field_id ? '' : 'selected'}>Choose a key</option>${keyFields.map((f) => `<option value="${esc(f.id)}" ${table.key_field_id === f.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></label>` : '';
+      const keySelect = `<label class="dt-key">Key column <select id="dt-key-field" class="dt-input"><option value="" ${table.key_field_id ? '' : 'selected'}>Choose a key</option>${keyFields.map((f) => `<option value="${esc(f.id)}" ${table.key_field_id === f.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></label>`;
       root.innerHTML = `
         <div class="dt-toolbar">
           <div>
             <button class="dt-link" id="dt-back">← All tables</button>
-            <h2 class="dt-title">${esc(table.name)} <button class="dt-icon-btn" id="dt-rename" title="Rename table">✎</button> ${kindBadge(table)}${table.source === 'legacy' ? ' <span class="dt-badge dt-badge-legacy">Imported</span>' : ''}${table.archived_at ? ' <span class="dt-badge">Archived</span>' : ''}</h2>
+            <h2 class="dt-title">${esc(table.name)} <button class="dt-icon-btn" id="dt-rename" title="Rename table">✎</button>${table.source === 'legacy' ? ' <span class="dt-badge dt-badge-legacy">Imported</span>' : ''}${table.archived_at ? ' <span class="dt-badge">Archived</span>' : ''}</h2>
             <div class="dt-meta">
               <span>${Number(count).toLocaleString()} record${count === 1 ? '' : 's'}</span>
               <span>Table version v${esc(table.schema_version)}</span>
@@ -364,7 +342,7 @@
             </div>
           </div>
           <div class="dt-actions">
-            ${directory ? '<button class="btn btn-secondary" id="dt-import">⬆ Import CSV</button>' : ''}
+            <button class="btn btn-secondary" id="dt-import">⬆ Import CSV</button>
             <button class="btn btn-secondary" id="dt-form-layout" title="Make a ready-to-publish kiosk form layout bound to this table">🧾 Create form layout</button>
             <button class="btn btn-secondary" id="dt-export">⬇ Export CSV</button>
             ${table.archived_at ? '<button class="btn btn-secondary" id="dt-restore-table">Restore table</button>' : '<button class="btn btn-secondary" id="dt-archive">Archive</button>'}
@@ -379,7 +357,7 @@
           ${unmatched.length ? `<button class="dt-pill dt-pill-new" id="dt-unmatched">✨ New data (${unmatched.length}) — fields the form sent that the table doesn't have yet</button>` : ''}
           ${hidden.length ? `<button class="dt-pill" id="dt-hidden-toggle">${this.state.showHidden ? 'Hide' : 'Show'} ${hidden.length} hidden field${hidden.length === 1 ? '' : 's'}</button>` : ''}
           <input class="dt-input dt-search" id="dt-search" placeholder="Search records…" value="${esc(this.state.q)}">
-          ${directory ? '<button class="btn btn-secondary btn-sm" id="dt-add-row">＋ Add row</button>' : ''}
+          <button class="btn btn-secondary btn-sm" id="dt-add-row">＋ Add row</button>
           <button class="btn btn-secondary btn-sm" id="dt-delete-selected" disabled>Delete selected</button>
         </div>
         <div class="dt-body"><div class="dt-grid-wrap" id="dt-grid-wrap"></div><aside class="dt-panel" id="dt-panel" hidden></aside></div>`;
@@ -433,12 +411,10 @@
       if (!wrap) return;
       const fields = this.fields(this.state.showHidden);
       const table = (this.state.current && this.state.current.table) || {};
-      const directory = table.kind === 'directory';
-      const handEdit = directory && !table.archived_at && fields.length > 0;
+      const handEdit = !table.archived_at && fields.length > 0;
       wrap.innerHTML = buildGridHtml({
         fields,
         records: this.state.records,
-        directory,
         sort: this.state.sort,
         draft: handEdit ? this.state.draft : null,
         showGhost: handEdit,
@@ -477,13 +453,11 @@
       wrap.querySelectorAll('[data-select]').forEach((cb) => {
         cb.onchange = () => { if (cb.checked) this.state.selected.add(cb.dataset.select); else this.state.selected.delete(cb.dataset.select); this.updateDeleteButton(); };
       });
-      if (directory) {
-        wrap.querySelectorAll('tr[data-record-id]').forEach((tr) => {
-          tr.classList.add('dt-row-edit');
-          tr.title = 'Click to edit this row';
-          tr.onclick = (e) => { if (e.target.closest('input, button, a, select, textarea')) return; this.editRecord(tr.dataset.recordId); };
-        });
-      }
+      wrap.querySelectorAll('tr[data-record-id]').forEach((tr) => {
+        tr.classList.add('dt-row-edit');
+        tr.title = 'Click to edit this row';
+        tr.onclick = (e) => { if (e.target.closest('input, button, a, select, textarea')) return; this.editRecord(tr.dataset.recordId); };
+      });
       wrap.querySelectorAll('[data-ghost-key]').forEach((cell) => {
         cell.onclick = () => this.beginDraft(cell.dataset.ghostKey);
       });
@@ -928,8 +902,6 @@
     },
 
     editRecord(recordId) {
-      const directory = this.state.current.table.kind === 'directory';
-      if (!directory) return;
       const fields = this.fields(false);
       const record = recordId ? recordById(this.state.records, recordId) : null;
       const masked = !!this.state.piiMasked;
@@ -1035,7 +1007,7 @@
             ${headers.map((h, i) => { const selected = guess(h); const inferred = selected === '__create__' ? inferredFor(i) : ''; return `<tr><td>${esc(h || '(blank)')}</td><td><select class="dt-input" data-csv-col="${i}" data-inferred="${esc(inferred)}">${fieldOptions(selected, inferred)}</select></td></tr>`; }).join('')}
             </tbody></table>
             <label class="dt-label">Key column<select id="dt-import-key" class="dt-input" ${keyField ? 'disabled' : ''}>${(keyField ? [keyField.key] : keyChoices).map((k) => `<option value="${esc(k)}" ${keyField && keyField.key === k ? 'selected' : ''}>${esc((fields.find((f) => f.key === k) || {}).label || k)}</option>`).join('')}${keyField ? '' : '<option value="">A new field from the file — set it after you map columns</option>'}</select></label>
-            <p class="dt-sub">The key has to be one of the mapped fields. Create the column above, then pick it here if this directory does not have a key yet.</p>`;
+            <p class="dt-sub">The key has to be one of the mapped fields. Create the column above, then pick it here if this table does not have a key yet.</p>`;
           const keySel = box.querySelector('#dt-import-key');
           const refreshKey = () => {
             if (keyField || !keySel) return;

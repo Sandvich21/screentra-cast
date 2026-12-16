@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Unified data tables.** Tables created from forms and imported directories now use one runtime model. Every table supports CSV import/upsert/replace, unique-key configuration, hand row add/edit/delete, lookup/dropdown sources, and kiosk insert or matching-row update. Existing persisted kind values remain readable for compatibility; the editor no longer exposes separate table types.
+
 ## [v0.1.22-rc.2] — 2026-12-15 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-15-0.1.22-rc.2.md`](docs/release-notes/2026-12-15-0.1.22-rc.2.md). Not the latest stable release; `v0.1.20` is.
