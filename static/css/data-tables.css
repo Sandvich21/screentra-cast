@@ -13,6 +13,8 @@
 .dt-badge-legacy { color:#fde68a; border-color: rgba(253,230,138,.4); }
 .dt-badge-directory { color:#bfdbfe; border-color: rgba(147,197,253,.45); }
 .dt-badge-submissions { color:#bbf7d0; border-color: rgba(134,239,172,.4); }
+.dt-badge-delete { color:#fecaca; border-color:rgba(248,113,113,.55); }
+.dt-delete-notice { margin:.25rem 0 .65rem; color:#fca5a5; }
 .dt-filters { display:flex; gap:.25rem; margin:0 0 .85rem; }
 .dt-key { display:inline-flex; align-items:center; gap:.4rem; }
 .dt-key select { width:auto; min-width:8rem; }

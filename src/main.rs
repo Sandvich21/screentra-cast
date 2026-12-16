@@ -1081,6 +1081,11 @@ pub(crate) async fn run_maintenance_loop(
             Ok(n) => log::debug!("Maintenance: {n} clients have last_seen > 5m ago"),
             Err(e) => log::warn!("Maintenance: count_stale_clients failed: {e}"),
         }
+        match crate::interactive_data::purge_expired_tables(&repository).await {
+            Ok(n) if n > 0 => log::info!("Maintenance: permanently removed {n} data tables past the 30-day deletion window"),
+            Ok(_) => {}
+            Err(e) => log::warn!("Maintenance: purge_expired_tables failed: {e}"),
+        }
         // Refresh news feeds every 5 minutes. The fetch is HTTP and can
         // be slow, so we run it on a blocking task so the rest of the
         // maintenance loop (and the rest of the server) keeps making

@@ -223,6 +223,7 @@ pub struct TableRow {
     pub source: String,
     pub template_id: Option<String>,
     pub archived_at: Option<String>,
+    pub deletion_requested_at: Option<String>,
     pub created_at: String,
     pub updated_at: String,
     pub created_by: Option<String>,
@@ -231,7 +232,7 @@ pub struct TableRow {
     pub key_field_id: Option<String>,
 }
 
-const TABLE_COLUMNS: &str = "id, slug, name, description, schema_version, retention_days, pii_level, consent_text, consent_version, source, template_id, archived_at, created_at, updated_at, created_by, kind, key_field_id";
+const TABLE_COLUMNS: &str = "id, slug, name, description, schema_version, retention_days, pii_level, consent_text, consent_version, source, template_id, archived_at, deletion_requested_at, created_at, updated_at, created_by, kind, key_field_id";
 const FIELD_COLUMNS: &str = "id, field_key, label, field_type, required, is_unique, default_json, config_json, pii, position, added_in_version, hidden_in_version";
 pub(crate) const RECORD_COLUMNS: &str = "id, table_id, schema_version, layout_id, layout_revision, values_json, extras_json, client_id, client_address, session_id, consent_version, collected_at, received_at, source, verified, legacy_ids, deleted_at";
 
@@ -249,13 +250,14 @@ fn table_from_row(r: &[DVal]) -> TableRow {
         source: r[9].s(),
         template_id: r[10].text(),
         archived_at: r[11].text(),
-        created_at: r[12].s(),
-        updated_at: r[13].s(),
-        created_by: r[14].text(),
+        deletion_requested_at: r[12].text(),
+        created_at: r[13].s(),
+        updated_at: r[14].s(),
+        created_by: r[15].text(),
         // Preserve one runtime type while old SQLite/Postgres rows may still
         // carry either legacy kind value in storage.
         kind: directory::KIND_DIRECTORY.into(),
-        key_field_id: r.get(16).and_then(|v| v.text()).filter(|s| !s.is_empty()),
+        key_field_id: r.get(17).and_then(|v| v.text()).filter(|s| !s.is_empty()),
     }
 }
 
@@ -2466,6 +2468,10 @@ async fn table_or_404(repo: &ClientRepository, id: &str) -> Result<TableRow, OpE
     load_table(repo, id).await?.ok_or_else(|| OpError::NotFound("Table not found".into()))
 }
 
+pub(crate) async fn purge_expired_tables(repo: &ClientRepository) -> Result<u64, String> {
+    directory::purge_expired_tables(repo).await.map_err(|error| error.to_string())
+}
+
 pub(crate) async fn list_tables_handler(State(repo): State<ClientRepository>) -> Result<Json<Value>, OpError> {
     if let Err(e) = sync_legacy(&repo).await {
         log::warn!("legacy interactive submission import failed: {e:?}");
@@ -2590,6 +2596,11 @@ pub(crate) struct PurgeTablePayload {
     confirm_name: String,
 }
 
+pub(crate) async fn request_table_deletion_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
+    let requested_at = directory::request_table_deletion(&repo, &id, Some(&principal.username), &principal.role).await?;
+    Ok(Json(json!({"deletion_requested_at": requested_at, "grace_days": directory::TABLE_DELETE_GRACE_DAYS})))
+}
+
 pub(crate) async fn purge_table_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>, Json(body): Json<PurgeTablePayload>) -> Result<Json<Value>, OpError> {
     directory::purge_table(&repo, &id, &body.confirm_name, Some(&principal.username), &principal.role).await?;
     Ok(Json(json!({"deleted": true})))
@@ -2598,7 +2609,7 @@ pub(crate) async fn purge_table_handler(State(repo): State<ClientRepository>, Ex
 pub(crate) async fn restore_table_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
     let table = table_or_404(&repo, &id).await?;
     tx(&repo, &[
-        st("UPDATE data_tables SET archived_at = NULL, updated_at = ?1 WHERE id = ?2", vec![DVal::t(now()), DVal::t(&id)]),
+        st("UPDATE data_tables SET archived_at = NULL, deletion_requested_at = NULL, updated_at = ?1 WHERE id = ?2", vec![DVal::t(now()), DVal::t(&id)]),
         audit_stmt(Some(&principal.username), "table.restore", Some(&id), Some(&table.name), &json!({})),
     ]).await.map_err(|e| tx_err(e, "Table"))?;
     Ok(Json(json!({"archived": false})))

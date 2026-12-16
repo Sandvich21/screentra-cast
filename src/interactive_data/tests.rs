@@ -574,6 +574,41 @@ async fn publish_pin_and_atomic_submit_round_trip() {
     assert!(csv.contains("Bob"));
 }
 
+#[tokio::test]
+async fn deletion_request_is_restorable_and_auto_purge_waits_thirty_days() {
+    let repo = crate::test_db::repo().await;
+    let (table, _) = create_table(
+        &repo,
+        NewTable {
+            name: "Grace-period test",
+            description: None,
+            fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() }],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "submissions",
+            key_field: None,
+        },
+        Some("admin"),
+    ).await.unwrap();
+
+    directory::request_table_deletion(&repo, &table.id, Some("admin"), "admin").await.unwrap();
+    let scheduled = load_table(&repo, &table.id).await.unwrap().unwrap();
+    assert!(scheduled.archived_at.is_some());
+    assert!(scheduled.deletion_requested_at.is_some());
+    assert_eq!(purge_expired_tables(&repo).await.unwrap(), 0);
+    assert!(load_table(&repo, &table.id).await.unwrap().is_some());
+
+    tx(&repo, &[st(
+        "UPDATE data_tables SET deletion_requested_at = ?1 WHERE id = ?2",
+        vec![DVal::t((chrono::Utc::now() - chrono::Duration::days(31)).to_rfc3339()), DVal::t(&table.id)],
+    )]).await.unwrap();
+    assert_eq!(purge_expired_tables(&repo).await.unwrap(), 1);
+    assert!(load_table(&repo, &table.id).await.unwrap().is_none());
+}
+
 #[test]
 fn generated_form_keeps_fields_and_submit_clear_of_keyboard() {
     let table = TableRow {
@@ -589,6 +624,7 @@ fn generated_form_keeps_fields_and_submit_clear_of_keyboard() {
         source: "test".into(),
         template_id: None,
         archived_at: None,
+        deletion_requested_at: None,
         created_at: String::new(),
         updated_at: String::new(),
         created_by: None,
@@ -988,12 +1024,18 @@ async fn directory_search_is_a_contains_match_and_hides_personal_columns() {
 }
 
 #[tokio::test]
-async fn archived_tables_can_be_purged_unless_a_published_layout_uses_them() {
+async fn deleted_tables_auto_purge_after_30_days_even_if_published_layouts_reference_them() {
     let repo = temp_repo().await;
     let (table, _) = make_directory(&repo).await;
+    let record_values = json!({"name": "Grace"}).to_string();
+    x(&repo, "INSERT INTO data_records (id, table_id, schema_version, values_json, collected_at, received_at, source, verified) VALUES (?1, ?2, 1, ?3, ?4, ?4, 'player', 1)", &[DVal::t("delete-grace-record"), DVal::t(&table.id), DVal::t(&record_values), DVal::t(&chrono::Utc::now().to_rfc3339())]).await.unwrap();
     let err = directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "admin").await.unwrap_err();
     assert!(matches!(err, OpError::Conflict(_)), "live tables stay archived-only");
-    x(&repo, "UPDATE data_tables SET archived_at = ?1 WHERE id = ?2", &[DVal::t("2026-12-14T00:00:00Z"), DVal::t(&table.id)]).await.unwrap();
+    directory::request_table_deletion(&repo, &table.id, Some("ada"), "admin").await.unwrap();
+    let before_due = directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "admin").await.unwrap_err();
+    assert!(matches!(before_due, OpError::Conflict(_)), "the grace period blocks permanent removal");
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1", &[DVal::t(&table.id)]).await.unwrap()[0][0].int(), Some(1));
+    x(&repo, "UPDATE data_tables SET deletion_requested_at = ?1 WHERE id = ?2", &[DVal::t((chrono::Utc::now() - chrono::Duration::days(31)).to_rfc3339()), DVal::t(&table.id)]).await.unwrap();
     let wrong = directory::purge_table(&repo, &table.id, "something else", Some("ada"), "admin").await.unwrap_err();
     assert!(matches!(wrong, OpError::Invalid(_)));
     let denied = directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "layout-manager").await.unwrap_err();
@@ -1006,11 +1048,10 @@ async fn archived_tables_can_be_purged_unless_a_published_layout_uses_them() {
     })).unwrap();
     repo.save_layout(&layout).await.unwrap();
     repo.publish_layout_revision(&layout, Some("ada")).await.unwrap();
-    let blocked = directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "admin").await.unwrap_err();
-    assert!(matches!(blocked, OpError::Conflict(_)));
-    x(&repo, "DELETE FROM layout_revisions WHERE layout_id = ?1", &[DVal::t(&layout_id)]).await.unwrap();
     directory::purge_table(&repo, &table.id, &table.name, Some("ada"), "admin").await.unwrap();
     assert!(load_table(&repo, &table.id).await.unwrap().is_none());
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_records WHERE table_id = ?1", &[DVal::t(&table.id)]).await.unwrap()[0][0].int(), Some(0));
+    assert_eq!(q(&repo, "SELECT COUNT(*) FROM data_fields WHERE table_id = ?1", &[DVal::t(&table.id)]).await.unwrap()[0][0].int(), Some(0));
     let audit = repo.list_audit_events(20).await.unwrap();
     assert!(audit.iter().any(|event| event.event_type == "table.purge" && event.target.as_deref() == Some(table.name.as_str())));
 }

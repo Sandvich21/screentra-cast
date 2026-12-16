@@ -82,6 +82,12 @@
     if (isNaN(d)) return esc(s);
     return d.toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
   }
+  function deletionDue(s) {
+    const d = new Date(s);
+    if (isNaN(d)) return '';
+    d.setTime(d.getTime() + 30 * 24 * 60 * 60 * 1000);
+    return fmtTime(d.toISOString());
+  }
 
   function fmtValue(v, field) {
     if (v == null || v === '') return '<span class="dt-empty">—</span>';
@@ -228,7 +234,7 @@
       const anyActive = tables.some((t) => !t.archived_at);
       const row = (t) => `
         <tr data-table-id="${esc(t.id)}" class="dt-table-row">
-          <td><strong>${esc(t.name)}</strong>${t.source === 'legacy' ? ' <span class="dt-badge dt-badge-legacy">Imported</span>' : ''}${t.archived_at ? ' <span class="dt-badge">Archived</span>' : ''}<div class="dt-sub">${esc(t.description || '')}</div></td>
+          <td><strong>${esc(t.name)}</strong>${t.source === 'legacy' ? ' <span class="dt-badge dt-badge-legacy">Imported</span>' : ''}${t.deletion_requested_at ? ' <span class="dt-badge dt-badge-delete">Deletion scheduled</span>' : t.archived_at ? ' <span class="dt-badge">Archived</span>' : ''}<div class="dt-sub">${esc(t.description || '')}${t.deletion_requested_at ? ` · Will be permanently removed after ${esc(deletionDue(t.deletion_requested_at))}` : ''}</div></td>
           <td class="dt-num">${Number(t.record_count || 0).toLocaleString()}</td>
           <td class="dt-num">v${esc(t.schema_version)}</td>
           <td>${fmtTime(t.updated_at)}</td>
@@ -333,7 +339,8 @@
         <div class="dt-toolbar">
           <div>
             <button class="dt-link" id="dt-back">← All tables</button>
-            <h2 class="dt-title">${esc(table.name)} <button class="dt-icon-btn" id="dt-rename" title="Rename table">✎</button>${table.source === 'legacy' ? ' <span class="dt-badge dt-badge-legacy">Imported</span>' : ''}${table.archived_at ? ' <span class="dt-badge">Archived</span>' : ''}</h2>
+            <h2 class="dt-title">${esc(table.name)} <button class="dt-icon-btn" id="dt-rename" title="Rename table">✎</button>${table.source === 'legacy' ? ' <span class="dt-badge dt-badge-legacy">Imported</span>' : ''}${table.deletion_requested_at ? ' <span class="dt-badge dt-badge-delete">Deletion scheduled</span>' : table.archived_at ? ' <span class="dt-badge">Archived</span>' : ''}</h2>
+            ${table.deletion_requested_at ? `<div class="dt-sub dt-delete-notice">This table and its records will be permanently removed after ${esc(deletionDue(table.deletion_requested_at))}. Restore it before then to cancel.</div>` : ''}
             <div class="dt-meta">
               <span>${Number(count).toLocaleString()} record${count === 1 ? '' : 's'}</span>
               <span>Table version v${esc(table.schema_version)}</span>
@@ -346,7 +353,7 @@
             <button class="btn btn-secondary" id="dt-form-layout" title="Make a ready-to-publish kiosk form layout bound to this table">🧾 Create form layout</button>
             <button class="btn btn-secondary" id="dt-export">⬇ Export CSV</button>
             ${table.archived_at ? '<button class="btn btn-secondary" id="dt-restore-table">Restore table</button>' : '<button class="btn btn-secondary" id="dt-archive">Archive</button>'}
-            ${this.state.current.can_purge ? `<button type="button" class="btn btn-danger" id="dt-purge">${table.archived_at ? 'Delete permanently' : 'Delete table…'}</button>` : ''}
+            ${this.state.current.can_purge && !table.deletion_requested_at ? `<button type="button" class="btn btn-danger" id="dt-purge">Delete table…</button>` : ''}
           </div>
         </div>
         <div class="dt-tabs">
@@ -773,45 +780,15 @@
 
     purgeTable() {
       const current = this.state.current;
-      if (!current || !current.can_purge) return;
+      if (!current || !current.can_purge || current.table.deletion_requested_at) return;
       const t = current.table;
       const path = `/api/data/tables/${encodeURIComponent(t.id)}`;
-      if (!t.archived_at) {
-        this.modal(`
-          <h3>Delete “${esc(t.name)}”?</h3>
-          <p class="dt-sub">Archive this table before you can delete it. Archiving keeps its records, but layouts that use it stop accepting new submissions. You can still restore it if you stop before permanent deletion.</p>
-          <p class="dt-error" role="alert" id="dt-archive-delete-error" hidden></p>
-          <div class="dt-modal-actions"><button type="button" class="btn btn-secondary" data-dt-close>Cancel</button><button type="button" class="btn btn-secondary" id="dt-archive-delete-go">Archive and continue</button></div>`,
-        (box, close) => {
-          const go = box.querySelector('#dt-archive-delete-go');
-          const error = box.querySelector('#dt-archive-delete-error');
-          go.onclick = async () => {
-            go.disabled = true;
-            error.hidden = true;
-            try {
-              await api('DELETE', path);
-              this.toast('Table archived');
-              const showConfirmation = box.isConnected;
-              close();
-              if (this.state.current !== current) return;
-              await this.openTable(t.id);
-              const refreshed = this.state.current;
-              if (showConfirmation && refreshed && refreshed.can_purge && refreshed.table.id === t.id && refreshed.table.archived_at) this.purgeTable();
-            } catch (e) {
-              error.textContent = e.message;
-              error.hidden = false;
-              go.disabled = false;
-            }
-          };
-        });
-        return;
-      }
       this.modal(`
-        <h3>Delete “${esc(t.name)}” permanently</h3>
-        <p class="dt-sub">This removes the table, its columns, and every row. It cannot be undone. A published layout that still uses this table must be published again without it first.</p>
+        <h3>Schedule “${esc(t.name)}” for deletion?</h3>
+        <p class="dt-sub">The table will be archived now. Its records are retained for 30 days, and you can restore the table during that period to cancel permanent deletion. A published layout may continue to reference it during this grace period.</p>
         <label class="dt-label">Type the table name to confirm<input id="dt-purge-name" class="dt-input" autocomplete="off"></label>
         <p class="dt-error" role="alert" id="dt-purge-error" hidden></p>
-        <div class="dt-modal-actions"><button class="btn btn-secondary" data-dt-close>Cancel</button><button class="btn btn-danger" id="dt-purge-go" disabled>Delete permanently</button></div>`,
+        <div class="dt-modal-actions"><button class="btn btn-secondary" data-dt-close>Cancel</button><button class="btn btn-danger" id="dt-purge-go" disabled>Delete after 30 days</button></div>`,
       (box, close) => {
         const input = box.querySelector('#dt-purge-name');
         const go = box.querySelector('#dt-purge-go');
@@ -826,14 +803,10 @@
           update();
           error.hidden = true;
           try {
-            await api('POST', `${path}/purge`, { confirm_name: input.value.trim() });
-            this.toast(`Deleted “${t.name}”`);
+            await api('POST', `${path}/delete`);
+            this.toast(`Scheduled deletion of “${t.name}”`);
             close();
-            if (this.state.current === current) {
-              this.state.current = null;
-              this.state.tab = 'records';
-              this.load();
-            }
+            if (this.state.current === current) this.openTable(t.id);
           } catch (e) {
             error.textContent = e.message;
             error.hidden = false;

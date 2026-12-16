@@ -30,11 +30,9 @@ async function main() {
     return (await response.json()).table;
   };
   const open = async (table) => page.locator(`[data-table-id="${table.id}"]`).click();
-  const cancel = async () => page.getByRole('dialog').getByRole('button', { name: 'Cancel' }).click();
   const startDelete = async () => page.getByRole('button', { name: 'Delete table…', exact: true }).click();
-  const archive = async () => page.getByRole('button', { name: 'Archive and continue', exact: true }).click();
   const typeName = async (name) => page.getByLabel('Type the table name to confirm').fill(name);
-  const confirm = () => page.getByRole('dialog').getByRole('button', { name: 'Delete permanently', exact: true });
+  const confirm = () => page.getByRole('dialog').getByRole('button', { name: 'Delete after 30 days', exact: true });
   try {
     const plain = await create('Disposable deletion sample');
     const blocked = await create('Disposable referenced table');
@@ -51,31 +49,32 @@ async function main() {
     await page.locator('[data-page="interactive-data"]').click();
     await open(plain);
     await startDelete();
-    await cancel();
-    let detail = await (await api.get(`/api/data/tables/${plain.id}`)).json();
-    assert.equal(detail.table.archived_at, null);
-    await startDelete();
-    await archive();
-    await typeName('Wrong name');
-    assert.ok(await confirm().isDisabled());
-    await cancel();
-    detail = await (await api.get(`/api/data/tables/${plain.id}`)).json();
-    assert.ok(detail.table.archived_at);
-    await page.getByRole('button', { name: 'Restore table', exact: true }).click();
-    await startDelete();
-    await archive();
     await typeName(plain.name);
     await confirm().click();
-    await page.getByText(`Deleted “${plain.name}”`, { exact: true }).waitFor();
-    assert.equal((await api.get(`/api/data/tables/${plain.id}`)).status(), 404);
-    await open(blocked);
+    await page.getByText(`Scheduled deletion of “${plain.name}”`, { exact: true }).waitFor();
+    assert.equal(await page.locator('#dt-purge').count(), 0);
+    let detail = await (await api.get(`/api/data/tables/${plain.id}`)).json();
+    assert.ok(detail.table.archived_at);
+    assert.ok(detail.table.deletion_requested_at);
+    assert.equal((await api.get(`/api/data/tables/${plain.id}`)).status(), 200);
+    await Promise.all([
+      page.waitForResponse((response) => response.url().includes(`/api/data/tables/${plain.id}/restore`) && response.ok()),
+      page.getByRole('button', { name: 'Restore table', exact: true }).click(),
+    ]);
+    detail = await (await api.get(`/api/data/tables/${plain.id}`)).json();
+    assert.equal(detail.table.archived_at, null);
+    assert.equal(detail.table.deletion_requested_at, null);
     await startDelete();
-    await archive();
-    await typeName(blocked.name);
+    await typeName(plain.name);
     await confirm().click();
-    await page.locator('#dt-purge-error').filter({ hasText: 'Deletion fixture published layout' }).waitFor();
+    await page.getByText(`Scheduled deletion of “${plain.name}”`, { exact: true }).waitFor();
+    detail = await (await api.get(`/api/data/tables/${plain.id}`)).json();
+    assert.ok(detail.table.deletion_requested_at);
+    assert.equal((await api.post(`/api/data/tables/${plain.id}/purge`, { data: { confirm_name: plain.name } })).status(), 409);
+    const blockedDelete = await api.post(`/api/data/tables/${blocked.id}/delete`);
+    assert.ok(blockedDelete.ok(), `Schedule referenced table deletion: ${blockedDelete.status()}`);
     assert.equal((await api.get(`/api/data/tables/${blocked.id}`)).status(), 200);
-    assert.equal((await anonymous.post(`/api/data/tables/${blocked.id}/purge`, { data: { confirm_name: blocked.name } })).status(), 401);
+    assert.equal((await anonymous.post(`/api/data/tables/${blocked.id}/delete`)).status(), 401);
     const created = await api.post('/api/users', { data: { username: 'fixture-manager', password, role: 'layout-manager', active: true } });
     assert.ok(created.ok(), `Create non-admin fixture: ${created.status()}`);
     const signIn = await anonymous.post('/api/auth/login', { data: { username: 'fixture-manager', password } });
@@ -85,7 +84,7 @@ async function main() {
     const opDetail = await anonymous.get(`/api/data/tables/${blocked.id}`, { headers: opHeaders });
     assert.ok(opDetail.ok());
     assert.equal((await opDetail.json()).can_purge, false);
-    assert.equal((await anonymous.post(`/api/data/tables/${blocked.id}/purge`, { headers: opHeaders, data: { confirm_name: blocked.name } })).status(), 403);
+    assert.equal((await anonymous.post(`/api/data/tables/${blocked.id}/delete`, { headers: opHeaders })).status(), 403);
     const managerPage = await (await browser.newContext({ baseURL })).newPage();
     await managerPage.goto('/');
     await managerPage.locator('#auth-login-username').fill('fixture-manager');
@@ -98,7 +97,7 @@ async function main() {
     await managerPage.getByRole('button', { name: 'Restore table', exact: true }).waitFor();
     assert.equal(await managerPage.locator('#dt-purge').count(), 0);
     assert.deepEqual(jsErrors, []);
-    console.log('PASS: dashboard access, cancel, archive, restore, exact-name confirmation, persisted purge, published-layout conflict, and role enforcement');
+    console.log('PASS: admin-only 30-day deletion, archive/restore, retained rows during grace, published-layout compatibility, and role enforcement');
   } finally {
     await browser.close();
     await api.dispose();

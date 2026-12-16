@@ -994,85 +994,76 @@ pub async fn save_directory_record(
     Ok(super::record_from_row(&record))
 }
 
-fn snapshot_references_table(snapshot: &str, stamped: Option<&str>, table_id: &str) -> bool {
-    if stamped == Some(table_id) {
-        return true;
+/// Request deletion: archive immediately, retain all rows for 30 days, then let
+/// the maintenance worker remove the table and its dependent data.
+pub async fn request_table_deletion(repo: &ClientRepository, id: &str, actor: Option<&str>, role: &str) -> Result<String, OpError> {
+    if role != "admin" {
+        return Err(OpError::Forbidden("Only an administrator can delete a table".into()));
     }
-    let Ok(value) = serde_json::from_str::<Value>(snapshot) else {
-        return false;
-    };
-    if value.get("data_capture").and_then(|c| c.get("table_id")).and_then(Value::as_str) == Some(table_id) {
-        return true;
-    }
-    if value.get("data_capture").and_then(|c| c.get("destinations")).and_then(Value::as_array).is_some_and(|list| {
-        list.iter().any(|d| d.get("table_id").and_then(Value::as_str) == Some(table_id))
-    }) {
-        return true;
-    }
-    value.get("widgets").and_then(Value::as_array).is_some_and(|widgets| {
-        widgets.iter().any(|w| {
-            let props = w.get("props");
-            ["lookup_table_id", "open_table_id", "directory_table_id", "display_table_id"].iter().any(|key| {
-                props.and_then(|p| p.get(*key)).and_then(Value::as_str) == Some(table_id)
-            })
-        })
-    })
+    let table = load_table(repo, id).await?.ok_or_else(|| OpError::NotFound("Table not found".into()))?;
+    let requested = table.deletion_requested_at.unwrap_or_else(now);
+    let archived = table.archived_at.unwrap_or_else(now);
+    tx(repo, &[
+        st("UPDATE data_tables SET archived_at = ?1, deletion_requested_at = ?2, updated_at = ?3 WHERE id = ?4", vec![DVal::t(&archived), DVal::t(&requested), DVal::t(now()), DVal::t(id)]),
+        audit_stmt(actor, "table.delete_requested", Some(id), Some(&table.name), &json!({"grace_days": TABLE_DELETE_GRACE_DAYS, "requested_at": requested})),
+    ]).await.map_err(|e| tx_err(e, "Table"))?;
+    Ok(requested)
 }
 
-pub async fn published_table_users(repo: &ClientRepository, table_id: &str) -> Result<Vec<String>, OpError> {
-    let rows = q(
-        repo,
-        "SELECT l.name, r.snapshot, r.data_table_id FROM layouts l JOIN layout_revisions r ON r.layout_id = l.id AND r.revision = (SELECT MAX(revision) FROM layout_revisions WHERE layout_id = l.id)",
-        &[],
-    )
-    .await?;
-    let mut names = Vec::new();
-    for row in rows {
-        if snapshot_references_table(&row[1].s(), row[2].text().as_deref(), table_id) {
-            let name = row[0].text().filter(|s| !s.is_empty()).unwrap_or_else(|| "Untitled layout".into());
-            if !names.contains(&name) {
-                names.push(name);
-            }
-        }
-    }
-    Ok(names)
+pub(crate) const TABLE_DELETE_GRACE_DAYS: i64 = 30;
+
+fn table_deletion_is_due(requested_at: &str, now: chrono::DateTime<chrono::Utc>) -> bool {
+    chrono::DateTime::parse_from_rfc3339(requested_at)
+        .map(|requested| requested <= now - chrono::Duration::days(TABLE_DELETE_GRACE_DAYS))
+        .unwrap_or(false)
 }
 
-/// Permanently remove an archived table. The caller must be an administrator
-/// and must type the table name. A published layout that still points at the
-/// table blocks the delete.
+/// Permanently remove a table only after its requested 30-day recovery window.
+/// At that point its archived layout references no longer block data removal.
 pub async fn purge_table(repo: &ClientRepository, id: &str, confirm_name: &str, actor: Option<&str>, role: &str) -> Result<(), OpError> {
     if role != "admin" {
         return Err(OpError::Forbidden("Only an administrator can delete a table permanently".into()));
     }
     let table = load_table(repo, id).await?.ok_or_else(|| OpError::NotFound("Table not found".into()))?;
-    if table.archived_at.is_none() {
-        return Err(OpError::Conflict("Archive this table before deleting it permanently".into()));
+    if table.archived_at.is_none() || table.deletion_requested_at.is_none() {
+        return Err(OpError::Conflict("Request table deletion before permanent removal".into()));
     }
     if confirm_name.trim() != table.name {
         return Err(OpError::Invalid("Type the table's name exactly to delete it".into()));
     }
-    let users = published_table_users(repo, id).await?;
-    if !users.is_empty() {
-        return Err(OpError::Conflict(format!(
-            "A published layout still uses this table: {}. Publish that layout without it before deleting.",
-            users.join(", ")
-        )));
+    let requested_at = table.deletion_requested_at.clone().unwrap_or_default();
+    if !table_deletion_is_due(&requested_at, chrono::Utc::now()) {
+        return Err(OpError::Conflict("The table is retained for 30 days after deletion is requested".into()));
     }
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(TABLE_DELETE_GRACE_DAYS)).to_rfc3339();
     let detail = json!({"name": table.name, "kind": table.kind});
     tx(repo, &[
         audit_stmt(actor, "table.purge", Some(id), Some(&table.name), &detail),
         st("DELETE FROM data_unique_keys WHERE table_id = ?1", vec![DVal::t(id)]),
         st("DELETE FROM data_records WHERE table_id = ?1", vec![DVal::t(id)]),
         st("DELETE FROM layout_field_bindings WHERE table_id = ?1", vec![DVal::t(id)]),
-        st_expect("DELETE FROM data_tables WHERE id = ?1", vec![DVal::t(id)]),
-    ])
-    .await
-    .map_err(|e| tx_err(e, "Table"))?;
+        st_expect("DELETE FROM data_tables WHERE id = ?1 AND archived_at IS NOT NULL AND deletion_requested_at = ?2 AND deletion_requested_at <= ?3", vec![DVal::t(id), DVal::t(&requested_at), DVal::t(&cutoff)]),
+    ]).await.map_err(|e| tx_err(e, "Table"))?;
     if let Err(error) = repo.record_audit_event(actor, Some(role), "table.purge", Some(&table.name), "success", Some(&detail.to_string()), &now()).await {
         log::warn!("table purge audit event: {error}");
     }
     Ok(())
+}
+
+/// Purge due deletion requests in bounded batches; retry failed rows next cycle.
+pub async fn purge_expired_tables(repo: &ClientRepository) -> Result<u64, OpError> {
+    let cutoff = (chrono::Utc::now() - chrono::Duration::days(TABLE_DELETE_GRACE_DAYS)).to_rfc3339();
+    let rows = q(repo, "SELECT id FROM data_tables WHERE deletion_requested_at IS NOT NULL AND deletion_requested_at <= ?1 ORDER BY deletion_requested_at LIMIT 100", &[DVal::t(&cutoff)]).await?;
+    let mut purged = 0;
+    for row in rows {
+        let id = row[0].s();
+        let Some(table) = load_table(repo, &id).await? else { continue };
+        match purge_table(repo, &id, &table.name, Some("system"), "admin").await {
+            Ok(()) => purged += 1,
+            Err(error) => log::warn!("automatic table purge deferred for {id}: {error}"),
+        }
+    }
+    Ok(purged)
 }
 
 #[derive(Clone, Debug)]

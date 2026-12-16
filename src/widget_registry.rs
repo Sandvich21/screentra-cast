@@ -125,7 +125,7 @@ mod tests {
             assert_eq!(widget_type_from_wire(info.wire), info.widget_type);
             assert!(seen.insert(info.wire), "duplicate wire string {}", info.wire);
         }
-        assert_eq!(seen.len(), 24);
+        assert_eq!(seen.len(), 25);
     }
 
     #[test]
