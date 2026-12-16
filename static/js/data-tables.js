@@ -368,7 +368,7 @@
             <button class="btn btn-secondary" id="dt-form-layout" title="Make a ready-to-publish kiosk form layout bound to this table">🧾 Create form layout</button>
             <button class="btn btn-secondary" id="dt-export">⬇ Export CSV</button>
             ${table.archived_at ? '<button class="btn btn-secondary" id="dt-restore-table">Restore table</button>' : '<button class="btn btn-secondary" id="dt-archive">Archive</button>'}
-            ${table.archived_at && this.state.current.can_purge ? '<button class="btn btn-danger" id="dt-purge">Delete permanently</button>' : ''}
+            ${this.state.current.can_purge ? `<button type="button" class="btn btn-danger" id="dt-purge">${table.archived_at ? 'Delete permanently' : 'Delete table…'}</button>` : ''}
           </div>
         </div>
         <div class="dt-tabs">
@@ -798,26 +798,74 @@
     },
 
     purgeTable() {
-      const t = this.state.current.table;
+      const current = this.state.current;
+      if (!current || !current.can_purge) return;
+      const t = current.table;
+      const path = `/api/data/tables/${encodeURIComponent(t.id)}`;
+      if (!t.archived_at) {
+        this.modal(`
+          <h3>Delete “${esc(t.name)}”?</h3>
+          <p class="dt-sub">Archive this table before you can delete it. Archiving keeps its records, but layouts that use it stop accepting new submissions. You can still restore it if you stop before permanent deletion.</p>
+          <p class="dt-error" role="alert" id="dt-archive-delete-error" hidden></p>
+          <div class="dt-modal-actions"><button type="button" class="btn btn-secondary" data-dt-close>Cancel</button><button type="button" class="btn btn-secondary" id="dt-archive-delete-go">Archive and continue</button></div>`,
+        (box, close) => {
+          const go = box.querySelector('#dt-archive-delete-go');
+          const error = box.querySelector('#dt-archive-delete-error');
+          go.onclick = async () => {
+            go.disabled = true;
+            error.hidden = true;
+            try {
+              await api('DELETE', path);
+              this.toast('Table archived');
+              const showConfirmation = box.isConnected;
+              close();
+              if (this.state.current !== current) return;
+              await this.openTable(t.id);
+              const refreshed = this.state.current;
+              if (showConfirmation && refreshed && refreshed.can_purge && refreshed.table.id === t.id && refreshed.table.archived_at) this.purgeTable();
+            } catch (e) {
+              error.textContent = e.message;
+              error.hidden = false;
+              go.disabled = false;
+            }
+          };
+        });
+        return;
+      }
       this.modal(`
         <h3>Delete “${esc(t.name)}” permanently</h3>
         <p class="dt-sub">This removes the table, its columns, and every row. It cannot be undone. A published layout that still uses this table must be published again without it first.</p>
         <label class="dt-label">Type the table name to confirm<input id="dt-purge-name" class="dt-input" autocomplete="off"></label>
+        <p class="dt-error" role="alert" id="dt-purge-error" hidden></p>
         <div class="dt-modal-actions"><button class="btn btn-secondary" data-dt-close>Cancel</button><button class="btn btn-danger" id="dt-purge-go" disabled>Delete permanently</button></div>`,
       (box, close) => {
         const input = box.querySelector('#dt-purge-name');
         const go = box.querySelector('#dt-purge-go');
-        input.oninput = () => { go.disabled = input.value.trim() !== t.name; };
+        const error = box.querySelector('#dt-purge-error');
+        let pending = false;
+        const update = () => { go.disabled = pending || input.value.trim() !== t.name; };
+        input.oninput = update;
         input.focus();
         go.onclick = async () => {
-          go.disabled = true;
+          if (pending || input.value.trim() !== t.name) return;
+          pending = true;
+          update();
+          error.hidden = true;
           try {
-            await api('POST', `/api/data/tables/${encodeURIComponent(t.id)}/purge`, { confirm_name: input.value.trim() });
+            await api('POST', `${path}/purge`, { confirm_name: input.value.trim() });
             this.toast(`Deleted “${t.name}”`);
             close();
-            this.state.current = null;
-            this.load();
-          } catch (e) { this.toast(e.message, 'err'); go.disabled = input.value.trim() !== t.name; }
+            if (this.state.current === current) {
+              this.state.current = null;
+              this.state.tab = 'records';
+              this.load();
+            }
+          } catch (e) {
+            error.textContent = e.message;
+            error.hidden = false;
+            pending = false;
+            update();
+          }
         };
       });
     },
