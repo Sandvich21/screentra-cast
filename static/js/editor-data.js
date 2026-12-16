@@ -166,10 +166,10 @@
     if (!document.body.contains(root) || this.currentLayout !== layout) return;
     let D = this._ixDraft && this._ixDraft.layoutId === layout.id && !force ? this._ixDraft : null;
     if (!D) D = this._ixDraft = draftFrom(info, layout);
-    if (D.row_update && D.row_update.mode === 'update' && D.table_id && !(D._fields && D._fields.tableId === D.table_id)) {
+    if (D.table_id && !(D._fields && D._fields.tableId === D.table_id)) {
       try {
         const detail = await api('GET', `/api/data/tables/${encodeURIComponent(D.table_id)}`);
-        D._fields = { tableId: D.table_id, fields: (detail.fields || []).filter((f) => f && f.hidden_in_version == null) };
+        D._fields = { tableId: D.table_id, table: detail.table || null, fields: (detail.fields || []).filter((f) => f && f.hidden_in_version == null) };
       } catch (_) { D._fields = { tableId: D.table_id, fields: [] }; }
     }
     this.ixPaintDestMenu(root, layout, info, tables, forms, D);
@@ -235,7 +235,6 @@
       const logs = tables.filter((x) => x.kind !== 'directory');
       const fields = (D._fields && D._fields.tableId === D.table_id && D._fields.fields) || [];
       const col = (selected, blank) => `<option value="">${blank}</option>` + fields.map((f) => `<option value="${esc(f.key)}" ${selected === f.key ? 'selected' : ''}>${esc(f.label || f.key)}</option>`).join('');
-      const widgetOpts = `<option value="">Choose a widget</option>` + formWidgets.map((w) => `<option value="${esc(w.id)}" ${ru.match_widget_id === w.id ? 'selected' : ''}>${esc(widgetName(w))}</option>`).join('');
       const clears = new Set(ru.clear_keys || []);
       return sectionBox('data', 'Data collection', `
         <div class="prop-group"><label>When the form is submitted</label>
@@ -253,15 +252,14 @@
           ${!updating && formWidgets.length ? `<button type="button" class="btn btn-secondary btn-sm" id="ix-from-layout" style="width:100%;margin-top:6px;">＋ Create a table from this form</button>` : ''}
         </div>
         <div id="ix-update-box" ${updating ? '' : 'hidden'}>
-          <div class="prop-group"><label>Match column</label><select id="ix-match-key" style="${inputStyle}">${col(ru.match_key, 'Choose a column')}</select></div>
-          <div class="prop-group"><label>Match this widget</label><select id="ix-match-widget" style="${inputStyle}">${widgetOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">The kiosk looks up the row whose match column equals this widget, usually the laptop drop-down.</small></div>
+          <small class="tpl-field-help" style="display:block;color:#888;margin:2px 0 6px;">Choose a widget's role as <b>Match key</b> in the Widget mapping section below. Its match column can be set in that row's More panel.</small>
           <div class="prop-group"><label>If the field already has a value</label><select id="ix-occupied" style="${inputStyle}"><option value="refuse" ${ru.on_occupied === 'overwrite' ? '' : 'selected'}>Refuse and say it is already checked out</option><option value="overwrite" ${ru.on_occupied === 'overwrite' ? 'selected' : ''}>Overwrite it</option></select></div>
           <div class="prop-group" id="ix-guard-wrap" ${ru.on_occupied === 'overwrite' ? 'hidden' : ''}><label>Field to check</label><select id="ix-guard-key" style="${inputStyle}">${col(ru.guard_key, 'Choose a column')}</select><small class="tpl-field-help" style="display:block;color:#888;">Refuse when this column is already filled. A checkout uses Checked-OUT Name.</small></div>
-          <div class="prop-group"><label>Clear these fields</label>${fields.length ? fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0;"><input type="checkbox" data-clear-key="${esc(f.key)}" ${clears.has(f.key) ? 'checked' : ''}> ${esc(f.label || f.key)}</label>`).join('') : '<small class="tpl-field-help">Choose the directory table to pick columns. A check-in clears Checked-OUT Name.</small>'}</div>
+          <div class="prop-group"><label>Clear these fields</label>${fields.length ? fields.map((f) => { const source = formWidgets.filter((w) => { const mapped = mapOf(w, 'data'); const field = (D._fields && D._fields.fields || []).find((x) => (x.id || x.key) === mapped); return field && (field.key || field.id) === f.key; }).map(widgetName); return `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0;"><input type="checkbox" data-clear-key="${esc(f.key)}" ${clears.has(f.key) ? 'checked' : ''}> <span>${esc(f.label || f.key)}${source.length ? `<small class="ix-map-muted"> · filled by ${esc(source.join(', '))}</small>` : ''}</span></label>`; }).join('') : '<small class="tpl-field-help">Choose the directory table to pick columns. A check-in clears Checked-OUT Name.</small>'}</div>
           <div class="prop-group"><label>Write the time to</label><select id="ix-stamp-key" style="${inputStyle}">${col(ru.stamp_key, "Don't write a time")}</select></div>
           <div class="prop-group"><label>Also log a new row to</label><select id="ix-log-table" style="${inputStyle}"><option value="">Don't keep a separate log</option>${logs.map((x) => `<option value="${esc(x.id)}" ${ru.log_table_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional submissions table. Each checkout or check-in also appends one history row.</small></div>
         </div>
-        ${t && t.id === D.table_id ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 6px;">${mapped} of ${formWidgets.length} form widget${formWidgets.length === 1 ? '' : 's'} saved to a field. Table version v${esc(t.schema_version)}. Select a widget to choose its field.</small>` : ''}
+        ${t && t.id === D.table_id ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 6px;">Table version v${esc(t.schema_version)}.</small>` : ''}
         ${(info.data && info.data.errors || []).map((m) => `<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ ${esc(m)}</div>`).join('')}
         ${(info.data && info.data.warnings || []).slice(0, 3).map((m) => `<div style="color:#fde68a;font-size:.8rem;margin:4px 0;">⚠ ${esc(m)}</div>`).join('')}`);
     };
@@ -325,11 +323,112 @@
         ${(info.google_report && info.google_report.warnings || []).map((m) => `<div style="color:#fde68a;font-size:.8rem;margin:4px 0;">⚠ ${esc(m)}</div>`).join('')}`);
     };
 
+    const mappingFields = () => {
+      const raw = (D._fields && D._fields.tableId === D.table_id && D._fields.fields) || (info.data && info.data.fields) || [];
+      return raw.map((f) => Object.assign({}, f, { id: f.id || f.key, key: f.key || f.id, label: f.label || f.key || f.id })).filter((f) => f.id);
+    };
+
+    const mappingPanel = () => {
+      const fields = mappingFields();
+      const table = (D._fields && D._fields.tableId === D.table_id && D._fields.table) || (info.data && info.data.table) || tables.find((t) => t.id === D.table_id);
+      const ru = D.row_update || {};
+      const rows = formWidgets.map((w) => {
+        const p = w.props || {};
+        const current = mapOf(w, 'data');
+        const usedHere = new Set(formWidgets.filter((other) => other.id !== w.id).map((other) => mapOf(other, 'data')).filter(Boolean));
+        const role = ru.match_widget_id === w.id ? 'match' : (p.fill_from && p.fill_from !== 'none' ? 'fill' : '');
+        const matchFields = `<option value="">Choose a column</option>` + fields.map((f) => `<option value="${esc(f.key)}" ${ru.match_key === f.key ? 'selected' : ''}>${esc(f.label)}</option>`).join('');
+        let sourceSettings = self._widgetDataSettingsHtml ? self._widgetDataSettingsHtml(w) : '';
+        if (D.destinations.includes('esign')) {
+          const esignFields = (info.esign && info.esign.fields) || [];
+          const esignCurrent = mapOf(w, 'esign');
+          sourceSettings += `<div class="prop-group"><label>E-signature form field</label><select data-extra-map="esign" data-widget="${esc(w.id)}" style="${inputStyle}"><option value="">— Not mapped —</option>${esignFields.map((f) => `<option value="${esc(f.id)}" ${esignCurrent === f.id ? 'selected' : ''}>${esc(f.label || f.id)}</option>`).join('')}</select></div>`;
+        }
+        if (D.destinations.includes('google')) {
+          const g = (info.binding && info.binding.google) || D.google || {};
+          const col = (g.columns || []).find((c) => c.widget_id === w.id);
+          sourceSettings += `<small class="ix-map-muted">Google apps: ${col ? `column “${esc(col.header)}”` : 'not sent to the sheet'}; edit columns in Google apps above.</small>`;
+        }
+        return `<div class="ix-map-row${self.selectedWidget && self.selectedWidget.id === w.id ? ' is-selected' : ''}" data-map-row="${esc(w.id)}" tabindex="0">
+          <div class="ix-map-widget"><b>${esc(widgetName(w))}</b><small>${esc(self.getWidgetLabel ? self.getWidgetLabel(w.type || w.widget_type) : (w.type || w.widget_type))}</small></div>
+          <div class="ix-map-dest">${D.destinations.includes('data') ? `<select class="ix-map-field" data-widget="${esc(w.id)}" ${table ? '' : 'disabled'} aria-label="Save ${esc(widgetName(w))} to field" style="${inputStyle}"><option value="">${table ? '— Not saved —' : 'Choose a table above to map fields'}</option>${fieldOptions(fields, current, usedHere)}</select>${current && !fields.some((f) => f.id === current) ? '<small class="ix-map-warning">The field this widget saved to is hidden or gone. Pick another one.</small>' : ''}${table ? `<button type="button" class="btn btn-secondary btn-sm ix-add-map-field" data-widget="${esc(w.id)}">＋ Add a field</button>` : ''}${(w.type || w.widget_type) === 'directory-person' && p.include_email && table ? `<div class="prop-group"><label>Email field</label><select data-attr="email" data-widget="${esc(w.id)}" style="${inputStyle}"><option value="">— Do not save email —</option>${fieldOptions(fields, (p.attribute_fields || {}).email || '', usedHere)}</select><button type="button" class="btn btn-secondary btn-sm ix-add-email-field" data-widget="${esc(w.id)}">＋ Add an email field</button></div>` : ''}` : '<small class="ix-map-muted">Data collection is not selected.</small>'}</div>
+          <div class="ix-map-role-cell"><select class="ix-map-role" data-widget="${esc(w.id)}" aria-label="Role for ${esc(widgetName(w))}" style="${inputStyle}"><option value="" ${role === '' ? 'selected' : ''}>None</option>${ru.mode === 'update' ? `<option value="match" ${role === 'match' ? 'selected' : ''}>Match key</option>` : ''}${(w.type || w.widget_type) === 'textbox' ? `<option value="fill" ${role === 'fill' ? 'selected' : ''}>Filled from directory</option>` : ''}</select></div>
+          <details class="ix-map-more"><summary>More</summary><div class="ix-map-more-body">${ru.mode === 'update' && role === 'match' ? `<div class="prop-group"><label>Match column</label><select data-match-key-for="${esc(w.id)}" style="${inputStyle}">${matchFields}</select></div>` : ''}${sourceSettings || '<small class="ix-map-muted">No additional data settings.</small>'}</div></details>
+        </div>`;
+      }).join('');
+      const missingMatch = ru.match_widget_id && !formWidgets.some((w) => w.id === ru.match_widget_id);
+      return sectionBox('mapping', 'Widget mapping', `<div class="ix-mapping"><div class="ix-map-heading"><b>Widget mapping</b><small>${formWidgets.filter((w) => mapOf(w, 'data')).length} of ${formWidgets.length} mapped</small></div>${!table && D.destinations.includes('data') ? '<small class="ix-map-hint">Choose a table above to map widgets to fields.</small>' : ''}${missingMatch ? '<div class="ix-map-warning">Match widget was removed. Pick another.</div>' : ''}${rows || '<small class="ix-map-muted">Add form widgets to this layout to map their data.</small>'}</div>`);
+    };
+
+    const lookupPanel = () => {
+      const lookups = (layout.widgets || []).filter((w) => (w.type || w.widget_type) === 'checkin-lookup');
+      return lookups.length ? sectionBox('lookups', 'Check-in lookups', lookups.map((w) => `<details class="ix-checkin-row" data-checkin-row="${esc(w.id)}"><summary>${esc((w.props && w.props.label) || (self.getWidgetLabel ? self.getWidgetLabel(w.type || w.widget_type) : 'Check-in lookup'))}</summary><div class="ix-checkin-body">${self._checkinLookupHtml ? self._checkinLookupHtml(w) : ''}</div></details>`).join('')) : '';
+    };
+
+    const wireMapping = () => {
+      body.querySelectorAll('[data-map-row]').forEach((row) => {
+        const select = () => { const w = (layout.widgets || []).find((item) => item.id === row.dataset.mapRow); if (!w) return; self.selectedWidget = w; self.selectedWidgetId = w.id; self.selectedWidgetIds = [w.id]; self.ixFocusWidgetId = w.id; self._syncSelectionClasses && self._syncSelectionClasses(); self.renderCanvas(); body.querySelectorAll('[data-map-row]').forEach((r) => r.classList.toggle('is-selected', r === row)); };
+        row.onclick = (e) => { if (!e.target.closest('select,button,input,textarea,summary')) select(); };
+        row.onkeydown = (e) => { if ((e.key === 'Enter' || e.key === ' ') && !e.target.matches('select,button,input,textarea')) { e.preventDefault(); select(); } };
+      });
+      if (self.ixFocusWidgetId) {
+        const target = Array.from(body.querySelectorAll('[data-map-row],[data-checkin-row]')).find((row) => (row.dataset.mapRow || row.dataset.checkinRow) === self.ixFocusWidgetId);
+        if (target) { if (target.matches('[data-checkin-row]')) target.open = true; target.scrollIntoView({ block: 'nearest' }); self.ixFocusWidgetId = null; }
+      }
+      body.querySelectorAll('.ix-map-field').forEach((sel) => sel.onchange = () => {
+        const w = (layout.widgets || []).find((item) => item.id === sel.dataset.widget);
+        if (!w) return;
+        const fields = mappingFields();
+        const oldField = fields.find((field) => field.id === mapOf(w, 'data'));
+        setMap(w, 'data', sel.value, D.destinations);
+        if (D.row_update && D.row_update.match_widget_id === w.id && (!D.row_update.match_key || (oldField && D.row_update.match_key === oldField.key))) {
+          const newField = fields.find((field) => field.id === sel.value);
+          D.row_update.match_key = newField ? newField.key : '';
+          markDirty();
+        }
+        self.saveCurrent({ silent: true });
+        repaint();
+      });
+      body.querySelectorAll('.ix-map-role').forEach((sel) => sel.onchange = () => {
+        const w = (layout.widgets || []).find((item) => item.id === sel.dataset.widget);
+        if (!w) return;
+        D.row_update = D.row_update || {};
+        let bindingChanged = false;
+        if (sel.value === 'match') {
+          D.row_update.match_widget_id = w.id;
+          if (!D.row_update.match_key) {
+            const id = mapOf(w, 'data');
+            const field = mappingFields().find((item) => item.id === id);
+            D.row_update.match_key = field ? field.key : '';
+          }
+          bindingChanged = true;
+        } else if (D.row_update.match_widget_id === w.id) {
+          D.row_update.match_widget_id = '';
+          bindingChanged = true;
+        }
+        if ((w.type || w.widget_type) === 'textbox') {
+          w.props = w.props || {};
+          w.props.fill_from = sel.value === 'fill' ? ((w.props.fill_from && w.props.fill_from !== 'none') ? w.props.fill_from : 'email') : 'none';
+          self.saveCurrent({ silent: true });
+        }
+        if (bindingChanged) markDirty();
+        repaint();
+      });
+      body.querySelectorAll('[data-match-key-for]').forEach((sel) => sel.onchange = () => { D.row_update.match_key = sel.value; markDirty(); });
+      body.querySelectorAll('[data-extra-map]').forEach((sel) => sel.onchange = () => { const w = (layout.widgets || []).find((item) => item.id === sel.dataset.widget); if (!w) return; setMap(w, sel.dataset.extraMap, sel.value, D.destinations); self.saveCurrent({ silent: true }); });
+      body.querySelectorAll('[data-attr="email"]').forEach((sel) => sel.onchange = () => { const w = (layout.widgets || []).find((item) => item.id === sel.dataset.widget); if (!w) return; w.props = w.props || {}; w.props.attribute_fields = Object.assign({}, w.props.attribute_fields || {}); if (sel.value) w.props.attribute_fields.email = sel.value; else delete w.props.attribute_fields.email; if (!Object.keys(w.props.attribute_fields).length) delete w.props.attribute_fields; self.saveCurrent({ silent: true }); });
+      body.querySelectorAll('.ix-map-more').forEach((details) => details.addEventListener('toggle', () => { if (!details.open) return; const row = details.closest('[data-map-row]'); const w = row && (layout.widgets || []).find((item) => item.id === row.dataset.mapRow); if (w && self._wireWidgetDataSettings) self._wireWidgetDataSettings(w, details); }));
+      body.querySelectorAll('[data-checkin-row]').forEach((row) => { const w = (layout.widgets || []).find((item) => item.id === row.dataset.checkinRow); if (w && self._wireCheckinLookup) self._wireCheckinLookup(w, row); });
+      body.querySelectorAll('.ix-add-map-field,.ix-add-email-field').forEach((button) => button.onclick = async () => { const w = (layout.widgets || []).find((item) => item.id === button.dataset.widget); const email = button.classList.contains('ix-add-email-field'); const name = window.prompt('Field label', email ? 'Email' : ((w && w.props && w.props.label) || 'New field')); if (name == null || !name.trim() || !D.table_id) return; try { const type = email ? { type: 'email', config: {} } : IX.fieldTypeFor(w); const res = await api('POST', `/api/data/tables/${encodeURIComponent(D.table_id)}/fields`, { label: name.trim(), type: type.type, config: type.config }); const f = res.field || (res.fields || []).slice(-1)[0]; if (f && f.id) { if (email) { w.props = w.props || {}; w.props.attribute_fields = Object.assign({}, w.props.attribute_fields || {}, { email: f.id }); } else setMap(w, 'data', f.id, D.destinations); } await self.saveCurrent({ silent: true }); D._fields = null; self.ixRenderDestMenu(true); } catch (e) { window.alert(`Could not add the field: ${e.message}`); } });
+    };
+
     const paintSections = () => {
       const parts = [];
       if (D.destinations.includes('data')) parts.push(dataPanel());
       if (D.destinations.includes('esign')) parts.push(esignPanel());
       if (D.destinations.includes('google')) parts.push(googlePanel());
+      if (formWidgets.length) parts.push(mappingPanel());
+      if ((layout.widgets || []).some((w) => (w.type || w.widget_type) === 'checkin-lookup')) parts.push(lookupPanel());
       body.innerHTML = `${parts.join('')}
         <div class="ix-common" style="margin-top:8px;">
           <div class="prop-group"><label>Thank-you message</label><input id="ix-thanks" style="${inputStyle}" maxlength="200" value="${esc(D.thank_you_message)}"></div>
@@ -344,6 +443,7 @@
         <small class="tpl-field-help" style="display:block;color:#888;margin-top:6px;">Players use these after you publish. Each record keeps the layout revision it was collected with.</small>
         <div id="ix-deliveries"></div>`;
       wire();
+      wireMapping();
       self.ixRenderDeliveries(layout, body.querySelector('#ix-deliveries'));
     };
 
@@ -359,10 +459,10 @@
         D.table_id = val('#ix-table') || null;
         D._fields = null;
         markDirty();
-        if (D.row_update && D.row_update.mode === 'update' && D.table_id) {
+        if (D.table_id) {
           try {
             const detail = await api('GET', `/api/data/tables/${encodeURIComponent(D.table_id)}`);
-            D._fields = { tableId: D.table_id, fields: (detail.fields || []).filter((f) => f && f.hidden_in_version == null) };
+            D._fields = { tableId: D.table_id, table: detail.table || null, fields: (detail.fields || []).filter((f) => f && f.hidden_in_version == null) };
           } catch (_) { D._fields = { tableId: D.table_id, fields: [] }; }
         }
         repaint();
@@ -549,16 +649,15 @@
   Editor.renderLayoutWidgetProps = function (w) {
     origWidget.apply(this, arguments);
     const layout = this.currentLayout;
-    if (!layout || !w || !FORM_TYPES[w.type || w.widget_type] || !this.el.props) return;
+    if (!layout || !w || (!FORM_TYPES[w.type || w.widget_type] && (w.type || w.widget_type) !== 'checkin-lookup') || !this.el.props) return;
     const fieldHtml = `
-      <div class="prop-group" id="ix-field-section">
-        <label>Saves to field <small id="ix-field-summary"></small></label>
+      <div class="prop-group ix-widget-data-summary" id="ix-field-section">
         <div id="ix-field-body"><p class="props-empty">Loading…</p></div>
       </div>`;
     const slot = this.el.props.querySelector('#ix-data-slot');
     if (slot) slot.insertAdjacentHTML('beforeend', fieldHtml);
     else this.el.props.insertAdjacentHTML('beforeend', fieldHtml);
-    this.ixRenderFieldBinding(layout, w);
+    this.ixRenderWidgetDataSummary(layout, w);
   };
 
   // The table the inspector can bind into: the saved binding, or the table
@@ -566,11 +665,11 @@
   async function chosenDataTable(info, layout) {
     const saved = (info && (info.table || (info.data && info.data.table))) || null;
     const savedFields = ((info && info.data && info.data.fields) || (info && info.fields) || []).filter((f) => f && f.hidden_in_version == null);
-    if (saved && saved.id) return { table: saved, fields: savedFields };
     const draft = (typeof Editor !== 'undefined' && Editor._ixDraft) || null;
-    const destinations = (draft && draft.destinations) || (info && info.destinations) || ['data'];
+    const destinations = (draft && draft.layoutId === layout.id && draft.destinations) || (info && info.destinations) || ['data'];
     const tableId = draft && draft.layoutId === layout.id && destinations.includes('data') ? draft.table_id : null;
-    if (!tableId) return null;
+    if (!tableId) return saved ? { table: saved, fields: savedFields } : null;
+    if (saved && saved.id === tableId) return { table: saved, fields: savedFields };
     try {
       const detail = await api('GET', `/api/data/tables/${encodeURIComponent(tableId)}`);
       const table = detail.table || { id: tableId, name: tableId };
@@ -705,6 +804,61 @@
         this.ixRenderFieldBinding(layout, w);
       } catch (e) { window.alert(`Could not add the field: ${e.message}`); }
     });
+  };
+
+  Editor.ixRenderWidgetDataSummary = async function (layout, w, force) {
+    const body = document.getElementById('ix-field-body');
+    if (!body) return;
+    let info;
+    try { info = await IX.binding(layout.id, force); }
+    catch (e) { body.innerHTML = `<small style="color:#fca5a5;">${esc(e.message)}</small>`; return; }
+    if (!document.body.contains(body) || !this.selectedWidget || this.selectedWidget.id !== w.id) return;
+    const type = w.type || w.widget_type;
+    if (['dropdown', 'directory-person', 'checkin-lookup'].includes(type) && this._ensureDirectoryContext) this._ensureDirectoryContext();
+    const dests = orderDests(info.destinations || ['data']);
+    const lines = [];
+    if (type === 'checkin-lookup') {
+      lines.push('<b>Check-in lookup settings</b> are in the Data tab.');
+    } else {
+      const names = [];
+      if (dests.includes('data')) {
+        const chosen = await chosenDataTable(info, layout);
+        if (!document.body.contains(body) || !this.selectedWidget || this.selectedWidget.id !== w.id) return;
+        const id = mapOf(w, 'data');
+        const fields = chosen ? chosen.fields : [];
+        const field = fields.find((f) => (f.id || f.key) === id);
+        if (field) names.push((chosen.table.name ? chosen.table.name + ' > ' : '') + (field.label || field.key));
+        else if (!chosen) names.push('Choose a table to map this widget');
+        else names.push('Not mapped');
+      }
+      if (dests.includes('esign') && mapOf(w, 'esign')) {
+        const f = ((info.esign && info.esign.fields) || []).find((x) => x.id === mapOf(w, 'esign'));
+        if (f) names.push('E-signature > ' + (f.label || f.id));
+      }
+      const google = (info.binding && info.binding.google) || {};
+      const column = (google.columns || []).find((c) => c.widget_id === w.id);
+      if (dests.includes('google') && column) names.push('Google Sheets > ' + column.header);
+      lines.push('<b>Saves to:</b> ' + esc(names.join(' · ') || 'Not saved'));
+      const p = w.props || {};
+      let source = '';
+      if (type === 'dropdown') {
+        if (p.options_from === 'table') {
+          const table = (this._dirCtx && this._dirCtx.tables || []).find((t) => t.id === p.options_table_id);
+          const key = p.options_label_key || p.options_value_key;
+          source = 'Options from: table ' + (table ? table.name : 'selected data table') + (key ? ' > ' + key : '');
+        } else source = 'Options from: typed list';
+      } else if (type === 'directory-person') {
+        const kind = this._directoryKind ? this._directoryKind(p) : p.source_kind;
+        const table = (this._dirCtx && this._dirCtx.tables || []).find((t) => t.id === p.lookup_table_id);
+        const key = p.label_key || (p.search_keys || [])[0];
+        source = 'Source: ' + (kind === 'google' ? 'Google staff directory' : kind === 'signins' ? 'Today’s sign-ins' : 'directory table' + (table ? ' ' + table.name : '') + (key ? ' > ' + key : ''));
+      }
+      if (source) lines.push(`<small class="ix-map-muted">${esc(source)}</small>`);
+      if (type === 'textbox' && p.fill_from && p.fill_from !== 'none') lines.push(`<small class="ix-map-muted">Filled from directory: ${esc(p.fill_from)}</small>`);
+    }
+    body.innerHTML = `<div class="ix-summary-lines">${lines.map((line) => `<div>${line}</div>`).join('')}<button type="button" class="btn btn-secondary btn-sm" data-edit-data style="margin-top:6px;">Edit in Data tab</button></div>`;
+    const openData = () => { this.ixFocusWidgetId = w.id; this.paneMode = 'data'; this.renderProps(); };
+    body.querySelector('[data-edit-data]').onclick = openData;
   };
 
   Editor.ixShowRevisions = async function () {

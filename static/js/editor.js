@@ -2680,7 +2680,8 @@ const Editor = {
         this.selectedWidgetId = id;
         const w = this.currentLayout?.widgets?.find(x => x.id === id);
         this.selectedWidget = w || null;
-        this.paneMode = 'widget';
+        if (this.paneMode === 'data') this.ixFocusWidgetId = id;
+        if (this.paneMode !== 'data') this.paneMode = 'widget';
         this._syncSelectionClasses();
         const rect = E.canvas.getBoundingClientRect();
         this.dragState = null;
@@ -3054,7 +3055,7 @@ const Editor = {
       this._dirCtx = { loading: false, tables: (list && list.tables) || [], google: !!(google && google.configured), fields };
       const selected = this.selectedWidget;
       const selectedType = selected && (selected.type || selected.widget_type);
-      if (selectedType === 'directory-person' || selectedType === 'checkin-lookup') this.renderProps();
+      if (this.paneMode === 'data' || selectedType === 'directory-person' || selectedType === 'checkin-lookup' || selectedType === 'dropdown') this.renderProps();
     });
   },
 
@@ -3219,8 +3220,87 @@ const Editor = {
     `;
   },
 
-  _wireCheckinLookup(w) {
-    const root = this.el && this.el.props;
+  // Data-source controls are rendered in the Data tab's per-widget rows.
+  // Keep their markup beside the table/directory helpers so the Widget tab
+  // can remain read-only without changing the persisted property names.
+  _widgetDataSettingsHtml(w) {
+    const p = w.props || {};
+    const style = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    const type = w.type || w.widget_type;
+    if (type === 'dropdown') {
+      const fromTable = p.options_from === 'table';
+      const optionsVal = Array.isArray(p.options) ? p.options.join('\n') : (p.options || '');
+      return `
+        <div class="prop-group"><label>Options from</label><select data-prop="options_from" class="select" style="${style}"><option value="typed" ${fromTable ? '' : 'selected'}>Typed list</option><option value="table" ${fromTable ? 'selected' : ''}>Data table column</option></select></div>
+        <div id="dd-typed-only" ${fromTable ? 'hidden' : ''}><div class="prop-group"><label>Options (one per line)</label><textarea data-prop-options rows="4" class="text-input" style="${style}">${this.esc(optionsVal)}</textarea><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">One option per line. The first option is blank so the user always picks intentionally.</small></div></div>
+        <div id="dd-table-only" ${fromTable ? '' : 'hidden'}>${this._dropdownTableOptionsHtml(p)}</div>`;
+    }
+    if (type === 'textbox') {
+      return `<div class="prop-group"><label>Fill from directory</label><select data-prop="fill_from" class="select" style="${style}"><option value="none" ${(p.fill_from || 'none') === 'none' ? 'selected' : ''}>None</option><option value="email" ${p.fill_from === 'email' ? 'selected' : ''}>Email</option><option value="department" ${p.fill_from === 'department' ? 'selected' : ''}>Department</option></select><small class="tpl-field-help" style="display:block;color:#888;">When someone picks a directory name, this box is filled only if you choose an attribute here.</small></div>`;
+    }
+    if (type === 'directory-person') {
+      const sourceKind = this._directoryKind(p);
+      return `
+        <div class="prop-group"><label>Source</label><select id="dir-source-kind" data-prop="source_kind" class="select" style="${style}">${this._directorySourceOptions(p)}</select><small class="tpl-field-help" style="display:block;color:#888;">Google directory is offered when that add-on is set up. A directory table or today's sign-ins searches data you keep on this server.</small></div>
+        <div class="prop-group"><label><input type="checkbox" data-prop="include_email" ${p.include_email ? 'checked' : ''}> Store email on this name</label><small class="tpl-field-help" style="display:block;color:#888;">Suggestions appear after 2–3 characters. Email and department are sent to the screen only when this box, or another field, asks for them.</small></div>
+        <div id="dir-google-only" style="${sourceKind === 'google' ? '' : 'display:none'}">
+          <div class="prop-group"><label>Suggestions from</label><select data-prop="sources" class="select" style="${style}"><option value="directory" ${(p.sources || 'directory') === 'directory' ? 'selected' : ''}>Google directory</option><option value="open" ${p.sources === 'open' ? 'selected' : ''}>Today's open entries</option><option value="both" ${p.sources === 'both' ? 'selected' : ''}>Directory and open entries</option></select></div>
+          ${this._directoryOpenEntryHtml(p)}
+          <div class="prop-group"><label><input type="checkbox" data-prop="close_open" ${p.close_open !== false ? 'checked' : ''}> Close the open entry when this form is submitted</label></div>
+          <div class="prop-group"><label>Department filter</label><input data-prop="department" value="${this.esc(p.department || '')}" placeholder="Optional" class="text-input" style="${style}"></div>
+          <div class="prop-group"><label>Org unit filter</label><input data-prop="org_unit" value="${this.esc(p.org_unit || '')}" placeholder="/Engineering" class="text-input" style="${style}"></div>
+        </div>
+        <div class="prop-group"><label>Characters before suggestions</label><select data-prop="min_chars" class="select" style="${style}"><option value="2" ${String(p.min_chars || 2) === '2' ? 'selected' : ''}>2</option><option value="3" ${String(p.min_chars) === '3' ? 'selected' : ''}>3</option></select></div>
+        <div id="dir-table-only" style="${sourceKind === 'google' ? 'display:none' : ''}">${this._directoryTableSourceHtml(w)}</div>`;
+    }
+    return '';
+  },
+
+  _wireWidgetDataSettings(w, root) {
+    if (!root) return;
+    const live = () => (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
+    const rerenderKeys = { options_from: 1, options_table_id: 1, options_hide_filled: 1, include_email: 1, source_kind: 1, lookup_table_id: 1, open_table_id: 1 };
+    root.querySelectorAll('[data-prop]').forEach(input => {
+      const handler = () => {
+        const widget = live();
+        widget.props = widget.props || {};
+        widget.props[input.dataset.prop] = input.type === 'checkbox' ? !!input.checked : input.value;
+        this.selectedWidget = widget;
+        this.saveCurrent();
+        this.renderCanvas();
+        if (rerenderKeys[input.dataset.prop]) this.renderProps();
+      };
+      if (input.tagName === 'SELECT' || input.type === 'checkbox' || input.type === 'radio') input.onchange = handler;
+      else input.oninput = handler;
+    });
+    root.querySelectorAll('[data-prop-options]').forEach(input => {
+      input.oninput = () => {
+        const widget = live();
+        widget.props = widget.props || {};
+        widget.props.options = String(input.value || '').split('\n').map(value => value.trim()).filter(Boolean);
+        this.selectedWidget = widget;
+        this.saveCurrent();
+        this.renderCanvas();
+      };
+    });
+    if ((w.type || w.widget_type) === 'directory-person') this._wireDirectorySource(w, root);
+    if ((w.type || w.widget_type) === 'dropdown' && w.props?.options_from === 'table' && w.props.options_table_id) {
+      const id = w.props.options_table_id;
+      this._ensureDirectoryContext();
+      if (this._dirCtx && !this._dirCtx.loading && !this._dirCtx.fields[id] && this._dirCtx.loadingField !== id) {
+        this._dirCtx.loadingField = id;
+        fetch('/api/data/tables/' + encodeURIComponent(id)).then(response => response.ok ? response.json() : null).then(detail => {
+          if (!this._dirCtx) return;
+          this._dirCtx.loadingField = null;
+          this._dirCtx.fields[id] = detail || { fields: [] };
+          if (this.paneMode === 'data' || (this.selectedWidget && this.selectedWidget.id === w.id)) this.renderProps();
+        }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
+      }
+    }
+  },
+
+  _wireCheckinLookup(w, rootOverride) {
+    const root = rootOverride || (this.el && this.el.props);
     if (!root) return;
     const live = () => (this.currentLayout?.widgets || []).find((x) => x.id === w.id) || w;
     const save = (render) => { this.selectedWidget = live(); this.saveCurrent(); if (render) this.renderProps(); this.renderCanvas(); };
@@ -3251,13 +3331,13 @@ const Editor = {
         if (!this._dirCtx) return;
         this._dirCtx.loadingField = null;
         this._dirCtx.fields[id] = detail || { fields: [] };
-        if (this.selectedWidget && this.selectedWidget.id === w.id) this.renderProps();
+        if (this.paneMode === 'data' || (this.selectedWidget && this.selectedWidget.id === w.id)) this.renderProps();
       }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
     });
   },
 
-  _wireDirectorySource(w) {
-    const root = this.el && this.el.props;
+  _wireDirectorySource(w, rootOverride) {
+    const root = rootOverride || (this.el && this.el.props);
     if (!root) return;
     const live = () => (this.currentLayout?.widgets || []).find((x) => x.id === w.id) || w;
     const save = (render) => {
@@ -3322,7 +3402,7 @@ const Editor = {
         if (!this._dirCtx) return;
         this._dirCtx.loadingField = null;
         this._dirCtx.fields[id] = detail || { fields: [] };
-        if (this.selectedWidget && this.selectedWidget.id === w.id) this.renderProps();
+        if (this.paneMode === 'data' || (this.selectedWidget && this.selectedWidget.id === w.id)) this.renderProps();
       }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
     });
   },
@@ -3635,7 +3715,6 @@ const Editor = {
         <button type="button" class="inspector-tab${on('slideshow')}" data-inspector-tab="page" value="slideshow" hidden>Slideshow</button>
         <button type="button" class="inspector-tab${on('data')}" data-inspector-tab="data" value="data">Data</button>
       </div>
-      <div id="ix-widget-summary" ${mode === 'widget' ? '' : 'hidden'}></div>
       <div id="ix-dest-root" ${mode === 'data' ? '' : 'hidden'}></div>
     `;
   },
@@ -4123,17 +4202,8 @@ const Editor = {
         </div>
       `;
     } else if (w.type === 'dropdown') {
-      const optionsVal = Array.isArray(p.options) ? p.options.join('\n') : (p.options || '');
-      const fromTable = p.options_from === 'table';
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Drop-down')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
-        <div class="prop-group"><label>Options from</label><select data-prop="options_from" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="typed" ${fromTable ? '' : 'selected'}>Typed list</option><option value="table" ${fromTable ? 'selected' : ''}>Data table column</option></select></div>
-        <div id="dd-typed-only" ${fromTable ? 'hidden' : ''}>
-        <div class="prop-group"><label>Options (one per line)</label><textarea data-prop-options rows="4" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this.esc(optionsVal)}</textarea>
-          <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">One option per line. The first option is blank so the user always picks intentionally.</small>
-        </div>
-        </div>
-        <div id="dd-table-only" ${fromTable ? '' : 'hidden'}>${this._dropdownTableOptionsHtml(p)}</div>
       `;
     } else if (w.type === 'checkbox') {
       defaultsHtml = `
@@ -4165,27 +4235,14 @@ const Editor = {
         <div class="prop-group"><label>Default value</label><input data-prop="value" value="${this.esc(p.value || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="multiline" ${p.multiline ? 'checked' : ''}> Multi-line</label></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="scan_mode" ${p.scan_mode ? 'checked' : ''}> Scan mode</label><small class="tpl-field-help" style="display:block;color:#888;">A barcode or asset-tag scanner types here. The on-screen keyboard stays hidden, the box keeps focus, and Enter looks the device up instead of submitting the form.</small></div>
-        <div class="prop-group"><label>Fill from directory</label><select data-prop="fill_from" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="none" ${(p.fill_from || 'none') === 'none' ? 'selected' : ''}>None</option><option value="email" ${p.fill_from === 'email' ? 'selected' : ''}>Email</option><option value="department" ${p.fill_from === 'department' ? 'selected' : ''}>Department</option></select><small class="tpl-field-help" style="display:block;color:#888;">When someone picks a directory name, this box is filled only if you choose an attribute here.</small></div>
         ${((this.currentLayout && this.currentLayout.widgets) || []).filter((x) => (x.type === 'checkin-lookup' || x.widget_type === 'checkin-lookup') && x.props && x.props.scan_widget_id === w.id).map((x) => `<div class="prop-group"><button type="button" class="btn btn-secondary btn-sm" data-goto-widget="${this.esc(x.id)}">Used by check-in lookup${x.props.label ? ': ' + this.esc(x.props.label) : ''}</button></div>`).join('')}
       `;
     } else if (w.type === 'directory-person') {
-      const sourceKind = this._directoryKind(p);
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Name')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Placeholder</label><input data-prop="placeholder" value="${this.esc(p.placeholder || 'Type a name')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         ${this._fitTextControl(p)}
         <div class="prop-group"><label><input type="checkbox" data-prop="scan_mode" ${p.scan_mode ? 'checked' : ''}> Scan mode</label><small class="tpl-field-help" style="display:block;color:#888;">A barcode or asset-tag scanner types here. The on-screen keyboard stays hidden, the box keeps focus, and Enter looks the device up instead of submitting the form.</small></div>
-        <div class="prop-group"><label>Source</label><select id="dir-source-kind" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${this._directorySourceOptions(p)}</select><small class="tpl-field-help" style="display:block;color:#888;">Google directory is offered when that add-on is set up. A directory table or today's sign-ins searches data you keep on this server.</small></div>
-        <div class="prop-group"><label><input type="checkbox" data-prop="include_email" ${p.include_email ? 'checked' : ''}> Store email on this name</label><small class="tpl-field-help" style="display:block;color:#888;">Suggestions appear after 2–3 characters. Email and department are sent to the screen only when this box, or another field, asks for them.</small></div>
-        <div id="dir-google-only" style="${sourceKind === 'google' ? '' : 'display:none'}">
-        <div class="prop-group"><label>Suggestions from</label><select data-prop="sources" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="directory" ${(p.sources || 'directory') === 'directory' ? 'selected' : ''}>Google directory</option><option value="open" ${p.sources === 'open' ? 'selected' : ''}>Today's open entries</option><option value="both" ${p.sources === 'both' ? 'selected' : ''}>Directory and open entries</option></select></div>
-        ${this._directoryOpenEntryHtml(p)}
-        <div class="prop-group"><label><input type="checkbox" data-prop="close_open" ${p.close_open !== false ? 'checked' : ''}> Close the open entry when this form is submitted</label></div>
-        <div class="prop-group"><label>Department filter</label><input data-prop="department" value="${this.esc(p.department || '')}" placeholder="Optional" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
-        <div class="prop-group"><label>Org unit filter</label><input data-prop="org_unit" value="${this.esc(p.org_unit || '')}" placeholder="/Engineering" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
-        </div>
-        <div class="prop-group"><label>Characters before suggestions</label><select data-prop="min_chars" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="2" ${String(p.min_chars || 2) === '2' ? 'selected' : ''}>2</option><option value="3" ${String(p.min_chars) === '3' ? 'selected' : ''}>3</option></select></div>
-        <div id="dir-table-only" style="${sourceKind === 'google' ? 'display:none' : ''}">${this._directoryTableSourceHtml(w)}</div>
       `;
     } else if (w.type === 'checkin-lookup') {
       defaultsHtml = this._checkinLookupHtml(w);
