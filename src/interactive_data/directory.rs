@@ -1032,7 +1032,7 @@ fn snapshot_references_table(snapshot: &str, stamped: Option<&str>, table_id: &s
     value.get("widgets").and_then(Value::as_array).is_some_and(|widgets| {
         widgets.iter().any(|w| {
             let props = w.get("props");
-            ["lookup_table_id", "open_table_id", "directory_table_id"].iter().any(|key| {
+            ["lookup_table_id", "open_table_id", "directory_table_id", "display_table_id"].iter().any(|key| {
                 props.and_then(|p| p.get(*key)).and_then(Value::as_str) == Some(table_id)
             })
         })

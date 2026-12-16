@@ -74,6 +74,8 @@ pub enum WidgetType {
     /// Shows who currently has a scanned device, from the latest open checkout.
     #[serde(rename = "checkin-lookup")]
     CheckinLookup,
+    #[serde(rename = "data-table-display")]
+    DataTableDisplay,
 }
 
 fn default_canvas_orientation() -> String { "landscape".to_string() }

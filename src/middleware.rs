@@ -165,6 +165,9 @@ mod metrics_access_tests {
 }
 
 fn is_open_path(path: &str, method: &str) -> bool {
+    if path == "/api/data/display/player" && method == "GET" {
+        return true; // The handler authenticates and scopes the read to the assigned display.
+    }
     // The static fallback serves the login page, player pages, stylesheets,
     // scripts, and bundled assets before a session exists. Keep API, client,
     // upload, and install namespaces behind their explicit policies.

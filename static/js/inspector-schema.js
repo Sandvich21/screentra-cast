@@ -39,6 +39,7 @@
     textbox: ['label', 'placeholder', 'value', 'multiline', 'scan_mode', 'fill_from', 'masked', 'fit', 'font_family', 'rotation'],
     'directory-person': ['label', 'placeholder', 'scan_mode', 'source_kind', 'include_email', 'sources', 'open_table_id', 'open_name_key', 'close_open', 'department', 'org_unit', 'min_chars', 'lookup_table_id', 'search_keys', 'label_key', 'display_keys', 'fill_map', 'fit', 'font_family', 'attribute_fields', 'rotation'],
     'checkin-lookup': ['scan_widget_id', 'open_table_id', 'device_key', 'name_key', 'directory_table_id', 'device_name_key', 'show_keys', 'rotation'],
+    'data-table-display': ['display_table_id', 'display_columns', 'display_filter_key', 'display_filter_op', 'display_filter_value', 'rotation'],
     keyboard: ['label', 'mode', 'font_family', 'allowNegative', 'allowDecimal', 'visibility', 'rotation'],
   };
 
@@ -101,6 +102,7 @@
     countdown: { countdown_mode: 'data-countdown-mode', duration_value: 'data-countdown-duration-value', duration_unit: 'data-countdown-duration-unit' },
     'directory-person': { source_kind: 'dir-source-kind', lookup_table_id: 'dir-lookup-table', search_keys: 'data-dir-search', label_key: 'dir-label-key', display_keys: 'data-dir-display', fill_map: 'data-dir-fill', attribute_fields: 'data-attr="email"' },
     'checkin-lookup': { scan_widget_id: 'checkin-scan', open_table_id: 'checkin-open', device_key: 'checkin-device', name_key: 'checkin-name', directory_table_id: 'checkin-directory', device_name_key: 'checkin-device-name', show_keys: 'data-checkin-show' },
+    'data-table-display': { display_table_id: 'display-table', display_columns: 'data-display-column', display_filter_key: 'display-filter-key', display_filter_op: 'display-filter-op', display_filter_value: 'display-filter-value' },
     keyboard: { visibility: 'data-keyboard-section' },
     clock: { show_seconds: 'data-prop="format"' },
   };

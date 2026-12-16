@@ -781,7 +781,7 @@ impl ClientRepository {
         }
     }
 
-    async fn get_display_config(
+    pub(crate) async fn get_display_config(
         &self,
         client_id: &str,
         display_index: i64,
@@ -806,7 +806,7 @@ impl ClientRepository {
         }
     }
 
-    async fn get_layout_sets_for_layouts(
+    pub(crate) async fn get_layout_sets_for_layouts(
         &self,
         layout_ids: &[String],
     ) -> Result<std::collections::HashMap<String, LayoutSetWithItems>, String> {
@@ -1041,6 +1041,8 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         .route("/api/destinations/google/check", post(crate::destinations::google_check_handler))
         .route("/api/data/tables", get(crate::interactive_data::list_tables_handler).post(crate::interactive_data::create_table_handler))
+        .route("/api/data/display/preview", get(crate::interactive_data::display::preview))
+        .route("/api/data/display/player", get(crate::interactive_data::display::player))
         .route("/api/data/templates", get(crate::interactive_data::templates_handler))
         .route("/api/data/tables/from-layout", post(crate::interactive_data::from_layout_handler))
         .route("/api/data/legacy/sync", post(crate::interactive_data::legacy_sync_handler))
@@ -2144,6 +2146,9 @@ async fn publish_layout(
     let Some(mut layout) = layout else {
         return Err((StatusCode::NOT_FOUND, "Layout not found".to_string()));
     };
+    if let Err(error) = crate::interactive_data::display::validate_publish(&repository, &layout, principal.as_ref().map(|p| p.0.role.as_str())).await {
+        return Ok(error.into_response());
+    }
     let warnings = match crate::interactive_data::attach_data_capture(&repository, &mut layout).await {
         Ok(warnings) => warnings,
         Err(error) => return Ok(error.into_response()),
@@ -2168,13 +2173,16 @@ async fn rollback_layout(
     principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
     AxumJson(payload): AxumJson<RollbackPayload>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
     let (revision, snapshot) = crate::interactive_data::revision_snapshot(&repository, &id, Some(payload.revision))
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Revision not found".to_string()))?;
     let layout: Layout = serde_json::from_value(snapshot).map_err(|_| internal_server_error())?;
+    if let Err(error) = crate::interactive_data::display::validate_publish(&repository, &layout, principal.as_ref().map(|p| p.0.role.as_str())).await {
+        return Ok(error.into_response());
+    }
     let note = payload
         .note
         .map(|n| n.trim().chars().take(500).collect::<String>())
@@ -2182,7 +2190,7 @@ async fn rollback_layout(
         .unwrap_or_else(|| format!("Rolled back to revision {revision}"));
     let by = principal.map(|Extension(p)| p.username);
     let result = publish_snapshot(&repository, &id, &layout, by.as_deref(), Some(&note), Some(revision)).await?;
-    Ok(AxumJson(result))
+    Ok(AxumJson(result).into_response())
 }
 
 async fn publish_snapshot(
@@ -7577,7 +7585,7 @@ pub(crate) async fn require_client_or_admin(
     require_client_command_token(repository, client_id, headers).await
 }
 
-async fn require_client_or_admin_or_player(
+pub(crate) async fn require_client_or_admin_or_player(
     repository: &ClientRepository,
     auth: &crate::auth::AuthState,
     client_id: &str,
@@ -8363,7 +8371,7 @@ struct BulkAssignDisplaysRequest {
     layout_id: Option<String>,
 }
 
-fn validate_client_display_index(index: i64) -> Result<(), (StatusCode, String)> {
+pub(crate) fn validate_client_display_index(index: i64) -> Result<(), (StatusCode, String)> {
     if !(0..=63).contains(&index) {
         return Err((StatusCode::BAD_REQUEST, "invalid display index".to_string()));
     }
@@ -8910,8 +8918,11 @@ async fn get_player_layout(
     // version, fields) comes from the latest published revision so every
     // submit names the revision it was collected under.
     layout.data_capture = None;
+    // Data-table display is authorized by the published layout, not the draft.
+    layout.widgets.retain(|widget| widget.widget_type != WidgetType::DataTableDisplay);
     match crate::interactive_data::revision_snapshot(&repository, &id, None).await {
         Ok(Some((revision, snapshot))) => {
+            layout.widgets.extend(crate::interactive_data::display::player_widgets(&snapshot));
             if let Some(mut capture) = snapshot.get("data_capture").cloned().filter(|c| c.is_object()) {
                 capture["layout_revision"] = serde_json::json!(revision);
                 layout.data_capture = Some(capture);

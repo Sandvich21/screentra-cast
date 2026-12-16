@@ -1062,6 +1062,7 @@ const Editor = {
     if (!E.palette) return;
     const modeEl = document.getElementById('interactive-widget-mode');
     const mode = modeEl ? modeEl.value : 'normal';
+    const dataTableDisplay = { type: 'data-table-display', icon: '▦', label: 'Data-table display' };
     const interactiveWidgets = [
       { type: 'button', icon: '🔘', label: 'Button' },
       { type: 'dropdown', icon: '▾', label: 'Drop-down' },
@@ -1071,6 +1072,7 @@ const Editor = {
       { type: 'textbox', icon: '⌨️', label: 'Text Box' },
       { type: 'directory-person', icon: '👤', label: 'Directory search box' },
       { type: 'checkin-lookup', icon: '🔖', label: 'Check-in lookup' },
+      dataTableDisplay,
       { type: 'keyboard', icon: '🗝', label: 'On-screen Keyboard' },
     ];
     const normalWidgets = [
@@ -1086,6 +1088,7 @@ const Editor = {
       { type: 'calendar', icon: '📆', label: 'Calendar' },
       { type: 'news', icon: '📰', label: 'News Ticker' },
       { type: 'rectangle', icon: '🟦', label: 'Shape' },
+      dataTableDisplay,
     ];
     // Some legacy bundled add-ons expose the same widget type as a built-in
     // widget (currently magic-mirror-camera/camera). Do not render that
@@ -2608,6 +2611,11 @@ const Editor = {
     if (w.type === 'textbox') return `<label>${this.esc(p.label || 'Text Box')}<input type="text" placeholder="${this.esc(p.placeholder || '')}" value="${this.esc(p.value || '')}"></label>`;
     if (w.type === 'directory-person') return `<label>${this.esc(p.label || 'Name')}<input type="text" placeholder="${this.esc(p.placeholder || 'Type a name')}" value=""></label>`;
     if (w.type === 'checkin-lookup') return `<div style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;padding:.35rem .5rem;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div style="font-weight:800;font-size:1.15rem;line-height:1.2;">Checked out to Alex Rivera</div><div style="font-weight:600;color:#cbd5e1;margin-top:.25rem;">since 2:15 PM · ThinkPad T14</div><div style="color:#94a3b8;font-size:.75rem;margin-top:.35rem;">Sample preview. The kiosk fills this in after a scan.</div></div>`;
+    if (w.type === 'data-table-display') {
+      const detail = this._tableDisplayContext?.details[p.display_table_id];
+      const columns = (Array.isArray(p.display_columns) ? p.display_columns : []).map((key) => detail?.fields?.find((f) => f.key === key)?.label || key);
+      return `<div style="padding:.55rem;color:#fff;background:#161b22;width:100%;height:100%;box-sizing:border-box;"><strong>Data-table display</strong><div>${columns.length ? columns.map((label) => this.esc(label)).join(' · ') : 'Choose columns in Properties'}</div><small>${p.display_filter_key && String(p.display_filter_value || '').trim() ? 'Open Browser Preview to see matching data.' : 'A row filter is required.'}</small></div>`;
+    }
     if (w.type === 'keyboard') return this._keyboardPreviewHtml(w);
     return `<div style="font-size:12px;color:#888;">${this.esc(w.type)}</div>`;
   },
@@ -3022,6 +3030,7 @@ const Editor = {
     if (type === 'textbox') return { ...base, w: 30, h: 9, props: { label: 'Text Input', placeholder: 'Type here...', value: '' } };
     if (type === 'directory-person') return { ...base, w: 36, h: 12, props: { label: 'Name', placeholder: 'Type a name', include_email: false, department: '', org_unit: '', min_chars: 2, sources: 'directory', open_table_id: '', open_name_key: '', close_open: true } };
     if (type === 'checkin-lookup') return { ...base, w: 52, h: 22, props: { scan_widget_id: '', open_table_id: '', device_key: '', name_key: '', directory_table_id: '', device_name_key: '', show_keys: [] } };
+    if (type === 'data-table-display') return { ...base, w: 50, h: 33, props: { display_table_id: '', display_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '' } };
     if (type === 'keyboard') return { ...base, w: 60, h: 30, props: { label: 'Keyboard', mode: 'full', visibility: 'on_focus' } };
     return base;
   },
@@ -3103,6 +3112,78 @@ const Editor = {
       <div class="prop-group"><label>${kind === 'signins' ? "Today's sign-ins" : 'Directory table'}</label><select id="dir-lookup-table" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">${options}</select><small class="tpl-field-help" style="display:block;color:#888;">${tables.length ? `Search matches the columns you tick on this ${noun}.` : `No ${noun} yet. Create one on the Data tables page.`}</small></div>
       ${columns}
     `;
+  },
+
+  _dataTableDisplayHtml(w) {
+    const p = w.props || {};
+    const ctx = this._tableDisplayContext;
+    if (!ctx || ctx.tables === undefined) return '<p>Loading data tables…</p>';
+    if (!ctx.tables) return '<p>Data tables unavailable. Check your data-view permission.</p>';
+    const opt = (value, label, selected) => `<option value="${this.esc(value)}" ${value === selected ? 'selected' : ''}>${this.esc(label)}</option>`;
+    const table = `<div class="prop-group"><label for="display-table">Data table</label><select id="display-table" class="select" style="width:100%">${opt('', 'Choose a table', p.display_table_id)}${ctx.tables.map((t) => opt(t.id, t.name, p.display_table_id)).join('')}</select></div>`;
+    if (!p.display_table_id) return table + '<p class="tpl-field-help">Choose an active table, then select columns and set a required row filter.</p>';
+    const detail = ctx.details[p.display_table_id];
+    if (detail === undefined) return table + '<p>Loading columns…</p>';
+    if (!detail) return table + '<p>Columns unavailable. Check that the table still exists.</p>';
+    const fields = (detail.fields || []).filter((f) => f.hidden_in_version == null && !f.pii && !['email', 'phone', 'directory_person'].includes(f.type));
+    const selected = new Set(Array.isArray(p.display_columns) ? p.display_columns : []);
+    return `${table}<div class="prop-group"><label>Columns to show</label>${fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0"><input type="checkbox" data-display-column value="${this.esc(f.key)}" ${selected.has(f.key) ? 'checked' : (selected.size >= 12 ? 'disabled' : '')}>${this.esc(f.label)}</label>`).join('') || '<p>No eligible columns.</p>'}
+      <small class="tpl-field-help">Choose 1–12 columns. Hidden and personal columns are not available.</small></div>
+      <div class="prop-group"><label for="display-filter-key">Filter column (required)</label><select id="display-filter-key" class="select" style="width:100%">${opt('', 'Choose a column', p.display_filter_key)}${fields.map((f) => opt(f.key, f.label, p.display_filter_key)).join('')}</select></div>
+      <div class="prop-group"><label for="display-filter-op">Match</label><select id="display-filter-op" class="select" style="width:100%">${opt('equals', 'Equals', p.display_filter_op || 'equals')}${opt('contains', 'Contains', p.display_filter_op)}</select></div>
+      <div class="prop-group"><label for="display-filter-value">Filter value (required)</label><input id="display-filter-value" class="text-input" style="width:100%" maxlength="200" value="${this.esc(p.display_filter_value || '')}"><small class="tpl-field-help">Matching ignores case. The filter column does not have to be shown. The latest 25 matches appear on screen.</small></div>`;
+  },
+
+  _wireDataTableDisplay(w) {
+    const root = this.el.props;
+    const refresh = () => { if (this.selectedWidget?.id === w.id) { this.renderProps(); this.renderCanvas(); } };
+    const getJson = (url) => fetch(url).then((r) => r.ok ? r.json() : null).catch(() => null);
+    if (!this._tableDisplayContext) {
+      const ctx = this._tableDisplayContext = { details: Object.create(null), pending: new Set() };
+      getJson('/api/data/tables').then((data) => {
+        ctx.tables = data ? (data.tables || []).filter((t) => !t.archived_at && t.pii_level !== 'sensitive') : null;
+        if (this.selectedWidget?.type === 'data-table-display') { this.renderProps(); this.renderCanvas(); }
+      });
+      return;
+    }
+    const ctx = this._tableDisplayContext;
+    // Autosave replaces the draft widget object on success; don't close over a stale props object.
+    const live = () => (this.currentLayout?.widgets || []).find((widget) => widget.id === w.id);
+    const id = live()?.props?.display_table_id;
+    if (ctx.tables && id && ctx.details[id] === undefined && !ctx.pending.has(id)) {
+      ctx.pending.add(id);
+      getJson('/api/data/tables/' + encodeURIComponent(id)).then((data) => {
+        ctx.details[id] = data;
+        ctx.pending.delete(id);
+        if (this.selectedWidget?.props?.display_table_id === id) { this.renderProps(); this.renderCanvas(); }
+      });
+    }
+    const bind = (selector, fn, rerender = false) => {
+      const el = root.querySelector(selector);
+      if (el) el.onchange = () => {
+        const widget = live();
+        if (!widget) return;
+        fn(widget.props || (widget.props = {}), el.value);
+        this.selectedWidget = widget;
+        this.saveCurrent();
+        if (rerender) refresh(); else this.renderCanvas();
+      };
+    };
+    bind('#display-table', (p, value) => Object.assign(p, { display_table_id: value, display_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '' }), true);
+    bind('#display-filter-key', (p, value) => { p.display_filter_key = value; });
+    bind('#display-filter-op', (p, value) => { p.display_filter_op = value; });
+    bind('#display-filter-value', (p, value) => { p.display_filter_value = value.trim(); });
+    root.querySelectorAll('[data-display-column]').forEach((input) => {
+      input.onchange = () => {
+        const widget = live();
+        if (!widget) return;
+        const p = widget.props || (widget.props = {});
+        p.display_columns = Array.from(root.querySelectorAll('[data-display-column]:checked'), (el) => el.value);
+        root.querySelectorAll('[data-display-column]:not(:checked)').forEach((el) => { el.disabled = p.display_columns.length >= 12; });
+        this.selectedWidget = widget;
+        this.saveCurrent(); this.renderCanvas();
+      };
+    });
   },
 
   _checkinLookupHtml(w) {
@@ -4108,6 +4189,8 @@ const Editor = {
       `;
     } else if (w.type === 'checkin-lookup') {
       defaultsHtml = this._checkinLookupHtml(w);
+    } else if (w.type === 'data-table-display') {
+      defaultsHtml = this._dataTableDisplayHtml(w);
     } else if (w.type === 'keyboard') {
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Keyboard')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
@@ -4528,6 +4611,7 @@ const Editor = {
       }
     }
     if (w.type === 'checkin-lookup') this._wireCheckinLookup(w);
+    if (w.type === 'data-table-display') this._wireDataTableDisplay(w);
     if (w.type === 'image') {
       const liveImage = () => (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
       const library = E.props.querySelector('[data-image-library]');
@@ -4972,7 +5056,7 @@ const Editor = {
       webpage: 'Web Page', calendar: 'Calendar', news: 'News Ticker', music: 'Music',
       rectangle: 'Shape', button: 'Button', dropdown: 'Drop-down',
       checkbox: 'Checkbox', 'checkbox-list': 'Checkbox List', radio: 'Radio Buttons',
-      textbox: 'Text Box', 'directory-person': 'Directory search box', 'checkin-lookup': 'Check-in lookup', keyboard: 'Keyboard',
+      textbox: 'Text Box', 'directory-person': 'Directory search box', 'checkin-lookup': 'Check-in lookup', 'data-table-display': 'Data-table display', keyboard: 'Keyboard',
     };
     return labels[t] || t;
   },

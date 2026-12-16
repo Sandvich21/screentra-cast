@@ -25,6 +25,8 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+pub(crate) mod display;
+
 // ── Defaults for the open questions (change here) ────────────────────────────
 /// Q4: the client IP is not stored on new records.
 pub const STORE_CLIENT_ADDRESS: bool = false;

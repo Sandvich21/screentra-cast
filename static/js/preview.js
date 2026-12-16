@@ -112,6 +112,7 @@ function renderShared(layout){
    if(copy.widget_type==='text' && copy.props.content!=null) copy.props.text=copy.props.content;
    return window.RipleyPreviewRenderer.buildWidgetHTML(copy);
  }).join('');
+ window.RipleyPreviewRenderer.refreshDataTables?.(stage, 'preview');
  if(typeof ripleyFitTrafficTemplateText==='function') ripleyFitTrafficTemplateText(stage);
  if(typeof initVideoWidgets==='function') initVideoWidgets(layout.widgets||[], stage);
  if(typeof initCameraWidgets==='function') initCameraWidgets(layout.widgets||[], stage);

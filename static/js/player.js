@@ -1107,6 +1107,66 @@ function ripleyButtonOpacity(value) {
   var n = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
   return Number.isFinite(n) ? Math.round(Math.max(0, Math.min(100, n))) / 100 : 1;
 }
+function ripleyRenderDataTable(node, columns, rows) {
+  var table = document.createElement('table');
+  table.style.cssText = 'width:100%;table-layout:fixed;border-collapse:collapse;text-align:left;font:inherit;color:inherit';
+  var head = table.createTHead().insertRow();
+  columns.forEach(function(label) {
+    var cell = document.createElement('th');
+    cell.scope = 'col';
+    cell.style.cssText = 'position:sticky;top:0;background:#21262d;padding:.4em .65em;overflow-wrap:anywhere';
+    cell.textContent = label;
+    head.appendChild(cell);
+  });
+  var body = table.createTBody();
+  rows.forEach(function(row) {
+    var tr = body.insertRow();
+    columns.forEach(function(_, i) {
+      var cell = tr.insertCell();
+      cell.style.cssText = 'padding:.4em .65em;border-top:1px solid #30363d;overflow-wrap:anywhere';
+      cell.textContent = row[i] || '';
+    });
+  });
+  if (rows.length === 0) {
+    var empty = body.insertRow().insertCell();
+    empty.colSpan = columns.length;
+    empty.style.padding = '.4em .65em';
+    empty.textContent = 'No matching rows';
+  }
+  node.replaceChildren(table);
+}
+
+function ripleyRefreshDataTables(root, mode, clientId) {
+  root.querySelectorAll('[data-table-display-widget][data-table-display-layout]').forEach(async function(node) {
+    if (node.__dataTableLoading) return;
+    node.__dataTableLoading = true;
+    if (!node.__dataTableFetched) node.textContent = 'Loading table…';
+    try {
+      var query = new URLSearchParams({layout_id: node.dataset.tableDisplayLayout, widget: node.dataset.tableDisplayWidget});
+      if (mode === 'player') {
+        if (!clientId || playerDisplayIndex == null) throw new Error('No display identity');
+        query.set('client_id', clientId);
+        query.set('display_index', playerDisplayIndex);
+      }
+      var options = {cache: 'no-store', signal: AbortSignal.timeout(8000)};
+      var url = '/api/data/display/' + (mode === 'preview' ? 'preview' : 'player') + '?' + query;
+      var r = mode === 'preview' ? await window.fetch(url, options) : await playerFetch(url, options);
+      if (!r.ok) {
+        node.textContent = r.status === 400 ? 'Check the data table, columns, and required filter' : 'Table data unavailable';
+        return;
+      }
+      var data = await readPlayerJsonBounded(r);
+      if (!Array.isArray(data.columns) || !data.columns.length || !Array.isArray(data.rows)) throw new Error('Invalid table response');
+      ripleyRenderDataTable(node, data.columns, data.rows);
+    } catch (_) {
+      node.textContent = 'Table data unavailable';
+    } finally {
+      node.__dataTableFetched = true;
+      node.__dataTableLoading = false;
+    }
+  });
+}
+
 function buildWidgetHTML(w) {
   // Layout editor responses historically used `type`/`embed`, while the
   // server/player contract uses `widget_type`/`webpage`. Normalize both forms
@@ -1174,6 +1234,8 @@ function buildWidgetHTML(w) {
     } else if (w.widget_type === 'checkin-lookup') {
       html += '<div data-checkin-lookup="1" data-checkin-widget="' + ripleyTplEsc(w.id || '') + '" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.35em;padding:.4em .6em;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div data-checkin-headline style="font-weight:800;font-size:clamp(28px,4.2vw,64px);line-height:1.15;">Scan a device</div><div data-checkin-detail style="font-weight:600;font-size:clamp(16px,2.2vw,32px);color:#cbd5e1;"></div></div>';
     }
+  } else if (w.widget_type === 'data-table-display') {
+    html += '<div data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '" style="width:100%;height:100%;overflow:auto;box-sizing:border-box;color:#f8fafc;background:#161b22;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(20) + ';">Table data requires a server connection</div>';
   } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
     // Phase 5: a camera of the screentra.camera add-on.
     html += ripleyAddonSlots.slotHTML('screentra.camera', 'view', Object.assign(ripleyAddonSlots.props(p, 'camera'), { camera: p.addon_camera }));
@@ -2359,6 +2421,7 @@ async function startCountdownRuntime(root, currentLayout, clientId, layoutCache,
     var target = await fetchAndCacheLayout(targetId, true) || layoutCache[targetId];
     if (!target) { lg('Countdown target layout missing: ' + targetId); return; }
     root.innerHTML = (target.widgets || []).slice().sort(function(a,b){ return a.z - b.z; }).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id, _interactiveLayout: target})); }).join('');
+    ripleyRefreshDataTables(root, 'player', clientId);
     ripleyFitTrafficTemplateText(root);
     injectInstalledFontsIntoIframes(root);
     initVideoWidgets(target.widgets || [], root);
@@ -3122,6 +3185,7 @@ async function init() {
         // Defer the swap so any error above doesn't strand the user.
         setTimeout(function(){
           rg.innerHTML = targetWidgets.map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id, _interactiveLayout: target})); }).join('');
+          ripleyRefreshDataTables(rg, 'player', clientId);
           ripleyFitTrafficTemplateText(rg);
           injectInstalledFontsIntoIframes(rg);
           initVideoWidgets(target.widgets || [], rg);
@@ -3184,6 +3248,7 @@ async function init() {
       var html = '';
       for (var j = 0; j < ws.length; j++) { html += buildWidgetHTML(Object.assign({}, ws[j], {_layout_id: ly.id, _interactiveLayout: ly})); }
       layer.innerHTML = html;
+      ripleyRefreshDataTables(layer, 'player', clientId);
       ripleyPaintLayoutBackground(layer.parentElement || layer, ly);
       ripleyFitTrafficTemplateText(layer);
       injectInstalledFontsIntoIframes(layer);
@@ -3573,6 +3638,7 @@ async function init() {
         });
     }, 20000);
   }
+  setInterval(function() { ripleyRefreshDataTables(document, 'player', clientId); }, 30000);
   // Refresh only weather/calendar template contents. Do not clear the active
   // layer or rebuild the whole layout: a slow external feed must never turn
   // the physical display black.
@@ -3593,6 +3659,7 @@ const ripleyEmbedMode = typeof window !== 'undefined' && window.SCREENTRA_PLAYER
 if (ripleyPreviewMode || ripleyEmbedMode) {
   window.RipleyPreviewRenderer = {
     buildWidgetHTML: buildWidgetHTML,
+    refreshDataTables: ripleyRefreshDataTables,
     bindInteractiveKeyboardRuntime: bindInteractiveKeyboardRuntime,
   };
   if (ripleyEmbedMode) {

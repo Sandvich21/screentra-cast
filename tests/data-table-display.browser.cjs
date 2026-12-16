@@ -1,0 +1,172 @@
+// Run with Playwright against a disposable loopback Screentra server and DB.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const { chromium, request } = require('playwright');
+
+async function main() {
+  const baseURL = process.env.SCREENTRA_FIXTURE_URL;
+  const cachedURL = process.env.SCREENTRA_CACHED_FIXTURE_URL;
+  for (const url of [baseURL, cachedURL]) assert.match(url || '', /^http:\/\/127\.0\.0\.1:\d+$/);
+  const password = fs.readFileSync(process.env.SCREENTRA_FIXTURE_PASSWORD_FILE, 'utf8').trim();
+  const anon = await request.newContext({ baseURL });
+  async function json(resp) {
+    assert.ok(resp.ok(), `${resp.url()} returned ${resp.status()}: ${await resp.text()}`);
+    return resp.json();
+  }
+  const { token } = await json(await anon.post('/api/setup', { data: { username: 'fixture-admin', display_name: 'Test admin', password } }));
+  const api = await request.newContext({ baseURL, extraHTTPHeaders: { Authorization: `Bearer ${token}` } });
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext({ baseURL, viewport: { width: 1400, height: 900 }, reducedMotion: 'reduce' });
+  const errors = [];
+  async function page(context = ctx) {
+    const p = await context.newPage();
+    p.setDefaultTimeout(12000);
+    p.on('pageerror', e => errors.push(e.message));
+    return p;
+  }
+  const id = 'data-display-fixture';
+  const layoutUrl = `/api/layouts/${id}`;
+  const selector = '[data-ripley-widget-type="data-table-display"]';
+  async function open(editor) {
+    await editor.goto('/');
+    await editor.locator('#auth-login-username').fill('fixture-admin');
+    await editor.locator('#auth-login-password').fill(password);
+    await editor.locator('#auth-login-form button[type="submit"]').click();
+    await editor.locator('#auth-login-overlay').waitFor({ state: 'hidden' });
+    await editor.locator('#layout-browser-button').click();
+    await editor.locator(`[data-layout-open="${id}"]`).click();
+  }
+  async function saved(condition) {
+    for (let i = 0; i < 60; i++) {
+      const layout = await json(await api.get(layoutUrl + '/edit'));
+      if (condition(layout.widgets[0]?.props)) return layout;
+      await new Promise(r => setTimeout(r, 100));
+    }
+    assert.fail('Widget configuration was not persisted');
+  }
+  async function verifyTable(p, expected) {
+    const table = p.locator(selector).locator('table');
+    try { await table.getByText(expected[0], { exact: true }).waitFor(); }
+    catch (e) { throw new Error(`${new URL(p.url()).pathname} did not render table: ${await p.locator(selector).allTextContents()}; page errors: ${errors.join('; ')}`, { cause: e }); }
+    assert.deepEqual(await table.locator('thead th').allTextContents(), ['Asset', 'Room']);
+    assert.deepEqual(await table.locator('tbody td').allTextContents(), expected);
+    assert.equal(await table.locator('img').count(), 0);
+  }
+  try {
+    const field = (key, label, extra = {}) => ({ key, label, type: 'text', ...extra });
+    const { table, fields } = await json(await api.post('/api/data/tables', { data: {
+      name: 'Fixture inventory', kind: 'directory', key_field: 'asset', fields: [
+        field('asset', 'Asset', { required: true, unique: true }), field('room', 'Room'), field('status', 'Status'),
+        field('private_note', 'Private note', { pii: true }), field('hidden_note', 'Hidden note'),
+      ],
+    } }));
+    const tableUrl = `/api/data/tables/${table.id}`;
+    const add = async (asset, room, status) => (await json(await api.post(tableUrl + '/records', { data: {
+      values: { asset, room, status, private_note: 'Not for display', hidden_note: 'Hidden content' },
+    } }))).record;
+    const htmlLike = '<img src="/fixture-placeholder.png">';
+    const firstRow = await add('Projector A', htmlLike, 'Ready');
+    await add('Projector B', 'Lab 2', 'Not ready');
+    const deleted = await add('Deleted projector', 'Lab 3', 'Ready');
+    await json(await api.delete(tableUrl + '/records', { data: { ids: [deleted.id] } }));
+    await json(await api.post(`${tableUrl}/fields/${fields.find(f => f.key === 'hidden_note').id}/hide`, { data: {} }));
+    await json(await api.post('/api/layouts', { data: { id, name: 'Data display fixture', interactive: true, page_type: 'interactive', widgets: [] } }));
+
+    const editor = await page();
+    await open(editor);
+    assert.equal(await editor.locator('.interactive-palette-item[data-type="data-table-display"]').count(), 1);
+    await editor.locator('#interactive-widget-mode').selectOption('interactive');
+    await editor.locator('.interactive-palette-item[data-type="data-table-display"]').click();
+    const initial = await saved(p => Array.isArray(p?.display_columns));
+    const wid = initial.widgets[0].id;
+    const select = value => editor.locator('#display-' + value);
+    const openWidget = () => editor.locator(`[data-id="${wid}"]`).click();
+    if (!(await select('table').isVisible())) await openWidget();
+    await select('table').selectOption(table.id);
+    const columns = editor.locator('[data-display-column]');
+    await columns.first().waitFor();
+    assert.deepEqual(await columns.evaluateAll(nodes => nodes.map(el => el.value)), ['asset', 'room', 'status']);
+    await editor.locator('[data-display-column][value="asset"]').check();
+    await editor.locator('[data-display-column][value="room"]').check();
+    await select('filter-key').selectOption('status');
+    await saved(p => p?.display_columns.join(',') === 'asset,room' && p.display_filter_key === 'status');
+    const publish = () => api.post(layoutUrl + '/publish', { data: {} });
+    const rejected = await publish();
+    assert.equal(rejected.status(), 400);
+    assert.match((await rejected.json()).error, /filter/);
+    await select('filter-value').fill('READY');
+    await select('filter-value').press('Tab');
+    const layout = await saved(p => p?.display_filter_value === 'READY');
+    await open(editor);
+    await openWidget();
+    assert.deepEqual(await editor.locator('[data-display-column]:checked').evaluateAll(nodes => nodes.map(el => el.value)), ['asset', 'room']);
+    assert.equal(await select('filter-key').inputValue(), 'status');
+    assert.equal(await select('filter-value').inputValue(), 'READY');
+    await json(await publish());
+
+    const query = new URLSearchParams({ layout_id: id, widget: wid });
+    const previewPath = '/api/data/display/preview?' + query;
+    assert.equal((await anon.get(previewPath)).status(), 401);
+    assert.deepEqual(await json(await api.get(previewPath)), { columns: ['Asset', 'Room'], rows: [['Projector A', htmlLike]] });
+    const preview = await page();
+    // The loopback fixture is HTTP; use the setup token instead of the Secure session cookie.
+    await preview.route((url) => url.origin === baseURL && url.pathname.startsWith('/api/'), (route) =>
+      route.continue({ headers: { ...route.request().headers(), authorization: `Bearer ${token}` } }));
+    await preview.goto('/preview.html?layout=' + id);
+    await verifyTable(preview, ['Projector A', htmlLike]);
+
+    const primary = await json(await api.post('/api/clients/virtual', { data: { name: 'Inventory display' } }));
+    const unassigned = await json(await api.post('/api/clients/virtual', { data: { name: 'Unassigned fixture display' } }));
+    await json(await api.put(`/api/clients/${primary.id}/virtual`, { data: { layout_id: id } }));
+    async function capability(client) { return (await json(await api.get(`/api/clients/${client}/player-capability/0`))).capability; }
+    const cap = await capability(primary.id);
+    const otherCap = await capability(unassigned.id);
+    function playerPath(client, index = 0, layoutId = id) {
+      return '/api/data/display/player?' + new URLSearchParams({ layout_id: layoutId, widget: wid, client_id: client, display_index: index });
+    }
+    const auth = cap => ({ headers: { 'X-SCREENTRA-PLAYER-CAPABILITY': cap } });
+    assert.equal((await anon.get(playerPath(primary.id))).status(), 401);
+    assert.equal((await anon.get(playerPath(primary.id, 1), auth(cap))).status(), 401);
+    assert.equal((await anon.get(playerPath(primary.id), auth(otherCap))).status(), 401);
+    assert.equal((await anon.get(playerPath(unassigned.id), auth(otherCap))).status(), 403);
+    assert.equal((await anon.get(playerPath(primary.id, 0, 'other-layout'), auth(cap))).status(), 403);
+    const body = await json(await anon.get(playerPath(primary.id) + '&display_columns=private_note', auth(cap)));
+    assert.deepEqual(body, { columns: ['Asset', 'Room'], rows: [['Projector A', htmlLike]] });
+    const shell = (await json(await anon.get(layoutUrl + '/player', auth(cap)))).widgets.find(w => w.id === wid);
+    assert.ok(shell);
+    assert.equal(shell.props.display_filter_value, undefined);
+    const playerCtx = await browser.newContext({ baseURL, viewport: { width: 1400, height: 900 } });
+    const live = await page(playerCtx);
+    await live.clock.install();
+    await live.goto(primary.url + '&player_capability=' + encodeURIComponent(cap));
+    await verifyTable(live, ['Projector A', htmlLike]);
+    await json(await api.patch(`${tableUrl}/records/${firstRow.id}`, { data: { values: { ...firstRow.values, room: 'Lab 1' } } }));
+    await live.clock.fastForward(31000);
+    await live.locator(selector).getByText('Lab 1', { exact: true }).waitFor();
+    await verifyTable(live, ['Projector A', 'Lab 1']);
+
+    await select('filter-op').selectOption('contains');
+    await saved(p => p?.display_filter_op === 'contains');
+    assert.equal((await json(await api.get(previewPath))).rows.length, 2);
+    assert.equal((await json(await anon.get(playerPath(primary.id), auth(cap)))).rows.length, 1, 'Unpublished edit must not change the player');
+    await json(await publish());
+    assert.equal((await json(await anon.get(playerPath(primary.id), auth(cap)))).rows.length, 2);
+    await select('filter-value').fill('%');
+    await select('filter-value').press('Tab');
+    await saved(p => p?.display_filter_value === '%');
+    assert.deepEqual((await json(await api.get(previewPath))).rows, [], 'Contains uses literal text, not wildcard matching');
+    await preview.reload();
+    await preview.getByText('No matching rows', { exact: true }).waitFor();
+
+    const offline = await page();
+    await offline.route('**/assigned-layout.json?*', route => route.fulfill({ json: layout }));
+    await offline.goto(cachedURL + '/cached');
+    await offline.getByText('Table data requires a server connection', { exact: true }).waitFor();
+    assert.equal(await offline.locator('table').count(), 0);
+    assert.deepEqual(errors, []);
+    console.log('PASS: palette, saved column and filter settings, mandatory filter, literal matching, read-only projection, deleted/hidden/personal exclusion, authenticated preview, published live player with periodic refresh, display scope, and offline placeholder');
+  } finally {
+    await browser.close(); await api.dispose(); await anon.dispose();
+  }
+}
+main().catch(error => { console.error(error); process.exitCode = 1; });

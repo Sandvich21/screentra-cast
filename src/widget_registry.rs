@@ -60,6 +60,7 @@ pub static BUILTIN_WIDGET_TYPES: &[WidgetTypeInfo] = &[
     core("keyboard", WidgetType::Keyboard),
     core("directory-person", WidgetType::DirectoryPerson),
     core("checkin-lookup", WidgetType::CheckinLookup),
+    core("data-table-display", WidgetType::DataTableDisplay),
 ];
 
 /// Legacy spellings accepted when reading stored widget types, as
