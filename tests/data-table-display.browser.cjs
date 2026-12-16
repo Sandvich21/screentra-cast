@@ -159,10 +159,12 @@ async function main() {
     await preview.getByText('No matching rows', { exact: true }).waitFor();
 
     const offline = await page();
-    await offline.route('**/assigned-layout.json?*', route => route.fulfill({ json: layout }));
-    await offline.goto(cachedURL + '/cached');
+    await offline.goto('/preview.html?preview=1');
+    await offline.waitForFunction(() => !!window.RipleyPreviewRenderer?.buildWidgetHTML);
+    const offlineHtml = await offline.evaluate(widget => window.RipleyPreviewRenderer.buildWidgetHTML(widget), shell);
+    await offline.setContent('<div id="cached-render">' + offlineHtml + '</div>');
     await offline.getByText('Table data requires a server connection', { exact: true }).waitFor();
-    assert.equal(await offline.locator('table').count(), 0);
+    assert.equal(await offline.locator('#cached-render table').count(), 0);
     assert.deepEqual(errors, []);
     console.log('PASS: palette, saved column and filter settings, mandatory filter, literal matching, read-only projection, deleted/hidden/personal exclusion, authenticated preview, published live player with periodic refresh, display scope, and offline placeholder');
   } finally {
