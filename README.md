@@ -13,9 +13,9 @@ updates.
 
 - **Latest stable release:** [`v0.1.20`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.20)
   (supersedes `v0.1.19`, whose GitHub release build failed and has no files). Notes: [`docs/release-notes/2026-12-07-0.1.20.md`](docs/release-notes/2026-12-07-0.1.20.md).
-- **Latest release candidate:** [`v0.1.22-rc.2`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.22-rc.2)
-  (pre-release; the redesigned Properties panel, drop-down choices from a data table, and kiosk checkout/check-in that updates a directory row). Servers on the default `stable`
-  update channel are not offered it; set the release channel to `rc` to opt in. Notes: [`docs/release-notes/2026-12-15-0.1.22-rc.2.md`](docs/release-notes/2026-12-15-0.1.22-rc.2.md).
+- **Latest release candidate:** [`v0.1.22-rc.3`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.22-rc.3)
+  (pre-release; unified data tables with a deletion grace period, the Data-table display widget, and multi-interval display schedules). Servers on the default `stable`
+  update channel are not offered it; set the release channel to `rc` to opt in. Notes: [`docs/release-notes/2026-12-20-0.1.22-rc.3.md`](docs/release-notes/2026-12-20-0.1.22-rc.3.md).
 - **Nightly:** [`nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly),
   rebuilt from `main`; untested, not for production
 - **Validated server platform:** Debian 13 amd64. Ubuntu Server amd64 with `apt`

@@ -2,9 +2,24 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.3] — 2026-12-20 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-20-0.1.22-rc.3.md`](docs/release-notes/2026-12-20-0.1.22-rc.3.md). Not the latest stable release; `v0.1.20` is.
+
+### Added
+
+- **Data-table display widget.** Read-only view of selected data table columns with an optional filter; can be editable on interactive layouts.
+- **Data table deletion with a 30-day grace period** and restore from Archived. Migration `0022_data_table_deletion_grace`.
+- **Interactive button opacity.**
+- **Display schedules** with day-specific windows and several intervals per day. Migration `0006_schedule_day_windows`.
+
 ### Changed
 
+- Widget data settings are gathered on the editor's Data tab, which shows for all layouts.
+- The per-property reset buttons are removed from the Properties panel.
+- Matching-row updates record the player attribution.
 - **Unified data tables.** Tables created from forms and imported directories now use one runtime model. Every table supports CSV import/upsert/replace, unique-key configuration, hand row add/edit/delete, lookup/dropdown sources, and kiosk insert or matching-row update. Existing persisted kind values remain readable for compatibility; the editor no longer exposes separate table types.
+- Versioning is unchanged from `v0.1.22-rc.2`: only `release-tag.txt` carries the suffix (`v0.1.22-rc.3`); the crate and the four first-party add-on packages are `0.1.22` (`max_server_version` 0.1.23).
 
 ## [v0.1.22-rc.2] — 2026-12-15 (pre-release)
 
