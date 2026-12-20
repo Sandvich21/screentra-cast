@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.4] — 2026-12-20 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-20-0.1.22-rc.4.md`](docs/release-notes/2026-12-20-0.1.22-rc.4.md). Not the latest stable release; `v0.1.20` is.
+
+### Changed
+
+- Same server and client code as `v0.1.22-rc.3` (the main server ts2 Dec 16-18 changes). Three JavaScript integration tests are updated for the Data tab consolidation and unified data tables, so the signed release bundles build. `v0.1.22-rc.3` was published without files.
+
 ## [v0.1.22-rc.3] — 2026-12-20 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-20-0.1.22-rc.3.md`](docs/release-notes/2026-12-20-0.1.22-rc.3.md). Not the latest stable release; `v0.1.20` is.
