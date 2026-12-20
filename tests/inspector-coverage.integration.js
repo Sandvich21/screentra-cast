@@ -41,7 +41,9 @@ Object.keys(schema.reads).forEach((type) => {
   const text = editorSrc + '\n' + dataSrc + '\n' + extrasText(type);
   schema.reads[type].forEach((key) => {
     if (schema.allowUncontrolled[key]) return;
-    const marker = schema.markers[type] && schema.markers[type][key];
+    // The drop-down typed options moved to the Data tab (Dec 16); its textarea is marked data-prop-options,
+    // the same marker checkbox-list and radio use. The schema no longer records that marker for dropdown.
+    const marker = (schema.markers[type] && schema.markers[type][key]) || (type === 'dropdown' && key === 'options' ? 'data-prop-options' : undefined);
     if (marker === 'preset') return;
     const found = text.includes('data-prop="' + key + '"') || text.includes('data-field="' + key + '"') || (marker && text.includes(marker));
     if (!found) missingMarkup.push(type + '.' + key);
@@ -69,7 +71,9 @@ assert.deepStrictEqual(dead, [], 'control keys nothing reads: ' + dead.join(', '
 assert.match(editorSrc, /data-inspector-tab="widget"[\s\S]*data-inspector-tab="page"[\s\S]*data-inspector-tab="data"/);
 assert.match(editorSrc, /id="ix-dest-root"/);
 assert.match(editorSrc, /id="ix-data-slot"/);
-assert.match(editorSrc, /id="ix-widget-summary"/);
+// The Widget tab "Saves to" summary moved into the Data tab consolidation (Dec 16): it now renders in ix-field-body.
+assert.match(editorSrc + '\n' + dataSrc, /id="ix-field-body"/);
+assert.match(dataSrc, /ix-summary-lines/);
 assert.match(playerSrc, /p\.aspect_ratio \|\| p\.aspectRatio/);
 assert.match(playerSrc, /layout\.background_color/);
 assert.match(playerSrc, /data-secret-toggle/);

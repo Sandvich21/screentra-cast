@@ -61,7 +61,7 @@ const submissions = DT.buildGridHtml({
   selected: new Set(),
 });
 assert.doesNotMatch(submissions, /data-ghost-row/);
-assert.match(submissions, /No records yet/);
+assert.match(submissions, /No rows yet/); // unified data tables (Dec 16) share one empty-state message
 
 const draft = DT.buildGridHtml({
   fields: [{ id: 'f-name', key: 'name', label: 'Name', type: 'text' }],

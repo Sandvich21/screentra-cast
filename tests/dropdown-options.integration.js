@@ -67,7 +67,14 @@ try {
     { key: 'laptop_number', label: 'Laptop number' },
     { key: 'checked_out_name', label: 'Checked-OUT Name' }
   ] } }, google: false };
-  Editor.renderLayoutWidgetProps(widget);
+  // Since the Data tab consolidation (Dec 16) the drop-down option settings live on the Data tab.
+  var draw = function () {
+    var props = document.getElementById('props');
+    props.innerHTML = Editor._widgetDataSettingsHtml(widget);
+    Editor._wireWidgetDataSettings(widget, props);
+  };
+  Editor.renderProps = draw;
+  draw();
   var props = document.getElementById('props');
   var out = {};
   out.hideLabel = props.textContent.indexOf('Hide rows that already have a value') >= 0;
@@ -76,6 +83,7 @@ try {
   box.checked = true;
   box.dispatchEvent(new Event('input', { bubbles: true }));
   box.dispatchEvent(new Event('change', { bubbles: true }));
+  draw();
   props = document.getElementById('props');
   var picker = props.querySelector('[data-prop="options_filled_key"]');
   out.fieldShown = !!picker && !picker.closest('.prop-group').hidden;
