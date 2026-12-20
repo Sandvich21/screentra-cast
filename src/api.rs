@@ -1043,6 +1043,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/api/data/tables", get(crate::interactive_data::list_tables_handler).post(crate::interactive_data::create_table_handler))
         .route("/api/data/display/preview", get(crate::interactive_data::display::preview))
         .route("/api/data/display/player", get(crate::interactive_data::display::player))
+        .route("/api/data/display/player/update", post(crate::interactive_data::display::player_update))
         .route("/api/data/templates", get(crate::interactive_data::templates_handler))
         .route("/api/data/tables/from-layout", post(crate::interactive_data::from_layout_handler))
         .route("/api/data/legacy/sync", post(crate::interactive_data::legacy_sync_handler))
@@ -4383,6 +4384,13 @@ async fn fonts_full_preview_css_handler(
 
 // ── Schedule handlers ───────────────────────────────────────
 
+fn schedule_time_minutes(value: &str) -> Option<i32> {
+    use chrono::Timelike;
+    chrono::NaiveTime::parse_from_str(value, "%H:%M")
+        .ok()
+        .map(|time| (time.hour() * 60 + time.minute()) as i32)
+}
+
 fn validate_schedule_entry(entry: &ScheduleEntry) -> Result<(), (StatusCode, String)> {
     let bad = |message: &'static str| (StatusCode::BAD_REQUEST, message.to_string());
     if entry.id.len() > 128
@@ -4403,6 +4411,86 @@ fn validate_schedule_entry(entry: &ScheduleEntry) -> Result<(), (StatusCode, Str
     for value in [&entry.start_time, &entry.end_time] {
         if chrono::NaiveTime::parse_from_str(value, "%H:%M").is_err() {
             return Err(bad("Schedule times must use HH:MM format"));
+        }
+    }
+    if !entry.day_windows.is_empty() {
+        const MINUTES_PER_DAY: i32 = 24 * 60;
+        const MINUTES_PER_WEEK: i32 = 7 * MINUTES_PER_DAY;
+        let mut seen = [false; 7];
+        let mut mask = 0i32;
+        let mut first_active: Option<(String, String, String, String)> = None;
+        let mut active_ranges = Vec::new();
+        for window in &entry.day_windows {
+            if !(0..=6).contains(&window.day) || seen[window.day as usize] {
+                return Err(bad("Schedule day windows must contain each day exactly once"));
+            }
+            seen[window.day as usize] = true;
+            for value in [&window.start_time, &window.end_time] {
+                if schedule_time_minutes(value).is_none() {
+                    return Err(bad("Schedule day window times must use HH:MM format"));
+                }
+            }
+            let intervals = window.effective_intervals();
+            if intervals.len() > 24 {
+                return Err(bad("Schedule days cannot contain more than 24 intervals"));
+            }
+            if window.enabled {
+                if intervals.is_empty() {
+                    return Err(bad("Enabled schedule days require at least one time window"));
+                }
+                if window.start_time != intervals[0].start_time || window.end_time != intervals[0].end_time {
+                    return Err(bad("Legacy schedule day times must match the first interval on that day"));
+                }
+                mask |= 1 << window.day;
+                if first_active.is_none() {
+                    let first = &intervals[0];
+                    first_active = Some((
+                        window.start_time.clone(),
+                        window.end_time.clone(),
+                        first.start_time.clone(),
+                        first.end_time.clone(),
+                    ));
+                }
+            }
+            for interval in intervals {
+                let Some(start) = schedule_time_minutes(&interval.start_time) else {
+                    return Err(bad("Schedule interval times must use HH:MM format"));
+                };
+                let Some(end) = schedule_time_minutes(&interval.end_time) else {
+                    return Err(bad("Schedule interval times must use HH:MM format"));
+                };
+                if window.enabled {
+                    if start == end {
+                        return Err(bad("Enabled schedule intervals must have different start and end times"));
+                    }
+                    let absolute_start = window.day * MINUTES_PER_DAY + start;
+                    let absolute_end = window.day * MINUTES_PER_DAY
+                        + end
+                        + if end < start { MINUTES_PER_DAY } else { 0 };
+                    active_ranges.push((absolute_start, absolute_end));
+                }
+            }
+        }
+        if !seen.iter().all(|day| *day) || mask == 0 || mask != entry.day_of_week {
+            return Err(bad("Schedule day windows must agree with the day mask and enable at least one day"));
+        }
+        let Some((legacy_start, legacy_end, first_start, first_end)) = first_active else { return Err(bad("Schedule day windows must enable at least one day")); };
+        if first_start != entry.start_time || first_end != entry.end_time
+            || legacy_start != entry.start_time || legacy_end != entry.end_time
+        {
+            return Err(bad("Legacy schedule times must match the first interval on the first enabled day"));
+        }
+        for left in 0..active_ranges.len() {
+            for right in (left + 1)..active_ranges.len() {
+                let (left_start, left_end) = active_ranges[left];
+                let (right_start, right_end) = active_ranges[right];
+                let overlaps = [-MINUTES_PER_WEEK, 0, MINUTES_PER_WEEK].into_iter().any(|shift| {
+                    left_start < right_end + shift && right_start + shift < left_end
+                });
+                if overlaps {
+                    return Err(bad("Schedule intervals on the same or adjacent days cannot overlap"));
+                }
+            }
         }
     }
     match entry.action.as_str() {
@@ -11878,6 +11966,7 @@ mod audit_validation_tests {
             layout_id: "layout-1".into(),
             layout_set_id: None,
             day_of_week: crate::schedule::DAY_EVERY,
+            day_windows: Vec::new(),
             start_time: "08:00".into(),
             end_time: "17:00".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
@@ -11891,6 +11980,108 @@ mod audit_validation_tests {
             contrast: None,
             end_action: "none".into(),
         }
+    }
+
+    #[test]
+    fn schedule_validation_accepts_day_specific_windows_and_rejects_mask_mismatch() {
+        let mut entry = layout_schedule();
+        entry.day_of_week = (1 << 1) | (1 << 2);
+        entry.start_time = "08:30".into();
+        entry.end_time = "16:00".into();
+        entry.day_windows = (0..7)
+            .map(|day| crate::schedule::ScheduleDayWindow {
+                day,
+                enabled: day == 1 || day == 2,
+                intervals: None,
+                start_time: if day == 1 { "08:30" } else if day == 2 { "10:00" } else { "09:00" }.into(),
+                end_time: if day == 1 { "16:00" } else if day == 2 { "18:30" } else { "17:00" }.into(),
+            })
+            .collect();
+        assert!(validate_schedule_entry(&entry).is_ok());
+        entry.day_of_week = 62;
+        assert!(validate_schedule_entry(&entry).is_err());
+    }
+
+    #[test]
+    fn schedule_validation_rejects_overlapping_extra_intervals() {
+        use serde_json::{json, Value};
+
+        let make_windows = |monday: Vec<Value>| {
+            (0..7)
+                .map(|day| {
+                    let intervals = if day == 1 {
+                        monday.clone()
+                    } else {
+                        vec![json!({"start_time":"09:00","end_time":"17:00"})]
+                    };
+                    let first = intervals.first().cloned().unwrap_or_else(|| json!({"start_time":"09:00","end_time":"17:00"}));
+                    json!({
+                        "day": day,
+                        "enabled": day == 1,
+                        "start_time": first["start_time"],
+                        "end_time": first["end_time"],
+                        "intervals": intervals
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let mut entry = layout_schedule();
+        entry.day_of_week = 1 << 1;
+        entry.start_time = "08:00".into();
+        entry.end_time = "10:00".into();
+        entry.day_windows = serde_json::from_value(Value::Array(make_windows(vec![
+            json!({"start_time":"08:00","end_time":"10:00"}),
+            json!({"start_time":"12:00","end_time":"14:00"}),
+        ])))
+        .unwrap();
+        assert!(validate_schedule_entry(&entry).is_ok());
+        entry.day_of_week |= 1 << 2;
+        entry.day_windows[2].enabled = true;
+        entry.day_windows[2].end_time = "18:00".into();
+        assert!(validate_schedule_entry(&entry).is_err(), "each day's legacy fields must mirror its first interval");
+        entry.day_of_week = 1 << 1;
+        entry.day_windows[2].enabled = false;
+        entry.day_windows[2].end_time = "17:00".into();
+
+        entry.day_windows = serde_json::from_value(Value::Array(make_windows(vec![
+            json!({"start_time":"08:00","end_time":"10:00"}),
+            json!({"start_time":"09:30","end_time":"12:00"}),
+        ])))
+        .unwrap();
+        assert!(validate_schedule_entry(&entry).is_err(), "overlapping windows on one day must be rejected");
+
+        entry.day_of_week = (1 << 1) | (1 << 2);
+        entry.day_windows[1].intervals = Some(vec![
+            crate::schedule::ScheduleTimeWindow { start_time: "08:00".into(), end_time: "10:00".into() },
+            crate::schedule::ScheduleTimeWindow { start_time: "22:00".into(), end_time: "02:00".into() },
+        ]);
+        entry.day_windows[1].end_time = "10:00".into();
+        entry.day_windows[2].enabled = true;
+        entry.day_windows[2].start_time = "01:00".into();
+        entry.day_windows[2].end_time = "03:00".into();
+        entry.day_windows[2].intervals = Some(vec![crate::schedule::ScheduleTimeWindow {
+            start_time: "01:00".into(), end_time: "03:00".into(),
+        }]);
+        assert!(validate_schedule_entry(&entry).is_err(), "overnight intervals must not overlap the following weekday");
+
+        entry.day_of_week = (1 << 6) | (1 << 0);
+        entry.day_windows[0].enabled = true;
+        entry.day_windows[0].intervals = Some(vec![crate::schedule::ScheduleTimeWindow {
+            start_time: "01:00".into(), end_time: "03:00".into(),
+        }]);
+        entry.day_windows[0].start_time = "01:00".into();
+        entry.day_windows[0].end_time = "03:00".into();
+        entry.day_windows[1].enabled = false;
+        entry.day_windows[6].enabled = true;
+        entry.day_windows[6].intervals = Some(vec![crate::schedule::ScheduleTimeWindow {
+            start_time: "22:00".into(), end_time: "02:00".into(),
+        }]);
+        entry.day_windows[6].start_time = "22:00".into();
+        entry.day_windows[6].end_time = "02:00".into();
+        entry.start_time = "01:00".into();
+        entry.end_time = "03:00".into();
+        assert!(validate_schedule_entry(&entry).is_err(), "Saturday overnight intervals must be checked against Sunday across the week boundary");
     }
 
     #[test]

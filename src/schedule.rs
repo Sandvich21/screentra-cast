@@ -14,6 +14,81 @@ use crate::models::LayoutSetWithItems;
 ///     frontend uses, but they are not symbolic here.
 pub const DAY_EVERY: i32 = -1;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScheduleTimeWindow {
+    pub start_time: String,
+    pub end_time: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ScheduleDayWindow {
+    pub day: i32,
+    pub enabled: bool,
+    /// Multiple intervals for this weekday. `None` means a legacy JSON row
+    /// that only stores the scalar `start_time`/`end_time` pair.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub intervals: Option<Vec<ScheduleTimeWindow>>,
+    /// Compatibility interval used by older clients and scalar schedule fields.
+    pub start_time: String,
+    pub end_time: String,
+}
+
+impl ScheduleDayWindow {
+    pub fn effective_intervals(&self) -> Vec<ScheduleTimeWindow> {
+        self.intervals.clone().unwrap_or_else(|| {
+            vec![ScheduleTimeWindow {
+                start_time: self.start_time.clone(),
+                end_time: self.end_time.clone(),
+            }]
+        })
+    }
+
+    fn is_active_at(&self, time: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match &self.intervals {
+            Some(intervals) => intervals.iter().any(|interval| interval.is_active_at(time)),
+            None => ScheduleTimeWindow {
+                start_time: self.start_time.clone(),
+                end_time: self.end_time.clone(),
+            }
+            .is_active_at(time),
+        }
+    }
+
+    fn continues_overnight_at(&self, time: &str) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        match &self.intervals {
+            Some(intervals) => intervals.iter().any(|interval| interval.continues_overnight_at(time)),
+            None => ScheduleTimeWindow {
+                start_time: self.start_time.clone(),
+                end_time: self.end_time.clone(),
+            }
+            .continues_overnight_at(time),
+        }
+    }
+}
+
+impl ScheduleTimeWindow {
+    fn is_active_at(&self, time: &str) -> bool {
+        if self.start_time == self.end_time {
+            return false;
+        }
+        if self.start_time < self.end_time {
+            time >= self.start_time.as_str() && time <= self.end_time.as_str()
+        } else {
+            time >= self.start_time.as_str()
+        }
+    }
+
+    fn continues_overnight_at(&self, time: &str) -> bool {
+        self.start_time > self.end_time && time <= self.end_time.as_str()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ScheduleEntry {
     pub id: String,
@@ -34,6 +109,9 @@ pub struct ScheduleEntry {
     /// Bitmask of days this schedule is active. See `DAY_EVERY` for
     /// the encoding.
     pub day_of_week: i32,
+    /// Optional per-day windows. An empty vector preserves legacy shared-time behavior.
+    #[serde(default)]
+    pub day_windows: Vec<ScheduleDayWindow>,
     pub start_time: String, // HH:MM format
     pub end_time: String,   // HH:MM format
     pub created_at: String,
@@ -78,6 +156,31 @@ pub struct ScheduleEntry {
     /// Currently supported values are `none` and `power_on`.
     #[serde(default = "default_end_action")]
     pub end_action: String,
+}
+
+impl ScheduleEntry {
+    pub fn is_active_at(&self, current_time: &str, day_of_week: i32) -> bool {
+        if !(0..=6).contains(&day_of_week) || chrono::NaiveTime::parse_from_str(current_time, "%H:%M").is_err() {
+            return false;
+        }
+        if !self.day_windows.is_empty() {
+            let today = self.day_windows.iter().find(|window| window.day == day_of_week);
+            let previous_day = (day_of_week + 6) % 7;
+            let previous = self.day_windows.iter().find(|window| window.day == previous_day);
+            return today.is_some_and(|window| window.is_active_at(current_time))
+                || previous.is_some_and(|window| window.continues_overnight_at(current_time));
+        }
+
+        let is_day = |day| self.day_of_week == DAY_EVERY || (self.day_of_week & (1 << day)) != 0;
+        if self.start_time <= self.end_time {
+            is_day(day_of_week)
+                && current_time >= self.start_time.as_str()
+                && current_time <= self.end_time.as_str()
+        } else {
+            (is_day(day_of_week) && current_time >= self.start_time.as_str())
+                || (is_day((day_of_week + 6) % 7) && current_time <= self.end_time.as_str())
+        }
+    }
 }
 
 fn default_action() -> String {
@@ -715,6 +818,7 @@ mod tests {
             layout_id: layout_id.to_string(),
             layout_set_id: None,
             day_of_week: DAY_EVERY,
+            day_windows: Vec::new(),
             start_time: "00:00".to_string(),
             end_time: "23:59".to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
@@ -731,6 +835,30 @@ mod tests {
     }
 
     #[test]
+    fn day_specific_schedule_windows_activate_independently_and_legacy_masks_still_work() {
+        let mut schedule = active_schedule("day-specific", "Display", "layout");
+        schedule.day_windows = (0..7)
+            .map(|day| ScheduleDayWindow {
+                day,
+                enabled: day == 1 || day == 2,
+                intervals: None,
+                start_time: if day == 1 { "08:30" } else if day == 2 { "10:00" } else { "09:00" }.into(),
+                end_time: if day == 1 { "16:00" } else if day == 2 { "18:30" } else { "17:00" }.into(),
+            })
+            .collect();
+        assert!(schedule.is_active_at("09:00", 1));
+        assert!(!schedule.is_active_at("08:00", 1));
+        assert!(!schedule.is_active_at("09:00", 2));
+        assert!(schedule.is_active_at("10:00", 2));
+        assert!(!schedule.is_active_at("12:00", 3));
+
+        let mut legacy = active_schedule("legacy", "Display", "layout");
+        legacy.day_of_week = 62;
+        assert!(legacy.is_active_at("12:00", 1));
+        assert!(!legacy.is_active_at("12:00", 0));
+    }
+
+    #[test]
     fn schedule_entry_default_action_is_switch_layout() {
         assert_eq!(default_action(), "switch_layout");
     }
@@ -743,6 +871,7 @@ mod tests {
             layout_id: "layout-A".to_string(),
             layout_set_id: None,
             day_of_week: DAY_EVERY,
+            day_windows: Vec::new(),
             start_time: "08:00".to_string(),
             end_time: "17:00".to_string(),
             created_at: "2026-09-12T00:00:00Z".to_string(),
@@ -760,6 +889,48 @@ mod tests {
         let back: ScheduleEntry = serde_json::from_str(&json).unwrap();
         assert_eq!(back.id, "test-1");
         assert_eq!(back.layout_id, "layout-A");
+    }
+
+    #[test]
+    fn schedule_entry_round_trips_day_specific_windows() {
+        let json = r#"{
+            "id":"display-hours","display":"client:HDMI-A-1","layout_id":"",
+            "day_of_week":6,"start_time":"08:30","end_time":"16:00",
+            "created_at":"2026-12-17T00:00:00Z","action":"power_on",
+            "target_client":"client","day_windows":[
+                {"day":1,"enabled":true,"start_time":"08:30","end_time":"16:00"},
+                {"day":2,"enabled":true,"start_time":"10:00","end_time":"18:30"}
+            ]
+        }"#;
+        let entry: ScheduleEntry = serde_json::from_str(json).unwrap();
+        let round_trip = serde_json::to_value(entry).unwrap();
+        assert_eq!(round_trip["day_windows"][0]["day"], 1);
+        assert_eq!(round_trip["day_windows"][0]["start_time"], "08:30");
+        assert_eq!(round_trip["day_windows"][1]["start_time"], "10:00");
+    }
+
+    #[test]
+    fn a_day_can_have_multiple_active_windows_including_overnight_rollover() {
+        let mut schedule = active_schedule("multi-window", "Display", "layout");
+        schedule.day_windows = serde_json::from_value(serde_json::json!([
+            {"day":1,"enabled":true,"start_time":"08:00","end_time":"10:00","intervals":[
+                {"start_time":"08:00","end_time":"10:00"},
+                {"start_time":"12:00","end_time":"14:00"},
+                {"start_time":"22:00","end_time":"02:00"}
+            ]},
+            {"day":2,"enabled":true,"start_time":"09:00","end_time":"11:00","intervals":[
+                {"start_time":"09:00","end_time":"11:00"}
+            ]}
+        ]))
+        .unwrap();
+
+        assert!(schedule.is_active_at("09:00", 1));
+        assert!(!schedule.is_active_at("11:00", 1));
+        assert!(schedule.is_active_at("13:00", 1));
+        assert!(schedule.is_active_at("23:00", 1));
+        assert!(schedule.is_active_at("01:00", 2));
+        assert!(schedule.is_active_at("10:00", 2));
+        assert!(!schedule.is_active_at("15:00", 2));
     }
 
     #[test]
@@ -1063,6 +1234,7 @@ mod tests {
             layout_id: "".to_string(), // empty - use the set
             layout_set_id: Some("test-set".to_string()),
             day_of_week: DAY_EVERY,
+            day_windows: Vec::new(),
             start_time: "00:00".to_string(),
             end_time: "23:59".to_string(),
             created_at: "2026-01-01T00:00:00Z".to_string(),

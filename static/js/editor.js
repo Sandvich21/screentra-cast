@@ -1063,6 +1063,7 @@ const Editor = {
     const modeEl = document.getElementById('interactive-widget-mode');
     const mode = modeEl ? modeEl.value : 'normal';
     const dataTableDisplay = { type: 'data-table-display', icon: '▦', label: 'Data-table display' };
+    const interactiveDataTable = { type: 'data-table', icon: '▦', label: 'Data-table' };
     const interactiveWidgets = [
       { type: 'button', icon: '🔘', label: 'Button' },
       { type: 'dropdown', icon: '▾', label: 'Drop-down' },
@@ -1072,7 +1073,7 @@ const Editor = {
       { type: 'textbox', icon: '⌨️', label: 'Text Box' },
       { type: 'directory-person', icon: '👤', label: 'Directory search box' },
       { type: 'checkin-lookup', icon: '🔖', label: 'Check-in lookup' },
-      dataTableDisplay,
+      interactiveDataTable,
       { type: 'keyboard', icon: '🗝', label: 'On-screen Keyboard' },
     ];
     const normalWidgets = [
@@ -1895,7 +1896,7 @@ const Editor = {
   renderLayoutWidget(w) {
     const selectedIds = this._selectionIds();
     const sel = selectedIds.includes(w.id) ? (selectedIds.length > 1 ? (w.id === this.selectedWidgetId ? 'selected multi-selected primary-selected' : 'selected multi-selected') : 'selected') : '';
-    const label = w.props?._addon_label || (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
+    const label = w.props?._addon_label || (w.type === 'data-table-display' && w.props?.editable ? 'Data-table' : (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type));
     const rotation = Math.max(-180, Math.min(180, Number.isFinite(Number(w.props?.rotation)) ? Number(w.props.rotation) : 0));
     const shown = this.displayBox(w);
     // Closed geometry and the keyboard-open override are both clamped before they become CSS.
@@ -2614,7 +2615,7 @@ const Editor = {
     if (w.type === 'data-table-display') {
       const detail = this._tableDisplayContext?.details[p.display_table_id];
       const columns = (Array.isArray(p.display_columns) ? p.display_columns : []).map((key) => detail?.fields?.find((f) => f.key === key)?.label || key);
-      return `<div style="padding:.55rem;color:#fff;background:#161b22;width:100%;height:100%;box-sizing:border-box;"><strong>Data-table display</strong><div>${columns.length ? columns.map((label) => this.esc(label)).join(' · ') : 'Choose columns in Properties'}</div><small>${p.display_filter_key && String(p.display_filter_value || '').trim() ? 'Open Browser Preview to see matching data.' : 'A row filter is required.'}</small></div>`;
+      return `<div style="padding:.55rem;color:#fff;background:#161b22;width:100%;height:100%;box-sizing:border-box;"><strong>Data-table display</strong><div>${columns.length ? columns.map((label) => this.esc(label)).join(' · ') : 'Choose columns in Properties'}</div><small>${p.display_filter_key && String(p.display_filter_value || '').trim() ? 'Open Browser Preview to see matching data.' : 'Open Browser Preview to see the latest rows.'}</small></div>`;
     }
     if (w.type === 'keyboard') return this._keyboardPreviewHtml(w);
     return `<div style="font-size:12px;color:#888;">${this.esc(w.type)}</div>`;
@@ -2958,8 +2959,11 @@ const Editor = {
       y = 12 + (widgets.length % 5) * 8;
       x = 12;
     }
+    const palette = window.EditorData?.widgetFromPaletteType(type);
+    const widgetType = palette ? palette.type : type;
     const id = this.uid();
-    const w = this.makeLayoutWidget(type, id, x, y);
+    const w = this.makeLayoutWidget(widgetType, id, x, y);
+    if (palette && palette.props) w.props = { ...w.props, ...palette.props };
     const existingZ = (this.currentLayout.widgets || []).reduce((max, item) => Math.max(max, Number(item.z) || 0), -1);
     w.z = existingZ + 1;
     (this.currentLayout.widgets = this.currentLayout.widgets || []).push(w);
@@ -3122,17 +3126,18 @@ const Editor = {
     if (!ctx.tables) return '<p>Data tables unavailable. Check your data-view permission.</p>';
     const opt = (value, label, selected) => `<option value="${this.esc(value)}" ${value === selected ? 'selected' : ''}>${this.esc(label)}</option>`;
     const table = `<div class="prop-group"><label for="display-table">Data table</label><select id="display-table" class="select" style="width:100%">${opt('', 'Choose a table', p.display_table_id)}${ctx.tables.map((t) => opt(t.id, t.name, p.display_table_id)).join('')}</select></div>`;
-    if (!p.display_table_id) return table + '<p class="tpl-field-help">Choose an active table, then select columns and set a required row filter.</p>';
+    if (!p.display_table_id) return table + '<p class="tpl-field-help">Choose an active table and columns to show. A row filter is optional.</p>';
     const detail = ctx.details[p.display_table_id];
     if (detail === undefined) return table + '<p>Loading columns…</p>';
     if (!detail) return table + '<p>Columns unavailable. Check that the table still exists.</p>';
     const fields = (detail.fields || []).filter((f) => f.hidden_in_version == null && !f.pii && !['email', 'phone', 'directory_person'].includes(f.type));
     const selected = new Set(Array.isArray(p.display_columns) ? p.display_columns : []);
-    return `${table}<div class="prop-group"><label>Columns to show</label>${fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0"><input type="checkbox" data-display-column value="${this.esc(f.key)}" ${selected.has(f.key) ? 'checked' : (selected.size >= 12 ? 'disabled' : '')}>${this.esc(f.label)}</label>`).join('') || '<p>No eligible columns.</p>'}
+    const hasFilter = !!p.display_filter_key;
+    return `${table}${p.editable ? '<p class="tpl-field-help">On an interactive layout, each displayed row is editable and has its own Save button. Only these selected columns can be changed.</p>' : ''}<div class="prop-group"><label>Columns to show</label>${fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0"><input type="checkbox" data-display-column value="${this.esc(f.key)}" ${selected.has(f.key) ? 'checked' : (selected.size >= 12 ? 'disabled' : '')}>${this.esc(f.label)}</label>`).join('') || '<p>No eligible columns.</p>'}
       <small class="tpl-field-help">Choose 1–12 columns. Hidden and personal columns are not available.</small></div>
-      <div class="prop-group"><label for="display-filter-key">Filter column (required)</label><select id="display-filter-key" class="select" style="width:100%">${opt('', 'Choose a column', p.display_filter_key)}${fields.map((f) => opt(f.key, f.label, p.display_filter_key)).join('')}</select></div>
-      <div class="prop-group"><label for="display-filter-op">Match</label><select id="display-filter-op" class="select" style="width:100%">${opt('equals', 'Equals', p.display_filter_op || 'equals')}${opt('contains', 'Contains', p.display_filter_op)}</select></div>
-      <div class="prop-group"><label for="display-filter-value">Filter value (required)</label><input id="display-filter-value" class="text-input" style="width:100%" maxlength="200" value="${this.esc(p.display_filter_value || '')}"><small class="tpl-field-help">Matching ignores case. The filter column does not have to be shown. The latest 25 matches appear on screen.</small></div>`;
+      <div class="prop-group"><label for="display-filter-key">Filter column (optional)</label><select id="display-filter-key" class="select" style="width:100%">${opt('', 'No filter', p.display_filter_key)}${fields.map((f) => opt(f.key, f.label, p.display_filter_key)).join('')}</select></div>
+      <div class="prop-group"><label for="display-filter-op">Match</label><select id="display-filter-op" class="select" style="width:100%">${opt('none', 'No filter', hasFilter ? '' : 'none')}${opt('equals', 'Equals', hasFilter ? (p.display_filter_op || 'equals') : '')}${opt('contains', 'Contains', hasFilter ? p.display_filter_op : '')}</select></div>
+      <div class="prop-group"><label for="display-filter-value">Filter value${hasFilter ? '' : ' (optional)'}</label><input id="display-filter-value" class="text-input" style="width:100%" maxlength="200" value="${this.esc(p.display_filter_value || '')}" ${hasFilter ? '' : 'disabled'}><small class="tpl-field-help">Choose a filter column and value to limit rows. Otherwise the latest 25 rows are shown. Matching ignores case.</small></div>`;
   },
 
   _wireDataTableDisplay(w) {
@@ -3171,8 +3176,16 @@ const Editor = {
       };
     };
     bind('#display-table', (p, value) => Object.assign(p, { display_table_id: value, display_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '' }), true);
-    bind('#display-filter-key', (p, value) => { p.display_filter_key = value; });
-    bind('#display-filter-op', (p, value) => { p.display_filter_op = value; });
+    bind('#display-filter-key', (p, value) => { p.display_filter_key = value; if (!value) p.display_filter_value = ''; }, true);
+    bind('#display-filter-op', (p, value) => {
+      if (value === 'none') {
+        p.display_filter_key = '';
+        p.display_filter_value = '';
+        p.display_filter_op = 'equals';
+      } else {
+        p.display_filter_op = value;
+      }
+    }, true);
     bind('#display-filter-value', (p, value) => { p.display_filter_value = value.trim(); });
     root.querySelectorAll('[data-display-column]').forEach((input) => {
       input.onchange = () => {
@@ -3747,7 +3760,7 @@ const Editor = {
           <div class="interactive-widget-list" style="display:flex;flex-direction:column;gap:4px;">
             ${widgets.map(w => {
               const isSel = w.id === this.selectedWidgetId;
-              const label = this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type;
+              const label = w.type === 'data-table-display' && w.props?.editable ? 'Data-table' : (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
               return `<button type="button" class="interactive-widget-list-item${isSel ? ' selected' : ''}" data-widget-id="${this.esc(w.id)}" style="text-align:left;background:${isSel ? 'rgba(167,139,250,.18)' : 'transparent'};border:1px solid var(--border);color:var(--text);padding:.4rem .55rem;border-radius:6px;cursor:pointer;font-size:.85rem;">${this.esc(w.props?.label || label)} <span style="color:#888;font-size:.75rem;">· ${this.esc(w.type)}</span></button>`;
             }).join('')}
           </div>
@@ -4279,7 +4292,7 @@ const Editor = {
     // Top toolbar for the selected widget: Duplicate + Delete. Delete is
     // immediate (no confirm) per the editor UI; Duplicate offsets by +2
     // in both axes so the copy is visibly distinct from the source.
-    const wTypeLabel = this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type;
+    const wTypeLabel = w.type === 'data-table-display' && p.editable ? 'Data-table' : (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
     const geom = this.displayBox(w);
     const openHide = this._keyboardEditingOpen()
       ? `<div class="prop-group"><label style="display:flex;align-items:center;gap:.5rem;cursor:pointer;"><input type="checkbox" data-open-hidden ${geom.hidden ? 'checked' : ''}> <span>Hide while the keyboard is open</span></label><small class="tpl-field-help" style="display:block;color:#888;">This applies only to the keyboard-open arrangement. The closed layout is unchanged.</small></div>`

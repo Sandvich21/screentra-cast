@@ -44,12 +44,17 @@ async function main() {
     }
     assert.fail('Widget configuration was not persisted');
   }
-  async function verifyTable(p, expected) {
+  async function verifyTable(p, expected, editable = false) {
     const table = p.locator(selector).locator('table');
-    try { await table.getByText(expected[0], { exact: true }).waitFor(); }
+    try { await table.locator('tbody tr').first().waitFor(); }
     catch (e) { throw new Error(`${new URL(p.url()).pathname} did not render table: ${await p.locator(selector).allTextContents()}; page errors: ${errors.join('; ')}`, { cause: e }); }
-    assert.deepEqual(await table.locator('thead th').allTextContents(), ['Asset', 'Room']);
-    assert.deepEqual(await table.locator('tbody td').allTextContents(), expected);
+    assert.deepEqual(await table.locator('thead th').allTextContents(), editable ? ['Asset', 'Room', 'Save'] : ['Asset', 'Room']);
+    const actual = await table.locator('tbody tr').evaluateAll(rows => rows.flatMap(tr => Array.from(tr.cells).slice(0, 2).map(cell => {
+      const control = cell.querySelector('input,textarea,select');
+      return control ? (control.type === 'checkbox' ? String(control.checked) : control.value) : cell.textContent;
+    })));
+    assert.deepEqual(actual, expected);
+    if (editable) assert.equal(await table.locator('tbody button').count(), await table.locator('tbody tr').count());
     assert.equal(await table.locator('img').count(), 0);
   }
   try {
@@ -74,10 +79,11 @@ async function main() {
 
     const editor = await page();
     await open(editor);
-    assert.equal(await editor.locator('.interactive-palette-item[data-type="data-table-display"]').count(), 1);
     await editor.locator('#interactive-widget-mode').selectOption('interactive');
-    await editor.locator('.interactive-palette-item[data-type="data-table-display"]').click();
+    assert.equal(await editor.locator('.interactive-palette-item[data-type="data-table"]').count(), 1);
+    await editor.locator('.interactive-palette-item[data-type="data-table"]').click();
     const initial = await saved(p => Array.isArray(p?.display_columns));
+    assert.equal(initial.widgets[0].props.editable, true);
     const wid = initial.widgets[0].id;
     const select = value => editor.locator('#display-' + value);
     const openWidget = () => editor.locator(`[data-id="${wid}"]`).click();
@@ -90,6 +96,14 @@ async function main() {
     await editor.locator('[data-display-column][value="room"]').check();
     await select('filter-key').selectOption('status');
     await saved(p => p?.display_columns.join(',') === 'asset,room' && p.display_filter_key === 'status');
+    assert.equal(await select('filter-op').locator('option[value="none"]').textContent(), 'No filter');
+    await select('filter-op').selectOption('none');
+    const clearedFilter = await saved(p => p?.display_filter_key === '' && p.display_filter_value === '');
+    assert.equal(await select('filter-op').inputValue(), 'none');
+    assert.equal(clearedFilter.widgets[0].props.display_filter_key, '');
+    await select('filter-op').selectOption('equals');
+    await select('filter-key').selectOption('status');
+    await saved(p => p?.display_filter_key === 'status' && p.display_filter_value === '');
     const publish = () => api.post(layoutUrl + '/publish', { data: {} });
     const rejected = await publish();
     assert.equal(rejected.status(), 400);
@@ -107,7 +121,9 @@ async function main() {
     const query = new URLSearchParams({ layout_id: id, widget: wid });
     const previewPath = '/api/data/display/preview?' + query;
     assert.equal((await anon.get(previewPath)).status(), 401);
-    assert.deepEqual(await json(await api.get(previewPath)), { columns: ['Asset', 'Room'], rows: [['Projector A', htmlLike]] });
+    const previewData = await json(await api.get(previewPath));
+    assert.deepEqual(previewData.columns, ['Asset', 'Room']);
+    assert.deepEqual(previewData.rows, [['Projector A', htmlLike]]);
     const preview = await page();
     // The loopback fixture is HTTP; use the setup token instead of the Secure session cookie.
     await preview.route((url) => url.origin === baseURL && url.pathname.startsWith('/api/'), (route) =>
@@ -131,7 +147,13 @@ async function main() {
     assert.equal((await anon.get(playerPath(unassigned.id), auth(otherCap))).status(), 403);
     assert.equal((await anon.get(playerPath(primary.id, 0, 'other-layout'), auth(cap))).status(), 403);
     const body = await json(await anon.get(playerPath(primary.id) + '&display_columns=private_note', auth(cap)));
-    assert.deepEqual(body, { columns: ['Asset', 'Room'], rows: [['Projector A', htmlLike]] });
+    assert.deepEqual(body.columns, ['Asset', 'Room']);
+    assert.deepEqual(body.rows, [['Projector A', htmlLike]]);
+    assert.deepEqual(body.edit_fields.map(field => field.key), ['asset', 'room']);
+    assert.equal(body.raw_rows[0][1], htmlLike);
+    assert.equal(body.record_ids[0], firstRow.id);
+    assert.equal(typeof body.row_versions[0], 'string');
+    assert.equal(body.edit_fields.some(field => field.key.includes('private')), false);
     const shell = (await json(await anon.get(layoutUrl + '/player', auth(cap)))).widgets.find(w => w.id === wid);
     assert.ok(shell);
     assert.equal(shell.props.display_filter_value, undefined);
@@ -139,11 +161,18 @@ async function main() {
     const live = await page(playerCtx);
     await live.clock.install();
     await live.goto(primary.url + '&player_capability=' + encodeURIComponent(cap));
-    await verifyTable(live, ['Projector A', htmlLike]);
+    await verifyTable(live, ['Projector A', htmlLike], true);
+    const editableRow = live.locator(selector + ' tbody tr').first();
+    await editableRow.locator('[data-table-edit-key="room"]').fill('Lab 9');
+    await editableRow.getByRole('button', { name: 'Save' }).click();
+    await editableRow.getByRole('status').getByText('Saved').waitFor();
+    const afterPlayerSave = await json(await anon.get(playerPath(primary.id), auth(cap)));
+    assert.deepEqual(afterPlayerSave.rows, [['Projector A', 'Lab 9']]);
+    await verifyTable(live, ['Projector A', 'Lab 9'], true);
     await json(await api.patch(`${tableUrl}/records/${firstRow.id}`, { data: { values: { ...firstRow.values, room: 'Lab 1' } } }));
     await live.clock.fastForward(31000);
-    await live.locator(selector).getByText('Lab 1', { exact: true }).waitFor();
-    await verifyTable(live, ['Projector A', 'Lab 1']);
+    await live.waitForFunction(() => Array.from(document.querySelectorAll('[data-table-edit-key="room"]')).some(input => input.value === 'Lab 1'));
+    await verifyTable(live, ['Projector A', 'Lab 1'], true);
 
     await select('filter-op').selectOption('contains');
     await saved(p => p?.display_filter_op === 'contains');
@@ -158,6 +187,17 @@ async function main() {
     await preview.reload();
     await preview.getByText('No matching rows', { exact: true }).waitFor();
 
+    await select('filter-key').selectOption('');
+    const unfilteredLayout = await saved(p => p?.display_filter_key === '' && p.display_filter_value === '');
+    assert.equal(await select('filter-value').isDisabled(), true);
+    const unfilteredPublish = await publish();
+    assert.equal(unfilteredPublish.status(), 200, await unfilteredPublish.text());
+    const unfilteredPreview = await json(await api.get(previewPath));
+    assert.deepEqual(unfilteredPreview.rows, [['Projector A', 'Lab 1'], ['Projector B', 'Lab 2']]);
+    assert.deepEqual((await json(await anon.get(playerPath(primary.id), auth(cap)))).rows, [['Projector A', 'Lab 1'], ['Projector B', 'Lab 2']]);
+    await live.goto(primary.url + '&player_capability=' + encodeURIComponent(cap));
+    await verifyTable(live, ['Projector A', 'Lab 1', 'Projector B', 'Lab 2'], true);
+
     const offline = await page();
     await offline.goto('/preview.html?preview=1');
     await offline.waitForFunction(() => !!window.RipleyPreviewRenderer?.buildWidgetHTML);
@@ -166,7 +206,7 @@ async function main() {
     await offline.getByText('Table data requires a server connection', { exact: true }).waitFor();
     assert.equal(await offline.locator('#cached-render table').count(), 0);
     assert.deepEqual(errors, []);
-    console.log('PASS: palette, saved column and filter settings, mandatory filter, literal matching, read-only projection, deleted/hidden/personal exclusion, authenticated preview, published live player with periodic refresh, display scope, and offline placeholder');
+    console.log('PASS: palette, optional filter settings, literal matching, read-only projection, deleted/hidden/personal exclusion, authenticated preview, published live player with periodic refresh, display scope, and offline placeholder');
   } finally {
     await browser.close(); await api.dispose(); await anon.dispose();
   }

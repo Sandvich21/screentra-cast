@@ -23,6 +23,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             layout_id: String::new(),
             layout_set_id: None,
             day_of_week: crate::schedule::DAY_EVERY,
+            day_windows: Vec::new(),
             start_time: "08:00".into(),
             end_time: "17:00".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
@@ -41,6 +42,89 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         assert_eq!(loaded.brightness, Some(35));
         assert_eq!(loaded.contrast, Some(80));
         assert_eq!(loaded.display_index, Some(1));
+    }
+
+    #[tokio::test]
+    async fn schedule_day_windows_round_trip_and_active_lookup_uses_day_specific_times() {
+        let db = crate::test_db::store().await;
+        let windows: Vec<crate::schedule::ScheduleDayWindow> = (0..7)
+            .map(|day| crate::schedule::ScheduleDayWindow {
+                day,
+                enabled: day == 1 || day == 2,
+                intervals: (day == 1).then(|| vec![
+                    crate::schedule::ScheduleTimeWindow { start_time: "08:30".into(), end_time: "10:00".into() },
+                    crate::schedule::ScheduleTimeWindow { start_time: "12:00".into(), end_time: "16:00".into() },
+                ]),
+                start_time: if day == 1 { "08:30" } else if day == 2 { "10:00" } else { "09:00" }.into(),
+                end_time: if day == 1 { "10:00" } else if day == 2 { "18:30" } else { "17:00" }.into(),
+            })
+            .collect();
+        let entry = ScheduleEntry {
+            id: "daily-window-1".into(),
+            display: "client-a:HDMI-A-1".into(),
+            layout_id: String::new(),
+            layout_set_id: None,
+            day_of_week: (1 << 1) | (1 << 2),
+            day_windows: windows.clone(),
+            start_time: "08:30".into(),
+            end_time: "10:00".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            action: "power_on".into(),
+            target_client: Some("client-a".into()),
+            power_state: Some("on".into()),
+            display_name: None,
+            control_method: Some("auto".into()),
+            display_index: Some(0),
+            brightness: None,
+            contrast: None,
+            end_action: "none".into(),
+        };
+        db.create_schedule(&entry).await.expect("create day-specific schedule");
+        let stored = db.get_schedule(&entry.id).await.expect("read schedule").expect("schedule row");
+        assert_eq!(stored.day_windows, windows);
+        assert!(db.get_active_schedules_full("09:00", 1).await.expect("Monday first interval").iter().any(|schedule| schedule.id == entry.id));
+        assert!(!db.get_active_schedules_full("11:00", 1).await.expect("Monday interval gap").iter().any(|schedule| schedule.id == entry.id));
+        assert!(db.get_active_schedules_full("13:00", 1).await.expect("Monday second interval").iter().any(|schedule| schedule.id == entry.id));
+        assert!(!db.get_active_schedules_full("09:00", 2).await.expect("Tuesday inactive schedules").iter().any(|schedule| schedule.id == entry.id));
+        assert!(db.get_active_schedules_full("10:00", 2).await.expect("Tuesday active schedules").iter().any(|schedule| schedule.id == entry.id));
+        assert!(!db.get_active_schedules_full("12:00", 3).await.expect("Wednesday schedules").iter().any(|schedule| schedule.id == entry.id));
+    }
+
+    #[tokio::test]
+    async fn active_schedule_lookup_filters_before_the_limit() {
+        let db = crate::test_db::store().await;
+        sql(
+            &db,
+            "INSERT INTO schedules(id,display,layout_id,day_of_week,start_time,end_time,created_at) SELECT 'inactive-' || lpad(i::text,5,'0'),'DP-1',NULL,1,'07:00','08:00','2026-01-01T00:00:00Z' FROM generate_series(1,10000) AS i",
+        )
+        .await;
+        let active = ScheduleEntry {
+            id: "active-after-prefix".into(),
+            display: "DP-1".into(),
+            layout_id: String::new(),
+            layout_set_id: None,
+            day_of_week: 1 << 1,
+            day_windows: Vec::new(),
+            start_time: "08:00".into(),
+            end_time: "10:00".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            action: "switch_layout".into(),
+            target_client: None,
+            power_state: None,
+            display_name: None,
+            control_method: None,
+            display_index: None,
+            brightness: None,
+            contrast: None,
+            end_action: "none".into(),
+        };
+        db.create_schedule(&active).await.expect("create active schedule after the prefix");
+
+        let active_schedules = db
+            .get_active_schedules_full("09:00", 1)
+            .await
+            .expect("get active schedules");
+        assert!(active_schedules.iter().any(|schedule| schedule.id == active.id));
     }
 
     #[tokio::test]

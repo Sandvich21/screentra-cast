@@ -1,6 +1,6 @@
-//! Read-only, filtered Data-table display. Player requests never supply a table,
-//! columns, or predicate: only the latest published layout supplies those.
-use super::{load_fields, load_table, q, valid_key, DVal, FieldSpec, OpError};
+//! Published Data-table display with optional filtered row edits on interactive layouts. Player
+//! requests never supply a table, columns, or predicate: only the latest published layout does.
+use super::{load_fields, load_table, now, q, valid_key, validate_value, DVal, FieldSpec, OpError};
 use crate::{
     api::{require_client_or_admin_or_player, validate_client_display_index, ClientRepository},
     auth::AuthState,
@@ -10,7 +10,7 @@ use crate::{
 use axum::{extract::{Query, State}, http::{header, HeaderMap, StatusCode}, response::IntoResponse, Extension, Json};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 
 const MAX_COLUMNS: usize = 12;
 const MAX_ROWS: i64 = 25;
@@ -33,14 +33,18 @@ fn safe_column(field: &FieldSpec) -> bool {
 }
 
 fn config(props: &Value) -> Result<DisplayConfig, OpError> {
-    let invalid = || OpError::Invalid("Data-table display needs a table, at least one display column, and a filter column, operator, and value".into());
+    let invalid = || OpError::Invalid("Data-table display needs a table and at least one display column; its row filter is optional".into());
     let mut cfg: DisplayConfig = serde_json::from_value(props.clone()).map_err(|_| invalid())?;
+    cfg.display_filter_key = cfg.display_filter_key.trim().to_owned();
     cfg.display_filter_value = cfg.display_filter_value.trim().to_owned();
+    let has_filter_key = !cfg.display_filter_key.is_empty();
+    let has_filter_value = !cfg.display_filter_value.is_empty();
     if cfg.display_table_id.is_empty() || cfg.display_table_id.len() > 128
         || cfg.display_columns.is_empty() || cfg.display_columns.len() > MAX_COLUMNS
         || !cfg.display_columns.iter().all(|key| valid_key(key))
         || cfg.display_columns.iter().collect::<HashSet<_>>().len() != cfg.display_columns.len()
-        || !valid_key(&cfg.display_filter_key) || cfg.display_filter_value.is_empty()
+        || has_filter_key != has_filter_value
+        || (has_filter_key && !valid_key(&cfg.display_filter_key))
         || cfg.display_filter_value.chars().count() > 200 || cfg.display_filter_value.chars().any(char::is_control)
     {
         return Err(invalid());
@@ -58,13 +62,24 @@ async fn resolve(repo: &ClientRepository, props: &Value) -> Result<(DisplayConfi
     let fields = load_fields(repo, &table.id).await?;
     let field = |key: &str| fields.iter().find(|f| f.key == key && safe_column(f))
         .ok_or_else(|| OpError::Invalid("Data-table display columns and filter must be visible and non-personal".into()));
-    field(&cfg.display_filter_key)?;
-    let labels = cfg.display_columns.iter().map(|key| field(key).map(|f| f.label.clone())).collect::<Result<Vec<_>, _>>()?;
-    Ok((cfg, labels))
+    if !cfg.display_filter_key.is_empty() { field(&cfg.display_filter_key)?; }
+    let fields = cfg.display_columns.iter().map(|key| field(key).map(|f| f.label.clone())).collect::<Result<Vec<_>, _>>()?;
+    Ok((cfg, fields))
+}
+
+fn widget_is_editable(layout: &Layout, widget_id: &str) -> bool {
+    layout.interactive && layout.widgets.iter().any(|widget| {
+        widget.id == widget_id
+            && widget.widget_type == WidgetType::DataTableDisplay
+            && widget.props.get("editable").and_then(Value::as_bool) == Some(true)
+    })
 }
 
 pub(crate) async fn validate_publish(repo: &ClientRepository, layout: &Layout, role: Option<&str>) -> Result<(), OpError> {
     for widget in layout.widgets.iter().filter(|w| w.widget_type == WidgetType::DataTableDisplay) {
+        if widget.props.get("editable").and_then(Value::as_bool) == Some(true) && !layout.interactive {
+            return Err(OpError::Invalid("Editable Data-table widgets require an interactive layout".into()));
+        }
         if !role.is_some_and(|r| role_has_capability(r, "data_view")) {
             return Err(OpError::Forbidden("Publishing Data-table display requires permission to view data tables".into()));
         }
@@ -77,9 +92,9 @@ pub(crate) fn player_widgets(snapshot: &Value) -> impl Iterator<Item = Widget> +
     snapshot["widgets"].as_array().into_iter().flatten().filter_map(|item| {
         if item["widget_type"] != "data-table-display" { return None; }
         let mut widget = serde_json::from_value::<Widget>(item.clone()).ok()?;
-        // The render endpoint only needs geometry and rotation. The server
-        // keeps the source, columns and filter in the published snapshot.
-        widget.props = json!({"rotation": widget.props["rotation"]});
+        let editable = snapshot["interactive"].as_bool() == Some(true)
+            && widget.props.get("editable").and_then(Value::as_bool) == Some(true);
+        widget.props = json!({"rotation": widget.props["rotation"], "editable": editable});
         Some(widget)
     })
 }
@@ -88,17 +103,155 @@ async fn read(repo: &ClientRepository, layout: &Layout, widget_id: &str) -> Resu
     let widget = layout.widgets.iter().find(|w| w.id == widget_id && w.widget_type == WidgetType::DataTableDisplay)
         .ok_or_else(|| OpError::NotFound("Data-table display widget not found".into()))?;
     let (cfg, columns) = resolve(repo, &widget.props).await?;
+    let editable = widget_is_editable(layout, widget_id);
+    let fields = if editable {
+        let all = load_fields(repo, &cfg.display_table_id).await?;
+        cfg.display_columns.iter().filter_map(|key| all.iter().find(|field| field.key == *key && safe_column(field)))
+            .map(|field| json!({"key":field.key,"label":field.label,"type":field.field_type,"required":field.required,"config":field.config}))
+            .collect::<Vec<_>>()
+    } else { Vec::new() };
     let predicate = match cfg.display_filter_op {
         FilterOp::Equals => "lower(doc ->> ?2) = lower(?3)",
         FilterOp::Contains => "strpos(lower(doc ->> ?2), lower(?3)) > 0",
     };
-    let sql = format!("SELECT (SELECT jsonb_object_agg(key, value)::text FROM jsonb_each(doc) WHERE key = ANY(string_to_array(?5, ','))) FROM (SELECT CASE WHEN left(ltrim(values_json), 1) = '{{' THEN values_json::jsonb ELSE '{{}}'::jsonb END AS doc, received_at, id FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL) records WHERE {predicate} ORDER BY received_at DESC, id DESC LIMIT ?4");
+    let sql = format!("SELECT id, received_at, (SELECT jsonb_object_agg(key, value)::text FROM jsonb_each(doc) WHERE key = ANY(string_to_array(?5, ','))) FROM (SELECT CASE WHEN left(ltrim(values_json), 1) = '{{' THEN values_json::jsonb ELSE '{{}}'::jsonb END AS doc, received_at, id FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL) records WHERE (?2 = '' OR {predicate}) ORDER BY received_at DESC, id DESC LIMIT ?4");
     let matches = q(repo, &sql, &[DVal::t(&cfg.display_table_id), DVal::t(&cfg.display_filter_key), DVal::t(&cfg.display_filter_value), DVal::i(MAX_ROWS), DVal::t(cfg.display_columns.join(","))]).await?;
-    let rows: Vec<Vec<String>> = matches.iter().map(|row| {
-        let values: Value = serde_json::from_str(&row[0].s()).unwrap_or(Value::Null);
-        cfg.display_columns.iter().map(|key| display_cell(&values[key])).collect()
+    let record_ids: Vec<String> = matches.iter().map(|row| row[0].s()).collect();
+    let row_versions: Vec<String> = matches.iter().map(|row| row[1].s()).collect();
+    let raw_rows: Vec<Vec<Value>> = matches.iter().map(|row| {
+        let values: Value = serde_json::from_str(&row[2].s()).unwrap_or(Value::Null);
+        cfg.display_columns.iter().map(|key| values.get(key).cloned().unwrap_or(Value::Null)).collect()
     }).collect();
-    Ok(Json(json!({"columns": columns, "rows": rows})))
+    let rows: Vec<Vec<String>> = raw_rows.iter().map(|row| row.iter().map(display_cell).collect()).collect();
+    if editable {
+        Ok(Json(json!({"columns": columns, "rows": rows, "raw_rows": raw_rows, "record_ids": record_ids, "row_versions": row_versions, "edit_fields": fields})))
+    } else {
+        Ok(Json(json!({"columns": columns, "rows": rows})))
+    }
+}
+
+#[cfg(test)]
+mod edit_gate_tests {
+    use super::*;
+
+    fn layout(interactive: bool, editable: bool) -> Layout {
+        serde_json::from_value(json!({
+            "id": "layout-1", "name": "Test", "interactive": interactive,
+            "widgets": [{"id":"table-1", "widget_type":"data-table-display", "x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":editable}}]
+        })).unwrap()
+    }
+
+    #[tokio::test]
+    async fn row_update_is_filtered_versioned_audited_and_attributed() {
+        use crate::interactive_data::{create_table, FieldInput, NewTable};
+        let repo = crate::test_db::repo().await;
+        let (table, fields) = create_table(&repo, NewTable {
+            name: "Editable display fixture", description: None,
+            fields: vec![
+                FieldInput { label: Some("Name".into()), field_type: Some("text".into()), required: Some(true), ..Default::default() },
+                FieldInput { label: Some("Department".into()), field_type: Some("text".into()), ..Default::default() },
+            ],
+            source: "test", template_id: None, pii_level: None, slug: None, id: None,
+            kind: "submissions", key_field: None,
+        }, None).await.unwrap();
+        let name_key = fields.iter().find(|field| field.label == "Name").unwrap().key.clone();
+        let department_key = fields.iter().find(|field| field.label == "Department").unwrap().key.clone();
+        let cfg = DisplayConfig {
+            display_table_id: table.id.clone(),
+            display_columns: vec![name_key.clone(), department_key.clone()],
+            display_filter_key: department_key.clone(),
+            display_filter_op: FilterOp::Equals,
+            display_filter_value: "Science".into(),
+        };
+        let at = now();
+        let id = uuid::Uuid::new_v4().to_string();
+        let values = serde_json::to_string(&BTreeMap::from([
+            (name_key.clone(), json!("Original")), (department_key.clone(), json!("Science")),
+        ])).unwrap();
+        crate::interactive_data::x(&repo, "INSERT INTO data_records (id,table_id,schema_version,values_json,collected_at,received_at,source,verified) VALUES (?1,?2,1,?3,?4,?4,'player',1)", &[
+            DVal::t(&id), DVal::t(&table.id), DVal::t(values), DVal::t(&at),
+        ]).await.unwrap();
+        let payload = PlayerEditPayload {
+            record_id: id.clone(), expected_received_at: at.clone(),
+            values: BTreeMap::from([(name_key.clone(), json!("Updated"))]),
+        };
+        let updated_at = apply_player_edit(&repo, &cfg, &fields, &payload, "player-new").await.unwrap();
+        let saved = q(&repo, "SELECT values_json, client_id, received_at FROM data_records WHERE id = ?1", &[DVal::t(&id)]).await.unwrap();
+        let saved_values: Value = serde_json::from_str(&saved[0][0].s()).unwrap();
+        assert_eq!(saved_values[&name_key], "Updated");
+        assert_eq!(saved[0][1].s(), "player-new");
+        assert_eq!(saved[0][2].s(), updated_at);
+        let audit = q(&repo, "SELECT actor, action FROM data_audit WHERE target = ?1", &[DVal::t(&id)]).await.unwrap();
+        assert_eq!(audit[0][0].s(), "player-new");
+        assert_eq!(audit[0][1].s(), "record.display_update");
+        assert!(matches!(apply_player_edit(&repo, &cfg, &fields, &payload, "player-next").await, Err(OpError::Conflict(_))));
+
+        let other_id = uuid::Uuid::new_v4().to_string();
+        let other_values = serde_json::to_string(&BTreeMap::from([
+            (name_key.clone(), json!("Outside")), (department_key.clone(), json!("Arts")),
+        ])).unwrap();
+        let other_at = now();
+        crate::interactive_data::x(&repo, "INSERT INTO data_records (id,table_id,schema_version,values_json,collected_at,received_at,source,verified) VALUES (?1,?2,1,?3,?4,?4,'player',1)", &[
+            DVal::t(&other_id), DVal::t(&table.id), DVal::t(other_values), DVal::t(&other_at),
+        ]).await.unwrap();
+        let outside = PlayerEditPayload {
+            record_id: other_id.clone(), expected_received_at: other_at.clone(),
+            values: BTreeMap::from([(name_key.clone(), json!("Nope"))]),
+        };
+        assert!(matches!(apply_player_edit(&repo, &cfg, &fields, &outside, "player-next").await, Err(OpError::Conflict(_))));
+        let unfiltered = DisplayConfig {
+            display_table_id: cfg.display_table_id.clone(), display_columns: cfg.display_columns.clone(),
+            display_filter_key: String::new(), display_filter_op: FilterOp::Equals, display_filter_value: String::new(),
+        };
+        let unfiltered_edit = PlayerEditPayload {
+            record_id: other_id, expected_received_at: other_at,
+            values: BTreeMap::from([(name_key.clone(), json!("Outside edited"))]),
+        };
+        apply_player_edit(&repo, &unfiltered, &fields, &unfiltered_edit, "player-next").await.unwrap();
+        let unfiltered_saved = q(&repo, "SELECT values_json FROM data_records WHERE id = ?1", &[DVal::t(&unfiltered_edit.record_id)]).await.unwrap();
+        let unfiltered_values: Value = serde_json::from_str(&unfiltered_saved[0][0].s()).unwrap();
+        assert_eq!(unfiltered_values[&name_key], "Outside edited");
+    }
+
+    #[test]
+    fn player_payload_only_exposes_edit_mode_for_interactive_published_widgets() {
+        let snapshot = json!({"interactive":true,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":true,"display_table_id":"private-table","display_columns":["name"]}}]});
+        let widgets: Vec<Widget> = player_widgets(&snapshot).collect();
+        assert_eq!(widgets.len(), 1);
+        assert_eq!(widgets[0].props["editable"], true);
+        assert!(widgets[0].props.get("display_table_id").is_none());
+        let normal = json!({"interactive":false,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":true}}]});
+        let widgets: Vec<Widget> = player_widgets(&normal).collect();
+        assert_eq!(widgets[0].props["editable"], false);
+    }
+
+    #[test]
+    fn only_displayed_safe_fields_are_accepted_for_row_edits() {
+        let cfg = DisplayConfig {
+            display_table_id: "table-1".into(),
+            display_columns: vec!["name".into()],
+            display_filter_key: "department".into(),
+            display_filter_op: FilterOp::Equals,
+            display_filter_value: "Science".into(),
+        };
+        let field: FieldSpec = serde_json::from_value(json!({
+            "id":"field-1","key":"name","label":"Name","type":"text","required":true,"config":{},"pii":false
+        })).unwrap();
+        let good = BTreeMap::from([("name".to_owned(), json!("  Alice  "))]);
+        assert_eq!(validate_edit_values(&cfg, std::slice::from_ref(&field), &good).unwrap(), json!({"name":"Alice"}));
+        let hidden = BTreeMap::from([("secret".to_owned(), json!("value"))]);
+        assert!(matches!(validate_edit_values(&cfg, std::slice::from_ref(&field), &hidden), Err(OpError::Forbidden(_))));
+        let blank = BTreeMap::from([("name".to_owned(), json!("  "))]);
+        assert!(matches!(validate_edit_values(&cfg, &[field], &blank), Err(OpError::Invalid(_))));
+    }
+
+    #[test]
+    fn only_published_interactive_editable_widget_can_enable_row_edits() {
+        assert!(widget_is_editable(&layout(true, true), "table-1"));
+        assert!(!widget_is_editable(&layout(false, true), "table-1"));
+        assert!(!widget_is_editable(&layout(true, false), "table-1"));
+        assert!(!widget_is_editable(&layout(true, true), "other-widget"));
+    }
 }
 
 fn display_cell(value: &Value) -> String {
@@ -109,6 +262,109 @@ fn display_cell(value: &Value) -> String {
         _ => String::new(),
     };
     text.chars().take(256).collect()
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PlayerEditPayload {
+    record_id: String,
+    expected_received_at: String,
+    values: BTreeMap<String, Value>,
+}
+
+fn validate_edit_values(cfg: &DisplayConfig, fields: &[FieldSpec], values: &BTreeMap<String, Value>) -> Result<Value, OpError> {
+    if values.is_empty() || values.len() > MAX_COLUMNS {
+        return Err(OpError::Invalid("Provide at least one displayed field to save".into()));
+    }
+    let mut patch = serde_json::Map::new();
+    for (key, raw) in values {
+        if !cfg.display_columns.iter().any(|shown| shown == key) {
+            return Err(OpError::Forbidden("Only displayed fields can be edited".into()));
+        }
+        let field = fields.iter().find(|field| field.key == *key && safe_column(field))
+            .ok_or_else(|| OpError::Forbidden("Only displayed fields can be edited".into()))?;
+        let value = validate_value(field, raw).map_err(OpError::Invalid)?;
+        if field.required && value.is_null() {
+            return Err(OpError::Invalid(format!("{} is required", field.label)));
+        }
+        patch.insert(key.clone(), value);
+    }
+    Ok(Value::Object(patch))
+}
+
+async fn apply_player_edit(
+    repo: &ClientRepository,
+    cfg: &DisplayConfig,
+    fields: &[FieldSpec],
+    payload: &PlayerEditPayload,
+    client_id: &str,
+) -> Result<String, OpError> {
+    let patch = validate_edit_values(cfg, fields, &payload.values)?;
+    let patch_text = serde_json::to_string(&patch).map_err(|error| OpError::Internal(format!("serialize Data-table edit: {error}")))?;
+    let detail = json!({"fields": payload.values.keys().collect::<Vec<_>>()});
+    let detail_text = serde_json::to_string(&detail).map_err(|error| OpError::Internal(format!("serialize Data-table edit audit: {error}")))?;
+    let predicate = match cfg.display_filter_op {
+        FilterOp::Equals => "lower((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END) ->> ?8::text) = lower(?9::text)",
+        FilterOp::Contains => "strpos(lower((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END) ->> ?8::text), lower(?9::text)) > 0",
+    };
+    let sql = format!("WITH changed AS (UPDATE data_records SET values_json = ((CASE WHEN left(ltrim(values_json), 1) = '{{' THEN values_json::jsonb ELSE '{{}}'::jsonb END) || ?4::text::jsonb)::text, received_at = ?5::text, client_id = ?6::text WHERE id = ?1::text AND table_id = ?2::text AND received_at::text = ?3::text AND deleted_at IS NULL AND (?8::text = '' OR {predicate}) RETURNING id) INSERT INTO data_audit (id, at, actor, action, table_id, target, detail_json) SELECT ?7::text, ?5::text, ?6::text, 'record.display_update', ?2::text, id, ?10::text FROM changed RETURNING target");
+    let updated_at = now();
+    let result = q(repo, &sql, &[
+        DVal::t(&payload.record_id), DVal::t(&cfg.display_table_id), DVal::t(&payload.expected_received_at),
+        DVal::t(patch_text), DVal::t(updated_at.clone()), DVal::t(client_id), DVal::t(uuid::Uuid::new_v4().to_string()),
+        DVal::t(&cfg.display_filter_key), DVal::t(&cfg.display_filter_value), DVal::t(detail_text),
+    ]).await.map_err(OpError::Internal)?;
+    if result.is_empty() {
+        return Err(OpError::Conflict("This row changed or no longer matches the table filter. Refresh and try again.".into()));
+    }
+    Ok(updated_at)
+}
+
+fn player_query_valid(request: &PlayerQuery) -> bool {
+    request.display.valid() && !request.client_id.is_empty() && request.client_id.len() <= 128
+        && !request.client_id.chars().any(char::is_control)
+}
+
+pub(crate) async fn player_update(
+    State(repo): State<ClientRepository>, Extension(auth): Extension<AuthState>, headers: HeaderMap,
+    Query(request): Query<PlayerQuery>, Json(payload): Json<PlayerEditPayload>,
+) -> Result<Json<Value>, axum::response::Response> {
+    let fail = |code, message: &str| (code, message.to_owned()).into_response();
+    validate_client_display_index(request.display_index).map_err(IntoResponse::into_response)?;
+    require_client_or_admin_or_player(&repo, &auth, &request.client_id, Some(request.display_index), &headers)
+        .await.map_err(IntoResponse::into_response)?;
+    if !player_query_valid(&request) || payload.record_id.is_empty() || payload.record_id.len() > 128
+        || payload.record_id.chars().any(char::is_control) || payload.expected_received_at.is_empty()
+        || payload.expected_received_at.len() > 128 || payload.expected_received_at.chars().any(char::is_control)
+    {
+        return Err(fail(StatusCode::BAD_REQUEST, "Invalid Data-table edit request"));
+    }
+    let (assigned, _) = repo.get_display_config(&request.client_id, request.display_index).await
+        .map_err(|error| { log::error!("data table edit assignment: {error}"); fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error") })?;
+    let assigned = assigned.ok_or_else(|| fail(StatusCode::FORBIDDEN, "Layout is not assigned to this display"))?;
+    if assigned != request.display.layout_id {
+        let sets = repo.get_layout_sets_for_layouts(std::slice::from_ref(&assigned)).await
+            .map_err(|error| { log::error!("data table edit layout set: {error}"); fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error") })?;
+        if !sets.get(&assigned).is_some_and(|set| set.items.iter().any(|item| item.layout_id == request.display.layout_id)) {
+            return Err(fail(StatusCode::FORBIDDEN, "Layout is not assigned to this display"));
+        }
+    }
+    let layout = repo.get_published_layout(&request.display.layout_id).await
+        .map_err(|error| { log::error!("data table edit published layout: {error}"); fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error") })?
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Published layout not found"))?;
+    if !widget_is_editable(&layout, &request.display.widget) {
+        return Err(fail(StatusCode::FORBIDDEN, "This Data-table is not editable on this layout"));
+    }
+    let widget = layout.widgets.iter().find(|widget| widget.id == request.display.widget)
+        .ok_or_else(|| fail(StatusCode::NOT_FOUND, "Data-table widget not found"))?;
+    let (cfg, _) = resolve(&repo, &widget.props).await.map_err(|error| error.into_response())?;
+    let table = load_table(&repo, &cfg.display_table_id).await.map_err(|error| error.into_response())?
+        .filter(|table| table.archived_at.is_none())
+        .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "Data-table is unavailable"))?;
+    let fields = load_fields(&repo, &table.id).await.map_err(|error| error.into_response())?;
+    let updated_at = apply_player_edit(&repo, &cfg, &fields, &payload, &request.client_id)
+        .await.map_err(IntoResponse::into_response)?;
+    Ok(Json(json!({"ok":true,"record_id":payload.record_id,"received_at":updated_at})))
 }
 
 #[derive(Deserialize)]

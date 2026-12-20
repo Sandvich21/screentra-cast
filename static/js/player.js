@@ -1107,7 +1107,8 @@ function ripleyButtonOpacity(value) {
   var n = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
   return Number.isFinite(n) ? Math.round(Math.max(0, Math.min(100, n))) / 100 : 1;
 }
-function ripleyRenderDataTable(node, columns, rows) {
+function ripleyRenderDataTable(node, columns, rows, data, mode, clientId) {
+  var editable = mode === 'player' && node.dataset.tableDisplayEditable === '1' && Array.isArray(data.record_ids) && Array.isArray(data.row_versions) && Array.isArray(data.edit_fields);
   var table = document.createElement('table');
   table.style.cssText = 'width:100%;table-layout:fixed;border-collapse:collapse;text-align:left;font:inherit;color:inherit';
   var head = table.createTHead().insertRow();
@@ -1118,18 +1119,109 @@ function ripleyRenderDataTable(node, columns, rows) {
     cell.textContent = label;
     head.appendChild(cell);
   });
+  if (editable) {
+    var actionHead = document.createElement('th');
+    actionHead.scope = 'col';
+    actionHead.textContent = 'Save';
+    actionHead.style.cssText = 'position:sticky;top:0;background:#21262d;padding:.4em .65em';
+    head.appendChild(actionHead);
+  }
   var body = table.createTBody();
-  rows.forEach(function(row) {
+  rows.forEach(function(row, rowIndex) {
     var tr = body.insertRow();
     columns.forEach(function(_, i) {
       var cell = tr.insertCell();
       cell.style.cssText = 'padding:.4em .65em;border-top:1px solid #30363d;overflow-wrap:anywhere';
-      cell.textContent = row[i] || '';
+      var field = editable ? data.edit_fields[i] : null;
+      if (!editable || !field || typeof field.key !== 'string') {
+        cell.textContent = row[i] == null ? '' : String(row[i]);
+        return;
+      }
+      var control;
+      var type = String(field.type || 'text').toLowerCase();
+      var rawValue = Array.isArray(data.raw_rows) && Array.isArray(data.raw_rows[rowIndex]) ? data.raw_rows[rowIndex][i] : row[i];
+      if (type === 'bool' || type === 'boolean') {
+        control = document.createElement('input');
+        control.type = 'checkbox';
+        control.checked = rawValue === true || rawValue === 'true' || rawValue === '1';
+      } else if ((type === 'select' || type === 'multiselect') && Array.isArray(field.config && field.config.options)) {
+        control = document.createElement('select');
+        control.multiple = type === 'multiselect';
+        field.config.options.forEach(function(option) {
+          var value = typeof option === 'string' ? option : String(option.value ?? option.label ?? '');
+          var label = typeof option === 'string' ? option : String(option.label ?? option.value ?? '');
+          var item = document.createElement('option');
+          item.value = value;
+          item.textContent = label;
+          control.appendChild(item);
+        });
+        if (type === 'multiselect') {
+          var selected = Array.isArray(rawValue) ? rawValue.map(String) : [];
+          Array.from(control.options).forEach(function(option) { option.selected = selected.includes(option.value); });
+        } else control.value = rawValue == null ? '' : String(rawValue);
+      } else if (type === 'long_text') {
+        control = document.createElement('textarea');
+        control.value = rawValue == null ? '' : String(rawValue);
+      } else {
+        control = document.createElement('input');
+        control.type = type === 'date' ? 'date' : (type === 'number' || type === 'integer' ? 'number' : 'text');
+        if (control.type === 'number') control.step = type === 'integer' ? '1' : 'any';
+        control.value = rawValue == null ? '' : String(rawValue);
+      }
+      control.setAttribute('data-table-edit-key', field.key);
+      control.setAttribute('aria-label', String(columns[i] || field.key));
+      control.style.cssText = 'box-sizing:border-box;width:100%;min-width:4em;padding:.3em;border:1px solid #586272;border-radius:4px;background:#0d1117;color:#f8fafc;font:inherit';
+      control.addEventListener('input', function() { tr.__dataTableDirty = true; node.__dataTableDirty = true; });
+      control.addEventListener('change', function() { tr.__dataTableDirty = true; node.__dataTableDirty = true; });
+      cell.appendChild(control);
     });
+    if (editable) {
+      var action = tr.insertCell();
+      action.style.cssText = 'padding:.4em .65em;border-top:1px solid #30363d;vertical-align:top';
+      var save = document.createElement('button');
+      save.type = 'button';
+      save.textContent = 'Save';
+      save.style.cssText = 'padding:.35em .65em;border:1px solid #586272;border-radius:4px;background:#21262d;color:#f8fafc;font:inherit;cursor:pointer';
+      var status = document.createElement('div');
+      status.setAttribute('role', 'status');
+      status.style.cssText = 'font-size:.75em;margin-top:.25em;color:#cbd5e1';
+      save.addEventListener('click', async function() {
+        if (save.disabled) return;
+        save.disabled = true;
+        status.textContent = 'Saving…';
+        try {
+          var values = {};
+          tr.querySelectorAll('[data-table-edit-key]').forEach(function(input) {
+            var value = input.type === 'checkbox' ? input.checked : (input.multiple ? Array.from(input.selectedOptions).map(function(option) { return option.value; }) : input.value);
+            if (input.type === 'number' && value !== '') value = Number(value);
+            values[input.dataset.tableEditKey] = value;
+          });
+          var query = new URLSearchParams({layout_id: node.dataset.tableDisplayLayout, widget: node.dataset.tableDisplayWidget, client_id: clientId, display_index: String(playerDisplayIndex)});
+          var response = await playerFetch('/api/data/display/player/update?' + query, {
+            method: 'POST', cache: 'no-store', headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({record_id: data.record_ids[rowIndex], expected_received_at: data.row_versions[rowIndex], values: values}),
+            signal: AbortSignal.timeout(10000),
+          });
+          if (!response.ok) throw new Error(response.status === 409 ? 'This row changed elsewhere. Reload before retrying.' : 'Save failed. Try again.');
+          var saved = await readPlayerJsonBounded(response);
+          if (typeof saved.received_at === 'string') data.row_versions[rowIndex] = saved.received_at;
+          tr.__dataTableDirty = false;
+          node.__dataTableDirty = Array.from(node.querySelectorAll('tbody tr')).some(function(rowNode) { return rowNode.__dataTableDirty; });
+          status.textContent = 'Saved';
+          if (!node.__dataTableDirty) window.setTimeout(function() { ripleyRefreshDataTables(node.parentElement || document, 'player', clientId); }, 250);
+        } catch (error) {
+          status.textContent = error.message || 'Save failed. Try again.';
+        } finally {
+          save.disabled = false;
+        }
+      });
+      action.appendChild(save);
+      action.appendChild(status);
+    }
   });
   if (rows.length === 0) {
     var empty = body.insertRow().insertCell();
-    empty.colSpan = columns.length;
+    empty.colSpan = columns.length + (editable ? 1 : 0);
     empty.style.padding = '.4em .65em';
     empty.textContent = 'No matching rows';
   }
@@ -1138,7 +1230,7 @@ function ripleyRenderDataTable(node, columns, rows) {
 
 function ripleyRefreshDataTables(root, mode, clientId) {
   root.querySelectorAll('[data-table-display-widget][data-table-display-layout]').forEach(async function(node) {
-    if (node.__dataTableLoading) return;
+    if (node.__dataTableLoading || node.__dataTableDirty) return;
     node.__dataTableLoading = true;
     if (!node.__dataTableFetched) node.textContent = 'Loading table…';
     try {
@@ -1157,7 +1249,7 @@ function ripleyRefreshDataTables(root, mode, clientId) {
       }
       var data = await readPlayerJsonBounded(r);
       if (!Array.isArray(data.columns) || !data.columns.length || !Array.isArray(data.rows)) throw new Error('Invalid table response');
-      ripleyRenderDataTable(node, data.columns, data.rows);
+      ripleyRenderDataTable(node, data.columns, data.rows, data, mode, clientId);
     } catch (_) {
       node.textContent = 'Table data unavailable';
     } finally {
@@ -1235,7 +1327,7 @@ function buildWidgetHTML(w) {
       html += '<div data-checkin-lookup="1" data-checkin-widget="' + ripleyTplEsc(w.id || '') + '" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.35em;padding:.4em .6em;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div data-checkin-headline style="font-weight:800;font-size:clamp(28px,4.2vw,64px);line-height:1.15;">Scan a device</div><div data-checkin-detail style="font-weight:600;font-size:clamp(16px,2.2vw,32px);color:#cbd5e1;"></div></div>';
     }
   } else if (w.widget_type === 'data-table-display') {
-    html += '<div data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '" style="width:100%;height:100%;overflow:auto;box-sizing:border-box;color:#f8fafc;background:#161b22;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(20) + ';">Table data requires a server connection</div>';
+    html += '<div data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '"' + (p.editable === true ? ' data-table-display-editable="1"' : '') + ' style="width:100%;height:100%;overflow:auto;box-sizing:border-box;color:#f8fafc;background:#161b22;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(20) + ';">Table data requires a server connection</div>';
   } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
     // Phase 5: a camera of the screentra.camera add-on.
     html += ripleyAddonSlots.slotHTML('screentra.camera', 'view', Object.assign(ripleyAddonSlots.props(p, 'camera'), { camera: p.addon_camera }));

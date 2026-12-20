@@ -149,6 +149,12 @@ mod metrics_access_tests {
     use super::*;
 
     #[test]
+    fn player_data_table_edit_route_is_transport_open_but_handler_authenticated() {
+        assert!(is_open_path("/api/data/display/player/update", "POST"));
+        assert!(!is_open_path("/api/data/display/player/update", "GET"));
+    }
+
+    #[test]
     fn metrics_are_no_longer_an_open_route() {
         assert!(!is_open_path("/metrics", "GET"));
     }
@@ -167,6 +173,9 @@ mod metrics_access_tests {
 fn is_open_path(path: &str, method: &str) -> bool {
     if path == "/api/data/display/player" && method == "GET" {
         return true; // The handler authenticates and scopes the read to the assigned display.
+    }
+    if path == "/api/data/display/player/update" && method == "POST" {
+        return true; // The handler authenticates the enrolled client and scopes the write to a published editable widget.
     }
     // The static fallback serves the login page, player pages, stylesheets,
     // scripts, and bundled assets before a session exists. Keep API, client,

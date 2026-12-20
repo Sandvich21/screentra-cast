@@ -13,8 +13,7 @@ assert.strictEqual(businessDaysMask, 62);
 assert.deepStrictEqual(selected, ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday']);
 
 assert.match(appSource, /data-mask="62"[^>]*>Business Days \(Mon-Fri\)/);
-assert.match(appSource, /const DAY_WEEKDAYS = 62/);
-assert.match(appSource, /if \(mask === DAY_WEEKDAYS\) return 'Mon-Fri \(Business Days\)'/);
+assert.ok(appSource.includes('window.enabled = mask === -1 || mask === 127 || (mask & (1 << window.day)) !== 0'), 'business-day preset should toggle only its selected days');
 assert.match(appSource, /if \(mask === 62\) return 'Mon–Fri \(Business Days\)'/);
 assert.match(scheduleSource, /62 \(Mon-Fri\)/);
 

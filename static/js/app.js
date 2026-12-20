@@ -233,6 +233,152 @@ async function waitForServerRestart(setStatus, opts = {}) {
 // Global HTML escape helper. Prefer this over inline regex substitutions.
 window.esc = window.esc || function (v) { return String(v == null ? "" : v).replace(/[&<>"'`]/g, function (c) { return ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;", "`":"&#96;" })[c]; }); };
 
+function scheduleTimeToMinutes(value) {
+    const parts = String(value || '').split(':');
+    const isTwoDigits = value => value.length === 2 && Array.from(value).every(char => char >= '0' && char <= '9');
+    if (parts.length !== 2 || !isTwoDigits(parts[0]) || !isTwoDigits(parts[1])) return null;
+    const hours = Number(parts[0]);
+    const minutes = Number(parts[1]);
+    return hours < 24 && minutes < 60 ? hours * 60 + minutes : null;
+}
+
+function adjustScheduleWindowEdge(window, edge, requestedMinute) {
+    const start = scheduleTimeToMinutes(window?.start_time);
+    const end = scheduleTimeToMinutes(window?.end_time);
+    if (start === null || end === null || (edge !== 'start' && edge !== 'end')) return false;
+
+    const requested = Number(requestedMinute);
+    if (!Number.isFinite(requested)) return false;
+    const minute = Math.max(0, Math.min(1425, Math.round(requested / 15) * 15));
+    const wrapsMidnight = start > end;
+    let adjusted = minute;
+    if (edge === 'start') {
+        adjusted = wrapsMidnight ? Math.max(minute, end + 15) : Math.min(minute, end - 15);
+    } else {
+        adjusted = wrapsMidnight ? Math.min(minute, start - 15) : Math.max(minute, start + 15);
+    }
+    adjusted = Math.max(0, Math.min(1425, adjusted));
+    if (edge === 'start') window.start_time = `${String(Math.floor(adjusted / 60)).padStart(2, '0')}:${String(adjusted % 60).padStart(2, '0')}`;
+    else window.end_time = `${String(Math.floor(adjusted / 60)).padStart(2, '0')}:${String(adjusted % 60).padStart(2, '0')}`;
+    return true;
+}
+
+function buildDisplayScheduleTimeline({ dayMask, startTime, endTime, dayWindows }) {
+    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const hasDayWindows = Array.isArray(dayWindows) && dayWindows.length > 0;
+    const sourceWindows = hasDayWindows ? dayWindows : dayNames.map((_, day) => ({
+        day,
+        enabled: Number(dayMask) === -1 || Number(dayMask) === 127 || (Number(dayMask) & (1 << day)) !== 0,
+        start_time: startTime,
+        end_time: endTime,
+    }));
+    const windowsByDay = new Map(sourceWindows.map(window => [Number(window.day), window]));
+    const windows = dayNames.map((_, day) => windowsByDay.get(day) || {
+        day, enabled: false, start_time: '', end_time: '', intervals: [],
+    });
+    const intervalsFor = window => Array.isArray(window.intervals) && window.intervals.length
+        ? window.intervals
+        : [{ start_time: window.start_time, end_time: window.end_time }];
+    return dayNames.map((name, day) => {
+        const segments = [];
+        const window = windows[day];
+        const intervals = intervalsFor(window);
+        intervals.forEach((interval, intervalIndex) => {
+            const start = scheduleTimeToMinutes(interval.start_time);
+            const end = scheduleTimeToMinutes(interval.end_time);
+            if (!window.enabled || start === null || end === null || start === end) return;
+            if (start < end) segments.push({ startMinute: start, endMinute: end, windowDay: day, intervalIndex, edgeStart: 'start', edgeEnd: 'end' });
+            else segments.push({ startMinute: start, endMinute: 1440, windowDay: day, intervalIndex, edgeStart: 'start', edgeEnd: null });
+        });
+        const previousDay = (day + 6) % 7;
+        intervalsFor(windows[previousDay]).forEach((interval, intervalIndex) => {
+            const start = scheduleTimeToMinutes(interval.start_time);
+            const end = scheduleTimeToMinutes(interval.end_time);
+            if (windows[previousDay].enabled && start !== null && end !== null && start > end) {
+                segments.push({ startMinute: 0, endMinute: end, windowDay: previousDay, intervalIndex, edgeStart: null, edgeEnd: 'end' });
+            }
+        });
+        return {
+            day, name, selected: Boolean(window.enabled),
+            startTime: intervals[0]?.start_time || window.start_time || '',
+            endTime: intervals[0]?.end_time || window.end_time || '', segments,
+        };
+    });
+}
+
+function normalizeScheduleDayWindows({ dayWindows, dayMask, startTime, endTime }) {
+    const dayNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const valid = Array.isArray(dayWindows) && dayWindows.length === 7
+        && new Set(dayWindows.map(window => Number(window?.day))).size === 7
+        && dayWindows.every(window => Number.isInteger(Number(window?.day)) && Number(window.day) >= 0 && Number(window.day) <= 6);
+    const byDay = new Map(valid ? dayWindows.map(window => [Number(window.day), window]) : []);
+    return dayNames.map((_, day) => {
+        const saved = byDay.get(day);
+        const selectedByLegacyMask = Number(dayMask) === -1 || Number(dayMask) === 127 || (Number(dayMask) & (1 << day)) !== 0;
+        const normalizedStart = saved?.start_time || startTime || '09:00';
+        const normalizedEnd = saved?.end_time || endTime || '17:00';
+        const intervals = Array.isArray(saved?.intervals) && saved.intervals.length
+            ? saved.intervals.map(interval => ({ start_time: interval.start_time, end_time: interval.end_time }))
+            : [{ start_time: normalizedStart, end_time: normalizedEnd }];
+        return {
+            day,
+            enabled: saved ? Boolean(saved.enabled) : selectedByLegacyMask,
+            start_time: intervals[0].start_time,
+            end_time: intervals[0].end_time,
+            intervals,
+        };
+    });
+}
+
+function buildScheduleDayWindowsPayload(dayWindows) {
+    if (!Array.isArray(dayWindows) || dayWindows.length !== 7) return null;
+    const normalized = Array(7);
+    for (const window of dayWindows) {
+        const day = Number(window?.day);
+        if (!Number.isInteger(day) || day < 0 || day > 6 || normalized[day]) return null;
+        const intervals = Array.isArray(window.intervals) && window.intervals.length
+            ? window.intervals.map(interval => ({ start_time: interval.start_time, end_time: interval.end_time }))
+            : [{ start_time: window.start_time, end_time: window.end_time }];
+        if (!intervals.length || intervals.length > 24) return null;
+        if (intervals.some(interval => scheduleTimeToMinutes(interval.start_time) === null
+            || scheduleTimeToMinutes(interval.end_time) === null
+            || (Boolean(window.enabled) && interval.start_time === interval.end_time))) return null;
+        normalized[day] = {
+            day,
+            enabled: Boolean(window.enabled),
+            start_time: intervals[0].start_time,
+            end_time: intervals[0].end_time,
+            intervals,
+        };
+    }
+    if (normalized.some(window => !window)) return null;
+    const active = normalized.filter(window => window.enabled);
+    if (!active.length) return null;
+    const ranges = [];
+    for (const window of active) {
+        for (const interval of window.intervals) {
+            const start = scheduleTimeToMinutes(interval.start_time);
+            const end = scheduleTimeToMinutes(interval.end_time);
+            const absoluteStart = window.day * 1440 + start;
+            const absoluteEnd = window.day * 1440 + end + (end < start ? 1440 : 0);
+            ranges.push([absoluteStart, absoluteEnd]);
+        }
+    }
+    for (let left = 0; left < ranges.length; left += 1) {
+        for (let right = left + 1; right < ranges.length; right += 1) {
+            const [leftStart, leftEnd] = ranges[left];
+            const [rightStart, rightEnd] = ranges[right];
+            if ([-10080, 0, 10080].some(shift => leftStart < rightEnd + shift && rightStart + shift < leftEnd)) return null;
+        }
+    }
+    return {
+        day_of_week: active.reduce((mask, window) => mask | (1 << window.day), 0),
+        start_time: active[0].start_time,
+        end_time: active[0].end_time,
+        day_windows: normalized,
+    };
+}
+
 function buildPowerSchedulePayload({ targetClient, displayOption, action, controlMethod, brightness, contrast }) {
     const client = String(targetClient || '').trim();
     const rawIndex = displayOption && displayOption.value != null
@@ -2429,6 +2575,22 @@ const App = {
             return days.length ? days.join(', ') : 'Never';
         }
 
+        function scheduleWindowLabel(schedule) {
+            const windows = Array.isArray(schedule.day_windows) ? schedule.day_windows : [];
+            const daySpecific = windows.filter(window => window?.enabled && Number.isInteger(Number(window.day)) && Number(window.day) >= 0 && Number(window.day) <= 6);
+            if (daySpecific.length) {
+                const shortNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+                return daySpecific.sort((a, b) => Number(a.day) - Number(b.day))
+                    .map(window => {
+                        const intervals = Array.isArray(window.intervals) && window.intervals.length
+                            ? window.intervals
+                            : [{ start_time: window.start_time, end_time: window.end_time }];
+                        return `${shortNames[Number(window.day)]} ${intervals.map(interval => `${interval.start_time}–${interval.end_time}`).join(', ')}`;
+                    }).join(' · ');
+            }
+            return `${dayLabel(schedule.day_of_week)}, ${schedule.start_time} – ${schedule.end_time}`;
+        }
+
         // Separate display vs layout schedules
         const displayActions = ['power_on', 'power_off', 'display_sleep', 'display_settings'];
         const powerSchedules = schedules.filter(s => displayActions.includes(s.action));
@@ -2459,7 +2621,7 @@ const App = {
                 card.innerHTML = `
                     <div style="display:flex; flex-direction:column; gap:0.2rem;">
                         <div style="font-weight:bold; font-size:1rem;">
-                            ${isSettings ? '☀️' : s.action === 'power_on' ? '🔆' : s.action === 'display_sleep' ? '😴' : '⏻'} ${esc(dayLabel(s.day_of_week))}, ${esc(s.start_time)} – ${esc(s.end_time)}
+                            ${isSettings ? '☀️' : s.action === 'power_on' ? '🔆' : s.action === 'display_sleep' ? '😴' : '⏻'} ${esc(scheduleWindowLabel(s))}
                         </div>
                         <div style="font-size:0.85rem; color:var(--text-dim);">
                             Client: <strong>${esc(s.target_client || '—')}</strong> &nbsp;|&nbsp;
@@ -2494,7 +2656,7 @@ const App = {
                 card.innerHTML = `
                     <div style="display:flex; flex-direction:column; gap:0.2rem;">
                         <div style="font-weight:bold; font-size:1rem;">
-                            ⏰ ${esc(dayLabel(s.day_of_week))}, ${esc(s.start_time)} – ${esc(s.end_time)}
+                            ⏰ ${esc(scheduleWindowLabel(s))}
                         </div>
                         <div style="font-size:0.85rem; color:var(--text-dim);">
                             <strong>Client:</strong> ${esc(clientLabel)}
@@ -2771,14 +2933,19 @@ const App = {
         // Day-of-week multi-selector with quick presets.
         // The day_of_week field is a bitmask: bit 0 = Sunday ... bit 6 = Saturday.
         // -1 = Every Day, 62 = Mon-Fri, 65 = Sat+Sun, 0 = None.
-        const dayShortNames = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
         const dayLongNames = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
         const initialMask = existing ? existing.day_of_week : -1;
+        const initialDayWindows = normalizeScheduleDayWindows({
+            dayWindows: existing?.day_windows,
+            dayMask: initialMask,
+            startTime: existing?.start_time || '09:00',
+            endTime: existing?.end_time || '17:00',
+        });
 
         const overlay = document.createElement('div');
         overlay.className = 'fb-overlay';
         overlay.innerHTML = `
-            <div class="fb-modal" style="width:480px">
+            <div class="fb-modal" style="width:${mode === 'power' ? 'min(900px, calc(100vw - 2rem))' : 'min(760px, calc(100vw - 2rem))'}; max-height:90vh; overflow:auto">
                 <div class="fb-header">
                     <h3>${modalTitle}</h3>
                     <button class="fb-close">&times;</button>
@@ -2786,34 +2953,24 @@ const App = {
                 <div style="padding:1.5rem; display:flex; flex-direction:column; gap:1rem;">
 ${targetSection}
                     <div class="prop-group">
-                        <label>Active Days</label>
-                        <div id="sched-day-summary" style="font-size:0.8rem; color:var(--text-dim); margin-bottom:0.5rem;">
-                            Select which days this schedule is active
+                        <label>Weekly Schedule</label>
+                        <div id="sched-day-summary" style="font-size:0.8rem; color:var(--text-dim); margin:0.25rem 0 0.6rem;">
+                            Select days and a recurring time window
                         </div>
-                        <div id="sched-day-grid" style="display:grid; grid-template-columns:repeat(7, 1fr); gap:0.25rem; margin-bottom:0.5rem;">
-                            ${dayShortNames.map((n, i) => `
-                                <button type="button" class="btn btn-secondary btn-sm sched-day-btn" data-day="${i}" style="padding:0.5rem 0.25rem; font-size:0.85rem;">
-                                    ${n}
-                                </button>
-                            `).join('')}
+                        <div style="display:grid; grid-template-columns:48px minmax(0, 1fr) 78px 78px; gap:0.4rem; padding-right:2px; margin-bottom:0.25rem; font-size:0.68rem; color:var(--text-dim); align-items:end;">
+                            <span>Day</span>
+                            <div style="display:flex; justify-content:space-between; position:relative;"><span>00:00</span><span>06:00</span><span>12:00</span><span>18:00</span><span>24:00</span></div>
+                            <span>Start</span><span>End</span>
                         </div>
-                        <div style="display:flex; gap:0.25rem; flex-wrap:wrap;">
+                        <div id="sched-day-grid" role="group" aria-label="Weekly schedule timeline" style="display:flex; flex-direction:column; gap:0.3rem;"></div>
+                        <div style="display:flex; gap:0.25rem; flex-wrap:wrap; margin-top:0.6rem;">
                             <button type="button" class="btn btn-accent btn-sm sched-preset-btn" data-mask="-1" style="flex:1; padding:0.4rem 0.5rem; font-size:0.8rem;">Every Day</button>
                             <button type="button" class="btn btn-accent btn-sm sched-preset-btn" data-mask="62" style="flex:1; padding:0.4rem 0.5rem; font-size:0.8rem;">Business Days (Mon-Fri)</button>
                             <button type="button" class="btn btn-accent btn-sm sched-preset-btn" data-mask="65" style="flex:1; padding:0.4rem 0.5rem; font-size:0.8rem;">Weekends (Sat-Sun)</button>
                             <button type="button" class="btn btn-secondary btn-sm sched-preset-btn" data-mask="0" style="flex:1; padding:0.4rem 0.5rem; font-size:0.8rem;">Clear</button>
                         </div>
+                        <div style="font-size:0.75rem; color:var(--text-dim); margin-top:0.45rem;">Drag either end handle to adjust that day’s start or end time, or drag an empty part of a row to draw a window. You can also edit the exact times. Presets only change which days are enabled. Times use the server’s local timezone.</div>
                         <input type="hidden" id="sched-day-mask" value="${initialMask}">
-                    </div>
-                    <div class="prop-row">
-                        <div class="prop-group">
-                            <label>Start Time</label>
-                            <input type="time" id="sched-start" class="text-input" value="${existing ? existing.start_time : '09:00'}">
-                        </div>
-                        <div class="prop-group">
-                            <label>End Time</label>
-                            <input type="time" id="sched-end" class="text-input" value="${existing ? existing.end_time : '17:00'}">
-                        </div>
                     </div>
                     <div style="display:flex;gap:.5rem;">
                         <button class="btn btn-success btn-sm" id="sched-save" style="flex:1">${existing ? 'Update' : 'Create'} Schedule</button>
@@ -2829,77 +2986,215 @@ ${targetSection}
         overlay.querySelector('#sched-cancel').onclick = close;
         overlay.onclick = (e) => { if (e.target === overlay) close(); };
 
-        // Day-of-week multi-selector state & logic
-        // Replicates the Rust helpers: DAY_EVERY=-1, DAY_WEEKDAYS=62, DAY_WEEKENDS=65, DAY_NONE=0
-        const DAY_EVERY = -1;
-        const DAY_WEEKDAYS = 62;  // 0b0111110 (Mon-Fri; bit 0 is Sunday)
-        const DAY_WEEKENDS = 65;  // 0b1000001 (Sat=bit6, Sun=bit0)
-        const DAY_NONE = 0;
-        let currentMask = initialMask;
+        // Each day retains its own enabled state and recurring time intervals.
+        const dayWindows = initialDayWindows.map(window => ({ ...window }));
+        const grid = overlay.querySelector('#sched-day-grid');
+        const minuteToTime = minute => `${String(Math.floor(minute / 60) % 24).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
+        const currentDayMask = () => dayWindows.reduce((mask, window) => window.enabled ? mask | (1 << window.day) : mask, 0);
 
-        function maskContains(mask, day) {
-            if (mask === DAY_EVERY) return true;
-            if (day < 0 || day > 6) return false;
-            return (mask & (1 << day)) !== 0;
-        }
-
-        function maskToString(mask) {
-            if (mask === DAY_EVERY) return 'Every Day';
-            if (mask === DAY_WEEKDAYS) return 'Mon-Fri (Business Days)';
-            if (mask === DAY_WEEKENDS) return 'Sat-Sun (Weekends)';
-            if (mask === DAY_NONE) return 'Never';
-            const days = [];
-            for (let i = 0; i < 7; i++) {
-                if ((mask & (1 << i)) !== 0) days.push(dayLongNames[i]);
-            }
-            return days.length ? days.join(', ') : 'Never';
-        }
-
-        function updateDayUI() {
-            // Update each day button's pressed state
-            overlay.querySelectorAll('.sched-day-btn').forEach(btn => {
-                const day = parseInt(btn.dataset.day);
-                const active = maskContains(currentMask, day);
-                btn.classList.toggle('btn-primary', active);
-                btn.classList.toggle('btn-secondary', !active);
-                btn.style.opacity = active ? '1' : '0.5';
-            });
-            // Update summary
-            const summary = overlay.querySelector('#sched-day-summary');
-            summary.textContent = maskToString(currentMask);
-            // Update hidden input
-            overlay.querySelector('#sched-day-mask').value = currentMask;
-        }
-
-        // Wire up day buttons
-        overlay.querySelectorAll('.sched-day-btn').forEach(btn => {
-            btn.onclick = () => {
-                const day = parseInt(btn.dataset.day);
-                // If currently "Every Day", clicking a day switches to that single day
-                if (currentMask === DAY_EVERY) {
-                    currentMask = (1 << day);
-                } else {
-                    // Toggle the bit
-                    if ((currentMask & (1 << day)) !== 0) {
-                        currentMask &= ~(1 << day);
-                    } else {
-                        currentMask |= (1 << day);
-                    }
+        function renderDayBars() {
+            const rows = buildDisplayScheduleTimeline({ dayWindows });
+            rows.forEach(row => {
+                const button = grid.querySelector(`.sched-day-btn[data-day="${row.day}"]`);
+                const track = grid.querySelector(`.sched-timeline-track[data-day="${row.day}"]`);
+                if (button) {
+                    button.className = `btn btn-sm sched-day-btn ${row.selected ? 'btn-primary' : 'btn-secondary'}`;
+                    button.setAttribute('aria-pressed', String(row.selected));
+                    button.style.opacity = row.selected ? '1' : '.55';
                 }
-                updateDayUI();
+                if (track) {
+                    track.innerHTML = row.segments.map(segment => {
+                        const left = (segment.startMinute / 1440) * 100;
+                        const width = ((segment.endMinute - segment.startMinute) / 1440) * 100;
+                        const owner = dayWindows[segment.windowDay]?.intervals?.[segment.intervalIndex];
+                        const bar = `<span aria-hidden="true" style="position:absolute; z-index:1; top:3px; bottom:3px; left:${left}%; width:${width}%; background:var(--accent); border-radius:4px; opacity:.92; pointer-events:none;"></span>`;
+                        const makeHandle = (edge, minute) => edge ? `<button type="button" class="sched-window-handle sched-window-handle-${edge}" data-window-day="${segment.windowDay}" data-interval="${segment.intervalIndex}" data-edge="${edge}" aria-label="Drag ${dayLongNames[segment.windowDay]} interval ${segment.intervalIndex + 1} ${edge} time" title="Drag to adjust ${dayLongNames[segment.windowDay]} interval ${segment.intervalIndex + 1} ${edge} (${owner?.[edge === 'start' ? 'start_time' : 'end_time'] || ''})" style="position:absolute; z-index:2; top:0; left:${(minute / 1440) * 100}%; transform:translateX(-50%); width:18px; height:100%; display:flex; align-items:center; justify-content:center; padding:0; border:0; background:transparent; cursor:ew-resize; touch-action:none;"><span aria-hidden="true" style="width:5px; height:20px; border:1px solid var(--bg-card,#161b22); border-radius:3px; background:var(--text,#e6edf3); box-shadow:0 0 0 1px var(--accent); pointer-events:none;"></span></button>` : '';
+                        return `${bar}${makeHandle(segment.edgeStart, segment.startMinute)}${makeHandle(segment.edgeEnd, segment.endMinute)}`;
+                    }).join('');
+                }
+            });
+            const active = dayWindows.filter(window => window.enabled);
+            overlay.querySelector('#sched-day-summary').textContent = active.length
+                ? active.map(window => `${dayLongNames[window.day]} ${window.intervals.map(interval => `${interval.start_time || '—'}–${interval.end_time || '—'}`).join(', ')}`).join(' · ')
+                : 'No active days selected';
+            overlay.querySelector('#sched-day-mask').value = currentDayMask();
+        }
+
+        function renderDayRows() {
+            const rows = buildDisplayScheduleTimeline({ dayWindows });
+            grid.innerHTML = rows.map(row => {
+                const window = dayWindows[row.day];
+                const additional = window.intervals.slice(1).map((interval, index) => `
+                    <div style="grid-column:1 / -1; display:flex; gap:0.4rem; align-items:center; margin-top:0.3rem;">
+                        <span style="width:48px; flex:none; font-size:0.72rem; opacity:.75;">Extra ${index + 1}</span>
+                        <input type="time" class="text-input sched-extra-start" data-day="${row.day}" data-interval="${index + 1}" aria-label="${dayLongNames[row.day]} extra ${index + 1} start time" value="${esc(interval.start_time)}" style="width:78px; padding:0.3rem; font-size:0.76rem;">
+                        <span>to</span>
+                        <input type="time" class="text-input sched-extra-end" data-day="${row.day}" data-interval="${index + 1}" aria-label="${dayLongNames[row.day]} extra ${index + 1} end time" value="${esc(interval.end_time)}" style="width:78px; padding:0.3rem; font-size:0.76rem;">
+                        <button type="button" class="btn btn-sm btn-secondary sched-remove-interval" data-day="${row.day}" data-interval="${index + 1}" aria-label="Remove ${dayLongNames[row.day]} extra interval ${index + 1}">Remove</button>
+                    </div>`).join('');
+                return `
+                <div style="display:grid; grid-template-columns:48px minmax(0, 1fr) 78px 78px; gap:0.4rem; align-items:center;">
+                    <button type="button" class="btn btn-sm sched-day-btn ${row.selected ? 'btn-primary' : 'btn-secondary'}" data-day="${row.day}" aria-pressed="${row.selected}" style="padding:0.32rem 0.15rem; font-size:0.76rem; opacity:${row.selected ? '1' : '.55'}">${row.name}</button>
+                    <div class="sched-timeline-track" data-day="${row.day}" role="group" aria-label="${dayLongNames[row.day]} schedule windows; drag here to set this day" style="height:28px; position:relative; overflow:hidden; border:1px solid var(--border); border-radius:5px; background-color:var(--bg-elev); background-image:repeating-linear-gradient(to right, transparent 0, transparent calc(4.1666667% - 1px), var(--border) calc(4.1666667% - 1px), var(--border) 4.1666667%); cursor:crosshair; touch-action:none;"></div>
+                    <input type="time" class="text-input sched-day-start" data-day="${row.day}" aria-label="${dayLongNames[row.day]} start time" value="${esc(row.startTime)}" style="width:100%; min-width:0; padding:0.3rem; font-size:0.76rem;">
+                    <input type="time" class="text-input sched-day-end" data-day="${row.day}" aria-label="${dayLongNames[row.day]} end time" value="${esc(row.endTime)}" style="width:100%; min-width:0; padding:0.3rem; font-size:0.76rem;">
+                    ${additional}
+                    <div style="grid-column:2 / -1; margin-top:0.25rem;">
+                        <button type="button" class="btn btn-sm btn-secondary sched-add-interval" data-day="${row.day}" ${window.intervals.length >= 24 ? 'disabled' : ''}>+ Add time interval</button>
+                        ${window.intervals.length > 1 ? '<button type="button" class="btn btn-sm btn-secondary sched-remove-interval" data-day="' + row.day + '" data-interval="0">Remove first interval</button>' : ''}
+                    </div>
+                </div>`;
+            }).join('');
+
+            grid.querySelectorAll('.sched-day-btn').forEach(button => {
+                button.onclick = () => {
+                    const window = dayWindows[Number(button.dataset.day)];
+                    window.enabled = !window.enabled;
+                    renderDayBars();
+                };
+            });
+            grid.querySelectorAll('.sched-day-start, .sched-day-end, .sched-extra-start, .sched-extra-end').forEach(input => {
+                input.oninput = () => {
+                    const window = dayWindows[Number(input.dataset.day)];
+                    const interval = window.intervals[Number(input.dataset.interval || 0)];
+                    if (input.classList.contains('sched-day-start') || input.classList.contains('sched-extra-start')) interval.start_time = input.value;
+                    else interval.end_time = input.value;
+                    window.start_time = window.intervals[0].start_time;
+                    window.end_time = window.intervals[0].end_time;
+                    renderDayBars();
+                };
+            });
+            grid.querySelectorAll('.sched-add-interval').forEach(button => {
+                button.onclick = () => {
+                    const window = dayWindows[Number(button.dataset.day)];
+                    const lastEnd = scheduleTimeToMinutes(window.intervals.at(-1)?.end_time || '17:00') ?? 1020;
+                    let start = Math.min(1425, Math.ceil((lastEnd + 15) / 15) * 15);
+                    if (start > 1365) start = 0;
+                    const end = Math.min(1425, start + 60);
+                    window.intervals.push({ start_time: minuteToTime(start), end_time: minuteToTime(end) });
+                    window.enabled = true;
+                    renderDayRows();
+                };
+            });
+            grid.querySelectorAll('.sched-remove-interval').forEach(button => {
+                button.onclick = () => {
+                    const window = dayWindows[Number(button.dataset.day)];
+                    window.intervals.splice(Number(button.dataset.interval), 1);
+                    if (!window.intervals.length) window.intervals.push({ start_time: '09:00', end_time: '17:00' });
+                    window.start_time = window.intervals[0].start_time;
+                    window.end_time = window.intervals[0].end_time;
+                    renderDayRows();
+                };
+            });
+            grid.querySelectorAll('.sched-timeline-track').forEach(track => {
+                let drag = null;
+                const minuteAt = event => {
+                    const rect = track.getBoundingClientRect();
+                    const position = Math.max(0, Math.min(1, (event.clientX - rect.left) / Math.max(1, rect.width)));
+                    return Math.min(1425, Math.round((position * 1440) / 15) * 15);
+                };
+                const syncWindowInputs = window => {
+                    const startInput = grid.querySelector(`.sched-day-start[data-day="${window.day}"]`);
+                    const endInput = grid.querySelector(`.sched-day-end[data-day="${window.day}"]`);
+                    if (startInput) startInput.value = window.intervals[0].start_time;
+                    if (endInput) endInput.value = window.intervals[0].end_time;
+                    window.intervals.slice(1).forEach((interval, index) => {
+                        const extraStart = grid.querySelector(`.sched-extra-start[data-day="${window.day}"][data-interval="${index + 1}"]`);
+                        const extraEnd = grid.querySelector(`.sched-extra-end[data-day="${window.day}"][data-interval="${index + 1}"]`);
+                        if (extraStart) extraStart.value = interval.start_time;
+                        if (extraEnd) extraEnd.value = interval.end_time;
+                    });
+                };
+                const resizeWindow = event => {
+                    const window = dayWindows[drag.windowDay];
+                    const interval = window?.intervals[drag.intervalIndex];
+                    if (!interval || !adjustScheduleWindowEdge(interval, drag.edge, minuteAt(event))) return;
+                    if (drag.intervalIndex === 0) {
+                        window.start_time = interval.start_time;
+                        window.end_time = interval.end_time;
+                    }
+                    syncWindowInputs(window);
+                    renderDayBars();
+                };
+                track.onpointerdown = event => {
+                    event.preventDefault();
+                    const handle = event.target.closest?.('.sched-window-handle');
+                    if (handle && track.contains(handle)) {
+                        drag = {
+                            mode: 'resize',
+                            windowDay: Number(handle.dataset.windowDay),
+                            intervalIndex: Number(handle.dataset.interval || 0),
+                            edge: handle.dataset.edge,
+                            initialMinute: minuteAt(event),
+                            originalStart: dayWindows[Number(handle.dataset.windowDay)]?.intervals[Number(handle.dataset.interval || 0)]?.start_time,
+                            originalEnd: dayWindows[Number(handle.dataset.windowDay)]?.intervals[Number(handle.dataset.interval || 0)]?.end_time,
+                            moved: false,
+                        };
+                        track.setPointerCapture(event.pointerId);
+                        return;
+                    }
+                    drag = { mode: 'draw', startMinute: minuteAt(event), windowDay: Number(track.dataset.day) };
+                    track.setPointerCapture(event.pointerId);
+                };
+                track.onpointermove = event => {
+                    if (drag?.mode !== 'resize') return;
+                    if (minuteAt(event) !== drag.initialMinute) drag.moved = true;
+                    if (drag.moved) resizeWindow(event);
+                };
+                track.onpointerup = event => {
+                    if (!drag) return;
+                    if (drag.mode === 'resize') {
+                        if (minuteAt(event) !== drag.initialMinute) drag.moved = true;
+                        if (drag.moved) resizeWindow(event);
+                        drag = null;
+                        renderDayBars();
+                        return;
+                    }
+                    const dragEnd = minuteAt(event);
+                    const startMinute = Math.min(drag.startMinute, dragEnd);
+                    let endMinute = Math.max(drag.startMinute, dragEnd);
+                    if (startMinute === endMinute) endMinute = Math.min(1440, startMinute + 15);
+                    if (endMinute === 1440 && startMinute === 0) endMinute = 1425;
+                    const window = dayWindows[drag.windowDay];
+                    const primary = window.intervals[0];
+                    primary.start_time = minuteToTime(startMinute);
+                    primary.end_time = minuteToTime(endMinute);
+                    window.start_time = primary.start_time;
+                    window.end_time = primary.end_time;
+                    window.enabled = true;
+                    syncWindowInputs(window);
+                    drag = null;
+                    renderDayBars();
+                };
+                track.onpointercancel = () => {
+                    if (drag?.mode === 'resize') {
+                        const window = dayWindows[drag.windowDay];
+                        const interval = window?.intervals[drag.intervalIndex];
+                        if (interval) {
+                            interval.start_time = drag.originalStart;
+                            interval.end_time = drag.originalEnd;
+                            if (drag.intervalIndex === 0) {
+                                window.start_time = interval.start_time;
+                                window.end_time = interval.end_time;
+                            }
+                            syncWindowInputs(window);
+                        }
+                    }
+                    drag = null;
+                    renderDayBars();
+                };
+            });
+            renderDayBars();
+        }
+
+        overlay.querySelectorAll('.sched-preset-btn').forEach(button => {
+            button.onclick = () => {
+                const mask = Number.parseInt(button.dataset.mask, 10);
+                dayWindows.forEach(window => { window.enabled = mask === -1 || mask === 127 || (mask & (1 << window.day)) !== 0; });
+                renderDayBars();
             };
         });
-
-        // Wire up preset buttons
-        overlay.querySelectorAll('.sched-preset-btn').forEach(btn => {
-            btn.onclick = () => {
-                currentMask = parseInt(btn.dataset.mask);
-                updateDayUI();
-            };
-        });
-
-        // Initial UI state
-        updateDayUI();
+        renderDayRows();
 
         // For layout schedules, populate the client device and then the
         // displays reported by that client. Keep offline clients selectable so
@@ -3043,14 +3338,12 @@ ${targetSection}
         }
 
         overlay.querySelector('#sched-save').onclick = async () => {
-            const day_of_week = parseInt(overlay.querySelector('#sched-day-mask').value);
-            const start_time = overlay.querySelector('#sched-start').value;
-            const end_time = overlay.querySelector('#sched-end').value;
-
-            if (!start_time || !end_time) {
-                alert('Please specify start and end times.');
+            const dayWindowPayload = buildScheduleDayWindowsPayload(dayWindows);
+            if (!dayWindowPayload) {
+                alert('Enable at least one day, use different start and end times, and make sure intervals do not overlap.');
                 return;
             }
+            const { day_of_week, start_time, end_time } = dayWindowPayload;
 
             // In task mode, the task selector is empty/placeholder so we use a placeholder
             // task_id. The backend doesn't have a "task" concept yet; we still create a
@@ -3126,6 +3419,7 @@ ${targetSection}
                 day_of_week,
                 start_time,
                 end_time,
+                day_windows: dayWindowPayload.day_windows,
                 created_at: existing ? existing.created_at : '',
                 action,
                 target_client,

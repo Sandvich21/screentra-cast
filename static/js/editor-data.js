@@ -56,6 +56,11 @@
       this.tables = (data.tables || []).filter((t) => !t.archived_at);
       return this.tables;
     },
+    widgetFromPaletteType(type) {
+      if (type === 'data-table') return { type: 'data-table-display', props: { editable: true } };
+      if (type === 'data-table-display') return { type: 'data-table-display', props: {} };
+      return null;
+    },
     fieldTypeFor(w) {
       const p = w.props || {};
       const type = w.type || w.widget_type;

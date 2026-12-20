@@ -18,7 +18,7 @@ impl RowColumns for tokio_postgres::Row {
 }
 
 use crate::records::UserRecord;
-use crate::schedule::ScheduleEntry;
+use crate::schedule::{ScheduleDayWindow, ScheduleEntry};
 use crate::models::{AddLayoutSetEntry, Backup, DisplayAssignment, DisplayState, Layout, LayoutFolder, LayoutRevision, LayoutSetEntry, LayoutSetSummary, LayoutSetWithItems, NewsFeed, ScheduleRun, AuditEvent, TemplateMeta, UpdateLayoutSetEntry, Widget, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType};
 use crate::records::{ClientAdminUser, ClientDisplayRecord, ClientDisplayRegistration, ClientRegistration};
 use tokio_postgres::types::ToSql;
@@ -34,6 +34,7 @@ const INTERACTIVE_DATA_MIGRATION: &str = include_str!("../migrations/postgres/00
 const ADDON_STORAGE_MIGRATION: &str = include_str!("../migrations/postgres/0003_addon_storage.sql");
 const DISPLAY_SETTINGS_MIGRATION: &str = include_str!("../migrations/postgres/0004_schedule_display_settings.sql");
 const SCHEDULE_END_ACTION_MIGRATION: &str = include_str!("../migrations/postgres/0005_schedule_end_action.sql");
+const SCHEDULE_DAY_WINDOWS_MIGRATION: &str = include_str!("../migrations/postgres/0006_schedule_day_windows.sql");
 const CLIENT_HEARTBEAT_CPU_TEMP_MIGRATION: &str =
     include_str!("../migrations/postgres/0007_client_heartbeat_cpu_temp.sql");
 const CLIENT_DISPLAY_BLACKLIST_MIGRATION: &str =
@@ -1784,22 +1785,25 @@ impl PostgresStore {
         Ok(())
     }
     fn schedule_from_row(row: &tokio_postgres::Row) -> PgResult<ScheduleEntry> {
-        Ok(ScheduleEntry { id: row.try_get(0)?, display: row.try_get(1)?, layout_id: row.try_get::<_, Option<String>>(2)?.unwrap_or_default(), day_of_week: row.try_get(3)?, start_time: row.try_get(4)?, end_time: row.try_get(5)?, created_at: row.try_get(6)?, layout_set_id: row.try_get(7)?, action: row.try_get(8)?, target_client: row.try_get(9)?, power_state: row.try_get(10)?, display_name: row.try_get(12)?, control_method: row.try_get(13)?, display_index: row.try_get::<_, Option<i32>>(14)?, brightness: row.try_get::<_, Option<i32>>(15)?, contrast: row.try_get::<_, Option<i32>>(16)?, end_action: row.try_get(17)? })
+        let stored_windows: serde_json::Value = row.try_get(18)?;
+        let day_windows: Vec<ScheduleDayWindow> = serde_json::from_value(stored_windows).unwrap_or_default();
+        Ok(ScheduleEntry { id: row.try_get(0)?, display: row.try_get(1)?, layout_id: row.try_get::<_, Option<String>>(2)?.unwrap_or_default(), day_of_week: row.try_get(3)?, day_windows, start_time: row.try_get(4)?, end_time: row.try_get(5)?, created_at: row.try_get(6)?, layout_set_id: row.try_get(7)?, action: row.try_get(8)?, target_client: row.try_get(9)?, power_state: row.try_get(10)?, display_name: row.try_get(12)?, control_method: row.try_get(13)?, display_index: row.try_get::<_, Option<i32>>(14)?, brightness: row.try_get::<_, Option<i32>>(15)?, contrast: row.try_get::<_, Option<i32>>(16)?, end_action: row.try_get(17)? })
     }
 
     pub async fn list_schedules(&self) -> Result<Vec<ScheduleEntry>, String> {
-        self.db().await?.query("SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action FROM schedules ORDER BY day_of_week,start_time LIMIT 10000", &[]).await.and_then(|rows| rows.iter().map(Self::schedule_from_row).collect()).map_err(|error| format!("list schedules: {error}"))
+        self.db().await?.query("SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action,day_windows FROM schedules ORDER BY day_of_week,start_time LIMIT 10000", &[]).await.and_then(|rows| rows.iter().map(Self::schedule_from_row).collect()).map_err(|error| format!("list schedules: {error}"))
     }
 
     pub async fn get_schedule(&self, id: &str) -> Result<Option<ScheduleEntry>, String> {
-        self.db().await?.query_opt("SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action FROM schedules WHERE id=$1", &[&id]).await.and_then(|row| row.as_ref().map(Self::schedule_from_row).transpose()).map_err(|error| format!("get schedule: {error}"))
+        self.db().await?.query_opt("SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action,day_windows FROM schedules WHERE id=$1", &[&id]).await.and_then(|row| row.as_ref().map(Self::schedule_from_row).transpose()).map_err(|error| format!("get schedule: {error}"))
     }
 
     pub async fn create_schedule(&self, entry: &ScheduleEntry) -> Result<(), String> {
         let index = entry.display_index.unwrap_or(0);
         let control_method = entry.control_method.as_deref().unwrap_or("auto");
         let layout_id = persisted_layout_id(&entry.layout_id);
-        self.db().await?.execute("INSERT INTO schedules (id,display,layout_id,layout_set_id,day_of_week,start_time,end_time,created_at,action,target_client,power_state,display_name,control_method,display_index,brightness,contrast,end_action) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)", &[&entry.id, &entry.display, &layout_id, &entry.layout_set_id, &entry.day_of_week, &entry.start_time, &entry.end_time, &entry.created_at, &entry.action, &entry.target_client, &entry.power_state, &entry.display_name, &control_method, &index, &entry.brightness, &entry.contrast, &entry.end_action]).await.map(|_| ()).map_err(|error| format!("create schedule: {error}"))?;
+        let day_windows = serde_json::to_value(&entry.day_windows).map_err(|error| format!("encode schedule day windows: {error}"))?;
+        self.db().await?.execute("INSERT INTO schedules (id,display,layout_id,layout_set_id,day_of_week,start_time,end_time,created_at,action,target_client,power_state,display_name,control_method,display_index,brightness,contrast,end_action,day_windows) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)", &[&entry.id, &entry.display, &layout_id, &entry.layout_set_id, &entry.day_of_week, &entry.start_time, &entry.end_time, &entry.created_at, &entry.action, &entry.target_client, &entry.power_state, &entry.display_name, &control_method, &index, &entry.brightness, &entry.contrast, &entry.end_action, &day_windows]).await.map(|_| ()).map_err(|error| format!("create schedule: {error}"))?;
         self.db().await?.execute("DELETE FROM schedule_runtime_state WHERE schedule_id=$1", &[&entry.id]).await.map_err(|error| format!("reset schedule runtime state: {error}"))?;
         Ok(())
     }
@@ -1808,7 +1812,8 @@ impl PostgresStore {
         let index = entry.display_index.unwrap_or(0);
         let control_method = entry.control_method.as_deref().unwrap_or("auto");
         let layout_id = persisted_layout_id(&entry.layout_id);
-        if self.db().await?.execute("UPDATE schedules SET display=$2,layout_id=$3,layout_set_id=$4,day_of_week=$5,start_time=$6,end_time=$7,action=$8,target_client=$9,power_state=$10,display_name=$11,control_method=$12,display_index=$13,brightness=$14,contrast=$15,end_action=$16,updated_at=$17 WHERE id=$1", &[&entry.id, &entry.display, &layout_id, &entry.layout_set_id, &entry.day_of_week, &entry.start_time, &entry.end_time, &entry.action, &entry.target_client, &entry.power_state, &entry.display_name, &control_method, &index, &entry.brightness, &entry.contrast, &entry.end_action, &entry.created_at]).await.map_err(|error| format!("update schedule: {error}"))? == 0 { return Err("Schedule not found".into()); }
+        let day_windows = serde_json::to_value(&entry.day_windows).map_err(|error| format!("encode schedule day windows: {error}"))?;
+        if self.db().await?.execute("UPDATE schedules SET display=$2,layout_id=$3,layout_set_id=$4,day_of_week=$5,start_time=$6,end_time=$7,action=$8,target_client=$9,power_state=$10,display_name=$11,control_method=$12,display_index=$13,brightness=$14,contrast=$15,end_action=$16,day_windows=$17,updated_at=$18 WHERE id=$1", &[&entry.id, &entry.display, &layout_id, &entry.layout_set_id, &entry.day_of_week, &entry.start_time, &entry.end_time, &entry.action, &entry.target_client, &entry.power_state, &entry.display_name, &control_method, &index, &entry.brightness, &entry.contrast, &entry.end_action, &day_windows, &entry.created_at]).await.map_err(|error| format!("update schedule: {error}"))? == 0 { return Err("Schedule not found".into()); }
         self.db().await?.execute("DELETE FROM schedule_runtime_state WHERE schedule_id=$1", &[&entry.id]).await.map_err(|error| format!("reset schedule runtime state: {error}"))?;
         Ok(())
     }
@@ -1842,16 +1847,15 @@ impl PostgresStore {
         if !(0..=6).contains(&day_of_week) {
             return Err("day_of_week must be between 0 and 6".into());
         }
-        let day_bit = 1i32 << day_of_week;
-        let previous_day_bit = 1i32 << ((day_of_week + 6) % 7);
-        self.db().await?
+        let schedules = self.db().await?
             .query(
-                "SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action FROM schedules WHERE (start_time <= end_time AND (day_of_week=-1 OR (day_of_week & $1) <> 0) AND start_time <= $3 AND end_time >= $3) OR (start_time > end_time AND (((day_of_week=-1 OR (day_of_week & $1) <> 0) AND start_time <= $3) OR ((day_of_week=-1 OR (day_of_week & $2) <> 0) AND end_time >= $3))) ORDER BY start_time,id LIMIT 10000",
-                &[&day_bit, &previous_day_bit, &current_time],
+                "SELECT id,display,layout_id,day_of_week,start_time,end_time,created_at,layout_set_id,action,target_client,power_state,updated_at,display_name,control_method,display_index,brightness,contrast,end_action,day_windows FROM schedules ORDER BY start_time,id",
+                &[],
             )
             .await
-            .and_then(|rows| rows.iter().map(Self::schedule_from_row).collect())
-            .map_err(|error| format!("get active schedules: {error}"))
+            .and_then(|rows| rows.iter().map(Self::schedule_from_row).collect::<PgResult<Vec<_>>>())
+            .map_err(|error| format!("get active schedules: {error}"))?;
+        Ok(schedules.into_iter().filter(|schedule| schedule.is_active_at(current_time, day_of_week)).collect())
     }
 
     pub async fn log_schedule_run(&self, schedule_id: &str, action: &str, target: &str, success: bool, message: Option<&str>, occurred_at: &str) -> Result<i64, String> {
@@ -1925,7 +1929,7 @@ impl PostgresStore {
         let id = format!("__postgres_schedule_probe_{}", Uuid::new_v4());
         let layout_id = format!("__postgres_schedule_layout_{}", Uuid::new_v4());
         self.db().await?.execute("INSERT INTO layouts (id,name,created_at,updated_at) VALUES ($1,$2,$3,$4)", &[&layout_id, &"Schedule probe layout", &"2026-01-01T00:00:00Z", &"2026-01-01T00:00:00Z"]).await.map_err(|error| format!("create schedule probe layout: {error}"))?;
-        let entry = ScheduleEntry { id: id.clone(), display: "HDMI-A-1".into(), layout_id: layout_id.clone(), layout_set_id: None, day_of_week: -1, start_time: "08:00".into(), end_time: "17:00".into(), created_at: "2026-01-01T00:00:00Z".into(), action: "switch_layout".into(), target_client: None, power_state: None, display_name: Some("Probe schedule".into()), control_method: None, display_index: None, brightness: None, contrast: None, end_action: "none".into() };
+        let entry = ScheduleEntry { id: id.clone(), display: "HDMI-A-1".into(), layout_id: layout_id.clone(), layout_set_id: None, day_of_week: -1, day_windows: Vec::new(), start_time: "08:00".into(), end_time: "17:00".into(), created_at: "2026-01-01T00:00:00Z".into(), action: "switch_layout".into(), target_client: None, power_state: None, display_name: Some("Probe schedule".into()), control_method: None, display_index: None, brightness: None, contrast: None, end_action: "none".into() };
         self.create_schedule(&entry).await?;
         let stored = self.get_schedule(&id).await?.ok_or("schedule missing")?;
         if stored.display != entry.display || stored.day_of_week != -1 || stored.display_name != Some("Probe schedule".into()) || stored.control_method != Some("auto".into()) || stored.display_index != Some(0) { return Err("schedule round-trip mismatch".into()); }
@@ -3280,6 +3284,7 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0003_addon_storage", ADDON_STORAGE_MIGRATION),
         ("0004_schedule_display_settings", DISPLAY_SETTINGS_MIGRATION),
         ("0005_schedule_end_action", SCHEDULE_END_ACTION_MIGRATION),
+        ("0006_schedule_day_windows", SCHEDULE_DAY_WINDOWS_MIGRATION),
         ("0007_client_heartbeat_cpu_temp", CLIENT_HEARTBEAT_CPU_TEMP_MIGRATION),
         ("0008_client_display_blacklist", CLIENT_DISPLAY_BLACKLIST_MIGRATION),
         ("0009_interactive_data", INTERACTIVE_DATA_MIGRATION),
