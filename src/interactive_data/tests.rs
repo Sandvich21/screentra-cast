@@ -1691,3 +1691,39 @@ fn conversion_notes_distinguish_clean_and_partial_runs() {
     assert!(conversion_note(0).contains("removed"));
     assert!(conversion_note(2).contains("hidden"));
 }
+
+#[test]
+fn insert_mode_row_update_is_preserved_on_clean() {
+    let binding = LayoutBinding {
+        table_id: Some("dir".into()),
+        row_update: Some(RowUpdate {
+            mode: "insert".into(),
+            match_key: "laptop_number".into(),
+            match_widget_id: "laptop-drop".into(),
+            on_occupied: "overwrite".into(),
+            guard_key: "checked_out_name".into(),
+            clear_keys: vec!["checked_out_name".into(), "checked_out_at".into()],
+            log_table_id: Some("log-table".into()),
+            stamp_key: "checked_in_at".into(),
+        }),
+        ..Default::default()
+    };
+    let cleaned = binding.clean().expect("insert-mode settings should save");
+    let update = cleaned.row_update.expect("insert mode keeps the hidden update settings");
+    assert_eq!(update.mode, "insert");
+    assert_eq!(update.match_key, "laptop_number");
+    assert_eq!(update.match_widget_id, "laptop-drop");
+    assert_eq!(update.on_occupied, "overwrite");
+    assert_eq!(update.guard_key, "checked_out_name");
+    assert_eq!(update.clear_keys, vec!["checked_out_name".to_string(), "checked_out_at".to_string()]);
+    assert_eq!(update.log_table_id.as_deref(), Some("log-table"));
+    assert_eq!(update.stamp_key, "checked_in_at");
+
+    let dropped = LayoutBinding {
+        row_update: Some(RowUpdate { mode: String::new(), match_key: "laptop_number".into(), ..Default::default() }),
+        ..Default::default()
+    }
+    .clean()
+    .unwrap();
+    assert!(dropped.row_update.is_none(), "an empty mode still means no row update");
+}

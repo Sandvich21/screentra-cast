@@ -40,7 +40,7 @@ const dataSrc = fs.readFileSync(path.join(root, 'static/js/editor-data.js'), 'ut
 const playerSrc = fs.readFileSync(path.join(root, 'static/js/player.js'), 'utf8');
 const previewSrc = fs.readFileSync(path.join(root, 'static/js/preview.js'), 'utf8');
 assert.match(editorSrc, /Hide rows that already have a value/);
-assert.match(editorSrc, /Field to check/);
+assert.match(editorSrc, /Hide choices whose field is filled/);
 assert.match(dataSrc, /Update the matching row/);
 assert.match(dataSrc, /already checked out/);
 assert.match(playerSrc, /ripleyRefreshDropdowns/);
