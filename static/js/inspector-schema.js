@@ -1,6 +1,7 @@
 /* Schema-driven layout inspector.
  * Simple controls are described here. Playlists, directory mapping, check-in
- * mapping, and "Saves to field" stay custom blocks in the editor. Keys the
+ * mapping, data-table display, and "Saves to field" stay custom blocks in the
+ * editor. Database and data-source keys belong in the Data section. Keys the
  * kiosk reads must appear in `reads` and either `controls` or `allow`. */
 (function () {
   'use strict';
@@ -112,6 +113,15 @@
     text_outline_enabled: 'text', text_outline_width: 'text', text_outline_color: 'text', font_size: 'text', fontSize: 'text', font_family: 'text', color: 'text', fit: 'text',
     masked: 'behavior', scan_mode: 'behavior', allowNegative: 'behavior', allowDecimal: 'behavior', priority: 'behavior', visibility: 'behavior',
     web_type: 'content', slide_duration: 'behavior', aspect_ratio: 'appearance',
+
+    fill_from: 'data', include_email: 'data', source_kind: 'data', sources: 'data',
+    open_table_id: 'data', open_name_key: 'data', close_open: 'data', department: 'data', org_unit: 'data', min_chars: 'data',
+    lookup_table_id: 'data', search_keys: 'data', label_key: 'data', display_keys: 'data', fill_map: 'data', attribute_fields: 'data',
+    options_from: 'data', options_table_id: 'data', options_value_key: 'data', options_label_key: 'data',
+    options_sort: 'data', options_dedupe: 'data', options_hide_filled: 'data', options_filled_key: 'data',
+    scan_widget_id: 'data', device_key: 'data', name_key: 'data', directory_table_id: 'data', device_name_key: 'data', show_keys: 'data',
+    display_table_id: 'data', display_columns: 'data', display_filter_key: 'data', display_filter_op: 'data', display_filter_value: 'data',
+    data_field_id: 'data', dest_fields: 'data',
 
     radius: 'border', radius_tl: 'border', radius_tr: 'border', radius_br: 'border', radius_bl: 'border', opacity: 'border', line_thickness: 'border',
     rotation: 'position', x: 'position', y: 'position', w: 'position', h: 'position', z: 'position',

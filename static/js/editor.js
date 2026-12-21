@@ -4257,9 +4257,12 @@ const Editor = {
         <div class="prop-group"><label><input type="checkbox" data-prop="scan_mode" ${p.scan_mode ? 'checked' : ''}> Scan mode</label><small class="tpl-field-help" style="display:block;color:#888;">A barcode or asset-tag scanner types here. The on-screen keyboard stays hidden, the box keeps focus, and Enter looks the device up instead of submitting the form.</small></div>
       `;
     } else if (w.type === 'checkin-lookup') {
-      defaultsHtml = this._checkinLookupHtml(w);
+      // Table and column mapping lives on the Data tab; the Widget Data section
+      // only shows a summary so these controls are not duplicated in Content.
+      defaultsHtml = '';
     } else if (w.type === 'data-table-display') {
-      defaultsHtml = this._dataTableDisplayHtml(w);
+      // Table, columns, and filter are database settings and belong in Data.
+      defaultsHtml = '';
     } else if (w.type === 'keyboard') {
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Keyboard')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
@@ -4314,14 +4317,14 @@ const Editor = {
     const addonHtml = schema && String(w.type || '').startsWith('addon:') ? schema.addonFields(this, w) : '';
     const sections = schema ? schema.shell({
       content: defaultsHtml + (extras.content || '') + addonHtml,
-      data: '<div id="ix-data-slot"></div>' + (extras.data || ''),
+      data: '<div id="ix-data-slot"></div>' + (w.type === 'data-table-display' ? this._dataTableDisplayHtml(w) : '') + (extras.data || ''),
       behavior: extras.behavior || '',
       appearance: appearanceHtml + (extras.appearance || ''),
       text: extras.text || '',
       border: extras.border || '',
       position: positionHtml,
       advanced: presetHtml + `<div class="prop-group"><label>Widget id</label><input class="text-input" value="${this.esc(w.id || '')}" readonly style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>`,
-    }) : `${defaultsHtml}${appearanceHtml}<div id="ix-data-slot"></div>${positionHtml}`;
+    }) : `${defaultsHtml}${appearanceHtml}<div id="ix-data-slot"></div>${w.type === 'data-table-display' ? this._dataTableDisplayHtml(w) : ''}${positionHtml}`;
     E.props.insertAdjacentHTML('beforeend', `
       <div class="tpl-widget-actions" style="display:flex;gap:.5rem;margin:0 0 .75rem 0;">
         <button type="button" id="btn-duplicate-widget" class="btn btn-secondary" style="flex:1;">\u2398 Duplicate</button>
