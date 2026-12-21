@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.7] — 2026-12-21 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-21-0.1.22-rc.7.md`](docs/release-notes/2026-12-21-0.1.22-rc.7.md). Not the latest stable release; `v0.1.20` is.
+
+### Fixed
+
+- **Data Table column conversion (PR #22).** When every existing value converts to the new type, the old column is removed instead of being kept as a hidden duplicate, the original storage key is kept, and table-backed widgets such as dropdowns stay bound. A partial conversion still keeps unconvertible values in the hidden original field, and layouts and table settings are rebound to the new field.
+
 ## [v0.1.22-rc.6] — 2026-12-21 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-21-0.1.22-rc.6.md`](docs/release-notes/2026-12-21-0.1.22-rc.6.md). Not the latest stable release; `v0.1.20` is.
