@@ -2706,6 +2706,14 @@ pub(crate) struct ConvertPayload {
     config: Option<Value>,
 }
 
+fn conversion_note(failed: i64) -> &'static str {
+    if failed == 0 {
+        "Every existing value converts. The old field is removed, converted values replace the original column, and the storage key stays the same so layouts and table settings keep working."
+    } else {
+        "Some values do not convert. A new field is added with the new type and converted values are copied into it. The old field is hidden so values that do not convert are kept. Layouts, dropdowns, and the table key column follow the new field."
+    }
+}
+
 async fn conversion(repo: &ClientRepository, id: &str, fid: &str, p: &ConvertPayload) -> Result<(TableRow, Vec<FieldSpec>, FieldSpec, FieldSpec, Vec<(String, Value, Map<String, Value>)>, Value), OpError> {
     let table = table_or_404(repo, id).await?;
     let fields = load_fields(repo, id).await?;
@@ -2714,13 +2722,13 @@ async fn conversion(repo: &ClientRepository, id: &str, fid: &str, p: &ConvertPay
         return Err(OpError::Invalid("The field already has this type".into()));
     }
     let taken: Vec<String> = fields.iter().map(|f| f.key.clone()).collect();
-    let target = FieldSpec {
+    let mut target = FieldSpec {
         id: Uuid::new_v4().to_string(),
         key: unique_key(&format!("{}_{}", source.key, p.field_type), &taken),
         label: source.label.clone(),
         field_type: p.field_type.clone(),
-        required: false,
-        unique: false,
+        required: source.required,
+        unique: source.unique,
         default: None,
         config: clean_field_config(&p.field_type, p.config.as_ref().unwrap_or(&source.config)).map_err(OpError::Invalid)?,
         pii: source.pii,
@@ -2728,6 +2736,13 @@ async fn conversion(repo: &ClientRepository, id: &str, fid: &str, p: &ConvertPay
         added_in_version: table.schema_version + 1,
         hidden_in_version: None,
     };
+    if let Some(default) = source.default.as_ref() {
+        if let Ok(converted) = convert_value(default, &target) {
+            if !converted.is_null() {
+                target.default = Some(converted);
+            }
+        }
+    }
     let values = field_values(repo, id, &source.key).await?;
     let (mut ok, mut failed, mut empty) = (0, 0, 0);
     let mut samples = Vec::new();
@@ -2744,8 +2759,12 @@ async fn conversion(repo: &ClientRepository, id: &str, fid: &str, p: &ConvertPay
             }
         }
     }
+    // A clean conversion can reuse the original key once the old field is gone.
+    if failed == 0 {
+        target.key = source.key.clone();
+    }
     let preview = json!({"from_type": source.field_type, "to_type": target.field_type, "total": values.len(), "converted": ok, "failed": failed, "empty": empty, "samples": samples,
-        "note": "Converting adds a new field with the new type, copies converted values into it and hides the old field. Values that do not convert stay in the hidden old field, so nothing is lost."});
+        "key": target.key, "note": conversion_note(failed)});
     Ok((table, fields, source, target, values, preview))
 }
 
@@ -2755,46 +2774,356 @@ pub(crate) async fn convert_preview_handler(State(repo): State<ClientRepository>
 }
 
 pub(crate) async fn convert_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path((id, fid)): Path<(String, String)>, Json(p): Json<ConvertPayload>) -> Result<Json<Value>, OpError> {
-    let (table, old, source, target, values, preview) = conversion(&repo, &id, &fid, &p).await?;
+    Ok(Json(convert_field(&repo, Some(&principal.username), &id, &fid, &p).await?))
+}
+
+/// Convert a field's type. A clean conversion (no failed values) removes the old
+/// field and keeps the original storage key. Partial failures keep the old field
+/// hidden so unconvertible values are not lost.
+pub(crate) async fn convert_field(repo: &ClientRepository, actor: Option<&str>, id: &str, fid: &str, p: &ConvertPayload) -> Result<Value, OpError> {
+    let (table, old, source, target, values, preview) = conversion(repo, id, fid, p).await?;
+    let failed = preview["failed"].as_i64().unwrap_or(0);
+    let clean = failed == 0;
+    if target.unique {
+        let mut hashes: Vec<String> = Vec::new();
+        for (_, v, _) in &values {
+            if let Ok(c) = convert_value(v, &target) {
+                if !c.is_null() {
+                    hashes.push(unique_hash(&c));
+                }
+            }
+        }
+        hashes.sort();
+        let before = hashes.len();
+        hashes.dedup();
+        if hashes.len() != before {
+            return Err(OpError::Conflict("Converted values would repeat in this unique field".into()));
+        }
+    }
     let mut new_fields = old.clone();
-    for f in new_fields.iter_mut() {
-        if f.id == source.id {
-            f.hidden_in_version = Some(table.schema_version + 1);
+    if clean {
+        new_fields.retain(|f| f.id != source.id);
+    } else {
+        for f in new_fields.iter_mut() {
+            if f.id == source.id {
+                f.hidden_in_version = Some(table.schema_version + 1);
+            }
         }
     }
     new_fields.push(target.clone());
     let mut extra = Vec::new();
     for (record_id, v, mut map) in values {
-        if let Ok(c) = convert_value(&v, &target) {
-            if !c.is_null() {
-                map.insert(target.key.clone(), c);
+        match convert_value(&v, &target) {
+            Ok(c) => {
+                if c.is_null() {
+                    if clean {
+                        map.remove(&source.key);
+                    }
+                } else {
+                    map.insert(target.key.clone(), c);
+                    if clean && target.key != source.key {
+                        map.remove(&source.key);
+                    }
+                }
                 extra.push(st("UPDATE data_records SET values_json = ?1 WHERE id = ?2", vec![DVal::t(Value::Object(map).to_string()), DVal::t(record_id)]));
+            }
+            Err(_) => {}
+        }
+    }
+    extra.push(st("DELETE FROM data_unique_keys WHERE table_id = ?1 AND field_id = ?2", vec![DVal::t(id), DVal::t(&source.id)]));
+    if target.unique {
+        let live = q(repo, "SELECT id, values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL", &[DVal::t(id)]).await?;
+        for row in live {
+            let Some(map) = row[1].text().and_then(|s| serde_json::from_str::<Map<String, Value>>(&s).ok()) else { continue };
+            let Some(raw) = map.get(&source.key) else { continue };
+            if let Ok(c) = convert_value(raw, &target) {
+                if !c.is_null() {
+                    extra.push(st(
+                        "INSERT INTO data_unique_keys (table_id, field_id, value_hash, record_id) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (table_id, field_id, value_hash) DO NOTHING",
+                        vec![DVal::t(id), DVal::t(&target.id), DVal::t(unique_hash(&c)), DVal::t(row[0].s())],
+                    ));
+                }
             }
         }
     }
-    // Widgets bound to the old field follow the conversion.
-    extra.push(st("UPDATE layout_field_bindings SET field_id = ?1 WHERE table_id = ?2 AND field_id = ?3", vec![DVal::t(&target.id), DVal::t(&id), DVal::t(&source.id)]));
-    let version = commit_schema(&repo, &table, &old, new_fields, "field.convert", Some(&principal.username), extra).await?;
-    rebind_layout_widgets(&repo, &id, &source.id, &target.id).await?;
-    Ok(Json(json!({"field": target, "hidden_field_id": source.id, "schema_version": version, "preview": preview})))
+    if table.key_field_id.as_deref() == Some(source.id.as_str()) {
+        extra.push(st("UPDATE data_tables SET key_field_id = ?1 WHERE id = ?2", vec![DVal::t(&target.id), DVal::t(id)]));
+    }
+    extra.push(st("UPDATE layout_field_bindings SET field_id = ?1 WHERE table_id = ?2 AND field_id = ?3", vec![DVal::t(&target.id), DVal::t(id), DVal::t(&source.id)]));
+    let version = commit_schema(repo, &table, &old, new_fields, "field.convert", actor, extra).await?;
+    rebind_converted_field(repo, id, &source.id, &target.id, &source.key, &target.key).await?;
+    Ok(json!({
+        "field": target,
+        "hidden_field_id": if clean { Value::Null } else { json!(source.id) },
+        "removed_field_id": if clean { json!(source.id) } else { Value::Null },
+        "schema_version": version,
+        "preview": preview
+    }))
 }
 
-/// Point widgets in layout drafts that used `from` at `to` (draft only; live
-/// revisions keep their pin until the next publish).
-async fn rebind_layout_widgets(repo: &ClientRepository, table_id: &str, from: &str, to: &str) -> Result<(), String> {
-    let rows = q(repo, "SELECT DISTINCT layout_id FROM layout_field_bindings WHERE table_id = ?1 AND field_id = ?2", &[DVal::t(table_id), DVal::t(to)]).await?;
-    for r in rows {
-        let Some(mut layout) = repo.get_layout(&r[0].s()).await? else { continue };
-        let mut changed = false;
-        for w in layout.widgets.iter_mut() {
-            if w.props.get("data_field_id").and_then(Value::as_str) == Some(from) {
-                w.props["data_field_id"] = json!(to);
-                changed = true;
+fn prop_table_matches(props: &Value, key: &str, table_id: &str) -> bool {
+    props.get(key).and_then(Value::as_str).map(str::trim) == Some(table_id)
+}
+
+fn rebind_string(value: &mut Value, from: &str, to: &str) -> bool {
+    if value.as_str() == Some(from) {
+        *value = json!(to);
+        true
+    } else {
+        false
+    }
+}
+
+fn rebind_string_list(value: &mut Value, from: &str, to: &str) -> bool {
+    let Some(items) = value.as_array_mut() else { return false };
+    let mut changed = false;
+    for item in items {
+        changed |= rebind_string(item, from, to);
+    }
+    changed
+}
+
+fn rebind_object_values(value: &mut Value, from: &str, to: &str) -> bool {
+    let Some(map) = value.as_object_mut() else { return false };
+    let mut changed = false;
+    for item in map.values_mut() {
+        changed |= rebind_string(item, from, to);
+    }
+    changed
+}
+
+/// Rewrite one widget's field-id and table-column references after a conversion.
+fn rebind_widget_props(props: &mut Value, table_id: &str, from_id: &str, to_id: &str, from_key: &str, to_key: &str) -> bool {
+    let Some(map) = props.as_object_mut() else { return false };
+    let mut changed = false;
+    if let Some(v) = map.get_mut("data_field_id") {
+        changed |= rebind_string(v, from_id, to_id);
+    }
+    if let Some(dest) = map.get_mut("dest_fields") {
+        changed |= rebind_object_values(dest, from_id, to_id);
+    }
+    if let Some(attrs) = map.get_mut("attribute_fields") {
+        changed |= rebind_object_values(attrs, from_id, to_id);
+    }
+    let snapshot = Value::Object(map.clone());
+    if from_key != to_key {
+        if prop_table_matches(&snapshot, "options_table_id", table_id) {
+            for key in ["options_value_key", "options_label_key", "options_filled_key"] {
+                if let Some(v) = map.get_mut(key) {
+                    changed |= rebind_string(v, from_key, to_key);
+                }
             }
+        }
+        if prop_table_matches(&snapshot, "lookup_table_id", table_id) {
+            if let Some(v) = map.get_mut("label_key") {
+                changed |= rebind_string(v, from_key, to_key);
+            }
+            for key in ["search_keys", "display_keys"] {
+                if let Some(v) = map.get_mut(key) {
+                    changed |= rebind_string_list(v, from_key, to_key);
+                }
+            }
+            if let Some(v) = map.get_mut("fill_map") {
+                changed |= rebind_object_values(v, from_key, to_key);
+            }
+        }
+        if prop_table_matches(&snapshot, "open_table_id", table_id) {
+            for key in ["open_name_key", "device_key", "name_key"] {
+                if let Some(v) = map.get_mut(key) {
+                    changed |= rebind_string(v, from_key, to_key);
+                }
+            }
+        }
+        if prop_table_matches(&snapshot, "directory_table_id", table_id) {
+            if let Some(v) = map.get_mut("device_name_key") {
+                changed |= rebind_string(v, from_key, to_key);
+            }
+            if let Some(v) = map.get_mut("show_keys") {
+                changed |= rebind_string_list(v, from_key, to_key);
+            }
+        }
+        if prop_table_matches(&snapshot, "display_table_id", table_id) {
+            if let Some(v) = map.get_mut("display_filter_key") {
+                changed |= rebind_string(v, from_key, to_key);
+            }
+            if let Some(v) = map.get_mut("display_columns") {
+                changed |= rebind_string_list(v, from_key, to_key);
+            }
+        }
+    }
+    changed
+}
+
+fn rebind_row_update(update: &mut RowUpdate, from_key: &str, to_key: &str) -> bool {
+    if from_key == to_key {
+        return false;
+    }
+    let mut changed = false;
+    if update.match_key == from_key {
+        update.match_key = to_key.to_string();
+        changed = true;
+    }
+    if update.guard_key == from_key {
+        update.guard_key = to_key.to_string();
+        changed = true;
+    }
+    if update.stamp_key == from_key {
+        update.stamp_key = to_key.to_string();
+        changed = true;
+    }
+    for key in update.clear_keys.iter_mut() {
+        if key == from_key {
+            *key = to_key.to_string();
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn rebind_capture(capture: &mut Value, table_id: &str, from_id: &str, to_id: &str, from_key: &str, to_key: &str) -> bool {
+    let mut changed = false;
+    let matches_table = capture.get("table_id").and_then(Value::as_str) == Some(table_id);
+    if matches_table {
+        if let Some(fields) = capture.get_mut("fields").and_then(Value::as_array_mut) {
+            for field in fields {
+                if field.get("id").and_then(Value::as_str) == Some(from_id) {
+                    field["id"] = json!(to_id);
+                    changed = true;
+                }
+                if from_key != to_key && field.get("key").and_then(Value::as_str) == Some(from_key) {
+                    field["key"] = json!(to_key);
+                    changed = true;
+                }
+                if let Some(config) = field.get_mut("config") {
+                    changed |= rebind_field_config(config, table_id, from_key, to_key);
+                }
+            }
+        }
+        if from_key != to_key {
+            if let Some(keys) = capture.get_mut("widget_keys").and_then(Value::as_object_mut) {
+                for value in keys.values_mut() {
+                    changed |= rebind_string(value, from_key, to_key);
+                }
+            }
+            if let Some(update) = capture.get_mut("row_update") {
+                for key in ["match_key", "guard_key", "stamp_key"] {
+                    if let Some(v) = update.get_mut(key) {
+                        changed |= rebind_string(v, from_key, to_key);
+                    }
+                }
+                if let Some(v) = update.get_mut("clear_keys") {
+                    changed |= rebind_string_list(v, from_key, to_key);
+                }
+            }
+        }
+    }
+    if let Some(destinations) = capture.get_mut("destinations").and_then(Value::as_array_mut) {
+        for dest in destinations {
+            changed |= rebind_capture(dest, table_id, from_id, to_id, from_key, to_key);
+        }
+    }
+    changed
+}
+
+fn rebind_field_config(config: &mut Value, table_id: &str, from_key: &str, to_key: &str) -> bool {
+    if from_key == to_key {
+        return false;
+    }
+    let snapshot = config.clone();
+    let Some(map) = config.as_object_mut() else { return false };
+    let mut changed = false;
+    if prop_table_matches(&snapshot, "open_table_id", table_id) {
+        if let Some(v) = map.get_mut("open_name_key") {
+            changed |= rebind_string(v, from_key, to_key);
+        }
+    }
+    if prop_table_matches(&snapshot, "lookup_table_id", table_id) {
+        if let Some(v) = map.get_mut("label_key") {
+            changed |= rebind_string(v, from_key, to_key);
+        }
+        for key in ["search_keys", "display_keys"] {
+            if let Some(v) = map.get_mut(key) {
+                changed |= rebind_string_list(v, from_key, to_key);
+            }
+        }
+        if let Some(v) = map.get_mut("fill_map") {
+            changed |= rebind_object_values(v, from_key, to_key);
+        }
+    }
+    changed
+}
+
+fn rebind_snapshot(snapshot: &mut Value, table_id: &str, from_id: &str, to_id: &str, from_key: &str, to_key: &str) -> bool {
+    let mut changed = false;
+    if let Some(widgets) = snapshot.get_mut("widgets").and_then(Value::as_array_mut) {
+        for widget in widgets {
+            if let Some(props) = widget.get_mut("props") {
+                changed |= rebind_widget_props(props, table_id, from_id, to_id, from_key, to_key);
+            }
+        }
+    }
+    if let Some(capture) = snapshot.get_mut("data_capture") {
+        changed |= rebind_capture(capture, table_id, from_id, to_id, from_key, to_key);
+    }
+    changed
+}
+
+/// Point every layout, published snapshot, binding and field config that used the
+/// converted field at the replacement id/key. Dropdowns and lookup widgets can
+/// name a table without a `layout_field_bindings` row, so every layout is scanned.
+async fn rebind_converted_field(repo: &ClientRepository, table_id: &str, from_id: &str, to_id: &str, from_key: &str, to_key: &str) -> Result<(), String> {
+    let layout_ids = q(repo, "SELECT id FROM layouts", &[]).await?;
+    let mut known: Vec<String> = Vec::new();
+    for row in layout_ids {
+        let layout_id = row[0].s();
+        known.push(layout_id.clone());
+        let Some(mut layout) = repo.get_layout(&layout_id).await? else { continue };
+        let mut changed = false;
+        for widget in layout.widgets.iter_mut() {
+            changed |= rebind_widget_props(&mut widget.props, table_id, from_id, to_id, from_key, to_key);
+        }
+        if let Some(capture) = layout.data_capture.as_mut() {
+            changed |= rebind_capture(capture, table_id, from_id, to_id, from_key, to_key);
         }
         if changed {
             layout.updated_at = now();
             repo.save_layout(&layout).await?;
+            sync_layout_bindings(repo, &layout).await?;
+        }
+        if let Some(mut binding) = get_binding(repo, &layout.id).await? {
+            if binding.table_id.as_deref() == Some(table_id) {
+                if let Some(update) = binding.row_update.as_mut() {
+                    if rebind_row_update(update, from_key, to_key) {
+                        set_binding(repo, &layout.id, &binding).await?;
+                    }
+                }
+            }
+        }
+        if let Some((revision, mut snapshot)) = revision_snapshot(repo, &layout.id, None).await? {
+            if rebind_snapshot(&mut snapshot, table_id, from_id, to_id, from_key, to_key) {
+                x(repo, "UPDATE layout_revisions SET snapshot = ?1 WHERE layout_id = ?2 AND revision = ?3", &[DVal::t(snapshot.to_string()), DVal::t(&layout.id), DVal::i(revision)]).await?;
+            }
+        }
+    }
+    // Layouts that exist only as published revisions (no current row) still need
+    // their live kiosk snapshot rebound.
+    let published = q(repo, "SELECT DISTINCT layout_id FROM layout_revisions", &[]).await?;
+    for row in published {
+        let layout_id = row[0].s();
+        if known.iter().any(|id| id == &layout_id) {
+            continue;
+        }
+        if let Some((revision, mut snapshot)) = revision_snapshot(repo, &layout_id, None).await? {
+            if rebind_snapshot(&mut snapshot, table_id, from_id, to_id, from_key, to_key) {
+                x(repo, "UPDATE layout_revisions SET snapshot = ?1 WHERE layout_id = ?2 AND revision = ?3", &[DVal::t(snapshot.to_string()), DVal::t(&layout_id), DVal::i(revision)]).await?;
+            }
+        }
+    }
+    let fields = q(repo, "SELECT id, table_id, config_json FROM data_fields", &[]).await?;
+    for row in fields {
+        let Some(mut config) = row[2].text().and_then(|s| serde_json::from_str::<Value>(&s).ok()) else { continue };
+        if rebind_field_config(&mut config, table_id, from_key, to_key) {
+            x(repo, "UPDATE data_fields SET config_json = ?1 WHERE id = ?2", &[DVal::t(config.to_string()), DVal::t(row[0].s())]).await?;
         }
     }
     Ok(())

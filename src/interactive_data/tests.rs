@@ -1523,3 +1523,171 @@ async fn update_matching_row_refuses_overwrites_clears_and_does_not_race() {
     let name = value_of(&repo, &table.id, "4", "checked_out_name").await;
     assert!(name == "Left" || name == "Right", "{name}");
 }
+
+async fn laptop_number_table(repo: &ClientRepository, field_type: &str) -> (TableRow, FieldSpec) {
+    let (table, fields) = create_table(repo, NewTable {
+        name: "LaptopNumber Directory",
+        description: None,
+        fields: vec![
+            FieldInput { label: Some("Laptop Number".into()), field_type: Some(field_type.into()), key: Some("laptop_number".into()), ..Default::default() },
+            text_field("Checked-OUT Name", "checked_out_name"),
+        ],
+        source: "test",
+        template_id: None,
+        pii_level: None,
+        slug: None,
+        id: None,
+        kind: "directory",
+        key_field: Some("laptop_number"),
+    }, Some("ada")).await.unwrap();
+    (table, fields.into_iter().find(|f| f.key == "laptop_number").unwrap())
+}
+
+async fn dropdown_layout_without_bindings(repo: &ClientRepository, table_id: &str, value_key: &str) -> String {
+    let layout_id = uuid::Uuid::new_v4().to_string();
+    let layout: crate::models::Layout = serde_json::from_value(json!({
+        "id": layout_id, "name": "Laptop picker", "interactive": true, "canvas_orientation": "landscape",
+        "widgets": [{
+            "id": "laptops", "widget_type": "dropdown", "x": 8.0, "y": 10.0, "w": 30.0, "h": 10.0, "z": 1,
+            "props": {
+                "label": "Laptop",
+                "options_from": "table",
+                "options_table_id": table_id,
+                "options_value_key": value_key,
+                "options_label_key": value_key,
+                "options_filled_key": "checked_out_name"
+            }
+        }]
+    })).unwrap();
+    repo.save_layout(&layout).await.unwrap();
+    layout_id
+}
+
+async fn record_maps(repo: &ClientRepository, table_id: &str) -> Vec<Map<String, Value>> {
+    let (rows, _) = list_records(repo, table_id, &RecordQuery::default(), &[], 50).await.unwrap();
+    rows.into_iter().map(|r| r["values"].as_object().cloned().unwrap_or_default()).collect()
+}
+
+#[tokio::test]
+async fn clean_number_to_integer_conversion_removes_old_column_and_keeps_dropdown_options() {
+    let repo = temp_repo().await;
+    let (table, source) = laptop_number_table(&repo, "number").await;
+    for number in [json!(15.0), json!(3.0), json!(10.0)] {
+        let mut values = Map::new();
+        values.insert("laptop_number".into(), number);
+        directory::save_directory_record(&repo, &table.id, None, values, false, Some("ada")).await.unwrap();
+    }
+    let layout_id = dropdown_layout_without_bindings(&repo, &table.id, "laptop_number").await;
+    let bound = q(&repo, "SELECT COUNT(*) FROM layout_field_bindings WHERE layout_id = ?1", &[DVal::t(&layout_id)]).await.unwrap();
+    assert_eq!(bound[0][0].int().unwrap_or(0), 0, "dropdown options do not create layout_field_bindings rows");
+
+    let preview = conversion(&repo, &table.id, &source.id, &ConvertPayload { field_type: "integer".into(), config: None }).await.unwrap().5;
+    assert_eq!(preview["failed"], json!(0));
+    assert!(preview["note"].as_str().unwrap().contains("old field is removed"));
+
+    let result = convert_field(&repo, Some("ada"), &table.id, &source.id, &ConvertPayload { field_type: "integer".into(), config: None }).await.unwrap();
+    assert_eq!(result["preview"]["failed"], json!(0));
+    assert_eq!(result["removed_field_id"], json!(source.id));
+    assert!(result["hidden_field_id"].is_null());
+
+    let fields = load_fields(&repo, &table.id).await.unwrap();
+    assert!(fields.iter().all(|f| f.id != source.id), "clean conversion removes the old column");
+    assert!(!fields.iter().any(|f| f.key == "laptop_number_integer"), "clean conversion keeps the original storage key");
+    let converted = fields.iter().find(|f| f.key == "laptop_number").unwrap();
+    assert_eq!(converted.field_type, "integer");
+    assert_eq!(converted.id, result["field"]["id"].as_str().unwrap());
+    let table = load_table(&repo, &table.id).await.unwrap().unwrap();
+    assert_eq!(table.key_field_id.as_deref(), Some(converted.id.as_str()));
+
+    for values in record_maps(&repo, &table.id).await {
+        assert!(values.get("laptop_number_integer").is_none(), "stale suffixed keys must not remain: {values:?}");
+        let n = values.get("laptop_number").and_then(Value::as_i64).expect("converted whole number");
+        assert!([3, 10, 15].contains(&n), "{n}");
+    }
+
+    let layout = repo.get_layout(&layout_id).await.unwrap().unwrap();
+    let props = &layout.widgets[0].props;
+    assert_eq!(props["options_value_key"], json!("laptop_number"));
+    assert_eq!(props["options_label_key"], json!("laptop_number"));
+    let spec = directory::dropdown_options_from_widget(&json!({"props": props})).unwrap();
+    let options = directory::dropdown_options(&repo, &spec).await.unwrap();
+    let values: Vec<&str> = options.iter().filter_map(|o| o["value"].as_str()).collect();
+    assert_eq!(values, vec!["3", "10", "15"]);
+}
+
+#[tokio::test]
+async fn partial_conversion_hides_old_column_and_rebinds_dropdown_and_key() {
+    let repo = temp_repo().await;
+    let (table, source) = laptop_number_table(&repo, "text").await;
+    directory::save_directory_record(&repo, &table.id, None, row_values("15", ""), false, Some("ada")).await.unwrap();
+    directory::save_directory_record(&repo, &table.id, None, row_values("n/a", ""), false, Some("ada")).await.unwrap();
+    let layout_id = dropdown_layout_without_bindings(&repo, &table.id, "laptop_number").await;
+    let mut layout = repo.get_layout(&layout_id).await.unwrap().unwrap();
+    layout.widgets[0].props["data_field_id"] = json!(source.id);
+    repo.save_layout(&layout).await.unwrap();
+
+    let preview = conversion(&repo, &table.id, &source.id, &ConvertPayload { field_type: "integer".into(), config: None }).await.unwrap().5;
+    assert_eq!(preview["failed"], json!(1));
+    assert!(preview["note"].as_str().unwrap().contains("hidden"));
+
+    let result = convert_field(&repo, Some("ada"), &table.id, &source.id, &ConvertPayload { field_type: "integer".into(), config: None }).await.unwrap();
+    assert_eq!(result["hidden_field_id"], json!(source.id));
+    assert!(result["removed_field_id"].is_null());
+    let new_id = result["field"]["id"].as_str().unwrap().to_string();
+    let new_key = result["field"]["key"].as_str().unwrap().to_string();
+    assert_eq!(new_key, "laptop_number_integer");
+
+    let fields = load_fields(&repo, &table.id).await.unwrap();
+    let old = fields.iter().find(|f| f.id == source.id).unwrap();
+    assert!(old.hidden_in_version.is_some(), "partial conversion keeps the old column hidden");
+    let converted = fields.iter().find(|f| f.id == new_id).unwrap();
+    assert_eq!(converted.key, new_key);
+    assert!(converted.visible());
+    let table = load_table(&repo, &table.id).await.unwrap().unwrap();
+    assert_eq!(table.key_field_id.as_deref(), Some(new_id.as_str()));
+
+    let maps = record_maps(&repo, &table.id).await;
+    assert!(maps.iter().any(|v| v.get("laptop_number") == Some(&json!("n/a"))), "unconvertible values stay on the hidden field");
+    assert!(maps.iter().any(|v| v.get(&new_key) == Some(&json!(15))), "converted values land on the new key");
+
+    let layout = repo.get_layout(&layout_id).await.unwrap().unwrap();
+    let props = &layout.widgets[0].props;
+    assert_eq!(props["data_field_id"], json!(new_id));
+    assert_eq!(props["options_value_key"], json!(new_key));
+    assert_eq!(props["options_label_key"], json!(new_key));
+    let spec = directory::dropdown_options_from_widget(&json!({"props": props})).unwrap();
+    let options = directory::dropdown_options(&repo, &spec).await.unwrap();
+    let values: Vec<&str> = options.iter().filter_map(|o| o["value"].as_str()).collect();
+    assert_eq!(values, vec!["15"]);
+}
+
+#[tokio::test]
+async fn conversion_rebinds_data_field_id_and_published_dropdown_keys() {
+    let repo = temp_repo().await;
+    let (table, source) = laptop_number_table(&repo, "number").await;
+    let mut values = Map::new();
+    values.insert("laptop_number".into(), json!(7.0));
+    directory::save_directory_record(&repo, &table.id, None, values, false, Some("ada")).await.unwrap();
+    let layout_id = dropdown_layout_without_bindings(&repo, &table.id, "laptop_number").await;
+    let mut layout = repo.get_layout(&layout_id).await.unwrap().unwrap();
+    layout.widgets[0].props["data_field_id"] = json!(source.id);
+    layout.widgets[0].props["dest_fields"] = json!({"data": source.id});
+    repo.save_layout(&layout).await.unwrap();
+    repo.publish_layout_revision(&layout, Some("tester")).await.unwrap();
+
+    convert_field(&repo, Some("ada"), &table.id, &source.id, &ConvertPayload { field_type: "integer".into(), config: None }).await.unwrap();
+    let fields = load_fields(&repo, &table.id).await.unwrap();
+    let converted = fields.iter().find(|f| f.key == "laptop_number").unwrap();
+    let layout = repo.get_layout(&layout_id).await.unwrap().unwrap();
+    assert_eq!(layout.widgets[0].props["data_field_id"], json!(converted.id));
+    assert_eq!(layout.widgets[0].props["dest_fields"]["data"], json!(converted.id));
+    let published = repo.get_published_layout(&layout_id).await.unwrap().unwrap();
+    assert_eq!(published.widgets[0].props["data_field_id"], json!(converted.id));
+    assert_eq!(published.widgets[0].props["options_value_key"], json!("laptop_number"));
+}
+
+#[test]
+fn conversion_notes_distinguish_clean_and_partial_runs() {
+    assert!(conversion_note(0).contains("removed"));
+    assert!(conversion_note(2).contains("hidden"));
+}
