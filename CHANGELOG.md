@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Active `power_on` display schedules no longer re-queue `display_power` every 30 seconds while the output is already in the scheduled state. The player also treats a redundant `display_power` command as a no-op so sway, Chromium, and the renderer are not restarted.
+
 ## [v0.1.22-rc.4] — 2026-12-20 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-20-0.1.22-rc.4.md`](docs/release-notes/2026-12-20-0.1.22-rc.4.md). Not the latest stable release; `v0.1.20` is.

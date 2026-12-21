@@ -571,6 +571,7 @@ class PlayerClientAuditTests(unittest.TestCase):
             with mock.patch.object(actor, '_preview_wayland_env', return_value={'SWAYSOCK': '/run/board/sway.sock'}), \
                     mock.patch.object(actor.shutil, 'which', return_value='/usr/bin/swaymsg'), \
                     mock.patch.object(actor, 'display_renderer_active', return_value=True), \
+                    mock.patch.object(actor, 'current_display_power_state', return_value='off'), \
                     mock.patch.object(actor, '_run_list', side_effect=[(0, '', ''), (0, 'ok', ''), (1, '0', '')]), \
                     mock.patch.object(actor, 'restart_display_renderer', return_value=(True, 'restarted')) as restart:
                 ok, message, details = actor.apply_display_power(cache, 0, 'on')
@@ -586,6 +587,7 @@ class PlayerClientAuditTests(unittest.TestCase):
             (cache / 'display-0.json').write_text(json.dumps({'connector': 'DP-2'}))
             with mock.patch.object(actor, '_preview_wayland_env', return_value={'SWAYSOCK': '/run/board/sway.sock'}), \
                     mock.patch.object(actor.shutil, 'which', return_value='/usr/bin/swaymsg'), \
+                    mock.patch.object(actor, 'current_display_power_state', return_value='on'), \
                     mock.patch.object(actor, 'suspend_primary_display_renderer', return_value=(True, 'suspended')) as suspend, \
                     mock.patch.object(actor, '_run_list', return_value=(0, '', '')) as run:
                 ok, message, details = actor.apply_display_power(cache, 0, 'off')
@@ -624,6 +626,62 @@ class PlayerClientAuditTests(unittest.TestCase):
         self.assertTrue(ok)
         self.assertTrue(details['renderer_started'])
         start.assert_called_once_with(0)
+
+    def test_display_power_on_is_noop_when_already_on(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp)
+            (cache / 'display-0.json').write_text(json.dumps({'connector': 'DP-2'}))
+            with mock.patch.object(actor, '_preview_wayland_env', return_value={'SWAYSOCK': '/run/board/sway.sock'}), \
+                    mock.patch.object(actor.shutil, 'which', return_value='/usr/bin/swaymsg'), \
+                    mock.patch.object(actor, 'current_display_power_state', return_value='on'), \
+                    mock.patch.object(actor, 'display_content_active', return_value=True), \
+                    mock.patch.object(actor, 'restart_display_renderer') as restart, \
+                    mock.patch.object(actor, 'start_display_renderer') as start, \
+                    mock.patch.object(actor, '_run_list') as run:
+                ok, message, details = actor.apply_display_power(cache, 0, 'on')
+        self.assertTrue(ok)
+        self.assertTrue(details['already_in_state'])
+        self.assertEqual(details['method'], 'noop')
+        self.assertFalse(details['renderer_restarted'])
+        self.assertIn('already on', message)
+        restart.assert_not_called()
+        start.assert_not_called()
+        run.assert_not_called()
+
+    def test_display_power_off_is_noop_when_already_off(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp)
+            (cache / 'display-0.json').write_text(json.dumps({'connector': 'DP-2'}))
+            with mock.patch.object(actor, '_preview_wayland_env', return_value={'SWAYSOCK': '/run/board/sway.sock'}), \
+                    mock.patch.object(actor.shutil, 'which', return_value='/usr/bin/swaymsg'), \
+                    mock.patch.object(actor, 'current_display_power_state', return_value='off'), \
+                    mock.patch.object(actor, 'display_content_active', return_value=False), \
+                    mock.patch.object(actor, 'suspend_primary_display_renderer') as suspend, \
+                    mock.patch.object(actor, '_run_list') as run:
+                ok, message, details = actor.apply_display_power(cache, 0, 'off')
+        self.assertTrue(ok)
+        self.assertTrue(details['already_in_state'])
+        self.assertEqual(details['method'], 'noop')
+        self.assertIn('already off', message)
+        suspend.assert_not_called()
+        run.assert_not_called()
+
+    def test_display_power_on_starts_renderer_when_output_already_on(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache = Path(temp)
+            (cache / 'display-0.json').write_text(json.dumps({'connector': 'DP-2'}))
+            with mock.patch.object(actor, '_preview_wayland_env', return_value={'SWAYSOCK': '/run/board/sway.sock'}), \
+                    mock.patch.object(actor.shutil, 'which', return_value='/usr/bin/swaymsg'), \
+                    mock.patch.object(actor, 'current_display_power_state', return_value='on'), \
+                    mock.patch.object(actor, 'display_content_active', return_value=False), \
+                    mock.patch.object(actor, 'restart_display_renderer') as restart, \
+                    mock.patch.object(actor, 'start_display_renderer', return_value=(True, 'started')) as start:
+                ok, message, details = actor.apply_display_power(cache, 0, 'on')
+        self.assertTrue(ok)
+        self.assertTrue(details['already_in_state'])
+        self.assertTrue(details['renderer_started'])
+        start.assert_called_once_with(0)
+        restart.assert_not_called()
 
     def test_display_power_rejects_non_string_state(self):
         result = actor.execute('display_power', {'display_index': 0, 'state': ['on']}, {'cache_dir': '/tmp/cache', 'client_id': 'client-1', 'server': 'https://example.test'})
