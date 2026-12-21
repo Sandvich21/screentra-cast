@@ -1198,10 +1198,52 @@ impl LayoutBinding {
 }
 
 impl RowUpdate {
+    fn sanitize_insert(mut self) -> Self {
+        self.match_key = self.match_key.trim().to_string();
+        if !self.match_key.is_empty() && !valid_key(&self.match_key) {
+            self.match_key.clear();
+        }
+        let widget = self.match_widget_id.trim().to_string();
+        if widget.len() > 64 || widget.chars().any(char::is_control) {
+            self.match_widget_id.clear();
+        } else {
+            self.match_widget_id = widget;
+        }
+        self.on_occupied = if self.on_occupied.trim() == "overwrite" { "overwrite".into() } else { "refuse".into() };
+        self.guard_key = self.guard_key.trim().to_string();
+        if !self.guard_key.is_empty() && !valid_key(&self.guard_key) {
+            self.guard_key.clear();
+        }
+        self.stamp_key = self.stamp_key.trim().to_string();
+        if !self.stamp_key.is_empty() && !valid_key(&self.stamp_key) {
+            self.stamp_key.clear();
+        }
+        let mut clear = Vec::new();
+        for key in self.clear_keys.drain(..) {
+            if valid_key(&key) && !clear.contains(&key) && clear.len() < 40 {
+                clear.push(key);
+            }
+        }
+        self.clear_keys = clear;
+        if let Some(id) = self.log_table_id.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
+            if id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+                self.log_table_id = Some(id);
+            }
+        }
+        self.mode = "insert".into();
+        self
+    }
+
     fn clean(mut self) -> Result<Option<Self>, String> {
         let mode = self.mode.trim().to_string();
-        if mode.is_empty() || mode == "insert" {
+        if mode.is_empty() {
             return Ok(None);
+        }
+        if mode == "insert" {
+            // Keep the hidden update settings so the editor can restore them
+            // after New submission → Save → Update the matching row. Runtime
+            // still ignores anything whose mode is not `update`.
+            return Ok(Some(self.sanitize_insert()));
         }
         if mode != "update" {
             return Err("Submit mode must be add a new row or update the matching row".into());
@@ -1493,7 +1535,7 @@ pub(crate) async fn attach_data_capture(repo: &ClientRepository, layout: &mut cr
     errors.extend(parts.data_errors.clone());
     errors.extend(parts.esign_errors.clone());
     errors.extend(parts.google_errors.clone());
-    if let Some(update) = binding.row_update.as_ref() {
+    if let Some(update) = binding.row_update.as_ref().filter(|update| update.mode == "update") {
         match &parts.data {
             Some((table, _)) if table.archived_at.is_none() => {}
             Some(_) => errors.push("Restore the table before updating a matching row.".into()),
@@ -1553,7 +1595,7 @@ pub(crate) async fn attach_data_capture(repo: &ClientRepository, layout: &mut cr
             "fields": [], "consent_version": 1, "widget_keys": g.widget_keys(),
         })));
     }
-    if let Some(update) = binding.row_update.clone() {
+    if let Some(update) = binding.row_update.clone().filter(|update| update.mode == "update") {
         if let Some(entry) = entries.iter_mut().find(|e| e.get("id").and_then(Value::as_str) == Some("data")) {
             entry["row_update"] = serde_json::to_value(&update).unwrap_or(Value::Null);
         }

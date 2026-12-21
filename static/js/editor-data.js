@@ -124,6 +124,327 @@
     if (dest === 'esign' && value === '$pin' && w.type === 'textbox') w.props.masked = true;
   }
   IX.mapOf = mapOf; IX.setMap = setMap; IX.formWidgetsOf = formWidgetsOf;
+  IX.widgetName = widgetName;
+
+  function fieldLabel(fields, key) {
+    const field = (fields || []).find((f) => f.key === key || f.id === key);
+    return field ? (field.label || field.key) : (key || '');
+  }
+  function tableNameOf(tables, id) {
+    const table = (tables || []).find((t) => t.id === id);
+    return table ? table.name : (id || '');
+  }
+  function dropdownWidgets(layout) {
+    return (layout && layout.widgets || []).filter((w) => (w.type || w.widget_type) === 'dropdown');
+  }
+  function mappedColumnKey(w, fields) {
+    const mapped = mapOf(w, 'data');
+    const field = (fields || []).find((f) => (f.id || f.key) === mapped);
+    return field ? (field.key || field.id) : '';
+  }
+
+  function ensureRowUpdate(D) {
+    D.row_update = D.row_update || { mode: 'insert', match_key: '', match_widget_id: '', on_occupied: 'refuse', guard_key: '', clear_keys: [], log_table_id: '', stamp_key: '' };
+    return D.row_update;
+  }
+
+  // At most one widget is the match key. The sentence dropdown and the mapping Role stay on the same id.
+  function setMatchWidget(D, widgetId) {
+    const ru = ensureRowUpdate(D);
+    ru.match_widget_id = widgetId || '';
+    return ru.match_widget_id;
+  }
+  IX.setMatchWidget = setMatchWidget;
+
+  function setMatchKey(D, key) {
+    const ru = ensureRowUpdate(D);
+    const prev = ru.match_key || '';
+    ru.match_key = key || '';
+    return prev;
+  }
+  IX.setMatchKey = setMatchKey;
+
+  // Opening a saved layout must not clear a missing match widget. Deleting it from the canvas does.
+  function clearDeletedMatchWidget(D, remainingIds) {
+    const ru = D && D.row_update;
+    if (!ru || !ru.match_widget_id) return false;
+    if ((remainingIds || []).indexOf(ru.match_widget_id) >= 0) return false;
+    ru.match_widget_id = '';
+    return true;
+  }
+  IX.clearDeletedMatchWidget = clearDeletedMatchWidget;
+
+  function matchWidgetMissing(D, layout) {
+    const id = D && D.row_update && D.row_update.match_widget_id;
+    if (!id) return false;
+    return !(layout && layout.widgets || []).some((w) => w.id === id);
+  }
+  IX.matchWidgetMissing = matchWidgetMissing;
+
+  function autoFillDropdown(widget, D) {
+    if (!widget || !D) return false;
+    const p = widget.props = widget.props || {};
+    if (p.options_from !== 'table') return false;
+    let changed = false;
+    if (!p.options_table_id && D.table_id) {
+      p.options_table_id = D.table_id;
+      changed = true;
+    }
+    const ru = D.row_update || {};
+    const usesLayoutTable = !p.options_table_id || (D.table_id && p.options_table_id === D.table_id);
+    if (usesLayoutTable && ru.mode === 'update' && ru.match_key && !p.options_value_key) {
+      p.options_value_key = ru.match_key;
+      changed = true;
+    }
+    return changed;
+  }
+  IX.autoFillDropdown = autoFillDropdown;
+
+  // Field-by-field: table and value column follow independently. Never persists.
+  function autoWireDropdowns(layout, D, prev) {
+    prev = prev || {};
+    const prevTable = prev.prevTableId || '';
+    const prevMatch = prev.prevMatchKey || '';
+    const nextTable = (D && D.table_id) || '';
+    const nextMatch = (D && D.row_update && D.row_update.match_key) || '';
+    let changed = false;
+    dropdownWidgets(layout).forEach((w) => {
+      const p = w.props = w.props || {};
+      if (p.options_from !== 'table') return;
+      if (prev.tableChanged) {
+        const tableFollows = !p.options_table_id || (prevTable && p.options_table_id === prevTable);
+        if (tableFollows && nextTable && p.options_table_id !== nextTable) {
+          p.options_table_id = nextTable;
+          changed = true;
+        }
+        const valueFollows = !p.options_value_key || (prevMatch && p.options_value_key === prevMatch);
+        const usesLayoutTable = !p.options_table_id || (nextTable && p.options_table_id === nextTable);
+        if (valueFollows && usesLayoutTable && nextMatch && p.options_value_key !== nextMatch) {
+          p.options_value_key = nextMatch;
+          changed = true;
+        }
+      }
+      if (prev.matchKeyChanged) {
+        const usesLayoutTable = !!(nextTable && p.options_table_id === nextTable);
+        const valueFollows = !p.options_value_key || (prevMatch && p.options_value_key === prevMatch);
+        if (usesLayoutTable && valueFollows && nextMatch && p.options_value_key !== nextMatch) {
+          p.options_value_key = nextMatch;
+          changed = true;
+        }
+      }
+    });
+    return changed;
+  }
+  IX.autoWireDropdowns = autoWireDropdowns;
+
+  function dropdownMismatches(layout, D, tables) {
+    const warnings = [];
+    if (!D || !D.table_id) return warnings;
+    const ru = D.row_update || {};
+    const layoutTable = tableNameOf(tables, D.table_id) || D.table_id;
+    dropdownWidgets(layout).forEach((w) => {
+      const p = w.props || {};
+      if (p.options_from !== 'table') return;
+      const name = widgetName(w);
+      if (p.options_table_id && p.options_table_id !== D.table_id) {
+        warnings.push({
+          kind: 'dropdown-table',
+          widgetId: w.id,
+          text: `The ${name} lists "${tableNameOf(tables, p.options_table_id) || p.options_table_id}" but this form uses "${layoutTable}".`,
+          fix: `Use ${layoutTable}`,
+          tableId: D.table_id,
+          valueKey: ru.mode === 'update' ? (ru.match_key || '') : '',
+        });
+      } else if (ru.mode === 'update' && ru.match_key && p.options_table_id === D.table_id && p.options_value_key && p.options_value_key !== ru.match_key) {
+        warnings.push({
+          kind: 'dropdown-column',
+          widgetId: w.id,
+          text: `The ${name} value column does not match "${ru.match_key}".`,
+          fix: `Use ${layoutTable} / ${ru.match_key}`,
+          tableId: D.table_id,
+          valueKey: ru.match_key,
+        });
+      }
+    });
+    return warnings;
+  }
+  IX.dropdownMismatches = dropdownMismatches;
+
+  function applyDropdownFix(layout, warning) {
+    const w = (layout.widgets || []).find((item) => item.id === warning.widgetId);
+    if (!w) return false;
+    w.props = w.props || {};
+    if (warning.tableId) w.props.options_table_id = warning.tableId;
+    if (warning.valueKey) w.props.options_value_key = warning.valueKey;
+    return true;
+  }
+  IX.applyDropdownFix = applyDropdownFix;
+
+  function updateSettingsAreDefault(D) {
+    const ru = (D && D.row_update) || {};
+    if (ru.mode === 'update') return false;
+    if (ru.on_occupied === 'overwrite') return false;
+    if (ru.match_key || ru.match_widget_id || ru.guard_key || ru.stamp_key || ru.log_table_id) return false;
+    if ((ru.clear_keys || []).length) return false;
+    return true;
+  }
+  IX.updateSettingsAreDefault = updateSettingsAreDefault;
+
+  function guessColumn(fields, patterns) {
+    for (const field of fields || []) {
+      const label = String(field.label || field.key || '').toLowerCase();
+      if (patterns.some((re) => re.test(label))) return field.key || field.id || '';
+    }
+    return '';
+  }
+
+  function applyPreset(name, D, layout, fields) {
+    const ru = ensureRowUpdate(D);
+    D._suggested = {};
+    const widgets = formWidgetsOf(layout || { widgets: [] });
+    const match = widgets.find((w) => w.id === ru.match_widget_id) || widgets.find((w) => (w.type || w.widget_type) === 'dropdown') || widgets[0];
+    if (name === 'insert') {
+      ru.mode = 'insert';
+      return { note: '' };
+    }
+    ru.mode = 'update';
+    if (match && !ru.match_widget_id) ru.match_widget_id = match.id;
+    if (match && !ru.match_key) {
+      const mapped = mappedColumnKey(match, fields);
+      if (mapped) ru.match_key = mapped;
+    }
+    if (name === 'signout') {
+      ru.on_occupied = 'refuse';
+      ru.clear_keys = [];
+      const guard = guessColumn(fields, [/checked[-\s]?out\s*name/, /checked.?out.?name/]);
+      const stamp = guessColumn(fields, [/checked[-\s]?out\s*time/, /checked.?out.?(time|at)/]);
+      if (guard) { ru.guard_key = guard; D._suggested.guard_key = true; }
+      if (stamp) { ru.stamp_key = stamp; D._suggested.stamp_key = true; }
+      const drop = widgets.find((w) => w.id === ru.match_widget_id && (w.type || w.widget_type) === 'dropdown');
+      if (drop) {
+        drop.props = drop.props || {};
+        if (drop.props.options_from === 'table' && guard) {
+          drop.props.options_hide_filled = true;
+          drop.props.options_filled_key = guard;
+          D._suggested.options_filled_key = drop.id;
+        }
+      }
+      return { note: '' };
+    }
+    if (name === 'return') {
+      ru.on_occupied = 'overwrite';
+      const guard = ru.guard_key || guessColumn(fields, [/checked[-\s]?out\s*name/, /checked.?out.?name/]);
+      if (guard && !ru.guard_key) { ru.guard_key = guard; D._suggested.guard_key = true; }
+      const stamp = guessColumn(fields, [/checked[-\s]?in\s*time/, /checked.?in.?(time|at)/]);
+      if (stamp) { ru.stamp_key = stamp; D._suggested.stamp_key = true; }
+      const written = widgets.map((w) => mappedColumnKey(w, fields)).filter(Boolean);
+      const clears = [];
+      written.concat(guard ? [guard] : []).forEach((key) => { if (key && clears.indexOf(key) < 0) clears.push(key); });
+      ru.clear_keys = clears;
+      return { note: 'The kiosk can hide rows that already have a value, but it cannot show only filled rows, so the drop-down still lists every laptop.' };
+    }
+    return { note: '' };
+  }
+  IX.applyPreset = applyPreset;
+
+  function clientWarnings(layout, D, tables, fields) {
+    const warnings = [];
+    const ru = (D && D.row_update) || {};
+    const updating = ru.mode === 'update';
+    const widgets = formWidgetsOf(layout || { widgets: [] });
+    if (updating && !D.table_id) warnings.push({ text: 'Choose the table to update.', control: 'ix-table' });
+    if (updating && !ru.match_widget_id) warnings.push({ text: 'Choose a widget to match. No match widget is chosen.', control: 'ix-match-widget' });
+    if (updating && ru.match_widget_id && matchWidgetMissing(D, layout)) warnings.push({ text: 'The match widget was removed. Choose a widget...', control: 'ix-match-widget' });
+    if (updating && !ru.match_key) warnings.push({ text: 'Choose the match column.', control: 'ix-match-key' });
+    if (updating && ru.match_key && fields && fields.length && !fields.some((f) => f.key === ru.match_key)) {
+      warnings.push({ text: 'The match column is hidden or no longer in the table.', control: 'ix-match-key' });
+    }
+    if (updating && ru.on_occupied !== 'overwrite' && !ru.guard_key) {
+      warnings.push({ text: 'Refuse is on, so choose the field that blocks checkout when it is filled.', control: 'ix-guard-key', more: true });
+    }
+    dropdownMismatches(layout, D, tables).forEach((item) => warnings.push(Object.assign({ more: false }, item)));
+    if (updating && ru.match_key && (ru.clear_keys || []).indexOf(ru.match_key) >= 0) {
+      warnings.push({ text: 'Clear these fields includes the match column.', control: 'ix-clear', more: true });
+    }
+    if (updating) {
+      const written = new Set(widgets.map((w) => mappedColumnKey(w, fields)).filter(Boolean));
+      const overlap = (ru.clear_keys || []).filter((key) => written.has(key) && key !== ru.match_key);
+      if (overlap.length) warnings.push({ text: 'Clear these fields includes a column that a widget writes to.', control: 'ix-clear', more: true, info: true });
+    }
+    if (updating && ru.log_table_id && D.table_id && ru.log_table_id === D.table_id) {
+      warnings.push({ text: 'The log table is the same table as the directory being updated.', control: 'ix-log-table', more: true });
+    }
+    const missingMaps = widgets.filter((w) => {
+      const mapped = mapOf(w, 'data');
+      return mapped && fields && fields.length && !fields.some((f) => (f.id || f.key) === mapped);
+    }).length;
+    if (missingMaps) warnings.push({ text: `${missingMaps} widget${missingMaps === 1 ? '' : 's'} save to a field that is hidden or gone.`, control: 'mapping' });
+    if (updating && ru.guard_key) {
+      dropdownWidgets(layout).forEach((w) => {
+        const p = w.props || {};
+        if (p.options_from === 'table' && p.options_hide_filled && p.options_filled_key && p.options_filled_key !== ru.guard_key) {
+          warnings.push({ text: `The drop-down hides rows by ${fieldLabel(fields, p.options_filled_key)}, but checkout is blocked by ${fieldLabel(fields, ru.guard_key)}.`, info: true });
+        }
+      });
+    }
+    return warnings;
+  }
+  IX.clientWarnings = clientWarnings;
+
+  function summaryText(layout, D, tables, fields) {
+    const ru = (D && D.row_update) || {};
+    const table = tableNameOf(tables, D && D.table_id) || 'the chosen table';
+    const widgets = formWidgetsOf(layout || { widgets: [] });
+    if (ru.mode !== 'update') {
+      const mapped = widgets.filter((w) => mapOf(w, 'data')).length;
+      return `On submit: adds a new row to "${table}" with ${mapped} field${mapped === 1 ? '' : 's'}.`;
+    }
+    const matchWidget = widgets.find((w) => w.id === ru.match_widget_id);
+    const matchName = matchWidget ? widgetName(matchWidget) : 'the match widget';
+    const parts = [`On submit: updates 1 row in "${table}" where "${fieldLabel(fields, ru.match_key) || 'the match column'}" = the ${matchName}.`];
+    widgets.forEach((w) => {
+      const key = mappedColumnKey(w, fields);
+      if (key) parts.push(`Writes ${widgetName(w)} -> ${fieldLabel(fields, key)}.`);
+    });
+    if (ru.on_occupied === 'overwrite') parts.push('Overwrites a row that already has a value.');
+    else if (ru.guard_key) parts.push(`Refuses if ${fieldLabel(fields, ru.guard_key)} is already filled.`);
+    if ((ru.clear_keys || []).length) parts.push(`Clears ${ru.clear_keys.length} field${ru.clear_keys.length === 1 ? '' : 's'}.`);
+    if (ru.stamp_key) parts.push(`Writes the time to ${fieldLabel(fields, ru.stamp_key)}.`);
+    if (ru.log_table_id) parts.push(`Also adds a history row to "${tableNameOf(tables, ru.log_table_id) || ru.log_table_id}".`);
+    return parts.join(' ');
+  }
+  IX.summaryText = summaryText;
+
+  function moreOptionsSummary(D, tables, fields) {
+    const ru = (D && D.row_update) || {};
+    const bits = [];
+    bits.push(ru.on_occupied === 'overwrite' ? 'Overwrites if already filled' : 'Refuses if already out');
+    bits.push((ru.clear_keys || []).length ? `Clears ${ru.clear_keys.length} field${ru.clear_keys.length === 1 ? '' : 's'}` : 'Clears none');
+    bits.push(ru.stamp_key ? `Stamps ${fieldLabel(fields, ru.stamp_key)}` : 'No time stamp');
+    bits.push(ru.log_table_id ? `Logs to ${tableNameOf(tables, ru.log_table_id) || ru.log_table_id}` : 'No log');
+    return bits.join(' · ');
+  }
+  IX.moreOptionsSummary = moreOptionsSummary;
+
+  function moreOptionsShouldOpen(D, warnings) {
+    const ru = (D && D.row_update) || {};
+    if ((warnings || []).some((w) => w.more)) return true;
+    if (ru.on_occupied === 'overwrite') return true;
+    if (ru.guard_key || ru.stamp_key || ru.log_table_id) return true;
+    if ((ru.clear_keys || []).length) return true;
+    return false;
+  }
+  IX.moreOptionsShouldOpen = moreOptionsShouldOpen;
+
+  async function ensureLayoutDraft(editor) {
+    const layout = editor && editor.currentLayout;
+    if (!layout) return null;
+    if (editor._ixDraft && editor._ixDraft.layoutId === layout.id) return editor._ixDraft;
+    const info = await IX.binding(layout.id);
+    editor._ixDraft = draftFrom(info, layout);
+    return editor._ixDraft;
+  }
+  IX.ensureLayoutDraft = ensureLayoutDraft;
 
   function draftFrom(info, layout) {
     const b = info.binding || {};
@@ -152,6 +473,19 @@
 
   // Open by default on the canvas pane; folded away while a widget is being edited (the pane keeps its own state).
   Editor._ixOpenState = { canvas: true, widget: false };
+
+  const origDelete = Editor.deleteSelectedWidget;
+  if (typeof origDelete === 'function') {
+    Editor.deleteSelectedWidget = function () {
+      const layout = this.currentLayout;
+      origDelete.apply(this, arguments);
+      const D = this._ixDraft;
+      if (D && layout && D.layoutId === layout.id) {
+        const remaining = (this.currentLayout && this.currentLayout.widgets || []).map((w) => w.id);
+        if (clearDeletedMatchWidget(D, remaining)) D.dirty = true;
+      }
+    };
+  }
 
   const origWire = Editor._wirePaneSelector;
   Editor._wirePaneSelector = function () {
@@ -247,28 +581,39 @@
       const fields = (D._fields && D._fields.tableId === D.table_id && D._fields.fields) || [];
       const col = (selected, blank) => `<option value="">${blank}</option>` + fields.map((f) => `<option value="${esc(f.key)}" ${selected === f.key ? 'selected' : ''}>${esc(f.label || f.key)}</option>`).join('');
       const clears = new Set(ru.clear_keys || []);
+      const suggested = D._suggested || {};
+      const tableOpts = `<option value="">${updating ? '— Choose a table —' : "— Don't save to a table —"}</option>` + (shownTables.length ? shownTables : tables).map((x) => `<option value="${esc(x.id)}" ${D.table_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('');
+      const matchMissing = matchWidgetMissing(D, layout);
+      const matchWidgetValue = matchMissing ? '' : (ru.match_widget_id || '');
+      const widgetOpts = `<option value="">Choose a widget...</option>` + formWidgets.map((w) => `<option value="${esc(w.id)}" ${matchWidgetValue === w.id ? 'selected' : ''}>${esc(widgetName(w))}</option>`).join('');
+      const warnings = clientWarnings(layout, D, tables, fields);
+      const moreOpen = self._ixMoreOptionsOpen == null ? moreOptionsShouldOpen(D, warnings) : !!self._ixMoreOptionsOpen;
+      const suggestedMark = (key) => suggested[key] ? ' <small class="ix-suggested">Suggested</small>' : '';
+      const sentence = updating
+        ? `<div class="ix-sentence">When submitted, <select id="ix-submit-mode" style="${inputStyle}"><option value="insert">Add a new row</option><option value="update" selected>Update the matching row</option></select> in <select id="ix-table" style="${inputStyle}">${tableOpts}</select> where <select id="ix-match-key" style="${inputStyle}">${col(ru.match_key, 'Choose a column')}</select> matches <select id="ix-match-widget" style="${inputStyle}">${widgetOpts}</select>.</div>`
+        : `<div class="ix-sentence">When submitted, <select id="ix-submit-mode" style="${inputStyle}"><option value="insert" selected>Add a new row</option><option value="update">Update the matching row</option></select> to <select id="ix-table" style="${inputStyle}">${tableOpts}</select>.</div>`;
       return sectionBox('data', 'Data collection', `
-        <div class="prop-group"><label>When the form is submitted</label>
-          <select id="ix-submit-mode" style="${inputStyle}">
-            <option value="insert" ${updating ? '' : 'selected'}>Add a new row</option>
-            <option value="update" ${updating ? 'selected' : ''}>Update the matching row</option>
-          </select>
-          <small class="tpl-field-help" style="display:block;color:#888;">Update finds one row by its key column, for example a laptop number, and writes the mapped fields onto it.</small>
+        <div class="ix-presets"><span>Start from:</span>
+          <button type="button" class="btn btn-secondary btn-sm" data-preset="signout">Laptop sign-out</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-preset="return">Laptop return</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-preset="insert">New submission</button>
         </div>
-        <div class="prop-group"><label>${updating ? 'Table to update' : 'Save to table'}</label>
-          <select id="ix-table" style="${inputStyle}">
-            <option value="">${updating ? '— Choose a table —' : "— Don't save to a table —"}</option>
-            ${(shownTables.length ? shownTables : tables).map((x) => `<option value="${esc(x.id)}" ${D.table_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}
-          </select>
-          ${!updating && formWidgets.length ? `<button type="button" class="btn btn-secondary btn-sm" id="ix-from-layout" style="width:100%;margin-top:6px;">＋ Create a table from this form</button>` : ''}
-        </div>
+        ${D._presetNote ? `<small class="ix-map-muted" style="display:block;margin:4px 0 6px;">${esc(D._presetNote)}</small>` : ''}
+        ${sentence}
+        ${!updating && formWidgets.length ? `<button type="button" class="btn btn-secondary btn-sm" id="ix-from-layout" style="width:100%;margin:6px 0;">＋ Create a table from this form</button>` : ''}
+        <div class="ix-summary-ok">${esc(summaryText(layout, D, tables, fields))}</div>
+        ${warnings.map((item) => `<div class="ix-warn${item.info ? ' is-info' : ''}">⚠ ${esc(item.text)}${item.fix ? ` <button type="button" class="btn btn-secondary btn-sm" data-dd-fix="${esc(item.widgetId)}" data-dd-table="${esc(item.tableId || '')}" data-dd-value="${esc(item.valueKey || '')}">${esc(item.fix)}</button>` : ''}</div>`).join('')}
         <div id="ix-update-box" ${updating ? '' : 'hidden'}>
-          <small class="tpl-field-help" style="display:block;color:#888;margin:2px 0 6px;">Choose a widget's role as <b>Match key</b> in the Widget mapping section below. Its match column can be set in that row's More panel.</small>
-          <div class="prop-group"><label>If the field already has a value</label><select id="ix-occupied" style="${inputStyle}"><option value="refuse" ${ru.on_occupied === 'overwrite' ? '' : 'selected'}>Refuse and say it is already checked out</option><option value="overwrite" ${ru.on_occupied === 'overwrite' ? 'selected' : ''}>Overwrite it</option></select></div>
-          <div class="prop-group" id="ix-guard-wrap" ${ru.on_occupied === 'overwrite' ? 'hidden' : ''}><label>Field to check</label><select id="ix-guard-key" style="${inputStyle}">${col(ru.guard_key, 'Choose a column')}</select><small class="tpl-field-help" style="display:block;color:#888;">Refuse when this column is already filled. A checkout uses Checked-OUT Name.</small></div>
-          <div class="prop-group"><label>Clear these fields</label>${fields.length ? fields.map((f) => { const source = formWidgets.filter((w) => { const mapped = mapOf(w, 'data'); const field = (D._fields && D._fields.fields || []).find((x) => (x.id || x.key) === mapped); return field && (field.key || field.id) === f.key; }).map(widgetName); return `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0;"><input type="checkbox" data-clear-key="${esc(f.key)}" ${clears.has(f.key) ? 'checked' : ''}> <span>${esc(f.label || f.key)}${source.length ? `<small class="ix-map-muted"> · filled by ${esc(source.join(', '))}</small>` : ''}</span></label>`; }).join('') : '<small class="tpl-field-help">Choose a table to pick columns. A check-in clears the checked-out name.</small>'}</div>
-          <div class="prop-group"><label>Write the time to</label><select id="ix-stamp-key" style="${inputStyle}">${col(ru.stamp_key, "Don't write a time")}</select></div>
-          <div class="prop-group"><label>Also log a new row to</label><select id="ix-log-table" style="${inputStyle}"><option value="">Don't keep a separate log</option>${logs.map((x) => `<option value="${esc(x.id)}" ${ru.log_table_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional separate table for a checkout or check-in history row.</small></div>
+          <details class="ix-more-options" id="ix-more-options" ${moreOpen ? 'open' : ''}>
+            <summary>More options (optional) · ${esc(moreOptionsSummary(D, tables, fields))}${warnings.some((w) => w.more) ? ' · ⚠' : ''}</summary>
+            <div class="ix-more-options-body">
+              <div class="prop-group"><label>If the field already has a value</label><select id="ix-occupied" style="${inputStyle}"><option value="refuse" ${ru.on_occupied === 'overwrite' ? '' : 'selected'}>Refuse and say it is already checked out</option><option value="overwrite" ${ru.on_occupied === 'overwrite' ? 'selected' : ''}>Overwrite it</option></select></div>
+              <div class="prop-group" id="ix-guard-wrap" ${ru.on_occupied === 'overwrite' ? 'hidden' : ''}><label>Block checkout when this field is filled${suggestedMark('guard_key')}</label><select id="ix-guard-key" style="${inputStyle}">${col(ru.guard_key, 'Choose a column')}</select><small class="tpl-field-help" style="display:block;color:#888;">If this column already has a value, the submit is refused and the kiosk says it is already checked out.</small></div>
+              <div class="prop-group" id="ix-clear"><label>Clear these fields</label>${fields.length ? fields.map((f) => { const source = formWidgets.filter((w) => { const mapped = mapOf(w, 'data'); const field = (D._fields && D._fields.fields || []).find((x) => (x.id || x.key) === mapped); return field && (field.key || field.id) === f.key; }).map(widgetName); return `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0;"><input type="checkbox" data-clear-key="${esc(f.key)}" ${clears.has(f.key) ? 'checked' : ''}> <span>${esc(f.label || f.key)}${source.length ? `<small class="ix-map-muted"> · filled by ${esc(source.join(', '))}</small>` : ''}</span></label>`; }).join('') : '<small class="tpl-field-help">Choose a table to pick columns. A check-in clears the checked-out name.</small>'}</div>
+              <div class="prop-group"><label>Write the time to${suggestedMark('stamp_key')}</label><select id="ix-stamp-key" style="${inputStyle}">${col(ru.stamp_key, "Don't write a time")}</select></div>
+              <div class="prop-group"><label>Also log a new row to</label><select id="ix-log-table" style="${inputStyle}"><option value="">Don't keep a separate log</option>${logs.map((x) => `<option value="${esc(x.id)}" ${ru.log_table_id === x.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional separate table for a checkout or check-in history row.</small></div>
+            </div>
+          </details>
         </div>
         ${t && t.id === D.table_id ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 6px;">Table version v${esc(t.schema_version)}.</small>` : ''}
         ${(info.data && info.data.errors || []).map((m) => `<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ ${esc(m)}</div>`).join('')}
@@ -368,7 +713,7 @@
         </div>`;
       }).join('');
       const missingMatch = ru.match_widget_id && !formWidgets.some((w) => w.id === ru.match_widget_id);
-      return sectionBox('mapping', 'Widget mapping', `<div class="ix-mapping"><div class="ix-map-heading"><b>Widget mapping</b><small>${formWidgets.filter((w) => mapOf(w, 'data')).length} of ${formWidgets.length} mapped</small></div>${!table && D.destinations.includes('data') ? '<small class="ix-map-hint">Choose a table above to map widgets to fields.</small>' : ''}${missingMatch ? '<div class="ix-map-warning">Match widget was removed. Pick another.</div>' : ''}${rows || '<small class="ix-map-muted">Add form widgets to this layout to map their data.</small>'}</div>`);
+      return sectionBox('mapping', 'Widget mapping', `<div class="ix-mapping"><div class="ix-map-heading"><b>Widget mapping</b><small>${formWidgets.filter((w) => mapOf(w, 'data')).length} of ${formWidgets.length} mapped</small></div>${!table && D.destinations.includes('data') ? '<small class="ix-map-hint">Choose a table above to map widgets to fields.</small>' : ''}${missingMatch ? '<div class="ix-map-warning">Match widget was removed. Choose a widget...</div>' : ''}${rows || '<small class="ix-map-muted">Add form widgets to this layout to map their data.</small>'}</div>`);
     };
 
     const lookupPanel = () => {
@@ -394,7 +739,9 @@
         setMap(w, 'data', sel.value, D.destinations);
         if (D.row_update && D.row_update.match_widget_id === w.id && (!D.row_update.match_key || (oldField && D.row_update.match_key === oldField.key))) {
           const newField = fields.find((field) => field.id === sel.value);
+          const prevMatch = D.row_update.match_key || '';
           D.row_update.match_key = newField ? newField.key : '';
+          autoWireDropdowns(layout, D, { matchKeyChanged: true, prevMatchKey: prevMatch });
           markDirty();
         }
         self.saveCurrent({ silent: true });
@@ -406,15 +753,17 @@
         D.row_update = D.row_update || {};
         let bindingChanged = false;
         if (sel.value === 'match') {
-          D.row_update.match_widget_id = w.id;
+          const prevMatch = D.row_update.match_key || '';
+          setMatchWidget(D, w.id);
           if (!D.row_update.match_key) {
             const id = mapOf(w, 'data');
             const field = mappingFields().find((item) => item.id === id);
             D.row_update.match_key = field ? field.key : '';
+            autoWireDropdowns(layout, D, { matchKeyChanged: true, prevMatchKey: prevMatch });
           }
           bindingChanged = true;
         } else if (D.row_update.match_widget_id === w.id) {
-          D.row_update.match_widget_id = '';
+          setMatchWidget(D, '');
           bindingChanged = true;
         }
         if ((w.type || w.widget_type) === 'textbox') {
@@ -425,7 +774,13 @@
         if (bindingChanged) markDirty();
         repaint();
       });
-      body.querySelectorAll('[data-match-key-for]').forEach((sel) => sel.onchange = () => { D.row_update.match_key = sel.value; markDirty(); });
+      body.querySelectorAll('[data-match-key-for]').forEach((sel) => sel.onchange = () => {
+        const prevMatch = (D.row_update && D.row_update.match_key) || '';
+        setMatchKey(D, sel.value);
+        autoWireDropdowns(layout, D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+        markDirty();
+        repaint();
+      });
       body.querySelectorAll('[data-extra-map]').forEach((sel) => sel.onchange = () => { const w = (layout.widgets || []).find((item) => item.id === sel.dataset.widget); if (!w) return; setMap(w, sel.dataset.extraMap, sel.value, D.destinations); self.saveCurrent({ silent: true }); });
       body.querySelectorAll('[data-attr="email"]').forEach((sel) => sel.onchange = () => { const w = (layout.widgets || []).find((item) => item.id === sel.dataset.widget); if (!w) return; w.props = w.props || {}; w.props.attribute_fields = Object.assign({}, w.props.attribute_fields || {}); if (sel.value) w.props.attribute_fields.email = sel.value; else delete w.props.attribute_fields.email; if (!Object.keys(w.props.attribute_fields).length) delete w.props.attribute_fields; self.saveCurrent({ silent: true }); });
       body.querySelectorAll('.ix-map-more').forEach((details) => details.addEventListener('toggle', () => { if (!details.open) return; const row = details.closest('[data-map-row]'); const w = row && (layout.widgets || []).find((item) => item.id === row.dataset.mapRow); if (w && self._wireWidgetDataSettings) self._wireWidgetDataSettings(w, details); }));
@@ -467,6 +822,8 @@
       on('#ix-consent', () => { D.consent_text = val('#ix-consent'); markDirty(); }, 'oninput');
       // data
       on('#ix-table', async () => {
+        const prevTable = D.table_id || '';
+        const prevMatch = (D.row_update && D.row_update.match_key) || '';
         D.table_id = val('#ix-table') || null;
         D._fields = null;
         markDirty();
@@ -476,6 +833,7 @@
             D._fields = { tableId: D.table_id, table: detail.table || null, fields: (detail.fields || []).filter((f) => f && f.hidden_in_version == null) };
           } catch (_) { D._fields = { tableId: D.table_id, fields: [] }; }
         }
+        autoWireDropdowns(layout, D, { tableChanged: true, prevTableId: prevTable, prevMatchKey: prevMatch });
         repaint();
       });
       on('#ix-submit-mode', () => {
@@ -485,12 +843,54 @@
         repaint();
       });
       const ru = D.row_update || {};
-      on('#ix-match-key', () => { ru.match_key = val('#ix-match-key'); markDirty(); });
-      on('#ix-match-widget', () => { ru.match_widget_id = val('#ix-match-widget'); markDirty(); });
+      on('#ix-match-key', () => {
+        const prevMatch = ru.match_key || '';
+        setMatchKey(D, val('#ix-match-key'));
+        autoWireDropdowns(layout, D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+        markDirty();
+        repaint();
+      });
+      on('#ix-match-widget', () => {
+        const id = val('#ix-match-widget');
+        setMatchWidget(D, id);
+        if (id && !ru.match_key) {
+          const w = formWidgets.find((item) => item.id === id);
+          const field = w && mappingFields().find((item) => item.id === mapOf(w, 'data'));
+          if (field) {
+            const prevMatch = ru.match_key || '';
+            ru.match_key = field.key;
+            autoWireDropdowns(layout, D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+          }
+        }
+        markDirty();
+        repaint();
+      });
       on('#ix-occupied', () => { ru.on_occupied = val('#ix-occupied') === 'overwrite' ? 'overwrite' : 'refuse'; markDirty(); repaint(); });
-      on('#ix-guard-key', () => { ru.guard_key = val('#ix-guard-key'); markDirty(); });
-      on('#ix-stamp-key', () => { ru.stamp_key = val('#ix-stamp-key'); markDirty(); });
+      on('#ix-guard-key', () => { ru.guard_key = val('#ix-guard-key'); if (D._suggested) D._suggested.guard_key = false; markDirty(); });
+      on('#ix-stamp-key', () => { ru.stamp_key = val('#ix-stamp-key'); if (D._suggested) D._suggested.stamp_key = false; markDirty(); });
       on('#ix-log-table', () => { ru.log_table_id = val('#ix-log-table'); markDirty(); });
+      const more = body.querySelector('#ix-more-options');
+      if (more) more.addEventListener('toggle', () => { self._ixMoreOptionsOpen = more.open; });
+      body.querySelectorAll('[data-preset]').forEach((btn) => {
+        btn.onclick = () => {
+          const name = btn.dataset.preset;
+          const labels = { signout: 'Laptop sign-out', return: 'Laptop return', insert: 'New submission' };
+          if (!updateSettingsAreDefault(D) && !window.confirm(`Replace the current settings with the ${labels[name]} preset?`)) return;
+          const fields = (D._fields && D._fields.fields) || [];
+          const result = applyPreset(name, D, layout, fields);
+          D._presetNote = result.note || '';
+          self._ixMoreOptionsOpen = null;
+          markDirty();
+          repaint();
+        };
+      });
+      body.querySelectorAll('[data-dd-fix]').forEach((btn) => {
+        btn.onclick = () => {
+          applyDropdownFix(layout, { widgetId: btn.dataset.ddFix, tableId: btn.dataset.ddTable, valueKey: btn.dataset.ddValue });
+          markDirty();
+          repaint();
+        };
+      });
       body.querySelectorAll('[data-clear-key]').forEach((box) => {
         box.onchange = () => {
           ru.clear_keys = Array.from(body.querySelectorAll('[data-clear-key]:checked')).map((el) => el.getAttribute('data-clear-key'));
@@ -616,16 +1016,16 @@
       thank_you_seconds: Number(D.thank_you_seconds) || 4,
       idle_seconds: Number(D.idle_seconds) || 0,
       consent_text: (D.consent_text || '').trim() || null,
-      row_update: D.row_update && D.row_update.mode === 'update' ? {
-        mode: 'update',
-        match_key: D.row_update.match_key || '',
-        match_widget_id: D.row_update.match_widget_id || '',
-        on_occupied: D.row_update.on_occupied === 'overwrite' ? 'overwrite' : 'refuse',
-        guard_key: D.row_update.guard_key || '',
-        clear_keys: D.row_update.clear_keys || [],
-        log_table_id: D.row_update.log_table_id || null,
-        stamp_key: D.row_update.stamp_key || '',
-      } : { mode: 'insert' },
+      row_update: {
+        mode: D.row_update && D.row_update.mode === 'update' ? 'update' : 'insert',
+        match_key: (D.row_update && D.row_update.match_key) || '',
+        match_widget_id: (D.row_update && D.row_update.match_widget_id) || '',
+        on_occupied: D.row_update && D.row_update.on_occupied === 'overwrite' ? 'overwrite' : 'refuse',
+        guard_key: (D.row_update && D.row_update.guard_key) || '',
+        clear_keys: (D.row_update && D.row_update.clear_keys) || [],
+        log_table_id: (D.row_update && D.row_update.log_table_id) || null,
+        stamp_key: (D.row_update && D.row_update.stamp_key) || '',
+      },
     };
   }
   IX.bindingPayload = bindingPayload;
