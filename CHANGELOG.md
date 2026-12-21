@@ -2,9 +2,17 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.8] — 2026-12-21 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-21-0.1.22-rc.8.md`](docs/release-notes/2026-12-21-0.1.22-rc.8.md). Not the latest stable release; `v0.1.20` is.
+
+### Changed
+
+- **Editor Data tab (PR #23).** The Data tab reads submit mode, table, match column, and match widget as one sentence, with a live plain-English summary and mismatch warnings. Table-backed dropdowns are auto-wired field by field, Laptop sign-out / Laptop return / New submission presets are added, and less common settings move into a collapsed More options section.
+
 ### Fixed
 
-- Overlapping display power schedules on the same display now resolve to one state each scheduler tick (`Power Off` > `Display Sleep` > `Power On`), so a sleep window no longer fights an overlapping power-on window. The schedule editor warns when enabled power windows overlap.
+- **Overlapping display power schedules (PR #24).** Overlapping display power schedules on the same display now resolve to one state each scheduler tick (`Power Off` > `Display Sleep` > `Power On`), so a sleep window no longer fights an overlapping power-on window. The schedule editor warns when enabled power windows overlap.
 
 ## [v0.1.22-rc.7] — 2026-12-21 (pre-release)
 
