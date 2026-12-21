@@ -842,6 +842,221 @@ fn field_open() -> FieldSpec {
     spec
 }
 
+#[tokio::test]
+async fn dropdown_options_follow_the_live_saved_layout_and_preview_requires_editor_auth() {
+    let _guard = AUTH_TEST.lock().await;
+    pin_test_auth();
+    let state = crate::test_db::runtime_state().await;
+    let repo = state.client_repository();
+    let auth = crate::auth::AuthState::from_env();
+    x(
+        &repo,
+        "INSERT INTO clients (id, name, address, role, last_seen, enrolled, is_virtual) VALUES ('kiosk-1', 'Lobby', '127.0.0.1', 'player', '2026-12-14T00:00:00Z', true, false)",
+        &[],
+    )
+    .await
+    .unwrap();
+    let (table, _) = crate::interactive_data::create_table(
+        &repo,
+        crate::interactive_data::NewTable {
+            name: "LaptopNumber Directory",
+            description: None,
+            fields: vec![crate::interactive_data::FieldInput {
+                label: Some("Laptop number".into()),
+                field_type: Some("text".into()),
+                key: Some("laptop_number".into()),
+                ..Default::default()
+            }],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "directory",
+            key_field: Some("laptop_number"),
+        },
+        Some("ada"),
+    )
+    .await
+    .unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    for (id, number) in [
+        ("11111111-1111-1111-1111-111111111111", "2"),
+        ("22222222-2222-2222-2222-222222222222", "3"),
+    ] {
+        let values = json!({"laptop_number": number}).to_string();
+        x(
+            &repo,
+            "INSERT INTO data_records (id, table_id, schema_version, values_json, collected_at, received_at, source, verified) VALUES (?1, ?2, 1, ?3, ?4, ?4, 'admin', 1)",
+            &[
+                DVal::t(id),
+                DVal::t(&table.id),
+                DVal::t(&values),
+                DVal::t(&now),
+            ],
+        )
+        .await
+        .unwrap();
+    }
+
+    let layout_id = "checkout-live";
+    let unpublished: crate::models::Layout = serde_json::from_value(json!({
+        "id": layout_id,
+        "name": "Checkout",
+        "interactive": true,
+        "canvas_orientation": "landscape",
+        "widgets": [{
+            "id": "title",
+            "widget_type": "text",
+            "x": 8.0, "y": 4.0, "w": 40.0, "h": 8.0, "z": 1,
+            "props": {"content": "Checkout"}
+        }]
+    }))
+    .unwrap();
+    repo.save_layout(&unpublished).await.unwrap();
+    repo.publish_layout_revision(&unpublished, Some("tester")).await.unwrap();
+
+    let mut live = unpublished.clone();
+    live.widgets.push(serde_json::from_value(json!({
+        "id": "laptops",
+        "widget_type": "dropdown",
+        "x": 8.0, "y": 16.0, "w": 30.0, "h": 10.0, "z": 2,
+        "props": {
+            "label": "Laptop",
+            "options_from": "table",
+            "options_table_id": table.id,
+            "options_value_key": "laptop_number",
+            "options_sort": "natural"
+        }
+    })).unwrap());
+    repo.save_layout(&live).await.unwrap();
+
+    let never_published: crate::models::Layout = serde_json::from_value(json!({
+        "id": "checkout-draft",
+        "name": "Draft checkout",
+        "interactive": true,
+        "canvas_orientation": "landscape",
+        "widgets": [{
+            "id": "draft-laptops",
+            "widget_type": "dropdown",
+            "x": 8.0, "y": 16.0, "w": 30.0, "h": 10.0, "z": 2,
+            "props": {
+                "label": "Laptop",
+                "options_from": "table",
+                "options_table_id": table.id,
+                "options_value_key": "laptop_number"
+            }
+        }]
+    }))
+    .unwrap();
+    repo.save_layout(&never_published).await.unwrap();
+
+    let app = crate::api::router(state);
+    let cap = auth.issue_player_capability("kiosk-1", 0);
+    let admin = session(&repo, "dropdown-admin", "admin").await;
+    let viewer = session(&repo, "dropdown-viewer", "viewer").await;
+
+    let (status, _) = http(
+        &app,
+        "GET",
+        "/api/data/options?client_id=kiosk-1&layout_id=checkout-live&widget=laptops",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = http_cap(
+        &app,
+        "/api/data/options?client_id=kiosk-1&layout_id=checkout-live&widget=laptops",
+        &cap,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let values: Vec<&str> = body["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["value"].as_str())
+        .collect();
+    assert_eq!(values, vec!["2", "3"], "a saved table dropdown must load even when the last publish predates it");
+
+    let (status, body) = http_cap(
+        &app,
+        "/api/data/options?client_id=kiosk-1&layout_id=checkout-draft&widget=draft-laptops",
+        &cap,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["options"].as_array().unwrap().len(), 2);
+
+    let (status, body) = http_cap(
+        &app,
+        "/api/data/options?client_id=kiosk-1&layout_id=checkout-live&widget=title",
+        &cap,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["options"], json!([]), "only the bound dropdown widget may read its table");
+
+    let (status, body) = http_cap(
+        &app,
+        "/api/data/options?client_id=kiosk-1&layout_id=checkout-live&widget=missing",
+        &cap,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["options"], json!([]));
+
+    let (status, _) = http(
+        &app,
+        "GET",
+        "/api/data/options/preview?layout_id=checkout-live&widget=laptops",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, body) = http(
+        &app,
+        "GET",
+        "/api/data/options/preview?layout_id=checkout-live&widget=laptops",
+        Some(&viewer),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+
+    let (status, body) = http(
+        &app,
+        "GET",
+        "/api/data/options/preview?layout_id=checkout-live&widget=laptops",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let preview_values: Vec<&str> = body["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["value"].as_str())
+        .collect();
+    assert_eq!(preview_values, vec!["2", "3"]);
+
+    let (status, body) = http(
+        &app,
+        "GET",
+        "/api/data/options/preview?layout_id=checkout-live&widget=title",
+        Some(&admin),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["options"], json!([]));
+}
+
 async fn http_cap(app: &axum::Router, uri: &str, capability: &str) -> (StatusCode, Value) {
     let res = app
         .clone()

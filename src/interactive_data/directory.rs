@@ -1299,7 +1299,7 @@ fn natural_rank(value: &str) -> String {
     out
 }
 
-/// Value/label pairs for a published dropdown. Other columns stay on the server.
+/// Value/label pairs for a table-backed dropdown. Other columns stay on the server.
 pub async fn dropdown_options(repo: &ClientRepository, spec: &DropdownOptions) -> Result<Vec<Value>, String> {
     if spec.table_id.is_empty() || spec.value_key.is_empty() {
         return Ok(Vec::new());

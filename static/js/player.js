@@ -146,16 +146,29 @@ function ripleyEmbedFrame(src, ratio, allow) {
 function ripleySecretToggle() {
   return '<button type="button" data-secret-toggle aria-label="Show typed text" style="justify-self:end;border:0;background:transparent;color:#94a3b8;font:600 12px system-ui,sans-serif;cursor:pointer;">Show</button>';
 }
-async function ripleyRefreshDropdowns(root, layout, clientId) {
+function ripleyPreviewAuthHeaders() {
+  var headers = {};
+  try {
+    var tok = localStorage.getItem('signage.adminToken');
+    if (tok) headers.Authorization = tok.indexOf('Bearer ') === 0 ? tok : ('Bearer ' + tok);
+  } catch (_e) {}
+  return headers;
+}
+async function ripleyRefreshDropdowns(root, layout, clientId, mode) {
   if (!root || !root.querySelectorAll || !layout) return;
+  var preview = mode === 'preview';
   var selects = root.querySelectorAll('select[data-options-from="table"]');
   for (var i = 0; i < selects.length; i++) {
     var select = selects[i];
     var widget = select.getAttribute('data-options-widget') || '';
     var current = select.value;
-    var url = '/api/data/options?client_id=' + encodeURIComponent(clientId || PLAYER_CLIENT_ID || '') + '&layout_id=' + encodeURIComponent(layout.id || '') + '&widget=' + encodeURIComponent(widget);
+    var url = preview
+      ? '/api/data/options/preview?layout_id=' + encodeURIComponent(layout.id || '') + '&widget=' + encodeURIComponent(widget)
+      : '/api/data/options?client_id=' + encodeURIComponent(clientId || PLAYER_CLIENT_ID || '') + '&layout_id=' + encodeURIComponent(layout.id || '') + '&widget=' + encodeURIComponent(widget);
     try {
-      var res = await playerFetch(url);
+      var res = preview
+        ? await window.fetch(url, { cache: 'no-store', headers: ripleyPreviewAuthHeaders() })
+        : await playerFetch(url);
       if (!res.ok) continue;
       var data = JSON.parse(await readPlayerTextBounded(res));
       var options = (data && data.options) || [];
@@ -3752,6 +3765,9 @@ if (ripleyPreviewMode || ripleyEmbedMode) {
   window.RipleyPreviewRenderer = {
     buildWidgetHTML: buildWidgetHTML,
     refreshDataTables: ripleyRefreshDataTables,
+    refreshDropdowns: function (root, layout) {
+      return ripleyRefreshDropdowns(root, layout, '', 'preview');
+    },
     bindInteractiveKeyboardRuntime: bindInteractiveKeyboardRuntime,
   };
   if (ripleyEmbedMode) {
