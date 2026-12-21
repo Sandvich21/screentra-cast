@@ -806,7 +806,7 @@ impl ClientRepository {
             }
         }
 
-    async fn list_client_displays(
+    pub(crate) async fn list_client_displays(
         &self,
         client_id: &str,
     ) -> Result<(bool, Option<String>, Vec<crate::records::ClientDisplayRecord>), String> {

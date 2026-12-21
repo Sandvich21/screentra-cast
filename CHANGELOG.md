@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- Overlapping display power schedules on the same display now resolve to one state each scheduler tick (`Power Off` > `Display Sleep` > `Power On`), so a sleep window no longer fights an overlapping power-on window. The schedule editor warns when enabled power windows overlap.
+
 ## [v0.1.22-rc.7] — 2026-12-21 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-21-0.1.22-rc.7.md`](docs/release-notes/2026-12-21-0.1.22-rc.7.md). Not the latest stable release; `v0.1.20` is.
