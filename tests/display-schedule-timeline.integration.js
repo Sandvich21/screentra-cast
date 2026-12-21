@@ -8,7 +8,7 @@ const vm = require('node:vm');
 
 const appSource = fs.readFileSync(path.join(__dirname, '..', 'static', 'js', 'app.js'), 'utf8');
 const indexSource = fs.readFileSync(path.join(__dirname, '..', 'static', 'index.html'), 'utf8');
-assert.match(indexSource, /\/js\/app\.js\?v=20261217-multiple-daily-schedule-intervals/, 'browser cache should be busted for multi-interval schedules');
+assert.match(indexSource, /\/js\/app\.js\?v=20261221-power-schedule-overlap/, 'browser cache should be busted for power schedule overlap warnings');
 assert.match(appSource, /<label>Weekly Schedule<\/label>/, 'schedule form should show a weekly timetable');
 assert.ok(appSource.includes('sched-add-interval') && appSource.includes('sched-remove-interval'), 'each weekday should expose add/remove interval controls');
 assert.ok(appSource.includes('sched-extra-start') && appSource.includes('sched-extra-end'), 'additional intervals should have editable time inputs');

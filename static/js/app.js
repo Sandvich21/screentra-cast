@@ -413,6 +413,118 @@ function buildPowerSchedulePayload({ targetClient, displayOption, action, contro
     };
 }
 
+const POWER_SCHEDULE_ACTIONS = ['power_on', 'power_off', 'display_sleep'];
+const POWER_ACTION_LABELS = {
+    power_on: 'Power On',
+    display_sleep: 'Display Sleep',
+    power_off: 'Power Off',
+};
+
+function powerScheduleDisplayTarget(schedule) {
+    const client = String(schedule?.target_client || '').trim();
+    const rawIndex = schedule?.display_index;
+    const parsed = Number(rawIndex);
+    const allDisplays = rawIndex === null || rawIndex === undefined || rawIndex === ''
+        || (Number.isInteger(parsed) && parsed < 0);
+    return {
+        client,
+        displayIndex: allDisplays ? null : (Number.isInteger(parsed) ? parsed : 0),
+        allDisplays,
+    };
+}
+
+function powerSchedulesShareDisplay(left, right) {
+    const a = powerScheduleDisplayTarget(left);
+    const b = powerScheduleDisplayTarget(right);
+    if (!a.client || a.client !== b.client) return false;
+    if (a.allDisplays || b.allDisplays) return true;
+    return a.displayIndex === b.displayIndex;
+}
+
+function powerScheduleIsEnabled(schedule) {
+    if (!POWER_SCHEDULE_ACTIONS.includes(schedule?.action)) return false;
+    const windows = Array.isArray(schedule.day_windows) ? schedule.day_windows : [];
+    if (windows.length) return windows.some(window => window?.enabled);
+    const mask = Number(schedule.day_of_week);
+    return mask === -1 || mask === 127 || mask > 0;
+}
+
+function powerScheduleWeeklyRanges(schedule) {
+    const ranges = [];
+    const windows = Array.isArray(schedule?.day_windows) ? schedule.day_windows : [];
+    const source = windows.length
+        ? windows
+        : Array.from({ length: 7 }, (_, day) => ({
+            day,
+            enabled: Number(schedule?.day_of_week) === -1
+                || Number(schedule?.day_of_week) === 127
+                || (Number(schedule?.day_of_week) & (1 << day)) !== 0,
+            start_time: schedule?.start_time,
+            end_time: schedule?.end_time,
+        }));
+    for (const window of source) {
+        if (!window?.enabled) continue;
+        const day = Number(window.day);
+        if (!Number.isInteger(day) || day < 0 || day > 6) continue;
+        const intervals = Array.isArray(window.intervals) && window.intervals.length
+            ? window.intervals
+            : [{ start_time: window.start_time, end_time: window.end_time }];
+        for (const interval of intervals) {
+            const start = scheduleTimeToMinutes(interval.start_time);
+            const end = scheduleTimeToMinutes(interval.end_time);
+            if (start === null || end === null || start === end) continue;
+            const absoluteStart = day * 1440 + start;
+            // Inclusive end minute, matching the scheduler's active window.
+            const absoluteEnd = day * 1440 + end + (end < start ? 1440 : 0) + 1;
+            ranges.push([absoluteStart, absoluteEnd]);
+        }
+    }
+    return ranges;
+}
+
+function weeklyPowerRangesOverlap(leftRanges, rightRanges) {
+    for (const [leftStart, leftEnd] of leftRanges) {
+        for (const [rightStart, rightEnd] of rightRanges) {
+            if ([-10080, 0, 10080].some(shift => leftStart < rightEnd + shift && rightStart + shift < leftEnd)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+function findPowerScheduleOverlaps(candidate, schedules) {
+    if (!powerScheduleIsEnabled(candidate)) return [];
+    const candidateRanges = powerScheduleWeeklyRanges(candidate);
+    if (!candidateRanges.length) return [];
+    return (Array.isArray(schedules) ? schedules : []).filter(other => {
+        if (!other || other.id && candidate.id && other.id === candidate.id) return false;
+        if (!powerScheduleIsEnabled(other)) return false;
+        if (other.action === candidate.action) return false;
+        if (!powerSchedulesShareDisplay(candidate, other)) return false;
+        return weeklyPowerRangesOverlap(candidateRanges, powerScheduleWeeklyRanges(other));
+    });
+}
+
+function formatPowerScheduleOverlapWarning(overlaps) {
+    if (!overlaps.length) return '';
+    const names = overlaps.map(schedule => {
+        const action = POWER_ACTION_LABELS[schedule.action] || schedule.action;
+        const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+        const windows = Array.isArray(schedule.day_windows) ? schedule.day_windows.filter(window => window?.enabled) : [];
+        const when = windows.length
+            ? windows.sort((a, b) => Number(a.day) - Number(b.day)).map(window => {
+                const intervals = Array.isArray(window.intervals) && window.intervals.length
+                    ? window.intervals
+                    : [{ start_time: window.start_time, end_time: window.end_time }];
+                return `${days[Number(window.day)]} ${intervals.map(interval => `${interval.start_time}–${interval.end_time}`).join(', ')}`;
+            }).join(' · ')
+            : `${schedule.start_time}–${schedule.end_time}`;
+        return `${action} (${when})`;
+    });
+    return `Overlaps ${names.join('; ')}. When windows overlap, Power Off > Display Sleep > Power On.`;
+}
+
 
 /**
  * Copy text to clipboard. Prefers the async Clipboard API; falls back to the
@@ -1735,6 +1847,7 @@ const App = {
             // Paint the primary schedule rows as soon as their endpoint returns.
             const schedules = await API.listSchedules();
             if (loadId !== this._schedulesLoadId) return;
+            this._schedulesCache = schedules;
             const powerActions = ['power_on', 'power_off', 'display_sleep'];
             const needsScheduleTargets = schedules.some(s => !powerActions.includes(s.action));
             this.renderSchedules(schedules, [], [], []);
@@ -2618,6 +2731,7 @@ const App = {
                 const actionLabel = isSettings ? 'DDC Brightness / Contrast' : s.action === 'power_on' ? 'Power On' : s.action === 'display_sleep' ? 'Display Sleep' : 'Power Off';
                 const settingSummary = isSettings ? ` &nbsp;|&nbsp; Brightness <strong>${s.brightness === null || s.brightness === undefined ? '—' : esc(String(s.brightness))}</strong> · Contrast <strong>${s.contrast === null || s.contrast === undefined ? '—' : esc(String(s.contrast))}</strong>` : '';
                 const endSummary = s.end_action === 'power_on' ? ' &nbsp;|&nbsp; End: <strong>Power On</strong>' : '';
+                const overlapWarning = isSettings ? '' : formatPowerScheduleOverlapWarning(findPowerScheduleOverlaps(s, powerSchedules));
                 card.innerHTML = `
                     <div style="display:flex; flex-direction:column; gap:0.2rem;">
                         <div style="font-weight:bold; font-size:1rem;">
@@ -2628,6 +2742,7 @@ const App = {
                             Display <strong>${esc(String(displayIdx))}</strong> &nbsp;|&nbsp;
                             <strong>${actionLabel}</strong> via <strong>${esc(method)}</strong>${settingSummary}${endSummary}
                         </div>
+                        ${overlapWarning ? `<div class="sched-power-overlap-warning" style="font-size:0.75rem; color:#f59e0b; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.3); border-radius:4px; padding:0.4rem 0.5rem; margin-top:0.35rem;">⚠️ ${esc(overlapWarning)}</div>` : ''}
                     </div>
                     <div style="display:flex; gap:0.5rem;">
                         <button class="btn btn-secondary btn-sm edit-schedule-btn" data-id="${esc(s.id)}" data-action="${esc(s.action)}">Edit</button>
@@ -2809,6 +2924,14 @@ const App = {
         // /api/displays endpoint describes the server host, so using it here
         // made the form show stale values such as Virtual-1.
         const [clients, layouts] = await Promise.all([API.getClients(), API.getLayouts()]);
+        if (!Array.isArray(allSchedules)) {
+            try {
+                allSchedules = this._schedulesCache || await API.listSchedules();
+            } catch (_) {
+                allSchedules = this._schedulesCache || [];
+            }
+        }
+        this._schedulesCache = allSchedules;
 
         const existing = scheduleId ? allSchedules.find(s => s.id === scheduleId) : null;
 
@@ -2906,7 +3029,8 @@ const App = {
                     </div>
                     <div id="sched-power-state-preview" style="font-size:0.85rem; color:var(--text-dim); padding:0.5rem; background:var(--bg-elev); border-radius:4px; text-align:center;">
                         Will send: <strong id="sched-cmd-preview">—</strong> via <strong id="sched-method-preview">—</strong>
-                    </div>`;
+                    </div>
+                    <div id="sched-power-overlap-warning" hidden style="font-size:0.75rem; color:#f59e0b; background:rgba(245,158,11,0.1); border:1px solid rgba(245,158,11,0.3); border-radius:4px; padding:0.5rem;"></div>`;
         } else {
             modalTitle = existing ? 'Edit Layout Schedule' : 'New Layout Schedule';
             targetSection = `
@@ -2988,6 +3112,7 @@ ${targetSection}
 
         // Each day retains its own enabled state and recurring time intervals.
         const dayWindows = initialDayWindows.map(window => ({ ...window }));
+        let refreshPowerOverlapWarning = () => {};
         const grid = overlay.querySelector('#sched-day-grid');
         const minuteToTime = minute => `${String(Math.floor(minute / 60) % 24).padStart(2, '0')}:${String(minute % 60).padStart(2, '0')}`;
         const currentDayMask = () => dayWindows.reduce((mask, window) => window.enabled ? mask | (1 << window.day) : mask, 0);
@@ -3018,6 +3143,7 @@ ${targetSection}
                 ? active.map(window => `${dayLongNames[window.day]} ${window.intervals.map(interval => `${interval.start_time || '—'}–${interval.end_time || '—'}`).join(', ')}`).join(' · ')
                 : 'No active days selected';
             overlay.querySelector('#sched-day-mask').value = currentDayMask();
+            refreshPowerOverlapWarning();
         }
 
         function renderDayRows() {
@@ -3325,10 +3451,42 @@ ${targetSection}
                 methodPreview.textContent = labels[method] || method;
                 warning.style.display = !isSettings && method === 'ddc' && action === 'power_on' ? 'block' : 'none';
             }
-            clientSel.onchange = () => loadDisplaysForClient(clientSel.value);
-            actionSel.onchange = updatePreview;
+            const overlapWarningEl = overlay.querySelector('#sched-power-overlap-warning');
+            refreshPowerOverlapWarning = () => {
+                if (!overlapWarningEl) return;
+                const action = actionSel.value;
+                if (!POWER_SCHEDULE_ACTIONS.includes(action) || !clientSel.value || displaySel.value === '') {
+                    overlapWarningEl.hidden = true;
+                    overlapWarningEl.textContent = '';
+                    return;
+                }
+                const candidate = {
+                    id: existing ? existing.id : '',
+                    action,
+                    target_client: clientSel.value,
+                    display_index: Number.parseInt(displaySel.value, 10),
+                    day_of_week: currentDayMask(),
+                    start_time: dayWindows.find(window => window.enabled)?.intervals?.[0]?.start_time || '09:00',
+                    end_time: dayWindows.find(window => window.enabled)?.intervals?.[0]?.end_time || '17:00',
+                    day_windows: dayWindows,
+                };
+                const overlaps = findPowerScheduleOverlaps(candidate, allSchedules);
+                const message = formatPowerScheduleOverlapWarning(overlaps);
+                overlapWarningEl.hidden = !message;
+                overlapWarningEl.textContent = message ? `⚠️ ${message}` : '';
+            };
+            clientSel.onchange = async () => {
+                await loadDisplaysForClient(clientSel.value);
+                refreshPowerOverlapWarning();
+            };
+            displaySel.onchange = refreshPowerOverlapWarning;
+            actionSel.onchange = () => {
+                updatePreview();
+                refreshPowerOverlapWarning();
+            };
             methodSel.onchange = updatePreview;
             updatePreview();
+            refreshPowerOverlapWarning();
 
             // If editing existing, load its displays
             if (existingClientId) {

@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use chrono::{DateTime, Datelike, Local, Timelike};
 
@@ -191,6 +191,96 @@ fn default_end_action() -> String {
     "none".to_string()
 }
 
+/// Desired display power after overlapping schedules are combined.
+/// Higher rank wins: `power_off` > `display_sleep` > `power_on`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesiredPower {
+    On,
+    Sleep,
+    Off,
+}
+
+impl DesiredPower {
+    fn rank(self) -> u8 {
+        match self {
+            Self::Off => 3,
+            Self::Sleep => 2,
+            Self::On => 1,
+        }
+    }
+
+    fn from_action(action: &str) -> Option<Self> {
+        match action {
+            "power_off" => Some(Self::Off),
+            "display_sleep" => Some(Self::Sleep),
+            "power_on" => Some(Self::On),
+            _ => None,
+        }
+    }
+
+    fn as_action(self) -> &'static str {
+        match self {
+            Self::On => "power_on",
+            Self::Sleep => "display_sleep",
+            Self::Off => "power_off",
+        }
+    }
+
+    fn command_state(self) -> &'static str {
+        match self {
+            Self::On => "on",
+            Self::Sleep => "sleep",
+            Self::Off => "off",
+        }
+    }
+
+    fn wants_on(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
+fn is_power_action(action: &str) -> bool {
+    DesiredPower::from_action(action).is_some()
+}
+
+fn schedule_action(schedule: &ScheduleEntry) -> &str {
+    if schedule.action.is_empty() {
+        "switch_layout"
+    } else {
+        schedule.action.as_str()
+    }
+}
+
+/// Stored rows always have a display index. A missing index is display 0,
+/// matching the scheduler's historical default. Negative indexes are treated
+/// as a device-wide / all-displays target so they combine with per-display
+/// schedules on the same client.
+fn schedule_display_index(schedule: &ScheduleEntry) -> i32 {
+    schedule.display_index.unwrap_or(0)
+}
+
+fn schedule_targets_all_displays(schedule: &ScheduleEntry) -> bool {
+    schedule.display_index.is_some_and(|index| index < 0)
+}
+
+fn resolve_desired_power<I>(states: I) -> Option<DesiredPower>
+where
+    I: IntoIterator<Item = DesiredPower>,
+{
+    states.into_iter().max_by_key(|state| state.rank())
+}
+
+fn pick_winning_power_schedule<'a>(
+    schedules: &[&'a ScheduleEntry],
+    desired: DesiredPower,
+) -> Option<&'a ScheduleEntry> {
+    schedules
+        .iter()
+        .copied()
+        .filter(|schedule| DesiredPower::from_action(schedule_action(schedule)) == Some(desired))
+        .min_by(|left, right| left.id.cmp(&right.id))
+}
+
 /// Background scheduler started from `main.rs`.
 ///
 /// Tick interval: 30 seconds. All times are minute-resolution - a
@@ -240,7 +330,7 @@ async fn apply_repository_schedules_at(
         );
     }
     let now_rfc = chrono::Utc::now().to_rfc3339();
-    for schedule in active {
+    for schedule in &active {
         let action = if schedule.action.is_empty() {
             "switch_layout"
         } else {
@@ -308,7 +398,8 @@ async fn apply_repository_schedules_at(
                 apply_repository_display_settings_action(repository, &schedule, &now_rfc).await?;
             }
             "power_on" | "display_sleep" | "power_off" => {
-                apply_repository_power_action(repository, &schedule, action, &now_rfc).await?;
+                // Power schedules are resolved together per display after this
+                // loop so overlapping windows cannot queue conflicting commands.
             }
             other => {
                 let message = format!("unknown action '{other}'");
@@ -343,6 +434,14 @@ async fn apply_repository_schedules_at(
     )
     .into_iter()
     .collect();
+    let unresolved_power_targets = apply_resolved_display_power(
+        repository,
+        &active,
+        &all_schedules,
+        &ended_ids,
+        &now_rfc,
+    )
+    .await?;
     for schedule in &all_schedules {
         let is_active = current_active.contains(&schedule.id);
         if is_active {
@@ -350,7 +449,13 @@ async fn apply_repository_schedules_at(
             continue;
         }
         if ended_ids.contains(&schedule.id) {
-            if apply_repository_end_action(repository, schedule, &now_rfc).await? {
+            let target = schedule.target_client.as_deref().unwrap_or("");
+            let display_index = schedule_display_index(schedule);
+            let still_pending = unresolved_power_targets.iter().any(|(client, index)| {
+                client == target
+                    && (schedule_targets_all_displays(schedule) || *index == display_index)
+            });
+            if !still_pending {
                 repository.set_schedule_runtime_active(&schedule.id, false).await?;
             }
         } else {
@@ -432,36 +537,206 @@ async fn apply_repository_display_settings_action(
     Ok(())
 }
 
-async fn apply_repository_power_action(
+async fn client_display_indexes(
+    repository: &crate::api::ClientRepository,
+    client_id: &str,
+    schedules: &[ScheduleEntry],
+) -> Result<Vec<i32>, String> {
+    let mut indexes: HashSet<i32> = HashSet::new();
+    if let Ok((_, _, displays)) = repository.list_client_displays(client_id).await {
+        for display in displays {
+            if let Ok(index) = i32::try_from(display.display_index) {
+                indexes.insert(index);
+            }
+        }
+    }
+    for schedule in schedules {
+        if schedule.target_client.as_deref() == Some(client_id) && is_power_action(schedule_action(schedule))
+        {
+            if !schedule_targets_all_displays(schedule) {
+                indexes.insert(schedule_display_index(schedule));
+            }
+        }
+    }
+    if indexes.is_empty() {
+        indexes.insert(0);
+    }
+    let mut indexes: Vec<i32> = indexes.into_iter().collect();
+    indexes.sort_unstable();
+    Ok(indexes)
+}
+
+fn displays_covered_by_schedule(schedule: &ScheduleEntry, client_indexes: &[i32]) -> Vec<i32> {
+    if schedule_targets_all_displays(schedule) {
+        client_indexes.to_vec()
+    } else {
+        vec![schedule_display_index(schedule)]
+    }
+}
+
+/// Resolve one desired power state per `(client, display)` and queue at most
+/// one command for that display. Returns targets that still need a retry.
+async fn apply_resolved_display_power(
+    repository: &crate::api::ClientRepository,
+    active: &[ScheduleEntry],
+    all_schedules: &[ScheduleEntry],
+    ended_ids: &HashSet<String>,
+    now_rfc: &str,
+) -> Result<HashSet<(String, i32)>, String> {
+    let mut unresolved = HashSet::new();
+    let mut clients: HashSet<String> = HashSet::new();
+    for schedule in all_schedules {
+        if !is_power_action(schedule_action(schedule)) {
+            continue;
+        }
+        match schedule.target_client.as_deref().filter(|id| !id.is_empty()) {
+            Some(client_id) => {
+                clients.insert(client_id.to_string());
+            }
+            None if active.iter().any(|item| item.id == schedule.id) => {
+                let action = schedule_action(schedule);
+                let message = format!("{action} schedule {} has no target_client", schedule.id);
+                let _ = repository
+                    .log_schedule_run(&schedule.id, action, "", false, Some(&message), now_rfc)
+                    .await;
+            }
+            None => {}
+        }
+    }
+
+    let mut client_indexes: HashMap<String, Vec<i32>> = HashMap::new();
+    for client_id in &clients {
+        client_indexes.insert(
+            client_id.clone(),
+            client_display_indexes(repository, client_id, all_schedules).await?,
+        );
+    }
+
+    let mut targets: HashSet<(String, i32)> = HashSet::new();
+    for schedule in all_schedules {
+        if !is_power_action(schedule_action(schedule)) {
+            continue;
+        }
+        let Some(client_id) = schedule.target_client.as_deref().filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        let indexes = client_indexes
+            .get(client_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[0]);
+        let relevant = active.iter().any(|item| item.id == schedule.id) || ended_ids.contains(&schedule.id);
+        if !relevant {
+            continue;
+        }
+        for display_index in displays_covered_by_schedule(schedule, indexes) {
+            targets.insert((client_id.to_string(), display_index));
+        }
+    }
+
+    let mut targets: Vec<(String, i32)> = targets.into_iter().collect();
+    targets.sort();
+
+    for (client_id, display_index) in targets {
+        let indexes = client_indexes
+            .get(&client_id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[0]);
+        let covering_active: Vec<&ScheduleEntry> = active
+            .iter()
+            .filter(|schedule| {
+                is_power_action(schedule_action(schedule))
+                    && schedule.target_client.as_deref() == Some(client_id.as_str())
+                    && displays_covered_by_schedule(schedule, indexes).contains(&display_index)
+            })
+            .collect();
+        let covering_ended: Vec<&ScheduleEntry> = all_schedules
+            .iter()
+            .filter(|schedule| {
+                ended_ids.contains(&schedule.id)
+                    && schedule.target_client.as_deref() == Some(client_id.as_str())
+                    && displays_covered_by_schedule(schedule, indexes).contains(&display_index)
+            })
+            .collect();
+
+        let desired = resolve_desired_power(
+            covering_active
+                .iter()
+                .filter_map(|schedule| DesiredPower::from_action(schedule_action(schedule))),
+        );
+        let (desired, source, end_action) = if let Some(desired) = desired {
+            let source = pick_winning_power_schedule(&covering_active, desired)
+                .or_else(|| covering_active.first().copied());
+            (desired, source, false)
+        } else if covering_ended.iter().any(|schedule| schedule.end_action == "power_on") {
+            let source = covering_ended
+                .iter()
+                .copied()
+                .filter(|schedule| schedule.end_action == "power_on")
+                .min_by(|left, right| left.id.cmp(&right.id));
+            (DesiredPower::On, source, true)
+        } else {
+            continue;
+        };
+        let Some(source) = source else {
+            continue;
+        };
+
+        let related_ids: Vec<String> = covering_active
+            .iter()
+            .chain(covering_ended.iter())
+            .map(|schedule| schedule.id.clone())
+            .chain(
+                all_schedules.iter().filter_map(|schedule| {
+                    if is_power_action(schedule_action(schedule))
+                        && schedule.target_client.as_deref() == Some(client_id.as_str())
+                        && displays_covered_by_schedule(schedule, indexes).contains(&display_index)
+                    {
+                        Some(schedule.id.clone())
+                    } else {
+                        None
+                    }
+                }),
+            )
+            .collect();
+
+        let settled = apply_resolved_power_command(
+            repository,
+            source,
+            &client_id,
+            display_index,
+            desired,
+            end_action,
+            &related_ids,
+            now_rfc,
+        )
+        .await?;
+        if !settled {
+            unresolved.insert((client_id, display_index));
+        }
+    }
+    Ok(unresolved)
+}
+
+async fn apply_resolved_power_command(
     repository: &crate::api::ClientRepository,
     schedule: &ScheduleEntry,
-    action: &str,
+    target: &str,
+    display_index: i32,
+    desired: DesiredPower,
+    end_action: bool,
+    related_ids: &[String],
     now_rfc: &str,
-) -> Result<(), String> {
-    let target = schedule.target_client.as_deref().unwrap_or("");
-    if target.is_empty() {
-        let message = format!("{action} schedule {} has no target_client", schedule.id);
-        let _ = repository
-            .log_schedule_run(&schedule.id, action, "", false, Some(&message), now_rfc)
-            .await;
-        return Ok(());
-    }
+) -> Result<bool, String> {
     let method = schedule.control_method.as_deref().unwrap_or("auto");
-    let state = schedule
-        .power_state
-        .as_deref()
-        .unwrap_or(match action {
-            "power_on" => "on",
-            "display_sleep" => "sleep",
-            _ => "off",
-        });
-    let display_index = schedule.display_index.unwrap_or(0);
+    let state = desired.command_state();
     let (command, payload) = power_command(method, state, display_index);
     let payload_json = payload.to_string();
-    let desired_on = scheduled_power_wants_on(&command, &payload, state);
+    let desired_on = desired.wants_on();
     if scheduled_power_already_satisfied(
         repository,
-        schedule,
+        target,
+        display_index,
+        related_ids,
         &command,
         &payload_json,
         desired_on,
@@ -469,12 +744,14 @@ async fn apply_repository_power_action(
     .await?
     {
         log::debug!(
-            "Scheduler skipped {command} for {target}: display already in scheduled power state"
+            "Scheduler skipped {command} for {target} display {display_index}: already in resolved power state {}",
+            desired.as_action()
         );
-        return Ok(());
+        return Ok(true);
     }
+    let requested_by = if end_action { "scheduler-end" } else { "scheduler" };
     match repository
-        .queue_client_command(target, &command, Some(&payload_json), now_rfc, Some("scheduler"))
+        .queue_client_command(target, &command, Some(&payload_json), now_rfc, Some(requested_by))
         .await
     {
         Ok(()) => {
@@ -507,74 +784,42 @@ async fn apply_repository_power_action(
             {
                 log::warn!("scheduler: audit event client_command_create for {target} not recorded: {error}");
             }
-            let message = format!(
-                "queued {command} via {method} state={}",
-                if desired_on { "on" } else { "off" }
-            );
+            let message = if end_action {
+                format!("queued end action {command} state=on")
+            } else {
+                format!(
+                    "queued {command} via {method} state={}",
+                    if desired_on { "on" } else { "off" }
+                )
+            };
+            let action = if end_action { "end_power_on" } else { command.as_str() };
             let _ = repository
                 .log_schedule_run(
                     &schedule.id,
-                    &command,
+                    action,
                     target,
                     true,
                     Some(&message),
                     now_rfc,
                 )
                 .await;
+            Ok(true)
         }
         Err(error) => {
+            let action = if end_action { "end_power_on" } else { command.as_str() };
             let _ = repository
                 .log_schedule_run(
                     &schedule.id,
-                    &command,
+                    action,
                     target,
                     false,
                     Some(&error),
                     now_rfc,
                 )
                 .await;
+            Ok(false)
         }
     }
-    Ok(())
-}
-
-async fn apply_repository_end_action(
-    repository: &crate::api::ClientRepository,
-    schedule: &ScheduleEntry,
-    now_rfc: &str,
-) -> Result<bool, String> {
-    let target = schedule.target_client.as_deref().unwrap_or("");
-    if target.is_empty() {
-        let message = format!("end action for schedule {} has no target_client", schedule.id);
-        let _ = repository
-            .log_schedule_run(&schedule.id, "end_power_on", "", false, Some(&message), now_rfc)
-            .await;
-        return Ok(false);
-    }
-    let method = schedule.control_method.as_deref().unwrap_or("auto");
-    let display_index = schedule.display_index.unwrap_or(0);
-    let (command, payload) = power_command(method, "on", display_index);
-    let payload_json = payload.to_string();
-    if scheduled_power_command_pending(repository, target, &command, &payload_json).await? {
-        return Ok(false);
-    }
-    if scheduled_power_already_satisfied(repository, schedule, &command, &payload_json, true).await? {
-        log::debug!(
-            "Scheduler skipped end action {command} for {target}: display already on"
-        );
-        return Ok(true);
-    }
-    let result = repository
-        .queue_client_command(target, &command, Some(&payload_json), now_rfc, Some("scheduler-end"))
-        .await;
-    let (success, message) = match result {
-        Ok(()) => (true, format!("queued end action {command} state=on")),
-        Err(error) => (false, error),
-    };
-    let _ = repository
-        .log_schedule_run(&schedule.id, "end_power_on", target, success, Some(&message), now_rfc)
-        .await;
-    Ok(success)
 }
 
 async fn scheduled_power_command_pending(
@@ -591,16 +836,6 @@ async fn scheduled_power_command_pending(
         }))
 }
 
-fn scheduled_power_wants_on(command: &str, payload: &serde_json::Value, state: &str) -> bool {
-    if command == "display_power" {
-        return payload.get("state").and_then(|value| value.as_str()) == Some("on");
-    }
-    if command == "ddc_set" {
-        return payload.get("value").and_then(|value| value.as_i64()) == Some(1);
-    }
-    state == "on"
-}
-
 fn schedule_run_matches_power_state(run: &crate::models::ScheduleRun, desired_on: bool) -> bool {
     let wanted = if desired_on { "state=on" } else { "state=off" };
     run.success
@@ -611,24 +846,25 @@ fn schedule_run_matches_power_state(run: &crate::models::ScheduleRun, desired_on
 }
 
 /// Skip a scheduled power command when the display is already in the desired
-/// state, the same command is already pending, or this window already applied it.
+/// state, the same command is already pending, or this display already applied it.
 async fn scheduled_power_already_satisfied(
     repository: &crate::api::ClientRepository,
-    schedule: &ScheduleEntry,
+    target: &str,
+    display_index: i32,
+    related_ids: &[String],
     command: &str,
     payload_json: &str,
     desired_on: bool,
 ) -> Result<bool, String> {
-    let Some(target) = schedule.target_client.as_deref().filter(|id| !id.is_empty()) else {
+    if target.is_empty() {
         return Ok(false);
-    };
+    }
     if scheduled_power_command_pending(repository, target, command, payload_json).await? {
         return Ok(true);
     }
 
-    let display_index = i64::from(schedule.display_index.unwrap_or(0));
     let reported_enabled = repository
-        .get_client_display_enabled(target, display_index)
+        .get_client_display_enabled(target, i64::from(display_index))
         .await?;
     // Heartbeat `enabled` is the DRM/DPMS output state. CEC/DDC can leave that
     // bit unchanged, so those methods rely on the last successful run instead.
@@ -641,16 +877,30 @@ async fn scheduled_power_already_satisfied(
         }
     }
 
-    let window_already_active = repository
-        .get_schedule_runtime_active(&schedule.id)
-        .await?
-        .unwrap_or(false);
+    let mut window_already_active = false;
+    let mut latest_run: Option<crate::models::ScheduleRun> = None;
+    for schedule_id in related_ids {
+        if repository
+            .get_schedule_runtime_active(schedule_id)
+            .await?
+            .unwrap_or(false)
+        {
+            window_already_active = true;
+        }
+        if let Some(run) = repository.latest_schedule_run(schedule_id).await? {
+            let replace = latest_run.as_ref().is_none_or(|current| {
+                run.occurred_at > current.occurred_at
+                    || (run.occurred_at == current.occurred_at && run.id > current.id)
+            });
+            if replace {
+                latest_run = Some(run);
+            }
+        }
+    }
     if !window_already_active {
         return Ok(false);
     }
-    Ok(repository
-        .latest_schedule_run(&schedule.id)
-        .await?
+    Ok(latest_run
         .as_ref()
         .is_some_and(|run| schedule_run_matches_power_state(run, desired_on)))
 }
@@ -1598,5 +1848,317 @@ mod tests {
             .expect("count")
             .get(0);
         assert_eq!(queued, 0);
+    }
+
+    fn monday_at(hour: u32, minute: u32) -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 9, 14, hour, minute, 0).unwrap()
+    }
+
+    fn tuesday_at(hour: u32, minute: u32) -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 9, 15, hour, minute, 0).unwrap()
+    }
+
+    fn friday_at(hour: u32, minute: u32) -> DateTime<Local> {
+        Local.with_ymd_and_hms(2026, 9, 18, hour, minute, 0).unwrap()
+    }
+
+    fn live_device_power_on_schedule(client_id: &str) -> ScheduleEntry {
+        let mut sched = dpms_power_schedule("sched-a-on", client_id, "power_on");
+        sched.day_of_week = 1 << 1;
+        sched.start_time = "07:20".to_string();
+        sched.end_time = "17:00".to_string();
+        sched
+    }
+
+    fn live_device_sleep_schedule(client_id: &str) -> ScheduleEntry {
+        let mut sched = dpms_power_schedule("sched-b-sleep", client_id, "display_sleep");
+        sched.power_state = Some("sleep".to_string());
+        sched.day_of_week = (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4);
+        sched.start_time = "14:35".to_string();
+        sched.end_time = "07:30".to_string();
+        sched.end_action = "power_on".to_string();
+        sched
+    }
+
+    async fn queued_power_state(db: &PostgresStore, client_id: &str) -> Option<String> {
+        db.get_client_command(client_id)
+            .await
+            .expect("command")
+            .and_then(|command| {
+                let payload = command.2?;
+                serde_json::from_str::<serde_json::Value>(&payload)
+                    .ok()?
+                    .get("state")?
+                    .as_str()
+                    .map(str::to_string)
+            })
+    }
+
+    async fn ack_and_set_display(db: &PostgresStore, client_id: &str, enabled: bool) {
+        db.clear_client_command(client_id).await.expect("ack");
+        db.client_for_tests()
+            .await
+            .execute(
+                "UPDATE client_displays SET enabled=$2 WHERE client_id=$1 AND display_index=0",
+                &[&client_id, &enabled],
+            )
+            .await
+            .expect("set display enabled");
+    }
+
+    #[test]
+    fn overlapping_power_precedence_is_off_then_sleep_then_on() {
+        assert_eq!(
+            resolve_desired_power([DesiredPower::On, DesiredPower::Sleep, DesiredPower::Off]),
+            Some(DesiredPower::Off)
+        );
+        assert_eq!(
+            resolve_desired_power([DesiredPower::On, DesiredPower::Sleep]),
+            Some(DesiredPower::Sleep)
+        );
+        assert_eq!(resolve_desired_power([DesiredPower::On]), Some(DesiredPower::On));
+        assert_eq!(resolve_desired_power([]), None);
+    }
+
+    #[test]
+    fn overnight_sleep_window_covers_the_next_morning_until_end() {
+        let sleep = live_device_sleep_schedule("client");
+        assert!(!sleep.is_active_at("07:20", 1), "Monday morning is before the sleep window");
+        assert!(sleep.is_active_at("14:35", 1));
+        assert!(sleep.is_active_at("17:00", 1));
+        assert!(sleep.is_active_at("01:30", 2), "Tuesday 01:30 is Monday's overnight tail");
+        assert!(sleep.is_active_at("07:30", 2), "overnight windows stay active through the end minute");
+        assert!(!sleep.is_active_at("07:31", 2));
+        assert!(sleep.is_active_at("07:30", 5), "Friday morning is Thursday's overnight tail");
+        assert!(!sleep.is_active_at("07:31", 5));
+        assert!(!sleep.is_active_at("15:00", 0), "Sunday is outside Mon-Thu");
+    }
+
+    #[tokio::test]
+    async fn live_device_overlap_resolves_to_sleep_once_without_oscillation() {
+        let db = fresh_db().await;
+        insert_power_client(&db, "kiosk-54", Some(true)).await;
+        db.create_schedule(&live_device_power_on_schedule("kiosk-54"))
+            .await
+            .expect("power_on schedule");
+        db.create_schedule(&live_device_sleep_schedule("kiosk-54"))
+            .await
+            .expect("sleep schedule");
+
+        tick(&db, monday_at(14, 35)).await.expect("overlap start");
+        assert_eq!(queued_command_count(&db, "kiosk-54").await, 1);
+        assert_eq!(queued_power_state(&db, "kiosk-54").await.as_deref(), Some("off"));
+        ack_and_set_display(&db, "kiosk-54", false).await;
+
+        for minute in [36, 40, 50] {
+            tick(&db, monday_at(14, minute)).await.expect("repeat overlap tick");
+            assert_eq!(
+                queued_command_count(&db, "kiosk-54").await,
+                0,
+                "overlapping windows must not re-queue at 14:{minute}"
+            );
+        }
+        tick(&db, monday_at(16, 59)).await.expect("late overlap");
+        assert_eq!(queued_command_count(&db, "kiosk-54").await, 0);
+        tick(&db, monday_at(17, 0)).await.expect("power_on inclusive end");
+        assert_eq!(
+            queued_command_count(&db, "kiosk-54").await,
+            0,
+            "17:00 is still inside the sleep window"
+        );
+    }
+
+    #[tokio::test]
+    async fn overlapping_power_off_beats_sleep_and_on() {
+        let db = fresh_db().await;
+        insert_power_client(&db, "precedence-client", Some(true)).await;
+        let mut on = dpms_power_schedule("prec-on", "precedence-client", "power_on");
+        on.start_time = "07:00".to_string();
+        on.end_time = "18:00".to_string();
+        let mut sleep = dpms_power_schedule("prec-sleep", "precedence-client", "display_sleep");
+        sleep.power_state = Some("sleep".to_string());
+        sleep.start_time = "12:00".to_string();
+        sleep.end_time = "16:00".to_string();
+        let mut off = dpms_power_schedule("prec-off", "precedence-client", "power_off");
+        off.start_time = "13:00".to_string();
+        off.end_time = "15:00".to_string();
+        db.create_schedule(&on).await.expect("on");
+        db.create_schedule(&sleep).await.expect("sleep");
+        db.create_schedule(&off).await.expect("off");
+
+        tick(&db, monday_at(13, 30)).await.expect("all three active");
+        assert_eq!(queued_power_state(&db, "precedence-client").await.as_deref(), Some("off"));
+        ack_and_set_display(&db, "precedence-client", false).await;
+        tick(&db, monday_at(13, 31)).await.expect("repeat");
+        assert_eq!(queued_command_count(&db, "precedence-client").await, 0);
+
+        tick(&db, monday_at(15, 1)).await.expect("off window ended, sleep remains");
+        assert_eq!(queued_command_count(&db, "precedence-client").await, 0);
+        tick(&db, monday_at(16, 1)).await.expect("sleep ended, power_on remains");
+        assert_eq!(queued_power_state(&db, "precedence-client").await.as_deref(), Some("on"));
+    }
+
+    #[tokio::test]
+    async fn overnight_end_action_powers_on_only_after_sleep_window() {
+        let db = fresh_db().await;
+        insert_power_client(&db, "overnight-client", Some(true)).await;
+        db.create_schedule(&live_device_power_on_schedule("overnight-client"))
+            .await
+            .expect("power_on");
+        db.create_schedule(&live_device_sleep_schedule("overnight-client"))
+            .await
+            .expect("sleep");
+
+        tick(&db, monday_at(7, 20)).await.expect("power_on start");
+        assert_eq!(queued_command_count(&db, "overnight-client").await, 0);
+
+        tick(&db, monday_at(14, 35)).await.expect("sleep starts");
+        assert_eq!(queued_power_state(&db, "overnight-client").await.as_deref(), Some("off"));
+        ack_and_set_display(&db, "overnight-client", false).await;
+
+        tick(&db, monday_at(17, 0)).await.expect("power_on ends, sleep continues");
+        assert_eq!(queued_command_count(&db, "overnight-client").await, 0);
+
+        tick(&db, tuesday_at(1, 30)).await.expect("overnight tail");
+        assert_eq!(queued_command_count(&db, "overnight-client").await, 0);
+
+        tick(&db, tuesday_at(7, 30)).await.expect("inclusive sleep end");
+        assert_eq!(queued_command_count(&db, "overnight-client").await, 0);
+
+        tick(&db, tuesday_at(7, 31)).await.expect("end_action power_on");
+        assert_eq!(queued_power_state(&db, "overnight-client").await.as_deref(), Some("on"));
+        ack_and_set_display(&db, "overnight-client", true).await;
+        tick(&db, tuesday_at(7, 32)).await.expect("no repeat wake");
+        assert_eq!(queued_command_count(&db, "overnight-client").await, 0);
+
+        tick(&db, friday_at(7, 31)).await.expect("Friday after Thursday overnight");
+        // Display is already on from Tuesday; Friday 07:31 should stay idle.
+        assert_eq!(queued_command_count(&db, "overnight-client").await, 0);
+    }
+
+    #[tokio::test]
+    async fn end_action_does_not_power_on_while_another_sleep_window_is_active() {
+        let db = fresh_db().await;
+        insert_power_client(&db, "end-block-client", Some(false)).await;
+        let mut short_sleep = dpms_power_schedule("short-sleep", "end-block-client", "display_sleep");
+        short_sleep.power_state = Some("sleep".to_string());
+        short_sleep.start_time = "14:00".to_string();
+        short_sleep.end_time = "15:00".to_string();
+        short_sleep.end_action = "power_on".to_string();
+        let mut long_sleep = dpms_power_schedule("long-sleep", "end-block-client", "display_sleep");
+        long_sleep.power_state = Some("sleep".to_string());
+        long_sleep.start_time = "14:30".to_string();
+        long_sleep.end_time = "16:00".to_string();
+        db.create_schedule(&short_sleep).await.expect("short");
+        db.create_schedule(&long_sleep).await.expect("long");
+
+        tick(&db, monday_at(14, 45)).await.expect("both sleeping");
+        assert_eq!(queued_command_count(&db, "end-block-client").await, 0);
+
+        tick(&db, monday_at(15, 1)).await.expect("short window ended");
+        assert_eq!(
+            queued_command_count(&db, "end-block-client").await,
+            0,
+            "end_action power_on must wait until no sleep/off window remains"
+        );
+    }
+
+    #[tokio::test]
+    async fn power_schedules_on_different_displays_resolve_independently() {
+        let db = fresh_db().await;
+        insert_power_client(&db, "multi-display", Some(true)).await;
+        db.client_for_tests()
+            .await
+            .execute(
+                "INSERT INTO client_displays (client_id, display_index, connector, enabled, last_seen) VALUES ($1, 1, 'HDMI-A-1', true, '2026-09-14T00:00:00Z')",
+                &[&"multi-display"],
+            )
+            .await
+            .expect("second display");
+
+        let mut sleep = dpms_power_schedule("disp0-sleep", "multi-display", "display_sleep");
+        sleep.power_state = Some("sleep".to_string());
+        sleep.display_index = Some(0);
+        let mut on = dpms_power_schedule("disp1-on", "multi-display", "power_on");
+        on.display_index = Some(1);
+        db.create_schedule(&sleep).await.expect("sleep");
+        db.create_schedule(&on).await.expect("on");
+
+        tick(&db, monday_afternoon()).await.expect("first display");
+        let first = db
+            .get_client_command("multi-display")
+            .await
+            .expect("command")
+            .expect("queued");
+        assert!(first.2.as_deref().unwrap_or("").contains("\"display_index\":0"));
+        assert!(first.2.as_deref().unwrap_or("").contains("\"state\":\"off\""));
+        db.clear_client_command("multi-display").await.expect("ack");
+        db.client_for_tests()
+            .await
+            .execute(
+                "UPDATE client_displays SET enabled=false WHERE client_id=$1 AND display_index=0",
+                &[&"multi-display"],
+            )
+            .await
+            .expect("display 0 off");
+
+        tick(&db, monday_afternoon()).await.expect("second display already on");
+        assert_eq!(
+            queued_command_count(&db, "multi-display").await,
+            0,
+            "display 1 is already on, and display 0 is already asleep"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_displays_sleep_overrides_a_specific_display_power_on() {
+        let db = fresh_db().await;
+        insert_power_client(&db, "all-displays-client", Some(true)).await;
+        db.client_for_tests()
+            .await
+            .execute(
+                "INSERT INTO client_displays (client_id, display_index, connector, enabled, last_seen) VALUES ($1, 1, 'HDMI-A-1', true, '2026-09-14T00:00:00Z')",
+                &[&"all-displays-client"],
+            )
+            .await
+            .expect("second display");
+
+        let mut on = dpms_power_schedule("specific-on", "all-displays-client", "power_on");
+        on.display_index = Some(0);
+        let mut sleep = dpms_power_schedule("all-sleep", "all-displays-client", "display_sleep");
+        sleep.power_state = Some("sleep".to_string());
+        sleep.display_index = Some(-1);
+        db.create_schedule(&on).await.expect("on");
+        db.create_schedule(&sleep).await.expect("all sleep");
+
+        tick(&db, monday_afternoon()).await.expect("resolve overlap");
+        let first = db
+            .get_client_command("all-displays-client")
+            .await
+            .expect("command")
+            .expect("queued");
+        let payload = first.2.unwrap_or_default();
+        assert!(payload.contains("\"state\":\"off\""), "{payload}");
+        db.clear_client_command("all-displays-client").await.expect("ack");
+        let index: i32 = serde_json::from_str::<serde_json::Value>(&payload)
+            .ok()
+            .and_then(|value| value.get("display_index")?.as_i64())
+            .unwrap_or(0) as i32;
+        db.client_for_tests()
+            .await
+            .execute(
+                "UPDATE client_displays SET enabled=false WHERE client_id=$1 AND display_index=$2",
+                &[&"all-displays-client", &index],
+            )
+            .await
+            .expect("mark slept display off");
+
+        tick(&db, monday_afternoon()).await.expect("remaining display");
+        let second = db
+            .get_client_command("all-displays-client")
+            .await
+            .expect("command")
+            .expect("queued remaining display");
+        assert!(second.2.as_deref().unwrap_or("").contains("\"state\":\"off\""));
     }
 }
