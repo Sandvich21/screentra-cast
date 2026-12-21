@@ -1,7 +1,8 @@
 /* Interactive data tables: spreadsheet-style designer + records viewer.
  * Talks to /api/data/*. Field keys never change after creation: renaming
  * edits the label, deleting hides (restorable), a type change goes through a
- * conversion preview and keeps the old values in the hidden original field. */
+ * conversion preview. A clean conversion removes the old field; a partial
+ * conversion keeps unconvertible values in the hidden original field. */
 (function () {
   'use strict';
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"'`]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' })[c]);
@@ -672,8 +673,9 @@
               <button class="btn btn-primary" id="dtf-convert-go">Convert</button></div>`;
           convertBox.querySelector('#dtf-convert-go').onclick = async () => {
             try {
-              await api('POST', `/api/data/tables/${encodeURIComponent(this.state.current.table.id)}/fields/${encodeURIComponent(f.id)}/convert`, { type, config: readConfig(type) });
-              this.toast('Field converted; the original is kept as a hidden field');
+              const converted = await api('POST', `/api/data/tables/${encodeURIComponent(this.state.current.table.id)}/fields/${encodeURIComponent(f.id)}/convert`, { type, config: readConfig(type) });
+              const failed = Number((converted && converted.preview && converted.preview.failed) || prev.failed) || 0;
+              this.toast(failed ? 'Field converted; values that did not convert stay in the hidden original field' : 'Field converted');
               this.openTable(this.state.current.table.id);
             } catch (e) { this.toast(e.message, 'err'); }
           };
