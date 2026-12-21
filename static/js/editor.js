@@ -3303,7 +3303,8 @@ const Editor = {
           const finish = () => {
             EditorData.autoFillDropdown(widget, this._ixDraft);
             this.renderCanvas();
-            this.renderProps();
+            if (this.paneMode === 'data' && this.ixRenderDestMenu) this.ixRenderDestMenu();
+            else this.renderProps();
           };
           if (EditorData.ensureLayoutDraft) EditorData.ensureLayoutDraft(this).then(finish).catch(finish);
           else finish();
@@ -3311,7 +3312,10 @@ const Editor = {
         }
         this.saveCurrent();
         this.renderCanvas();
-        if (rerenderKeys[input.dataset.prop]) this.renderProps();
+        if (rerenderKeys[input.dataset.prop]) {
+          if (this.paneMode === 'data' && this.ixRenderDestMenu) this.ixRenderDestMenu();
+          else this.renderProps();
+        }
       };
       if (input.tagName === 'SELECT' || input.type === 'checkbox' || input.type === 'radio') input.onchange = handler;
       else input.oninput = handler;
@@ -3321,14 +3325,16 @@ const Editor = {
         e.preventDefault();
         this._ixDropdownReveal = this._ixDropdownReveal || {};
         this._ixDropdownReveal[btn.dataset.ddReveal] = true;
-        this.renderProps();
+        if (this.paneMode === 'data' && this.ixRenderDestMenu) this.ixRenderDestMenu();
+        else this.renderProps();
       };
     });
     root.querySelectorAll('[data-dd-fix]').forEach((btn) => {
       btn.onclick = () => {
         if (!window.EditorData || !EditorData.applyDropdownFix) return;
         EditorData.applyDropdownFix(this.currentLayout, { widgetId: btn.dataset.ddFix, tableId: btn.dataset.ddTable, valueKey: btn.dataset.ddValue });
-        this.renderProps();
+        if (this.paneMode === 'data' && this.ixRenderDestMenu) this.ixRenderDestMenu();
+        else this.renderProps();
       };
     });
     root.querySelectorAll('[data-list-more]').forEach((details) => {

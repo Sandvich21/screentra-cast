@@ -298,11 +298,14 @@
     return '';
   }
 
-  function applyPreset(name, D, layout, fields) {
+  function applyPreset(name, D, layout, fields, opts) {
+    opts = opts || {};
     const ru = ensureRowUpdate(D);
-    D._suggested = {};
+    if (!opts.keepExisting) D._suggested = {};
+    else D._suggested = D._suggested || {};
     const widgets = formWidgetsOf(layout || { widgets: [] });
     const match = widgets.find((w) => w.id === ru.match_widget_id) || widgets.find((w) => (w.type || w.widget_type) === 'dropdown') || widgets[0];
+    D._presetName = name;
     if (name === 'insert') {
       ru.mode = 'insert';
       return { note: '' };
@@ -314,16 +317,18 @@
       if (mapped) ru.match_key = mapped;
     }
     if (name === 'signout') {
-      ru.on_occupied = 'refuse';
-      ru.clear_keys = [];
+      if (!opts.keepExisting) {
+        ru.on_occupied = 'refuse';
+        ru.clear_keys = [];
+      }
       const guard = guessColumn(fields, [/checked[-\s]?out\s*name/, /checked.?out.?name/]);
       const stamp = guessColumn(fields, [/checked[-\s]?out\s*time/, /checked.?out.?(time|at)/]);
-      if (guard) { ru.guard_key = guard; D._suggested.guard_key = true; }
-      if (stamp) { ru.stamp_key = stamp; D._suggested.stamp_key = true; }
+      if (guard && (!opts.keepExisting || !ru.guard_key)) { ru.guard_key = guard; D._suggested.guard_key = true; }
+      if (stamp && (!opts.keepExisting || !ru.stamp_key)) { ru.stamp_key = stamp; D._suggested.stamp_key = true; }
       const drop = widgets.find((w) => w.id === ru.match_widget_id && (w.type || w.widget_type) === 'dropdown');
       if (drop) {
         drop.props = drop.props || {};
-        if (drop.props.options_from === 'table' && guard) {
+        if (drop.props.options_from === 'table' && guard && (!opts.keepExisting || !drop.props.options_hide_filled)) {
           drop.props.options_hide_filled = true;
           drop.props.options_filled_key = guard;
           D._suggested.options_filled_key = drop.id;
@@ -332,15 +337,17 @@
       return { note: '' };
     }
     if (name === 'return') {
-      ru.on_occupied = 'overwrite';
+      if (!opts.keepExisting) ru.on_occupied = 'overwrite';
       const guard = ru.guard_key || guessColumn(fields, [/checked[-\s]?out\s*name/, /checked.?out.?name/]);
       if (guard && !ru.guard_key) { ru.guard_key = guard; D._suggested.guard_key = true; }
       const stamp = guessColumn(fields, [/checked[-\s]?in\s*time/, /checked.?in.?(time|at)/]);
-      if (stamp) { ru.stamp_key = stamp; D._suggested.stamp_key = true; }
-      const written = widgets.map((w) => mappedColumnKey(w, fields)).filter(Boolean);
-      const clears = [];
-      written.concat(guard ? [guard] : []).forEach((key) => { if (key && clears.indexOf(key) < 0) clears.push(key); });
-      ru.clear_keys = clears;
+      if (stamp && (!opts.keepExisting || !ru.stamp_key)) { ru.stamp_key = stamp; D._suggested.stamp_key = true; }
+      if (!opts.keepExisting || !(ru.clear_keys || []).length) {
+        const written = widgets.map((w) => mappedColumnKey(w, fields)).filter((key) => key && key !== ru.match_key);
+        const clears = [];
+        written.concat(guard ? [guard] : []).forEach((key) => { if (key && key !== ru.match_key && clears.indexOf(key) < 0) clears.push(key); });
+        ru.clear_keys = clears;
+      }
       return { note: 'The kiosk can hide rows that already have a value, but it cannot show only filled rows, so the drop-down still lists every laptop.' };
     }
     return { note: '' };
@@ -495,7 +502,7 @@
 
   Editor.ixRenderDestMenu = async function (force) {
     const root = this.el && this.el.props && this.el.props.querySelector('#ix-dest-root');
-    const layout = this.currentLayout;
+    let layout = this.currentLayout;
     if (!root) return;
     if (!layout) {
       root.innerHTML = '<div class="ix-dest"><small class="tpl-field-help" style="color:#888;">Select a layout to view its data settings.</small></div>';
@@ -507,7 +514,8 @@
       [info, tables] = await Promise.all([IX.binding(layout.id, force), IX.tableList(force)]);
       if (info.esign_enabled || (info.binding && info.binding.esign)) forms = await IX.formList(force, info.esign_mode);
     } catch (e) { root.innerHTML = `<div class="ix-dest"><small style="color:#fca5a5;">Could not load data settings: ${esc(e.message)}</small></div>`; return; }
-    if (!document.body.contains(root) || this.currentLayout !== layout) return;
+    if (!document.body.contains(root) || !this.currentLayout || this.currentLayout.id !== layout.id) return;
+    layout = this.currentLayout;
     let D = this._ixDraft && this._ixDraft.layoutId === layout.id && !force ? this._ixDraft : null;
     if (!D) D = this._ixDraft = draftFrom(info, layout);
     if (D.table_id && !(D._fields && D._fields.tableId === D.table_id)) {
@@ -521,6 +529,7 @@
 
   Editor.ixPaintDestMenu = function (root, layout, info, tables, forms, D) {
     const self = this;
+    if (this.currentLayout && layout && this.currentLayout.id === layout.id) layout = this.currentLayout;
     const addonOn = !!info.esign_enabled;
     const opt = (v, cur, label, extra) => `<option value="${esc(v)}" ${v === cur ? 'selected' : ''} ${extra || ''}>${esc(label)}</option>`;
     const optionLabel = (d) => d.id === 'esign' && !addonOn ? `${d.label} (E-sign bridge is off)` : d.label;
@@ -549,7 +558,7 @@
     const body = root.querySelector('#ix-dest-body');
     const markDirty = () => { D.dirty = true; const st = root.querySelector('#ix-dest-state'); if (st) st.textContent = '· unsaved changes'; };
     root.querySelector('#ix-dest-details').addEventListener('toggle', (e) => { self._ixOpenState[widgetMode ? 'widget' : 'canvas'] = e.target.open; });
-    const repaint = () => self.ixPaintDestMenu(root, layout, info, tables, forms, D);
+    const repaint = () => self.ixPaintDestMenu(root, self.currentLayout || layout, info, tables, forms, D);
 
     const pick = root.querySelector('#ix-pick');
     if (pick) pick.onchange = () => { D.destinations = [pick.value]; markDirty(); repaint(); };
@@ -568,6 +577,8 @@
 
     const sectionBox = (id, title, inner) => `<div class="ix-sec" data-sec="${id}" style="margin:8px 0;padding:8px;border:1px solid var(--border,#30363d);border-radius:8px;${D.multi ? '' : 'border:0;padding:0;'}">${D.multi ? `<div style="font-weight:700;font-size:.82rem;margin-bottom:4px;">${esc(title)}</div>` : ''}${inner}</div>`;
 
+    const liveLayout = () => self.currentLayout || layout;
+    const liveWidget = (id) => ((liveLayout().widgets || []).find((item) => item.id === id));
     const formWidgets = formWidgetsOf(layout);
 
     // — Data collection —
@@ -709,7 +720,7 @@
           <div class="ix-map-widget"><b>${esc(widgetName(w))}</b><small>${esc(self.getWidgetLabel ? self.getWidgetLabel(w.type || w.widget_type) : (w.type || w.widget_type))}</small></div>
           <div class="ix-map-dest">${D.destinations.includes('data') ? `<select class="ix-map-field" data-widget="${esc(w.id)}" ${table ? '' : 'disabled'} aria-label="Save ${esc(widgetName(w))} to field" style="${inputStyle}"><option value="">${table ? '— Not saved —' : 'Choose a table above to map fields'}</option>${fieldOptions(fields, current, usedHere)}</select>${current && !fields.some((f) => f.id === current) ? '<small class="ix-map-warning">The field this widget saved to is hidden or gone. Pick another one.</small>' : ''}${table ? `<button type="button" class="btn btn-secondary btn-sm ix-add-map-field" data-widget="${esc(w.id)}">＋ Add a field</button>` : ''}${(w.type || w.widget_type) === 'directory-person' && p.include_email && table ? `<div class="prop-group"><label>Email field</label><select data-attr="email" data-widget="${esc(w.id)}" style="${inputStyle}"><option value="">— Do not save email —</option>${fieldOptions(fields, (p.attribute_fields || {}).email || '', usedHere)}</select><button type="button" class="btn btn-secondary btn-sm ix-add-email-field" data-widget="${esc(w.id)}">＋ Add an email field</button></div>` : ''}` : '<small class="ix-map-muted">Data collection is not selected.</small>'}</div>
           <div class="ix-map-role-cell"><select class="ix-map-role" data-widget="${esc(w.id)}" aria-label="Role for ${esc(widgetName(w))}" style="${inputStyle}"><option value="" ${role === '' ? 'selected' : ''}>None</option>${ru.mode === 'update' ? `<option value="match" ${role === 'match' ? 'selected' : ''}>Match key</option>` : ''}${(w.type || w.widget_type) === 'textbox' ? `<option value="fill" ${role === 'fill' ? 'selected' : ''}>Filled from directory</option>` : ''}</select></div>
-          <details class="ix-map-more"><summary>More</summary><div class="ix-map-more-body">${ru.mode === 'update' && role === 'match' ? `<div class="prop-group"><label>Match column</label><select data-match-key-for="${esc(w.id)}" style="${inputStyle}">${matchFields}</select></div>` : ''}${sourceSettings || '<small class="ix-map-muted">No additional data settings.</small>'}</div></details>
+          <details class="ix-map-more" data-map-more="${esc(w.id)}" ${self._ixMapMoreOpen && self._ixMapMoreOpen[w.id] ? 'open' : ''}><summary>More</summary><div class="ix-map-more-body">${ru.mode === 'update' && role === 'match' ? `<div class="prop-group"><label>Match column</label><select data-match-key-for="${esc(w.id)}" style="${inputStyle}">${matchFields}</select></div>` : ''}${sourceSettings || '<small class="ix-map-muted">No additional data settings.</small>'}</div></details>
         </div>`;
       }).join('');
       const missingMatch = ru.match_widget_id && !formWidgets.some((w) => w.id === ru.match_widget_id);
@@ -723,7 +734,7 @@
 
     const wireMapping = () => {
       body.querySelectorAll('[data-map-row]').forEach((row) => {
-        const select = () => { const w = (layout.widgets || []).find((item) => item.id === row.dataset.mapRow); if (!w) return; self.selectedWidget = w; self.selectedWidgetId = w.id; self.selectedWidgetIds = [w.id]; self.ixFocusWidgetId = w.id; self._syncSelectionClasses && self._syncSelectionClasses(); self.renderCanvas(); body.querySelectorAll('[data-map-row]').forEach((r) => r.classList.toggle('is-selected', r === row)); };
+        const select = () => { const w = liveWidget(row.dataset.mapRow); if (!w) return; self.selectedWidget = w; self.selectedWidgetId = w.id; self.selectedWidgetIds = [w.id]; self.ixFocusWidgetId = w.id; self._syncSelectionClasses && self._syncSelectionClasses(); self.renderCanvas(); body.querySelectorAll('[data-map-row]').forEach((r) => r.classList.toggle('is-selected', r === row)); };
         row.onclick = (e) => { if (!e.target.closest('select,button,input,textarea,summary')) select(); };
         row.onkeydown = (e) => { if ((e.key === 'Enter' || e.key === ' ') && !e.target.matches('select,button,input,textarea')) { e.preventDefault(); select(); } };
       });
@@ -732,7 +743,7 @@
         if (target) { if (target.matches('[data-checkin-row]')) target.open = true; target.scrollIntoView({ block: 'nearest' }); self.ixFocusWidgetId = null; }
       }
       body.querySelectorAll('.ix-map-field').forEach((sel) => sel.onchange = () => {
-        const w = (layout.widgets || []).find((item) => item.id === sel.dataset.widget);
+        const w = liveWidget(sel.dataset.widget);
         if (!w) return;
         const fields = mappingFields();
         const oldField = fields.find((field) => field.id === mapOf(w, 'data'));
@@ -741,14 +752,14 @@
           const newField = fields.find((field) => field.id === sel.value);
           const prevMatch = D.row_update.match_key || '';
           D.row_update.match_key = newField ? newField.key : '';
-          autoWireDropdowns(layout, D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+          autoWireDropdowns(liveLayout(), D, { matchKeyChanged: true, prevMatchKey: prevMatch });
           markDirty();
         }
         self.saveCurrent({ silent: true });
         repaint();
       });
       body.querySelectorAll('.ix-map-role').forEach((sel) => sel.onchange = () => {
-        const w = (layout.widgets || []).find((item) => item.id === sel.dataset.widget);
+        const w = liveWidget(sel.dataset.widget);
         if (!w) return;
         D.row_update = D.row_update || {};
         let bindingChanged = false;
@@ -759,7 +770,7 @@
             const id = mapOf(w, 'data');
             const field = mappingFields().find((item) => item.id === id);
             D.row_update.match_key = field ? field.key : '';
-            autoWireDropdowns(layout, D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+            autoWireDropdowns(liveLayout(), D, { matchKeyChanged: true, prevMatchKey: prevMatch });
           }
           bindingChanged = true;
         } else if (D.row_update.match_widget_id === w.id) {
@@ -777,15 +788,29 @@
       body.querySelectorAll('[data-match-key-for]').forEach((sel) => sel.onchange = () => {
         const prevMatch = (D.row_update && D.row_update.match_key) || '';
         setMatchKey(D, sel.value);
-        autoWireDropdowns(layout, D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+        autoWireDropdowns(liveLayout(), D, { matchKeyChanged: true, prevMatchKey: prevMatch });
         markDirty();
         repaint();
       });
-      body.querySelectorAll('[data-extra-map]').forEach((sel) => sel.onchange = () => { const w = (layout.widgets || []).find((item) => item.id === sel.dataset.widget); if (!w) return; setMap(w, sel.dataset.extraMap, sel.value, D.destinations); self.saveCurrent({ silent: true }); });
-      body.querySelectorAll('[data-attr="email"]').forEach((sel) => sel.onchange = () => { const w = (layout.widgets || []).find((item) => item.id === sel.dataset.widget); if (!w) return; w.props = w.props || {}; w.props.attribute_fields = Object.assign({}, w.props.attribute_fields || {}); if (sel.value) w.props.attribute_fields.email = sel.value; else delete w.props.attribute_fields.email; if (!Object.keys(w.props.attribute_fields).length) delete w.props.attribute_fields; self.saveCurrent({ silent: true }); });
-      body.querySelectorAll('.ix-map-more').forEach((details) => details.addEventListener('toggle', () => { if (!details.open) return; const row = details.closest('[data-map-row]'); const w = row && (layout.widgets || []).find((item) => item.id === row.dataset.mapRow); if (w && self._wireWidgetDataSettings) self._wireWidgetDataSettings(w, details); }));
+      body.querySelectorAll('[data-extra-map]').forEach((sel) => sel.onchange = () => { const w = liveWidget(sel.dataset.widget); if (!w) return; setMap(w, sel.dataset.extraMap, sel.value, D.destinations); self.saveCurrent({ silent: true }); });
+      body.querySelectorAll('[data-attr="email"]').forEach((sel) => sel.onchange = () => { const w = liveWidget(sel.dataset.widget); if (!w) return; w.props = w.props || {}; w.props.attribute_fields = Object.assign({}, w.props.attribute_fields || {}); if (sel.value) w.props.attribute_fields.email = sel.value; else delete w.props.attribute_fields.email; if (!Object.keys(w.props.attribute_fields).length) delete w.props.attribute_fields; self.saveCurrent({ silent: true }); });
+      body.querySelectorAll('.ix-map-more').forEach((details) => {
+        const row = details.closest('[data-map-row]');
+        const widgetId = details.dataset.mapMore || (row && row.dataset.mapRow);
+        if (details.open) {
+          const w = widgetId && liveWidget(widgetId);
+          if (w && self._wireWidgetDataSettings) self._wireWidgetDataSettings(w, details);
+        }
+        details.addEventListener('toggle', () => {
+          self._ixMapMoreOpen = self._ixMapMoreOpen || {};
+          if (widgetId) self._ixMapMoreOpen[widgetId] = details.open;
+          if (!details.open) return;
+          const w = widgetId && liveWidget(widgetId);
+          if (w && self._wireWidgetDataSettings) self._wireWidgetDataSettings(w, details);
+        });
+      });
       body.querySelectorAll('[data-checkin-row]').forEach((row) => { const w = (layout.widgets || []).find((item) => item.id === row.dataset.checkinRow); if (w && self._wireCheckinLookup) self._wireCheckinLookup(w, row); });
-      body.querySelectorAll('.ix-add-map-field,.ix-add-email-field').forEach((button) => button.onclick = async () => { const w = (layout.widgets || []).find((item) => item.id === button.dataset.widget); const email = button.classList.contains('ix-add-email-field'); const name = window.prompt('Field label', email ? 'Email' : ((w && w.props && w.props.label) || 'New field')); if (name == null || !name.trim() || !D.table_id) return; try { const type = email ? { type: 'email', config: {} } : IX.fieldTypeFor(w); const res = await api('POST', `/api/data/tables/${encodeURIComponent(D.table_id)}/fields`, { label: name.trim(), type: type.type, config: type.config }); const f = res.field || (res.fields || []).slice(-1)[0]; if (f && f.id) { if (email) { w.props = w.props || {}; w.props.attribute_fields = Object.assign({}, w.props.attribute_fields || {}, { email: f.id }); } else setMap(w, 'data', f.id, D.destinations); } await self.saveCurrent({ silent: true }); D._fields = null; self.ixRenderDestMenu(true); } catch (e) { window.alert(`Could not add the field: ${e.message}`); } });
+      body.querySelectorAll('.ix-add-map-field,.ix-add-email-field').forEach((button) => button.onclick = async () => { const w = liveWidget(button.dataset.widget); const email = button.classList.contains('ix-add-email-field'); const name = window.prompt('Field label', email ? 'Email' : ((w && w.props && w.props.label) || 'New field')); if (name == null || !name.trim() || !D.table_id) return; try { const type = email ? { type: 'email', config: {} } : IX.fieldTypeFor(w); const res = await api('POST', `/api/data/tables/${encodeURIComponent(D.table_id)}/fields`, { label: name.trim(), type: type.type, config: type.config }); const f = res.field || (res.fields || []).slice(-1)[0]; if (f && f.id) { if (email) { w.props = w.props || {}; w.props.attribute_fields = Object.assign({}, w.props.attribute_fields || {}, { email: f.id }); } else setMap(w, 'data', f.id, D.destinations); } await self.saveCurrent({ silent: true }); D._fields = null; self.ixRenderDestMenu(true); } catch (e) { window.alert(`Could not add the field: ${e.message}`); } });
     };
 
     const paintSections = () => {
@@ -833,7 +858,10 @@
             D._fields = { tableId: D.table_id, table: detail.table || null, fields: (detail.fields || []).filter((f) => f && f.hidden_in_version == null) };
           } catch (_) { D._fields = { tableId: D.table_id, fields: [] }; }
         }
-        autoWireDropdowns(layout, D, { tableChanged: true, prevTableId: prevTable, prevMatchKey: prevMatch });
+        autoWireDropdowns(liveLayout(), D, { tableChanged: true, prevTableId: prevTable, prevMatchKey: prevMatch });
+        if (D._presetName === 'signout' || D._presetName === 'return') {
+          applyPreset(D._presetName, D, liveLayout(), (D._fields && D._fields.fields) || [], { keepExisting: true });
+        }
         repaint();
       });
       on('#ix-submit-mode', () => {
@@ -846,7 +874,7 @@
       on('#ix-match-key', () => {
         const prevMatch = ru.match_key || '';
         setMatchKey(D, val('#ix-match-key'));
-        autoWireDropdowns(layout, D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+        autoWireDropdowns(liveLayout(), D, { matchKeyChanged: true, prevMatchKey: prevMatch });
         markDirty();
         repaint();
       });
@@ -859,16 +887,16 @@
           if (field) {
             const prevMatch = ru.match_key || '';
             ru.match_key = field.key;
-            autoWireDropdowns(layout, D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+            autoWireDropdowns(liveLayout(), D, { matchKeyChanged: true, prevMatchKey: prevMatch });
           }
         }
         markDirty();
         repaint();
       });
       on('#ix-occupied', () => { ru.on_occupied = val('#ix-occupied') === 'overwrite' ? 'overwrite' : 'refuse'; markDirty(); repaint(); });
-      on('#ix-guard-key', () => { ru.guard_key = val('#ix-guard-key'); if (D._suggested) D._suggested.guard_key = false; markDirty(); });
-      on('#ix-stamp-key', () => { ru.stamp_key = val('#ix-stamp-key'); if (D._suggested) D._suggested.stamp_key = false; markDirty(); });
-      on('#ix-log-table', () => { ru.log_table_id = val('#ix-log-table'); markDirty(); });
+      on('#ix-guard-key', () => { ru.guard_key = val('#ix-guard-key'); if (D._suggested) D._suggested.guard_key = false; markDirty(); repaint(); });
+      on('#ix-stamp-key', () => { ru.stamp_key = val('#ix-stamp-key'); if (D._suggested) D._suggested.stamp_key = false; markDirty(); repaint(); });
+      on('#ix-log-table', () => { ru.log_table_id = val('#ix-log-table'); markDirty(); repaint(); });
       const more = body.querySelector('#ix-more-options');
       if (more) more.addEventListener('toggle', () => { self._ixMoreOptionsOpen = more.open; });
       body.querySelectorAll('[data-preset]').forEach((btn) => {
@@ -877,7 +905,7 @@
           const labels = { signout: 'Laptop sign-out', return: 'Laptop return', insert: 'New submission' };
           if (!updateSettingsAreDefault(D) && !window.confirm(`Replace the current settings with the ${labels[name]} preset?`)) return;
           const fields = (D._fields && D._fields.fields) || [];
-          const result = applyPreset(name, D, layout, fields);
+          const result = applyPreset(name, D, liveLayout(), fields);
           D._presetNote = result.note || '';
           self._ixMoreOptionsOpen = null;
           markDirty();
@@ -886,7 +914,7 @@
       });
       body.querySelectorAll('[data-dd-fix]').forEach((btn) => {
         btn.onclick = () => {
-          applyDropdownFix(layout, { widgetId: btn.dataset.ddFix, tableId: btn.dataset.ddTable, valueKey: btn.dataset.ddValue });
+          applyDropdownFix(liveLayout(), { widgetId: btn.dataset.ddFix, tableId: btn.dataset.ddTable, valueKey: btn.dataset.ddValue });
           markDirty();
           repaint();
         };
@@ -895,6 +923,7 @@
         box.onchange = () => {
           ru.clear_keys = Array.from(body.querySelectorAll('[data-clear-key]:checked')).map((el) => el.getAttribute('data-clear-key'));
           markDirty();
+          repaint();
         };
       });
       const fromBtn = body.querySelector('#ix-from-layout');

@@ -22,9 +22,11 @@ assert.match(editorSrc, /Hide rows that already have a value/);
 assert.match(editorSrc, /More list options/);
 assert.match(editorSrc, /Using the layout's table/);
 assert.doesNotMatch(editorSrc, /Field to check/);
-assert.match(html, /editor\.css\?v=20261221-data-tab-ux/);
-assert.match(html, /editor\.js\?v=20261221-data-tab-ux/);
-assert.match(html, /editor-data\.js\?v=20261221-data-tab-ux/);
+assert.match(html, /editor\.css\?v=20261221-data-tab-ux5/);
+assert.match(html, /editor\.js\?v=20261221-data-tab-ux5/);
+assert.match(html, /editor-data\.js\?v=20261221-data-tab-ux5/);
+assert.match(dataSrc, /liveLayout/);
+assert.match(dataSrc, /liveWidget/);
 
 const saves = [];
 const Editor = {
@@ -161,6 +163,7 @@ assert.deepStrictEqual(saves, []);
   const returnResult = IX.applyPreset('return', returnDraft, JSON.parse(JSON.stringify(layout)), fields);
   assert.strictEqual(returnDraft.row_update.on_occupied, 'overwrite');
   assert.ok(returnDraft.row_update.clear_keys.includes('checked_out_name'));
+  assert.ok(!returnDraft.row_update.clear_keys.includes('laptop_number'), 'Laptop return must not clear the match column');
   assert.strictEqual(returnDraft.row_update.stamp_key, 'checked_in_at');
   assert.match(returnResult.note, /cannot show only filled rows/);
 
