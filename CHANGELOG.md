@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.6] — 2026-12-21 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-21-0.1.22-rc.6.md`](docs/release-notes/2026-12-21-0.1.22-rc.6.md). Not the latest stable release; `v0.1.20` is.
+
+### Fixed
+
+- **Table-backed dropdown options (PR #21).** `/api/data/options` reads the dropdown from the live saved layout, so a dropdown added after the last publish, or on a layout that was never published, lists its table values instead of an empty list. Editor Preview loads the same options through the editor-authenticated `GET /api/data/options/preview` instead of staying on `Loading…`.
+
 ## [v0.1.22-rc.5] — 2026-12-21 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-21-0.1.22-rc.5.md`](docs/release-notes/2026-12-21-0.1.22-rc.5.md). Not the latest stable release; `v0.1.20` is.
