@@ -2,7 +2,7 @@
 
 Use **Data-table display** in the Widgets or Interactive Widgets palette to put a read-only view of an existing Data Table on a screen.
 
-1. In the widget’s **Properties**, select a table.
+1. In the widget’s **Properties**, open the **Data** section and select a table.
 2. Tick the columns to display. You can show one column or several, up to 12.
 3. Select a **Filter column**, choose **Equals** or **Contains**, and enter a nonempty **Filter value**. The filter column does not have to be displayed. Matching is case-insensitive; **Contains** treats the value as literal text.
 4. Open **Browser Preview** to check the saved draft, then **Publish** to apply the configuration on assigned displays.
