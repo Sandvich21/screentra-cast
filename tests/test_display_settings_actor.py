@@ -61,6 +61,8 @@ class DisplaySettingsActorTests(unittest.TestCase):
         }
         actor.shutil.which = lambda name: '/usr/bin/swaymsg' if name == 'swaymsg' else None
         actor.suspend_primary_display_renderer = lambda env: (True, 'suspended')
+        original_power_state = actor.current_display_power_state
+        actor.current_display_power_state = lambda connector, env=None: 'on'
         actor._run_list = lambda argv, **kwargs: (calls.append((argv, kwargs)) or (0, '', ''))
         try:
             result = actor.execute(
@@ -74,6 +76,7 @@ class DisplaySettingsActorTests(unittest.TestCase):
             actor._preview_wayland_env = original_env
             actor.shutil.which = original_which
             actor.suspend_primary_display_renderer = original_suspend_renderer
+            actor.current_display_power_state = original_power_state
         self.assertTrue(result['ok'])
         self.assertEqual(result['details']['connector'], 'DP-2')
         self.assertEqual(result['details']['method'], 'sway-dpms')
@@ -100,6 +103,8 @@ class DisplaySettingsActorTests(unittest.TestCase):
         actor.shutil.which = lambda name: '/usr/bin/swaymsg' if name == 'swaymsg' else None
         actor.display_renderer_active = lambda display_index: True
         actor.restart_display_renderer = lambda display_index: (True, 'restarted')
+        original_power_state = actor.current_display_power_state
+        actor.current_display_power_state = lambda connector, env=None: 'off'
         actor._run_list = lambda argv, **kwargs: (calls.append((argv, kwargs)) or (0, '', ''))
         try:
             result = actor.execute(
@@ -114,6 +119,7 @@ class DisplaySettingsActorTests(unittest.TestCase):
             actor.shutil.which = original_which
             actor.display_renderer_active = original_renderer_active
             actor.restart_display_renderer = original_restart_renderer
+            actor.current_display_power_state = original_power_state
         self.assertTrue(result['ok'])
         self.assertEqual(result['details']['method'], 'wlr-randr+sway-dpms')
         self.assertEqual(calls[0][0], ['wlr-randr', '--output', 'DP-2', '--on'])

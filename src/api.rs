@@ -714,6 +714,15 @@ impl ClientRepository {
         }
     }
 
+    pub(crate) async fn latest_schedule_run(
+        &self,
+        schedule_id: &str,
+    ) -> Result<Option<crate::models::ScheduleRun>, String> {
+        match self {
+            Self::Postgres(db) => db.latest_schedule_run(schedule_id).await,
+        }
+    }
+
     async fn ensure_news_feed_registered(&self, url: &str) -> Result<(), String> {
         match self {
             Self::Postgres(db) => db.ensure_news_feed_registered(url).await.map(|_| ()),
@@ -892,12 +901,22 @@ impl ClientRepository {
         }
     }
 
-    async fn get_client_command(
+    pub(crate) async fn get_client_command(
         &self,
         client_id: &str,
     ) -> Result<Option<(String, String, Option<String>, String, Option<String>)>, String> {
         match self {
             Self::Postgres(db) => db.get_client_command(client_id).await,
+        }
+    }
+
+    pub(crate) async fn get_client_display_enabled(
+        &self,
+        client_id: &str,
+        display_index: i64,
+    ) -> Result<Option<bool>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_display_enabled(client_id, display_index).await,
         }
     }
 

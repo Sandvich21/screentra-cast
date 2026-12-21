@@ -458,6 +458,21 @@ async fn apply_repository_power_action(
     let display_index = schedule.display_index.unwrap_or(0);
     let (command, payload) = power_command(method, state, display_index);
     let payload_json = payload.to_string();
+    let desired_on = scheduled_power_wants_on(&command, &payload, state);
+    if scheduled_power_already_satisfied(
+        repository,
+        schedule,
+        &command,
+        &payload_json,
+        desired_on,
+    )
+    .await?
+    {
+        log::debug!(
+            "Scheduler skipped {command} for {target}: display already in scheduled power state"
+        );
+        return Ok(());
+    }
     match repository
         .queue_client_command(target, &command, Some(&payload_json), now_rfc, Some("scheduler"))
         .await
@@ -492,7 +507,10 @@ async fn apply_repository_power_action(
             {
                 log::warn!("scheduler: audit event client_command_create for {target} not recorded: {error}");
             }
-            let message = format!("queued {command} via {method}");
+            let message = format!(
+                "queued {command} via {method} state={}",
+                if desired_on { "on" } else { "off" }
+            );
             let _ = repository
                 .log_schedule_run(
                     &schedule.id,
@@ -537,17 +555,104 @@ async fn apply_repository_end_action(
     let display_index = schedule.display_index.unwrap_or(0);
     let (command, payload) = power_command(method, "on", display_index);
     let payload_json = payload.to_string();
+    if scheduled_power_command_pending(repository, target, &command, &payload_json).await? {
+        return Ok(false);
+    }
+    if scheduled_power_already_satisfied(repository, schedule, &command, &payload_json, true).await? {
+        log::debug!(
+            "Scheduler skipped end action {command} for {target}: display already on"
+        );
+        return Ok(true);
+    }
     let result = repository
         .queue_client_command(target, &command, Some(&payload_json), now_rfc, Some("scheduler-end"))
         .await;
     let (success, message) = match result {
-        Ok(()) => (true, format!("queued end action {command}")),
+        Ok(()) => (true, format!("queued end action {command} state=on")),
         Err(error) => (false, error),
     };
     let _ = repository
         .log_schedule_run(&schedule.id, "end_power_on", target, success, Some(&message), now_rfc)
         .await;
     Ok(success)
+}
+
+async fn scheduled_power_command_pending(
+    repository: &crate::api::ClientRepository,
+    target: &str,
+    command: &str,
+    payload_json: &str,
+) -> Result<bool, String> {
+    Ok(repository
+        .get_client_command(target)
+        .await?
+        .is_some_and(|(_, pending_action, pending_payload, _, _)| {
+            pending_action == command && pending_payload.as_deref() == Some(payload_json)
+        }))
+}
+
+fn scheduled_power_wants_on(command: &str, payload: &serde_json::Value, state: &str) -> bool {
+    if command == "display_power" {
+        return payload.get("state").and_then(|value| value.as_str()) == Some("on");
+    }
+    if command == "ddc_set" {
+        return payload.get("value").and_then(|value| value.as_i64()) == Some(1);
+    }
+    state == "on"
+}
+
+fn schedule_run_matches_power_state(run: &crate::models::ScheduleRun, desired_on: bool) -> bool {
+    let wanted = if desired_on { "state=on" } else { "state=off" };
+    run.success
+        && run
+            .message
+            .as_deref()
+            .is_some_and(|message| message.contains(wanted))
+}
+
+/// Skip a scheduled power command when the display is already in the desired
+/// state, the same command is already pending, or this window already applied it.
+async fn scheduled_power_already_satisfied(
+    repository: &crate::api::ClientRepository,
+    schedule: &ScheduleEntry,
+    command: &str,
+    payload_json: &str,
+    desired_on: bool,
+) -> Result<bool, String> {
+    let Some(target) = schedule.target_client.as_deref().filter(|id| !id.is_empty()) else {
+        return Ok(false);
+    };
+    if scheduled_power_command_pending(repository, target, command, payload_json).await? {
+        return Ok(true);
+    }
+
+    let display_index = i64::from(schedule.display_index.unwrap_or(0));
+    let reported_enabled = repository
+        .get_client_display_enabled(target, display_index)
+        .await?;
+    // Heartbeat `enabled` is the DRM/DPMS output state. CEC/DDC can leave that
+    // bit unchanged, so those methods rely on the last successful run instead.
+    if command == "display_power" {
+        if reported_enabled == Some(desired_on) {
+            return Ok(true);
+        }
+        if reported_enabled == Some(!desired_on) {
+            return Ok(false);
+        }
+    }
+
+    let window_already_active = repository
+        .get_schedule_runtime_active(&schedule.id)
+        .await?
+        .unwrap_or(false);
+    if !window_already_active {
+        return Ok(false);
+    }
+    Ok(repository
+        .latest_schedule_run(&schedule.id)
+        .await?
+        .as_ref()
+        .is_some_and(|run| schedule_run_matches_power_state(run, desired_on)))
 }
 
 fn power_command(
@@ -1263,6 +1368,49 @@ mod tests {
         assert_eq!(a2.unwrap().layout_id.as_deref(), Some("layout-B"));
     }
 
+    async fn insert_power_client(db: &PostgresStore, client_id: &str, enabled: Option<bool>) {
+        db.client_for_tests()
+            .await
+            .batch_execute(&format!(
+                "INSERT INTO clients (id, name, address, last_seen) VALUES ('{client_id}', 'Power client', '127.0.0.1', '2026-09-14T00:00:00Z')"
+            ))
+            .await
+            .expect("insert client");
+        if let Some(enabled) = enabled {
+            db.client_for_tests()
+                .await
+                .execute(
+                    "INSERT INTO client_displays (client_id, display_index, connector, enabled, last_seen) VALUES ($1, 0, 'eDP-1', $2, '2026-09-14T00:00:00Z')",
+                    &[&client_id, &enabled],
+                )
+                .await
+                .expect("insert display");
+        }
+    }
+
+    async fn queued_command_count(db: &PostgresStore, client_id: &str) -> i64 {
+        db.client_for_tests()
+            .await
+            .query_one(
+                "SELECT count(*) FROM client_commands WHERE client_id=$1",
+                &[&client_id],
+            )
+            .await
+            .expect("count")
+            .get(0)
+    }
+
+    fn dpms_power_schedule(id: &str, client_id: &str, action: &str) -> ScheduleEntry {
+        let mut sched = active_schedule(id, "eDP-1", "");
+        sched.action = action.to_string();
+        sched.target_client = Some(client_id.to_string());
+        sched.control_method = Some("dpms".to_string());
+        sched.power_state = Some(if action == "power_on" { "on" } else { "off" }.to_string());
+        sched.display_index = Some(0);
+        sched.layout_id = String::new();
+        sched
+    }
+
     #[tokio::test]
     async fn scheduler_power_action_records_both_audit_events() {
         let db = fresh_db().await;
@@ -1286,6 +1434,141 @@ mod tests {
             .collect();
         assert!(kinds.contains(&"client_command_persist"), "{kinds:?}");
         assert!(kinds.contains(&"client_command_create"), "{kinds:?}");
+    }
+
+    #[tokio::test]
+    async fn scheduler_does_not_requeue_display_power_when_output_already_on() {
+        let db = fresh_db().await;
+        insert_power_client(&db, "power-on-client", Some(true)).await;
+        let sched = dpms_power_schedule("power-on", "power-on-client", "power_on");
+        db.create_schedule(&sched).await.expect("create_schedule");
+
+        tick(&db, monday_afternoon()).await.expect("first tick");
+        assert_eq!(queued_command_count(&db, "power-on-client").await, 0);
+
+        tick(&db, monday_afternoon()).await.expect("second tick");
+        assert_eq!(queued_command_count(&db, "power-on-client").await, 0);
+        let runs = db.list_schedule_runs(10).await.expect("runs");
+        assert!(runs.is_empty(), "{runs:?}");
+    }
+
+    #[tokio::test]
+    async fn scheduler_queues_display_power_once_until_output_matches() {
+        let db = fresh_db().await;
+        insert_power_client(&db, "power-wake-client", Some(false)).await;
+        let sched = dpms_power_schedule("power-wake", "power-wake-client", "power_on");
+        db.create_schedule(&sched).await.expect("create_schedule");
+
+        tick(&db, monday_afternoon()).await.expect("first tick");
+        assert_eq!(queued_command_count(&db, "power-wake-client").await, 1);
+        let command = db
+            .get_client_command("power-wake-client")
+            .await
+            .expect("command")
+            .expect("queued");
+        assert_eq!(command.1, "display_power");
+        assert!(command.2.as_deref().unwrap_or("").contains("\"state\":\"on\""));
+
+        db.clear_client_command("power-wake-client")
+            .await
+            .expect("ack");
+        tick(&db, monday_afternoon()).await.expect("retry while still off");
+        assert_eq!(queued_command_count(&db, "power-wake-client").await, 1);
+
+        db.clear_client_command("power-wake-client")
+            .await
+            .expect("ack retry");
+        db.client_for_tests()
+            .await
+            .execute(
+                "UPDATE client_displays SET enabled=true WHERE client_id=$1",
+                &[&"power-wake-client"],
+            )
+            .await
+            .expect("mark display on");
+        tick(&db, monday_afternoon()).await.expect("tick after wake");
+        assert_eq!(queued_command_count(&db, "power-wake-client").await, 0);
+    }
+
+    #[tokio::test]
+    async fn scheduler_does_not_requeue_after_successful_power_command_without_heartbeat() {
+        let db = fresh_db().await;
+        insert_power_client(&db, "power-nohb-client", None).await;
+        let sched = dpms_power_schedule("power-nohb", "power-nohb-client", "power_on");
+        db.create_schedule(&sched).await.expect("create_schedule");
+
+        tick(&db, monday_afternoon()).await.expect("first tick");
+        assert_eq!(queued_command_count(&db, "power-nohb-client").await, 1);
+        db.clear_client_command("power-nohb-client")
+            .await
+            .expect("ack");
+        tick(&db, monday_afternoon()).await.expect("second tick");
+        assert_eq!(queued_command_count(&db, "power-nohb-client").await, 0);
+        let runs = db.list_schedule_runs(10).await.expect("runs");
+        assert_eq!(runs.len(), 1, "{runs:?}");
+        assert!(runs[0].success);
+        assert!(
+            runs[0]
+                .message
+                .as_deref()
+                .unwrap_or("")
+                .contains("state=on"),
+            "{runs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn scheduler_retries_power_command_after_failed_queue() {
+        let db = fresh_db().await;
+        let sched = dpms_power_schedule("power-retry", "power-retry-client", "power_on");
+        db.create_schedule(&sched).await.expect("create_schedule");
+
+        tick(&db, monday_afternoon()).await.expect("tick without client");
+        assert_eq!(queued_command_count(&db, "power-retry-client").await, 0);
+        let failed = db.list_schedule_runs(10).await.expect("runs");
+        assert_eq!(failed.len(), 1, "{failed:?}");
+        assert!(!failed[0].success);
+
+        insert_power_client(&db, "power-retry-client", Some(false)).await;
+        tick(&db, monday_afternoon()).await.expect("retry tick");
+        assert_eq!(queued_command_count(&db, "power-retry-client").await, 1);
+    }
+
+    #[tokio::test]
+    async fn scheduler_end_action_powers_on_only_when_output_is_off() {
+        let db = fresh_db().await;
+        insert_power_client(&db, "power-end-client", Some(true)).await;
+        let mut sched = dpms_power_schedule("power-end", "power-end-client", "display_sleep");
+        sched.power_state = Some("sleep".to_string());
+        sched.end_action = "power_on".to_string();
+        sched.start_time = "22:00".to_string();
+        sched.end_time = "23:00".to_string();
+        db.create_schedule(&sched).await.expect("create_schedule");
+
+        let sleep_at = Local.with_ymd_and_hms(2026, 9, 14, 22, 30, 0).unwrap();
+        tick(&db, sleep_at).await.expect("sleep window");
+        assert_eq!(queued_command_count(&db, "power-end-client").await, 1);
+        db.clear_client_command("power-end-client")
+            .await
+            .expect("ack sleep");
+        db.client_for_tests()
+            .await
+            .execute(
+                "UPDATE client_displays SET enabled=false WHERE client_id=$1",
+                &[&"power-end-client"],
+            )
+            .await
+            .expect("mark display off");
+
+        tick(&db, monday_afternoon()).await.expect("after window");
+        assert_eq!(queued_command_count(&db, "power-end-client").await, 1);
+        let command = db
+            .get_client_command("power-end-client")
+            .await
+            .expect("command")
+            .expect("queued end action");
+        assert_eq!(command.1, "display_power");
+        assert!(command.2.as_deref().unwrap_or("").contains("\"state\":\"on\""));
     }
 
     #[tokio::test]

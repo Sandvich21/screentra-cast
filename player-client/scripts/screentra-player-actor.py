@@ -1356,6 +1356,70 @@ def refresh_or_start_display_renderer(display_index: int) -> tuple[bool, str, st
     return ok, message, 'started'
 
 
+def display_content_active(display_index: int) -> bool:
+    """Return whether the display's browser/renderer content is running.
+
+    Display 0 keeps the system kiosk unit (and Sway) alive across DPMS suspend,
+    so unit state alone cannot tell whether Chromium and the renderer are up.
+    """
+    if display_index != 0:
+        return display_renderer_active(display_index)
+    rc, out, _ = _run_list(
+        ['pgrep', '-u', str(os.getuid()), '-f', r'screentra-client-renderer\.py.*--port 3900'],
+        timeout=5,
+    )
+    return rc == 0 and bool((out or '').strip())
+
+
+def _sway_output_power_state(connector: str, env: dict[str, str]) -> str | None:
+    """Return 'on'/'off' from Sway for one connector, or None when unknown."""
+    socket = env.get('SWAYSOCK')
+    if not socket or not shutil.which('swaymsg'):
+        return None
+    rc, out, _ = _run_list(
+        ['swaymsg', '-s', socket, '-t', 'get_outputs'],
+        timeout=10,
+        env=env,
+    )
+    if rc != 0 or not out:
+        return None
+    try:
+        outputs = json.loads(out)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(outputs, list):
+        return None
+    for output in outputs[:MAX_WLR_OUTPUTS]:
+        if not isinstance(output, dict) or output.get('name') != connector:
+            continue
+        if 'dpms' in output:
+            return 'on' if output.get('dpms') else 'off'
+        if 'power' in output:
+            power = output.get('power')
+            if isinstance(power, bool):
+                return 'on' if power else 'off'
+            if power in {'on', 'off'}:
+                return str(power)
+        if 'active' in output:
+            return 'on' if output.get('active') else 'off'
+        return None
+    return None
+
+
+def current_display_power_state(connector: str, env: dict[str, str] | None = None) -> str | None:
+    """Best-effort current DPMS/KMS power state for a connector."""
+    env = env or {}
+    sway_state = _sway_output_power_state(connector, env)
+    if sway_state in {'on', 'off'}:
+        return sway_state
+    drm_enabled = _drm_output_enabled(connector)
+    if drm_enabled is True:
+        return 'on'
+    if drm_enabled is False:
+        return 'off'
+    return None
+
+
 def apply_display_power(cache_dir: Path, display_index: int | None, state: str) -> tuple[bool, str, dict]:
     """Apply Linux DPMS/KMS power state and suspend/resume display rendering."""
     if display_index is None or display_index < 0 or display_index > 3:
@@ -1387,6 +1451,36 @@ def apply_display_power(cache_dir: Path, display_index: int | None, state: str) 
         return True, _bound_hardware_message(f'display renderer started: {renderer_message}'), details
 
     env = initial_env
+    current_state = current_display_power_state(connector, env)
+    if current_state == state:
+        details = {
+            'display_index': display_index,
+            'connector': connector,
+            'state': state,
+            'method': 'noop',
+            'already_in_state': True,
+        }
+        content_active = display_content_active(display_index)
+        if state == 'on':
+            if content_active:
+                details['renderer_restarted'] = False
+                return True, 'display already on', details
+            renderer_ok, renderer_message = start_display_renderer(display_index)
+            details['renderer_started'] = renderer_ok
+            details['renderer_start_message'] = renderer_message
+            if not renderer_ok:
+                return False, _bound_hardware_message(
+                    f'display already on; renderer start failed: {renderer_message}'
+                ), details
+            return True, _bound_hardware_message(
+                f'display already on; renderer started: {renderer_message}'
+            ), details
+        if not content_active:
+            details['renderer_suspended'] = False
+            return True, 'display already off', details
+        # Output is already off, but Chromium/renderer are still running: finish
+        # the suspend path below without treating this as a redundant no-op.
+
     if state == 'off' and display_index == 0:
         if not env.get('SWAYSOCK') or not shutil.which('swaymsg'):
             return False, 'active Sway compositor is required for Linux DPMS suspend', {

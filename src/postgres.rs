@@ -1865,6 +1865,44 @@ impl PostgresStore {
         let limit = limit.clamp(1, 500);
         self.db().await?.query("SELECT id,schedule_id,action,target,success,message,occurred_at FROM schedule_runs ORDER BY occurred_at DESC, id DESC LIMIT $1", &[&limit]).await.and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(ScheduleRun { id: row.try_get(0)?, schedule_id: row.try_get(1)?, action: row.try_get(2)?, target: row.try_get(3)?, success: row.try_get(4)?, message: row.try_get(5)?, occurred_at: row.try_get(6)? }) }).collect()).map_err(|error| format!("list schedule runs: {error}"))
     }
+    pub async fn latest_schedule_run(&self, schedule_id: &str) -> Result<Option<ScheduleRun>, String> {
+        self.db().await?
+            .query_opt(
+                "SELECT id,schedule_id,action,target,success,message,occurred_at FROM schedule_runs WHERE schedule_id=$1 ORDER BY occurred_at DESC, id DESC LIMIT 1",
+                &[&schedule_id],
+            )
+            .await
+            .and_then(|row| {
+                row.map(|row| -> PgResult<_> {
+                    Ok(ScheduleRun {
+                        id: row.try_get(0)?,
+                        schedule_id: row.try_get(1)?,
+                        action: row.try_get(2)?,
+                        target: row.try_get(3)?,
+                        success: row.try_get(4)?,
+                        message: row.try_get(5)?,
+                        occurred_at: row.try_get(6)?,
+                    })
+                })
+                .transpose()
+            })
+            .map_err(|error| format!("latest schedule run: {error}"))
+    }
+    pub async fn get_client_display_enabled(
+        &self,
+        client_id: &str,
+        display_index: i64,
+    ) -> Result<Option<bool>, String> {
+        let display_index = display_index as i32;
+        self.db().await?
+            .query_opt(
+                "SELECT enabled FROM client_displays WHERE client_id=$1 AND display_index=$2",
+                &[&client_id, &display_index],
+            )
+            .await
+            .map(|row| row.map(|row| row.get(0)))
+            .map_err(|error| format!("get client display enabled: {error}"))
+    }
     pub async fn record_audit_event(
         &self,
         actor: Option<&str>,
