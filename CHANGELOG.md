@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.5] — 2026-12-21 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-21-0.1.22-rc.5.md`](docs/release-notes/2026-12-21-0.1.22-rc.5.md). Not the latest stable release; `v0.1.20` is.
+
+### Changed
+
+- **Data section properties (PR #19).** Remaining database property fields, including the check-in lookup and data-table display controls, are edited in the Data section instead of Widget Content.
+
 ### Fixed
 
 - Active `power_on` display schedules no longer re-queue `display_power` every 30 seconds while the output is already in the scheduled state. The player also treats a redundant `display_power` command as a no-op so sway, Chromium, and the renderer are not restarted.
