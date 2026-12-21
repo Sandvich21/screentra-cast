@@ -35,6 +35,7 @@ where
         .route("/api/directory/search", get(search))
         .route("/api/checkin/lookup", get(checkin_lookup))
         .route("/api/data/options", get(dropdown_options))
+        .route("/api/data/options/preview", get(dropdown_options_preview))
 }
 
 fn admin_only(principal: &crate::middleware::AuthenticatedPrincipal) -> Result<(), Response> {
@@ -438,27 +439,63 @@ async fn dropdown_options(
     if params.layout_id.is_empty() || params.widget.is_empty() {
         return Json(json!({"options": []})).into_response();
     }
-    let snapshot = match crate::interactive_data::revision_snapshot(&repo, &params.layout_id, None).await {
-        Ok(Some((_, snapshot))) => snapshot,
+    live_dropdown_options_response(&repo, &params.layout_id, &params.widget).await
+}
+
+#[derive(Deserialize)]
+struct PreviewOptionsParams {
+    #[serde(default)]
+    layout_id: String,
+    #[serde(default)]
+    widget: String,
+}
+
+/// Editor Preview reads the same live saved dropdown the kiosk renders.
+/// Middleware requires a signed-in editor with permission to view data tables.
+async fn dropdown_options_preview(
+    State(repo): State<ClientRepository>,
+    Extension(_principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+    Query(params): Query<PreviewOptionsParams>,
+) -> Response {
+    if params.layout_id.is_empty() || params.widget.is_empty() {
+        return Json(json!({"options": []})).into_response();
+    }
+    live_dropdown_options_response(&repo, &params.layout_id, &params.widget).await
+}
+
+/// Resolve a table-backed dropdown from the live saved layout the player and
+/// Editor Preview already render. Published revisions stay the source of truth
+/// for data-table display widgets, which `get_player_layout` also takes from
+/// the latest snapshot.
+async fn live_dropdown_options_response(
+    repo: &ClientRepository,
+    layout_id: &str,
+    widget_id: &str,
+) -> Response {
+    let layout = match repo.get_layout(layout_id).await {
+        Ok(Some(layout)) => layout,
         Ok(None) => return Json(json!({"options": []})).into_response(),
         Err(e) => {
             log::error!("dropdown options layout: {e}");
             return json_err(StatusCode::INTERNAL_SERVER_ERROR, "The list is not available right now".into());
         }
     };
-    let widget = snapshot.get("widgets").and_then(Value::as_array).and_then(|widgets| {
-        widgets.iter().find(|w| {
-            w.get("id").and_then(Value::as_str) == Some(params.widget.as_str())
-                && w.get("widget_type").or_else(|| w.get("type")).and_then(Value::as_str) == Some("dropdown")
-        })
-    });
-    let Some(widget) = widget else {
+    let Some(widget) = layout.widgets.iter().find(|widget| {
+        widget.id == widget_id && widget.widget_type == crate::models::WidgetType::Dropdown
+    }) else {
         return Json(json!({"options": []})).into_response();
     };
-    let Some(spec) = crate::interactive_data::dropdown_options_from_widget(widget) else {
+    let widget = match serde_json::to_value(widget) {
+        Ok(widget) => widget,
+        Err(e) => {
+            log::error!("dropdown options widget: {e}");
+            return json_err(StatusCode::INTERNAL_SERVER_ERROR, "The list is not available right now".into());
+        }
+    };
+    let Some(spec) = crate::interactive_data::dropdown_options_from_widget(&widget) else {
         return Json(json!({"options": []})).into_response();
     };
-    match crate::interactive_data::dropdown_options(&repo, &spec).await {
+    match crate::interactive_data::dropdown_options(repo, &spec).await {
         Ok(options) => Json(json!({"options": options})).into_response(),
         Err(e) => {
             log::error!("dropdown options: {e}");

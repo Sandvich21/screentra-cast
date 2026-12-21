@@ -44,7 +44,7 @@ pub const OPEN_ROUTES: &[&str] = &[
     // returns only the columns the published layout asked to show.
     "/api/checkin/lookup",
     // Dropdown options: same kiosk auth. The handler returns only the value
-    // and label columns the published dropdown asked for.
+    // and label columns the live saved dropdown asked for.
     "/api/data/options",
     // Open download routes for anonymous installer access
     "/install/screentra-cast-installers.tar.gz",
@@ -870,6 +870,8 @@ mod authorization_tests {
         assert!(!is_open_path("/api/checkin/lookup", "POST"));
         assert!(is_open_path("/api/data/options", "GET"));
         assert!(!is_open_path("/api/data/options", "POST"));
+        assert!(!is_open_path("/api/data/options/preview", "GET"));
+        assert_eq!(required_capability("/api/data/options/preview", "GET"), "data_view");
         assert_eq!(required_capability("/api/data/tables/t1/purge", "POST"), "server_admin");
         assert!(!role_has_capability("layout-manager", "server_admin"));
         assert!(!is_open_path("/api/google-directory", "GET"));

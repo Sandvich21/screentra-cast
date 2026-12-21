@@ -113,6 +113,7 @@ function renderShared(layout){
    return window.RipleyPreviewRenderer.buildWidgetHTML(copy);
  }).join('');
  window.RipleyPreviewRenderer.refreshDataTables?.(stage, 'preview');
+ window.RipleyPreviewRenderer.refreshDropdowns?.(stage, layout);
  if(typeof ripleyFitTrafficTemplateText==='function') ripleyFitTrafficTemplateText(stage);
  if(typeof initVideoWidgets==='function') initVideoWidgets(layout.widgets||[], stage);
  if(typeof initCameraWidgets==='function') initCameraWidgets(layout.widgets||[], stage);

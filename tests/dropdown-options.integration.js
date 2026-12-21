@@ -38,12 +38,16 @@ assert.ok(classic.includes('data-options-from="table"'));
 const editorSrc = fs.readFileSync(path.join(root, 'static/js/editor.js'), 'utf8');
 const dataSrc = fs.readFileSync(path.join(root, 'static/js/editor-data.js'), 'utf8');
 const playerSrc = fs.readFileSync(path.join(root, 'static/js/player.js'), 'utf8');
+const previewSrc = fs.readFileSync(path.join(root, 'static/js/preview.js'), 'utf8');
 assert.match(editorSrc, /Hide rows that already have a value/);
 assert.match(editorSrc, /Field to check/);
 assert.match(dataSrc, /Update the matching row/);
 assert.match(dataSrc, /already checked out/);
 assert.match(playerSrc, /ripleyRefreshDropdowns/);
 assert.match(playerSrc, /\/api\/data\/options/);
+assert.match(playerSrc, /refreshDropdowns/);
+assert.match(playerSrc, /\/api\/data\/options\/preview/);
+assert.match(previewSrc, /refreshDropdowns/);
 
 const pagePath = path.join(root, 'static/_dropdown-ui-test.html');
 const page = `<!doctype html><html><body>
