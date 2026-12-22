@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.9] — 2026-12-22 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.9.md`](docs/release-notes/2026-12-22-0.1.22-rc.9.md). Not the latest stable release; `v0.1.20` is.
+
+### Added
+
+- **Canvas data-link pill (PR #25).** A selected form widget shows a compact data-link pill on its canvas label, such as `Drop-down · Laptop Number`, `Unlinked`, or `Connect table`, with a **Match** badge when the widget is the update-mode match key. Clicking the pill opens a popover to pick a table, choose the column to save to, set Match row, and, for drop-downs, pull choices from the table or hide filled choices. The popover has **Save** for unsaved data settings and **More data settings…** to jump to the Data tab.
+
 ## [v0.1.22-rc.8] — 2026-12-21 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-21-0.1.22-rc.8.md`](docs/release-notes/2026-12-21-0.1.22-rc.8.md). Not the latest stable release; `v0.1.20` is.
