@@ -43,13 +43,13 @@ assert.match(editorSrc, /display_editable_columns/);
 assert.match(editorSrc, /current\.push\(input\.value\)/);
 assert.match(dataSrc, /cols \+ \(cols === 1 \? ' col' : ' cols'\)/);
 
-assert.match(playerHtml, /interactive-widgets\.css\?v=20261222-excel-sheet/);
-assert.match(playerHtml, /player\.js\?v=20261222-excel-sheet/);
-assert.match(previewHtml, /interactive-widgets\.css\?v=20261222-excel-sheet/);
-assert.match(previewHtml, /player\.js\?v=20261222-excel-sheet/);
-assert.match(indexHtml, /interactive-widgets\.css\?v=20261222-excel-sheet/);
-assert.match(indexHtml, /editor\.js\?v=20261222-excel-sheet/);
-assert.match(indexHtml, /editor-data\.js\?v=20261222-excel-sheet/);
+assert.match(playerHtml, /interactive-widgets\.css\?v=20261222-field-lookup/);
+assert.match(playerHtml, /player\.js\?v=20261222-field-lookup/);
+assert.match(previewHtml, /interactive-widgets\.css\?v=20261222-field-lookup/);
+assert.match(previewHtml, /player\.js\?v=20261222-field-lookup/);
+assert.match(indexHtml, /interactive-widgets\.css\?v=20261222-field-lookup/);
+assert.match(indexHtml, /editor\.js\?v=20261222-field-lookup/);
+assert.match(indexHtml, /editor-data\.js\?v=20261222-field-lookup/);
 
 function makeEl(tag) {
   const el = {

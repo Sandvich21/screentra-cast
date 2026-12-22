@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(crate) mod display;
+pub(crate) mod lookup;
 pub(crate) mod reporting;
 
 // ── Defaults for the open questions (change here) ────────────────────────────

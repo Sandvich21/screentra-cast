@@ -152,6 +152,9 @@ mod metrics_access_tests {
     fn player_data_table_edit_route_is_transport_open_but_handler_authenticated() {
         assert!(is_open_path("/api/data/display/player/update", "POST"));
         assert!(!is_open_path("/api/data/display/player/update", "GET"));
+        assert!(is_open_path("/api/data/display/lookup", "GET"));
+        assert!(!is_open_path("/api/data/display/lookup", "POST"));
+        assert!(!is_open_path("/api/data/display/lookup/preview", "GET"));
     }
 
     #[test]
@@ -176,6 +179,9 @@ fn is_open_path(path: &str, method: &str) -> bool {
     }
     if path == "/api/data/display/player/update" && method == "POST" {
         return true; // The handler authenticates the enrolled client and scopes the write to a published editable widget.
+    }
+    if path == "/api/data/display/lookup" && method == "GET" {
+        return true; // The handler authenticates and scopes the lookup to the assigned display's published widget.
     }
     // The static fallback serves the login page, player pages, stylesheets,
     // scripts, and bundled assets before a session exists. Keep API, client,
@@ -879,6 +885,7 @@ mod authorization_tests {
         assert!(!is_open_path("/api/data/options", "POST"));
         assert!(!is_open_path("/api/data/options/preview", "GET"));
         assert_eq!(required_capability("/api/data/options/preview", "GET"), "data_view");
+        assert_eq!(required_capability("/api/data/display/lookup/preview", "GET"), "data_view");
         assert_eq!(required_capability("/api/data/tables/t1/purge", "POST"), "server_admin");
         assert!(!role_has_capability("layout-manager", "server_admin"));
         assert!(!is_open_path("/api/google-directory", "GET"));

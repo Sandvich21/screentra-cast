@@ -247,6 +247,16 @@
     }
     if (type === 'button') return legacyButton(w, layout);
     if (type === 'keyboard') return legacyKeyboard(w);
+    if (type === 'scanner-input') {
+      var terminator = p.terminator === 'enter' || p.terminator === 'tab' ? p.terminator : 'both';
+      return '<div class="scanner-input" data-scanner-input="1" data-scanner-state="ready" data-scanner-terminator="' + esc(terminator) + '" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.35rem;padding:.35rem .5rem;box-sizing:border-box;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';">'
+        + '<div data-scanner-status style="font-weight:700;font-size:.85em;color:#86efac;">Ready to scan</div>'
+        + '<label style="display:grid;gap:.3rem;"><span>' + esc(p.label || 'Scan') + '</span>'
+        + '<input data-interactive-value="value" data-scanner-field="1" data-scan-mode="1" autocomplete="off" value="' + esc(p.value || '') + '" placeholder="' + esc(p.placeholder || 'Scan a code') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">'
+        + '</label>'
+        + '<div data-scanner-value style="font-weight:800;min-height:1.2em;"></div>'
+        + '</div>';
+    }
     return '';
   }
   function choiceDecor(p, kind) {
@@ -337,6 +347,15 @@
       }
       var hidden = appearance === 'image' ? ' interactive-button-label-hidden' : '';
       return '<button type="button" class="interactive-live-button' + extra + '" aria-label="' + esc(label) + '"' + attrs + (theme.auto_fit && p.fit !== 'none' ? ' data-ix-fit="shrink"' : '') + ' style="' + style + '"><span class="interactive-button-label' + hidden + '">' + esc(label) + '</span></button>';
+    }
+    if (type === 'scanner-input') {
+      var scanTerminator = p.terminator === 'enter' || p.terminator === 'tab' ? p.terminator : 'both';
+      return '<div class="scanner-input ix-field" data-scanner-input="1" data-scanner-state="ready" data-scanner-terminator="' + esc(scanTerminator) + '"' + fit + '>'
+        + '<div data-scanner-status class="ix-label' + scrim + '" style="color:#86efac;">Ready to scan</div>'
+        + '<span class="ix-label' + scrim + '">' + esc(p.label || 'Scan') + '</span>'
+        + '<input class="ix-input" data-interactive-value="value" data-scanner-field="1" data-scan-mode="1" autocomplete="off" value="' + esc(p.value || '') + '" placeholder="' + esc(p.placeholder || 'Scan a code') + '">'
+        + '<div data-scanner-value style="font-weight:800;"></div>'
+        + '</div>';
     }
     if (type === 'keyboard') {
       var dock = dockOf(w);

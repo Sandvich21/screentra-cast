@@ -1083,7 +1083,7 @@ const Editor = {
       { type: 'radio', icon: '◉', label: 'Radio Buttons' },
       { type: 'textbox', icon: '⌨️', label: 'Text Box' },
       { type: 'directory-person', icon: '👤', label: 'Directory search box' },
-      { type: 'checkin-lookup', icon: '🔖', label: 'Check-in lookup' },
+      { type: 'scanner-input', icon: '📷', label: 'Scanner input' },
       interactiveDataTable,
       { type: 'keyboard', icon: '🗝', label: 'On-screen Keyboard' },
     ];
@@ -1101,6 +1101,7 @@ const Editor = {
       { type: 'news', icon: '📰', label: 'News Ticker' },
       { type: 'rectangle', icon: '🟦', label: 'Shape' },
       dataTableDisplay,
+      { type: 'field-lookup', icon: '🔎', label: 'Field lookup' },
     ];
     // Some legacy bundled add-ons expose the same widget type as a built-in
     // widget (currently magic-mirror-camera/camera). Do not render that
@@ -1925,7 +1926,7 @@ const Editor = {
     let drawHeight = useOpen ? openHeight : height;
     const previewOpen = this._keyboardShownOpen();
     const isKeyboard = (w.type || w.widget_type) === 'keyboard';
-    const sharedInteractive = typeof RipleyInteractive !== 'undefined' && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard'].includes(w.type);
+    const sharedInteractive = typeof RipleyInteractive !== 'undefined' && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard', 'scanner-input'].includes(w.type);
     const previewFrame = sharedInteractive ? this._previewViewport() : null;
     const previewLayout = sharedInteractive ? this._previewLayout() : null;
     let touchBadge = '';
@@ -2597,7 +2598,7 @@ const Editor = {
       const lineStyle = sm === 'line' ? 'height:' + (Number(p.line_thickness == null ? 6 : p.line_thickness) || 6) + 'px;' : '';
       return `<div style="width:100%;height:100%;background:${this.esc(p.color || '#e94560')};border-radius:${this.esc(radiusCss)};opacity:${op};${lineStyle}${clip ? 'clip-path:'+this.esc(clip)+';-webkit-clip-path:'+this.esc(clip)+';' : ''}"></div>`;
     }
-    if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard'].includes(w.type)) {
+    if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard', 'scanner-input'].includes(w.type)) {
       return RipleyInteractive.controlHTML(w, this._previewLayout ? this._previewLayout() : this.currentLayout);
     }
     // Interactive widgets
@@ -2625,7 +2626,13 @@ const Editor = {
     if (w.type === 'radio') return `<fieldset><legend>${this.esc(p.label || 'Radio')}</legend>${(p.options || []).map(o => `<label class="interactive-check"><input name="${this.esc(w.id)}" type="radio" ${o === p.selected ? 'checked' : ''}> ${this.esc(o)}</label>`).join('')}</fieldset>`;
     if (w.type === 'textbox') return `<label>${this.esc(p.label || 'Text Box')}<input type="text" placeholder="${this.esc(p.placeholder || '')}" value="${this.esc(p.value || '')}"></label>`;
     if (w.type === 'directory-person') return `<label>${this.esc(p.label || 'Name')}<input type="text" placeholder="${this.esc(p.placeholder || 'Type a name')}" value=""></label>`;
-    if (w.type === 'checkin-lookup') return `<div style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;padding:.35rem .5rem;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div style="font-weight:800;font-size:1.15rem;line-height:1.2;">Checked out to Alex Rivera</div><div style="font-weight:600;color:#cbd5e1;margin-top:.25rem;">since 2:15 PM · ThinkPad T14</div><div style="color:#94a3b8;font-size:.75rem;margin-top:.35rem;">Sample preview. The kiosk fills this in after a scan.</div></div>`;
+    if (this._isLegacyCheckin(w)) return `<div style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;padding:.35rem .5rem;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div style="font-weight:800;font-size:1.15rem;line-height:1.2;">Checked out to Alex Rivera</div><div style="font-weight:600;color:#cbd5e1;margin-top:.25rem;">since 2:15 PM · ThinkPad T14</div><div style="color:#94a3b8;font-size:.75rem;margin-top:.35rem;">Sample preview. The kiosk fills this in after a scan.</div></div>`;
+    if (this._isFieldLookup(w)) {
+      const empty = (p.empty_text || 'Enter a value to look up');
+      const sample = p.display_key ? 'Alex Rivera' : empty;
+      return `<div style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;padding:.35rem .5rem;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div style="font-weight:700;font-size:.8rem;color:#94a3b8;">${this.esc(p.label || 'Field lookup')}</div><div style="font-weight:800;font-size:1.15rem;line-height:1.2;margin-top:.2rem;">${this.esc(sample)}</div><div style="color:#94a3b8;font-size:.75rem;margin-top:.35rem;">Sample preview. The kiosk fills this in from the matching row.</div></div>`;
+    }
+    if (w.type === 'scanner-input') return `<div style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.3rem;padding:.35rem .5rem;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div style="font-weight:700;font-size:.8rem;color:#86efac;">Ready to scan</div><div style="font-weight:800;font-size:1.05rem;">${this.esc(p.label || 'Scan')}</div><div style="border:1px solid #64748b;border-radius:.4rem;padding:.35rem .5rem;color:#94a3b8;">${this.esc(p.placeholder || 'Scan a code')}</div></div>`;
     if (w.type === 'data-table-display') {
       const detail = this._tableDisplayContext?.details[p.display_table_id];
       const keys = Array.isArray(p.display_columns) ? p.display_columns : [];
@@ -3082,6 +3089,8 @@ const Editor = {
     if (type === 'textbox') return { ...base, w: 30, h: 9, props: { label: 'Text Input', placeholder: 'Type here...', value: '' } };
     if (type === 'directory-person') return { ...base, w: 36, h: 12, props: { label: 'Name', placeholder: 'Type a name', include_email: false, department: '', org_unit: '', min_chars: 2, sources: 'directory', open_table_id: '', open_name_key: '', close_open: true } };
     if (type === 'checkin-lookup') return { ...base, w: 52, h: 22, props: { scan_widget_id: '', open_table_id: '', device_key: '', name_key: '', directory_table_id: '', device_name_key: '', show_keys: [] } };
+    if (type === 'field-lookup') return { ...base, w: 42, h: 16, props: { label: 'Field lookup', lookup_table_id: '', source_widget_id: '', match_key: '', display_key: '', empty_text: 'Enter a value to look up', not_found_text: 'No match' } };
+    if (type === 'scanner-input') return { ...base, w: 36, h: 14, props: { label: 'Scan', placeholder: 'Scan a code', terminator: 'both', value: '' } };
     if (type === 'data-table-display') return { ...base, w: 50, h: 33, props: { display_table_id: '', display_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '', display_theme: 'light' } };
     if (type === 'keyboard') return { ...base, w: 60, h: 30, props: { label: 'Keyboard', mode: 'full', visibility: 'on_focus' } };
     return base;
@@ -3106,7 +3115,7 @@ const Editor = {
       this._dirCtx = { loading: false, tables: (list && list.tables) || [], google: !!(google && google.configured), fields };
       const selected = this.selectedWidget;
       const selectedType = selected && (selected.type || selected.widget_type);
-      if (this._ixDataPaneOpen() || selectedType === 'directory-person' || selectedType === 'checkin-lookup' || selectedType === 'dropdown') this.renderProps();
+      if (this._ixDataPaneOpen() || selectedType === 'directory-person' || selectedType === 'checkin-lookup' || selectedType === 'field-lookup' || selectedType === 'dropdown') this.renderProps();
       if (this._ixDataPopover && this.ixPaintDataLinkPopover) this.ixPaintDataLinkPopover();
     });
   },
@@ -3302,6 +3311,83 @@ const Editor = {
         this.saveCurrent(); this.renderCanvas();
       };
     });
+  },
+
+  _widgetTypeOf(w) {
+    return (w && (w.type || w.widget_type)) || '';
+  },
+
+  _usesFieldLookupConfig(w) {
+    const p = (w && w.props) || {};
+    return !!(p.lookup_table_id || p.match_key || p.display_key || p.source_widget_id);
+  },
+
+  _isFieldLookup(w) {
+    const type = this._widgetTypeOf(w);
+    return type === 'field-lookup' || (type === 'checkin-lookup' && this._usesFieldLookupConfig(w));
+  },
+
+  _isLegacyCheckin(w) {
+    return this._widgetTypeOf(w) === 'checkin-lookup' && !this._isFieldLookup(w);
+  },
+
+  _fieldLookupHtml(w) {
+    this._ensureDirectoryContext();
+    const p = w.props || {};
+    const ctx = this._dirCtx || { loading: true, tables: [], fields: {} };
+    const sources = ((this.currentLayout && this.currentLayout.widgets) || []).filter((x) => x.id !== w.id && ['textbox', 'directory-person', 'dropdown', 'scanner-input', 'radio'].includes(x.type || x.widget_type));
+    const sourceId = p.source_widget_id || p.scan_widget_id || '';
+    const sourceOpts = ['<option value="">Choose the source widget</option>'].concat(sources.map((s) => `<option value="${this.esc(s.id)}" ${sourceId === s.id ? 'selected' : ''}>${this.esc((s.props && s.props.label) || s.type || 'Field')}</option>`)).join('');
+    const field = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
+    if (ctx.loading) {
+      return `<div class="prop-group"><label>Source widget</label><select id="field-lookup-source" class="select" style="${field}">${sourceOpts}</select></div><p class="tpl-field-help" style="color:#888;">Loading tables…</p>`;
+    }
+    const tables = (ctx.tables || []).filter((t) => !t.archived_at);
+    const tableOpts = ['<option value="">Choose a data table</option>'].concat(tables.map((t) => `<option value="${this.esc(t.id)}" ${p.lookup_table_id === t.id ? 'selected' : ''}>${this.esc(t.name)}</option>`)).join('');
+    const detail = p.lookup_table_id && ctx.fields ? ctx.fields[p.lookup_table_id] : null;
+    const cols = ((detail && detail.fields) || []).filter((f) => f.hidden_in_version == null);
+    const keyOpts = (selected, blank) => [blank].concat(cols.map((f) => `<option value="${this.esc(f.key)}" ${selected === f.key ? 'selected' : ''}>${this.esc(f.label)}</option>`)).join('');
+    return `
+      <p class="tpl-field-help" style="color:#888;margin:0 0 .5rem;">Shows a column from the row whose match column equals the source widget. The canvas preview uses sample text.</p>
+      <div class="prop-group"><label>Label</label><input id="field-lookup-label" value="${this.esc(p.label || '')}" class="text-input" style="${field}"></div>
+      <div class="prop-group"><label>Source widget</label><select id="field-lookup-source" class="select" style="${field}">${sourceOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">Any input the user fills: text box, drop-down, or scanner input.</small></div>
+      <div class="prop-group"><label>Data table</label><select id="field-lookup-table" class="select" style="${field}">${tableOpts}</select></div>
+      <div class="prop-group"><label>Match column</label><select id="field-lookup-match" class="select" style="${field}">${keyOpts(p.match_key, '<option value="">Choose a column</option>')}</select></div>
+      <div class="prop-group"><label>Display column</label><select id="field-lookup-display" class="select" style="${field}">${keyOpts(p.display_key, '<option value="">Choose a column</option>')}</select></div>
+      <div class="prop-group"><label>Empty state</label><input id="field-lookup-empty" value="${this.esc(p.empty_text || '')}" placeholder="Enter a value to look up" class="text-input" style="${field}"></div>
+      <div class="prop-group"><label>Not found</label><input id="field-lookup-missing" value="${this.esc(p.not_found_text || '')}" placeholder="No match" class="text-input" style="${field}"></div>
+    `;
+  },
+
+  _wireFieldLookup(w, rootOverride) {
+    const root = rootOverride || (this.el && this.el.props);
+    if (!root) return;
+    const live = () => (this.currentLayout?.widgets || []).find((x) => x.id === w.id) || w;
+    const save = (render) => { this.selectedWidget = live(); this.saveCurrent(); if (render) this.renderProps(); this.renderCanvas(); };
+    const bind = (id, key, render) => {
+      const el = root.querySelector(id);
+      if (!el) return;
+      el.onchange = () => { const widget = live(); widget.props = widget.props || {}; widget.props[key] = el.value; save(render); };
+      if (el.tagName === 'INPUT') el.oninput = () => { const widget = live(); widget.props = widget.props || {}; widget.props[key] = el.value; this.selectedWidget = widget; this.saveCurrent(); this.renderCanvas(); };
+    };
+    bind('#field-lookup-source', 'source_widget_id', false);
+    bind('#field-lookup-table', 'lookup_table_id', true);
+    bind('#field-lookup-match', 'match_key', false);
+    bind('#field-lookup-display', 'display_key', false);
+    bind('#field-lookup-label', 'label', false);
+    bind('#field-lookup-empty', 'empty_text', false);
+    bind('#field-lookup-missing', 'not_found_text', false);
+    const tableId = live().props && live().props.lookup_table_id;
+    if (tableId && this._dirCtx && !this._dirCtx.loading && !this._dirCtx.fields[tableId] && this._dirCtx.loadingField !== tableId) {
+      this._dirCtx.loadingField = tableId;
+      fetch('/api/data/tables/' + encodeURIComponent(tableId)).then((r) => r.ok ? r.json() : null).then((detail) => {
+        if (!this._dirCtx) return;
+        this._dirCtx.loadingField = null;
+        this._dirCtx.fields[tableId] = detail || { fields: [] };
+        if (this._ixDataPaneOpen() || (this.selectedWidget && this.selectedWidget.id === w.id)) this.renderProps();
+        if (this._ixDataPopover && this._ixDataPopover.widgetId === w.id && this.ixPaintDataLinkPopover) this.ixPaintDataLinkPopover();
+      }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
+    }
   },
 
   _checkinLookupHtml(w) {
@@ -4394,7 +4480,8 @@ const Editor = {
         <div class="prop-group"><label>Default value</label><input data-prop="value" value="${this.esc(p.value || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="multiline" ${p.multiline ? 'checked' : ''}> Multi-line</label></div>
         <div class="prop-group"><label><input type="checkbox" data-prop="scan_mode" ${p.scan_mode ? 'checked' : ''}> Scan mode</label><small class="tpl-field-help" style="display:block;color:#888;">A barcode or asset-tag scanner types here. The on-screen keyboard stays hidden, the box keeps focus, and Enter looks the device up instead of submitting the form.</small></div>
-        ${((this.currentLayout && this.currentLayout.widgets) || []).filter((x) => (x.type === 'checkin-lookup' || x.widget_type === 'checkin-lookup') && x.props && x.props.scan_widget_id === w.id).map((x) => `<div class="prop-group"><button type="button" class="btn btn-secondary btn-sm" data-goto-widget="${this.esc(x.id)}">Used by check-in lookup${x.props.label ? ': ' + this.esc(x.props.label) : ''}</button></div>`).join('')}
+        ${((this.currentLayout && this.currentLayout.widgets) || []).filter((x) => this._isLegacyCheckin(x) && x.props && x.props.scan_widget_id === w.id).map((x) => `<div class="prop-group"><button type="button" class="btn btn-secondary btn-sm" data-goto-widget="${this.esc(x.id)}">Used by check-in lookup${x.props.label ? ': ' + this.esc(x.props.label) : ''}</button></div>`).join('')}
+        ${((this.currentLayout && this.currentLayout.widgets) || []).filter((x) => this._isFieldLookup(x) && x.props && (x.props.source_widget_id === w.id || x.props.scan_widget_id === w.id)).map((x) => `<div class="prop-group"><button type="button" class="btn btn-secondary btn-sm" data-goto-widget="${this.esc(x.id)}">Used by field lookup${x.props.label ? ': ' + this.esc(x.props.label) : ''}</button></div>`).join('')}
       `;
     } else if (w.type === 'directory-person') {
       defaultsHtml = `
@@ -4403,10 +4490,23 @@ const Editor = {
         ${this._fitTextControl(p)}
         <div class="prop-group"><label><input type="checkbox" data-prop="scan_mode" ${p.scan_mode ? 'checked' : ''}> Scan mode</label><small class="tpl-field-help" style="display:block;color:#888;">A barcode or asset-tag scanner types here. The on-screen keyboard stays hidden, the box keeps focus, and Enter looks the device up instead of submitting the form.</small></div>
       `;
-    } else if (w.type === 'checkin-lookup') {
+    } else if (w.type === 'checkin-lookup' || w.type === 'field-lookup') {
       // Table and column mapping lives on the Data tab; the Widget Data section
       // only shows a summary so these controls are not duplicated in Content.
       defaultsHtml = '';
+    } else if (w.type === 'scanner-input') {
+      defaultsHtml = `
+        <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Scan')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Placeholder</label><input data-prop="placeholder" value="${this.esc(p.placeholder || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Scan ends with</label>
+          <select data-prop="terminator" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
+            <option value="both" ${(p.terminator || 'both') === 'both' ? 'selected' : ''}>Enter or Tab</option>
+            <option value="enter" ${p.terminator === 'enter' ? 'selected' : ''}>Enter only</option>
+            <option value="tab" ${p.terminator === 'tab' ? 'selected' : ''}>Tab only</option>
+          </select>
+          <small class="tpl-field-help" style="display:block;color:#888;">Most scanners send Enter or Tab after the code. Tab does not move focus to another widget.</small>
+        </div>
+      `;
     } else if (w.type === 'data-table-display') {
       // Table, columns, and filter are database settings and belong in Data.
       defaultsHtml = '';
@@ -4464,14 +4564,14 @@ const Editor = {
     const addonHtml = schema && String(w.type || '').startsWith('addon:') ? schema.addonFields(this, w) : '';
     const sections = schema ? schema.shell({
       content: defaultsHtml + (extras.content || '') + addonHtml,
-      data: '<div id="ix-data-slot"></div>' + (w.type === 'data-table-display' ? this._dataTableDisplayHtml(w) : '') + (extras.data || ''),
+      data: '<div id="ix-data-slot"></div>' + (w.type === 'data-table-display' ? this._dataTableDisplayHtml(w) : '') + (this._isFieldLookup(w) ? this._fieldLookupHtml(w) : '') + (this._isLegacyCheckin(w) ? '' : '') + (extras.data || ''),
       behavior: extras.behavior || '',
       appearance: appearanceHtml + (extras.appearance || ''),
       text: extras.text || '',
       border: extras.border || '',
       position: positionHtml,
       advanced: presetHtml + `<div class="prop-group"><label>Widget id</label><input class="text-input" value="${this.esc(w.id || '')}" readonly style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>`,
-    }) : `${defaultsHtml}${appearanceHtml}<div id="ix-data-slot"></div>${w.type === 'data-table-display' ? this._dataTableDisplayHtml(w) : ''}${positionHtml}`;
+    }) : `${defaultsHtml}${appearanceHtml}<div id="ix-data-slot"></div>${w.type === 'data-table-display' ? this._dataTableDisplayHtml(w) : ''}${this._isFieldLookup(w) ? this._fieldLookupHtml(w) : ''}${positionHtml}`;
     E.props.insertAdjacentHTML('beforeend', `
       <div class="tpl-widget-actions" style="display:flex;gap:.5rem;margin:0 0 .75rem 0;">
         <button type="button" id="btn-duplicate-widget" class="btn btn-secondary" style="flex:1;">\u2398 Duplicate</button>
@@ -4819,7 +4919,8 @@ const Editor = {
         }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
       }
     }
-    if (w.type === 'checkin-lookup') this._wireCheckinLookup(w);
+    if (this._isLegacyCheckin(w)) this._wireCheckinLookup(w);
+    if (this._isFieldLookup(w)) this._wireFieldLookup(w);
     if (w.type === 'data-table-display') this._wireDataTableDisplay(w);
     if (w.type === 'image') {
       const liveImage = () => (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
@@ -5265,7 +5366,7 @@ const Editor = {
       webpage: 'Web Page', calendar: 'Calendar', news: 'News Ticker', music: 'Music',
       rectangle: 'Shape', button: 'Button', dropdown: 'Drop-down',
       checkbox: 'Checkbox', 'checkbox-list': 'Checkbox List', radio: 'Radio Buttons',
-      textbox: 'Text Box', 'directory-person': 'Directory search box', 'checkin-lookup': 'Check-in lookup', 'data-table-display': 'Data-table display', keyboard: 'Keyboard',
+      textbox: 'Text Box', 'directory-person': 'Directory search box', 'checkin-lookup': 'Check-in lookup', 'field-lookup': 'Field lookup', 'scanner-input': 'Scanner input', 'data-table-display': 'Data-table display', keyboard: 'Keyboard',
     };
     return labels[t] || t;
   },

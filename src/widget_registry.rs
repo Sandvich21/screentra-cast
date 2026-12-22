@@ -60,6 +60,8 @@ pub static BUILTIN_WIDGET_TYPES: &[WidgetTypeInfo] = &[
     core("keyboard", WidgetType::Keyboard),
     core("directory-person", WidgetType::DirectoryPerson),
     core("checkin-lookup", WidgetType::CheckinLookup),
+    core("field-lookup", WidgetType::FieldLookup),
+    core("scanner-input", WidgetType::ScannerInput),
     core("data-table-display", WidgetType::DataTableDisplay),
 ];
 
@@ -125,7 +127,7 @@ mod tests {
             assert_eq!(widget_type_from_wire(info.wire), info.widget_type);
             assert!(seen.insert(info.wire), "duplicate wire string {}", info.wire);
         }
-        assert_eq!(seen.len(), 25);
+        assert_eq!(seen.len(), 27);
     }
 
     #[test]
@@ -133,6 +135,9 @@ mod tests {
         assert_eq!(widget_type_from_wire("checkboxlist"), WidgetType::CheckboxList);
         assert_eq!(widget_type_from_wire("checkbox-list"), WidgetType::CheckboxList);
         assert_eq!(canonical_wire("checkboxlist"), "checkbox-list");
+        assert_eq!(widget_type_from_wire("checkin-lookup"), WidgetType::CheckinLookup);
+        assert_eq!(widget_type_from_wire("field-lookup"), WidgetType::FieldLookup);
+        assert_eq!(widget_type_from_wire("scanner-input"), WidgetType::ScannerInput);
         assert_eq!(canonical_wire("weather"), "weather");
         // `embed` is a host-renderer name, not a stored widget type: it fell back to Text.
         assert_eq!(widget_type_from_wire("embed"), WidgetType::Text);
