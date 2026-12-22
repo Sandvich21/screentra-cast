@@ -2487,6 +2487,53 @@ const Editor = {
     return /^[A-Za-z0-9 _,'"-]{1,160}$/.test(family) ? `font-family:${family.replace(/"/g, "'")};` : '';
   },
 
+  _sheetHex(value) {
+    const s = String(value == null ? '' : value).trim();
+    return /^#[0-9a-fA-F]{3,8}$/.test(s) ? s : '';
+  },
+
+  _sheetHasCustomColors(p) {
+    return ['background', 'header_background', 'header_color', 'zebra_color', 'border_color', 'color'].some((key) => !!this._sheetHex(p && p[key]));
+  },
+
+  _sheetDefaults(p) {
+    const dark = !this._sheetHasCustomColors(p) && String((p && p.display_theme) || '').toLowerCase() === 'dark';
+    return dark
+      ? { background: '#0d1117', header_background: '#21262d', header_color: '#f0f6fc', zebra_color: '#161b22', border_color: '#30363d', color: '#e6edf3' }
+      : { background: '#ffffff', header_background: '#e7e6e6', header_color: '#1f1f1f', zebra_color: '#f3f3f3', border_color: '#b1b1b1', color: '#1f1f1f' };
+  },
+
+  _sheetPickerColor(value, fallback) {
+    const hex = this._sheetHex(value) || fallback;
+    if (/^#[0-9a-fA-F]{6}$/.test(hex)) return hex.toLowerCase();
+    if (/^#[0-9a-fA-F]{3}$/.test(hex)) return ('#' + hex[1] + hex[1] + hex[2] + hex[2] + hex[3] + hex[3]).toLowerCase();
+    return fallback;
+  },
+
+  _sheetOpacity(value) {
+    const n = typeof value === 'number' || (typeof value === 'string' && String(value).trim()) ? Number(value) : NaN;
+    return Number.isFinite(n) ? Math.round(Math.max(0, Math.min(100, n))) / 100 : 1;
+  },
+
+  _sheetFontSize(value) {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? Math.max(8, Math.min(72, Math.round(n))) : 0;
+  },
+
+  _sheetStyleAttr(p) {
+    p = p || {};
+    const defaults = this._sheetDefaults(p);
+    const color = (key) => this._sheetHex(p[key]) || defaults[key];
+    const opacity = this._sheetOpacity(p.opacity);
+    const fontSize = this._sheetFontSize(p.font_size);
+    const family = String(p.font_family || p.fontFamily || '').trim();
+    const safeFamily = /^[A-Za-z0-9 _,'"-]{1,160}$/.test(family) ? family.replace(/"/g, "'") : '';
+    let style = `--sc-sheet-bg:${color('background')};--sc-sheet-header-bg:${color('header_background')};--sc-sheet-header-color:${color('header_color')};--sc-sheet-zebra-bg:${color('zebra_color')};--sc-sheet-border:${color('border_color')};--sc-sheet-color:${color('color')};--sc-sheet-opacity:${opacity};`;
+    if (fontSize) style += `--sc-sheet-font-size:${this.editorFontCss(fontSize)};`;
+    if (safeFamily) style += `--sc-sheet-font-family:${safeFamily};`;
+    return style;
+  },
+
   layoutWidgetInner(w) {
     const p = w.props || {};
     // Normal (display) widgets
@@ -2638,10 +2685,9 @@ const Editor = {
       const keys = Array.isArray(p.display_columns) ? p.display_columns : [];
       const columns = keys.map((key) => detail?.fields?.find((f) => f.key === key)?.label || key);
       const headers = columns.length ? columns : ['Column A', 'Column B', 'Column C'];
-      const theme = p.display_theme === 'dark' || p.display_theme === 'auto' ? p.display_theme : 'light';
       const sample = headers.map((_, i) => i === 0 ? 'Sample' : (i === 1 ? 'A12' : 'Ready'));
       const row = (values) => `<tr>${values.map((value) => `<td>${this.esc(value)}</td>`).join('')}</tr>`;
-      return `<div class="sc-sheet sc-sheet-${theme} sc-sheet-preview"><table class="sc-sheet-table"><thead><tr>${headers.map((label) => `<th scope="col">${this.esc(label)}</th>`).join('')}</tr></thead><tbody>${row(sample)}${row(headers.map((_, i) => i === 0 ? 'Example' : (i === 1 ? 'B07' : 'Hold')))}</tbody></table></div>`;
+      return `<div class="sc-sheet sc-sheet-preview" style="${this.esc(this._sheetStyleAttr(p))}"><table class="sc-sheet-table"><thead><tr>${headers.map((label) => `<th scope="col">${this.esc(label)}</th>`).join('')}</tr></thead><tbody>${row(sample)}${row(headers.map((_, i) => i === 0 ? 'Example' : (i === 1 ? 'B07' : 'Hold')))}</tbody></table></div>`;
     }
     if (w.type === 'keyboard') return this._keyboardPreviewHtml(w);
     return `<div style="font-size:12px;color:#888;">${this.esc(w.type)}</div>`;
@@ -3091,7 +3137,7 @@ const Editor = {
     if (type === 'checkin-lookup') return { ...base, w: 52, h: 22, props: { scan_widget_id: '', open_table_id: '', device_key: '', name_key: '', directory_table_id: '', device_name_key: '', show_keys: [] } };
     if (type === 'field-lookup') return { ...base, w: 42, h: 16, props: { label: 'Field lookup', lookup_table_id: '', source_widget_id: '', match_key: '', display_key: '', empty_text: 'Enter a value to look up', not_found_text: 'No match' } };
     if (type === 'scanner-input') return { ...base, w: 36, h: 14, props: { label: 'Scan', placeholder: 'Scan a code', terminator: 'both', value: '' } };
-    if (type === 'data-table-display') return { ...base, w: 50, h: 33, props: { display_table_id: '', display_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '', display_theme: 'light' } };
+    if (type === 'data-table-display') return { ...base, w: 50, h: 33, props: { display_table_id: '', display_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '', opacity: 100 } };
     if (type === 'keyboard') return { ...base, w: 60, h: 30, props: { label: 'Keyboard', mode: 'full', visibility: 'on_focus' } };
     return base;
   },
@@ -3193,11 +3239,9 @@ const Editor = {
     const editableListed = Array.isArray(p.display_editable_columns) ? p.display_editable_columns : [];
     const editableAll = !editableListed.length;
     const fieldLabel = (key) => fields.find((f) => f.key === key)?.label || key;
-    const theme = p.display_theme === 'dark' || p.display_theme === 'auto' ? p.display_theme : 'light';
     const hasFilter = !!p.display_filter_key;
     const orderHtml = selectedKeys.length ? `<div class="prop-group"><label>Displayed column order</label>${selectedKeys.map((key, index) => `<div style="display:flex;gap:.35rem;align-items:center;margin:.2rem 0"><span style="flex:1">${this.esc(fieldLabel(key))}</span><button type="button" class="btn btn-secondary btn-sm" data-display-column-up="${this.esc(key)}" ${index === 0 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} up">▲</button><button type="button" class="btn btn-secondary btn-sm" data-display-column-down="${this.esc(key)}" ${index === selectedKeys.length - 1 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} down">▼</button>${p.editable ? `<label style="display:flex;gap:.3rem;align-items:center;white-space:nowrap"><input type="checkbox" data-display-editable value="${this.esc(key)}" ${editableAll || editableListed.includes(key) ? 'checked' : ''}> Editable on kiosk</label>` : ''}</div>`).join('')}</div>` : '';
     return `${table}${p.editable ? '<p class="tpl-field-help">On an interactive layout, tap a cell to edit it. Locked columns stay read-only. Leave every Editable on kiosk box ticked to keep all displayed columns editable.</p>' : '<p class="tpl-field-help">This widget is a read-only spreadsheet. Viewers cannot edit cells.</p>'}
-      <div class="prop-group"><label for="display-theme">Grid style</label><select id="display-theme" class="select" style="width:100%">${opt('light', 'Light (Excel)', theme)}${opt('dark', 'Dark', theme)}${opt('auto', 'Match layout', theme)}</select></div>
       <div class="prop-group"><label>Columns to show</label>${fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0"><input type="checkbox" data-display-column value="${this.esc(f.key)}" ${selected.has(f.key) ? 'checked' : (selected.size >= 12 ? 'disabled' : '')}>${this.esc(f.label)}</label>`).join('') || '<p>No eligible columns.</p>'}
       <small class="tpl-field-help">Choose 1–12 columns. Newly ticked columns are added at the end. Hidden and personal columns are not available.</small></div>
       ${orderHtml}
@@ -3243,7 +3287,6 @@ const Editor = {
       });
     };
     bind('#display-table', (p, value) => Object.assign(p, { display_table_id: value, display_columns: [], display_editable_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '' }), true);
-    bind('#display-theme', (p, value) => { p.display_theme = value === 'dark' || value === 'auto' ? value : 'light'; });
     bind('#display-filter-key', (p, value) => { p.display_filter_key = value; if (!value) p.display_filter_value = ''; }, true);
     bind('#display-filter-op', (p, value) => {
       if (value === 'none') {
@@ -4509,7 +4552,23 @@ const Editor = {
       `;
     } else if (w.type === 'data-table-display') {
       // Table, columns, and filter are database settings and belong in Data.
-      defaultsHtml = '';
+      // Colors, opacity, type size, and font are edited here so both Data-table
+      // widgets share the same native inspector controls.
+      const sheet = this._sheetDefaults(p);
+      const picker = (key) => this._sheetPickerColor(p[key], sheet[key]);
+      const opacity = Math.round(this._sheetOpacity(p.opacity) * 100);
+      defaultsHtml = `
+        <div class="prop-group"><label>Text color</label><input type="color" data-prop="color" value="${picker('color')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
+        <div class="prop-group"><label>Font size (px)</label><input type="number" data-prop="font_size" value="${this.esc(p.font_size == null || p.font_size === '' ? '' : String(p.font_size))}" min="8" max="72" placeholder="Auto" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help" style="display:block;color:#888;">Leave blank to scale with the widget.</small></div>
+      `;
+      appearanceHtml = `
+        <div class="prop-group"><label>Background color</label><input type="color" data-prop="background" value="${picker('background')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
+        <div class="prop-group"><label>Header background</label><input type="color" data-prop="header_background" value="${picker('header_background')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
+        <div class="prop-group"><label>Header text color</label><input type="color" data-prop="header_color" value="${picker('header_color')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
+        <div class="prop-group"><label>Alternating row color</label><input type="color" data-prop="zebra_color" value="${picker('zebra_color')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
+        <div class="prop-group"><label>Gridline color</label><input type="color" data-prop="border_color" value="${picker('border_color')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
+        <div class="prop-group"><label>Opacity (%)</label><input type="number" data-prop="opacity" value="${this.esc(String(opacity))}" min="0" max="100" step="1" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+      `;
     } else if (w.type === 'keyboard') {
       defaultsHtml = `
         <div class="prop-group"><label>Label</label><input data-prop="label" value="${this.esc(p.label || 'Keyboard')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
@@ -4535,7 +4594,7 @@ const Editor = {
       presets.map(preset => `<option value="${this.esc(preset.id)}" ${p.preset === preset.id ? 'selected' : ''}>${this.esc(preset.name)}${preset.is_builtin ? ' · built-in' : ''}</option>`)
     ).join('');
     const presetHtml = presets.length ? `<details class="tpl-prop-section" open><summary><span>Widget Template</span><small>Reusable template</small></summary><div class="tpl-prop-section-body"><div class="prop-group"><label>Preset</label><select id="widget-preset-select" class="select" style="width:100%;">${presetOptions}</select><small class="tpl-field-help">Choose a template for this widget. Template repeat groups and their layout are applied here.</small></div></div></details>` : '';
-    const fontCapableTypes = ['clock', 'date', 'datetime', 'weather', 'traffic', 'countdown', 'news', 'calendar', 'button', 'dropdown', 'checkbox', 'checkbox-list', 'radio', 'textbox', 'keyboard'];
+    const fontCapableTypes = ['clock', 'date', 'datetime', 'weather', 'traffic', 'countdown', 'news', 'calendar', 'button', 'dropdown', 'checkbox', 'checkbox-list', 'radio', 'textbox', 'keyboard', 'data-table-display'];
     if (fontCapableTypes.includes(w.type) && !defaultsHtml.includes('data-prop="font_family"')) {
       defaultsHtml += `<div class="prop-group"><label>Font Family</label><div style="display:flex;gap:6px;"><select data-prop="font_family" class="font-family-select select" data-select-id="${this.esc(w.id)}" style="flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="sans-serif" selected>Loading…</option></select><input data-prop="font_family_custom" value="${this.esc(p.font_family || p.fontFamily || '')}" placeholder="CSS font-family, e.g. Arial, Helvetica, sans-serif" class="text-input font-family-custom-input" style="${'display:none;'}flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><button type="button" data-action="browse-font" class="text-input" style="padding:6px 10px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg-elev,#21262d);color:var(--text,#e6edf3);cursor:pointer;">Browse…</button></div></div>`;
     }
@@ -4846,7 +4905,7 @@ const Editor = {
           }
         } else if (k === 'control_checked_color' || k === 'control_unchecked_color') {
           if (/^#[0-9a-fA-F]{6}$/.test(i.value)) live.props[k] = i.value;
-        } else if (choiceType === 'button' && k === 'opacity') {
+        } else if ((choiceType === 'button' || choiceType === 'data-table-display') && k === 'opacity') {
           if (event?.type === 'input' && i.value === '') return;
           live.props.opacity = this._buttonOpacityPercent(i.value);
           if (event?.type !== 'input') i.value = String(live.props.opacity);
@@ -4864,11 +4923,16 @@ const Editor = {
           live.props[k] = Number.isFinite(parsed) ? Math.max(-180, Math.min(180, parsed)) : 0;
           i.value = String(live.props[k]);
         } else if (k === 'font_size') {
-          const parsed = Number(i.value);
-          const fallback = Number(live.props[k]) || (live.type === 'countdown' ? 48 : 24);
-          const maximum = live.type === 'countdown' ? 160 : 400;
-          live.props[k] = Number.isFinite(parsed) ? Math.max(6, Math.min(maximum, parsed)) : fallback;
-          if (live.type === 'countdown') i.value = String(live.props[k]);
+          if (live.type === 'data-table-display' && String(i.value).trim() === '') {
+            delete live.props.font_size;
+          } else {
+            const parsed = Number(i.value);
+            const fallback = Number(live.props[k]) || (live.type === 'countdown' ? 48 : 24);
+            const maximum = live.type === 'countdown' ? 160 : 400;
+            const clamped = Number.isFinite(parsed) ? Math.max(6, Math.min(maximum, parsed)) : fallback;
+            live.props[k] = live.type === 'data-table-display' ? Math.max(8, Math.min(72, clamped)) : clamped;
+            if (live.type === 'countdown' || live.type === 'data-table-display') i.value = String(live.props[k]);
+          }
         } else if (/^radius(?:_(?:tl|tr|br|bl))?$/.test(k)) {
           const radius = Number.isFinite(Number(i.value)) ? Math.max(0, Math.min(999, Number(i.value))) : 0;
           live.props[k] = radius;

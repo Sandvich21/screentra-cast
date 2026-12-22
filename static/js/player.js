@@ -1120,12 +1120,49 @@ function ripleyButtonOpacity(value) {
   var n = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
   return Number.isFinite(n) ? Math.round(Math.max(0, Math.min(100, n))) / 100 : 1;
 }
-function ripleySheetTheme(value) {
-  var theme = String(value || 'light').toLowerCase();
-  return theme === 'dark' || theme === 'auto' ? theme : 'light';
+function ripleySheetHex(value) {
+  var s = String(value == null ? '' : value).trim();
+  return /^#[0-9a-f]{3,8}$/i.test(s) ? s : '';
 }
-function ripleySheetClassName(theme, extra) {
-  return 'sc-sheet sc-sheet-' + ripleySheetTheme(theme) + (extra ? ' ' + extra : '');
+function ripleySheetHasCustomColors(p) {
+  p = p || {};
+  return ['background', 'header_background', 'header_color', 'zebra_color', 'border_color', 'color'].some(function(key) {
+    return !!ripleySheetHex(p[key]);
+  });
+}
+function ripleySheetDefaults(p) {
+  var dark = !ripleySheetHasCustomColors(p) && String((p && p.display_theme) || '').toLowerCase() === 'dark';
+  return dark
+    ? { background: '#0d1117', header_background: '#21262d', header_color: '#f0f6fc', zebra_color: '#161b22', border_color: '#30363d', color: '#e6edf3' }
+    : { background: '#ffffff', header_background: '#e7e6e6', header_color: '#1f1f1f', zebra_color: '#f3f3f3', border_color: '#b1b1b1', color: '#1f1f1f' };
+}
+function ripleySheetOpacity(value) {
+  var n = typeof value === 'number' || (typeof value === 'string' && String(value).trim()) ? Number(value) : NaN;
+  return Number.isFinite(n) ? Math.round(Math.max(0, Math.min(100, n))) / 100 : 1;
+}
+function ripleySheetFontSize(value) {
+  var n = Number(value);
+  return Number.isFinite(n) && n > 0 ? Math.max(8, Math.min(72, Math.round(n))) : 0;
+}
+function ripleySheetStyleAttr(p) {
+  p = p || {};
+  var defaults = ripleySheetDefaults(p);
+  var bg = ripleyCssColor(p.background, defaults.background);
+  var headerBg = ripleyCssColor(p.header_background, defaults.header_background);
+  var headerColor = ripleyCssColor(p.header_color, defaults.header_color);
+  var zebra = ripleyCssColor(p.zebra_color, defaults.zebra_color);
+  var border = ripleyCssColor(p.border_color, defaults.border_color);
+  var color = ripleyCssColor(p.color, defaults.color);
+  var opacity = ripleySheetOpacity(p.opacity);
+  var fontSize = ripleySheetFontSize(p.font_size);
+  var fontFamily = ripleyCssFontFamily(p.font_family || p.fontFamily);
+  var style = '--sc-sheet-bg:' + bg + ';--sc-sheet-header-bg:' + headerBg + ';--sc-sheet-header-color:' + headerColor + ';--sc-sheet-zebra-bg:' + zebra + ';--sc-sheet-border:' + border + ';--sc-sheet-color:' + color + ';--sc-sheet-opacity:' + opacity + ';';
+  if (fontSize) style += '--sc-sheet-font-size:' + ripleyResponsiveFontCss(fontSize) + ';';
+  if (fontFamily) style += '--sc-sheet-font-family:' + fontFamily + ';';
+  return style;
+}
+function ripleySheetClassName(extra) {
+  return 'sc-sheet' + (extra ? ' ' + extra : '');
 }
 function ripleyBindSheetKeyboard(node) {
   var root = node && (node.closest('.ly') || node.closest('#stage') || node.closest('#player') || node.parentElement);
@@ -1187,8 +1224,7 @@ function ripleySheetMakeEditor(field, rawValue, label) {
 function ripleyRenderDataTable(node, columns, rows, data, mode, clientId) {
   var editable = mode === 'player' && node.dataset.tableDisplayEditable === '1' && Array.isArray(data.record_ids) && Array.isArray(data.row_versions) && Array.isArray(data.edit_fields);
   var allowed = Array.isArray(data.editable_columns) ? data.editable_columns : (editable ? data.edit_fields.map(function(field) { return field && field.key; }).filter(Boolean) : []);
-  var theme = ripleySheetTheme(node.dataset.tableDisplayTheme);
-  node.className = ripleySheetClassName(theme);
+  node.className = ripleySheetClassName();
   var table = document.createElement('table');
   table.className = 'sc-sheet-table';
   var head = table.createTHead().insertRow();
@@ -1426,7 +1462,7 @@ function buildWidgetHTML(w) {
     var emptyText = p.empty_text || 'Enter a value to look up';
     html += '<div data-field-lookup="1" data-field-lookup-widget="' + ripleyTplEsc(w.id || '') + '" data-field-lookup-layout="' + ripleyTplEsc(w._layout_id || '') + '" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.35em;padding:.4em .6em;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div data-field-lookup-label style="font-weight:700;font-size:clamp(12px,1.4vw,20px);color:#94a3b8;">' + ripleyTplEsc(p.label || 'Field lookup') + '</div><div data-field-lookup-value style="font-weight:800;font-size:clamp(22px,3.4vw,52px);line-height:1.15;">' + ripleyTplEsc(emptyText) + '</div></div>';
   } else if (w.widget_type === 'data-table-display') {
-    html += '<div class="' + ripleySheetClassName(p.display_theme, 'sc-sheet-status') + '" data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '" data-table-display-theme="' + ripleySheetTheme(p.display_theme) + '"' + (p.editable === true ? ' data-table-display-editable="1"' : '') + '>Table data requires a server connection</div>';
+    html += '<div class="' + ripleySheetClassName('sc-sheet-status') + '" data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '"' + (p.editable === true ? ' data-table-display-editable="1"' : '') + ' style="' + ripleyTplEsc(ripleySheetStyleAttr(p)) + '">Table data requires a server connection</div>';
   } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
     // Phase 5: a camera of the screentra.camera add-on.
     html += ripleyAddonSlots.slotHTML('screentra.camera', 'view', Object.assign(ripleyAddonSlots.props(p, 'camera'), { camera: p.addon_camera }));

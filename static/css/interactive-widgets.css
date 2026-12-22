@@ -165,28 +165,30 @@
   .ix-button, .ix-key, .ix-suggest { transition: none; }
 }
 
-/* Excel-style Data-table / Data-table display spreadsheet grid */
+/* Excel-style Data-table / Data-table display spreadsheet grid.
+   Colors, type, and opacity come from CSS variables so the editor and player
+   can apply the admin's choices. Unset variables keep a crisp light sheet. */
 .sc-sheet {
+  --sc-sheet-bg: #ffffff;
+  --sc-sheet-header-bg: #e7e6e6;
+  --sc-sheet-header-color: #1f1f1f;
+  --sc-sheet-zebra-bg: #f3f3f3;
+  --sc-sheet-border: #b1b1b1;
+  --sc-sheet-color: #1f1f1f;
+  --sc-sheet-font-size: clamp(11px, 1.55cqw, 18px);
+  --sc-sheet-font-family: Calibri, "Segoe UI", Candara, system-ui, sans-serif;
+  --sc-sheet-opacity: 1;
   width: 100%;
   height: 100%;
   overflow: auto;
   box-sizing: border-box;
-  font-family: Calibri, "Segoe UI", Candara, system-ui, sans-serif;
-  font-size: clamp(11px, 1.55cqw, 18px);
+  color: var(--sc-sheet-color);
+  background: var(--sc-sheet-bg);
+  font-family: var(--sc-sheet-font-family);
+  font-size: var(--sc-sheet-font-size);
+  opacity: var(--sc-sheet-opacity);
   line-height: 1.25;
   -webkit-overflow-scrolling: touch;
-}
-.sc-sheet-light {
-  color: #1f1f1f;
-  background: #ffffff;
-}
-.sc-sheet-dark {
-  color: #e6edf3;
-  background: #0d1117;
-}
-.sc-sheet-auto {
-  color: inherit;
-  background: color-mix(in srgb, currentColor 6%, transparent);
 }
 .sc-sheet-status {
   padding: 0.55em 0.7em;
@@ -204,7 +206,7 @@
 }
 .sc-sheet-table th,
 .sc-sheet-table td {
-  border: 1px solid #b1b1b1;
+  border: 1px solid var(--sc-sheet-border);
   padding: 0.28em 0.5em;
   overflow-wrap: anywhere;
   vertical-align: middle;
@@ -218,42 +220,15 @@
   z-index: 2;
   font-weight: 700;
   white-space: nowrap;
-  background: #e7e6e6;
-  color: #1f1f1f;
-  box-shadow: inset 0 -1px 0 #b1b1b1;
+  background: var(--sc-sheet-header-bg);
+  color: var(--sc-sheet-header-color);
+  box-shadow: inset 0 -1px 0 var(--sc-sheet-border);
 }
-.sc-sheet-light .sc-sheet-table tbody tr:nth-child(even) td {
-  background: #f3f3f3;
+.sc-sheet-table tbody tr:nth-child(even) td {
+  background: var(--sc-sheet-zebra-bg);
 }
-.sc-sheet-light .sc-sheet-table tbody tr:nth-child(odd) td {
-  background: #ffffff;
-}
-.sc-sheet-dark .sc-sheet-table th,
-.sc-sheet-dark .sc-sheet-table td {
-  border-color: #30363d;
-}
-.sc-sheet-dark .sc-sheet-table th {
-  background: #21262d;
-  color: #f0f6fc;
-  box-shadow: inset 0 -1px 0 #30363d;
-}
-.sc-sheet-dark .sc-sheet-table tbody tr:nth-child(even) td {
-  background: #161b22;
-}
-.sc-sheet-dark .sc-sheet-table tbody tr:nth-child(odd) td {
-  background: #0d1117;
-}
-.sc-sheet-auto .sc-sheet-table th,
-.sc-sheet-auto .sc-sheet-table td {
-  border-color: color-mix(in srgb, currentColor 38%, transparent);
-}
-.sc-sheet-auto .sc-sheet-table th {
-  background: color-mix(in srgb, currentColor 14%, transparent);
-  color: inherit;
-  box-shadow: inset 0 -1px 0 color-mix(in srgb, currentColor 38%, transparent);
-}
-.sc-sheet-auto .sc-sheet-table tbody tr:nth-child(even) td {
-  background: color-mix(in srgb, currentColor 8%, transparent);
+.sc-sheet-table tbody tr:nth-child(odd) td {
+  background: var(--sc-sheet-bg);
 }
 .sc-sheet-cell-locked {
   cursor: default;
@@ -266,9 +241,6 @@
   outline-offset: -2px;
   position: relative;
   z-index: 1;
-}
-.sc-sheet-dark .sc-sheet-cell-active {
-  outline-color: #3fb950;
 }
 .sc-sheet-editor {
   display: block;
