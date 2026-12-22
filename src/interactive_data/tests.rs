@@ -631,6 +631,8 @@ fn generated_form_keeps_fields_and_submit_clear_of_keyboard() {
         created_by: None,
         kind: "submissions".into(),
         key_field_id: None,
+        report_retention_days: 90,
+        report_include_admin: false,
     };
     for count in 1..=10 {
         let fields: Vec<FieldSpec> = (0..count)

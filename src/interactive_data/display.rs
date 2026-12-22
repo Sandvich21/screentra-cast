@@ -213,6 +213,45 @@ mod edit_gate_tests {
         assert_eq!(unfiltered_values[&name_key], "Outside edited");
     }
 
+    #[tokio::test]
+    async fn display_edit_captures_reported_column_changes() {
+        use crate::interactive_data::{create_table, load_fields, FieldInput, NewTable};
+        let repo = crate::test_db::repo().await;
+        let (table, fields) = create_table(&repo, NewTable {
+            name: "Display reports", description: None,
+            fields: vec![
+                FieldInput { label: Some("Name".into()), field_type: Some("text".into()), config: Some(json!({"reporting": true})), ..Default::default() },
+            ],
+            source: "test", template_id: None, pii_level: None, slug: None, id: None,
+            kind: "directory", key_field: None,
+        }, None).await.unwrap();
+        let name_key = fields[0].key.clone();
+        let cfg = DisplayConfig {
+            display_table_id: table.id.clone(),
+            display_columns: vec![name_key.clone()],
+            display_filter_key: String::new(),
+            display_filter_op: FilterOp::Equals,
+            display_filter_value: String::new(),
+        };
+        let at = now();
+        let id = uuid::Uuid::new_v4().to_string();
+        let values = serde_json::to_string(&BTreeMap::from([(name_key.clone(), json!("Original"))])).unwrap();
+        crate::interactive_data::x(&repo, "INSERT INTO data_records (id,table_id,schema_version,values_json,collected_at,received_at,source,verified) VALUES (?1,?2,1,?3,?4,?4,'player',1)", &[
+            DVal::t(&id), DVal::t(&table.id), DVal::t(values), DVal::t(&at),
+        ]).await.unwrap();
+        let payload = PlayerEditPayload {
+            record_id: id.clone(), expected_received_at: at,
+            values: BTreeMap::from([(name_key, json!("Updated"))]),
+        };
+        apply_player_edit(&repo, &cfg, &load_fields(&repo, &table.id).await.unwrap(), &payload, "player-new").await.unwrap();
+        let events = crate::interactive_data::q(&repo, "SELECT event_kind, value_text, prev_text, source FROM data_report_events WHERE table_id = ?1", &[DVal::t(&table.id)]).await.unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0][0].s(), "changed");
+        assert_eq!(events[0][1].s(), "Updated");
+        assert_eq!(events[0][2].s(), "Original");
+        assert_eq!(events[0][3].s(), "display");
+    }
+
     #[test]
     fn player_payload_only_exposes_edit_mode_for_interactive_published_widgets() {
         let snapshot = json!({"interactive":true,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":true,"display_table_id":"private-table","display_columns":["name"]}}]});
@@ -301,6 +340,8 @@ async fn apply_player_edit(
 ) -> Result<String, OpError> {
     let patch = validate_edit_values(cfg, fields, &payload.values)?;
     let patch_text = serde_json::to_string(&patch).map_err(|error| OpError::Internal(format!("serialize Data-table edit: {error}")))?;
+    let before_rows = q(repo, "SELECT values_json FROM data_records WHERE id = ?1 AND table_id = ?2 AND deleted_at IS NULL", &[DVal::t(&payload.record_id), DVal::t(&cfg.display_table_id)]).await.map_err(OpError::Internal)?;
+    let before: serde_json::Map<String, Value> = before_rows.first().and_then(|row| row[0].text()).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
     let detail = json!({"fields": payload.values.keys().collect::<Vec<_>>()});
     let detail_text = serde_json::to_string(&detail).map_err(|error| OpError::Internal(format!("serialize Data-table edit audit: {error}")))?;
     let predicate = match cfg.display_filter_op {
@@ -316,6 +357,14 @@ async fn apply_player_edit(
     ]).await.map_err(OpError::Internal)?;
     if result.is_empty() {
         return Err(OpError::Conflict("This row changed or no longer matches the table filter. Refresh and try again.".into()));
+    }
+    if let Ok(Some(table)) = load_table(repo, &cfg.display_table_id).await {
+        let after_rows = q(repo, "SELECT values_json FROM data_records WHERE id = ?1", &[DVal::t(&payload.record_id)]).await.unwrap_or_default();
+        let after: serde_json::Map<String, Value> = after_rows.first().and_then(|row| row[0].text()).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        let touched: Vec<String> = payload.values.keys().cloned().collect();
+        crate::interactive_data::reporting::capture_update_best_effort(
+            repo, &table, fields, &payload.record_id, None, "display", &before, &after, Some(&touched),
+        ).await;
     }
     Ok(updated_at)
 }

@@ -440,6 +440,9 @@ fn required_capability(path: &str, method: &str) -> &'static str {
         if path.ends_with("/records") && method == "DELETE" {
             return "data_delete";
         }
+        if path.ends_with("/reports") && method == "DELETE" {
+            return "data_delete";
+        }
         if path.ends_with("/purge") {
             return "server_admin";
         }
@@ -854,6 +857,10 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/data/tables/t1/fields/a", "PATCH"), "data_schema");
         assert_eq!(required_capability("/api/data/tables/t1/export.csv", "GET"), "data_export");
         assert_eq!(required_capability("/api/data/tables/t1/records", "DELETE"), "data_delete");
+        assert_eq!(required_capability("/api/data/tables/t1/reports", "GET"), "data_view");
+        assert_eq!(required_capability("/api/data/tables/t1/reports", "DELETE"), "data_delete");
+        assert_eq!(required_capability("/api/data/tables/t1/reports/export.csv", "GET"), "data_export");
+        assert_eq!(required_capability("/api/data/tables/t1/reporting-settings", "PATCH"), "data_schema");
         assert!(is_open_path("/api/data/submit", "POST"));
         assert!(!is_open_path("/api/data/submit", "GET"));
         // E-sign bridge: kiosks may only read the availability boolean; everything else is the admin's.

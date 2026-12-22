@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(crate) mod display;
+pub(crate) mod reporting;
 
 // ── Defaults for the open questions (change here) ────────────────────────────
 /// Q4: the client IP is not stored on new records.
@@ -231,9 +232,14 @@ pub struct TableRow {
     /// Compatibility field: persisted legacy kinds are exposed as the shared model.
     pub kind: String,
     pub key_field_id: Option<String>,
+    /// Reporting history retention, independent of record `retention_days`.
+    /// `0` keeps events until an admin clears them; otherwise `1..=3650` days.
+    pub report_retention_days: i64,
+    /// When false (default), admin edits on the Data Tables page are not counted.
+    pub report_include_admin: bool,
 }
 
-const TABLE_COLUMNS: &str = "id, slug, name, description, schema_version, retention_days, pii_level, consent_text, consent_version, source, template_id, archived_at, deletion_requested_at, created_at, updated_at, created_by, kind, key_field_id";
+const TABLE_COLUMNS: &str = "id, slug, name, description, schema_version, retention_days, pii_level, consent_text, consent_version, source, template_id, archived_at, deletion_requested_at, created_at, updated_at, created_by, kind, key_field_id, report_retention_days, report_include_admin";
 const FIELD_COLUMNS: &str = "id, field_key, label, field_type, required, is_unique, default_json, config_json, pii, position, added_in_version, hidden_in_version";
 pub(crate) const RECORD_COLUMNS: &str = "id, table_id, schema_version, layout_id, layout_revision, values_json, extras_json, client_id, client_address, session_id, consent_version, collected_at, received_at, source, verified, legacy_ids, deleted_at";
 
@@ -259,6 +265,8 @@ fn table_from_row(r: &[DVal]) -> TableRow {
         // carry either legacy kind value in storage.
         kind: directory::KIND_DIRECTORY.into(),
         key_field_id: r.get(17).and_then(|v| v.text()).filter(|s| !s.is_empty()),
+        report_retention_days: r.get(18).and_then(|v| v.int()).unwrap_or(90),
+        report_include_admin: r.get(19).and_then(|v| v.int()).unwrap_or(0) != 0,
     }
 }
 
@@ -422,6 +430,9 @@ pub fn clean_field_config(field_type: &str, config: &Value) -> Result<Value, Str
             out.insert("min_chars".into(), json!(min));
             directory::merge_lookup_config(obj, &mut out);
         }
+        if obj.get("reporting").and_then(Value::as_bool) == Some(true) {
+            out.insert("reporting".into(), json!(true));
+        }
     } else if field_type == "directory_person" {
         out.insert("include_email".into(), json!(false));
         out.insert("sources".into(), json!("directory"));
@@ -429,6 +440,23 @@ pub fn clean_field_config(field_type: &str, config: &Value) -> Result<Value, Str
         out.insert("min_chars".into(), json!(2));
     }
     Ok(Value::Object(out))
+}
+
+/// Keep `config.reporting` when a field edit or conversion omits the flag.
+pub fn keep_reporting_flag(cleaned: &mut Value, previous: &Value, incoming: Option<&Value>) {
+    let incoming_set = incoming.and_then(|value| value.get("reporting")).is_some();
+    let enabled = if incoming_set {
+        incoming.and_then(|value| value.get("reporting")).and_then(Value::as_bool).unwrap_or(false)
+    } else {
+        previous.get("reporting").and_then(Value::as_bool).unwrap_or(false)
+    };
+    if let Some(obj) = cleaned.as_object_mut() {
+        if enabled {
+            obj.insert("reporting".into(), json!(true));
+        } else {
+            obj.remove("reporting");
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
@@ -2114,6 +2142,9 @@ pub(crate) async fn submit_to_capture(repo: &ClientRepository, p: SubmitPayload,
     }
     match tx(repo, &statements).await {
         Ok(_) => {
+            reporting::capture_insert_best_effort(
+                repo, &table, &fields, &p.id, Some(&p.id), "kiosk_insert", &values,
+            ).await;
             if let Some(close_id) = p.close_record_id.as_deref().filter(|id| valid_record_id(id)) {
                 if let Err(error) = crate::google_directory::close_open_entry(repo, &fields, &table_id, close_id, &values).await {
                     log::warn!("could not close open entry {close_id}: {error}");
@@ -2617,7 +2648,7 @@ pub(crate) async fn get_table_handler(State(repo): State<ClientRepository>, Exte
     let used = used_by(&repo, &id).await?;
     let count = count_records(&repo).await?.into_iter().find(|c| c.0 == id).map(|c| c.1).unwrap_or(0);
     let unmatched = unmatched(&repo, &id).await?;
-    Ok(Json(json!({"table": table, "fields": fields, "used_by": used, "record_count": count, "unmatched": unmatched, "records_editable": RECORDS_EDITABLE, "can_purge": principal.role == "admin"})))
+    Ok(Json(json!({"table": table, "fields": fields, "used_by": used, "record_count": count, "unmatched": unmatched, "records_editable": RECORDS_EDITABLE, "can_purge": principal.role == "admin", "can_delete": can(&principal, "data_delete")})))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2745,7 +2776,10 @@ pub(crate) async fn patch_field_handler(State(repo): State<ClientRepository>, Ex
     if let Some(v) = input.pii { field.pii = v; }
     if let Some(p) = input.position { field.position = p; }
     if let Some(config) = input.config.as_ref() {
-        field.config = clean_field_config(&field.field_type, config).map_err(OpError::Invalid)?;
+        let previous = field.config.clone();
+        let mut cleaned = clean_field_config(&field.field_type, config).map_err(OpError::Invalid)?;
+        keep_reporting_flag(&mut cleaned, &previous, Some(config));
+        field.config = cleaned;
     }
     if let Some(default) = input.default.as_ref() {
         field.default = if is_blank(default) { None } else { Some(validate_value(field, default).map_err(OpError::Invalid)?) };
@@ -2817,7 +2851,12 @@ async fn conversion(repo: &ClientRepository, id: &str, fid: &str, p: &ConvertPay
         required: source.required,
         unique: source.unique,
         default: None,
-        config: clean_field_config(&p.field_type, p.config.as_ref().unwrap_or(&source.config)).map_err(OpError::Invalid)?,
+        config: {
+            let incoming = p.config.as_ref().unwrap_or(&source.config);
+            let mut cleaned = clean_field_config(&p.field_type, incoming).map_err(OpError::Invalid)?;
+            keep_reporting_flag(&mut cleaned, &source.config, p.config.as_ref());
+            cleaned
+        },
         pii: source.pii,
         position: source.position,
         added_in_version: table.schema_version + 1,
@@ -2937,6 +2976,10 @@ pub(crate) async fn convert_field(repo: &ClientRepository, actor: Option<&str>, 
         extra.push(st("UPDATE data_tables SET key_field_id = ?1 WHERE id = ?2", vec![DVal::t(&target.id), DVal::t(id)]));
     }
     extra.push(st("UPDATE layout_field_bindings SET field_id = ?1 WHERE table_id = ?2 AND field_id = ?3", vec![DVal::t(&target.id), DVal::t(id), DVal::t(&source.id)]));
+    extra.push(st(
+        "UPDATE data_report_events SET field_id = ?1, field_key = ?2 WHERE table_id = ?3 AND field_id = ?4",
+        vec![DVal::t(&target.id), DVal::t(&target.key), DVal::t(id), DVal::t(&source.id)],
+    ));
     let version = commit_schema(repo, &table, &old, new_fields, "field.convert", actor, extra).await?;
     rebind_converted_field(repo, id, &source.id, &target.id, &source.key, &target.key).await?;
     Ok(json!({

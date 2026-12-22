@@ -143,7 +143,7 @@
         </div>`;
       return `<th class="dt-col${f.hidden_in_version != null ? ' dt-col-hidden' : ''}${active ? ' dt-col-sorted' : ''}" data-field-id="${esc(f.id)}" data-field-key="${esc(f.key)}" title="Click to sort · stored as ${esc(f.key)}">
           <span class="dt-type">${esc(TYPE_ICONS[f.type] || '?')}</span> ${esc(f.label)}
-          ${f.required ? '<span class="dt-flag" title="Required">*</span>' : ''}${f.unique ? '<span class="dt-flag" title="Unique">U</span>' : ''}${f.pii ? '<span class="dt-flag" title="Personal data">PII</span>' : ''}
+          ${f.required ? '<span class="dt-flag" title="Required">*</span>' : ''}${f.unique ? '<span class="dt-flag" title="Unique">U</span>' : ''}${f.pii ? '<span class="dt-flag" title="Personal data">PII</span>' : ''}${f.config && f.config.reporting ? '<span class="dt-flag dt-flag-report" title="Included in Reports">R</span>' : ''}
           ${f.hidden_in_version != null ? '<span class="dt-flag">hidden</span>' : ''}${arrow}
           <button type="button" class="dt-col-edit" data-edit-field="${esc(f.id)}" title="Edit field">✎</button>
           ${menu}
@@ -198,7 +198,7 @@
   }
 
   const DT = {
-    state: { tables: [], templates: [], fieldTypes: Object.keys(TYPE_LABELS), current: null, records: [], next: null, q: '', showHidden: false, tab: 'records', selected: new Set(), sort: null, draft: null },
+    state: { tables: [], templates: [], fieldTypes: Object.keys(TYPE_LABELS), current: null, records: [], next: null, q: '', showHidden: false, tab: 'records', selected: new Set(), sort: null, draft: null, report: null, reportQuery: { preset: '30', from: '', to: '', bucket: 'day', field_id: '' } },
     root() { return document.getElementById('data-tables-root'); },
 
     toast(msg, kind) {
@@ -315,7 +315,7 @@
         this.state.sort = sort;
         this.state.draft = null;
         this.renderTable();
-        if (this.state.tab === 'history') this.loadHistory(); else await this.loadRecords(true);
+        if (this.state.tab === 'history') this.loadHistory(); else if (this.state.tab === 'reports') await this.loadReports(); else await this.loadRecords(true);
       } catch (e) {
         this.state.current = null;
         root.innerHTML = `<div class="dt-error">Could not open the table: ${esc(e.message)} <button class="btn btn-secondary" id="dt-back">Back</button></div>`;
@@ -360,6 +360,7 @@
         <div class="dt-tabs">
           <button class="dt-tab${this.state.tab === 'records' ? ' active' : ''}" data-tab="records">Records & fields</button>
           <button class="dt-tab${this.state.tab === 'history' ? ' active' : ''}" data-tab="history">History</button>
+          <button class="dt-tab${this.state.tab === 'reports' ? ' active' : ''}" data-tab="reports">Reports</button>
         </div>
         <div class="dt-strip">
           ${unmatched.length ? `<button class="dt-pill dt-pill-new" id="dt-unmatched">✨ New data (${unmatched.length}) — fields the form sent that the table doesn't have yet</button>` : ''}
@@ -385,7 +386,7 @@
       if (restore) restore.onclick = () => this.archiveTable(false);
       const purge = root.querySelector('#dt-purge');
       if (purge) purge.onclick = () => this.purgeTable();
-      root.querySelectorAll('.dt-tab').forEach((b) => { b.onclick = () => { this.state.tab = b.dataset.tab; this.renderTable(); if (b.dataset.tab === 'history') this.loadHistory(); else this.loadRecords(true); }; });
+      root.querySelectorAll('.dt-tab').forEach((b) => { b.onclick = () => { this.state.tab = b.dataset.tab; this.renderTable(); if (b.dataset.tab === 'history') this.loadHistory(); else if (b.dataset.tab === 'reports') this.loadReports(); else this.loadRecords(true); }; });
       const un = root.querySelector('#dt-unmatched');
       if (un) un.onclick = () => this.showUnmatched();
       const ht = root.querySelector('#dt-hidden-toggle');
@@ -393,7 +394,7 @@
       const search = root.querySelector('#dt-search');
       search.onkeydown = (e) => { if (e.key === 'Enter') { this.state.q = search.value.trim(); this.loadRecords(true); } };
       root.querySelector('#dt-delete-selected').onclick = () => this.deleteSelected();
-      if (this.state.tab === 'history') root.querySelector('.dt-strip').style.display = 'none';
+      if (this.state.tab === 'history' || this.state.tab === 'reports') root.querySelector('.dt-strip').style.display = 'none';
     },
 
     async loadRecords(reset) {
@@ -623,6 +624,7 @@
         <label class="dt-check-label"><input type="checkbox" id="dtf-required" ${f && f.required ? 'checked' : ''}> Required</label>
         <label class="dt-check-label"><input type="checkbox" id="dtf-unique" ${f && f.unique ? 'checked' : ''}> No duplicates (e.g. one sign-up per email)</label>
         <label class="dt-check-label"><input type="checkbox" id="dtf-pii" ${f && f.pii ? 'checked' : ''}> Personal data (masked for non-admins)</label>
+        <label class="dt-check-label"><input type="checkbox" id="dtf-reporting" ${f && f.config && f.config.reporting ? 'checked' : ''}> Include this column in Reports</label>
         <div class="dt-panel-actions">
           <button class="btn btn-primary" id="dtf-save">${isNew ? 'Add field' : 'Save'}</button>
           ${f ? (f.hidden_in_version != null ? '<button class="btn btn-secondary" id="dtf-restore">Restore field</button>' : '<button class="btn btn-secondary" id="dtf-hide" title="Hidden fields keep their data and can be restored">Hide field</button>') : ''}
@@ -634,8 +636,10 @@
       const convertBox = p.querySelector('#dtf-convert');
       const saveBtn = p.querySelector('#dtf-save');
       const readConfig = (type) => {
-        if (['select', 'multiselect'].includes(type)) return { options: p.querySelector('#dtf-options').value.split('\n').map((s) => s.trim()).filter(Boolean) };
-        if (type === 'directory_person') return {
+        const reporting = !!(p.querySelector('#dtf-reporting') && p.querySelector('#dtf-reporting').checked);
+        let config;
+        if (['select', 'multiselect'].includes(type)) config = { options: p.querySelector('#dtf-options').value.split('\n').map((s) => s.trim()).filter(Boolean) };
+        else if (type === 'directory_person') config = {
           include_email: !!(p.querySelector('#dtf-dir-email') && p.querySelector('#dtf-dir-email').checked),
           sources: (p.querySelector('#dtf-dir-sources') || {}).value || 'directory',
           open_table_id: ((p.querySelector('#dtf-dir-table') || {}).value || '').trim(),
@@ -645,11 +649,12 @@
           department: ((p.querySelector('#dtf-dir-dept') || {}).value || '').trim(),
           org_unit: ((p.querySelector('#dtf-dir-ou') || {}).value || '').trim(),
         };
-        if (['text', 'long_text', 'email'].includes(type)) {
+        else if (['text', 'long_text', 'email'].includes(type)) {
           const fill = (p.querySelector('#dtf-fill') || {}).value || 'none';
-          return fill === 'none' ? {} : { fill_from: fill };
-        }
-        return {};
+          config = fill === 'none' ? {} : { fill_from: fill };
+        } else config = {};
+        config.reporting = reporting;
+        return config;
       };
       typeSel.onchange = async () => {
         const type = typeSel.value;
@@ -737,6 +742,174 @@
           } catch (e) { this.toast(e.message, 'err'); }
         };
       });
+    },
+
+    reportRange(preset, from, to) {
+      const today = new Date();
+      const iso = (d) => d.toISOString().slice(0, 10);
+      const end = iso(today);
+      if (preset === 'custom') return { from: from || '', to: to || end };
+      if (preset === 'all') return { from: '1970-01-01', to: end };
+      const days = Number(preset) || 30;
+      const start = new Date(today.getTime() - (days - 1) * 86400000);
+      return { from: iso(start), to: end };
+    },
+
+    buildReportsHtml(report, view) {
+      const query = (view && view.query) || {};
+      const canDelete = !!(view && view.canDelete);
+      const columns = (report && report.columns) || [];
+      const enabled = columns.filter((c) => c.reporting);
+      if (!enabled.length && !columns.length) {
+        return `<div class="dt-emptystate dt-reports-empty"><div class="dt-emptystate-icon">📊</div><h3>No columns in Reports yet</h3><p>Open any column’s field settings and turn on <strong>Include this column in Reports</strong>. Reporting history is stored separately from table records.</p></div>`;
+      }
+      const summary = (report && report.summary) || {};
+      const cards = [
+        ['Recorded activity', summary.total_events || 0],
+        ['Sets / checkouts', summary.set_count || 0],
+        ['Changes', summary.changed_count || 0],
+        ['Returns / clears', summary.cleared_count || 0],
+        ['Unique values', summary.unique_values || 0],
+      ].map(([label, value]) => `<div class="dt-report-card"><div class="dt-report-card-value">${esc(Number(value).toLocaleString())}</div><div class="dt-sub">${esc(label)}</div></div>`).join('');
+      const fieldOptions = [`<option value="">All reported columns</option>`].concat(columns.map((c) => `<option value="${esc(c.field_id)}" ${query.field_id === c.field_id ? 'selected' : ''}>${esc(c.label)}${c.reporting ? '' : ' (history only)'}</option>`)).join('');
+      const presets = [['7', 'Last 7 days'], ['30', 'Last 30 days'], ['90', 'Last 90 days'], ['all', 'All retained'], ['custom', 'Custom']];
+      const toolbar = `<div class="dt-report-toolbar">
+        <label>Range <select class="dt-input" id="dt-report-preset">${presets.map(([id, label]) => `<option value="${id}" ${query.preset === id ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+        <label>From <input class="dt-input" type="date" id="dt-report-from" value="${esc(query.from || '')}"></label>
+        <label>To <input class="dt-input" type="date" id="dt-report-to" value="${esc(query.to || '')}"></label>
+        <label>Group by <select class="dt-input" id="dt-report-bucket">${['day', 'week', 'month'].map((b) => `<option value="${b}" ${query.bucket === b ? 'selected' : ''}>${b[0].toUpperCase() + b.slice(1)}</option>`).join('')}</select></label>
+        <label>Column <select class="dt-input" id="dt-report-field">${fieldOptions}</select></label>
+        <button class="btn btn-secondary" id="dt-report-export">⬇ Export CSV</button>
+      </div>`;
+      const sections = ((report && report.fields) || []).map((field) => {
+        const max = Math.max(1, ...((field.frequent || []).map((row) => Number(row.count) || 0)));
+        const frequent = (field.frequent || []).map((row) => {
+          const width = Math.max(4, Math.round(((Number(row.count) || 0) / max) * 100));
+          return `<tr>
+            <td>${esc(row.label)}</td>
+            <td class="dt-report-barcell"><span class="dt-report-bar" style="width:${width}%"></span></td>
+            <td class="dt-num">${esc(row.count)}</td>
+            <td class="dt-num">${esc(row.percent)}%</td>
+            <td>${row.returning ? '<span class="dt-badge dt-badge-return">2+</span>' : ''}</td>
+            <td>${fmtTime(row.last_seen)}</td>
+          </tr>`;
+        }).join('') || '<tr><td colspan="6" class="dt-empty-row">No values recorded in this range.</td></tr>';
+        const trend = (field.trend || []).map((row) => `<tr>
+          <td>${esc(String(row.bucket || '').slice(0, 10))}</td>
+          <td class="dt-num">${esc(row.total)}</td>
+          <td class="dt-num">${esc(row.sets)}</td>
+          <td class="dt-num">${esc(row.changes)}</td>
+          <td class="dt-num">${esc(row.clears)}</td>
+          <td class="dt-num">${row.sum == null ? '—' : esc(row.sum)}</td>
+        </tr>`).join('') || '<tr><td colspan="6" class="dt-empty-row">No activity in this range.</td></tr>';
+        const fmtNum = (n) => (n == null || n === '' ? '—' : String(Math.round(Number(n) * 100) / 100));
+        const numeric = field.numeric ? `<div class="dt-report-numeric"><span>Count ${esc(field.numeric.count)}</span><span>Sum ${esc(fmtNum(field.numeric.sum))}</span><span>Average ${esc(fmtNum(field.numeric.avg))}</span><span>Min ${esc(fmtNum(field.numeric.min))}</span><span>Max ${esc(fmtNum(field.numeric.max))}</span></div>` : '';
+        return `<section class="dt-report-field">
+          <h3>${esc(field.label)} ${field.reporting ? '<span class="dt-flag dt-flag-report">R</span>' : '<span class="dt-flag">history</span>'}</h3>
+          ${numeric}
+          <h4>Frequent & returning values</h4>
+          <p class="dt-sub">${esc(field.cleared_count || 0)} return/clear event${Number(field.cleared_count) === 1 ? '' : 's'} in this range. Cleared values are kept out of the leaderboard.</p>
+          <table class="dt-list dt-report-table"><thead><tr><th>Value</th><th>Share</th><th class="dt-num">Count</th><th class="dt-num">%</th><th>Returning</th><th>Last seen</th></tr></thead><tbody>${frequent}</tbody></table>
+          <h4>Activity trend</h4>
+          <table class="dt-list dt-report-table"><thead><tr><th>Period</th><th class="dt-num">Total</th><th class="dt-num">Sets</th><th class="dt-num">Changes</th><th class="dt-num">Clears</th><th class="dt-num">Sum</th></tr></thead><tbody>${trend}</tbody></table>
+        </section>`;
+      }).join('');
+      const retention = report && report.report_retention_days != null ? Number(report.report_retention_days) : 90;
+      const retentionChoice = [30, 90, 180, 365, 0].includes(retention) ? String(retention) : 'custom';
+      const settings = `<div class="dt-report-settings">
+        <h3>Reporting settings</h3>
+        <label>Keep reporting history <select class="dt-input" id="dt-report-retention">${[['30', '30 days'], ['90', '90 days'], ['180', '180 days'], ['365', '365 days'], ['0', 'Keep until cleared'], ['custom', 'Custom days']].map(([id, label]) => `<option value="${id}" ${retentionChoice === id ? 'selected' : ''}>${label}</option>`).join('')}</select></label>
+        <label class="dt-report-custom-days" ${retentionChoice === 'custom' ? '' : 'hidden'}>Days <input class="dt-input" id="dt-report-retention-days" type="number" min="1" max="3650" value="${esc(retentionChoice === 'custom' ? retention : 90)}"></label>
+        <label class="dt-check-label"><input type="checkbox" id="dt-report-admin" ${report && report.report_include_admin ? 'checked' : ''}> Count admin edits</label>
+        <button class="btn btn-primary" id="dt-report-save">Save</button>
+        ${canDelete ? `<button class="btn btn-danger" id="dt-report-clear">Clear reporting data</button>` : ''}
+      </div>`;
+      return `${toolbar}<div class="dt-report-cards">${cards}</div>${sections || '<div class="dt-emptystate"><p>No reporting history in this range yet.</p></div>'}${settings}`;
+    },
+
+    async loadReports() {
+      const wrap = document.getElementById('dt-grid-wrap');
+      if (!wrap || !this.state.current) return;
+      wrap.innerHTML = '<div class="dt-loading">Loading reports…</div>';
+      const query = this.state.reportQuery;
+      const range = this.reportRange(query.preset, query.from, query.to);
+      query.from = range.from;
+      query.to = range.to;
+      const params = new URLSearchParams({ bucket: query.bucket || 'day' });
+      if (range.from) params.set('from', range.from);
+      if (range.to) params.set('to', range.to);
+      if (query.field_id) params.set('field_id', query.field_id);
+      try {
+        const report = await api('GET', `/api/data/tables/${encodeURIComponent(this.state.current.table.id)}/reports?${params}`);
+        this.state.report = report;
+        wrap.innerHTML = `<div class="dt-reports">${this.buildReportsHtml(report, { query, canDelete: !!this.state.current.can_delete })}</div>`;
+        this.bindReports();
+      } catch (e) {
+        wrap.innerHTML = `<div class="dt-error">Could not load reports: ${esc(e.message)}</div>`;
+      }
+    },
+
+    bindReports() {
+      const wrap = document.getElementById('dt-grid-wrap');
+      if (!wrap) return;
+      const query = this.state.reportQuery;
+      const reload = () => this.loadReports();
+      const preset = wrap.querySelector('#dt-report-preset');
+      if (preset) preset.onchange = () => { query.preset = preset.value; reload(); };
+      const from = wrap.querySelector('#dt-report-from');
+      const to = wrap.querySelector('#dt-report-to');
+      if (from) from.onchange = () => { query.preset = 'custom'; query.from = from.value; reload(); };
+      if (to) to.onchange = () => { query.preset = 'custom'; query.to = to.value; reload(); };
+      const bucket = wrap.querySelector('#dt-report-bucket');
+      if (bucket) bucket.onchange = () => { query.bucket = bucket.value; reload(); };
+      const field = wrap.querySelector('#dt-report-field');
+      if (field) field.onchange = () => { query.field_id = field.value; reload(); };
+      const exp = wrap.querySelector('#dt-report-export');
+      if (exp) exp.onclick = () => this.exportReports();
+      const retention = wrap.querySelector('#dt-report-retention');
+      const custom = wrap.querySelector('.dt-report-custom-days');
+      if (retention && custom) retention.onchange = () => { custom.hidden = retention.value !== 'custom'; };
+      const save = wrap.querySelector('#dt-report-save');
+      if (save) save.onclick = () => this.saveReportingSettings();
+      const clear = wrap.querySelector('#dt-report-clear');
+      if (clear) clear.onclick = () => this.clearReports();
+    },
+
+    async saveReportingSettings() {
+      const wrap = document.getElementById('dt-grid-wrap');
+      const choice = (wrap.querySelector('#dt-report-retention') || {}).value;
+      let days = Number(choice);
+      if (choice === 'custom') days = Number((wrap.querySelector('#dt-report-retention-days') || {}).value);
+      try {
+        await api('PATCH', `/api/data/tables/${encodeURIComponent(this.state.current.table.id)}/reporting-settings`, {
+          report_retention_days: days,
+          report_include_admin: !!(wrap.querySelector('#dt-report-admin') && wrap.querySelector('#dt-report-admin').checked),
+        });
+        this.toast('Reporting settings saved');
+        this.openTable(this.state.current.table.id);
+      } catch (e) { this.toast(e.message, 'err'); }
+    },
+
+    async clearReports() {
+      const fieldId = this.state.reportQuery.field_id;
+      const scope = fieldId ? 'the selected column' : 'this table';
+      if (!confirm(`Clear reporting history for ${scope}? This removes only reporting events. Table records stay unchanged.`)) return;
+      const params = fieldId ? `?field_id=${encodeURIComponent(fieldId)}` : '';
+      try {
+        const res = await api('DELETE', `/api/data/tables/${encodeURIComponent(this.state.current.table.id)}/reports${params}`);
+        this.toast(`Cleared ${res.deleted || 0} reporting event${Number(res.deleted) === 1 ? '' : 's'}`);
+        this.loadReports();
+      } catch (e) { this.toast(e.message, 'err'); }
+    },
+
+    exportReports() {
+      const query = this.state.reportQuery;
+      const range = this.reportRange(query.preset, query.from, query.to);
+      const params = new URLSearchParams({ bucket: query.bucket || 'day' });
+      if (range.from) params.set('from', range.from);
+      if (range.to) params.set('to', range.to);
+      if (query.field_id) params.set('field_id', query.field_id);
+      window.location = `/api/data/tables/${encodeURIComponent(this.state.current.table.id)}/reports/export.csv?${params}`;
     },
 
     async loadHistory() {

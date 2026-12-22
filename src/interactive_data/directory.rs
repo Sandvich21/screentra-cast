@@ -989,6 +989,17 @@ pub async fn save_directory_record(
         TxError::Other(m) if m.contains("duplicate key") || m.contains("unique") => OpError::Conflict("Another row already uses that value".into()),
         other => tx_err(other, "Record"),
     })?;
+    if table.report_include_admin {
+        if let Some((_, ref row)) = existing {
+            let before: Map<String, Value> = row[5].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default();
+            let touched: Vec<String> = fields.iter().filter(|f| f.visible()).map(|f| f.key.clone()).collect();
+            super::reporting::capture_update_best_effort(
+                repo, &table, &fields, &id, None, "admin", &before, &clean, Some(&touched),
+            ).await;
+        } else {
+            super::reporting::capture_insert_best_effort(repo, &table, &fields, &id, None, "admin", &clean).await;
+        }
+    }
     let rows = q(repo, &format!("SELECT {RECORD_COLUMNS} FROM data_records WHERE id = ?1"), &[DVal::t(&id)]).await?;
     let record = rows.into_iter().next().ok_or_else(|| OpError::Internal("record vanished".into()))?;
     Ok(super::record_from_row(&record))
@@ -1041,6 +1052,7 @@ pub async fn purge_table(repo: &ClientRepository, id: &str, confirm_name: &str, 
         audit_stmt(actor, "table.purge", Some(id), Some(&table.name), &detail),
         st("DELETE FROM data_unique_keys WHERE table_id = ?1", vec![DVal::t(id)]),
         st("DELETE FROM data_records WHERE table_id = ?1", vec![DVal::t(id)]),
+        st("DELETE FROM data_report_events WHERE table_id = ?1", vec![DVal::t(id)]),
         st("DELETE FROM layout_field_bindings WHERE table_id = ?1", vec![DVal::t(id)]),
         st_expect("DELETE FROM data_tables WHERE id = ?1 AND archived_at IS NOT NULL AND deletion_requested_at = ?2 AND deletion_requested_at <= ?3", vec![DVal::t(id), DVal::t(&requested_at), DVal::t(&cutoff)]),
     ]).await.map_err(|e| tx_err(e, "Table"))?;
@@ -1483,6 +1495,9 @@ pub async fn apply_kiosk_update(
         }
     };
     let log_table = if log_values.is_empty() && log_version == 0 { String::new() } else { log_table };
+    let patch_for_report = patch.clone();
+    let log_values_for_report = log_values.clone();
+    let log_table_for_report = log_table.clone();
     let detail = json!({
         "submission_id": payload.id,
         "match_key": update.match_key,
@@ -1535,7 +1550,8 @@ pub async fn apply_kiosk_update(
             WHEN EXISTS (SELECT 1 FROM updated) THEN 'updated' \
             ELSE 'occupied' END, \
             coalesce((SELECT id FROM updated), ''), \
-            coalesce((SELECT id FROM logged), '')";
+            coalesce((SELECT id FROM logged), ''), \
+            coalesce((SELECT doc::text FROM locked), '')";
     let rows = match q(repo, sql, &[
         DVal::t(&table.id),
         DVal::t(&payload.id),
@@ -1567,8 +1583,29 @@ pub async fn apply_kiosk_update(
     };
     let status = rows.first().map(|row| row[0].s()).unwrap_or_else(|| "missing".into());
     let record_id = rows.first().map(|row| row[1].s()).unwrap_or_default();
+    let logged_id = rows.first().map(|row| row[2].s()).unwrap_or_default();
+    let prior_doc = rows.first().map(|row| row[3].s()).unwrap_or_default();
     match status.as_str() {
-        "updated" => Ok(SubmitOutcome::Saved(json!({"status": "saved", "id": payload.id, "table_id": table.id, "record_id": record_id, "schema_version": table.schema_version, "layout_revision": revision}))),
+        "updated" => {
+            let before: Map<String, Value> = serde_json::from_str(&prior_doc).unwrap_or_default();
+            let mut after = before.clone();
+            for (key, value) in &patch_for_report {
+                after.insert(key.clone(), value.clone());
+            }
+            let touched: Vec<String> = patch_for_report.keys().cloned().collect();
+            super::reporting::capture_update_best_effort(
+                repo, table, fields, &record_id, Some(&payload.id), "kiosk_update", &before, &after, Some(&touched),
+            ).await;
+            if !log_table_for_report.is_empty() && !logged_id.is_empty() {
+                if let Ok(Some(log_table_row)) = load_table(repo, &log_table_for_report).await {
+                    let log_fields = load_fields(repo, &log_table_for_report).await.unwrap_or_default();
+                    super::reporting::capture_insert_best_effort(
+                        repo, &log_table_row, &log_fields, &logged_id, Some(&payload.id), "kiosk_log", &log_values_for_report,
+                    ).await;
+                }
+            }
+            Ok(SubmitOutcome::Saved(json!({"status": "saved", "id": payload.id, "table_id": table.id, "record_id": record_id, "schema_version": table.schema_version, "layout_revision": revision})))
+        }
         "duplicate" => Ok(SubmitOutcome::Duplicate(json!({"status": "duplicate", "id": payload.id, "table_id": table.id}))),
         "occupied" => Err(bad(StatusCode::CONFLICT, format!("{match_value} is already checked out"))),
         _ => Err(bad(StatusCode::CONFLICT, format!("No row matches {match_value}"))),
