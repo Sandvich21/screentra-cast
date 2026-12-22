@@ -22,9 +22,9 @@ assert.match(editorSrc, /Hide rows that already have a value/);
 assert.match(editorSrc, /More list options/);
 assert.match(editorSrc, /Using the layout's table/);
 assert.doesNotMatch(editorSrc, /Field to check/);
-assert.match(html, /editor\.css\?v=20261221-data-tab-ux5/);
-assert.match(html, /editor\.js\?v=20261221-data-tab-ux5/);
-assert.match(html, /editor-data\.js\?v=20261221-data-tab-ux5/);
+assert.match(html, /editor\.css\?v=20261222-data-link-pill/);
+assert.match(html, /editor\.js\?v=20261222-data-link-pill/);
+assert.match(html, /editor-data\.js\?v=20261222-data-link-pill/);
 assert.match(dataSrc, /liveLayout/);
 assert.match(dataSrc, /liveWidget/);
 

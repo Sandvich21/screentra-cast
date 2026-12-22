@@ -386,6 +386,7 @@ const Editor = {
         this.selectedWidgetId = null;
         this.selectedWidgetIds = [];
         this.selectedWidget = null;
+        if (this.ixCloseDataLinkPopover) this.ixCloseDataLinkPopover();
         this._syncSelectionClasses();
         this._syncKeyboardPreviewForSelection();
         this.renderProps();
@@ -429,7 +430,13 @@ const Editor = {
   handleKeyboardShortcut(e) {
     const canvas = this.el.canvas;
     if (!canvas || canvas.offsetParent === null || !canvas.getClientRects().length) return;
+    if (e.key === 'Escape' && this.ixCloseDataLinkPopover && document.querySelector('.ix-data-popover')) {
+      e.preventDefault();
+      this.ixCloseDataLinkPopover();
+      return;
+    }
     const target = e.target;
+    if (this._ixDataPopover && target?.closest?.('.ix-data-popover')) return;
     if (target?.isContentEditable || target?.closest?.('input, textarea, select, [contenteditable="true"]')) return;
     if ([...document.querySelectorAll('dialog[open], .modal-overlay, .account-popup-overlay')].some(overlay => !overlay.hidden && (overlay.offsetParent !== null || getComputedStyle(overlay).display !== 'none'))) return;
     const command = e.ctrlKey || e.metaKey;
@@ -1326,6 +1333,7 @@ const Editor = {
     if (!layout) {
       E.canvas.innerHTML = '<div class="canvas-empty">Select or create a Layout to begin</div>';
       E.canvas.classList.remove('interactive-grid-visible');
+      if (this.ixCloseDataLinkPopover) this.ixCloseDataLinkPopover();
       return;
     }
     const orientation = layout.canvas_orientation === 'portrait' ? 'portrait' : 'landscape';
@@ -1351,6 +1359,7 @@ const Editor = {
     if (!widgets.length) {
       E.canvas.innerHTML = '<div class="canvas-empty">Drag or click a Widget to add it</div>';
       E.canvas.classList.remove('interactive-grid-visible');
+      if (this.ixCloseDataLinkPopover) this.ixCloseDataLinkPopover();
       return;
     }
 
@@ -1373,6 +1382,7 @@ const Editor = {
     this._refreshTrafficEditorPreviews();
     this._refreshCalendarEditorPreviews();
     this._updateKeyboardToolbar();
+    if (this.ixAfterCanvasRender) this.ixAfterCanvasRender();
   },
 
   _weatherIconHtml(code, isNight, props = {}) {
@@ -1939,7 +1949,7 @@ const Editor = {
       <div class="interactive-widget-content${sharedInteractive ? ' ix-shared' : ''}"${w.type === 'button' ? ` style="opacity:${this._buttonOpacityPercent(w.props?.opacity) / 100};"` : ''}>${this.layoutWidgetInner(w)}</div>
       ${touchBadge}
       <div class="rotation-handle" title="Drag to rotate" aria-label="Drag to rotate">↻</div>
-      <div class="interactive-widget-label"><span class="interactive-widget-label-text">${this.esc(label)}</span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>
+      ${this.ixDataLinkLabelHtml ? this.ixDataLinkLabelHtml(w, label) : `<div class="interactive-widget-label"><span class="interactive-widget-label-text">${this.esc(label)}</span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>`}
       <div class="resize-handle nw"></div>
       <div class="resize-handle n"></div>
       <div class="resize-handle ne"></div>
@@ -2660,6 +2670,10 @@ const Editor = {
       const id = node.dataset.id;
       node.onpointerdown = e => {
         if (e.button !== 0) return;
+        if (e.target.closest && e.target.closest('.ix-data-pill, .ix-data-popover')) {
+          e.stopPropagation();
+          return;
+        }
         e.stopPropagation();
         // Shift/Ctrl/Cmd+click adds or removes a widget from the selection; a plain click on a widget that is
         // already part of a multi-selection keeps the group so it can be dragged together.
@@ -5615,6 +5629,7 @@ const Editor = {
       node.classList.toggle('multi-selected', on && ids.length > 1);
       node.classList.toggle('primary-selected', on && ids.length > 1 && node.dataset.id === this.selectedWidgetId);
     });
+    if (this.ixOnSelectionChanged) this.ixOnSelectionChanged();
   },
 
   /** Align the selection: to its own bounding box, or to the canvas when one widget is selected. */

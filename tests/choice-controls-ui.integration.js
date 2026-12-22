@@ -173,7 +173,13 @@ function chromeResult(url) {
   const server = await serve();
   let raw = '';
   try {
-    raw = await chromeResult(`http://127.0.0.1:${server.address().port}/_choice-ui-test.html?preview=1`);
+    const url = `http://127.0.0.1:${server.address().port}/_choice-ui-test.html?preview=1`;
+    try {
+      raw = await chromeResult(url);
+    } catch (error) {
+      if (!/Execution context was destroyed|page did not finish|timed out/.test(String(error && error.message || error))) throw error;
+      raw = await chromeResult(url);
+    }
   } finally {
     server.close();
     fs.unlinkSync(pagePath);
