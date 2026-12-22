@@ -5,7 +5,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
-const { spawn } = require('child_process');
+const { chromeResult } = require('./support/chrome-cdp');
 
 const root = path.join(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
@@ -232,43 +232,11 @@ function serve() {
   });
 }
 
-function chromeResult(url) {
-  return new Promise((resolve, reject) => {
-    const chrome = spawn('google-chrome', ['--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0', '--user-data-dir=/tmp/data-widget-scope-ui-' + process.pid, url], { stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
-    const timer = setTimeout(() => { chrome.kill('SIGKILL'); reject(new Error('timed out\n' + stderr.slice(-400))); }, 40000);
-    chrome.stderr.on('data', async (chunk) => {
-      stderr += chunk;
-      const found = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/);
-      if (!found || chrome.connected) return;
-      chrome.connected = true;
-      try {
-        await new Promise((r) => setTimeout(r, 400));
-        const list = await (await fetch('http://127.0.0.1:' + found[1] + '/json/list')).json();
-        const pageInfo = list.find((entry) => entry.type === 'page' && entry.url && entry.url.includes('widget-scope')) || list.find((entry) => entry.type === 'page' && entry.webSocketDebuggerUrl);
-        const ws = new WebSocket(pageInfo.webSocketDebuggerUrl);
-        await new Promise((ok, bad) => { ws.addEventListener('open', ok); ws.addEventListener('error', bad); });
-        const value = await new Promise((ok, bad) => {
-          const fail = setTimeout(() => bad(new Error('page did not finish')), 20000);
-          ws.addEventListener('message', (event) => {
-            const message = JSON.parse(event.data);
-            if (message.id !== 1) return;
-            clearTimeout(fail);
-            const value = message.result && message.result.result && message.result.result.value;
-            ok(typeof value === 'string' ? value : (message.result || message));
-          });
-          ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { awaitPromise: true, returnByValue: true, expression: "new Promise((resolve) => { const read = () => { const text = document.getElementById('result').textContent; if (text && text !== 'pending') resolve(text); else requestAnimationFrame(read); }; read(); })" } }));
-        });
-        ws.close();
-        clearTimeout(timer);
-        chrome.kill('SIGKILL');
-        resolve(value);
-      } catch (error) {
-        clearTimeout(timer);
-        chrome.kill('SIGKILL');
-        reject(error);
-      }
-    });
+function readChromeResult(url) {
+  return chromeResult(url, {
+    profile: '/tmp/data-widget-scope-ui-' + process.pid,
+    urlIncludes: 'widget-scope',
+    timeoutMs: 40000,
   });
 }
 
@@ -276,7 +244,7 @@ function chromeResult(url) {
   const server = await serve();
   const url = 'http://127.0.0.1:' + server.address().port + '/_data-widget-scope-ui-test.html';
   try {
-    const raw = await chromeResult(url);
+    const raw = await readChromeResult(url);
     if (typeof raw !== 'string') throw new Error('chrome returned ' + JSON.stringify(raw).slice(0, 800));
     const out = JSON.parse(raw);
     assert.ifError(out.error);
