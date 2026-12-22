@@ -48,6 +48,7 @@ const INTERACTIVE_THEME_MIGRATION: &str = include_str!("../migrations/postgres/0
 const DIRECTORY_TABLES_MIGRATION: &str = include_str!("../migrations/postgres/0020_directory_tables.sql");
 const RECORD_SORT_MIGRATION: &str = include_str!("../migrations/postgres/0021_record_sort.sql");
 const DATA_TABLE_DELETION_GRACE_MIGRATION: &str = include_str!("../migrations/postgres/0022_data_table_deletion_grace.sql");
+const DATA_REPORTING_MIGRATION: &str = include_str!("../migrations/postgres/0023_data_reporting.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -3341,6 +3342,7 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0020_directory_tables", DIRECTORY_TABLES_MIGRATION),
         ("0021_record_sort", RECORD_SORT_MIGRATION),
         ("0022_data_table_deletion_grace", DATA_TABLE_DELETION_GRACE_MIGRATION),
+        ("0023_data_reporting", DATA_REPORTING_MIGRATION),
     ] {
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])

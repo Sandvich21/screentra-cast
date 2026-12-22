@@ -1097,6 +1097,9 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/api/data/tables/{id}/unmatched", get(crate::interactive_data::unmatched_handler))
         .route("/api/data/tables/{id}/unmatched/promote", post(crate::interactive_data::promote_handler))
         .route("/api/data/tables/{id}/export.csv", get(crate::interactive_data::export_handler))
+        .route("/api/data/tables/{id}/reporting-settings", axum::routing::patch(crate::interactive_data::reporting::reporting_settings_handler))
+        .route("/api/data/tables/{id}/reports", get(crate::interactive_data::reporting::reports_handler).delete(crate::interactive_data::reporting::clear_reports_handler))
+        .route("/api/data/tables/{id}/reports/export.csv", get(crate::interactive_data::reporting::reports_export_handler))
         .route("/api/data/tables/{id}/form-layout", post(crate::interactive_data::form_layout_handler))
         .route(
             "/api/data/submit",
