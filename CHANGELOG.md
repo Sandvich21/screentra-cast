@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.11] — 2026-12-22 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.11.md`](docs/release-notes/2026-12-22-0.1.22-rc.11.md). Not the latest stable release; `v0.1.20` is.
+
+### Fixed
+
+- **Data-link pill clipped (PR #27).** The canvas data-link pill, label, and resize/rotation handles were clipped on modern and choice-styled interactive widgets. Clipping now happens on the widget content, so the pill and handles stay visible.
+
+### Changed
+
+- **Data-link pill on every interactive widget (PR #27).** The pill now also shows on button, check-in lookup, keyboard, and interactive data-table display widgets, with a popover of quick settings that matches each widget. Display widgets keep the plain label.
+
 ## [v0.1.22-rc.10] — 2026-12-22 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.10.md`](docs/release-notes/2026-12-22-0.1.22-rc.10.md). Not the latest stable release; `v0.1.20` is.
