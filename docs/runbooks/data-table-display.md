@@ -4,7 +4,7 @@ Use **Data-table display** in the Widgets or Interactive Widgets palette to put 
 
 1. In the widget’s **Properties**, open the **Data** section and select a table.
 2. Tick the columns to display. Newly ticked columns are added at the end. Use **▲** / **▼** to change the displayed order. You can show one column or several, up to 12.
-3. Choose a **Grid style**: **Light (Excel)** (default), **Dark**, or **Match layout**.
+3. On the Widget tab, set **Background color**, **Header background**, **Header text color**, **Alternating row color**, **Gridline color**, **Text color**, **Opacity (%)**, **Font size (px)**, and **Font Family**. Leave a color unset to keep the default Excel-style sheet. Leave font size blank to scale with the widget.
 4. For an interactive **Data-table**, optionally untick **Editable on kiosk** on columns that should stay locked. If every displayed column stays ticked, or the setting is left empty, all displayed columns remain editable.
 5. Select a **Filter column**, choose **Equals** or **Contains**, and enter a nonempty **Filter value**. The filter column does not have to be displayed. Matching is case-insensitive; **Contains** treats the value as literal text.
 6. Open **Browser Preview** to check the saved draft, then **Publish** to apply the configuration on assigned displays.

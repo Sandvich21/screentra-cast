@@ -1,5 +1,5 @@
 // Excel-style Data-table widgets: spreadsheet CSS, read-only vs tap-to-edit
-// player rendering, admin column order/locks/theme, and cache-busting.
+// player rendering, admin column order/locks/custom styles, and cache-busting.
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -19,9 +19,16 @@ assert.match(css, /\.sc-sheet-table\s*\{[^}]*border-collapse:\s*collapse/);
 assert.match(css, /\.sc-sheet-table th,\s*\n\.sc-sheet-table td\s*\{[^}]*border:\s*1px solid/);
 assert.match(css, /\.sc-sheet-table th\s*\{[^}]*position:\s*sticky/);
 assert.match(css, /nth-child\(even\)/);
-assert.match(css, /\.sc-sheet-light/);
-assert.match(css, /\.sc-sheet-dark/);
-assert.match(css, /\.sc-sheet-auto/);
+assert.match(css, /--sc-sheet-bg/);
+assert.match(css, /--sc-sheet-header-bg/);
+assert.match(css, /--sc-sheet-zebra-bg/);
+assert.match(css, /--sc-sheet-border/);
+assert.match(css, /--sc-sheet-font-size/);
+assert.match(css, /--sc-sheet-font-family/);
+assert.match(css, /--sc-sheet-opacity/);
+assert.doesNotMatch(css, /\.sc-sheet-light/);
+assert.doesNotMatch(css, /\.sc-sheet-dark/);
+assert.doesNotMatch(css, /\.sc-sheet-auto/);
 assert.match(css, /\.sc-sheet-cell-active/);
 assert.match(css, /overflow:\s*auto/);
 
@@ -38,17 +45,27 @@ assert.match(editorSrc, /sc-sheet-preview/);
 assert.match(editorSrc, /data-display-column-up/);
 assert.match(editorSrc, /data-display-column-down/);
 assert.match(editorSrc, /data-display-editable/);
-assert.match(editorSrc, /id="display-theme"/);
+assert.doesNotMatch(editorSrc, /id="display-theme"/);
+assert.doesNotMatch(editorSrc, /Grid style/);
+assert.match(editorSrc, /data-prop="background"/);
+assert.match(editorSrc, /data-prop="header_background"/);
+assert.match(editorSrc, /data-prop="header_color"/);
+assert.match(editorSrc, /data-prop="zebra_color"/);
+assert.match(editorSrc, /data-prop="border_color"/);
+assert.match(editorSrc, /data-prop="opacity"/);
+assert.match(editorSrc, /data-prop="font_size"/);
+assert.match(editorSrc, /data-table-display/);
 assert.match(editorSrc, /display_editable_columns/);
 assert.match(editorSrc, /current\.push\(input\.value\)/);
 assert.match(dataSrc, /cols \+ \(cols === 1 \? ' col' : ' cols'\)/);
 
-assert.match(playerHtml, /interactive-widgets\.css\?v=20261222-field-lookup/);
-assert.match(playerHtml, /player\.js\?v=20261222-field-lookup/);
-assert.match(previewHtml, /interactive-widgets\.css\?v=20261222-field-lookup/);
-assert.match(previewHtml, /player\.js\?v=20261222-field-lookup/);
-assert.match(indexHtml, /interactive-widgets\.css\?v=20261222-field-lookup/);
-assert.match(indexHtml, /editor\.js\?v=20261222-field-lookup/);
+assert.match(playerHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
+assert.match(playerHtml, /player\.js\?v=20261222-data-table-style/);
+assert.match(previewHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
+assert.match(previewHtml, /player\.js\?v=20261222-data-table-style/);
+assert.match(indexHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
+assert.match(indexHtml, /editor\.js\?v=20261222-data-table-style/);
+assert.match(indexHtml, /inspector-schema\.js\?v=20261222-data-table-style/);
 assert.match(indexHtml, /editor-data\.js\?v=20261222-field-lookup/);
 
 function makeEl(tag) {
@@ -130,7 +147,7 @@ const sandbox = {
     getElementById: () => null,
     querySelectorAll: () => [],
     addEventListener() {},
-    documentElement: { contains: () => true, style: {} },
+    documentElement: { contains: () => true, style: {}, dataset: {}, clientWidth: 960 },
   },
 };
 sandbox.globalThis = sandbox;
@@ -140,9 +157,9 @@ vm.runInContext(playerSrc + '\nthis.ripleyRenderDataTable = ripleyRenderDataTabl
 
 const readOnly = makeEl('div');
 readOnly.dataset.tableDisplayEditable = '';
-readOnly.dataset.tableDisplayTheme = 'light';
 sandbox.ripleyRenderDataTable(readOnly, ['Asset', 'Room'], [['Projector A', 'Lab 1']], { columns: ['Asset', 'Room'], rows: [['Projector A', 'Lab 1']] }, 'player', 'client-1');
-assert.ok(readOnly.className.includes('sc-sheet-light'));
+assert.ok(readOnly.className.includes('sc-sheet'));
+assert.ok(!readOnly.className.includes('sc-sheet-light'));
 const readTable = readOnly.children[0];
 assert.strictEqual(readTable.className, 'sc-sheet-table');
 assert.deepStrictEqual(readTable.children[0].children[0].children.map((th) => th.textContent), ['Asset', 'Room']);
@@ -156,13 +173,32 @@ const html = sandbox.buildWidgetHTML({
   id: 'sheet-1', widget_type: 'data-table-display', _layout_id: 'layout-1',
   props: { display_theme: 'dark', editable: true },
 });
-assert.match(html, /sc-sheet-dark/);
+assert.match(html, /class="sc-sheet sc-sheet-status"/);
+assert.match(html, /--sc-sheet-bg:#0d1117/);
 assert.match(html, /data-table-display-editable="1"/);
-assert.match(html, /data-table-display-theme="dark"/);
+assert.doesNotMatch(html, /sc-sheet-dark/);
+assert.doesNotMatch(html, /data-table-display-theme/);
+
+const styled = sandbox.buildWidgetHTML({
+  id: 'sheet-2', widget_type: 'data-table-display', _layout_id: 'layout-1',
+  props: {
+    background: '#112233', header_background: '#445566', header_color: '#f8fafc',
+    zebra_color: '#1e293b', border_color: '#94a3b8', color: '#e2e8f0',
+    opacity: 80, font_size: 18, font_family: 'Georgia, serif', editable: true,
+  },
+});
+assert.match(styled, /--sc-sheet-bg:#112233/);
+assert.match(styled, /--sc-sheet-header-bg:#445566/);
+assert.match(styled, /--sc-sheet-header-color:#f8fafc/);
+assert.match(styled, /--sc-sheet-zebra-bg:#1e293b/);
+assert.match(styled, /--sc-sheet-border:#94a3b8/);
+assert.match(styled, /--sc-sheet-color:#e2e8f0/);
+assert.match(styled, /--sc-sheet-opacity:0.8/);
+assert.match(styled, /--sc-sheet-font-family:Georgia, serif/);
+assert.match(styled, /--sc-sheet-font-size:/);
 
 const interactive = makeEl('div');
 interactive.dataset.tableDisplayEditable = '1';
-interactive.dataset.tableDisplayTheme = 'light';
 interactive.dataset.tableDisplayLayout = 'layout-1';
 interactive.dataset.tableDisplayWidget = 'sheet-1';
 const data = {

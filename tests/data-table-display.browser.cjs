@@ -106,7 +106,51 @@ async function main() {
     await saved(p => p?.display_columns.join(',') === 'room,asset');
     await editor.locator('[data-display-column-up="asset"] >> visible=true').click();
     await saved(p => p?.display_columns.join(',') === 'asset,room');
-    assert.equal(await editor.locator('#display-theme >> visible=true').inputValue(), 'light');
+    assert.equal(await editor.locator('#display-theme').count(), 0);
+    assert.equal(await editor.getByText('Grid style', { exact: true }).count(), 0);
+    await editor.locator('[data-inspector-tab="widget"]').click();
+    const appearance = editor.locator('[data-section="appearance"]');
+    await appearance.waitFor();
+    if (!(await appearance.evaluate((el) => el.open))) await appearance.locator('summary').click();
+    const textSection = editor.locator('[data-section="text"]');
+    await textSection.waitFor();
+    if (!(await textSection.evaluate((el) => el.open))) await textSection.locator('summary').click();
+    await editor.locator('[data-prop="background"] >> visible=true').fill('#fff7ed');
+    await editor.locator('[data-prop="header_background"] >> visible=true').fill('#fdba74');
+    await editor.locator('[data-prop="header_color"] >> visible=true').fill('#7c2d12');
+    await editor.locator('[data-prop="zebra_color"] >> visible=true').fill('#ffedd5');
+    await editor.locator('[data-prop="border_color"] >> visible=true').fill('#fb923c');
+    await editor.locator('[data-prop="color"] >> visible=true').fill('#9a3412');
+    await editor.locator('[data-prop="opacity"] >> visible=true').fill('90');
+    await editor.locator('[data-prop="font_size"] >> visible=true').fill('18');
+    await editor.locator('[data-prop="font_size"] >> visible=true').press('Tab');
+    const fontSelect = editor.locator('select[data-prop="font_family"] >> visible=true');
+    await fontSelect.waitFor();
+    await editor.waitForFunction(() => {
+      const select = document.querySelector('select[data-prop="font_family"]');
+      return select && select.options.length > 1;
+    });
+    const chosenFont = await fontSelect.evaluate((select) => {
+      const georgia = Array.from(select.options).find((option) => /georgia/i.test(option.value) || /georgia/i.test(option.textContent));
+      const named = Array.from(select.options).find((option) => option.value && option.value !== 'sans-serif' && !/custom/i.test(option.value) && !/custom/i.test(option.textContent));
+      return (georgia || named || select.options[0]).value;
+    });
+    await fontSelect.selectOption(chosenFont);
+    await saved(p => String(p?.background || '').toLowerCase() === '#fff7ed' && String(p.header_background || '').toLowerCase() === '#fdba74' && Number(p.opacity) === 90 && Number(p.font_size) === 18 && !!p.font_family);
+    const previewSheet = editor.locator('.sc-sheet-preview');
+    await previewSheet.waitFor();
+    assert.equal(await previewSheet.evaluate((el) => getComputedStyle(el).getPropertyValue('--sc-sheet-bg').trim()), '#fff7ed');
+    assert.equal(await previewSheet.evaluate((el) => getComputedStyle(el).backgroundColor), 'rgb(255, 247, 237)');
+    const shotDir = process.env.SCREENTRA_SCREENSHOT_DIR;
+    if (shotDir) {
+      fs.mkdirSync(shotDir, { recursive: true });
+      await appearance.scrollIntoViewIfNeeded();
+      await editor.locator('[data-prop="background"]').scrollIntoViewIfNeeded();
+      await editor.screenshot({ path: require('node:path').join(shotDir, 'data_table_editor_style_controls_final.png'), fullPage: false });
+      await editor.locator('select[data-prop="font_family"]').scrollIntoViewIfNeeded();
+      await editor.screenshot({ path: require('node:path').join(shotDir, 'data_table_editor_font_controls.png'), fullPage: false });
+      await previewSheet.screenshot({ path: require('node:path').join(shotDir, 'data_table_canvas_custom_grid_final.png') });
+    }
     await select('filter-key').selectOption('status');
     await saved(p => p?.display_columns.join(',') === 'asset,room' && p.display_filter_key === 'status');
     assert.equal(await select('filter-op').locator('option[value="none"]').textContent(), 'No filter');
@@ -145,6 +189,8 @@ async function main() {
     await preview.goto('/preview.html?layout=' + id);
     await verifyTable(preview, ['Projector A', htmlLike], false);
     assert.equal(await preview.locator(selector).locator('input,textarea,select,button').count(), 0);
+    assert.equal(await preview.locator(selector + ' .sc-sheet').evaluate((el) => getComputedStyle(el).getPropertyValue('--sc-sheet-bg').trim()), '#fff7ed');
+    if (shotDir) await preview.locator(selector).screenshot({ path: require('node:path').join(shotDir, 'data_table_preview_custom_grid_final.png') });
 
     const primary = await json(await api.post('/api/clients/virtual', { data: { name: 'Inventory display' } }));
     const unassigned = await json(await api.post('/api/clients/virtual', { data: { name: 'Unassigned fixture display' } }));
@@ -178,11 +224,17 @@ async function main() {
     await live.clock.install();
     await live.goto(primary.url + '&player_capability=' + encodeURIComponent(cap));
     await verifyTable(live, ['Projector A', htmlLike], true);
+    assert.equal(await live.locator(selector + ' .sc-sheet').evaluate((el) => getComputedStyle(el).getPropertyValue('--sc-sheet-bg').trim()), '#fff7ed');
+    assert.equal(await live.locator(selector + ' .sc-sheet').evaluate((el) => getComputedStyle(el).opacity), '0.9');
     const editableRow = live.locator(selector + ' tbody tr').first();
     await editableRow.locator('td').nth(1).click();
     const roomEditor = editableRow.locator('[data-table-edit-key="room"]');
     await roomEditor.waitFor();
     assert.equal(await roomEditor.getAttribute('data-interactive-value'), 'value');
+    const editorFont = await roomEditor.evaluate((el) => getComputedStyle(el).fontFamily);
+    const cellFont = await editableRow.locator('td').nth(1).evaluate((el) => getComputedStyle(el).fontFamily);
+    assert.equal(editorFont, cellFont);
+    if (shotDir) await live.locator(selector).screenshot({ path: require('node:path').join(shotDir, 'data_table_player_custom_grid_final.png') });
     await roomEditor.fill('Lab 9');
     await roomEditor.press('Enter');
     await live.locator(selector + ' tbody tr').first().locator('td').nth(1).filter({ hasText: 'Lab 9' }).waitFor();
@@ -244,13 +296,38 @@ async function main() {
     assert.equal(lockedEdit.status(), 403);
     await live.goto(primary.url + '&player_capability=' + encodeURIComponent(cap));
     await live.locator(selector + ' table').waitFor();
-    assert.equal(await live.locator(selector + ' .sc-sheet-dark').count(), 1);
+    assert.equal(await live.locator(selector + ' .sc-sheet-dark').count(), 0);
+    assert.equal(await live.locator(selector + ' .sc-sheet').evaluate((el) => getComputedStyle(el).getPropertyValue('--sc-sheet-color').trim()), '#9a3412');
     await live.locator(selector + ' tbody tr').first().locator('td').nth(0).click();
     assert.equal(await live.locator(selector + ' [data-table-edit-key="asset"]').count(), 0);
     await live.locator(selector + ' tbody tr').first().locator('td').nth(1).click();
     await live.locator(selector + ' [data-table-edit-key="room"]').waitFor();
 
-    console.log('PASS: palette, optional filter settings, literal matching, read-only projection, deleted/hidden/personal exclusion, authenticated preview, published live player with tap-to-edit, locked columns, periodic refresh, display scope, and offline placeholder');
+    const displayId = 'data-display-readonly';
+    await json(await api.post('/api/layouts', { data: { id: displayId, name: 'Read-only data display', interactive: false, page_type: 'single', widgets: [] } }));
+    const readonlyLayout = await json(await api.get(`/api/layouts/${displayId}/edit`));
+    readonlyLayout.widgets = [{
+      id: 'readonly-sheet', widget_type: 'data-table-display', x: 8, y: 10, w: 70, h: 50, z: 1,
+      props: {
+        display_table_id: table.id, display_columns: ['asset', 'room'],
+        display_filter_key: '', display_filter_op: 'equals', display_filter_value: '',
+        background: '#ecfeff', header_background: '#67e8f9', header_color: '#164e63',
+        zebra_color: '#cffafe', border_color: '#06b6d4', color: '#155e75',
+        opacity: 100, font_size: 16, font_family: 'Georgia, serif',
+      },
+    }];
+    await json(await api.put(`/api/layouts/${displayId}`, { data: readonlyLayout }));
+    await json(await api.post(`/api/layouts/${displayId}/publish`, { data: {} }));
+    const readonlyPreview = await page();
+    await readonlyPreview.route((url) => url.origin === baseURL && url.pathname.startsWith('/api/'), (route) =>
+      route.continue({ headers: { ...route.request().headers(), authorization: `Bearer ${token}` } }));
+    await readonlyPreview.goto('/preview.html?layout=' + displayId);
+    await verifyTable(readonlyPreview, ['Projector A', 'Lab 1', 'Projector B', 'Lab 2'], false);
+    assert.equal(await readonlyPreview.locator(selector + ' .sc-sheet').evaluate((el) => getComputedStyle(el).getPropertyValue('--sc-sheet-bg').trim()), '#ecfeff');
+    assert.match(await readonlyPreview.locator(selector + ' .sc-sheet').evaluate((el) => getComputedStyle(el).fontFamily), /Georgia/i);
+    if (shotDir) await readonlyPreview.locator(selector).screenshot({ path: require('node:path').join(shotDir, 'data_table_display_readonly_custom_grid.png') });
+
+    console.log('PASS: palette, custom sheet styles, optional filter settings, literal matching, read-only projection, deleted/hidden/personal exclusion, authenticated preview, published live player with tap-to-edit, locked columns, periodic refresh, display scope, and offline placeholder');
   } finally {
     await browser.close(); await api.dispose(); await anon.dispose();
   }

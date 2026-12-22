@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Data-table widget styling.** Data-table display and interactive Data-table widgets no longer use a Light / Dark / Match layout grid style. Admins set background, header, alternating-row, gridline, and text colors, plus opacity, font size, and font family. Existing widgets that still store `display_theme` keep a matching fallback until colors are customized.
+
 ## [v0.1.22-rc.15] — 2026-12-22 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.15.md`](docs/release-notes/2026-12-22-0.1.22-rc.15.md). Not the latest stable release; `v0.1.20` is.

@@ -75,12 +75,77 @@ fn widget_is_editable(layout: &Layout, widget_id: &str) -> bool {
     })
 }
 
-fn display_theme(props: &Value) -> &'static str {
+fn display_theme(props: &Value) -> Option<&'static str> {
     match props.get("display_theme").and_then(Value::as_str).map(str::trim) {
-        Some("dark") => "dark",
-        Some("auto") => "auto",
-        _ => "light",
+        Some("dark") => Some("dark"),
+        Some("auto") => Some("auto"),
+        Some("light") => Some("light"),
+        _ => None,
     }
+}
+
+fn sheet_hex_color(value: &Value) -> Option<String> {
+    let raw = value.as_str()?.trim();
+    let hex = raw.strip_prefix('#')?;
+    if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(format!("#{hex}"))
+    } else {
+        None
+    }
+}
+
+fn sheet_font_family(value: &Value) -> Option<String> {
+    let raw = value.as_str()?.trim();
+    if raw.is_empty() || raw.len() > 160 {
+        return None;
+    }
+    if raw.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '_' | ',' | '\'' | '"' | '-')) {
+        Some(raw.to_owned())
+    } else {
+        None
+    }
+}
+
+fn sheet_opacity(value: &Value) -> Option<i64> {
+    let n = value.as_f64().or_else(|| value.as_i64().map(|n| n as f64)).or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))?;
+    if n.is_finite() {
+        Some(n.round().clamp(0.0, 100.0) as i64)
+    } else {
+        None
+    }
+}
+
+fn sheet_font_size(value: &Value) -> Option<i64> {
+    let n = value.as_f64().or_else(|| value.as_i64().map(|n| n as f64)).or_else(|| value.as_str().and_then(|s| s.trim().parse().ok()))?;
+    if n.is_finite() && n > 0.0 {
+        Some(n.round().clamp(8.0, 72.0) as i64)
+    } else {
+        None
+    }
+}
+
+fn player_sheet_props(props: &Value, editable: bool) -> Value {
+    let mut out = serde_json::Map::new();
+    out.insert("rotation".into(), props.get("rotation").cloned().unwrap_or(Value::Null));
+    out.insert("editable".into(), json!(editable));
+    if let Some(theme) = display_theme(props) {
+        out.insert("display_theme".into(), json!(theme));
+    }
+    for key in ["background", "header_background", "header_color", "zebra_color", "border_color", "color"] {
+        if let Some(color) = props.get(key).and_then(sheet_hex_color) {
+            out.insert(key.into(), json!(color));
+        }
+    }
+    if let Some(opacity) = props.get("opacity").and_then(sheet_opacity) {
+        out.insert("opacity".into(), json!(opacity));
+    }
+    if let Some(size) = props.get("font_size").and_then(sheet_font_size) {
+        out.insert("font_size".into(), json!(size));
+    }
+    if let Some(family) = props.get("font_family").or_else(|| props.get("fontFamily")).and_then(sheet_font_family) {
+        out.insert("font_family".into(), json!(family));
+    }
+    Value::Object(out)
 }
 
 fn resolve_editable_columns(props: &Value, display_columns: &[String]) -> Vec<String> {
@@ -112,8 +177,7 @@ pub(crate) fn player_widgets(snapshot: &Value) -> impl Iterator<Item = Widget> +
         let mut widget = serde_json::from_value::<Widget>(item.clone()).ok()?;
         let editable = snapshot["interactive"].as_bool() == Some(true)
             && widget.props.get("editable").and_then(Value::as_bool) == Some(true);
-        let theme = display_theme(&widget.props);
-        widget.props = json!({"rotation": widget.props["rotation"], "editable": editable, "display_theme": theme});
+        widget.props = player_sheet_props(&widget.props, editable);
         Some(widget)
     })
 }
@@ -283,18 +347,46 @@ mod edit_gate_tests {
         let normal = json!({"interactive":false,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":true}}]});
         let widgets: Vec<Widget> = player_widgets(&normal).collect();
         assert_eq!(widgets[0].props["editable"], false);
-        assert_eq!(widgets[0].props["display_theme"], "light");
+        assert!(widgets[0].props.get("display_theme").is_none());
     }
 
     #[test]
-    fn player_payload_passes_display_theme_and_defaults_unknown_values_to_light() {
-        let auto = json!({"interactive":true,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":false,"display_theme":"auto","rotation":15}}]});
-        let widgets: Vec<Widget> = player_widgets(&auto).collect();
+    fn player_payload_passes_sheet_style_props_and_legacy_theme() {
+        let styled = json!({"interactive":true,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{
+            "editable":false,
+            "display_theme":"auto",
+            "rotation":15,
+            "background":"#112233",
+            "header_background":"#445566",
+            "header_color":"#f8fafc",
+            "zebra_color":"#1e293b",
+            "border_color":"#94a3b8",
+            "color":"#e2e8f0",
+            "opacity":80,
+            "font_size":18,
+            "font_family":"Georgia, serif",
+            "display_table_id":"private-table"
+        }}]});
+        let widgets: Vec<Widget> = player_widgets(&styled).collect();
         assert_eq!(widgets[0].props["display_theme"], "auto");
         assert_eq!(widgets[0].props["rotation"], 15);
-        let unknown = json!({"interactive":false,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"display_theme":"neon"}}]});
+        assert_eq!(widgets[0].props["background"], "#112233");
+        assert_eq!(widgets[0].props["header_background"], "#445566");
+        assert_eq!(widgets[0].props["header_color"], "#f8fafc");
+        assert_eq!(widgets[0].props["zebra_color"], "#1e293b");
+        assert_eq!(widgets[0].props["border_color"], "#94a3b8");
+        assert_eq!(widgets[0].props["color"], "#e2e8f0");
+        assert_eq!(widgets[0].props["opacity"], 80);
+        assert_eq!(widgets[0].props["font_size"], 18);
+        assert_eq!(widgets[0].props["font_family"], "Georgia, serif");
+        assert!(widgets[0].props.get("display_table_id").is_none());
+        let unknown = json!({"interactive":false,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"display_theme":"neon","background":"red","font_family":"Comic Sans; background:url(x)","opacity":"nope","font_size":-4}}]});
         let widgets: Vec<Widget> = player_widgets(&unknown).collect();
-        assert_eq!(widgets[0].props["display_theme"], "light");
+        assert!(widgets[0].props.get("display_theme").is_none());
+        assert!(widgets[0].props.get("background").is_none());
+        assert!(widgets[0].props.get("font_family").is_none());
+        assert!(widgets[0].props.get("opacity").is_none());
+        assert!(widgets[0].props.get("font_size").is_none());
     }
 
     #[test]
