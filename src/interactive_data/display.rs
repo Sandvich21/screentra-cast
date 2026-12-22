@@ -75,6 +75,24 @@ fn widget_is_editable(layout: &Layout, widget_id: &str) -> bool {
     })
 }
 
+fn display_theme(props: &Value) -> &'static str {
+    match props.get("display_theme").and_then(Value::as_str).map(str::trim) {
+        Some("dark") => "dark",
+        Some("auto") => "auto",
+        _ => "light",
+    }
+}
+
+fn resolve_editable_columns(props: &Value, display_columns: &[String]) -> Vec<String> {
+    let listed = props.get("display_editable_columns").and_then(Value::as_array);
+    let Some(items) = listed else { return display_columns.to_vec(); };
+    if items.is_empty() {
+        return display_columns.to_vec();
+    }
+    let allowed: HashSet<&str> = items.iter().filter_map(Value::as_str).collect();
+    display_columns.iter().filter(|key| allowed.contains(key.as_str())).cloned().collect()
+}
+
 pub(crate) async fn validate_publish(repo: &ClientRepository, layout: &Layout, role: Option<&str>) -> Result<(), OpError> {
     for widget in layout.widgets.iter().filter(|w| w.widget_type == WidgetType::DataTableDisplay) {
         if widget.props.get("editable").and_then(Value::as_bool) == Some(true) && !layout.interactive {
@@ -94,7 +112,8 @@ pub(crate) fn player_widgets(snapshot: &Value) -> impl Iterator<Item = Widget> +
         let mut widget = serde_json::from_value::<Widget>(item.clone()).ok()?;
         let editable = snapshot["interactive"].as_bool() == Some(true)
             && widget.props.get("editable").and_then(Value::as_bool) == Some(true);
-        widget.props = json!({"rotation": widget.props["rotation"], "editable": editable});
+        let theme = display_theme(&widget.props);
+        widget.props = json!({"rotation": widget.props["rotation"], "editable": editable, "display_theme": theme});
         Some(widget)
     })
 }
@@ -104,6 +123,7 @@ async fn read(repo: &ClientRepository, layout: &Layout, widget_id: &str) -> Resu
         .ok_or_else(|| OpError::NotFound("Data-table display widget not found".into()))?;
     let (cfg, columns) = resolve(repo, &widget.props).await?;
     let editable = widget_is_editable(layout, widget_id);
+    let editable_columns = if editable { resolve_editable_columns(&widget.props, &cfg.display_columns) } else { Vec::new() };
     let fields = if editable {
         let all = load_fields(repo, &cfg.display_table_id).await?;
         cfg.display_columns.iter().filter_map(|key| all.iter().find(|field| field.key == *key && safe_column(field)))
@@ -124,7 +144,7 @@ async fn read(repo: &ClientRepository, layout: &Layout, widget_id: &str) -> Resu
     }).collect();
     let rows: Vec<Vec<String>> = raw_rows.iter().map(|row| row.iter().map(display_cell).collect()).collect();
     if editable {
-        Ok(Json(json!({"columns": columns, "rows": rows, "raw_rows": raw_rows, "record_ids": record_ids, "row_versions": row_versions, "edit_fields": fields})))
+        Ok(Json(json!({"columns": columns, "rows": rows, "raw_rows": raw_rows, "record_ids": record_ids, "row_versions": row_versions, "edit_fields": fields, "editable_columns": editable_columns})))
     } else {
         Ok(Json(json!({"columns": columns, "rows": rows})))
     }
@@ -175,7 +195,7 @@ mod edit_gate_tests {
             record_id: id.clone(), expected_received_at: at.clone(),
             values: BTreeMap::from([(name_key.clone(), json!("Updated"))]),
         };
-        let updated_at = apply_player_edit(&repo, &cfg, &fields, &payload, "player-new").await.unwrap();
+        let updated_at = apply_player_edit(&repo, &cfg, &fields, &payload, "player-new", &cfg.display_columns).await.unwrap();
         let saved = q(&repo, "SELECT values_json, client_id, received_at FROM data_records WHERE id = ?1", &[DVal::t(&id)]).await.unwrap();
         let saved_values: Value = serde_json::from_str(&saved[0][0].s()).unwrap();
         assert_eq!(saved_values[&name_key], "Updated");
@@ -184,7 +204,7 @@ mod edit_gate_tests {
         let audit = q(&repo, "SELECT actor, action FROM data_audit WHERE target = ?1", &[DVal::t(&id)]).await.unwrap();
         assert_eq!(audit[0][0].s(), "player-new");
         assert_eq!(audit[0][1].s(), "record.display_update");
-        assert!(matches!(apply_player_edit(&repo, &cfg, &fields, &payload, "player-next").await, Err(OpError::Conflict(_))));
+        assert!(matches!(apply_player_edit(&repo, &cfg, &fields, &payload, "player-next", &cfg.display_columns).await, Err(OpError::Conflict(_))));
 
         let other_id = uuid::Uuid::new_v4().to_string();
         let other_values = serde_json::to_string(&BTreeMap::from([
@@ -198,7 +218,7 @@ mod edit_gate_tests {
             record_id: other_id.clone(), expected_received_at: other_at.clone(),
             values: BTreeMap::from([(name_key.clone(), json!("Nope"))]),
         };
-        assert!(matches!(apply_player_edit(&repo, &cfg, &fields, &outside, "player-next").await, Err(OpError::Conflict(_))));
+        assert!(matches!(apply_player_edit(&repo, &cfg, &fields, &outside, "player-next", &cfg.display_columns).await, Err(OpError::Conflict(_))));
         let unfiltered = DisplayConfig {
             display_table_id: cfg.display_table_id.clone(), display_columns: cfg.display_columns.clone(),
             display_filter_key: String::new(), display_filter_op: FilterOp::Equals, display_filter_value: String::new(),
@@ -207,7 +227,7 @@ mod edit_gate_tests {
             record_id: other_id, expected_received_at: other_at,
             values: BTreeMap::from([(name_key.clone(), json!("Outside edited"))]),
         };
-        apply_player_edit(&repo, &unfiltered, &fields, &unfiltered_edit, "player-next").await.unwrap();
+        apply_player_edit(&repo, &unfiltered, &fields, &unfiltered_edit, "player-next", &unfiltered.display_columns).await.unwrap();
         let unfiltered_saved = q(&repo, "SELECT values_json FROM data_records WHERE id = ?1", &[DVal::t(&unfiltered_edit.record_id)]).await.unwrap();
         let unfiltered_values: Value = serde_json::from_str(&unfiltered_saved[0][0].s()).unwrap();
         assert_eq!(unfiltered_values[&name_key], "Outside edited");
@@ -243,7 +263,7 @@ mod edit_gate_tests {
             record_id: id.clone(), expected_received_at: at,
             values: BTreeMap::from([(name_key, json!("Updated"))]),
         };
-        apply_player_edit(&repo, &cfg, &load_fields(&repo, &table.id).await.unwrap(), &payload, "player-new").await.unwrap();
+        apply_player_edit(&repo, &cfg, &load_fields(&repo, &table.id).await.unwrap(), &payload, "player-new", &cfg.display_columns).await.unwrap();
         let events = crate::interactive_data::q(&repo, "SELECT event_kind, value_text, prev_text, source FROM data_report_events WHERE table_id = ?1", &[DVal::t(&table.id)]).await.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0][0].s(), "changed");
@@ -254,14 +274,38 @@ mod edit_gate_tests {
 
     #[test]
     fn player_payload_only_exposes_edit_mode_for_interactive_published_widgets() {
-        let snapshot = json!({"interactive":true,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":true,"display_table_id":"private-table","display_columns":["name"]}}]});
+        let snapshot = json!({"interactive":true,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":true,"display_table_id":"private-table","display_columns":["name"],"display_theme":"dark"}}]});
         let widgets: Vec<Widget> = player_widgets(&snapshot).collect();
         assert_eq!(widgets.len(), 1);
         assert_eq!(widgets[0].props["editable"], true);
+        assert_eq!(widgets[0].props["display_theme"], "dark");
         assert!(widgets[0].props.get("display_table_id").is_none());
         let normal = json!({"interactive":false,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":true}}]});
         let widgets: Vec<Widget> = player_widgets(&normal).collect();
         assert_eq!(widgets[0].props["editable"], false);
+        assert_eq!(widgets[0].props["display_theme"], "light");
+    }
+
+    #[test]
+    fn player_payload_passes_display_theme_and_defaults_unknown_values_to_light() {
+        let auto = json!({"interactive":true,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":false,"display_theme":"auto","rotation":15}}]});
+        let widgets: Vec<Widget> = player_widgets(&auto).collect();
+        assert_eq!(widgets[0].props["display_theme"], "auto");
+        assert_eq!(widgets[0].props["rotation"], 15);
+        let unknown = json!({"interactive":false,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"display_theme":"neon"}}]});
+        let widgets: Vec<Widget> = player_widgets(&unknown).collect();
+        assert_eq!(widgets[0].props["display_theme"], "light");
+    }
+
+    #[test]
+    fn editable_columns_default_to_displayed_columns_when_unset_or_empty() {
+        let displayed = vec!["name".into(), "department".into()];
+        assert_eq!(resolve_editable_columns(&json!({}), &displayed), displayed);
+        assert_eq!(resolve_editable_columns(&json!({"display_editable_columns": []}), &displayed), displayed);
+        assert_eq!(
+            resolve_editable_columns(&json!({"display_editable_columns": ["department", "secret"]}), &displayed),
+            vec!["department".to_string()]
+        );
     }
 
     #[test]
@@ -277,11 +321,15 @@ mod edit_gate_tests {
             "id":"field-1","key":"name","label":"Name","type":"text","required":true,"config":{},"pii":false
         })).unwrap();
         let good = BTreeMap::from([("name".to_owned(), json!("  Alice  "))]);
-        assert_eq!(validate_edit_values(&cfg, std::slice::from_ref(&field), &good).unwrap(), json!({"name":"Alice"}));
+        let allowed = vec!["name".to_string()];
+        assert_eq!(validate_edit_values(&cfg, std::slice::from_ref(&field), &good, &allowed, true).unwrap(), json!({"name":"Alice"}));
         let hidden = BTreeMap::from([("secret".to_owned(), json!("value"))]);
-        assert!(matches!(validate_edit_values(&cfg, std::slice::from_ref(&field), &hidden), Err(OpError::Forbidden(_))));
+        assert!(matches!(validate_edit_values(&cfg, std::slice::from_ref(&field), &hidden, &allowed, true), Err(OpError::Forbidden(_))));
         let blank = BTreeMap::from([("name".to_owned(), json!("  "))]);
-        assert!(matches!(validate_edit_values(&cfg, &[field], &blank), Err(OpError::Invalid(_))));
+        assert!(matches!(validate_edit_values(&cfg, std::slice::from_ref(&field), &blank, &allowed, true), Err(OpError::Invalid(_))));
+        assert!(matches!(validate_edit_values(&cfg, std::slice::from_ref(&field), &good, &allowed, false), Err(OpError::Forbidden(_))));
+        let locked = BTreeMap::from([("name".to_owned(), json!("Alice"))]);
+        assert!(matches!(validate_edit_values(&cfg, &[field], &locked, &[], true), Err(OpError::Forbidden(_))));
     }
 
     #[test]
@@ -311,7 +359,10 @@ pub(crate) struct PlayerEditPayload {
     values: BTreeMap<String, Value>,
 }
 
-fn validate_edit_values(cfg: &DisplayConfig, fields: &[FieldSpec], values: &BTreeMap<String, Value>) -> Result<Value, OpError> {
+fn validate_edit_values(cfg: &DisplayConfig, fields: &[FieldSpec], values: &BTreeMap<String, Value>, editable_columns: &[String], widget_editable: bool) -> Result<Value, OpError> {
+    if !widget_editable {
+        return Err(OpError::Forbidden("This Data-table is not editable on this layout".into()));
+    }
     if values.is_empty() || values.len() > MAX_COLUMNS {
         return Err(OpError::Invalid("Provide at least one displayed field to save".into()));
     }
@@ -319,6 +370,9 @@ fn validate_edit_values(cfg: &DisplayConfig, fields: &[FieldSpec], values: &BTre
     for (key, raw) in values {
         if !cfg.display_columns.iter().any(|shown| shown == key) {
             return Err(OpError::Forbidden("Only displayed fields can be edited".into()));
+        }
+        if !editable_columns.iter().any(|allowed| allowed == key) {
+            return Err(OpError::Forbidden("This column is locked and cannot be edited on the kiosk".into()));
         }
         let field = fields.iter().find(|field| field.key == *key && safe_column(field))
             .ok_or_else(|| OpError::Forbidden("Only displayed fields can be edited".into()))?;
@@ -337,8 +391,9 @@ async fn apply_player_edit(
     fields: &[FieldSpec],
     payload: &PlayerEditPayload,
     client_id: &str,
+    editable_columns: &[String],
 ) -> Result<String, OpError> {
-    let patch = validate_edit_values(cfg, fields, &payload.values)?;
+    let patch = validate_edit_values(cfg, fields, &payload.values, editable_columns, true)?;
     let patch_text = serde_json::to_string(&patch).map_err(|error| OpError::Internal(format!("serialize Data-table edit: {error}")))?;
     let before_rows = q(repo, "SELECT values_json FROM data_records WHERE id = ?1 AND table_id = ?2 AND deleted_at IS NULL", &[DVal::t(&payload.record_id), DVal::t(&cfg.display_table_id)]).await.map_err(OpError::Internal)?;
     let before: serde_json::Map<String, Value> = before_rows.first().and_then(|row| row[0].text()).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
@@ -411,7 +466,8 @@ pub(crate) async fn player_update(
         .filter(|table| table.archived_at.is_none())
         .ok_or_else(|| fail(StatusCode::BAD_REQUEST, "Data-table is unavailable"))?;
     let fields = load_fields(&repo, &table.id).await.map_err(|error| error.into_response())?;
-    let updated_at = apply_player_edit(&repo, &cfg, &fields, &payload, &request.client_id)
+    let editable_columns = resolve_editable_columns(&widget.props, &cfg.display_columns);
+    let updated_at = apply_player_edit(&repo, &cfg, &fields, &payload, &request.client_id, &editable_columns)
         .await.map_err(IntoResponse::into_response)?;
     Ok(Json(json!({"ok":true,"record_id":payload.record_id,"received_at":updated_at})))
 }

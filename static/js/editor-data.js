@@ -1920,7 +1920,10 @@
     if (type === 'data-table-display') {
       const displayId = (w.props && w.props.display_table_id) || '';
       const name = editorTableName(editor, displayId);
-      return { typeLabel, linkText: name || (displayId ? displayId : 'Unlinked'), state: displayId ? 'linked' : 'unlinked', match: false, tableId: displayId, mapped: '', kind: 'data-table' };
+      const cols = Array.isArray(w.props && w.props.display_columns) ? w.props.display_columns.length : 0;
+      const base = name || (displayId ? displayId : 'Unlinked');
+      const linkText = cols ? (base + ' · ' + cols + (cols === 1 ? ' col' : ' cols')) : base;
+      return { typeLabel, linkText, state: displayId ? 'linked' : 'unlinked', match: false, tableId: displayId, mapped: '', kind: 'data-table' };
     }
     const fields = draftFields(D);
     const mapped = w ? mapOf(w, 'data') : '';
@@ -2269,6 +2272,7 @@
       widget.props = widget.props || {};
       widget.props.display_table_id = displaySel.value;
       widget.props.display_columns = [];
+      widget.props.display_editable_columns = [];
       widget.props.display_filter_key = '';
       widget.props.display_filter_op = 'equals';
       widget.props.display_filter_value = '';
