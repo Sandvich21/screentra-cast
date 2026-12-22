@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.14] — 2026-12-22 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.14.md`](docs/release-notes/2026-12-22-0.1.22-rc.14.md). Not the latest stable release; `v0.1.20` is.
+
 ### Changed
 
-- **Excel-style Data-table widgets.** Data-table display and interactive Data-table widgets render as a spreadsheet grid with cell borders, a sticky header, and alternating rows. Admins choose, reorder, and optionally lock displayed columns, and pick a Light, Dark, or Match layout grid style. The read-only widget stays display-only; the interactive widget is edited by tapping a cell on the kiosk.
+- **Excel-style Data-table widgets (PR #30).** Data-table display and interactive Data-table widgets render as a spreadsheet grid with cell borders, a sticky header, and alternating rows. Admins choose, reorder, and optionally lock displayed columns, and pick a Light, Dark, or Match layout grid style. The read-only widget stays display-only; the interactive widget is edited by tapping a cell on the kiosk.
 
 ## [v0.1.22-rc.13] — 2026-12-22 (pre-release)
 
