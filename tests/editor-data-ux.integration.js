@@ -22,9 +22,11 @@ assert.match(editorSrc, /Hide rows that already have a value/);
 assert.match(editorSrc, /More list options/);
 assert.match(editorSrc, /Using the layout's table/);
 assert.doesNotMatch(editorSrc, /Field to check/);
-assert.match(html, /editor\.css\?v=20261222-data-link-pill/);
+assert.match(html, /editor\.css\?v=20261222-set-values/);
 assert.match(html, /editor\.js\?v=20261222-data-link-pill/);
-assert.match(html, /editor-data\.js\?v=20261222-data-link-pill/);
+assert.match(html, /editor-data\.js\?v=20261222-set-values/);
+assert.match(dataSrc, /Also set these columns on submit/);
+assert.match(dataSrc, /\+ Add column to set/);
 assert.match(dataSrc, /liveLayout/);
 assert.match(dataSrc, /liveWidget/);
 
@@ -185,6 +187,38 @@ assert.deepStrictEqual(saves, []);
   assert.match(summary, /LaptopNumber Directory/);
   assert.ok(IX.moreOptionsShouldOpen(draft(), []));
   assert.match(IX.moreOptionsSummary(draft(), tables, fields), /Refuses if already out/);
+
+  const boolFields = fields.concat([{ id: 'f-out-bool', key: 'checked_out', label: 'Checked Out', type: 'bool' }]);
+  const signoutBool = { table_id: 'dir', row_update: { mode: 'insert', match_key: '', match_widget_id: '', on_occupied: 'refuse', guard_key: '', clear_keys: [], log_table_id: '', stamp_key: '', set_values: {} } };
+  IX.applyPreset('signout', signoutBool, JSON.parse(JSON.stringify(layout)), boolFields);
+  assert.strictEqual(signoutBool.row_update.guard_key, 'checked_out');
+  assert.strictEqual(signoutBool.row_update.set_values.checked_out, true);
+  assert.strictEqual(signoutBool._suggested.set_values, true);
+  assert.strictEqual(signoutBool._suggested.guard_key, true);
+
+  const returnBool = { table_id: 'dir', row_update: { mode: 'insert', match_key: '', match_widget_id: '', on_occupied: 'refuse', guard_key: '', clear_keys: [], log_table_id: '', stamp_key: '', set_values: {} } };
+  IX.applyPreset('return', returnBool, JSON.parse(JSON.stringify(layout)), boolFields);
+  assert.strictEqual(returnBool.row_update.set_values.checked_out, false);
+  assert.ok(!(returnBool.row_update.clear_keys || []).includes('checked_out_name'), 'Laptop return with Checked Out keeps the last borrower name');
+
+  const fallbackSignout = { table_id: 'dir', row_update: { mode: 'insert', match_key: '', match_widget_id: '', on_occupied: 'refuse', guard_key: '', clear_keys: [], log_table_id: '', stamp_key: '', set_values: {} } };
+  IX.applyPreset('signout', fallbackSignout, JSON.parse(JSON.stringify(layout)), fields);
+  assert.strictEqual(fallbackSignout.row_update.guard_key, 'checked_out_name');
+  assert.ok(!fallbackSignout.row_update.set_values || !fallbackSignout.row_update.set_values.checked_out);
+
+  const setDraft = draft();
+  setDraft.row_update.set_values = { checked_out: true };
+  assert.match(IX.summaryText(layout, setDraft, tables, boolFields), /Sets Checked Out to Yes/);
+  assert.match(IX.moreOptionsSummary(setDraft, tables, boolFields), /Sets 1 column/);
+  setDraft.row_update.clear_keys = ['checked_out'];
+  assert.ok(IX.clientWarnings(layout, setDraft, tables, boolFields).some((w) => /cleared and set/.test(w.text)));
+  setDraft.row_update.clear_keys = [];
+  setDraft.row_update.set_values = { laptop_number: '3' };
+  assert.ok(IX.clientWarnings(layout, setDraft, tables, boolFields).some((w) => /match column/.test(w.text)));
+  setDraft.row_update.set_values = { checked_out_name: 'Desk' };
+  assert.ok(IX.clientWarnings(layout, setDraft, tables, boolFields).some((w) => /widget writes a column/.test(w.text)));
+  const setPayload = IX.bindingPayload({ destinations: ['data'], table_id: 'dir', row_update: { mode: 'update', match_key: 'laptop_number', match_widget_id: 'drop', set_values: { checked_out: false } }, thank_you_message: 'Thanks', thank_you_seconds: 4, idle_seconds: 0 });
+  assert.strictEqual(setPayload.row_update.set_values.checked_out, false);
 
   console.log('editor-data-ux.integration.js: ok');
 }).catch((error) => {

@@ -14,9 +14,9 @@ const dataSrc = read('static/js/editor-data.js');
 const html = read('static/index.html');
 const css = read('static/css/editor.css');
 
-assert.match(html, /editor\.css\?v=20261222-data-link-pill/);
+assert.match(html, /editor\.css\?v=20261222-set-values/);
 assert.match(html, /editor\.js\?v=20261222-data-link-pill/);
-assert.match(html, /editor-data\.js\?v=20261222-data-link-pill/);
+assert.match(html, /editor-data\.js\?v=20261222-set-values/);
 assert.match(editorSrc, /ixDataLinkLabelHtml/);
 assert.match(editorSrc, /ixAfterCanvasRender/);
 assert.match(dataSrc, /Connect table/);

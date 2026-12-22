@@ -1314,9 +1314,17 @@ pub async fn dropdown_options(repo: &ClientRepository, spec: &DropdownOptions) -
         return Ok(Vec::new());
     }
     let label_key = if !spec.label_key.is_empty() && visible(&spec.label_key) { spec.label_key.as_str() } else { "" };
+    // JSON false is available (a returned laptop). JSON true is filled.
+    // Other types keep the historical rule: null or empty/whitespace text is empty.
     let sql = "SELECT values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL \
         AND trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?2), '')) <> '' \
-        AND (?3 = '0' OR trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?4), '')) = '') \
+        AND (?3 = '0' OR ( \
+            CASE \
+                WHEN jsonb_typeof((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END) -> ?4) = 'boolean' \
+                    THEN (CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END -> ?4) IS DISTINCT FROM 'true'::jsonb \
+                ELSE trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?4), '')) = '' \
+            END \
+        )) \
         LIMIT 2000";
     let rows = q(repo, sql, &[
         DVal::t(&spec.table_id),
@@ -1418,6 +1426,26 @@ pub async fn apply_kiosk_update(
             patch.insert(key.clone(), json!(""));
         }
     }
+    // Fixed values win over widget writes and clears. The occupied check in
+    // the update statement still refuses a guarded row before any write.
+    for (key, raw) in &update.set_values {
+        if key == &update.match_key {
+            continue;
+        }
+        let Some(field) = fields.iter().find(|f| f.visible() && &f.key == key) else { continue };
+        match super::validate_value(field, raw) {
+            Ok(Value::Null) => {
+                patch.insert(key.clone(), json!(""));
+            }
+            Ok(value) => {
+                patch.insert(key.clone(), value);
+            }
+            Err(message) => errors.push(FieldError { key: field.key.clone(), label: field.label.clone(), message }),
+        }
+    }
+    if !errors.is_empty() {
+        return Err((StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error": "Please check the highlighted fields", "errors": errors}))).into_response());
+    }
     if !update.stamp_key.is_empty() {
         if let Some(field) = fields.iter().find(|f| f.visible() && f.key == update.stamp_key) {
             let stamp = payload.collected_at.clone().unwrap_or_else(now);
@@ -1477,7 +1505,11 @@ pub async fn apply_kiosk_update(
             LIMIT 1 \
             FOR UPDATE \
         ), decided AS ( \
-            SELECT id, doc, CASE WHEN ?5 = '1' OR ?6 = '' OR trim(coalesce(doc ->> ?6, '')) = '' THEN 'update' ELSE 'occupied' END AS action \
+            SELECT id, doc, CASE \
+                WHEN ?5 = '1' OR ?6 = '' THEN 'update' \
+                WHEN jsonb_typeof(doc -> ?6) = 'boolean' THEN CASE WHEN doc -> ?6 = 'true'::jsonb THEN 'occupied' ELSE 'update' END \
+                WHEN trim(coalesce(doc ->> ?6, '')) = '' THEN 'update' \
+                ELSE 'occupied' END AS action \
             FROM locked \
         ), updated AS ( \
             UPDATE data_records r \
