@@ -3,7 +3,7 @@ const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
 const http = require('http');
-const { spawn } = require('child_process');
+const { attachPage, launchChrome } = require('./support/chrome-cdp');
 
 const root = path.join(__dirname, '..');
 const previewSrc = fs.readFileSync(path.join(root, 'static/js/preview.js'), 'utf8');
@@ -74,72 +74,59 @@ function serve() {
   const origin = 'http://127.0.0.1:' + server.address().port;
   const url = origin + '/preview.html?layout=checkout&preview=1';
   try {
-    const raw = await new Promise((resolve, reject) => {
-      const chrome = spawn('google-chrome', ['--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0', '--user-data-dir=/tmp/dropdown-preview-setup-' + process.pid, origin + '/preview.html'], { stdio: ['ignore', 'ignore', 'pipe'] });
-      let stderr = '';
-      const timer = setTimeout(() => { chrome.kill('SIGKILL'); reject(new Error('setup timed out\n' + stderr.slice(-400))); }, 20000);
-      chrome.stderr.on('data', async (chunk) => {
-        stderr += chunk;
-        const found = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/);
-        if (!found || chrome.connected) return;
-        chrome.connected = true;
-        try {
-          await new Promise((r) => setTimeout(r, 300));
-          const list = await (await fetch('http://127.0.0.1:' + found[1] + '/json/list')).json();
-          const pageInfo = list.find((entry) => entry.type === 'page' && entry.webSocketDebuggerUrl);
-          const ws = new WebSocket(pageInfo.webSocketDebuggerUrl);
-          await new Promise((ok, bad) => { ws.addEventListener('open', ok); ws.addEventListener('error', bad); });
-          let nextId = 1;
-          const send = (method, params) => new Promise((ok, bad) => {
-            const id = nextId++;
-            const onMessage = (event) => {
-              const message = JSON.parse(event.data);
-              if (message.id !== id) return;
-              ws.removeEventListener('message', onMessage);
-              if (message.error) bad(new Error(JSON.stringify(message.error)));
-              else ok(message.result);
-            };
-            ws.addEventListener('message', onMessage);
-            ws.send(JSON.stringify({ id, method, params }));
-          });
-          await send('Page.enable');
-          await send('Runtime.evaluate', { expression: "localStorage.setItem('signage.adminToken', 'preview-token')" });
-          await send('Page.navigate', { url });
-          const result = await send('Runtime.evaluate', {
-            awaitPromise: true,
-            returnByValue: true,
-            expression: `new Promise((resolve) => {
-              const started = Date.now();
-              const read = () => {
-                const select = document.querySelector('select[data-options-from="table"]');
-                const labels = select ? Array.from(select.options).map((opt) => opt.textContent) : [];
-                if (select && labels.indexOf('Loading…') < 0 && labels.indexOf('Laptop 3') >= 0) {
-                  resolve(JSON.stringify({ labels: labels, values: Array.from(select.options).map((opt) => opt.value) }));
-                  return;
-                }
-                if (Date.now() - started > 8000) {
-                  resolve(JSON.stringify({ error: 'dropdown stayed unloaded', labels: labels, html: document.getElementById('stage') && document.getElementById('stage').innerHTML }));
-                  return;
-                }
-                setTimeout(read, 50);
-              };
-              read();
-            })`,
-          });
-          ws.close();
-          clearTimeout(timer);
-          chrome.kill('SIGKILL');
-          resolve(result.result && result.result.value);
-        } catch (error) {
-          clearTimeout(timer);
-          chrome.kill('SIGKILL');
-          reject(error);
-        }
-      });
+    const launched = await launchChrome(origin + '/preview.html', {
+      profile: '/tmp/dropdown-preview-setup-' + process.pid,
+      timeoutMs: 20000,
     });
+    let raw = '';
+    try {
+      const session = await attachPage(launched.port, { urlIncludes: 'preview.html', timeoutMs: 10000 });
+      try {
+        await session.send('Runtime.enable');
+        await session.waitForDocument({ urlIncludes: 'preview.html', timeoutMs: 10000 });
+        await session.evaluate("localStorage.setItem('signage.adminToken', 'preview-token')");
+        await session.navigate(url, 10000);
+        await session.waitForDocument({ urlIncludes: 'layout=checkout', timeoutMs: 10000 });
+        raw = await session.evaluate(`new Promise((resolve) => {
+          const started = Date.now();
+          const read = () => {
+            if (String(location.search || '').indexOf('layout=checkout') < 0) {
+              if (Date.now() - started > 12000) {
+                resolve(JSON.stringify({ error: 'dropdown stayed unloaded', href: location.href, title: document.getElementById('title') && document.getElementById('title').textContent }));
+                return;
+              }
+              setTimeout(read, 50);
+              return;
+            }
+            const select = document.querySelector('select[data-options-from="table"]');
+            const labels = select ? Array.from(select.options).map((opt) => opt.textContent) : [];
+            if (select && labels.indexOf('Loading…') < 0 && labels.indexOf('Laptop 3') >= 0) {
+              resolve(JSON.stringify({ labels: labels, values: Array.from(select.options).map((opt) => opt.value) }));
+              return;
+            }
+            if (Date.now() - started > 12000) {
+              resolve(JSON.stringify({
+                error: 'dropdown stayed unloaded',
+                labels: labels,
+                href: location.href,
+                title: document.getElementById('title') && document.getElementById('title').textContent,
+                html: document.getElementById('stage') && document.getElementById('stage').innerHTML,
+              }));
+              return;
+            }
+            setTimeout(read, 50);
+          };
+          read();
+        })`, 15000);
+      } finally {
+        session.close();
+      }
+    } finally {
+      launched.kill();
+    }
     if (typeof raw !== 'string') throw new Error('chrome returned ' + JSON.stringify(raw).slice(0, 800));
     const out = JSON.parse(raw);
-    assert.ifError(out.error);
+    if (out.error) throw new Error(out.error + ' ' + JSON.stringify(out));
     assert.deepStrictEqual(out.values, ['', '2', '3']);
     assert.ok(out.labels.includes('— Select —'));
     assert.ok(out.labels.includes('Laptop 3'));

@@ -1360,7 +1360,9 @@ function buildWidgetHTML(w) {
   var p = w.props || {};
   // Interactive widgets get a wrapping class so wireInteractiveRuntime can
   // find them, plus the data-interactive-* attributes the runtime uses.
-  var interactive = {button:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1, textbox:1, 'directory-person':1, keyboard:1, 'checkin-lookup':1}[w.widget_type];
+  var legacyCheckin = w.widget_type === 'checkin-lookup' && !(p.lookup_table_id || p.match_key || p.display_key || p.source_widget_id);
+  var fieldLookup = w.widget_type === 'field-lookup' || (w.widget_type === 'checkin-lookup' && !legacyCheckin);
+  var interactive = {button:1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1, textbox:1, 'directory-person':1, keyboard:1, 'scanner-input':1}[w.widget_type] || legacyCheckin;
   var choiceShell = interactive && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.choiceStyled && RipleyInteractive.choiceStyled(w);
   var modernInteractive = interactive && ((w._interactiveLayout && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.isModern(w._interactiveLayout)) || choiceShell);
   var wrapClass = interactive ? ' class="interactive-live-widget' + (modernInteractive ? ' ix-shell' : '') + '"' : '';
@@ -1396,7 +1398,7 @@ function buildWidgetHTML(w) {
   // Check-in lookup is interactive (so the runtime can find it) but it is not a
   // form control. controlHTML does not draw it, and the kiosk always loads that
   // helper, so this widget keeps its own markup.
-  if (interactive && w.widget_type !== 'checkin-lookup' && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML) {
+  if (interactive && !legacyCheckin && typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML) {
     html += RipleyInteractive.controlHTML(w, w._interactiveLayout || null);
   } else if (interactive) {
     if (w.widget_type === 'textbox' || w.widget_type === 'directory-person') {
@@ -1415,9 +1417,14 @@ function buildWidgetHTML(w) {
       html += ripleyInteractiveButtonHTML(w);
     } else if (w.widget_type === 'keyboard') {
       html += buildInteractiveKeyboardHTML(w);
-    } else if (w.widget_type === 'checkin-lookup') {
+    } else if (legacyCheckin) {
       html += '<div data-checkin-lookup="1" data-checkin-widget="' + ripleyTplEsc(w.id || '') + '" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.35em;padding:.4em .6em;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div data-checkin-headline style="font-weight:800;font-size:clamp(28px,4.2vw,64px);line-height:1.15;">Scan a device</div><div data-checkin-detail style="font-weight:600;font-size:clamp(16px,2.2vw,32px);color:#cbd5e1;"></div></div>';
+    } else if (w.widget_type === 'scanner-input') {
+      html += (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML) ? RipleyInteractive.controlHTML(w, w._interactiveLayout || null) : '';
     }
+  } else if (fieldLookup) {
+    var emptyText = p.empty_text || 'Enter a value to look up';
+    html += '<div data-field-lookup="1" data-field-lookup-widget="' + ripleyTplEsc(w.id || '') + '" data-field-lookup-layout="' + ripleyTplEsc(w._layout_id || '') + '" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.35em;padding:.4em .6em;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div data-field-lookup-label style="font-weight:700;font-size:clamp(12px,1.4vw,20px);color:#94a3b8;">' + ripleyTplEsc(p.label || 'Field lookup') + '</div><div data-field-lookup-value style="font-weight:800;font-size:clamp(22px,3.4vw,52px);line-height:1.15;">' + ripleyTplEsc(emptyText) + '</div></div>';
   } else if (w.widget_type === 'data-table-display') {
     html += '<div class="' + ripleySheetClassName(p.display_theme, 'sc-sheet-status') + '" data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '" data-table-display-theme="' + ripleySheetTheme(p.display_theme) + '"' + (p.editable === true ? ' data-table-display-editable="1"' : '') + '>Table data requires a server connection</div>';
   } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
@@ -1626,7 +1633,7 @@ function directoryFieldValue(input) {
 }
 function interactiveWidgetValue(w, node) {
   var type = w.widget_type, p = w.props || {};
-  if (type === 'textbox' || type === 'directory-person') {
+  if (type === 'textbox' || type === 'directory-person' || type === 'scanner-input') {
     var input = node.querySelector('[data-interactive-value="value"]');
     var looked = directoryFieldValue(input);
     if (looked !== null) return looked;
@@ -2025,6 +2032,7 @@ function bindInteractiveKeyboardRuntime(root, layout) {
       }, 0);
     });
     input.addEventListener('keydown', function(e){
+      if (input.dataset.scannerField === '1') return;
       if (input.dataset.scanMode !== '1' || e.key !== 'Enter') return;
       e.preventDefault();
       e.stopPropagation();
@@ -2186,7 +2194,7 @@ function bindInteractiveKeyboardRuntime(root, layout) {
 // version, fields, thank-you, idle reset). One submit = one atomic request
 // with a client UUID that is kept for retries, so a retry can never create a
 // second record. Layouts without it use the legacy per-widget endpoint.
-var INTERACTIVE_VALUE_TYPES = {textbox:1, 'directory-person':1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1};
+var INTERACTIVE_VALUE_TYPES = {textbox:1, 'directory-person':1, dropdown:1, radio:1, checkbox:1, 'checkbox-list':1, 'scanner-input':1};
 
 function interactiveUuid() {
   if (window.crypto && typeof window.crypto.randomUUID === 'function') return window.crypto.randomUUID();
@@ -2340,9 +2348,22 @@ function interactiveResetForm(root) {
     if (detail) detail.textContent = '';
     delete node.dataset.checkinRecord;
   });
+  root.querySelectorAll('[data-scanner-input]').forEach(function(node){
+    var input = node.querySelector('[data-scanner-field]');
+    var status = node.querySelector('[data-scanner-status]');
+    var shown = node.querySelector('[data-scanner-value]');
+    if (input) input.value = '';
+    if (shown) shown.textContent = '';
+    if (status) { status.textContent = 'Ready to scan'; status.style.color = '#86efac'; }
+    node.dataset.scannerState = 'ready';
+  });
+  root.querySelectorAll('[data-field-lookup]').forEach(function(node){
+    var value = node.querySelector('[data-field-lookup-value]');
+    if (value) value.textContent = node.getAttribute('data-empty-text') || 'Enter a value to look up';
+  });
   if (document.activeElement && root.contains(document.activeElement)) { try { document.activeElement.blur(); } catch (_e) {} }
   root.__interactiveSubmitId = null;
-  var scan = root.querySelector('[data-scan-mode="1"]');
+  var scan = root.querySelector('[data-scanner-field]') || root.querySelector('[data-scan-mode="1"]');
   if (scan) setTimeout(function(){ try { scan.focus(); } catch (_e) {} }, 0);
 }
 
@@ -2612,6 +2633,7 @@ async function startCountdownRuntime(root, currentLayout, clientId, layoutCache,
     if (!target) { lg('Countdown target layout missing: ' + targetId); return; }
     root.innerHTML = (target.widgets || []).slice().sort(function(a,b){ return a.z - b.z; }).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id, _interactiveLayout: target})); }).join('');
     ripleyRefreshDataTables(root, 'player', clientId);
+    bindFieldLookup(root, target, clientId, 'player');
     ripleyFitTrafficTemplateText(root);
     injectInstalledFontsIntoIframes(root);
     initVideoWidgets(target.widgets || [], root);
@@ -2864,6 +2886,162 @@ function initVideoWidgets(widgets, root) {
     play();
   });
 }
+
+function scannerTerminator(widget) {
+  var value = widget && widget.props && widget.props.terminator;
+  return value === 'enter' || value === 'tab' ? value : 'both';
+}
+
+function paintScanner(node, scanned) {
+  var status = node.querySelector('[data-scanner-status]');
+  var shown = node.querySelector('[data-scanner-value]');
+  var input = node.querySelector('[data-scanner-field]');
+  if (scanned) {
+    node.dataset.scannerState = 'scanned';
+    if (status) { status.textContent = 'Scanned'; status.style.color = '#93c5fd'; }
+    if (shown) shown.textContent = input ? String(input.value || '') : '';
+  } else {
+    node.dataset.scannerState = 'ready';
+    if (status) { status.textContent = 'Ready to scan'; status.style.color = '#86efac'; }
+  }
+}
+
+function bindScannerInput(root, layout) {
+  var nodes = Array.prototype.slice.call(root.querySelectorAll('[data-scanner-input]'));
+  if (!nodes.length) return;
+  function widgetById(id) {
+    return ((layout && layout.widgets) || []).filter(function(w){ return String(w.id) === String(id); })[0] || null;
+  }
+  nodes.forEach(function(node) {
+    if (node.__scannerBound) return;
+    node.__scannerBound = true;
+    var input = node.querySelector('[data-scanner-field]');
+    if (!input) return;
+    var host = node.closest('[data-ripley-widget-id]') || node;
+    var widgetId = host.getAttribute('data-ripley-widget-id') || host.getAttribute('data-interactive-widget-id') || '';
+    var spec = widgetById(widgetId);
+    var terminator = node.getAttribute('data-scanner-terminator') || scannerTerminator(spec);
+    function commit() {
+      var value = String(input.value || '').trim();
+      input.value = value;
+      paintScanner(node, !!value);
+      try { input.dispatchEvent(new Event('input', { bubbles: true })); } catch (_e) {}
+      try { input.dispatchEvent(new Event('change', { bubbles: true })); } catch (_e) {}
+      try { input.dispatchEvent(new CustomEvent('screentra-scan', { bubbles: true, detail: { value: value, widgetId: widgetId } })); } catch (_e) {}
+      try { input.blur(); } catch (_e) {}
+    }
+    function arm() {
+      paintScanner(node, false);
+      try { input.focus(); input.setSelectionRange(0, String(input.value || '').length); } catch (_e) {}
+    }
+    input.addEventListener('keydown', function(e) {
+      var enter = e.key === 'Enter' && (terminator === 'both' || terminator === 'enter');
+      var tab = e.key === 'Tab' && (terminator === 'both' || terminator === 'tab');
+      if (!enter && !tab) return;
+      e.preventDefault();
+      e.stopPropagation();
+      commit();
+    });
+    node.addEventListener('click', function() { arm(); });
+    input.addEventListener('focus', function() { paintScanner(node, false); });
+    paintScanner(node, !!(input.value && String(input.value).trim()));
+  });
+  var first = root.querySelector('[data-scanner-field]');
+  if (first) setTimeout(function(){ try { first.focus(); first.setSelectionRange(0, String(first.value || '').length); } catch (_e) {} }, 0);
+}
+
+function sourceWidgetValue(root, widgetId) {
+  if (!widgetId) return '';
+  var host = root.querySelector('[data-ripley-widget-id="' + CSS.escape(widgetId) + '"], [data-interactive-widget-id="' + CSS.escape(widgetId) + '"]');
+  if (!host) return '';
+  var valueEl = host.querySelector('[data-interactive-value="value"]');
+  if (valueEl) return String(valueEl.value || '').trim();
+  var selected = host.querySelector('[data-interactive-value="selected"]');
+  if (selected) {
+    if (selected.tagName === 'SELECT') return String(selected.value || '').trim();
+    var checked = host.querySelector('[data-interactive-value="selected"]:checked');
+    return checked ? String(checked.value || '').trim() : '';
+  }
+  return '';
+}
+
+function bindFieldLookup(root, layout, clientId, mode) {
+  var boxes = Array.prototype.slice.call(root.querySelectorAll('[data-field-lookup]'));
+  if (!boxes.length) return;
+  function widgetById(id) {
+    return ((layout && layout.widgets) || []).filter(function(w){ return String(w.id) === String(id); })[0] || null;
+  }
+  function paint(node, text, tone) {
+    var value = node.querySelector('[data-field-lookup-value]');
+    if (!value) return;
+    value.textContent = text || '';
+    value.style.color = tone === 'missing' ? '#fca5a5' : '#f8fafc';
+  }
+  async function lookup(box, code) {
+    var spec = widgetById(box.getAttribute('data-field-lookup-widget'));
+    var props = (spec && spec.props) || {};
+    var emptyText = props.empty_text || 'Enter a value to look up';
+    var missingText = props.not_found_text || 'No match';
+    box.setAttribute('data-empty-text', emptyText);
+    if (!code) { paint(box, emptyText); return; }
+    var layoutId = (layout && layout.id) || box.getAttribute('data-field-lookup-layout') || '';
+    var widgetId = box.getAttribute('data-field-lookup-widget') || '';
+    var query = new URLSearchParams({ layout_id: layoutId, widget: widgetId, q: code });
+    var preview = mode === 'preview' || (typeof ripleyPreviewMode !== 'undefined' && ripleyPreviewMode);
+    if (!preview) {
+      var id = clientId || (typeof PLAYER_CLIENT_ID !== 'undefined' ? PLAYER_CLIENT_ID : '');
+      if (!id || playerDisplayIndex == null) { paint(box, missingText, 'missing'); return; }
+      query.set('client_id', id);
+      query.set('display_index', String(playerDisplayIndex));
+    }
+    var url = '/api/data/display/lookup' + (preview ? '/preview' : '') + '?' + query;
+    var res;
+    try { res = preview ? await window.fetch(url, { cache: 'no-store' }) : await playerFetch(url); } catch (e) { paint(box, missingText, 'missing'); return; }
+    if (!res.ok) { paint(box, missingText, 'missing'); return; }
+    var data = {};
+    try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (e) { paint(box, missingText, 'missing'); return; }
+    if (data && data.status === 'found' && data.value) paint(box, String(data.value));
+    else if (data && data.status === 'empty') paint(box, emptyText);
+    else paint(box, missingText, 'missing');
+  }
+  function refresh(box, immediate) {
+    var spec = widgetById(box.getAttribute('data-field-lookup-widget'));
+    var props = (spec && spec.props) || {};
+    var sourceId = props.source_widget_id || props.scan_widget_id || '';
+    var code = sourceWidgetValue(root, sourceId);
+    clearTimeout(box.__fieldLookupTimer);
+    if (!immediate) {
+      box.__fieldLookupTimer = setTimeout(function(){ lookup(box, code); }, 280);
+      return;
+    }
+    lookup(box, code);
+  }
+  boxes.forEach(function(box) { refresh(box, true); });
+  if (root.__fieldLookupBound) return;
+  root.__fieldLookupBound = true;
+  function onSourceEvent(e, immediate) {
+    var host = e.target && e.target.closest && (e.target.closest('[data-ripley-widget-id]') || e.target.closest('[data-interactive-widget-id]'));
+    var from = host && (host.getAttribute('data-ripley-widget-id') || host.getAttribute('data-interactive-widget-id'));
+    boxes.forEach(function(box) {
+      var spec = widgetById(box.getAttribute('data-field-lookup-widget'));
+      var watch = spec && spec.props && (spec.props.source_widget_id || spec.props.scan_widget_id);
+      if (watch && from && String(watch) !== String(from)) return;
+      refresh(box, immediate);
+    });
+  }
+  root.addEventListener('input', function(e) { onSourceEvent(e, false); });
+  root.addEventListener('change', function(e) { onSourceEvent(e, true); });
+  root.addEventListener('screentra-scan', function(e) {
+    var from = e.detail && e.detail.widgetId;
+    boxes.forEach(function(box) {
+      var spec = widgetById(box.getAttribute('data-field-lookup-widget'));
+      var watch = spec && spec.props && (spec.props.source_widget_id || spec.props.scan_widget_id);
+      if (watch && from && String(watch) !== String(from)) return;
+      refresh(box, true);
+    });
+  });
+}
+
 
 async function init() {
   var urlParams = new URLSearchParams(window.location.search);
@@ -3321,7 +3499,9 @@ async function init() {
     bindInteractiveKeyboardRuntime(root, currentLayout);
     bindDirectoryLookup(root, currentLayout, clientId);
     bindCheckinLookup(root, currentLayout, clientId);
-    var scanField = root.querySelector('[data-scan-mode="1"]');
+    bindScannerInput(root, currentLayout);
+    bindFieldLookup(root, currentLayout, clientId, 'player');
+    var scanField = root.querySelector('[data-scanner-field]') || root.querySelector('[data-scan-mode="1"]');
     if (scanField) setTimeout(function(){ try { scanField.focus(); } catch (e) {} }, 0);
     bindInteractiveIdleReset(root, currentLayout);
     bindEsignAvailability(root, currentLayout);
@@ -3376,6 +3556,7 @@ async function init() {
         setTimeout(function(){
           rg.innerHTML = targetWidgets.map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id, _interactiveLayout: target})); }).join('');
           ripleyRefreshDataTables(rg, 'player', clientId);
+          bindFieldLookup(rg, target, clientId, 'player');
           ripleyFitTrafficTemplateText(rg);
           injectInstalledFontsIntoIframes(rg);
           initVideoWidgets(target.widgets || [], rg);
@@ -3439,6 +3620,7 @@ async function init() {
       for (var j = 0; j < ws.length; j++) { html += buildWidgetHTML(Object.assign({}, ws[j], {_layout_id: ly.id, _interactiveLayout: ly})); }
       layer.innerHTML = html;
       ripleyRefreshDataTables(layer, 'player', clientId);
+      bindFieldLookup(layer, ly, clientId, 'player');
       ripleyPaintLayoutBackground(layer.parentElement || layer, ly);
       ripleyFitTrafficTemplateText(layer);
       injectInstalledFontsIntoIframes(layer);
@@ -3854,6 +4036,8 @@ if (ripleyPreviewMode || ripleyEmbedMode) {
       return ripleyRefreshDropdowns(root, layout, '', 'preview');
     },
     bindInteractiveKeyboardRuntime: bindInteractiveKeyboardRuntime,
+    bindScannerInput: bindScannerInput,
+    bindFieldLookup: function (root, layout) { return bindFieldLookup(root, layout, '', 'preview'); },
   };
   if (ripleyEmbedMode) {
     Object.assign(window.RipleyPreviewRenderer, {

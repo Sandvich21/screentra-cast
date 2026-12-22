@@ -3,7 +3,19 @@
 (function () {
   'use strict';
   if (typeof Editor === 'undefined') return;
-  const FORM_TYPES = { textbox: 1, dropdown: 1, radio: 1, checkbox: 1, 'checkbox-list': 1, 'directory-person': 1 };
+  const FORM_TYPES = { textbox: 1, dropdown: 1, radio: 1, checkbox: 1, 'checkbox-list': 1, 'directory-person': 1, 'scanner-input': 1 };
+  function usesFieldLookupConfig(w) {
+    const p = (w && w.props) || {};
+    return !!(p.lookup_table_id || p.match_key || p.display_key || p.source_widget_id);
+  }
+  function isFieldLookupWidget(w) {
+    const type = (w && (w.type || w.widget_type)) || '';
+    return type === 'field-lookup' || (type === 'checkin-lookup' && usesFieldLookupConfig(w));
+  }
+  function isLegacyCheckinWidget(w) {
+    const type = (w && (w.type || w.widget_type)) || '';
+    return type === 'checkin-lookup' && !isFieldLookupWidget(w);
+  }
   const esc = (v) => String(v == null ? '' : v).replace(/[&<>"'`]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;', '`': '&#96;' })[c]);
   const inputStyle = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);box-sizing:border-box;';
 
@@ -69,6 +81,7 @@
       if (type === 'dropdown' || type === 'radio') return { type: 'select', config: { options: p.options || [] } };
       // The directory search box saves the display name into a text column.
       if (type === 'directory-person') return { type: 'text', config: {} };
+      if (type === 'scanner-input') return { type: 'text', config: {} };
       return { type: p.multiline ? 'long_text' : 'text', config: {} };
     },
   };
@@ -854,8 +867,8 @@
     };
 
     const lookupPanel = () => {
-      const lookups = (layout.widgets || []).filter((w) => (w.type || w.widget_type) === 'checkin-lookup');
-      return lookups.length ? sectionBox('lookups', 'Check-in lookups', lookups.map((w) => `<details class="ix-checkin-row" data-checkin-row="${esc(w.id)}"><summary>${esc((w.props && w.props.label) || (self.getWidgetLabel ? self.getWidgetLabel(w.type || w.widget_type) : 'Check-in lookup'))}</summary><div class="ix-checkin-body">${self._checkinLookupHtml ? self._checkinLookupHtml(w) : ''}</div></details>`).join('')) : '';
+      const lookups = (layout.widgets || []).filter((w) => isLegacyCheckinWidget(w) || isFieldLookupWidget(w));
+      return lookups.length ? sectionBox('lookups', 'Field lookups', lookups.map((w) => `<details class="ix-checkin-row" data-checkin-row="${esc(w.id)}"><summary>${esc((w.props && w.props.label) || (self.getWidgetLabel ? self.getWidgetLabel(w.type || w.widget_type) : 'Field lookup'))}</summary><div class="ix-checkin-body">${isLegacyCheckinWidget(w) ? (self._checkinLookupHtml ? self._checkinLookupHtml(w) : '') : (self._fieldLookupHtml ? self._fieldLookupHtml(w) : '')}</div></details>`).join('')) : '';
     };
 
     const wireMapping = () => {
@@ -937,7 +950,7 @@
           if (w && self._wireWidgetDataSettings) self._wireWidgetDataSettings(w, details);
         });
       });
-      body.querySelectorAll('[data-checkin-row]').forEach((row) => { const w = (layout.widgets || []).find((item) => item.id === row.dataset.checkinRow); if (w && self._wireCheckinLookup) self._wireCheckinLookup(w, row); });
+      body.querySelectorAll('[data-checkin-row]').forEach((row) => { const w = (layout.widgets || []).find((item) => item.id === row.dataset.checkinRow); if (!w) return; if (isLegacyCheckinWidget(w) && self._wireCheckinLookup) self._wireCheckinLookup(w, row); else if (isFieldLookupWidget(w) && self._wireFieldLookup) self._wireFieldLookup(w, row); });
       body.querySelectorAll('.ix-add-map-field,.ix-add-email-field').forEach((button) => button.onclick = async () => { const w = liveWidget(button.dataset.widget); const email = button.classList.contains('ix-add-email-field'); const name = window.prompt('Field label', email ? 'Email' : ((w && w.props && w.props.label) || 'New field')); if (name == null || !name.trim() || !D.table_id) return; try { const type = email ? { type: 'email', config: {} } : IX.fieldTypeFor(w); const res = await api('POST', `/api/data/tables/${encodeURIComponent(D.table_id)}/fields`, { label: name.trim(), type: type.type, config: type.config }); const f = res.field || (res.fields || []).slice(-1)[0]; if (f && f.id) { if (email) { w.props = w.props || {}; w.props.attribute_fields = Object.assign({}, w.props.attribute_fields || {}, { email: f.id }); } else setMap(w, 'data', f.id, D.destinations); } await self.saveCurrent({ silent: true }); D._fields = null; self.ixRenderDestMenu(true); } catch (e) { window.alert(`Could not add the field: ${e.message}`); } });
     };
 
@@ -947,7 +960,7 @@
       if (D.destinations.includes('esign')) parts.push(esignPanel());
       if (D.destinations.includes('google')) parts.push(googlePanel());
       if (formWidgets.length) parts.push(mappingPanel());
-      if ((layout.widgets || []).some((w) => (w.type || w.widget_type) === 'checkin-lookup')) parts.push(lookupPanel());
+      if ((layout.widgets || []).some((w) => isLegacyCheckinWidget(w) || isFieldLookupWidget(w))) parts.push(lookupPanel());
       body.innerHTML = `${parts.join('')}
         <div class="ix-common" style="margin-top:8px;">
           <div class="prop-group"><label>Thank-you message</label><input id="ix-thanks" style="${inputStyle}" maxlength="200" value="${esc(D.thank_you_message)}"></div>
@@ -1245,9 +1258,11 @@
 
   function isInteractiveDataWidget(w) {
     const type = widgetTypeOf(w);
-    return !!(FORM_TYPES[type] || type === 'checkin-lookup' || type === 'button' || type === 'keyboard' || type === 'data-table-display' || type === 'data-table');
+    return !!(FORM_TYPES[type] || type === 'checkin-lookup' || type === 'field-lookup' || type === 'button' || type === 'keyboard' || type === 'data-table-display' || type === 'data-table');
   }
   IX.isInteractiveDataWidget = isInteractiveDataWidget;
+  IX.isFieldLookupWidget = isFieldLookupWidget;
+  IX.isLegacyCheckinWidget = isLegacyCheckinWidget;
 
   Editor.ixOpenLayoutDataSettings = function () {
     this.paneMode = 'layout';
@@ -1285,14 +1300,17 @@
     const warningsHtml = (items) => (items || []).map((item) => `<div class="ix-warn${item.info ? ' is-info' : ''}">⚠ ${esc(item.text)}${item.fix ? ` <button type="button" class="btn btn-secondary btn-sm" data-dd-fix="${esc(item.widgetId)}" data-dd-table="${esc(item.tableId || '')}" data-dd-value="${esc(item.valueKey || '')}">${esc(item.fix)}</button>` : ''}</div>`).join('');
     const saveHtml = `<button type="button" class="btn btn-primary btn-sm" id="ix-save-widget-data" style="width:100%;margin-top:8px;">Save</button><div id="ix-save-msg" style="font-size:.8rem;margin-top:4px;"></div>`;
 
-    if (['dropdown', 'directory-person', 'checkin-lookup', 'radio', 'checkbox-list'].includes(type) && this._ensureDirectoryContext) this._ensureDirectoryContext();
+    if (['dropdown', 'directory-person', 'checkin-lookup', 'field-lookup', 'radio', 'checkbox-list'].includes(type) && this._ensureDirectoryContext) this._ensureDirectoryContext();
 
     let bodyHtml = '';
     if (!isInteractiveDataWidget(selected)) {
       bodyHtml = `<p class="props-empty ix-widget-data-empty">This widget has no data properties.</p>${layoutLink}`;
       root.innerHTML = `<div class="ix-dest ix-widget-data" id="ix-dest">${header.replace(layoutLink, '')}${bodyHtml}</div>`;
-    } else if (type === 'checkin-lookup') {
-      bodyHtml = `${this._checkinLookupHtml ? this._checkinLookupHtml(selected) : '<p class="ix-map-muted">Check-in lookup settings are unavailable.</p>'}${saveHtml}`;
+    } else if (type === 'checkin-lookup' || type === 'field-lookup') {
+      const lookupHtml = isLegacyCheckinWidget(selected)
+        ? (this._checkinLookupHtml ? this._checkinLookupHtml(selected) : '<p class="ix-map-muted">Check-in lookup settings are unavailable.</p>')
+        : (this._fieldLookupHtml ? this._fieldLookupHtml(selected) : '<p class="ix-map-muted">Field lookup settings are unavailable.</p>');
+      bodyHtml = `${lookupHtml}${saveHtml}`;
       root.innerHTML = `<div class="ix-dest ix-widget-data" id="ix-dest">${header}<div id="ix-dest-body">${bodyHtml}</div></div>`;
     } else if (type === 'button') {
       const p = selected.props || {};
@@ -1446,7 +1464,8 @@
       };
     });
     if (self._wireWidgetDataSettings) self._wireWidgetDataSettings(selected, body);
-    if (type === 'checkin-lookup' && self._wireCheckinLookup) self._wireCheckinLookup(selected, root);
+    if (isLegacyCheckinWidget(selected) && self._wireCheckinLookup) self._wireCheckinLookup(selected, root);
+    if (isFieldLookupWidget(selected) && self._wireFieldLookup) self._wireFieldLookup(selected, root);
     if ((type === 'data-table-display' || type === 'data-table') && self._wireDataTableDisplay) self._wireDataTableDisplay(selected);
 
     const actionSel = root.querySelector('#ix-widget-action');
@@ -1561,7 +1580,7 @@
   Editor.renderLayoutWidgetProps = function (w) {
     origWidget.apply(this, arguments);
     const layout = this.currentLayout;
-    if (!layout || !w || (!FORM_TYPES[w.type || w.widget_type] && (w.type || w.widget_type) !== 'checkin-lookup') || !this.el.props) return;
+    if (!layout || !w || (!FORM_TYPES[w.type || w.widget_type] && (w.type || w.widget_type) !== 'checkin-lookup' && (w.type || w.widget_type) !== 'field-lookup') || !this.el.props) return;
     const fieldHtml = `
       <div class="prop-group ix-widget-data-summary" id="ix-field-section">
         <div id="ix-field-body"><p class="props-empty">Loading…</p></div>
@@ -1726,11 +1745,11 @@
     catch (e) { body.innerHTML = `<small style="color:#fca5a5;">${esc(e.message)}</small>`; return; }
     if (!document.body.contains(body) || !this.selectedWidget || this.selectedWidget.id !== w.id) return;
     const type = w.type || w.widget_type;
-    if (['dropdown', 'directory-person', 'checkin-lookup'].includes(type) && this._ensureDirectoryContext) this._ensureDirectoryContext();
+    if (['dropdown', 'directory-person', 'checkin-lookup', 'field-lookup'].includes(type) && this._ensureDirectoryContext) this._ensureDirectoryContext();
     const dests = orderDests(info.destinations || ['data']);
     const lines = [];
-    if (type === 'checkin-lookup') {
-      lines.push('<b>Check-in lookup settings</b> are in the Data tab.');
+    if (type === 'checkin-lookup' || type === 'field-lookup') {
+      lines.push(isLegacyCheckinWidget(w) ? '<b>Check-in lookup settings</b> are in the Data tab.' : '<b>Field lookup settings</b> are in the Data tab.');
     } else {
       const names = [];
       if (dests.includes('data')) {
@@ -1842,6 +1861,7 @@
   const PILL_TYPES = Object.assign({
     button: 1,
     'checkin-lookup': 1,
+    'field-lookup': 1,
     keyboard: 1,
     'data-table-display': 1,
   }, FORM_TYPES);
@@ -1853,7 +1873,7 @@
   function isDataLinkWidget(w, layout) {
     if (!w) return false;
     const type = widgetTypeOf(w);
-    if (FORM_TYPES[type] || type === 'button' || type === 'checkin-lookup' || type === 'keyboard') return true;
+    if (FORM_TYPES[type] || type === 'button' || type === 'checkin-lookup' || type === 'field-lookup' || type === 'keyboard') return true;
     if (type === 'data-table-display') {
       if (w.props && w.props.editable) return true;
       const current = layout || (typeof Editor !== 'undefined' && Editor.currentLayout) || null;
@@ -1907,10 +1927,19 @@
       const target = layouts.find((item) => item.id === ((w.props && w.props.targetPageId) || ''));
       return { typeLabel, linkText: target ? target.name : 'Switch layout', state: 'linked', match: false, tableId: tableId || '', mapped: '', kind: 'button' };
     }
-    if (type === 'checkin-lookup') {
-      const openId = (w.props && w.props.open_table_id) || '';
-      const name = editorTableName(editor, openId);
-      return { typeLabel, linkText: name || (openId ? openId : 'Unlinked'), state: openId ? 'linked' : 'unlinked', match: false, tableId: openId, mapped: '', kind: 'checkin' };
+    if (type === 'checkin-lookup' || type === 'field-lookup') {
+      if (isLegacyCheckinWidget(w)) {
+        const openId = (w.props && w.props.open_table_id) || '';
+        const name = editorTableName(editor, openId);
+        return { typeLabel, linkText: name || (openId ? openId : 'Unlinked'), state: openId ? 'linked' : 'unlinked', match: false, tableId: openId, mapped: '', kind: 'checkin' };
+      }
+      const tableIdLookup = (w.props && w.props.lookup_table_id) || '';
+      const name = editorTableName(editor, tableIdLookup);
+      const displayKey = (w.props && w.props.display_key) || '';
+      const matchKey = (w.props && w.props.match_key) || '';
+      const bits = [name || (tableIdLookup ? tableIdLookup : 'Unlinked')];
+      if (matchKey && displayKey) bits.push(matchKey + ' → ' + displayKey);
+      return { typeLabel: type === 'checkin-lookup' ? 'Field lookup' : typeLabel, linkText: bits.join(' · '), state: tableIdLookup && matchKey && displayKey ? 'linked' : 'unlinked', match: false, tableId: tableIdLookup, mapped: displayKey, kind: 'field-lookup' };
     }
     if (type === 'keyboard') {
       const mode = (w.props && w.props.mode) || 'full';
@@ -1958,7 +1987,7 @@
   Editor.ixDataLinkLabelHtml = function (w, label) {
     if (!isDataLinkWidget(w, this.currentLayout)) return plainLabelHtml(this, label);
     const model = pillModel(this, w);
-    const title = model.kind === 'button' ? 'Button action and data' : model.kind === 'checkin' ? 'Check-in lookup settings' : model.kind === 'keyboard' ? 'Keyboard settings' : model.kind === 'data-table' ? 'Data-table settings' : 'Link this widget to a data column';
+    const title = model.kind === 'button' ? 'Button action and data' : model.kind === 'checkin' ? 'Check-in lookup settings' : model.kind === 'field-lookup' ? 'Field lookup settings' : model.kind === 'keyboard' ? 'Keyboard settings' : model.kind === 'data-table' ? 'Data-table settings' : 'Link this widget to a data column';
     return `<div class="interactive-widget-label ix-data-label"><button type="button" class="ix-data-pill is-${esc(model.state)}${model.match ? ' is-match' : ''}" data-data-pill="${this.esc(w.id)}" aria-haspopup="dialog" aria-expanded="false" title="${esc(title)}">${pillInnerHtml(model)}</button><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>`;
   };
 
@@ -2111,7 +2140,7 @@
     this.ixRefreshDataLinkPills();
     try { await ensureDataLinkMeta(this); }
     catch (_) {}
-    if ((w.type || w.widget_type) === 'checkin-lookup' && this._ensureDirectoryContext) this._ensureDirectoryContext();
+    if (((w.type || w.widget_type) === 'checkin-lookup' || (w.type || w.widget_type) === 'field-lookup') && this._ensureDirectoryContext) this._ensureDirectoryContext();
     if (!this._ixDataPopover || this._ixDataPopover.widgetId !== widgetId) return;
     this._ixDataPopover.loading = false;
     this.ixPaintDataLinkPopover();
@@ -2227,10 +2256,13 @@
       bindPillFooter(editor, pop, w, action === 'submit_page' ? 'data' : 'widget');
       return;
     }
-    if (type === 'checkin-lookup') {
-      const body = editor._checkinLookupHtml ? editor._checkinLookupHtml(w) : '<p class="ix-map-muted">Check-in lookup settings are in the Data tab.</p>';
+    if (type === 'checkin-lookup' || type === 'field-lookup') {
+      const body = isLegacyCheckinWidget(w)
+        ? (editor._checkinLookupHtml ? editor._checkinLookupHtml(w) : '<p class="ix-map-muted">Check-in lookup settings are in the Data tab.</p>')
+        : (editor._fieldLookupHtml ? editor._fieldLookupHtml(w) : '<p class="ix-map-muted">Field lookup settings are in the Data tab.</p>');
       pop.innerHTML = `<h3>${esc(typeLabel)}</h3>${unsaved}${saved}<div class="ix-data-checkin">${body}</div>${foot}`;
-      if (editor._wireCheckinLookup) editor._wireCheckinLookup(w, pop);
+      if (isLegacyCheckinWidget(w) && editor._wireCheckinLookup) editor._wireCheckinLookup(w, pop);
+      if (isFieldLookupWidget(w) && editor._wireFieldLookup) editor._wireFieldLookup(w, pop);
       bindPillFooter(editor, pop, w, 'data');
       return;
     }
@@ -2315,7 +2347,7 @@
       pop.addEventListener('mousedown', stop);
       pop.addEventListener('click', stop);
     }
-    if (type === 'button' || type === 'checkin-lookup' || type === 'keyboard' || type === 'data-table-display') {
+    if (type === 'button' || type === 'checkin-lookup' || type === 'field-lookup' || type === 'keyboard' || type === 'data-table-display') {
       paintActionPopover(this, pop, w, D, tables, tableId, type, typeLabel, state);
       return;
     }

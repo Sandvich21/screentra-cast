@@ -72,8 +72,15 @@ pub enum WidgetType {
     #[serde(rename = "directory-person")]
     DirectoryPerson,
     /// Shows who currently has a scanned device, from the latest open checkout.
+    /// Kept so layouts saved before Field lookup still load and run.
     #[serde(rename = "checkin-lookup")]
     CheckinLookup,
+    /// Looks up a row from a source widget value and displays another column.
+    #[serde(rename = "field-lookup")]
+    FieldLookup,
+    /// Barcode/QR scanner input that commits on Enter or Tab.
+    #[serde(rename = "scanner-input")]
+    ScannerInput,
     #[serde(rename = "data-table-display")]
     DataTableDisplay,
 }

@@ -114,6 +114,8 @@ function renderShared(layout){
  }).join('');
  window.RipleyPreviewRenderer.refreshDataTables?.(stage, 'preview');
  window.RipleyPreviewRenderer.refreshDropdowns?.(stage, layout);
+ window.RipleyPreviewRenderer.bindScannerInput?.(stage, layout);
+ window.RipleyPreviewRenderer.bindFieldLookup?.(stage, layout);
  if(typeof ripleyFitTrafficTemplateText==='function') ripleyFitTrafficTemplateText(stage);
  if(typeof initVideoWidgets==='function') initVideoWidgets(layout.widgets||[], stage);
  if(typeof initCameraWidgets==='function') initCameraWidgets(layout.widgets||[], stage);

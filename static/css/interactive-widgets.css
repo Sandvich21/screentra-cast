@@ -312,3 +312,9 @@
 .sc-sheet-preview .sc-sheet-table td {
   height: 1.45em;
 }
+.scanner-input { cursor: pointer; }
+.scanner-input[data-scanner-state="ready"] [data-scanner-status] { color: #86efac; }
+.scanner-input[data-scanner-state="scanned"] [data-scanner-status] { color: #93c5fd; }
+.scanner-input input { width: 100%; box-sizing: border-box; }
+.scanner-input [data-scanner-value] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
+[data-field-lookup] { width: 100%; height: 100%; }

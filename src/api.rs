@@ -1063,6 +1063,8 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/api/data/display/preview", get(crate::interactive_data::display::preview))
         .route("/api/data/display/player", get(crate::interactive_data::display::player))
         .route("/api/data/display/player/update", post(crate::interactive_data::display::player_update))
+        .route("/api/data/display/lookup", get(crate::interactive_data::lookup::player))
+        .route("/api/data/display/lookup/preview", get(crate::interactive_data::lookup::preview))
         .route("/api/data/templates", get(crate::interactive_data::templates_handler))
         .route("/api/data/tables/from-layout", post(crate::interactive_data::from_layout_handler))
         .route("/api/data/legacy/sync", post(crate::interactive_data::legacy_sync_handler))
@@ -2173,6 +2175,9 @@ async fn publish_layout(
     if let Err(error) = crate::interactive_data::display::validate_publish(&repository, &layout, principal.as_ref().map(|p| p.0.role.as_str())).await {
         return Ok(error.into_response());
     }
+    if let Err(error) = crate::interactive_data::lookup::validate_publish(&repository, &layout, principal.as_ref().map(|p| p.0.role.as_str())).await {
+        return Ok(error.into_response());
+    }
     let warnings = match crate::interactive_data::attach_data_capture(&repository, &mut layout).await {
         Ok(warnings) => warnings,
         Err(error) => return Ok(error.into_response()),
@@ -2205,6 +2210,9 @@ async fn rollback_layout(
         .ok_or((StatusCode::NOT_FOUND, "Revision not found".to_string()))?;
     let layout: Layout = serde_json::from_value(snapshot).map_err(|_| internal_server_error())?;
     if let Err(error) = crate::interactive_data::display::validate_publish(&repository, &layout, principal.as_ref().map(|p| p.0.role.as_str())).await {
+        return Ok(error.into_response());
+    }
+    if let Err(error) = crate::interactive_data::lookup::validate_publish(&repository, &layout, principal.as_ref().map(|p| p.0.role.as_str())).await {
         return Ok(error.into_response());
     }
     let note = payload

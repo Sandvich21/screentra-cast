@@ -24,6 +24,7 @@ const dataKeys = [
   'options_from', 'options_table_id', 'options_value_key', 'options_label_key',
   'options_sort', 'options_dedupe', 'options_hide_filled', 'options_filled_key',
   'scan_widget_id', 'device_key', 'name_key', 'directory_table_id', 'device_name_key', 'show_keys',
+  'source_widget_id', 'match_key', 'display_key', 'empty_text', 'not_found_text',
   'display_table_id', 'display_columns', 'display_editable_columns', 'display_filter_key', 'display_filter_op', 'display_filter_value',
   'data_field_id', 'dest_fields',
 ];
@@ -46,6 +47,7 @@ assert.match(editorSrc, /_widgetDataSettingsHtml[\s\S]*id="dir-source-kind"/);
 assert.doesNotMatch(editorSrc, /w\.type === 'checkin-lookup'\) \{\s*defaultsHtml = this\._checkinLookupHtml\(w\);/);
 assert.match(dataSrc, /data-checkin-row/);
 assert.match(dataSrc, /Check-in lookup settings<\/b> are in the Data tab/);
+assert.match(dataSrc, /Field lookup settings<\/b> are in the Data tab/);
 
 // Data-table display controls render in the Widget Data section.
 assert.match(editorSrc, /w\.type === 'data-table-display' \? this\._dataTableDisplayHtml\(w\)/);

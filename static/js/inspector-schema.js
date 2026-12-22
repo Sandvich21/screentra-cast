@@ -40,6 +40,8 @@
     textbox: ['label', 'placeholder', 'value', 'multiline', 'scan_mode', 'fill_from', 'masked', 'fit', 'font_family', 'rotation'],
     'directory-person': ['label', 'placeholder', 'scan_mode', 'source_kind', 'include_email', 'sources', 'open_table_id', 'open_name_key', 'close_open', 'department', 'org_unit', 'min_chars', 'lookup_table_id', 'search_keys', 'label_key', 'display_keys', 'fill_map', 'fit', 'font_family', 'attribute_fields', 'rotation'],
     'checkin-lookup': ['scan_widget_id', 'open_table_id', 'device_key', 'name_key', 'directory_table_id', 'device_name_key', 'show_keys', 'rotation'],
+    'field-lookup': ['label', 'lookup_table_id', 'source_widget_id', 'match_key', 'display_key', 'empty_text', 'not_found_text', 'rotation'],
+    'scanner-input': ['label', 'placeholder', 'terminator', 'value', 'rotation'],
     'data-table-display': ['display_table_id', 'display_columns', 'display_editable_columns', 'display_theme', 'display_filter_key', 'display_filter_op', 'display_filter_value', 'rotation'],
     keyboard: ['label', 'mode', 'font_family', 'allowNegative', 'allowDecimal', 'visibility', 'rotation'],
   };
@@ -103,6 +105,7 @@
     countdown: { countdown_mode: 'data-countdown-mode', duration_value: 'data-countdown-duration-value', duration_unit: 'data-countdown-duration-unit' },
     'directory-person': { source_kind: 'dir-source-kind', lookup_table_id: 'dir-lookup-table', search_keys: 'data-dir-search', label_key: 'dir-label-key', display_keys: 'data-dir-display', fill_map: 'data-dir-fill', attribute_fields: 'data-attr="email"' },
     'checkin-lookup': { scan_widget_id: 'checkin-scan', open_table_id: 'checkin-open', device_key: 'checkin-device', name_key: 'checkin-name', directory_table_id: 'checkin-directory', device_name_key: 'checkin-device-name', show_keys: 'data-checkin-show' },
+    'field-lookup': { lookup_table_id: 'field-lookup-table', source_widget_id: 'field-lookup-source', match_key: 'field-lookup-match', display_key: 'field-lookup-display', empty_text: 'field-lookup-empty', not_found_text: 'field-lookup-missing', label: 'field-lookup-label' },
     'data-table-display': { display_table_id: 'display-table', display_columns: 'data-display-column', display_editable_columns: 'data-display-editable', display_theme: 'display-theme', display_filter_key: 'display-filter-key', display_filter_op: 'display-filter-op', display_filter_value: 'display-filter-value' },
     keyboard: { visibility: 'data-keyboard-section' },
     clock: { show_seconds: 'data-prop="format"' },
@@ -120,6 +123,7 @@
     options_from: 'data', options_table_id: 'data', options_value_key: 'data', options_label_key: 'data',
     options_sort: 'data', options_dedupe: 'data', options_hide_filled: 'data', options_filled_key: 'data',
     scan_widget_id: 'data', device_key: 'data', name_key: 'data', directory_table_id: 'data', device_name_key: 'data', show_keys: 'data',
+    lookup_table_id: 'data', source_widget_id: 'data', match_key: 'data', display_key: 'data', empty_text: 'data', not_found_text: 'data',
     display_table_id: 'data', display_columns: 'data', display_editable_columns: 'data', display_theme: 'appearance', display_filter_key: 'data', display_filter_op: 'data', display_filter_value: 'data',
     data_field_id: 'data', dest_fields: 'data',
 
@@ -128,7 +132,7 @@
     preset: 'advanced',
     action: 'behavior', targetPageId: 'behavior', targetSoundWidgetId: 'behavior',
     expiry_action: 'behavior', expiry_target_layout: 'behavior', hide_on_layout: 'behavior',
-    scan_mode: 'behavior', mode: 'behavior',
+    scan_mode: 'behavior', mode: 'behavior', terminator: 'behavior',
     loop: 'behavior', shuffle: 'behavior', muted: 'behavior', replay: 'behavior', trigger_mode: 'behavior',
     appearance: 'appearance', background: 'appearance', text_color: 'appearance', text_color_auto: 'appearance',
     image_url: 'appearance', control_style: 'appearance', control_size: 'appearance', control_size_mode: 'appearance',

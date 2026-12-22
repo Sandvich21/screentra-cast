@@ -2,8 +2,8 @@
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
-const { spawn } = require('child_process');
 const http = require('http');
+const { chromeResult } = require('./support/chrome-cdp');
 
 const root = path.join(__dirname, '..', 'static');
 const pagePath = path.join(root, '_choice-ui-test.html');
@@ -111,60 +111,11 @@ function serve() {
   });
 }
 
-function chromeResult(url) {
-  return new Promise((resolve, reject) => {
-    const profile = '/tmp/choice-ui-chrome-' + process.pid;
-    const chrome = spawn('google-chrome', ['--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0', '--user-data-dir=' + profile, url], { stdio: ['ignore', 'ignore', 'pipe'] });
-    let stderr = '';
-    let settled = false;
-    const timer = setTimeout(() => finish(new Error('timed out\n' + stderr.slice(-500))), 25000);
-    function finish(error, value) {
-      if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      chrome.kill('SIGKILL');
-      if (error) reject(error);
-      else resolve(value);
-    }
-    chrome.stderr.on('data', (chunk) => {
-      stderr += chunk;
-      const found = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/);
-      if (!found || chrome.connected) return;
-      chrome.connected = true;
-      setTimeout(() => connect(found[1]).then((value) => finish(null, value)).catch(finish), 200);
-    });
-    chrome.on('error', finish);
-    async function connect(port) {
-      const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json();
-      const pageInfo = list.find((entry) => entry.type === 'page' && entry.webSocketDebuggerUrl);
-      if (!pageInfo) throw new Error('no debuggable page');
-      const ws = new WebSocket(pageInfo.webSocketDebuggerUrl);
-      await new Promise((resolveOpen, rejectOpen) => {
-        ws.addEventListener('open', resolveOpen);
-        ws.addEventListener('error', () => rejectOpen(new Error('devtools websocket failed')));
-      });
-      const value = await new Promise((resolveEval, rejectEval) => {
-        const fail = setTimeout(() => rejectEval(new Error('page did not finish')), 20000);
-        ws.addEventListener('message', (event) => {
-          const message = JSON.parse(event.data);
-          if (message.id !== 1) return;
-          clearTimeout(fail);
-          if (message.error) rejectEval(new Error(JSON.stringify(message.error)));
-          else resolveEval(message.result && message.result.result && message.result.result.value);
-        });
-        ws.send(JSON.stringify({
-          id: 1,
-          method: 'Runtime.evaluate',
-          params: {
-            awaitPromise: true,
-            returnByValue: true,
-            expression: `new Promise((resolve) => { const read = () => { const node = document.getElementById('result'); const text = node ? node.textContent : ''; if (text && text !== 'pending') resolve(text); else requestAnimationFrame(read); }; read(); })`,
-          },
-        }));
-      });
-      ws.close();
-      return value;
-    }
+function readChromeResult(url) {
+  return chromeResult(url, {
+    profile: '/tmp/choice-ui-chrome-' + process.pid,
+    urlIncludes: '_choice-ui-test.html',
+    timeoutMs: 25000,
   });
 }
 
@@ -175,10 +126,10 @@ function chromeResult(url) {
   try {
     const url = `http://127.0.0.1:${server.address().port}/_choice-ui-test.html?preview=1`;
     try {
-      raw = await chromeResult(url);
+      raw = await readChromeResult(url);
     } catch (error) {
       if (!/Execution context was destroyed|page did not finish|timed out/.test(String(error && error.message || error))) throw error;
-      raw = await chromeResult(url);
+      raw = await readChromeResult(url);
     }
   } finally {
     server.close();

@@ -78,16 +78,19 @@ assert.match(dataSrc, /ix-summary-lines/);
 // Database and data-source keys belong in the Data section, not Content/Behavior.
 [
   'fill_from', 'include_email', 'source_kind', 'options_from', 'options_table_id', 'options_value_key',
-  'lookup_table_id', 'scan_widget_id', 'display_table_id', 'display_columns', 'display_filter_key',
+  'lookup_table_id', 'scan_widget_id', 'source_widget_id', 'match_key', 'display_key', 'display_table_id', 'display_columns', 'display_filter_key',
   'data_field_id', 'dest_fields',
 ].forEach((key) => assert.strictEqual(schema.groupFor(key), 'data', key + ' belongs in the Data section'));
 assert.strictEqual(schema.groupFor('scan_mode'), 'behavior');
 assert.strictEqual(schema.groupFor('action'), 'behavior');
 
-// Check-in lookup table mapping is edited on the Data tab, not in Widget Content.
+// Field lookup and legacy check-in lookup mapping are edited on the Data tab, not in Widget Content.
 assert.doesNotMatch(editorSrc, /w\.type === 'checkin-lookup'\) \{\s*defaultsHtml = this\._checkinLookupHtml\(w\);/);
-assert.match(dataSrc, /Check-in lookups/);
+assert.match(dataSrc, /Field lookups/);
 assert.match(dataSrc, /_checkinLookupHtml/);
+assert.match(dataSrc, /_fieldLookupHtml/);
+assert.match(editorSrc, /type: 'field-lookup'/);
+assert.match(editorSrc, /type: 'scanner-input'/);
 // Data-table display table/column/filter controls render in the Widget Data section.
 assert.match(editorSrc, /data: '<div id="ix-data-slot"><\/div>' \+ \(w\.type === 'data-table-display' \? this\._dataTableDisplayHtml\(w\)/);
 assert.doesNotMatch(editorSrc, /w\.type === 'data-table-display'\) \{\s*defaultsHtml = this\._dataTableDisplayHtml\(w\);/);
