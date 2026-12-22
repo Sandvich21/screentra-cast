@@ -651,8 +651,12 @@
       : `<select id="ix-pick" style="${inputStyle}">${DEST.map((d) => opt(d.id, D.destinations[0] || 'data', optionLabel(d), d.id === 'esign' && !addonOn && D.destinations[0] !== 'esign' ? 'disabled' : '')).join('')}</select>`;
     const saved = orderDests(info.destinations || []);
     const savedText = (info.binding ? saved : []).map(destLabel).join(' + ') || 'Data collection (not saving yet)';
-    const widgetMode = !!this.selectedWidget && (this.paneMode || 'widget') === 'widget';
-    const open = widgetMode ? this._ixOpenState.widget : this._ixOpenState.canvas;
+    const widgetMode = !!this.selectedWidget && this.paneMode !== 'layout';
+    if (widgetMode) {
+      this.ixPaintWidgetDestMenu(root, layout, info, tables, forms, D);
+      return;
+    }
+    const open = this._ixOpenState.canvas;
     root.innerHTML = `
       ${layout.interactive ? '' : '<div role="status" style="margin:0 0 8px;padding:7px 8px;border-radius:6px;background:rgba(245,158,11,.12);border:1px solid #b45309;color:#fde68a;font-size:.8rem;">Data settings are available here, but submissions require Interactive to be enabled in Layout properties.</div>'}
       <div class="ix-dest" id="ix-dest" style="margin:0 0 10px;padding:8px;border:1px solid var(--border,#30363d);border-radius:8px;">
@@ -667,7 +671,7 @@
       </div>`;
     const body = root.querySelector('#ix-dest-body');
     const markDirty = () => { D.dirty = true; const st = root.querySelector('#ix-dest-state'); if (st) st.textContent = '· unsaved changes'; if (self.ixRefreshDataLinkPills) self.ixRefreshDataLinkPills(); };
-    root.querySelector('#ix-dest-details').addEventListener('toggle', (e) => { self._ixOpenState[widgetMode ? 'widget' : 'canvas'] = e.target.open; });
+    root.querySelector('#ix-dest-details').addEventListener('toggle', (e) => { self._ixOpenState.canvas = e.target.open; });
     const repaint = () => self.ixPaintDestMenu(root, self.currentLayout || layout, info, tables, forms, D);
 
     const pick = root.querySelector('#ix-pick');
@@ -1213,6 +1217,294 @@
     paintSections();
   };
 
+  function widgetTypeLabel(editor, w) {
+    const type = widgetTypeOf(w);
+    if (type === 'data-table-display' && w && w.props && w.props.editable) return 'Data-table';
+    return editor && editor.getWidgetLabel ? editor.getWidgetLabel(type) : type;
+  }
+
+  function selectedWidgetWarnings(layout, D, tables, fields, w) {
+    const type = widgetTypeOf(w);
+    const mapped = mapOf(w, 'data');
+    const out = [];
+    if (mapped && fields && fields.length && !fields.some((f) => (f.id || f.key) === mapped)) {
+      out.push({ text: 'The field this widget saved to is hidden or gone. Pick another one.' });
+    }
+    dropdownMismatches(layout, D, tables).forEach((item) => {
+      if (item.widgetId === w.id) out.push(item);
+    });
+    const ru = (D && D.row_update) || {};
+    if (type === 'dropdown' && ru.mode === 'update' && ru.guard_key) {
+      const p = w.props || {};
+      if (p.options_from === 'table' && p.options_hide_filled && p.options_filled_key && p.options_filled_key !== ru.guard_key) {
+        out.push({ text: `This drop-down hides rows by ${fieldLabel(fields, p.options_filled_key)}, but checkout is blocked by ${fieldLabel(fields, ru.guard_key)}.`, info: true });
+      }
+    }
+    return out;
+  }
+
+  function isInteractiveDataWidget(w) {
+    const type = widgetTypeOf(w);
+    return !!(FORM_TYPES[type] || type === 'checkin-lookup' || type === 'button' || type === 'keyboard' || type === 'data-table-display' || type === 'data-table');
+  }
+  IX.isInteractiveDataWidget = isInteractiveDataWidget;
+
+  Editor.ixOpenLayoutDataSettings = function () {
+    this.paneMode = 'layout';
+    try { localStorage.setItem('signage.editorPaneMode', 'layout'); } catch (_) {}
+    if (this.renderProps) this.renderProps();
+    else if (this.ixRenderDestMenu) this.ixRenderDestMenu();
+  };
+
+  Editor.ixPaintWidgetDestMenu = function (root, layout, info, tables, forms, D) {
+    const self = this;
+    if (this.currentLayout && layout && this.currentLayout.id === layout.id) layout = this.currentLayout;
+    const liveLayout = () => self.currentLayout || layout;
+    const liveWidget = (id) => ((liveLayout().widgets || []).find((item) => item.id === id));
+    const selected = liveWidget(this.selectedWidget && this.selectedWidget.id) || this.selectedWidget;
+    if (!selected) {
+      this.paneMode = 'layout';
+      this.ixPaintDestMenu(root, layout, info, tables, forms, D);
+      return;
+    }
+    const type = widgetTypeOf(selected);
+    const name = widgetName(selected);
+    const typeLabel = widgetTypeLabel(this, selected);
+    const markDirty = () => { D.dirty = true; if (self.ixRefreshDataLinkPills) self.ixRefreshDataLinkPills(); };
+    const repaint = () => self.ixPaintDestMenu(root, self.currentLayout || layout, info, tables, forms, D);
+    const mappingFields = () => {
+      const raw = (D._fields && D._fields.tableId === D.table_id && D._fields.fields) || (info.data && info.data.fields) || [];
+      return raw.map((f) => Object.assign({}, f, { id: f.id || f.key, key: f.key || f.id, label: f.label || f.key || f.id })).filter((f) => f.id);
+    };
+    const table = (D._fields && D._fields.tableId === D.table_id && D._fields.table) || (info.data && info.data.table) || tables.find((t) => t.id === D.table_id);
+    const fields = mappingFields();
+    const ru = D.row_update || {};
+    const formWidgets = formWidgetsOf(layout);
+    const layoutLink = `<button type="button" class="ix-layout-data-link" data-layout-data>Layout data settings</button>`;
+    const header = `<div class="ix-widget-data-head"><div class="ix-widget-data-id"><b>${esc(name)}</b><small>${esc(typeLabel)}</small></div>${layoutLink}</div>`;
+    const warningsHtml = (items) => (items || []).map((item) => `<div class="ix-warn${item.info ? ' is-info' : ''}">⚠ ${esc(item.text)}${item.fix ? ` <button type="button" class="btn btn-secondary btn-sm" data-dd-fix="${esc(item.widgetId)}" data-dd-table="${esc(item.tableId || '')}" data-dd-value="${esc(item.valueKey || '')}">${esc(item.fix)}</button>` : ''}</div>`).join('');
+    const saveHtml = `<button type="button" class="btn btn-primary btn-sm" id="ix-save-widget-data" style="width:100%;margin-top:8px;">Save</button><div id="ix-save-msg" style="font-size:.8rem;margin-top:4px;"></div>`;
+
+    if (['dropdown', 'directory-person', 'checkin-lookup', 'radio', 'checkbox-list'].includes(type) && this._ensureDirectoryContext) this._ensureDirectoryContext();
+
+    let bodyHtml = '';
+    if (!isInteractiveDataWidget(selected)) {
+      bodyHtml = `<p class="props-empty ix-widget-data-empty">This widget has no data properties.</p>${layoutLink}`;
+      root.innerHTML = `<div class="ix-dest ix-widget-data" id="ix-dest">${header.replace(layoutLink, '')}${bodyHtml}</div>`;
+    } else if (type === 'checkin-lookup') {
+      bodyHtml = `${this._checkinLookupHtml ? this._checkinLookupHtml(selected) : '<p class="ix-map-muted">Check-in lookup settings are unavailable.</p>'}${saveHtml}`;
+      root.innerHTML = `<div class="ix-dest ix-widget-data" id="ix-dest">${header}<div id="ix-dest-body">${bodyHtml}</div></div>`;
+    } else if (type === 'button') {
+      const p = selected.props || {};
+      const action = p.action || 'page_switch';
+      const otherLayouts = (this.layouts || []).filter((item) => item.id !== this.currentLayoutId);
+      const soundWidgets = ((layout.widgets) || []).filter((item) => widgetTypeOf(item) === 'sound');
+      const tableName = tableNameOf(tables, D.table_id) || (D.table_id || '');
+      const modeLabel = ru.mode === 'update' ? 'Update the matching row' : 'Add a new row';
+      bodyHtml = `
+        <div class="prop-group"><label>Action</label>
+          <select id="ix-widget-action" style="${inputStyle}">
+            <option value="page_switch" ${action === 'page_switch' ? 'selected' : ''}>Switch to another layout</option>
+            <option value="submit_page" ${action === 'submit_page' ? 'selected' : ''}>Submit form values</option>
+            <option value="play_sound" ${action === 'play_sound' ? 'selected' : ''}>Play sound</option>
+          </select>
+        </div>
+        ${action === 'page_switch' ? `<div class="prop-group"><label>Target layout</label><select id="ix-widget-target" style="${inputStyle}"><option value="">No layout switch</option>${otherLayouts.map((item) => `<option value="${esc(item.id)}" ${p.targetPageId === item.id ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}</select></div>` : ''}
+        ${action === 'play_sound' ? `<div class="prop-group"><label>Sound widget</label><select id="ix-widget-sound" style="${inputStyle}"><option value="">Select sound widget</option>${soundWidgets.map((item) => `<option value="${esc(item.id)}" ${p.targetSoundWidgetId === item.id ? 'selected' : ''}>${esc((item.props && item.props.label) || item.id)}</option>`).join('')}</select></div>` : ''}
+        ${action === 'submit_page' ? `<div class="ix-widget-submit-summary"><b>On submit</b><div>${esc(modeLabel)}${tableName ? ` in ${esc(tableName)}` : ' — no table chosen yet'}.</div><button type="button" class="btn btn-secondary btn-sm" data-layout-data style="margin-top:6px;">Edit layout submission settings</button></div>` : ''}
+        ${saveHtml}`;
+      root.innerHTML = `<div class="ix-dest ix-widget-data" id="ix-dest">${header}<div id="ix-dest-body">${bodyHtml}</div></div>`;
+    } else if (type === 'keyboard') {
+      const mode = (selected.props && selected.props.mode) || 'full';
+      bodyHtml = `
+        <div class="prop-group"><label>Keys</label>
+          <select id="ix-widget-keys" style="${inputStyle}">
+            <option value="full" ${mode === 'full' ? 'selected' : ''}>Letters</option>
+            <option value="number" ${mode === 'number' ? 'selected' : ''}>Number pad</option>
+            <option value="full_keyboard" ${mode === 'full_keyboard' ? 'selected' : ''}>Letters and symbols</option>
+          </select>
+        </div>${saveHtml}`;
+      root.innerHTML = `<div class="ix-dest ix-widget-data" id="ix-dest">${header}<div id="ix-dest-body">${bodyHtml}</div></div>`;
+    } else if (type === 'data-table-display' || type === 'data-table') {
+      bodyHtml = `${this._dataTableDisplayHtml ? this._dataTableDisplayHtml(selected) : '<p class="ix-map-muted">Data-table settings are unavailable.</p>'}${saveHtml}`;
+      root.innerHTML = `<div class="ix-dest ix-widget-data" id="ix-dest">${header}<div id="ix-dest-body">${bodyHtml}</div></div>`;
+    } else {
+      const p = selected.props || {};
+      const current = mapOf(selected, 'data');
+      const usedHere = new Set(formWidgets.filter((other) => other.id !== selected.id).map((other) => mapOf(other, 'data')).filter(Boolean));
+      const role = ru.match_widget_id === selected.id ? 'match' : (p.fill_from && p.fill_from !== 'none' ? 'fill' : '');
+      const matchFields = `<option value="">Choose a column</option>` + fields.map((f) => `<option value="${esc(f.key)}" ${ru.match_key === f.key ? 'selected' : ''}>${esc(f.label)}</option>`).join('');
+      let sourceSettings = this._widgetDataSettingsHtml ? this._widgetDataSettingsHtml(selected) : '';
+      if (D.destinations.includes('esign')) {
+        const esignFields = (info.esign && info.esign.fields) || [];
+        const esignCurrent = mapOf(selected, 'esign');
+        sourceSettings += `<div class="prop-group"><label>E-signature form field</label><select data-extra-map="esign" data-widget="${esc(selected.id)}" style="${inputStyle}"><option value="">— Not mapped —</option>${esignFields.map((f) => `<option value="${esc(f.id)}" ${esignCurrent === f.id ? 'selected' : ''}>${esc(f.label || f.id)}</option>`).join('')}</select></div>`;
+      }
+      if (D.destinations.includes('google')) {
+        const g = (info.binding && info.binding.google) || D.google || {};
+        const col = (g.columns || []).find((c) => c.widget_id === selected.id);
+        sourceSettings += `<small class="ix-map-muted">Google apps: ${col ? `column “${esc(col.header)}”` : 'not sent to the sheet'}; edit columns in Layout data settings.</small>`;
+      }
+      const hasTable = !!(D.table_id && table);
+      const mapHtml = hasTable && D.destinations.includes('data')
+        ? `<div class="ix-map-row is-selected" data-map-row="${esc(selected.id)}">
+            <div class="prop-group"><label>Save to field</label>
+              <select class="ix-map-field" data-widget="${esc(selected.id)}" aria-label="Save ${esc(name)} to field" style="${inputStyle}"><option value="">— Not saved —</option>${fieldOptions(fields, current, usedHere)}</select>
+              ${current && !fields.some((f) => f.id === current) ? '<small class="ix-map-warning">The field this widget saved to is hidden or gone. Pick another one.</small>' : ''}
+              <button type="button" class="btn btn-secondary btn-sm ix-add-map-field" data-widget="${esc(selected.id)}">＋ Add a field</button>
+            </div>
+            ${type === 'directory-person' && p.include_email ? `<div class="prop-group"><label>Email field</label><select data-attr="email" data-widget="${esc(selected.id)}" style="${inputStyle}"><option value="">— Do not save email —</option>${fieldOptions(fields, (p.attribute_fields || {}).email || '', usedHere)}</select><button type="button" class="btn btn-secondary btn-sm ix-add-email-field" data-widget="${esc(selected.id)}">＋ Add an email field</button></div>` : ''}
+            <div class="prop-group"><label>Role</label>
+              <select class="ix-map-role" data-widget="${esc(selected.id)}" aria-label="Role for ${esc(name)}" style="${inputStyle}"><option value="" ${role === '' ? 'selected' : ''}>None</option>${ru.mode === 'update' ? `<option value="match" ${role === 'match' ? 'selected' : ''}>Match key</option>` : ''}${type === 'textbox' ? `<option value="fill" ${role === 'fill' ? 'selected' : ''}>Filled from directory</option>` : ''}</select>
+            </div>
+            ${ru.mode === 'update' && role === 'match' ? `<div class="prop-group"><label>Match column</label><select data-match-key-for="${esc(selected.id)}" style="${inputStyle}">${matchFields}</select></div>` : ''}
+          </div>`
+        : `<div class="ix-widget-data-need-table"><p class="props-empty">Choose a data table in Layout data settings to map this widget's field.</p><button type="button" class="btn btn-secondary btn-sm" data-layout-data>Layout data settings</button></div>`;
+      bodyHtml = `${mapHtml}${warningsHtml(selectedWidgetWarnings(layout, D, tables, fields, selected))}<div class="ix-widget-data-source">${sourceSettings}</div>${saveHtml}`;
+      root.innerHTML = `<div class="ix-dest ix-widget-data" id="ix-dest">${header}<div id="ix-dest-body">${bodyHtml}</div></div>`;
+    }
+
+    root.querySelectorAll('[data-layout-data]').forEach((btn) => { btn.onclick = () => self.ixOpenLayoutDataSettings(); });
+
+    const body = root.querySelector('#ix-dest-body') || root;
+    body.querySelectorAll('.ix-map-field').forEach((sel) => sel.onchange = () => {
+      const w = liveWidget(sel.dataset.widget);
+      if (!w) return;
+      const oldField = mappingFields().find((field) => field.id === mapOf(w, 'data'));
+      setMap(w, 'data', sel.value, D.destinations);
+      if (D.row_update && D.row_update.match_widget_id === w.id && (!D.row_update.match_key || (oldField && D.row_update.match_key === oldField.key))) {
+        const newField = mappingFields().find((field) => field.id === sel.value);
+        const prevMatch = D.row_update.match_key || '';
+        D.row_update.match_key = newField ? newField.key : '';
+        autoWireDropdowns(liveLayout(), D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+        markDirty();
+      }
+      self.saveCurrent({ silent: true });
+      if (self.ixRefreshDataLinkPills) self.ixRefreshDataLinkPills();
+      repaint();
+    });
+    body.querySelectorAll('.ix-map-role').forEach((sel) => sel.onchange = () => {
+      const w = liveWidget(sel.dataset.widget);
+      if (!w) return;
+      D.row_update = D.row_update || {};
+      let bindingChanged = false;
+      if (sel.value === 'match') {
+        const prevMatch = D.row_update.match_key || '';
+        setMatchWidget(D, w.id);
+        if (!D.row_update.match_key) {
+          const id = mapOf(w, 'data');
+          const field = mappingFields().find((item) => item.id === id);
+          D.row_update.match_key = field ? field.key : '';
+          autoWireDropdowns(liveLayout(), D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+        }
+        bindingChanged = true;
+      } else if (D.row_update.match_widget_id === w.id) {
+        setMatchWidget(D, '');
+        bindingChanged = true;
+      }
+      if (widgetTypeOf(w) === 'textbox') {
+        w.props = w.props || {};
+        w.props.fill_from = sel.value === 'fill' ? ((w.props.fill_from && w.props.fill_from !== 'none') ? w.props.fill_from : 'email') : 'none';
+        self.saveCurrent({ silent: true });
+      }
+      if (bindingChanged) markDirty();
+      if (self.ixRefreshDataLinkPills) self.ixRefreshDataLinkPills();
+      repaint();
+    });
+    body.querySelectorAll('[data-match-key-for]').forEach((sel) => sel.onchange = () => {
+      const prevMatch = (D.row_update && D.row_update.match_key) || '';
+      setMatchKey(D, sel.value);
+      autoWireDropdowns(liveLayout(), D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+      markDirty();
+      repaint();
+    });
+    body.querySelectorAll('[data-extra-map]').forEach((sel) => sel.onchange = () => { const w = liveWidget(sel.dataset.widget); if (!w) return; setMap(w, sel.dataset.extraMap, sel.value, D.destinations); self.saveCurrent({ silent: true }); });
+    body.querySelectorAll('[data-attr="email"]').forEach((sel) => sel.onchange = () => { const w = liveWidget(sel.dataset.widget); if (!w) return; w.props = w.props || {}; w.props.attribute_fields = Object.assign({}, w.props.attribute_fields || {}); if (sel.value) w.props.attribute_fields.email = sel.value; else delete w.props.attribute_fields.email; if (!Object.keys(w.props.attribute_fields).length) delete w.props.attribute_fields; self.saveCurrent({ silent: true }); });
+    body.querySelectorAll('.ix-add-map-field,.ix-add-email-field').forEach((button) => button.onclick = async () => {
+      const w = liveWidget(button.dataset.widget);
+      const email = button.classList.contains('ix-add-email-field');
+      const label = window.prompt('Field label', email ? 'Email' : ((w && w.props && w.props.label) || 'New field'));
+      if (label == null || !label.trim() || !D.table_id || !w) return;
+      try {
+        const fieldType = email ? { type: 'email', config: {} } : IX.fieldTypeFor(w);
+        const res = await api('POST', `/api/data/tables/${encodeURIComponent(D.table_id)}/fields`, { label: label.trim(), type: fieldType.type, config: fieldType.config });
+        const f = res.field || (res.fields || []).slice(-1)[0];
+        if (f && f.id) {
+          if (email) { w.props = w.props || {}; w.props.attribute_fields = Object.assign({}, w.props.attribute_fields || {}, { email: f.id }); }
+          else setMap(w, 'data', f.id, D.destinations);
+        }
+        await self.saveCurrent({ silent: true });
+        D._fields = null;
+        self.ixRenderDestMenu(true);
+      } catch (e) { window.alert(`Could not add the field: ${e.message}`); }
+    });
+    body.querySelectorAll('[data-dd-fix]').forEach((btn) => {
+      btn.onclick = () => {
+        applyDropdownFix(liveLayout(), { widgetId: btn.dataset.ddFix, tableId: btn.dataset.ddTable, valueKey: btn.dataset.ddValue });
+        markDirty();
+        repaint();
+      };
+    });
+    if (self._wireWidgetDataSettings) self._wireWidgetDataSettings(selected, body);
+    if (type === 'checkin-lookup' && self._wireCheckinLookup) self._wireCheckinLookup(selected, root);
+    if ((type === 'data-table-display' || type === 'data-table') && self._wireDataTableDisplay) self._wireDataTableDisplay(selected);
+
+    const actionSel = root.querySelector('#ix-widget-action');
+    if (actionSel) actionSel.onchange = () => {
+      const w = liveWidget(selected.id) || selected;
+      w.props = w.props || {};
+      w.props.action = actionSel.value;
+      self.selectedWidget = w;
+      self.saveCurrent({ silent: true });
+      if (self.ixRefreshDataLinkPills) self.ixRefreshDataLinkPills();
+      if (self.renderCanvas) self.renderCanvas();
+      repaint();
+    };
+    const targetSel = root.querySelector('#ix-widget-target');
+    if (targetSel) targetSel.onchange = () => {
+      const w = liveWidget(selected.id) || selected;
+      w.props = w.props || {};
+      w.props.targetPageId = targetSel.value;
+      self.saveCurrent({ silent: true });
+    };
+    const soundSel = root.querySelector('#ix-widget-sound');
+    if (soundSel) soundSel.onchange = () => {
+      const w = liveWidget(selected.id) || selected;
+      w.props = w.props || {};
+      w.props.targetSoundWidgetId = soundSel.value;
+      self.saveCurrent({ silent: true });
+    };
+    const keysSel = root.querySelector('#ix-widget-keys');
+    if (keysSel) keysSel.onchange = () => {
+      const w = liveWidget(selected.id) || selected;
+      w.props = w.props || {};
+      w.props.mode = keysSel.value;
+      self.saveCurrent({ silent: true });
+      if (self.ixRefreshDataLinkPills) self.ixRefreshDataLinkPills();
+      if (self.renderCanvas) self.renderCanvas();
+    };
+
+    const saveBtn = root.querySelector('#ix-save-widget-data');
+    if (saveBtn) saveBtn.onclick = async () => {
+      const msg = root.querySelector('#ix-save-msg');
+      try {
+        await self.saveCurrent({ silent: true });
+        const bindingDirty = !!D.dirty;
+        if (bindingDirty) {
+          IX.cache[layout.id] = await api('PUT', `/api/layouts/${encodeURIComponent(layout.id)}/data-binding`, bindingPayload(D));
+          D.dirty = false;
+          self._ixDraft = null;
+        }
+        if (self.el && self.el.publishStatus) self.el.publishStatus.textContent = 'Data settings saved · publish to apply';
+        self.ixRenderDestMenu();
+        if (self.ixAfterCanvasRender) self.ixAfterCanvasRender();
+      } catch (e) {
+        if (msg) { msg.style.color = '#fca5a5'; msg.textContent = `Could not save: ${e.message}`; }
+      }
+    };
+    if (self.ixFocusWidgetId) self.ixFocusWidgetId = null;
+  };
+
   function bindingPayload(D) {
     const dests = orderDests(D.destinations);
     return {
@@ -1691,8 +1983,8 @@
   }
 
   function syncDataTab(editor) {
-    if (editor && editor.paneMode === 'data' && editor.ixRenderDestMenu) editor.ixRenderDestMenu();
-    else if (editor && editor.selectedWidget && editor.ixRenderWidgetDataSummary && editor.paneMode !== 'data') {
+    if (editor && (editor.paneMode === 'data' || editor.paneMode === 'layout') && editor.ixRenderDestMenu) editor.ixRenderDestMenu();
+    else if (editor && editor.selectedWidget && editor.ixRenderWidgetDataSummary && editor.paneMode !== 'data' && editor.paneMode !== 'layout') {
       const body = document.getElementById('ix-field-body');
       if (body) editor.ixRenderWidgetDataSummary(editor.currentLayout, editor.selectedWidget);
     }
@@ -1824,6 +2116,10 @@
 
   function bindPillFooter(editor, pop, w, morePane) {
     const openMore = () => {
+      editor.selectedWidget = w;
+      editor.selectedWidgetId = w.id;
+      editor.selectedWidgetIds = [w.id];
+      if (editor._syncSelectionClasses) editor._syncSelectionClasses();
       editor.ixFocusWidgetId = w.id;
       editor.paneMode = morePane || 'data';
       try { localStorage.setItem('signage.editorPaneMode', editor.paneMode); } catch (_) {}
@@ -2126,6 +2422,10 @@
     const setup = pop.querySelector('[data-pill-setup]');
     const more = pop.querySelector('[data-pill-more]');
     const openData = () => {
+      this.selectedWidget = w;
+      this.selectedWidgetId = w.id;
+      this.selectedWidgetIds = [w.id];
+      if (this._syncSelectionClasses) this._syncSelectionClasses();
       this.ixFocusWidgetId = w.id;
       this.paneMode = 'data';
       try { localStorage.setItem('signage.editorPaneMode', 'data'); } catch (_) {}
