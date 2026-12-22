@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.13] — 2026-12-22 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.13.md`](docs/release-notes/2026-12-22-0.1.22-rc.13.md). Not the latest stable release; `v0.1.20` is.
+
+### Added
+
+- **Per-column data reporting (PR #29).** Data Tables columns can opt in to reporting. Kiosk, display, and optional admin writes are recorded in the internal `data_report_events` log without changing user records. A new Reports tab shows frequent and returning values, activity trends, numeric summaries, retention settings, CSV export, and a clear action that leaves table records in place. Migration `0023_data_reporting`.
+
 ## [v0.1.22-rc.12] — 2026-12-22 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.12.md`](docs/release-notes/2026-12-22-0.1.22-rc.12.md). Not the latest stable release; `v0.1.20` is.
