@@ -10,7 +10,7 @@ const root = path.join(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 const html = read('static/index.html');
 const dataSrc = read('static/js/editor-data.js');
-assert.match(html, /editor-data\.js\?v=20261222-data-pill-all/);
+assert.match(html, /editor-data\.js\?v=20261222-widget-data-scope/);
 assert.match(dataSrc, /Also set these columns on submit/);
 
 const pagePath = path.join(root, 'static/_data-set-values-ui-test.html');

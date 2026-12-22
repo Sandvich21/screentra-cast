@@ -80,6 +80,10 @@ const Editor = {
     'countdown',
   ]),
   paneMode: null,  // restored from localStorage in init()
+
+  _ixDataPaneOpen() {
+    return this.paneMode === 'data' || this.paneMode === 'layout';
+  },
   _savePromise: Promise.resolve(),
   _publishBusy: false,
   _fetchEpoch: 0,
@@ -2695,8 +2699,12 @@ const Editor = {
         this.selectedWidgetId = id;
         const w = this.currentLayout?.widgets?.find(x => x.id === id);
         this.selectedWidget = w || null;
-        if (this.paneMode === 'data') this.ixFocusWidgetId = id;
-        if (this.paneMode !== 'data') this.paneMode = 'widget';
+        if (this._ixDataPaneOpen()) {
+          this.ixFocusWidgetId = id;
+          this.paneMode = 'data';
+        } else {
+          this.paneMode = 'widget';
+        }
         this._syncSelectionClasses();
         const rect = E.canvas.getBoundingClientRect();
         this.dragState = null;
@@ -3093,7 +3101,7 @@ const Editor = {
       this._dirCtx = { loading: false, tables: (list && list.tables) || [], google: !!(google && google.configured), fields };
       const selected = this.selectedWidget;
       const selectedType = selected && (selected.type || selected.widget_type);
-      if (this.paneMode === 'data' || selectedType === 'directory-person' || selectedType === 'checkin-lookup' || selectedType === 'dropdown') this.renderProps();
+      if (this._ixDataPaneOpen() || selectedType === 'directory-person' || selectedType === 'checkin-lookup' || selectedType === 'dropdown') this.renderProps();
       if (this._ixDataPopover && this.ixPaintDataLinkPopover) this.ixPaintDataLinkPopover();
     });
   },
@@ -3282,6 +3290,10 @@ const Editor = {
         <div id="dd-typed-only" ${fromTable ? 'hidden' : ''}><div class="prop-group"><label>Options (one per line)</label><textarea data-prop-options rows="4" class="text-input" style="${style}">${this.esc(optionsVal)}</textarea><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">One option per line. The first option is blank so the user always picks intentionally.</small></div></div>
         <div id="dd-table-only" ${fromTable ? '' : 'hidden'}>${this._dropdownTableOptionsHtml(p, w)}</div>`;
     }
+    if (type === 'radio' || type === 'checkbox-list') {
+      const optionsVal = Array.isArray(p.options) ? p.options.join('\n') : (p.options || '');
+      return `<div class="prop-group"><label>Choices (one per line)</label><textarea data-prop-options rows="4" class="text-input" style="${style}">${this.esc(optionsVal)}</textarea></div>`;
+    }
     if (type === 'textbox') {
       return `<div class="prop-group"><label>Fill from directory</label><select data-prop="fill_from" class="select" style="${style}"><option value="none" ${(p.fill_from || 'none') === 'none' ? 'selected' : ''}>None</option><option value="email" ${p.fill_from === 'email' ? 'selected' : ''}>Email</option><option value="department" ${p.fill_from === 'department' ? 'selected' : ''}>Department</option></select><small class="tpl-field-help" style="display:block;color:#888;">When someone picks a directory name, this box is filled only if you choose an attribute here.</small></div>`;
     }
@@ -3318,7 +3330,7 @@ const Editor = {
           const finish = () => {
             EditorData.autoFillDropdown(widget, this._ixDraft);
             this.renderCanvas();
-            if (this.paneMode === 'data' && this.ixRenderDestMenu) this.ixRenderDestMenu();
+            if (this._ixDataPaneOpen() && this.ixRenderDestMenu) this.ixRenderDestMenu();
             else this.renderProps();
           };
           if (EditorData.ensureLayoutDraft) EditorData.ensureLayoutDraft(this).then(finish).catch(finish);
@@ -3328,7 +3340,7 @@ const Editor = {
         this.saveCurrent();
         this.renderCanvas();
         if (rerenderKeys[input.dataset.prop]) {
-          if (this.paneMode === 'data' && this.ixRenderDestMenu) this.ixRenderDestMenu();
+          if (this._ixDataPaneOpen() && this.ixRenderDestMenu) this.ixRenderDestMenu();
           else this.renderProps();
         }
       };
@@ -3340,7 +3352,7 @@ const Editor = {
         e.preventDefault();
         this._ixDropdownReveal = this._ixDropdownReveal || {};
         this._ixDropdownReveal[btn.dataset.ddReveal] = true;
-        if (this.paneMode === 'data' && this.ixRenderDestMenu) this.ixRenderDestMenu();
+        if (this._ixDataPaneOpen() && this.ixRenderDestMenu) this.ixRenderDestMenu();
         else this.renderProps();
       };
     });
@@ -3348,7 +3360,7 @@ const Editor = {
       btn.onclick = () => {
         if (!window.EditorData || !EditorData.applyDropdownFix) return;
         EditorData.applyDropdownFix(this.currentLayout, { widgetId: btn.dataset.ddFix, tableId: btn.dataset.ddTable, valueKey: btn.dataset.ddValue });
-        if (this.paneMode === 'data' && this.ixRenderDestMenu) this.ixRenderDestMenu();
+        if (this._ixDataPaneOpen() && this.ixRenderDestMenu) this.ixRenderDestMenu();
         else this.renderProps();
       };
     });
@@ -3378,7 +3390,7 @@ const Editor = {
           if (!this._dirCtx) return;
           this._dirCtx.loadingField = null;
           this._dirCtx.fields[id] = detail || { fields: [] };
-          if (this.paneMode === 'data' || (this.selectedWidget && this.selectedWidget.id === w.id)) this.renderProps();
+          if (this._ixDataPaneOpen() || (this.selectedWidget && this.selectedWidget.id === w.id)) this.renderProps();
         }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
       }
     }
@@ -3416,7 +3428,7 @@ const Editor = {
         if (!this._dirCtx) return;
         this._dirCtx.loadingField = null;
         this._dirCtx.fields[id] = detail || { fields: [] };
-        if (this.paneMode === 'data' || (this.selectedWidget && this.selectedWidget.id === w.id)) this.renderProps();
+        if (this._ixDataPaneOpen() || (this.selectedWidget && this.selectedWidget.id === w.id)) this.renderProps();
         if (this._ixDataPopover && this._ixDataPopover.widgetId === w.id && this.ixPaintDataLinkPopover) this.ixPaintDataLinkPopover();
       }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
     });
@@ -3488,7 +3500,7 @@ const Editor = {
         if (!this._dirCtx) return;
         this._dirCtx.loadingField = null;
         this._dirCtx.fields[id] = detail || { fields: [] };
-        if (this.paneMode === 'data' || (this.selectedWidget && this.selectedWidget.id === w.id)) this.renderProps();
+        if (this._ixDataPaneOpen() || (this.selectedWidget && this.selectedWidget.id === w.id)) this.renderProps();
       }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
     });
   },
@@ -3499,7 +3511,7 @@ const Editor = {
     // Clear the panel and write the mode selector as the first child.
     E.props.innerHTML = this._buildPaneSelectorHtml();
     this._wirePaneSelector();
-    const mode = this.paneMode === 'slideshow' ? 'page' : (this.paneMode || 'widget');
+    const mode = this.paneMode === 'slideshow' ? 'page' : (this._ixDataPaneOpen() ? 'data' : (this.paneMode || 'widget'));
     if (mode === 'data') {
       this._finishProps();
       return;
@@ -3792,7 +3804,7 @@ const Editor = {
 
   // Build the mode selector markup. Returns an HTML string.
   _buildPaneSelectorHtml() {
-    const mode = this.paneMode === 'slideshow' ? 'page' : (this.paneMode || 'widget');
+    const mode = this.paneMode === 'slideshow' ? 'page' : (this._ixDataPaneOpen() ? 'data' : (this.paneMode || 'widget'));
     const on = (id) => mode === id ? ' active' : '';
     return `
       <div class="inspector-tabs" style="display:flex;gap:4px;margin-bottom:10px;">
