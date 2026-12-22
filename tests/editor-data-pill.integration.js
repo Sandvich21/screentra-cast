@@ -14,11 +14,17 @@ const dataSrc = read('static/js/editor-data.js');
 const html = read('static/index.html');
 const css = read('static/css/editor.css');
 
-assert.match(html, /editor\.css\?v=20261222-set-values/);
-assert.match(html, /editor\.js\?v=20261222-data-link-pill/);
-assert.match(html, /editor-data\.js\?v=20261222-set-values/);
+assert.match(html, /editor\.css\?v=20261222-data-pill-all/);
+assert.match(html, /editor\.js\?v=20261222-data-pill-all/);
+assert.match(html, /editor-data\.js\?v=20261222-data-pill-all/);
+assert.match(html, /interactive-editor\.css\?v=20261222-data-pill-all/);
 assert.match(editorSrc, /ixDataLinkLabelHtml/);
 assert.match(editorSrc, /ixAfterCanvasRender/);
+assert.doesNotMatch(editorSrc, /modernShell \? ';overflow:hidden'/);
+assert.match(editorSrc, /ix-shell-clip/);
+assert.match(css, /\.interactive-widget\.ix-shell[\s\S]*overflow:\s*visible/);
+assert.match(read('static/css/interactive-editor.css'), /\.interactive-widget\.ix-shell \{ overflow:visible;/);
+assert.match(read('static/css/interactive-editor.css'), /\.interactive-widget-content\.ix-shell-clip \{ overflow:hidden; \}/);
 assert.match(dataSrc, /Connect table/);
 assert.match(dataSrc, /Saves to column/);
 assert.match(dataSrc, /Match row with this field/);
@@ -57,9 +63,19 @@ const IX = sandbox.window.EditorData;
 assert.strictEqual(IX.isDataLinkWidget({ type: 'dropdown' }), true);
 assert.strictEqual(IX.isDataLinkWidget({ type: 'textbox' }), true);
 assert.strictEqual(IX.isDataLinkWidget({ type: 'checkbox' }), true);
+assert.strictEqual(IX.isDataLinkWidget({ type: 'checkbox-list' }), true);
+assert.strictEqual(IX.isDataLinkWidget({ type: 'radio' }), true);
+assert.strictEqual(IX.isDataLinkWidget({ type: 'directory-person' }), true);
+assert.strictEqual(IX.isDataLinkWidget({ type: 'checkin-lookup' }), true);
+assert.strictEqual(IX.isDataLinkWidget({ type: 'button' }), true);
+assert.strictEqual(IX.isDataLinkWidget({ type: 'keyboard' }), true);
+assert.strictEqual(IX.isDataLinkWidget({ type: 'data-table-display', props: { editable: true } }), true);
+assert.strictEqual(IX.isDataLinkWidget({ type: 'data-table-display', props: {} }, { interactive: true }), true);
+assert.strictEqual(IX.isDataLinkWidget({ type: 'data-table-display', props: {} }, { interactive: false }), false);
 assert.strictEqual(IX.isDataLinkWidget({ type: 'clock' }), false);
 assert.strictEqual(IX.isDataLinkWidget({ type: 'image' }), false);
-assert.strictEqual(IX.isDataLinkWidget({ type: 'button' }), false);
+assert.strictEqual(IX.isDataLinkWidget({ type: 'text' }), false);
+assert.strictEqual(IX.isDataLinkWidget({ type: 'video' }), false);
 
 const fields = [
   { id: 'f-num', key: 'laptop_number', label: 'Laptop Number' },
@@ -96,19 +112,32 @@ const noTable = IX.pillModel(editor, drop);
 assert.strictEqual(noTable.state, 'no-table');
 assert.strictEqual(noTable.linkText, 'Connect table');
 
+editor._ixDraft.table_id = 'dir';
+editor._ixDataTables = [{ id: 'dir', name: 'LaptopNumber Directory' }];
+editor.getWidgetLabel = (t) => ({ dropdown: 'Drop-down', textbox: 'Text Box', button: 'Button', 'checkin-lookup': 'Check-in lookup', keyboard: 'Keyboard', radio: 'Radio Buttons', checkbox: 'Checkbox' }[t] || t);
+const submitBtn = { id: 'submit', type: 'button', props: { action: 'submit_page', label: 'Submit' } };
+const submitModel = IX.pillModel(editor, submitBtn);
+assert.strictEqual(submitModel.linkText, 'Submit → LaptopNumber Directory');
+assert.match(IX.pillInnerHtml(submitModel), /Button/);
+assert.match(IX.pillInnerHtml(submitModel), /Submit → LaptopNumber Directory/);
+const lookup = { id: 'lookup', type: 'checkin-lookup', props: { open_table_id: 'dir' } };
+assert.strictEqual(IX.pillModel(editor, lookup).linkText, 'LaptopNumber Directory');
+
 const pagePath = path.join(root, 'static/_data-pill-ui-test.html');
 const page = `<!doctype html><html><head>
 <link rel="stylesheet" href="/css/editor.css">
+<link rel="stylesheet" href="/css/interactive-widgets.css">
 <link rel="stylesheet" href="/css/interactive-editor.css">
 <style>
-  #interactive-canvas-viewport { position:relative; width:900px; height:520px; overflow:auto; }
-  #interactive-canvas { position:relative; width:860px; height:480px; background:#111; }
+  #interactive-canvas-viewport { position:relative; width:900px; height:620px; overflow:auto; }
+  #interactive-canvas { position:relative; width:860px; height:580px; background:#111; }
 </style>
 </head><body>
 <div id="interactive-canvas-viewport"><div id="interactive-canvas" class="canvas"></div></div>
 <div id="props"></div>
 <pre id="result">pending</pre>
 <script src="/js/inspector-schema.js"></script>
+<script src="/js/interactive-widgets.js"></script>
 <script src="/js/editor.js"></script>
 <script src="/js/editor-data.js"></script>
 <script>
@@ -126,6 +155,9 @@ window.fetch = async function (url, init) {
   }
   if (String(url) === '/api/data/tables' || String(url).startsWith('/api/data/tables?')) {
     return json({ tables: [{ id: 'dir', name: 'LaptopNumber Directory' }, { id: 'rooms', name: 'Rooms' }] });
+  }
+  if (String(url).includes('/api/google-directory')) {
+    return json({ configured: false });
   }
   if (String(url).includes('/api/data/tables/dir')) {
     return json({ table: { id: 'dir', name: 'LaptopNumber Directory' }, fields: [
@@ -162,15 +194,12 @@ Editor.el = {
 Editor.saveCurrent = function () { window.__layoutSaves = (window.__layoutSaves || 0) + 1; return Promise.resolve(); };
 Editor.renderProps = function () { window.__pane = this.paneMode; window.__focus = this.ixFocusWidgetId; };
 Editor._syncKeyboardPreviewForSelection = function () {};
-Editor.displayBox = function (w) { return w; };
+Editor.keyboardPreview = 'open';
+Editor.renderCanvas = function () { paint(); };
 
 function paint() {
   const canvas = Editor.el.canvas;
-  canvas.innerHTML = layout.widgets.map((w) => {
-    const sel = Editor.selectedWidgetId === w.id ? ' selected' : '';
-    const label = Editor.getWidgetLabel(w.type);
-    return '<div class="interactive-widget' + sel + '" data-id="' + w.id + '" data-type="layout" style="left:' + w.x + '%;top:' + w.y + '%;width:' + w.w + '%;height:' + w.h + '%;">' + Editor.ixDataLinkLabelHtml(w, label) + '</div>';
-  }).join('');
+  canvas.innerHTML = layout.widgets.map((w) => Editor.renderLayoutWidget(w)).join('');
   Editor.bindLayoutWidgetNodes();
   Editor.ixAfterCanvasRender();
 }
@@ -260,6 +289,96 @@ function pop() { return document.querySelector('.ix-data-popover'); }
   document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
   out.escapeClosed = !pop();
 
+  function pillHit(id) {
+    const el = pill(id);
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width < 4 || r.height < 4) return false;
+    const hit = document.elementFromPoint(r.left + Math.min(12, r.width / 2), r.top + r.height / 2);
+    return !!(hit && (hit === el || el.contains(hit)));
+  }
+  function widgetOverflowVisible(id) {
+    const node = document.querySelector('.interactive-widget[data-id="' + id + '"]');
+    if (!node) return false;
+    const cs = getComputedStyle(node);
+    return cs.overflow !== 'hidden' && cs.overflowY !== 'hidden' && cs.overflowX !== 'hidden';
+  }
+  const samples = [
+    { id: 'w-drop', type: 'dropdown', props: { label: 'Drop', options_from: 'typed' } },
+    { id: 'w-text', type: 'textbox', props: { label: 'Text' } },
+    { id: 'w-check', type: 'checkbox', props: { label: 'Agree' } },
+    { id: 'w-list', type: 'checkbox-list', props: { label: 'Items', options: ['A'] } },
+    { id: 'w-radio', type: 'radio', props: { label: 'Pick', options: ['One'] } },
+    { id: 'w-dir', type: 'directory-person', props: { label: 'Name' } },
+    { id: 'w-look', type: 'checkin-lookup', props: { open_table_id: 'dir', scan_widget_id: 'w-text' } },
+    { id: 'w-btn', type: 'button', props: { label: 'Submit', action: 'submit_page' } },
+    { id: 'w-keys', type: 'keyboard', props: { label: 'Keyboard', mode: 'full', visibility: 'always', dock: { show: 'always' } } },
+    { id: 'w-table', type: 'data-table-display', props: { editable: true, display_table_id: 'dir' } },
+    { id: 'w-styled', type: 'checkbox', props: { label: 'Styled', control_style: 'toggle' } },
+  ];
+  const displayOnly = [
+    { id: 'w-clock', type: 'clock', props: {} },
+    { id: 'w-image', type: 'image', props: { url: '' } },
+    { id: 'w-plain', type: 'text', props: { content: 'Hello' } },
+  ];
+  async function exercise(theme, styledClassic) {
+    const key = (theme ? 'modern' : 'classic') + (styledClassic ? '-styled' : '');
+    layout.interactive_theme = theme ? RipleyInteractive.defaultTheme('dark') : null;
+    const allVisible = [];
+    const allOpen = [];
+    for (const sample of samples) {
+      if (styledClassic && sample.id !== 'w-styled') continue;
+      if (!styledClassic && sample.id === 'w-styled' && !theme) {
+        // choice-styled checkbox still uses ix-shell on a classic layout
+      }
+      const widget = Object.assign({ x: 12, y: 22, w: 36, h: 14, z: 1, widget_type: sample.type }, sample);
+      layout.widgets = [widget];
+      Editor.currentLayout = layout;
+      Editor.selectedWidget = widget;
+      Editor.selectedWidgetId = widget.id;
+      Editor.selectedWidgetIds = [widget.id];
+      paint();
+      await wait(50);
+      const node = document.querySelector('.interactive-widget[data-id="' + widget.id + '"]');
+      const needsShell = !!(theme && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard'].includes(sample.type)) || sample.id === 'w-styled';
+      allVisible.push(!!pill(widget.id) && pillHit(widget.id) && widgetOverflowVisible(widget.id) && (!needsShell || (node && node.classList.contains('ix-shell'))));
+      pill(widget.id).click();
+      await wait(90);
+      const opened = !!pop();
+      let controls = opened;
+      if (opened && ['dropdown', 'textbox', 'checkbox', 'checkbox-list', 'radio', 'directory-person'].includes(sample.type)) {
+        controls = !!(pop().querySelector('#ix-pill-column') || pop().querySelector('#ix-pill-table'));
+      } else if (opened && sample.type === 'button') {
+        controls = !!pop().querySelector('#ix-pill-action') && /Submit/.test(pill(widget.id).textContent);
+      } else if (opened && sample.type === 'checkin-lookup') {
+        controls = !!(pop().querySelector('#checkin-scan') || pop().querySelector('[data-pill-more]'));
+      } else if (opened && sample.type === 'keyboard') {
+        controls = !!pop().querySelector('#ix-pill-keys');
+      } else if (opened && sample.type === 'data-table-display') {
+        controls = !!pop().querySelector('#ix-pill-display-table');
+      }
+      allOpen.push(opened && controls);
+      if (pop()) document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+    }
+    out[key + 'PillsVisible'] = allVisible.every(Boolean);
+    out[key + 'PopoversOpen'] = allOpen.every(Boolean);
+    if (!allVisible.every(Boolean) || !allOpen.every(Boolean)) {
+      out[key + 'VisibleDetail'] = allVisible;
+      out[key + 'OpenDetail'] = allOpen;
+    }
+  }
+  await exercise(false, false);
+  await exercise(true, false);
+  layout.interactive_theme = null;
+  await exercise(false, true);
+  layout.widgets = displayOnly.map((sample, i) => Object.assign({ x: 8, y: 16 + i * 16, w: 24, h: 10, z: 1, widget_type: sample.type }, sample));
+  Editor.selectedWidget = layout.widgets[0];
+  Editor.selectedWidgetId = layout.widgets[0].id;
+  Editor.selectedWidgetIds = [layout.widgets[0].id];
+  paint();
+  await wait(40);
+  out.displayWidgetsPlain = displayOnly.every((sample) => !pill(sample.id) && document.querySelector('.interactive-widget[data-id="' + sample.id + '"] .interactive-widget-label-text'));
+
   document.getElementById('result').textContent = JSON.stringify(out);
 })().catch((error) => {
   document.getElementById('result').textContent = JSON.stringify({ error: String(error && error.stack || error) });
@@ -287,7 +406,7 @@ function chromeResult(url) {
   return new Promise((resolve, reject) => {
     const chrome = spawn('google-chrome', ['--headless=new', '--disable-gpu', '--no-sandbox', '--remote-debugging-port=0', '--user-data-dir=/tmp/data-pill-ui-' + process.pid, url], { stdio: ['ignore', 'ignore', 'pipe'] });
     let stderr = '';
-    const timer = setTimeout(() => { chrome.kill('SIGKILL'); reject(new Error('timed out\n' + stderr.slice(-400))); }, 40000);
+    const timer = setTimeout(() => { chrome.kill('SIGKILL'); reject(new Error('timed out\n' + stderr.slice(-400))); }, 70000);
     chrome.stderr.on('data', async (chunk) => {
       stderr += chunk;
       const found = stderr.match(/DevTools listening on ws:\/\/127\.0\.0\.1:(\d+)/);
@@ -300,7 +419,7 @@ function chromeResult(url) {
         const ws = new WebSocket(pageInfo.webSocketDebuggerUrl);
         await new Promise((ok, bad) => { ws.addEventListener('open', ok); ws.addEventListener('error', bad); });
         const value = await new Promise((ok, bad) => {
-          const fail = setTimeout(() => bad(new Error('page did not finish')), 20000);
+          const fail = setTimeout(() => bad(new Error('page did not finish')), 45000);
           ws.addEventListener('message', (event) => {
             const message = JSON.parse(event.data);
             if (message.id !== 1) return;
@@ -337,6 +456,8 @@ function chromeResult(url) {
       'pillAfterTable', 'linked', 'mappedId', 'matchOnDrop', 'previousMatchCleared', 'matchBadge',
       'otherNoMatch', 'matchKeyFilled', 'pullOn', 'autoWiredTable', 'autoWiredValue', 'hideToggle',
       'filledPicker', 'hideFilled', 'unlinkedAgain', 'savedBinding', 'moreGoesToData',
+      'classicPillsVisible', 'classicPopoversOpen', 'modernPillsVisible', 'modernPopoversOpen',
+      'classic-styledPillsVisible', 'classic-styledPopoversOpen', 'displayWidgetsPlain',
     ].forEach((key) => assert.strictEqual(out[key], true, key + ' failed: ' + JSON.stringify(out)));
     console.log('editor-data-pill.integration.js: ok');
   } finally {

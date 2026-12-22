@@ -1546,22 +1546,90 @@
     render();
   };
 
-  /* ── Canvas data-link pill: compact mapping for the selected form widget ─ */
-  function isDataLinkWidget(w) {
-    return !!(w && FORM_TYPES[w.type || w.widget_type]);
+  /* ── Canvas data-link pill: compact mapping for selected interactive widgets ─ */
+  const PILL_TYPES = Object.assign({
+    button: 1,
+    'checkin-lookup': 1,
+    keyboard: 1,
+    'data-table-display': 1,
+  }, FORM_TYPES);
+
+  function widgetTypeOf(w) {
+    return (w && (w.type || w.widget_type)) || '';
+  }
+
+  function isDataLinkWidget(w, layout) {
+    if (!w) return false;
+    const type = widgetTypeOf(w);
+    if (FORM_TYPES[type] || type === 'button' || type === 'checkin-lookup' || type === 'keyboard') return true;
+    if (type === 'data-table-display') {
+      if (w.props && w.props.editable) return true;
+      const current = layout || (typeof Editor !== 'undefined' && Editor.currentLayout) || null;
+      return !!(current && current.interactive);
+    }
+    return false;
   }
   IX.isDataLinkWidget = isDataLinkWidget;
+  IX.PILL_TYPES = PILL_TYPES;
 
   function draftFields(D) {
     return (D && D._fields && D._fields.tableId === D.table_id && D._fields.fields) || [];
   }
 
+  function editorTableName(editor, tableId) {
+    if (!tableId) return '';
+    const lists = [
+      (editor && editor._ixDataTables) || [],
+      (editor && editor._dirCtx && editor._dirCtx.tables) || [],
+      (editor && editor._tableDisplayContext && editor._tableDisplayContext.tables) || [],
+    ];
+    for (let i = 0; i < lists.length; i++) {
+      const hit = lists[i].find((t) => t && t.id === tableId);
+      if (hit) return hit.name || tableId;
+    }
+    return '';
+  }
+
+  function pillTypeLabel(editor, w) {
+    const type = widgetTypeOf(w);
+    if (type === 'data-table-display' && w && w.props && w.props.editable) return 'Data-table';
+    return editor && editor.getWidgetLabel ? editor.getWidgetLabel(type) : type;
+  }
+
   function pillModel(editor, w) {
-    const type = (w && (w.type || w.widget_type)) || '';
-    const typeLabel = editor && editor.getWidgetLabel ? editor.getWidgetLabel(type) : type;
+    const type = widgetTypeOf(w);
+    const typeLabel = pillTypeLabel(editor, w);
     const layout = editor && editor.currentLayout;
     const D = editor && editor._ixDraft && layout && editor._ixDraft.layoutId === layout.id ? editor._ixDraft : null;
     const tableId = D && D.table_id;
+    if (type === 'button') {
+      const action = (w.props && w.props.action) || 'page_switch';
+      if (action === 'submit_page') {
+        const name = editorTableName(editor, tableId);
+        return { typeLabel, linkText: name ? ('Submit → ' + name) : 'Submit', state: tableId ? 'linked' : 'no-table', match: false, tableId: tableId || '', mapped: '', kind: 'button' };
+      }
+      if (action === 'play_sound') {
+        return { typeLabel, linkText: 'Play sound', state: 'linked', match: false, tableId: tableId || '', mapped: '', kind: 'button' };
+      }
+      const layouts = (editor && editor.layouts) || [];
+      const target = layouts.find((item) => item.id === ((w.props && w.props.targetPageId) || ''));
+      return { typeLabel, linkText: target ? target.name : 'Switch layout', state: 'linked', match: false, tableId: tableId || '', mapped: '', kind: 'button' };
+    }
+    if (type === 'checkin-lookup') {
+      const openId = (w.props && w.props.open_table_id) || '';
+      const name = editorTableName(editor, openId);
+      return { typeLabel, linkText: name || (openId ? openId : 'Unlinked'), state: openId ? 'linked' : 'unlinked', match: false, tableId: openId, mapped: '', kind: 'checkin' };
+    }
+    if (type === 'keyboard') {
+      const mode = (w.props && w.props.mode) || 'full';
+      const labels = { full: 'Letters', number: 'Number pad', full_keyboard: 'Letters and symbols' };
+      return { typeLabel, linkText: labels[mode] || mode, state: 'linked', match: false, tableId: '', mapped: '', kind: 'keyboard' };
+    }
+    if (type === 'data-table-display') {
+      const displayId = (w.props && w.props.display_table_id) || '';
+      const name = editorTableName(editor, displayId);
+      return { typeLabel, linkText: name || (displayId ? displayId : 'Unlinked'), state: displayId ? 'linked' : 'unlinked', match: false, tableId: displayId, mapped: '', kind: 'data-table' };
+    }
     const fields = draftFields(D);
     const mapped = w ? mapOf(w, 'data') : '';
     const field = fields.find((f) => (f.id || f.key) === mapped);
@@ -1578,7 +1646,7 @@
       linkText = fieldLabel(fields, mapped) || mapped;
       state = 'linked';
     }
-    return { typeLabel, linkText, state, match, tableId: tableId || '', mapped };
+    return { typeLabel, linkText, state, match, tableId: tableId || '', mapped, kind: 'form' };
   }
   IX.pillModel = pillModel;
 
@@ -1593,9 +1661,10 @@
   }
 
   Editor.ixDataLinkLabelHtml = function (w, label) {
-    if (!isDataLinkWidget(w)) return plainLabelHtml(this, label);
+    if (!isDataLinkWidget(w, this.currentLayout)) return plainLabelHtml(this, label);
     const model = pillModel(this, w);
-    return `<div class="interactive-widget-label ix-data-label"><button type="button" class="ix-data-pill is-${esc(model.state)}${model.match ? ' is-match' : ''}" data-data-pill="${this.esc(w.id)}" aria-haspopup="dialog" aria-expanded="false" title="Link this widget to a data column">${pillInnerHtml(model)}</button><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>`;
+    const title = model.kind === 'button' ? 'Button action and data' : model.kind === 'checkin' ? 'Check-in lookup settings' : model.kind === 'keyboard' ? 'Keyboard settings' : model.kind === 'data-table' ? 'Data-table settings' : 'Link this widget to a data column';
+    return `<div class="interactive-widget-label ix-data-label"><button type="button" class="ix-data-pill is-${esc(model.state)}${model.match ? ' is-match' : ''}" data-data-pill="${this.esc(w.id)}" aria-haspopup="dialog" aria-expanded="false" title="${esc(title)}">${pillInnerHtml(model)}</button><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>`;
   };
 
   async function ensureDataLinkMeta(editor) {
@@ -1682,7 +1751,7 @@
     this.ixBindDataLinkPills();
     this.ixRefreshDataLinkPills();
     const layout = this.currentLayout;
-    if (layout && formWidgetsOf(layout).length) {
+    if (layout && (layout.widgets || []).some((w) => isDataLinkWidget(w, layout))) {
       ensureDataLinkMeta(this).then(() => {
         if (this.currentLayout && this.currentLayout.id === layout.id) this.ixRefreshDataLinkPills();
         if (this._ixDataPopover) this.ixPaintDataLinkPopover();
@@ -1734,7 +1803,7 @@
   Editor.ixOpenDataLinkPopover = async function (widgetId) {
     const layout = this.currentLayout;
     const w = layout && (layout.widgets || []).find((item) => item.id === widgetId);
-    if (!w || !isDataLinkWidget(w)) return;
+    if (!w || !isDataLinkWidget(w, layout)) return;
     this.ixCloseDataLinkPopover();
     this._ixDataPopover = { widgetId, loading: true };
     const pop = document.createElement('div');
@@ -1747,10 +1816,172 @@
     this.ixRefreshDataLinkPills();
     try { await ensureDataLinkMeta(this); }
     catch (_) {}
+    if ((w.type || w.widget_type) === 'checkin-lookup' && this._ensureDirectoryContext) this._ensureDirectoryContext();
     if (!this._ixDataPopover || this._ixDataPopover.widgetId !== widgetId) return;
     this._ixDataPopover.loading = false;
     this.ixPaintDataLinkPopover();
   };
+
+  function bindPillFooter(editor, pop, w, morePane) {
+    const openMore = () => {
+      editor.ixFocusWidgetId = w.id;
+      editor.paneMode = morePane || 'data';
+      try { localStorage.setItem('signage.editorPaneMode', editor.paneMode); } catch (_) {}
+      editor.ixCloseDataLinkPopover();
+      if (editor.renderProps) editor.renderProps();
+    };
+    const setup = pop.querySelector('[data-pill-setup]');
+    const more = pop.querySelector('[data-pill-more]');
+    if (setup) setup.onclick = openMore;
+    if (more) more.onclick = openMore;
+    const saveBtn = pop.querySelector('[data-pill-save]');
+    if (saveBtn) saveBtn.onclick = async () => {
+      saveBtn.disabled = true;
+      try {
+        if (editor.saveCurrent) await editor.saveCurrent({ silent: true });
+        const draft = editor._ixDraft;
+        if (draft && draft.dirty && editor.currentLayout) {
+          IX.cache[editor.currentLayout.id] = await api('PUT', `/api/layouts/${encodeURIComponent(editor.currentLayout.id)}/data-binding`, bindingPayload(draft));
+          draft.dirty = false;
+        }
+        if (editor._ixDataPopover) editor._ixDataPopover.savedNote = 'Saved';
+        if (editor.el && editor.el.publishStatus) editor.el.publishStatus.textContent = 'Data settings saved · publish to apply';
+        editor.ixPaintDataLinkPopover();
+        syncDataTab(editor);
+      } catch (e) {
+        if (editor._ixDataPopover) editor._ixDataPopover.savedNote = '';
+        window.alert(`Could not save: ${e.message}`);
+        saveBtn.disabled = false;
+      }
+    };
+    editor.ixPositionDataLinkPopover();
+  }
+
+  function paintActionPopover(editor, pop, w, D, tables, tableId, type, typeLabel, state) {
+    const live = () => ((editor.currentLayout && editor.currentLayout.widgets) || []).find((item) => item.id === w.id) || w;
+    const tableOpts = `<option value="">Choose a table</option>` + (tables || []).filter((t) => !t.archived_at || t.id === tableId).map((t) => `<option value="${esc(t.id)}" ${t.id === tableId ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
+    const unsaved = D && D.dirty ? '<p class="ix-data-unsaved">Unsaved data settings — click Save to keep them.</p>' : '';
+    const saved = state.savedNote ? `<p class="ix-data-saved">${esc(state.savedNote)}</p>` : '';
+    const foot = `<div class="ix-data-popover-foot">
+        <button type="button" class="ix-data-more" data-pill-more>More data settings…</button>
+        <button type="button" class="btn btn-primary btn-sm" data-pill-save>Save</button>
+      </div>`;
+    if (type === 'button') {
+      const p = w.props || {};
+      const action = p.action || 'page_switch';
+      const otherLayouts = (editor.layouts || []).filter((item) => item.id !== editor.currentLayoutId);
+      const soundWidgets = ((editor.currentLayout && editor.currentLayout.widgets) || []).filter((item) => (item.type || item.widget_type) === 'sound');
+      pop.innerHTML = `
+        <h3>${esc(typeLabel)}</h3>
+        ${unsaved}${saved}
+        <div class="ix-data-field"><label for="ix-pill-action">Action</label>
+          <select id="ix-pill-action">
+            <option value="page_switch" ${action === 'page_switch' ? 'selected' : ''}>Switch to another layout</option>
+            <option value="submit_page" ${action === 'submit_page' ? 'selected' : ''}>Submit form values</option>
+            <option value="play_sound" ${action === 'play_sound' ? 'selected' : ''}>Play sound</option>
+          </select>
+        </div>
+        ${action === 'submit_page' ? `<div class="ix-data-field"><label for="ix-pill-table">Saves to table</label><select id="ix-pill-table">${tableOpts}</select></div>
+          ${!tableId ? '<p class="ix-data-field"><button type="button" class="ix-data-setup" data-pill-setup>Set up in Data tab…</button></p>' : ''}` : ''}
+        ${action === 'page_switch' ? `<div class="ix-data-field"><label for="ix-pill-target">Target layout</label><select id="ix-pill-target"><option value="">No layout switch</option>${otherLayouts.map((item) => `<option value="${esc(item.id)}" ${p.targetPageId === item.id ? 'selected' : ''}>${esc(item.name)}</option>`).join('')}</select></div>` : ''}
+        ${action === 'play_sound' ? `<div class="ix-data-field"><label for="ix-pill-sound">Sound widget</label><select id="ix-pill-sound"><option value="">Select sound widget</option>${soundWidgets.map((item) => `<option value="${esc(item.id)}" ${p.targetSoundWidgetId === item.id ? 'selected' : ''}>${esc((item.props && item.props.label) || item.id)}</option>`).join('')}</select></div>` : ''}
+        ${foot}`;
+      const actionSel = pop.querySelector('#ix-pill-action');
+      if (actionSel) actionSel.onchange = () => {
+        const widget = live();
+        widget.props = widget.props || {};
+        widget.props.action = actionSel.value;
+        if (editor.saveCurrent) editor.saveCurrent({ silent: true });
+        editor.ixRefreshDataLinkPills();
+        editor.ixPaintDataLinkPopover();
+        if (editor.renderCanvas) editor.renderCanvas();
+      };
+      const tableSel = pop.querySelector('#ix-pill-table');
+      if (tableSel) tableSel.onchange = async () => {
+        if (!D) return;
+        D.table_id = tableSel.value || null;
+        if (!D.destinations || !D.destinations.includes('data')) D.destinations = ['data'].concat(D.destinations || []);
+        D._fields = null;
+        markDraftDirty(editor);
+        await ensureDataLinkMeta(editor);
+        editor.ixRefreshDataLinkPills();
+        editor.ixPaintDataLinkPopover();
+        syncDataTab(editor);
+      };
+      const targetSel = pop.querySelector('#ix-pill-target');
+      if (targetSel) targetSel.onchange = () => {
+        const widget = live();
+        widget.props = widget.props || {};
+        widget.props.targetPageId = targetSel.value;
+        if (editor.saveCurrent) editor.saveCurrent({ silent: true });
+        editor.ixRefreshDataLinkPills();
+        editor.renderCanvas && editor.renderCanvas();
+      };
+      const soundSel = pop.querySelector('#ix-pill-sound');
+      if (soundSel) soundSel.onchange = () => {
+        const widget = live();
+        widget.props = widget.props || {};
+        widget.props.targetSoundWidgetId = soundSel.value;
+        if (editor.saveCurrent) editor.saveCurrent({ silent: true });
+        editor.ixRefreshDataLinkPills();
+      };
+      bindPillFooter(editor, pop, w, action === 'submit_page' ? 'data' : 'widget');
+      return;
+    }
+    if (type === 'checkin-lookup') {
+      const body = editor._checkinLookupHtml ? editor._checkinLookupHtml(w) : '<p class="ix-map-muted">Check-in lookup settings are in the Data tab.</p>';
+      pop.innerHTML = `<h3>${esc(typeLabel)}</h3>${unsaved}${saved}<div class="ix-data-checkin">${body}</div>${foot}`;
+      if (editor._wireCheckinLookup) editor._wireCheckinLookup(w, pop);
+      bindPillFooter(editor, pop, w, 'data');
+      return;
+    }
+    if (type === 'keyboard') {
+      const mode = (w.props && w.props.mode) || 'full';
+      pop.innerHTML = `
+        <h3>${esc(typeLabel)}</h3>
+        ${unsaved}${saved}
+        <div class="ix-data-field"><label for="ix-pill-keys">Keys</label>
+          <select id="ix-pill-keys">
+            <option value="full" ${mode === 'full' ? 'selected' : ''}>Letters</option>
+            <option value="number" ${mode === 'number' ? 'selected' : ''}>Number pad</option>
+            <option value="full_keyboard" ${mode === 'full_keyboard' ? 'selected' : ''}>Letters and symbols</option>
+          </select>
+        </div>
+        ${foot}`;
+      const keysSel = pop.querySelector('#ix-pill-keys');
+      if (keysSel) keysSel.onchange = () => {
+        const widget = live();
+        widget.props = widget.props || {};
+        widget.props.mode = keysSel.value;
+        if (editor.saveCurrent) editor.saveCurrent({ silent: true });
+        editor.ixRefreshDataLinkPills();
+        if (editor.renderCanvas) editor.renderCanvas();
+      };
+      bindPillFooter(editor, pop, w, 'widget');
+      return;
+    }
+    const displayId = (w.props && w.props.display_table_id) || '';
+    const displayOpts = `<option value="">Choose a table</option>` + (tables || []).filter((t) => !t.archived_at || t.id === displayId).map((t) => `<option value="${esc(t.id)}" ${t.id === displayId ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
+    pop.innerHTML = `
+      <h3>${esc(typeLabel)}</h3>
+      ${unsaved}${saved}
+      <div class="ix-data-field"><label for="ix-pill-display-table">Data table</label><select id="ix-pill-display-table">${displayOpts}</select></div>
+      ${foot}`;
+    const displaySel = pop.querySelector('#ix-pill-display-table');
+    if (displaySel) displaySel.onchange = () => {
+      const widget = live();
+      widget.props = widget.props || {};
+      widget.props.display_table_id = displaySel.value;
+      widget.props.display_columns = [];
+      widget.props.display_filter_key = '';
+      widget.props.display_filter_op = 'equals';
+      widget.props.display_filter_value = '';
+      if (editor.saveCurrent) editor.saveCurrent({ silent: true });
+      editor.ixRefreshDataLinkPills();
+      if (editor.renderCanvas) editor.renderCanvas();
+    };
+    bindPillFooter(editor, pop, w, 'data');
+  }
 
   Editor.ixPaintDataLinkPopover = function () {
     const state = this._ixDataPopover;
@@ -1783,6 +2014,10 @@
       pop.addEventListener('pointerdown', stop);
       pop.addEventListener('mousedown', stop);
       pop.addEventListener('click', stop);
+    }
+    if (type === 'button' || type === 'checkin-lookup' || type === 'keyboard' || type === 'data-table-display') {
+      paintActionPopover(this, pop, w, D, tables, tableId, type, typeLabel, state);
+      return;
     }
     pop.innerHTML = `
       <h3>${esc(typeLabel)}</h3>

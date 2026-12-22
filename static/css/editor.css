@@ -572,6 +572,16 @@
     background: transparent;
     box-shadow: none;
     gap: 4px;
+    overflow: visible;
+    z-index: 12;
+}
+.interactive-widget.ix-shell,
+.interactive-widget.selected.ix-shell {
+    overflow: visible;
+}
+.interactive-widget.ix-shell > .interactive-widget-content,
+.interactive-widget-content.ix-shell-clip {
+    overflow: hidden;
 }
 .ix-data-pill {
     display: inline-flex;
@@ -624,7 +634,9 @@
 .ix-data-popover {
     position: fixed;
     z-index: 14000;
-    width: min(280px, calc(100vw - 16px));
+    width: min(300px, calc(100vw - 16px));
+    max-height: min(72vh, 540px);
+    overflow: auto;
     padding: 10px;
     border: 1px solid var(--border, #30363d);
     border-radius: 10px;
@@ -634,6 +646,10 @@
     font-size: .8rem;
     line-height: 1.35;
 }
+.ix-data-popover .ix-data-checkin .prop-group { margin: 0 0 8px; }
+.ix-data-popover .ix-data-checkin label { display: block; }
+.ix-data-popover .ix-data-checkin select,
+.ix-data-popover .ix-data-checkin input[type="text"] { width: 100%; box-sizing: border-box; }
 .ix-data-popover h3 {
     margin: 0 0 8px;
     font-size: .82rem;
