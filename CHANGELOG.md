@@ -2,10 +2,14 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.15] — 2026-12-22 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.15.md`](docs/release-notes/2026-12-22-0.1.22-rc.15.md). Not the latest stable release; `v0.1.20` is.
+
 ### Added
 
-- **Field lookup.** Check-in lookup is now a normal display widget named Field lookup. It reads a source widget (text box, drop-down, or scanner input), matches that value to a table column, and shows another column from the same row. Saved `checkin-lookup` widgets keep working.
-- **Scanner input.** Interactive layouts can add a Scanner input that focuses on open, commits on Enter or Tab, shows the scanned value, and stays unfocused until the user taps it again.
+- **Field lookup (PR #31).** Check-in lookup is now a normal display widget named Field lookup. It reads a source widget (text box, drop-down, or scanner input), matches that value to a table column, and shows another column from the same row. Saved `checkin-lookup` widgets keep working.
+- **Scanner input (PR #31).** Interactive layouts can add a Scanner input that focuses on open, commits on Enter or Tab, shows the scanned value, and stays unfocused until the user taps it again.
 
 ## [v0.1.22-rc.14] — 2026-12-22 (pre-release)
 
