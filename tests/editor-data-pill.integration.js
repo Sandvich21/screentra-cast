@@ -15,8 +15,8 @@ const html = read('static/index.html');
 const css = read('static/css/editor.css');
 
 assert.match(html, /editor\.css\?v=20261222-widget-data-scope/);
-assert.match(html, /editor\.js\?v=20261222-widget-data-scope/);
-assert.match(html, /editor-data\.js\?v=20261222-widget-data-scope/);
+assert.match(html, /editor\.js\?v=20261222-excel-sheet/);
+assert.match(html, /editor-data\.js\?v=20261222-excel-sheet/);
 assert.match(html, /interactive-editor\.css\?v=20261222-data-pill-all/);
 assert.match(editorSrc, /ixDataLinkLabelHtml/);
 assert.match(editorSrc, /ixAfterCanvasRender/);
@@ -122,6 +122,8 @@ assert.match(IX.pillInnerHtml(submitModel), /Button/);
 assert.match(IX.pillInnerHtml(submitModel), /Submit → LaptopNumber Directory/);
 const lookup = { id: 'lookup', type: 'checkin-lookup', props: { open_table_id: 'dir' } };
 assert.strictEqual(IX.pillModel(editor, lookup).linkText, 'LaptopNumber Directory');
+const sheet = { id: 'sheet', type: 'data-table-display', props: { editable: true, display_table_id: 'dir', display_columns: ['asset', 'room', 'status'] } };
+assert.strictEqual(IX.pillModel(editor, sheet).linkText, 'LaptopNumber Directory · 3 cols');
 
 const pagePath = path.join(root, 'static/_data-pill-ui-test.html');
 const page = `<!doctype html><html><head>

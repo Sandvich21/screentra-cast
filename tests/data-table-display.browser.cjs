@@ -48,14 +48,22 @@ async function main() {
     const table = p.locator(selector).locator('table');
     try { await table.locator('tbody tr').first().waitFor(); }
     catch (e) { throw new Error(`${new URL(p.url()).pathname} did not render table: ${await p.locator(selector).allTextContents()}; page errors: ${errors.join('; ')}`, { cause: e }); }
-    assert.deepEqual(await table.locator('thead th').allTextContents(), editable ? ['Asset', 'Room', 'Save'] : ['Asset', 'Room']);
+    assert.deepEqual(await table.locator('thead th').allTextContents(), ['Asset', 'Room']);
     const actual = await table.locator('tbody tr').evaluateAll(rows => rows.flatMap(tr => Array.from(tr.cells).slice(0, 2).map(cell => {
       const control = cell.querySelector('input,textarea,select');
       return control ? (control.type === 'checkbox' ? String(control.checked) : control.value) : cell.textContent;
     })));
     assert.deepEqual(actual, expected);
-    if (editable) assert.equal(await table.locator('tbody button').count(), await table.locator('tbody tr').count());
+    assert.equal(await table.locator('tbody button').count(), 0);
+    assert.equal(await table.locator('input,textarea,select').count(), 0, 'cells stay text until an editable cell is tapped');
+    assert.equal(await table.evaluate((el) => getComputedStyle(el).borderCollapse), 'collapse');
+    assert.equal(await table.locator('thead th').first().evaluate((el) => getComputedStyle(el).position), 'sticky');
     assert.equal(await table.locator('img').count(), 0);
+    if (editable) {
+      assert.equal(await table.locator('td.sc-sheet-cell-editable').count(), await table.locator('tbody tr').count() * 2);
+    } else {
+      assert.equal(await table.locator('td.sc-sheet-cell-editable').count(), 0);
+    }
   }
   try {
     const field = (key, label, extra = {}) => ({ key, label, type: 'text', ...extra });
@@ -85,15 +93,20 @@ async function main() {
     const initial = await saved(p => Array.isArray(p?.display_columns));
     assert.equal(initial.widgets[0].props.editable, true);
     const wid = initial.widgets[0].id;
-    const select = value => editor.locator('#display-' + value);
+    const select = value => editor.locator('#display-' + value + ' >> visible=true');
     const openWidget = () => editor.locator(`[data-id="${wid}"]`).click();
     if (!(await select('table').isVisible())) await openWidget();
     await select('table').selectOption(table.id);
-    const columns = editor.locator('[data-display-column]');
+    const columns = editor.locator('[data-display-column] >> visible=true');
     await columns.first().waitFor();
     assert.deepEqual(await columns.evaluateAll(nodes => nodes.map(el => el.value)), ['asset', 'room', 'status']);
-    await editor.locator('[data-display-column][value="asset"]').check();
-    await editor.locator('[data-display-column][value="room"]').check();
+    await editor.locator('[data-display-column][value="asset"] >> visible=true').check();
+    await editor.locator('[data-display-column][value="room"] >> visible=true').check();
+    await editor.locator('[data-display-column-down="asset"] >> visible=true').click();
+    await saved(p => p?.display_columns.join(',') === 'room,asset');
+    await editor.locator('[data-display-column-up="asset"] >> visible=true').click();
+    await saved(p => p?.display_columns.join(',') === 'asset,room');
+    assert.equal(await editor.locator('#display-theme >> visible=true').inputValue(), 'light');
     await select('filter-key').selectOption('status');
     await saved(p => p?.display_columns.join(',') === 'asset,room' && p.display_filter_key === 'status');
     assert.equal(await select('filter-op').locator('option[value="none"]').textContent(), 'No filter');
@@ -113,7 +126,8 @@ async function main() {
     const layout = await saved(p => p?.display_filter_value === 'READY');
     await open(editor);
     await openWidget();
-    assert.deepEqual(await editor.locator('[data-display-column]:checked').evaluateAll(nodes => nodes.map(el => el.value)), ['asset', 'room']);
+    await editor.locator('[data-display-column]:checked >> visible=true').first().waitFor();
+    assert.deepEqual(await editor.locator('[data-display-column]:checked >> visible=true').evaluateAll(nodes => nodes.map(el => el.value)), ['asset', 'room']);
     assert.equal(await select('filter-key').inputValue(), 'status');
     assert.equal(await select('filter-value').inputValue(), 'READY');
     await json(await publish());
@@ -129,7 +143,8 @@ async function main() {
     await preview.route((url) => url.origin === baseURL && url.pathname.startsWith('/api/'), (route) =>
       route.continue({ headers: { ...route.request().headers(), authorization: `Bearer ${token}` } }));
     await preview.goto('/preview.html?layout=' + id);
-    await verifyTable(preview, ['Projector A', htmlLike]);
+    await verifyTable(preview, ['Projector A', htmlLike], false);
+    assert.equal(await preview.locator(selector).locator('input,textarea,select,button').count(), 0);
 
     const primary = await json(await api.post('/api/clients/virtual', { data: { name: 'Inventory display' } }));
     const unassigned = await json(await api.post('/api/clients/virtual', { data: { name: 'Unassigned fixture display' } }));
@@ -150,6 +165,7 @@ async function main() {
     assert.deepEqual(body.columns, ['Asset', 'Room']);
     assert.deepEqual(body.rows, [['Projector A', htmlLike]]);
     assert.deepEqual(body.edit_fields.map(field => field.key), ['asset', 'room']);
+    assert.deepEqual(body.editable_columns, ['asset', 'room']);
     assert.equal(body.raw_rows[0][1], htmlLike);
     assert.equal(body.record_ids[0], firstRow.id);
     assert.equal(typeof body.row_versions[0], 'string');
@@ -163,15 +179,24 @@ async function main() {
     await live.goto(primary.url + '&player_capability=' + encodeURIComponent(cap));
     await verifyTable(live, ['Projector A', htmlLike], true);
     const editableRow = live.locator(selector + ' tbody tr').first();
-    await editableRow.locator('[data-table-edit-key="room"]').fill('Lab 9');
-    await editableRow.getByRole('button', { name: 'Save' }).click();
-    await editableRow.getByRole('status').getByText('Saved').waitFor();
+    await editableRow.locator('td').nth(1).click();
+    const roomEditor = editableRow.locator('[data-table-edit-key="room"]');
+    await roomEditor.waitFor();
+    assert.equal(await roomEditor.getAttribute('data-interactive-value'), 'value');
+    await roomEditor.fill('Lab 9');
+    await roomEditor.press('Enter');
+    await live.locator(selector + ' tbody tr').first().locator('td').nth(1).filter({ hasText: 'Lab 9' }).waitFor();
+    await live.locator(selector + ' [data-table-edit-key="room"]').waitFor({ state: 'detached' });
     const afterPlayerSave = await json(await anon.get(playerPath(primary.id), auth(cap)));
     assert.deepEqual(afterPlayerSave.rows, [['Projector A', 'Lab 9']]);
     await verifyTable(live, ['Projector A', 'Lab 9'], true);
+    await editableRow.locator('td').nth(1).click();
+    await editableRow.locator('[data-table-edit-key="room"]').fill('Lab cancelled');
+    await editableRow.locator('[data-table-edit-key="room"]').press('Escape');
+    await verifyTable(live, ['Projector A', 'Lab 9'], true);
     await json(await api.patch(`${tableUrl}/records/${firstRow.id}`, { data: { values: { ...firstRow.values, room: 'Lab 1' } } }));
     await live.clock.fastForward(31000);
-    await live.waitForFunction(() => Array.from(document.querySelectorAll('[data-table-edit-key="room"]')).some(input => input.value === 'Lab 1'));
+    await live.locator(selector + ' tbody td').filter({ hasText: 'Lab 1' }).waitFor();
     await verifyTable(live, ['Projector A', 'Lab 1'], true);
 
     await select('filter-op').selectOption('contains');
@@ -206,7 +231,26 @@ async function main() {
     await offline.getByText('Table data requires a server connection', { exact: true }).waitFor();
     assert.equal(await offline.locator('#cached-render table').count(), 0);
     assert.deepEqual(errors, []);
-    console.log('PASS: palette, optional filter settings, literal matching, read-only projection, deleted/hidden/personal exclusion, authenticated preview, published live player with periodic refresh, display scope, and offline placeholder');
+    const locked = await json(await api.get(layoutUrl + '/edit'));
+    locked.widgets[0].props.display_editable_columns = ['room'];
+    locked.widgets[0].props.display_theme = 'dark';
+    await json(await api.put(layoutUrl, { data: locked }));
+    await json(await publish());
+    const lockedBody = await json(await anon.get(playerPath(primary.id), auth(cap)));
+    assert.deepEqual(lockedBody.editable_columns, ['room']);
+    const lockedEdit = await anon.post('/api/data/display/player/update?' + new URLSearchParams({ layout_id: id, widget: wid, client_id: primary.id, display_index: '0' }), {
+      ...auth(cap), data: { record_id: firstRow.id, expected_received_at: lockedBody.row_versions[0], values: { asset: 'Hacked' } },
+    });
+    assert.equal(lockedEdit.status(), 403);
+    await live.goto(primary.url + '&player_capability=' + encodeURIComponent(cap));
+    await live.locator(selector + ' table').waitFor();
+    assert.equal(await live.locator(selector + ' .sc-sheet-dark').count(), 1);
+    await live.locator(selector + ' tbody tr').first().locator('td').nth(0).click();
+    assert.equal(await live.locator(selector + ' [data-table-edit-key="asset"]').count(), 0);
+    await live.locator(selector + ' tbody tr').first().locator('td').nth(1).click();
+    await live.locator(selector + ' [data-table-edit-key="room"]').waitFor();
+
+    console.log('PASS: palette, optional filter settings, literal matching, read-only projection, deleted/hidden/personal exclusion, authenticated preview, published live player with tap-to-edit, locked columns, periodic refresh, display scope, and offline placeholder');
   } finally {
     await browser.close(); await api.dispose(); await anon.dispose();
   }

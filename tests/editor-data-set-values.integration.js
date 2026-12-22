@@ -10,7 +10,7 @@ const root = path.join(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(root, rel), 'utf8');
 const html = read('static/index.html');
 const dataSrc = read('static/js/editor-data.js');
-assert.match(html, /editor-data\.js\?v=20261222-widget-data-scope/);
+assert.match(html, /editor-data\.js\?v=20261222-excel-sheet/);
 assert.match(dataSrc, /Also set these columns on submit/);
 
 const pagePath = path.join(root, 'static/_data-set-values-ui-test.html');
@@ -199,9 +199,13 @@ function chromeResult(url) {
       if (!found || chrome.connected) return;
       chrome.connected = true;
       try {
-        await new Promise((r) => setTimeout(r, 400));
-        const list = await (await fetch('http://127.0.0.1:' + found[1] + '/json/list')).json();
-        const pageInfo = list.find((entry) => entry.type === 'page' && entry.url && entry.url.includes('set-values')) || list.find((entry) => entry.type === 'page' && entry.webSocketDebuggerUrl);
+        let pageInfo = null;
+        for (let i = 0; i < 40 && !pageInfo; i++) {
+          await new Promise((r) => setTimeout(r, 100));
+          const list = await (await fetch('http://127.0.0.1:' + found[1] + '/json/list')).json();
+          pageInfo = list.find((entry) => entry.type === 'page' && entry.url && entry.url.includes('set-values') && entry.webSocketDebuggerUrl) || null;
+        }
+        if (!pageInfo) throw new Error('set-values test page did not open');
         const ws = new WebSocket(pageInfo.webSocketDebuggerUrl);
         await new Promise((ok, bad) => { ws.addEventListener('open', ok); ws.addEventListener('error', bad); });
         const value = await new Promise((ok, bad) => {
@@ -213,7 +217,7 @@ function chromeResult(url) {
             const value = message.result && message.result.result && message.result.result.value;
             ok(typeof value === 'string' ? value : (message.result || message));
           });
-          ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { awaitPromise: true, returnByValue: true, expression: "new Promise((resolve) => { const read = () => { const text = document.getElementById('result').textContent; if (text && text !== 'pending') resolve(text); else requestAnimationFrame(read); }; read(); })" } }));
+          ws.send(JSON.stringify({ id: 1, method: 'Runtime.evaluate', params: { awaitPromise: true, returnByValue: true, expression: "new Promise((resolve) => { const read = () => { const node = document.getElementById('result'); const text = node && node.textContent; if (text && text !== 'pending') resolve(text); else requestAnimationFrame(read); }; read(); })" } }));
         });
         ws.close();
         clearTimeout(timer);

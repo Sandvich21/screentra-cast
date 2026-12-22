@@ -3079,6 +3079,9 @@ fn rebind_widget_props(props: &mut Value, table_id: &str, from_id: &str, to_id: 
             if let Some(v) = map.get_mut("display_columns") {
                 changed |= rebind_string_list(v, from_key, to_key);
             }
+            if let Some(v) = map.get_mut("display_editable_columns") {
+                changed |= rebind_string_list(v, from_key, to_key);
+            }
         }
     }
     changed

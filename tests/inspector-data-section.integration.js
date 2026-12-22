@@ -24,7 +24,7 @@ const dataKeys = [
   'options_from', 'options_table_id', 'options_value_key', 'options_label_key',
   'options_sort', 'options_dedupe', 'options_hide_filled', 'options_filled_key',
   'scan_widget_id', 'device_key', 'name_key', 'directory_table_id', 'device_name_key', 'show_keys',
-  'display_table_id', 'display_columns', 'display_filter_key', 'display_filter_op', 'display_filter_value',
+  'display_table_id', 'display_columns', 'display_editable_columns', 'display_filter_key', 'display_filter_op', 'display_filter_value',
   'data_field_id', 'dest_fields',
 ];
 dataKeys.forEach((key) => {

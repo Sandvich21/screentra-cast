@@ -1120,125 +1120,204 @@ function ripleyButtonOpacity(value) {
   var n = typeof value === 'number' || (typeof value === 'string' && value.trim()) ? Number(value) : NaN;
   return Number.isFinite(n) ? Math.round(Math.max(0, Math.min(100, n))) / 100 : 1;
 }
+function ripleySheetTheme(value) {
+  var theme = String(value || 'light').toLowerCase();
+  return theme === 'dark' || theme === 'auto' ? theme : 'light';
+}
+function ripleySheetClassName(theme, extra) {
+  return 'sc-sheet sc-sheet-' + ripleySheetTheme(theme) + (extra ? ' ' + extra : '');
+}
+function ripleyBindSheetKeyboard(node) {
+  var root = node && (node.closest('.ly') || node.closest('#stage') || node.closest('#player') || node.parentElement);
+  while (root && typeof root.__keyboardBindValueInputs !== 'function') root = root.parentElement;
+  if (root && typeof root.__keyboardBindValueInputs === 'function') root.__keyboardBindValueInputs();
+}
+function ripleySheetDisplayValue(value) {
+  if (value == null) return '';
+  if (Array.isArray(value)) return value.map(String).join(', ');
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  return String(value);
+}
+function ripleySheetControlValue(control) {
+  if (!control) return '';
+  if (control.type === 'checkbox') return control.checked;
+  if (control.multiple) return Array.from(control.selectedOptions).map(function(option) { return option.value; });
+  if (control.type === 'number' && control.value !== '') return Number(control.value);
+  return control.value;
+}
+function ripleySheetMakeEditor(field, rawValue, label) {
+  var type = String((field && field.type) || 'text').toLowerCase();
+  var control;
+  if (type === 'bool' || type === 'boolean') {
+    control = document.createElement('input');
+    control.type = 'checkbox';
+    control.checked = rawValue === true || rawValue === 'true' || rawValue === '1' || rawValue === 'Yes';
+  } else if ((type === 'select' || type === 'multiselect') && Array.isArray(field.config && field.config.options)) {
+    control = document.createElement('select');
+    control.multiple = type === 'multiselect';
+    field.config.options.forEach(function(option) {
+      var value = typeof option === 'string' ? option : String(option.value ?? option.label ?? '');
+      var optionLabel = typeof option === 'string' ? option : String(option.label ?? option.value ?? '');
+      var item = document.createElement('option');
+      item.value = value;
+      item.textContent = optionLabel;
+      control.appendChild(item);
+    });
+    if (type === 'multiselect') {
+      var selected = Array.isArray(rawValue) ? rawValue.map(String) : [];
+      Array.from(control.options).forEach(function(option) { option.selected = selected.includes(option.value); });
+    } else control.value = rawValue == null ? '' : String(rawValue);
+  } else if (type === 'long_text') {
+    control = document.createElement('textarea');
+    control.rows = 2;
+    control.value = rawValue == null ? '' : String(rawValue);
+    control.setAttribute('data-interactive-value', 'value');
+  } else {
+    control = document.createElement('input');
+    control.type = type === 'date' ? 'date' : (type === 'number' || type === 'integer' ? 'number' : 'text');
+    if (control.type === 'number') control.step = type === 'integer' ? '1' : 'any';
+    control.value = rawValue == null ? '' : String(rawValue);
+    control.setAttribute('data-interactive-value', 'value');
+  }
+  control.className = 'sc-sheet-editor';
+  control.setAttribute('data-table-edit-key', field.key);
+  control.setAttribute('aria-label', String(label || field.key));
+  return control;
+}
 function ripleyRenderDataTable(node, columns, rows, data, mode, clientId) {
   var editable = mode === 'player' && node.dataset.tableDisplayEditable === '1' && Array.isArray(data.record_ids) && Array.isArray(data.row_versions) && Array.isArray(data.edit_fields);
+  var allowed = Array.isArray(data.editable_columns) ? data.editable_columns : (editable ? data.edit_fields.map(function(field) { return field && field.key; }).filter(Boolean) : []);
+  var theme = ripleySheetTheme(node.dataset.tableDisplayTheme);
+  node.className = ripleySheetClassName(theme);
   var table = document.createElement('table');
-  table.style.cssText = 'width:100%;table-layout:fixed;border-collapse:collapse;text-align:left;font:inherit;color:inherit';
+  table.className = 'sc-sheet-table';
   var head = table.createTHead().insertRow();
   columns.forEach(function(label) {
     var cell = document.createElement('th');
     cell.scope = 'col';
-    cell.style.cssText = 'position:sticky;top:0;background:#21262d;padding:.4em .65em;overflow-wrap:anywhere';
     cell.textContent = label;
     head.appendChild(cell);
   });
-  if (editable) {
-    var actionHead = document.createElement('th');
-    actionHead.scope = 'col';
-    actionHead.textContent = 'Save';
-    actionHead.style.cssText = 'position:sticky;top:0;background:#21262d;padding:.4em .65em';
-    head.appendChild(actionHead);
-  }
   var body = table.createTBody();
+  var activeEdit = null;
+  function columnEditable(index) {
+    var field = editable ? data.edit_fields[index] : null;
+    return !!(editable && field && typeof field.key === 'string' && allowed.indexOf(field.key) !== -1);
+  }
+  function paintCell(cell, rowIndex, colIndex) {
+    var display = rows[rowIndex] && rows[rowIndex][colIndex] != null ? String(rows[rowIndex][colIndex]) : '';
+    cell.replaceChildren();
+    cell.textContent = display;
+    cell.classList.remove('sc-sheet-cell-active', 'sc-sheet-cell-saving', 'sc-sheet-cell-error');
+    cell.classList.toggle('sc-sheet-cell-editable', columnEditable(colIndex));
+    cell.classList.toggle('sc-sheet-cell-locked', editable && !columnEditable(colIndex));
+  }
+  function finishEdit(commit) {
+    if (!activeEdit) return Promise.resolve();
+    var state = activeEdit;
+    activeEdit = null;
+    node.__dataTableDirty = false;
+    var control = state.control;
+    var nextValue = ripleySheetControlValue(control);
+    var previousRaw = state.rawValue;
+    var unchanged = control.type === 'checkbox' ? nextValue === (previousRaw === true || previousRaw === 'true' || previousRaw === '1' || previousRaw === 'Yes')
+      : (control.multiple ? JSON.stringify(nextValue) === JSON.stringify(Array.isArray(previousRaw) ? previousRaw.map(String) : [])
+        : String(nextValue == null ? '' : nextValue) === String(previousRaw == null ? '' : previousRaw));
+    if (!commit || unchanged) {
+      paintCell(state.cell, state.rowIndex, state.colIndex);
+      return Promise.resolve();
+    }
+    state.cell.classList.add('sc-sheet-cell-saving');
+    state.cell.classList.remove('sc-sheet-cell-active');
+    var values = {};
+    values[state.field.key] = nextValue;
+    var query = new URLSearchParams({layout_id: node.dataset.tableDisplayLayout, widget: node.dataset.tableDisplayWidget, client_id: clientId, display_index: String(playerDisplayIndex)});
+    return playerFetch('/api/data/display/player/update?' + query, {
+      method: 'POST', cache: 'no-store', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({record_id: data.record_ids[state.rowIndex], expected_received_at: data.row_versions[state.rowIndex], values: values}),
+      signal: AbortSignal.timeout(10000),
+    }).then(function(response) {
+      if (!response.ok) throw new Error(response.status === 409 ? 'This row changed elsewhere. Reload before retrying.' : 'Save failed. Try again.');
+      return readPlayerJsonBounded(response);
+    }).then(function(saved) {
+      if (typeof saved.received_at === 'string') data.row_versions[state.rowIndex] = saved.received_at;
+      if (Array.isArray(data.raw_rows) && Array.isArray(data.raw_rows[state.rowIndex])) data.raw_rows[state.rowIndex][state.colIndex] = nextValue;
+      rows[state.rowIndex][state.colIndex] = ripleySheetDisplayValue(nextValue);
+      paintCell(state.cell, state.rowIndex, state.colIndex);
+      state.cell.classList.add('sc-sheet-cell-saved');
+      window.setTimeout(function() { state.cell.classList.remove('sc-sheet-cell-saved'); }, 900);
+    }).catch(function() {
+      paintCell(state.cell, state.rowIndex, state.colIndex);
+      state.cell.classList.add('sc-sheet-cell-error');
+      state.cell.title = 'Save failed. Tap to retry.';
+    });
+  }
+  function startEdit(cell, rowIndex, colIndex) {
+    if (!columnEditable(colIndex) || cell.classList.contains('sc-sheet-cell-saving')) return;
+    var begin = function() {
+      if (activeEdit && activeEdit.cell === cell) return;
+      var field = data.edit_fields[colIndex];
+      var rawValue = Array.isArray(data.raw_rows) && Array.isArray(data.raw_rows[rowIndex]) ? data.raw_rows[rowIndex][colIndex] : rows[rowIndex][colIndex];
+      var control = ripleySheetMakeEditor(field, rawValue, columns[colIndex]);
+      cell.replaceChildren(control);
+      cell.classList.add('sc-sheet-cell-active');
+      cell.classList.remove('sc-sheet-cell-error', 'sc-sheet-cell-saved');
+      cell.removeAttribute('title');
+      node.__dataTableDirty = true;
+      activeEdit = { cell: cell, control: control, field: field, rowIndex: rowIndex, colIndex: colIndex, rawValue: rawValue };
+      var cancelled = false;
+      control.addEventListener('keydown', function(event) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          cancelled = true;
+          finishEdit(false);
+        } else if (event.key === 'Enter' && control.tagName !== 'TEXTAREA') {
+          event.preventDefault();
+          control.blur();
+        }
+      });
+      control.addEventListener('blur', function() {
+        window.setTimeout(function() {
+          if (cancelled || !activeEdit || activeEdit.control !== control) return;
+          if (document.activeElement === control) return;
+          finishEdit(true);
+        }, 0);
+      });
+      if (control.tagName === 'SELECT' || control.type === 'checkbox') {
+        control.addEventListener('change', function() { finishEdit(true); });
+      }
+      try { control.focus(); if (control.select) control.select(); } catch (_) {}
+      ripleyBindSheetKeyboard(node);
+    };
+    if (activeEdit && activeEdit.cell !== cell) finishEdit(true).then(begin);
+    else begin();
+  }
   rows.forEach(function(row, rowIndex) {
     var tr = body.insertRow();
     columns.forEach(function(_, i) {
       var cell = tr.insertCell();
-      cell.style.cssText = 'padding:.4em .65em;border-top:1px solid #30363d;overflow-wrap:anywhere';
-      var field = editable ? data.edit_fields[i] : null;
-      if (!editable || !field || typeof field.key !== 'string') {
-        cell.textContent = row[i] == null ? '' : String(row[i]);
-        return;
-      }
-      var control;
-      var type = String(field.type || 'text').toLowerCase();
-      var rawValue = Array.isArray(data.raw_rows) && Array.isArray(data.raw_rows[rowIndex]) ? data.raw_rows[rowIndex][i] : row[i];
-      if (type === 'bool' || type === 'boolean') {
-        control = document.createElement('input');
-        control.type = 'checkbox';
-        control.checked = rawValue === true || rawValue === 'true' || rawValue === '1';
-      } else if ((type === 'select' || type === 'multiselect') && Array.isArray(field.config && field.config.options)) {
-        control = document.createElement('select');
-        control.multiple = type === 'multiselect';
-        field.config.options.forEach(function(option) {
-          var value = typeof option === 'string' ? option : String(option.value ?? option.label ?? '');
-          var label = typeof option === 'string' ? option : String(option.label ?? option.value ?? '');
-          var item = document.createElement('option');
-          item.value = value;
-          item.textContent = label;
-          control.appendChild(item);
+      paintCell(cell, rowIndex, i);
+      if (columnEditable(i)) {
+        cell.tabIndex = 0;
+        cell.setAttribute('role', 'gridcell');
+        cell.addEventListener('click', function() { startEdit(cell, rowIndex, i); });
+        cell.addEventListener('keydown', function(event) {
+          if (event.key === 'Enter' || event.key === ' ') {
+            event.preventDefault();
+            startEdit(cell, rowIndex, i);
+          }
         });
-        if (type === 'multiselect') {
-          var selected = Array.isArray(rawValue) ? rawValue.map(String) : [];
-          Array.from(control.options).forEach(function(option) { option.selected = selected.includes(option.value); });
-        } else control.value = rawValue == null ? '' : String(rawValue);
-      } else if (type === 'long_text') {
-        control = document.createElement('textarea');
-        control.value = rawValue == null ? '' : String(rawValue);
-      } else {
-        control = document.createElement('input');
-        control.type = type === 'date' ? 'date' : (type === 'number' || type === 'integer' ? 'number' : 'text');
-        if (control.type === 'number') control.step = type === 'integer' ? '1' : 'any';
-        control.value = rawValue == null ? '' : String(rawValue);
       }
-      control.setAttribute('data-table-edit-key', field.key);
-      control.setAttribute('aria-label', String(columns[i] || field.key));
-      control.style.cssText = 'box-sizing:border-box;width:100%;min-width:4em;padding:.3em;border:1px solid #586272;border-radius:4px;background:#0d1117;color:#f8fafc;font:inherit';
-      control.addEventListener('input', function() { tr.__dataTableDirty = true; node.__dataTableDirty = true; });
-      control.addEventListener('change', function() { tr.__dataTableDirty = true; node.__dataTableDirty = true; });
-      cell.appendChild(control);
     });
-    if (editable) {
-      var action = tr.insertCell();
-      action.style.cssText = 'padding:.4em .65em;border-top:1px solid #30363d;vertical-align:top';
-      var save = document.createElement('button');
-      save.type = 'button';
-      save.textContent = 'Save';
-      save.style.cssText = 'padding:.35em .65em;border:1px solid #586272;border-radius:4px;background:#21262d;color:#f8fafc;font:inherit;cursor:pointer';
-      var status = document.createElement('div');
-      status.setAttribute('role', 'status');
-      status.style.cssText = 'font-size:.75em;margin-top:.25em;color:#cbd5e1';
-      save.addEventListener('click', async function() {
-        if (save.disabled) return;
-        save.disabled = true;
-        status.textContent = 'Saving…';
-        try {
-          var values = {};
-          tr.querySelectorAll('[data-table-edit-key]').forEach(function(input) {
-            var value = input.type === 'checkbox' ? input.checked : (input.multiple ? Array.from(input.selectedOptions).map(function(option) { return option.value; }) : input.value);
-            if (input.type === 'number' && value !== '') value = Number(value);
-            values[input.dataset.tableEditKey] = value;
-          });
-          var query = new URLSearchParams({layout_id: node.dataset.tableDisplayLayout, widget: node.dataset.tableDisplayWidget, client_id: clientId, display_index: String(playerDisplayIndex)});
-          var response = await playerFetch('/api/data/display/player/update?' + query, {
-            method: 'POST', cache: 'no-store', headers: {'Content-Type': 'application/json'},
-            body: JSON.stringify({record_id: data.record_ids[rowIndex], expected_received_at: data.row_versions[rowIndex], values: values}),
-            signal: AbortSignal.timeout(10000),
-          });
-          if (!response.ok) throw new Error(response.status === 409 ? 'This row changed elsewhere. Reload before retrying.' : 'Save failed. Try again.');
-          var saved = await readPlayerJsonBounded(response);
-          if (typeof saved.received_at === 'string') data.row_versions[rowIndex] = saved.received_at;
-          tr.__dataTableDirty = false;
-          node.__dataTableDirty = Array.from(node.querySelectorAll('tbody tr')).some(function(rowNode) { return rowNode.__dataTableDirty; });
-          status.textContent = 'Saved';
-          if (!node.__dataTableDirty) window.setTimeout(function() { ripleyRefreshDataTables(node.parentElement || document, 'player', clientId); }, 250);
-        } catch (error) {
-          status.textContent = error.message || 'Save failed. Try again.';
-        } finally {
-          save.disabled = false;
-        }
-      });
-      action.appendChild(save);
-      action.appendChild(status);
-    }
   });
   if (rows.length === 0) {
     var empty = body.insertRow().insertCell();
-    empty.colSpan = columns.length + (editable ? 1 : 0);
-    empty.style.padding = '.4em .65em';
+    empty.colSpan = Math.max(1, columns.length);
+    empty.className = 'sc-sheet-empty';
     empty.textContent = 'No matching rows';
   }
   node.replaceChildren(table);
+  if (editable) ripleyBindSheetKeyboard(node);
 }
 
 function ripleyRefreshDataTables(root, mode, clientId) {
@@ -1340,7 +1419,7 @@ function buildWidgetHTML(w) {
       html += '<div data-checkin-lookup="1" data-checkin-widget="' + ripleyTplEsc(w.id || '') + '" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.35em;padding:.4em .6em;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div data-checkin-headline style="font-weight:800;font-size:clamp(28px,4.2vw,64px);line-height:1.15;">Scan a device</div><div data-checkin-detail style="font-weight:600;font-size:clamp(16px,2.2vw,32px);color:#cbd5e1;"></div></div>';
     }
   } else if (w.widget_type === 'data-table-display') {
-    html += '<div data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '"' + (p.editable === true ? ' data-table-display-editable="1"' : '') + ' style="width:100%;height:100%;overflow:auto;box-sizing:border-box;color:#f8fafc;background:#161b22;font-family:system-ui,sans-serif;font-size:' + ripleyResponsiveFontCss(20) + ';">Table data requires a server connection</div>';
+    html += '<div class="' + ripleySheetClassName(p.display_theme, 'sc-sheet-status') + '" data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '" data-table-display-theme="' + ripleySheetTheme(p.display_theme) + '"' + (p.editable === true ? ' data-table-display-editable="1"' : '') + '>Table data requires a server connection</div>';
   } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
     // Phase 5: a camera of the screentra.camera add-on.
     html += ripleyAddonSlots.slotHTML('screentra.camera', 'view', Object.assign(ripleyAddonSlots.props(p, 'camera'), { camera: p.addon_camera }));
@@ -1916,7 +1995,9 @@ function bindInteractiveKeyboardRuntime(root, layout) {
     return { start: n, end: n };
   }
   root.__hideOnScreenKeyboard = function() { hideDock(false); };
-  root.querySelectorAll('[data-interactive-value="value"]').forEach(function(input){
+  function bindValueInput(input) {
+    if (!input || input.__ripleyKeyboardBound) return;
+    input.__ripleyKeyboardBound = true;
     input.setAttribute('autocomplete','off');
     input.addEventListener('focus', function(){
       if (input.dataset.scanMode === '1') return;
@@ -1957,7 +2038,11 @@ function bindInteractiveKeyboardRuntime(root, layout) {
       setTimeout(selectScan, 0);
     });
     input.addEventListener('input', armIdle);
-  });
+  }
+  root.__keyboardBindValueInputs = function() {
+    root.querySelectorAll('[data-interactive-value="value"]').forEach(bindValueInput);
+  };
+  root.__keyboardBindValueInputs();
   if (root.__keyboardDocDown && document.removeEventListener) document.removeEventListener('pointerdown', root.__keyboardDocDown, true);
   root.__keyboardDocDown = function(e) {
     if (!root.__keyboardOpen) return;

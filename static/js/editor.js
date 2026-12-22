@@ -2628,8 +2628,13 @@ const Editor = {
     if (w.type === 'checkin-lookup') return `<div style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;padding:.35rem .5rem;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div style="font-weight:800;font-size:1.15rem;line-height:1.2;">Checked out to Alex Rivera</div><div style="font-weight:600;color:#cbd5e1;margin-top:.25rem;">since 2:15 PM · ThinkPad T14</div><div style="color:#94a3b8;font-size:.75rem;margin-top:.35rem;">Sample preview. The kiosk fills this in after a scan.</div></div>`;
     if (w.type === 'data-table-display') {
       const detail = this._tableDisplayContext?.details[p.display_table_id];
-      const columns = (Array.isArray(p.display_columns) ? p.display_columns : []).map((key) => detail?.fields?.find((f) => f.key === key)?.label || key);
-      return `<div style="padding:.55rem;color:#fff;background:#161b22;width:100%;height:100%;box-sizing:border-box;"><strong>Data-table display</strong><div>${columns.length ? columns.map((label) => this.esc(label)).join(' · ') : 'Choose columns in Properties'}</div><small>${p.display_filter_key && String(p.display_filter_value || '').trim() ? 'Open Browser Preview to see matching data.' : 'Open Browser Preview to see the latest rows.'}</small></div>`;
+      const keys = Array.isArray(p.display_columns) ? p.display_columns : [];
+      const columns = keys.map((key) => detail?.fields?.find((f) => f.key === key)?.label || key);
+      const headers = columns.length ? columns : ['Column A', 'Column B', 'Column C'];
+      const theme = p.display_theme === 'dark' || p.display_theme === 'auto' ? p.display_theme : 'light';
+      const sample = headers.map((_, i) => i === 0 ? 'Sample' : (i === 1 ? 'A12' : 'Ready'));
+      const row = (values) => `<tr>${values.map((value) => `<td>${this.esc(value)}</td>`).join('')}</tr>`;
+      return `<div class="sc-sheet sc-sheet-${theme} sc-sheet-preview"><table class="sc-sheet-table"><thead><tr>${headers.map((label) => `<th scope="col">${this.esc(label)}</th>`).join('')}</tr></thead><tbody>${row(sample)}${row(headers.map((_, i) => i === 0 ? 'Example' : (i === 1 ? 'B07' : 'Hold')))}</tbody></table></div>`;
     }
     if (w.type === 'keyboard') return this._keyboardPreviewHtml(w);
     return `<div style="font-size:12px;color:#888;">${this.esc(w.type)}</div>`;
@@ -3077,7 +3082,7 @@ const Editor = {
     if (type === 'textbox') return { ...base, w: 30, h: 9, props: { label: 'Text Input', placeholder: 'Type here...', value: '' } };
     if (type === 'directory-person') return { ...base, w: 36, h: 12, props: { label: 'Name', placeholder: 'Type a name', include_email: false, department: '', org_unit: '', min_chars: 2, sources: 'directory', open_table_id: '', open_name_key: '', close_open: true } };
     if (type === 'checkin-lookup') return { ...base, w: 52, h: 22, props: { scan_widget_id: '', open_table_id: '', device_key: '', name_key: '', directory_table_id: '', device_name_key: '', show_keys: [] } };
-    if (type === 'data-table-display') return { ...base, w: 50, h: 33, props: { display_table_id: '', display_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '' } };
+    if (type === 'data-table-display') return { ...base, w: 50, h: 33, props: { display_table_id: '', display_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '', display_theme: 'light' } };
     if (type === 'keyboard') return { ...base, w: 60, h: 30, props: { label: 'Keyboard', mode: 'full', visibility: 'on_focus' } };
     return base;
   },
@@ -3174,10 +3179,19 @@ const Editor = {
     if (detail === undefined) return table + '<p>Loading columns…</p>';
     if (!detail) return table + '<p>Columns unavailable. Check that the table still exists.</p>';
     const fields = (detail.fields || []).filter((f) => f.hidden_in_version == null && !f.pii && !['email', 'phone', 'directory_person'].includes(f.type));
-    const selected = new Set(Array.isArray(p.display_columns) ? p.display_columns : []);
+    const selectedKeys = Array.isArray(p.display_columns) ? p.display_columns.filter((key) => fields.some((f) => f.key === key)) : [];
+    const selected = new Set(selectedKeys);
+    const editableListed = Array.isArray(p.display_editable_columns) ? p.display_editable_columns : [];
+    const editableAll = !editableListed.length;
+    const fieldLabel = (key) => fields.find((f) => f.key === key)?.label || key;
+    const theme = p.display_theme === 'dark' || p.display_theme === 'auto' ? p.display_theme : 'light';
     const hasFilter = !!p.display_filter_key;
-    return `${table}${p.editable ? '<p class="tpl-field-help">On an interactive layout, each displayed row is editable and has its own Save button. Only these selected columns can be changed.</p>' : ''}<div class="prop-group"><label>Columns to show</label>${fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0"><input type="checkbox" data-display-column value="${this.esc(f.key)}" ${selected.has(f.key) ? 'checked' : (selected.size >= 12 ? 'disabled' : '')}>${this.esc(f.label)}</label>`).join('') || '<p>No eligible columns.</p>'}
-      <small class="tpl-field-help">Choose 1–12 columns. Hidden and personal columns are not available.</small></div>
+    const orderHtml = selectedKeys.length ? `<div class="prop-group"><label>Displayed column order</label>${selectedKeys.map((key, index) => `<div style="display:flex;gap:.35rem;align-items:center;margin:.2rem 0"><span style="flex:1">${this.esc(fieldLabel(key))}</span><button type="button" class="btn btn-secondary btn-sm" data-display-column-up="${this.esc(key)}" ${index === 0 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} up">▲</button><button type="button" class="btn btn-secondary btn-sm" data-display-column-down="${this.esc(key)}" ${index === selectedKeys.length - 1 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} down">▼</button>${p.editable ? `<label style="display:flex;gap:.3rem;align-items:center;white-space:nowrap"><input type="checkbox" data-display-editable value="${this.esc(key)}" ${editableAll || editableListed.includes(key) ? 'checked' : ''}> Editable on kiosk</label>` : ''}</div>`).join('')}</div>` : '';
+    return `${table}${p.editable ? '<p class="tpl-field-help">On an interactive layout, tap a cell to edit it. Locked columns stay read-only. Leave every Editable on kiosk box ticked to keep all displayed columns editable.</p>' : '<p class="tpl-field-help">This widget is a read-only spreadsheet. Viewers cannot edit cells.</p>'}
+      <div class="prop-group"><label for="display-theme">Grid style</label><select id="display-theme" class="select" style="width:100%">${opt('light', 'Light (Excel)', theme)}${opt('dark', 'Dark', theme)}${opt('auto', 'Match layout', theme)}</select></div>
+      <div class="prop-group"><label>Columns to show</label>${fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0"><input type="checkbox" data-display-column value="${this.esc(f.key)}" ${selected.has(f.key) ? 'checked' : (selected.size >= 12 ? 'disabled' : '')}>${this.esc(f.label)}</label>`).join('') || '<p>No eligible columns.</p>'}
+      <small class="tpl-field-help">Choose 1–12 columns. Newly ticked columns are added at the end. Hidden and personal columns are not available.</small></div>
+      ${orderHtml}
       <div class="prop-group"><label for="display-filter-key">Filter column (optional)</label><select id="display-filter-key" class="select" style="width:100%">${opt('', 'No filter', p.display_filter_key)}${fields.map((f) => opt(f.key, f.label, p.display_filter_key)).join('')}</select></div>
       <div class="prop-group"><label for="display-filter-op">Match</label><select id="display-filter-op" class="select" style="width:100%">${opt('none', 'No filter', hasFilter ? '' : 'none')}${opt('equals', 'Equals', hasFilter ? (p.display_filter_op || 'equals') : '')}${opt('contains', 'Contains', hasFilter ? p.display_filter_op : '')}</select></div>
       <div class="prop-group"><label for="display-filter-value">Filter value${hasFilter ? '' : ' (optional)'}</label><input id="display-filter-value" class="text-input" style="width:100%" maxlength="200" value="${this.esc(p.display_filter_value || '')}" ${hasFilter ? '' : 'disabled'}><small class="tpl-field-help">Choose a filter column and value to limit rows. Otherwise the latest 25 rows are shown. Matching ignores case.</small></div>`;
@@ -3208,17 +3222,19 @@ const Editor = {
       });
     }
     const bind = (selector, fn, rerender = false) => {
-      const el = root.querySelector(selector);
-      if (el) el.onchange = () => {
-        const widget = live();
-        if (!widget) return;
-        fn(widget.props || (widget.props = {}), el.value);
-        this.selectedWidget = widget;
-        this.saveCurrent();
-        if (rerender) refresh(); else this.renderCanvas();
-      };
+      root.querySelectorAll(selector).forEach((el) => {
+        el.onchange = () => {
+          const widget = live();
+          if (!widget) return;
+          fn(widget.props || (widget.props = {}), el.value);
+          this.selectedWidget = widget;
+          this.saveCurrent();
+          if (rerender) refresh(); else this.renderCanvas();
+        };
+      });
     };
-    bind('#display-table', (p, value) => Object.assign(p, { display_table_id: value, display_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '' }), true);
+    bind('#display-table', (p, value) => Object.assign(p, { display_table_id: value, display_columns: [], display_editable_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '' }), true);
+    bind('#display-theme', (p, value) => { p.display_theme = value === 'dark' || value === 'auto' ? value : 'light'; });
     bind('#display-filter-key', (p, value) => { p.display_filter_key = value; if (!value) p.display_filter_value = ''; }, true);
     bind('#display-filter-op', (p, value) => {
       if (value === 'none') {
@@ -3230,13 +3246,58 @@ const Editor = {
       }
     }, true);
     bind('#display-filter-value', (p, value) => { p.display_filter_value = value.trim(); });
+    const syncEditable = (p, scope) => {
+      const shown = Array.isArray(p.display_columns) ? p.display_columns : [];
+      const boxes = Array.from((scope || root).querySelectorAll('[data-display-editable]'));
+      if (!boxes.length) return;
+      const checked = boxes.filter((el) => el.checked).map((el) => el.value).filter((key) => shown.includes(key));
+      if (!checked.length || checked.length === shown.length) delete p.display_editable_columns;
+      else p.display_editable_columns = checked;
+    };
     root.querySelectorAll('[data-display-column]').forEach((input) => {
       input.onchange = () => {
         const widget = live();
         if (!widget) return;
         const p = widget.props || (widget.props = {});
-        p.display_columns = Array.from(root.querySelectorAll('[data-display-column]:checked'), (el) => el.value);
-        root.querySelectorAll('[data-display-column]:not(:checked)').forEach((el) => { el.disabled = p.display_columns.length >= 12; });
+        const current = Array.isArray(p.display_columns) ? p.display_columns.slice() : [];
+        if (input.checked) {
+          if (!current.includes(input.value) && current.length < 12) current.push(input.value);
+        } else {
+          p.display_columns = current.filter((key) => key !== input.value);
+          if (Array.isArray(p.display_editable_columns)) p.display_editable_columns = p.display_editable_columns.filter((key) => key !== input.value);
+          this.selectedWidget = widget;
+          this.saveCurrent(); refresh();
+          return;
+        }
+        p.display_columns = current;
+        if (Array.isArray(p.display_editable_columns) && p.display_editable_columns.length && !p.display_editable_columns.includes(input.value)) {
+          p.display_editable_columns = p.display_editable_columns.concat([input.value]);
+        }
+        this.selectedWidget = widget;
+        this.saveCurrent(); refresh();
+      };
+    });
+    const moveColumn = (key, delta) => {
+      const widget = live();
+      if (!widget) return;
+      const p = widget.props || (widget.props = {});
+      const cols = Array.isArray(p.display_columns) ? p.display_columns.slice() : [];
+      const index = cols.indexOf(key);
+      const next = index + delta;
+      if (index < 0 || next < 0 || next >= cols.length) return;
+      [cols[index], cols[next]] = [cols[next], cols[index]];
+      p.display_columns = cols;
+      this.selectedWidget = widget;
+      this.saveCurrent(); refresh();
+    };
+    root.querySelectorAll('[data-display-column-up]').forEach((btn) => { btn.onclick = () => moveColumn(btn.getAttribute('data-display-column-up'), -1); });
+    root.querySelectorAll('[data-display-column-down]').forEach((btn) => { btn.onclick = () => moveColumn(btn.getAttribute('data-display-column-down'), 1); });
+    root.querySelectorAll('[data-display-editable]').forEach((input) => {
+      input.onchange = () => {
+        const widget = live();
+        if (!widget) return;
+        const p = widget.props || (widget.props = {});
+        syncEditable(p, input.closest('#ix-dest-body') || input.closest('#interactive-props-content') || root);
         this.selectedWidget = widget;
         this.saveCurrent(); this.renderCanvas();
       };

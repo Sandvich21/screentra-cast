@@ -164,3 +164,151 @@
 @media (prefers-reduced-motion: reduce) {
   .ix-button, .ix-key, .ix-suggest { transition: none; }
 }
+
+/* Excel-style Data-table / Data-table display spreadsheet grid */
+.sc-sheet {
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  box-sizing: border-box;
+  font-family: Calibri, "Segoe UI", Candara, system-ui, sans-serif;
+  font-size: clamp(11px, 1.55cqw, 18px);
+  line-height: 1.25;
+  -webkit-overflow-scrolling: touch;
+}
+.sc-sheet-light {
+  color: #1f1f1f;
+  background: #ffffff;
+}
+.sc-sheet-dark {
+  color: #e6edf3;
+  background: #0d1117;
+}
+.sc-sheet-auto {
+  color: inherit;
+  background: color-mix(in srgb, currentColor 6%, transparent);
+}
+.sc-sheet-status {
+  padding: 0.55em 0.7em;
+  font: inherit;
+}
+.sc-sheet-table {
+  width: max-content;
+  min-width: 100%;
+  border-collapse: collapse;
+  table-layout: auto;
+  text-align: left;
+  font: inherit;
+  color: inherit;
+  background: inherit;
+}
+.sc-sheet-table th,
+.sc-sheet-table td {
+  border: 1px solid #b1b1b1;
+  padding: 0.28em 0.5em;
+  overflow-wrap: anywhere;
+  vertical-align: middle;
+  min-width: 4.5em;
+  max-width: 18em;
+  box-sizing: border-box;
+}
+.sc-sheet-table th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  font-weight: 700;
+  white-space: nowrap;
+  background: #e7e6e6;
+  color: #1f1f1f;
+  box-shadow: inset 0 -1px 0 #b1b1b1;
+}
+.sc-sheet-light .sc-sheet-table tbody tr:nth-child(even) td {
+  background: #f3f3f3;
+}
+.sc-sheet-light .sc-sheet-table tbody tr:nth-child(odd) td {
+  background: #ffffff;
+}
+.sc-sheet-dark .sc-sheet-table th,
+.sc-sheet-dark .sc-sheet-table td {
+  border-color: #30363d;
+}
+.sc-sheet-dark .sc-sheet-table th {
+  background: #21262d;
+  color: #f0f6fc;
+  box-shadow: inset 0 -1px 0 #30363d;
+}
+.sc-sheet-dark .sc-sheet-table tbody tr:nth-child(even) td {
+  background: #161b22;
+}
+.sc-sheet-dark .sc-sheet-table tbody tr:nth-child(odd) td {
+  background: #0d1117;
+}
+.sc-sheet-auto .sc-sheet-table th,
+.sc-sheet-auto .sc-sheet-table td {
+  border-color: color-mix(in srgb, currentColor 38%, transparent);
+}
+.sc-sheet-auto .sc-sheet-table th {
+  background: color-mix(in srgb, currentColor 14%, transparent);
+  color: inherit;
+  box-shadow: inset 0 -1px 0 color-mix(in srgb, currentColor 38%, transparent);
+}
+.sc-sheet-auto .sc-sheet-table tbody tr:nth-child(even) td {
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+.sc-sheet-cell-locked {
+  cursor: default;
+}
+.sc-sheet-cell-editable {
+  cursor: cell;
+}
+.sc-sheet-cell-active {
+  outline: 2px solid #217346;
+  outline-offset: -2px;
+  position: relative;
+  z-index: 1;
+}
+.sc-sheet-dark .sc-sheet-cell-active {
+  outline-color: #3fb950;
+}
+.sc-sheet-editor {
+  display: block;
+  width: 100%;
+  min-width: 3.5em;
+  margin: 0;
+  padding: 0.12em 0.2em;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  box-sizing: border-box;
+}
+.sc-sheet-editor:focus {
+  outline: none;
+}
+.sc-sheet-editor[type="checkbox"] {
+  width: 1.05em;
+  height: 1.05em;
+  min-width: 0;
+  display: inline-block;
+}
+.sc-sheet-cell-saving {
+  opacity: 0.72;
+}
+.sc-sheet-cell-saved {
+  box-shadow: inset 0 0 0 2px #217346;
+}
+.sc-sheet-cell-error {
+  box-shadow: inset 0 0 0 2px #c50f1f;
+}
+.sc-sheet-empty {
+  text-align: center;
+  color: inherit;
+  opacity: 0.75;
+}
+.sc-sheet-preview {
+  pointer-events: none;
+}
+.sc-sheet-preview .sc-sheet-table td {
+  height: 1.45em;
+}
