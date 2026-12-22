@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.10] — 2026-12-22 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.10.md`](docs/release-notes/2026-12-22-0.1.22-rc.10.md). Not the latest stable release; `v0.1.20` is.
+
+### Added
+
+- **Also set these columns on submit (PR #26).** Row-update rules gain a backward-compatible `set_values` map, so a layout can write fixed column values on submit (for example `Checked Out = Yes` on laptop sign-out and `Checked Out = No` on return) without a dummy form widget. The Data tab shows **Also set these columns on submit** with type-aware inputs, live summary text, and conflict warnings.
+
+### Fixed
+
+- **Bool `false` counts as available (PR #26).** A JSON `false` value is treated as not occupied and not filled, so a returned laptop can be checked out again and still appears in hide-filled dropdowns. `true` remains occupied/filled.
+
 ## [v0.1.22-rc.9] — 2026-12-22 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.9.md`](docs/release-notes/2026-12-22-0.1.22-rc.9.md). Not the latest stable release; `v0.1.20` is.
