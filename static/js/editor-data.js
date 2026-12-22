@@ -556,7 +556,7 @@
         </details>
       </div>`;
     const body = root.querySelector('#ix-dest-body');
-    const markDirty = () => { D.dirty = true; const st = root.querySelector('#ix-dest-state'); if (st) st.textContent = '· unsaved changes'; };
+    const markDirty = () => { D.dirty = true; const st = root.querySelector('#ix-dest-state'); if (st) st.textContent = '· unsaved changes'; if (self.ixRefreshDataLinkPills) self.ixRefreshDataLinkPills(); };
     root.querySelector('#ix-dest-details').addEventListener('toggle', (e) => { self._ixOpenState[widgetMode ? 'widget' : 'canvas'] = e.target.open; });
     const repaint = () => self.ixPaintDestMenu(root, self.currentLayout || layout, info, tables, forms, D);
 
@@ -756,6 +756,7 @@
           markDirty();
         }
         self.saveCurrent({ silent: true });
+        if (self.ixRefreshDataLinkPills) self.ixRefreshDataLinkPills();
         repaint();
       });
       body.querySelectorAll('.ix-map-role').forEach((sel) => sel.onchange = () => {
@@ -783,6 +784,7 @@
           self.saveCurrent({ silent: true });
         }
         if (bindingChanged) markDirty();
+        if (self.ixRefreshDataLinkPills) self.ixRefreshDataLinkPills();
         repaint();
       });
       body.querySelectorAll('[data-match-key-for]').forEach((sel) => sel.onchange = () => {
@@ -1028,6 +1030,7 @@
           if (self.el.publishStatus) self.el.publishStatus.textContent = 'Data settings saved · publish to apply';
           self._ixDraft = null;
           self.ixRenderDestMenu();
+          if (self.ixAfterCanvasRender) self.ixAfterCanvasRender();
         } catch (e) { msg.style.color = '#fca5a5'; msg.textContent = `Could not save: ${e.message}`; }
       };
     };
@@ -1364,6 +1367,382 @@
       });
     };
     render();
+  };
+
+  /* ── Canvas data-link pill: compact mapping for the selected form widget ─ */
+  function isDataLinkWidget(w) {
+    return !!(w && FORM_TYPES[w.type || w.widget_type]);
+  }
+  IX.isDataLinkWidget = isDataLinkWidget;
+
+  function draftFields(D) {
+    return (D && D._fields && D._fields.tableId === D.table_id && D._fields.fields) || [];
+  }
+
+  function pillModel(editor, w) {
+    const type = (w && (w.type || w.widget_type)) || '';
+    const typeLabel = editor && editor.getWidgetLabel ? editor.getWidgetLabel(type) : type;
+    const layout = editor && editor.currentLayout;
+    const D = editor && editor._ixDraft && layout && editor._ixDraft.layoutId === layout.id ? editor._ixDraft : null;
+    const tableId = D && D.table_id;
+    const fields = draftFields(D);
+    const mapped = w ? mapOf(w, 'data') : '';
+    const field = fields.find((f) => (f.id || f.key) === mapped);
+    const match = !!(D && D.row_update && D.row_update.mode === 'update' && w && D.row_update.match_widget_id === w.id);
+    let linkText = 'Unlinked';
+    let state = 'unlinked';
+    if (!tableId) {
+      linkText = 'Connect table';
+      state = 'no-table';
+    } else if (field) {
+      linkText = field.label || field.key || mapped;
+      state = 'linked';
+    } else if (mapped) {
+      linkText = fieldLabel(fields, mapped) || mapped;
+      state = 'linked';
+    }
+    return { typeLabel, linkText, state, match, tableId: tableId || '', mapped };
+  }
+  IX.pillModel = pillModel;
+
+  function pillInnerHtml(model) {
+    const match = model.match ? '<span class="ix-data-pill-match">Match</span>' : '';
+    return `<span class="ix-data-pill-type">${esc(model.typeLabel)}</span><span class="ix-data-pill-sep">·</span><span class="ix-data-pill-link">${esc(model.linkText)}</span>${match}<span class="ix-data-pill-caret" aria-hidden="true">▾</span>`;
+  }
+  IX.pillInnerHtml = pillInnerHtml;
+
+  function plainLabelHtml(editor, label) {
+    return `<div class="interactive-widget-label"><span class="interactive-widget-label-text">${editor.esc(label)}</span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>`;
+  }
+
+  Editor.ixDataLinkLabelHtml = function (w, label) {
+    if (!isDataLinkWidget(w)) return plainLabelHtml(this, label);
+    const model = pillModel(this, w);
+    return `<div class="interactive-widget-label ix-data-label"><button type="button" class="ix-data-pill is-${esc(model.state)}${model.match ? ' is-match' : ''}" data-data-pill="${this.esc(w.id)}" aria-haspopup="dialog" aria-expanded="false" title="Link this widget to a data column">${pillInnerHtml(model)}</button><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>`;
+  };
+
+  async function ensureDataLinkMeta(editor) {
+    const layout = editor && editor.currentLayout;
+    if (!layout) return null;
+    const D = await ensureLayoutDraft(editor);
+    try { editor._ixDataTables = await IX.tableList(); }
+    catch (_) { editor._ixDataTables = editor._ixDataTables || []; }
+    if (D && D.table_id && !(D._fields && D._fields.tableId === D.table_id)) {
+      try {
+        const detail = await api('GET', `/api/data/tables/${encodeURIComponent(D.table_id)}`);
+        D._fields = { tableId: D.table_id, table: detail.table || null, fields: (detail.fields || []).filter((f) => f && f.hidden_in_version == null) };
+      } catch (_) {
+        D._fields = { tableId: D.table_id, fields: [] };
+      }
+    }
+    return D;
+  }
+  IX.ensureDataLinkMeta = ensureDataLinkMeta;
+
+  function markDraftDirty(editor) {
+    const D = editor && editor._ixDraft;
+    if (D) D.dirty = true;
+  }
+
+  function syncDataTab(editor) {
+    if (editor && editor.paneMode === 'data' && editor.ixRenderDestMenu) editor.ixRenderDestMenu();
+    else if (editor && editor.selectedWidget && editor.ixRenderWidgetDataSummary && editor.paneMode !== 'data') {
+      const body = document.getElementById('ix-field-body');
+      if (body) editor.ixRenderWidgetDataSummary(editor.currentLayout, editor.selectedWidget);
+    }
+  }
+
+  Editor.ixRefreshDataLinkPills = function () {
+    const canvas = this.el && this.el.canvas;
+    if (!canvas) return;
+    canvas.querySelectorAll('[data-data-pill]').forEach((btn) => {
+      const w = (this.currentLayout && this.currentLayout.widgets || []).find((item) => item.id === btn.dataset.dataPill);
+      if (!w) return;
+      const model = pillModel(this, w);
+      btn.className = `ix-data-pill is-${model.state}${model.match ? ' is-match' : ''}`;
+      btn.innerHTML = pillInnerHtml(model);
+      btn.setAttribute('aria-expanded', this._ixDataPopover && this._ixDataPopover.widgetId === w.id ? 'true' : 'false');
+    });
+  };
+
+  Editor.ixCloseDataLinkPopover = function () {
+    const pop = document.querySelector('.ix-data-popover');
+    if (pop) pop.remove();
+    this._ixDataPopover = null;
+    this.ixRefreshDataLinkPills();
+  };
+
+  Editor.ixOnSelectionChanged = function () {
+    if (!this._ixDataPopover) return;
+    if (!this.selectedWidgetId || this.selectedWidgetId !== this._ixDataPopover.widgetId) this.ixCloseDataLinkPopover();
+  };
+
+  Editor.ixPositionDataLinkPopover = function () {
+    const pop = document.querySelector('.ix-data-popover');
+    const widgetId = this._ixDataPopover && this._ixDataPopover.widgetId;
+    if (!pop || !widgetId) return;
+    const pill = this.el && this.el.canvas && this.el.canvas.querySelector(`[data-data-pill="${CSS.escape(String(widgetId))}"]`);
+    const viewport = (this._canvasViewport && this._canvasViewport()) || document.getElementById('interactive-canvas-viewport') || document.body;
+    const anchor = pill ? pill.getBoundingClientRect() : { left: 16, right: 16, top: 16, bottom: 40, width: 0, height: 0 };
+    const view = viewport.getBoundingClientRect ? viewport.getBoundingClientRect() : { left: 8, top: 8, right: window.innerWidth - 8, bottom: window.innerHeight - 8 };
+    const pad = 8;
+    const width = pop.offsetWidth || 280;
+    const height = pop.offsetHeight || 220;
+    let left = anchor.left;
+    let top = anchor.bottom + 6;
+    if (top + height > view.bottom - pad) top = anchor.top - height - 6;
+    if (top < view.top + pad) top = Math.max(pad, view.top + pad);
+    if (left + width > view.right - pad) left = view.right - width - pad;
+    if (left < view.left + pad) left = view.left + pad;
+    if (left + width > window.innerWidth - pad) left = window.innerWidth - width - pad;
+    if (left < pad) left = pad;
+    if (top + height > window.innerHeight - pad) top = Math.max(pad, window.innerHeight - height - pad);
+    pop.style.left = Math.round(left) + 'px';
+    pop.style.top = Math.round(top) + 'px';
+  };
+
+  Editor.ixAfterCanvasRender = function () {
+    this.ixBindDataLinkPills();
+    this.ixRefreshDataLinkPills();
+    const layout = this.currentLayout;
+    if (layout && formWidgetsOf(layout).length) {
+      ensureDataLinkMeta(this).then(() => {
+        if (this.currentLayout && this.currentLayout.id === layout.id) this.ixRefreshDataLinkPills();
+        if (this._ixDataPopover) this.ixPaintDataLinkPopover();
+      }).catch(() => {});
+    }
+    if (this._ixDataPopover) {
+      if (this.selectedWidgetId === this._ixDataPopover.widgetId) {
+        this.ixPaintDataLinkPopover();
+      } else {
+        this.ixCloseDataLinkPopover();
+      }
+    }
+  };
+
+  Editor.ixBindDataLinkPills = function () {
+    const canvas = this.el && this.el.canvas;
+    if (!canvas) return;
+    canvas.querySelectorAll('[data-data-pill]').forEach((btn) => {
+      const stop = (e) => { e.stopPropagation(); };
+      btn.addEventListener('pointerdown', stop);
+      btn.addEventListener('mousedown', stop);
+      btn.addEventListener('click', (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const id = btn.dataset.dataPill;
+        if (this._ixDataPopover && this._ixDataPopover.widgetId === id) this.ixCloseDataLinkPopover();
+        else this.ixOpenDataLinkPopover(id);
+      });
+    });
+    if (!this._ixDataPopoverDocBound) {
+      this._ixDataPopoverDocBound = true;
+      document.addEventListener('pointerdown', (e) => {
+        if (!this._ixDataPopover) return;
+        const pop = document.querySelector('.ix-data-popover');
+        if (pop && pop.contains(e.target)) return;
+        if (e.target && e.target.closest && e.target.closest('[data-data-pill]')) return;
+        this.ixCloseDataLinkPopover();
+      }, true);
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && this._ixDataPopover) {
+          e.preventDefault();
+          this.ixCloseDataLinkPopover();
+        }
+      });
+      window.addEventListener('resize', () => { if (this._ixDataPopover) this.ixPositionDataLinkPopover(); });
+    }
+  };
+
+  Editor.ixOpenDataLinkPopover = async function (widgetId) {
+    const layout = this.currentLayout;
+    const w = layout && (layout.widgets || []).find((item) => item.id === widgetId);
+    if (!w || !isDataLinkWidget(w)) return;
+    this.ixCloseDataLinkPopover();
+    this._ixDataPopover = { widgetId, loading: true };
+    const pop = document.createElement('div');
+    pop.className = 'ix-data-popover';
+    pop.setAttribute('role', 'dialog');
+    pop.setAttribute('aria-label', 'Widget data link');
+    pop.innerHTML = '<p class="ix-map-muted">Loading data settings…</p>';
+    document.body.appendChild(pop);
+    this.ixPositionDataLinkPopover();
+    this.ixRefreshDataLinkPills();
+    try { await ensureDataLinkMeta(this); }
+    catch (_) {}
+    if (!this._ixDataPopover || this._ixDataPopover.widgetId !== widgetId) return;
+    this._ixDataPopover.loading = false;
+    this.ixPaintDataLinkPopover();
+  };
+
+  Editor.ixPaintDataLinkPopover = function () {
+    const state = this._ixDataPopover;
+    const pop = document.querySelector('.ix-data-popover');
+    const layout = this.currentLayout;
+    if (!state || !pop || !layout) return;
+    const w = (layout.widgets || []).find((item) => item.id === state.widgetId);
+    if (!w) { this.ixCloseDataLinkPopover(); return; }
+    const D = this._ixDraft && this._ixDraft.layoutId === layout.id ? this._ixDraft : null;
+    const tables = this._ixDataTables || [];
+    const fields = draftFields(D);
+    const type = w.type || w.widget_type;
+    const typeLabel = this.getWidgetLabel ? this.getWidgetLabel(type) : type;
+    const tableId = (D && D.table_id) || '';
+    const mapped = mapOf(w, 'data');
+    const updating = !!(D && D.row_update && D.row_update.mode === 'update');
+    const isMatch = !!(updating && D.row_update.match_widget_id === w.id);
+    const fromTable = type === 'dropdown' && w.props && w.props.options_from === 'table';
+    const hideFilled = !!(w.props && w.props.options_hide_filled);
+    const tableOpts = `<option value="">Choose a table</option>` + tables.filter((t) => !t.archived_at || t.id === tableId).map((t) => `<option value="${esc(t.id)}" ${t.id === tableId ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
+    const usedHere = new Set(formWidgetsOf(layout).filter((other) => other.id !== w.id).map((other) => mapOf(other, 'data')).filter(Boolean));
+    const colOpts = `<option value="">Not linked</option>` + fields.map((f) => {
+      const id = f.id || f.key;
+      return `<option value="${esc(id)}" ${id === mapped ? 'selected' : ''}>${esc(f.label || f.key || id)}${usedHere.has(id) ? ' (used by another widget)' : ''}</option>`;
+    }).join('');
+    const filledOpts = `<option value="">Choose a column</option>` + fields.map((f) => `<option value="${esc(f.key || f.id)}" ${(w.props && w.props.options_filled_key) === (f.key || f.id) ? 'selected' : ''}>${esc(f.label || f.key)}</option>`).join('');
+    if (!pop._ixStopBound) {
+      pop._ixStopBound = true;
+      const stop = (e) => e.stopPropagation();
+      pop.addEventListener('pointerdown', stop);
+      pop.addEventListener('mousedown', stop);
+      pop.addEventListener('click', stop);
+    }
+    pop.innerHTML = `
+      <h3>${esc(typeLabel)}</h3>
+      ${D && D.dirty ? '<p class="ix-data-unsaved">Unsaved data settings — click Save to keep them.</p>' : ''}
+      ${state.savedNote ? `<p class="ix-data-saved">${esc(state.savedNote)}</p>` : ''}
+      ${!tableId ? `<div class="ix-data-field"><label for="ix-pill-table">Table</label><select id="ix-pill-table">${tableOpts}</select></div>
+        <p class="ix-data-field"><button type="button" class="ix-data-setup" data-pill-setup>Set up in Data tab…</button></p>` : ''}
+      <div class="ix-data-field"><label for="ix-pill-column">Saves to column</label><select id="ix-pill-column" ${tableId ? '' : 'disabled'}>${tableId ? colOpts : '<option value="">Connect a table first</option>'}</select></div>
+      ${updating ? `<div class="ix-data-field"><label>Role</label><div class="ix-data-role" role="group" aria-label="Widget role">
+          <button type="button" data-pill-role="save" class="${isMatch ? '' : 'is-on'}">Save to column</button>
+          <button type="button" data-pill-role="match" class="${isMatch ? 'is-on' : ''}">Match row with this field</button>
+        </div></div>` : ''}
+      ${type === 'dropdown' ? `<label class="ix-data-check"><input type="checkbox" data-pill-from-table ${fromTable ? 'checked' : ''}> Pull choices from table</label>
+        ${fromTable ? `<label class="ix-data-check"><input type="checkbox" data-pill-hide-filled ${hideFilled ? 'checked' : ''}> Hide choices where a column is already filled</label>
+          ${hideFilled ? `<div class="ix-data-field"><label for="ix-pill-filled">Hide choices whose field is filled</label><select id="ix-pill-filled">${filledOpts}</select></div>` : ''}` : ''}` : ''}
+      <div class="ix-data-popover-foot">
+        <button type="button" class="ix-data-more" data-pill-more>More data settings…</button>
+        <button type="button" class="btn btn-primary btn-sm" data-pill-save>Save</button>
+      </div>`;
+    const tableSel = pop.querySelector('#ix-pill-table');
+    if (tableSel) tableSel.onchange = async () => {
+      if (!D) return;
+      const prevTable = D.table_id || '';
+      const prevMatch = (D.row_update && D.row_update.match_key) || '';
+      D.table_id = tableSel.value || null;
+      if (!D.destinations || !D.destinations.includes('data')) D.destinations = ['data'].concat(D.destinations || []);
+      D._fields = null;
+      markDraftDirty(this);
+      await ensureDataLinkMeta(this);
+      autoWireDropdowns(layout, D, { tableChanged: true, prevTableId: prevTable, prevMatchKey: prevMatch });
+      this.ixRefreshDataLinkPills();
+      this.ixPaintDataLinkPopover();
+      syncDataTab(this);
+    };
+    const colSel = pop.querySelector('#ix-pill-column');
+    if (colSel) colSel.onchange = () => {
+      const live = (this.currentLayout.widgets || []).find((item) => item.id === w.id) || w;
+      const oldField = fields.find((field) => (field.id || field.key) === mapOf(live, 'data'));
+      setMap(live, 'data', colSel.value, (D && D.destinations) || ['data']);
+      if (D && D.row_update && D.row_update.match_widget_id === live.id && (!D.row_update.match_key || (oldField && D.row_update.match_key === oldField.key))) {
+        const newField = fields.find((field) => (field.id || field.key) === colSel.value);
+        const prevMatch = D.row_update.match_key || '';
+        D.row_update.match_key = newField ? newField.key : '';
+        autoWireDropdowns(this.currentLayout, D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+        markDraftDirty(this);
+      }
+      if (this.saveCurrent) this.saveCurrent({ silent: true });
+      this.ixRefreshDataLinkPills();
+      this.ixPaintDataLinkPopover();
+      syncDataTab(this);
+    };
+    pop.querySelectorAll('[data-pill-role]').forEach((btn) => {
+      btn.onclick = () => {
+        if (!D) return;
+        D.row_update = D.row_update || {};
+        if (btn.dataset.pillRole === 'match') {
+          const prevMatch = D.row_update.match_key || '';
+          setMatchWidget(D, w.id);
+          if (!D.row_update.match_key) {
+            const id = mapOf(w, 'data');
+            const field = fields.find((item) => (item.id || item.key) === id);
+            D.row_update.match_key = field ? field.key : '';
+            autoWireDropdowns(this.currentLayout, D, { matchKeyChanged: true, prevMatchKey: prevMatch });
+          }
+        } else if (D.row_update.match_widget_id === w.id) {
+          setMatchWidget(D, '');
+        }
+        markDraftDirty(this);
+        this.ixRefreshDataLinkPills();
+        this.ixPaintDataLinkPopover();
+        syncDataTab(this);
+      };
+    });
+    const fromTableBox = pop.querySelector('[data-pill-from-table]');
+    if (fromTableBox) fromTableBox.onchange = async () => {
+      const live = (this.currentLayout.widgets || []).find((item) => item.id === w.id) || w;
+      live.props = live.props || {};
+      live.props.options_from = fromTableBox.checked ? 'table' : 'typed';
+      if (fromTableBox.checked) {
+        await ensureDataLinkMeta(this);
+        autoFillDropdown(live, this._ixDraft);
+      }
+      this.ixRefreshDataLinkPills();
+      this.ixPaintDataLinkPopover();
+      syncDataTab(this);
+    };
+    const hideBox = pop.querySelector('[data-pill-hide-filled]');
+    if (hideBox) hideBox.onchange = () => {
+      const live = (this.currentLayout.widgets || []).find((item) => item.id === w.id) || w;
+      live.props = live.props || {};
+      live.props.options_hide_filled = !!hideBox.checked;
+      if (!hideBox.checked) live.props.options_filled_key = live.props.options_filled_key || '';
+      if (this.saveCurrent) this.saveCurrent({ silent: true });
+      this.ixPaintDataLinkPopover();
+      syncDataTab(this);
+    };
+    const filledSel = pop.querySelector('#ix-pill-filled');
+    if (filledSel) filledSel.onchange = () => {
+      const live = (this.currentLayout.widgets || []).find((item) => item.id === w.id) || w;
+      live.props = live.props || {};
+      live.props.options_filled_key = filledSel.value;
+      if (this._ixDraft && this._ixDraft._suggested) this._ixDraft._suggested.options_filled_key = false;
+      if (this.saveCurrent) this.saveCurrent({ silent: true });
+      syncDataTab(this);
+    };
+    const setup = pop.querySelector('[data-pill-setup]');
+    const more = pop.querySelector('[data-pill-more]');
+    const openData = () => {
+      this.ixFocusWidgetId = w.id;
+      this.paneMode = 'data';
+      try { localStorage.setItem('signage.editorPaneMode', 'data'); } catch (_) {}
+      this.ixCloseDataLinkPopover();
+      if (this.renderProps) this.renderProps();
+    };
+    if (setup) setup.onclick = openData;
+    if (more) more.onclick = openData;
+    const saveBtn = pop.querySelector('[data-pill-save]');
+    if (saveBtn) saveBtn.onclick = async () => {
+      saveBtn.disabled = true;
+      try {
+        if (this.saveCurrent) await this.saveCurrent({ silent: true });
+        const draft = this._ixDraft;
+        if (draft && draft.dirty && this.currentLayout) {
+          IX.cache[this.currentLayout.id] = await api('PUT', `/api/layouts/${encodeURIComponent(this.currentLayout.id)}/data-binding`, bindingPayload(draft));
+          draft.dirty = false;
+        }
+        if (this._ixDataPopover) this._ixDataPopover.savedNote = 'Saved';
+        if (this.el && this.el.publishStatus) this.el.publishStatus.textContent = 'Data settings saved · publish to apply';
+        this.ixPaintDataLinkPopover();
+        syncDataTab(this);
+      } catch (e) {
+        if (this._ixDataPopover) this._ixDataPopover.savedNote = '';
+        window.alert(`Could not save: ${e.message}`);
+        saveBtn.disabled = false;
+      }
+    };
+    this.ixPositionDataLinkPopover();
   };
 
   // Show publish warnings (e.g. unbound form widgets) next to the status.
