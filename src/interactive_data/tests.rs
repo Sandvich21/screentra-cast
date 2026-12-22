@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::{json, Map, Value};
+use std::collections::BTreeMap;
 
 fn field(key: &str, ty: &str) -> FieldSpec {
     FieldSpec {
@@ -1436,6 +1437,7 @@ async fn update_matching_row_refuses_overwrites_clears_and_does_not_race() {
         clear_keys: vec![],
         log_table_id: Some(log.id.clone()),
         stamp_key: "checked_out_at".into(),
+        ..Default::default()
     };
     set_binding(&repo, &layout_id, &LayoutBinding { table_id: Some(table.id.clone()), row_update: Some(update), ..Default::default() }).await.unwrap();
     attach_data_capture(&repo, &mut layout).await.unwrap();
@@ -1480,7 +1482,7 @@ async fn update_matching_row_refuses_overwrites_clears_and_does_not_race() {
 
     set_binding(&repo, &layout_id, &LayoutBinding {
         table_id: Some(table.id.clone()),
-        row_update: Some(RowUpdate { mode: "update".into(), match_key: "laptop_number".into(), match_widget_id: "laptop-drop".into(), on_occupied: "overwrite".into(), guard_key: "checked_out_name".into(), clear_keys: vec![], log_table_id: None, stamp_key: String::new() }),
+        row_update: Some(RowUpdate { mode: "update".into(), match_key: "laptop_number".into(), match_widget_id: "laptop-drop".into(), on_occupied: "overwrite".into(), guard_key: "checked_out_name".into(), clear_keys: vec![], log_table_id: None, stamp_key: String::new(), ..Default::default() }),
         ..Default::default()
     }).await.unwrap();
     attach_data_capture(&repo, &mut layout).await.unwrap();
@@ -1500,7 +1502,7 @@ async fn update_matching_row_refuses_overwrites_clears_and_does_not_race() {
 
     set_binding(&repo, &layout_id, &LayoutBinding {
         table_id: Some(table.id.clone()),
-        row_update: Some(RowUpdate { mode: "update".into(), match_key: "laptop_number".into(), match_widget_id: "laptop-drop".into(), on_occupied: "overwrite".into(), guard_key: String::new(), clear_keys: vec!["checked_out_name".into(), "checked_out_at".into()], log_table_id: None, stamp_key: String::new() }),
+        row_update: Some(RowUpdate { mode: "update".into(), match_key: "laptop_number".into(), match_widget_id: "laptop-drop".into(), on_occupied: "overwrite".into(), guard_key: String::new(), clear_keys: vec!["checked_out_name".into(), "checked_out_at".into()], log_table_id: None, stamp_key: String::new(), ..Default::default() }),
         ..Default::default()
     }).await.unwrap();
     attach_data_capture(&repo, &mut layout).await.unwrap();
@@ -1705,6 +1707,8 @@ fn insert_mode_row_update_is_preserved_on_clean() {
             clear_keys: vec!["checked_out_name".into(), "checked_out_at".into()],
             log_table_id: Some("log-table".into()),
             stamp_key: "checked_in_at".into(),
+            set_values: BTreeMap::from([("checked_out".into(), json!(false))]),
+            ..Default::default()
         }),
         ..Default::default()
     };
@@ -1718,6 +1722,7 @@ fn insert_mode_row_update_is_preserved_on_clean() {
     assert_eq!(update.clear_keys, vec!["checked_out_name".to_string(), "checked_out_at".to_string()]);
     assert_eq!(update.log_table_id.as_deref(), Some("log-table"));
     assert_eq!(update.stamp_key, "checked_in_at");
+    assert_eq!(update.set_values.get("checked_out"), Some(&json!(false)));
 
     let dropped = LayoutBinding {
         row_update: Some(RowUpdate { mode: String::new(), match_key: "laptop_number".into(), ..Default::default() }),
@@ -1726,4 +1731,283 @@ fn insert_mode_row_update_is_preserved_on_clean() {
     .clean()
     .unwrap();
     assert!(dropped.row_update.is_none(), "an empty mode still means no row update");
+}
+
+#[test]
+fn row_update_without_set_values_stays_backward_compatible() {
+    let raw = json!({
+        "mode": "update",
+        "match_key": "laptop_number",
+        "match_widget_id": "laptop-drop",
+        "on_occupied": "refuse",
+        "guard_key": "checked_out_name",
+        "clear_keys": [],
+        "stamp_key": "checked_out_at"
+    });
+    let update: RowUpdate = serde_json::from_value(raw).unwrap();
+    assert!(update.set_values.is_empty());
+    let encoded = serde_json::to_value(&update).unwrap();
+    assert!(encoded.get("set_values").is_none(), "empty set_values is omitted");
+}
+
+#[test]
+fn column_is_filled_treats_bool_false_as_available() {
+    assert!(!column_is_filled(None));
+    assert!(!column_is_filled(Some(&Value::Null)));
+    assert!(!column_is_filled(Some(&json!(false))));
+    assert!(column_is_filled(Some(&json!(true))));
+    assert!(!column_is_filled(Some(&json!(""))));
+    assert!(!column_is_filled(Some(&json!("   "))));
+    assert!(column_is_filled(Some(&json!("Ada"))));
+    assert!(column_is_filled(Some(&json!(0))));
+    assert!(column_is_filled(Some(&json!("false"))), "the text false is still a non-empty string");
+}
+
+#[test]
+fn set_values_clean_drops_invalid_keys_and_rejects_the_match_column() {
+    let cleaned = LayoutBinding {
+        table_id: Some("dir".into()),
+        row_update: Some(RowUpdate {
+            mode: "update".into(),
+            match_key: "laptop_number".into(),
+            match_widget_id: "laptop-drop".into(),
+            on_occupied: "overwrite".into(),
+            set_values: BTreeMap::from([
+                ("checked_out".into(), json!(true)),
+                ("Not A Key".into(), json!("nope")),
+                ("status".into(), json!("Ready")),
+            ]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .clean()
+    .unwrap();
+    let update = cleaned.row_update.unwrap();
+    assert_eq!(update.set_values.get("checked_out"), Some(&json!(true)));
+    assert_eq!(update.set_values.get("status"), Some(&json!("Ready")));
+    assert!(!update.set_values.contains_key("Not A Key"));
+
+    let err = LayoutBinding {
+        table_id: Some("dir".into()),
+        row_update: Some(RowUpdate {
+            mode: "update".into(),
+            match_key: "laptop_number".into(),
+            match_widget_id: "laptop-drop".into(),
+            on_occupied: "overwrite".into(),
+            set_values: BTreeMap::from([("laptop_number".into(), json!("3"))]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
+    .clean()
+    .unwrap_err();
+    assert!(err.contains("match column"), "{err}");
+}
+
+async fn laptop_directory_with_checked_out(repo: &ClientRepository) -> (TableRow, Vec<FieldSpec>) {
+    create_table(repo, NewTable {
+        name: "Laptop Checkout Directory",
+        description: None,
+        fields: vec![
+            text_field("Laptop number", "laptop_number"),
+            text_field("Checked-OUT Name", "checked_out_name"),
+            FieldInput { label: Some("Checked Out".into()), field_type: Some("bool".into()), key: Some("checked_out".into()), ..Default::default() },
+            FieldInput { label: Some("With charger".into()), field_type: Some("bool".into()), key: Some("with_charger".into()), ..Default::default() },
+            FieldInput { label: Some("Bay".into()), field_type: Some("integer".into()), key: Some("bay".into()), ..Default::default() },
+            FieldInput { label: Some("Status".into()), field_type: Some("select".into()), key: Some("status".into()), config: Some(json!({"options":["Ready","Repair"]})), ..Default::default() },
+            text_field("Note", "note"),
+        ],
+        source: "test",
+        template_id: None,
+        pii_level: None,
+        slug: None,
+        id: None,
+        kind: "directory",
+        key_field: Some("laptop_number"),
+    }, Some("ada")).await.unwrap()
+}
+
+async fn json_of(repo: &ClientRepository, table_id: &str, number: &str, key: &str) -> Value {
+    let (rows, _) = list_records(repo, table_id, &RecordQuery::default(), &[], 50).await.unwrap();
+    rows.iter().find(|r| r["values"]["laptop_number"] == json!(number)).map(|r| r["values"][key].clone()).unwrap_or(Value::Null)
+}
+
+async fn publish_update_layout(repo: &ClientRepository, table: &TableRow, fields: &[FieldSpec], update: RowUpdate) -> (String, crate::models::Layout, i64) {
+    let layout_id = uuid::Uuid::new_v4().to_string();
+    let mut layout: crate::models::Layout = serde_json::from_value(json!({
+        "id": layout_id, "name": "Checkout", "interactive": true, "canvas_orientation": "landscape",
+        "widgets": [
+            {"id": "laptop-drop", "widget_type": "dropdown", "x": 8.0, "y": 10.0, "w": 30.0, "h": 10.0, "z": 1, "props": {"label": "Laptop", "options_from": "table", "data_field_id": fields[0].id}},
+            {"id": "name-box", "widget_type": "textbox", "x": 8.0, "y": 24.0, "w": 40.0, "h": 10.0, "z": 2, "props": {"label": "Name", "data_field_id": fields[1].id}},
+            {"id": "go", "widget_type": "button", "x": 8.0, "y": 40.0, "w": 20.0, "h": 8.0, "z": 3, "props": {"label": "Submit", "action": "submit_page"}}
+        ]
+    })).unwrap();
+    repo.save_layout(&layout).await.unwrap();
+    set_binding(repo, &layout_id, &LayoutBinding { table_id: Some(table.id.clone()), row_update: Some(update), ..Default::default() }).await.unwrap();
+    attach_data_capture(repo, &mut layout).await.unwrap();
+    let rev = repo.publish_layout_revision(&layout, Some("tester")).await.unwrap().revision;
+    (layout_id, layout, rev)
+}
+
+#[tokio::test]
+async fn set_values_checks_out_and_returns_a_bool_column() {
+    let repo = temp_repo().await;
+    let (table, fields) = laptop_directory_with_checked_out(&repo).await;
+    let mut seed = Map::new();
+    seed.insert("laptop_number".into(), json!("3"));
+    seed.insert("checked_out".into(), json!(false));
+    directory::save_directory_record(&repo, &table.id, None, seed, false, Some("ada")).await.unwrap();
+
+    let signout = RowUpdate {
+        mode: "update".into(),
+        match_key: "laptop_number".into(),
+        match_widget_id: "laptop-drop".into(),
+        on_occupied: "refuse".into(),
+        guard_key: "checked_out".into(),
+        set_values: BTreeMap::from([
+            ("checked_out".into(), json!(true)),
+            ("with_charger".into(), json!(true)),
+            ("bay".into(), json!(4)),
+            ("status".into(), json!("Ready")),
+            ("note".into(), json!("Lobby desk")),
+        ]),
+        ..Default::default()
+    };
+    let (layout_id, mut layout, rev) = publish_update_layout(&repo, &table, &fields, signout).await;
+    assert_eq!(layout.data_capture.as_ref().unwrap()["row_update"]["set_values"]["checked_out"], json!(true));
+
+    let mut checkout = submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(rev), json!({"laptop_number": "3", "checked_out_name": "Ada"}));
+    checkout.widget_values.insert("laptop-drop".into(), json!("3"));
+    assert!(matches!(submit_record(&repo, checkout, true, None).await.unwrap(), SubmitOutcome::Saved(_)));
+    assert_eq!(json_of(&repo, &table.id, "3", "checked_out").await, json!(true));
+    assert_eq!(json_of(&repo, &table.id, "3", "checked_out_name").await, json!("Ada"));
+    assert_eq!(json_of(&repo, &table.id, "3", "with_charger").await, json!(true));
+    assert_eq!(json_of(&repo, &table.id, "3", "bay").await, json!(4));
+    assert_eq!(json_of(&repo, &table.id, "3", "status").await, json!("Ready"));
+    assert_eq!(json_of(&repo, &table.id, "3", "note").await, json!("Lobby desk"));
+
+    let mut again = submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(rev), json!({"laptop_number": "3", "checked_out_name": "Bea"}));
+    again.widget_values.insert("laptop-drop".into(), json!("3"));
+    let Err(refused) = submit_record(&repo, again, true, None).await else { panic!("Checked Out = Yes must refuse a second sign-out") };
+    let body = axum::body::to_bytes(refused.into_body(), 4096).await.unwrap();
+    assert!(String::from_utf8_lossy(&body).contains("already checked out"));
+    assert_eq!(json_of(&repo, &table.id, "3", "checked_out_name").await, json!("Ada"));
+
+    let returned = RowUpdate {
+        mode: "update".into(),
+        match_key: "laptop_number".into(),
+        match_widget_id: "laptop-drop".into(),
+        on_occupied: "overwrite".into(),
+        guard_key: "checked_out".into(),
+        set_values: BTreeMap::from([("checked_out".into(), json!(false))]),
+        ..Default::default()
+    };
+    set_binding(&repo, &layout_id, &LayoutBinding { table_id: Some(table.id.clone()), row_update: Some(returned), ..Default::default() }).await.unwrap();
+    attach_data_capture(&repo, &mut layout).await.unwrap();
+    let in_rev = repo.publish_layout_revision(&layout, Some("tester")).await.unwrap().revision;
+    let mut back = submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(in_rev), json!({"laptop_number": "3"}));
+    back.widget_values.insert("laptop-drop".into(), json!("3"));
+    assert!(matches!(submit_record(&repo, back, true, None).await.unwrap(), SubmitOutcome::Saved(_)));
+    assert_eq!(json_of(&repo, &table.id, "3", "checked_out").await, json!(false));
+    assert_eq!(json_of(&repo, &table.id, "3", "checked_out_name").await, json!("Ada"), "return leaves the last borrower name");
+
+    set_binding(&repo, &layout_id, &LayoutBinding {
+        table_id: Some(table.id.clone()),
+        row_update: Some(RowUpdate {
+            mode: "update".into(),
+            match_key: "laptop_number".into(),
+            match_widget_id: "laptop-drop".into(),
+            on_occupied: "refuse".into(),
+            guard_key: "checked_out".into(),
+            set_values: BTreeMap::from([("checked_out".into(), json!(true))]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }).await.unwrap();
+    attach_data_capture(&repo, &mut layout).await.unwrap();
+    let again_rev = repo.publish_layout_revision(&layout, Some("tester")).await.unwrap().revision;
+    let mut next = submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(again_rev), json!({"laptop_number": "3", "checked_out_name": "Cara"}));
+    next.widget_values.insert("laptop-drop".into(), json!("3"));
+    assert!(matches!(submit_record(&repo, next, true, None).await.unwrap(), SubmitOutcome::Saved(_)), "Checked Out = No must allow a new sign-out");
+    assert_eq!(json_of(&repo, &table.id, "3", "checked_out_name").await, json!("Cara"));
+    assert_eq!(json_of(&repo, &table.id, "3", "checked_out").await, json!(true));
+}
+
+#[tokio::test]
+async fn dropdown_options_hide_bool_true_and_keep_false_or_null() {
+    let repo = temp_repo().await;
+    let (table, _) = laptop_directory_with_checked_out(&repo).await;
+    let mut available = Map::new();
+    available.insert("laptop_number".into(), json!("2"));
+    available.insert("checked_out".into(), json!(false));
+    directory::save_directory_record(&repo, &table.id, None, available, false, Some("ada")).await.unwrap();
+    let mut missing = Map::new();
+    missing.insert("laptop_number".into(), json!("3"));
+    directory::save_directory_record(&repo, &table.id, None, missing, false, Some("ada")).await.unwrap();
+    let mut taken = Map::new();
+    taken.insert("laptop_number".into(), json!("10"));
+    taken.insert("checked_out".into(), json!(true));
+    directory::save_directory_record(&repo, &table.id, None, taken, false, Some("ada")).await.unwrap();
+    let widget = json!({"id": "laptops", "widget_type": "dropdown", "props": {
+        "options_from": "table", "options_table_id": table.id, "options_value_key": "laptop_number",
+        "options_sort": "natural", "options_dedupe": true, "options_hide_filled": true, "options_filled_key": "checked_out"
+    }});
+    let options = directory::dropdown_options(&repo, &directory::dropdown_options_from_widget(&widget).unwrap()).await.unwrap();
+    let values: Vec<&str> = options.iter().filter_map(|o| o["value"].as_str()).collect();
+    assert_eq!(values, vec!["2", "3"], "true is hidden; false and null stay listed");
+}
+
+#[tokio::test]
+async fn conversion_rebinds_set_values_keys() {
+    let repo = temp_repo().await;
+    let (table, fields) = create_table(&repo, NewTable {
+        name: "Status Directory",
+        description: None,
+        fields: vec![
+            text_field("Laptop number", "laptop_number"),
+            text_field("Status", "status"),
+        ],
+        source: "test", template_id: None, pii_level: None, slug: None, id: None, kind: "directory", key_field: Some("laptop_number"),
+    }, Some("ada")).await.unwrap();
+    directory::save_directory_record(&repo, &table.id, None, {
+        let mut values = Map::new();
+        values.insert("laptop_number".into(), json!("15"));
+        values.insert("status".into(), json!("n/a"));
+        values
+    }, false, Some("ada")).await.unwrap();
+    let status = fields.iter().find(|f| f.key == "status").unwrap();
+    let layout_id = uuid::Uuid::new_v4().to_string();
+    let mut layout: crate::models::Layout = serde_json::from_value(json!({
+        "id": layout_id, "name": "Set status", "interactive": true, "canvas_orientation": "landscape",
+        "widgets": [
+            {"id": "laptop-drop", "widget_type": "dropdown", "x": 8.0, "y": 10.0, "w": 30.0, "h": 10.0, "z": 1, "props": {"label": "Laptop", "data_field_id": fields[0].id}},
+            {"id": "go", "widget_type": "button", "x": 8.0, "y": 40.0, "w": 20.0, "h": 8.0, "z": 3, "props": {"label": "Submit", "action": "submit_page"}}
+        ]
+    })).unwrap();
+    repo.save_layout(&layout).await.unwrap();
+    set_binding(&repo, &layout_id, &LayoutBinding {
+        table_id: Some(table.id.clone()),
+        row_update: Some(RowUpdate {
+            mode: "update".into(),
+            match_key: "laptop_number".into(),
+            match_widget_id: "laptop-drop".into(),
+            on_occupied: "overwrite".into(),
+            set_values: BTreeMap::from([("status".into(), json!("15"))]),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }).await.unwrap();
+    attach_data_capture(&repo, &mut layout).await.unwrap();
+    repo.publish_layout_revision(&layout, Some("tester")).await.unwrap();
+
+    let result = convert_field(&repo, Some("ada"), &table.id, &status.id, &ConvertPayload { field_type: "integer".into(), config: None }).await.unwrap();
+    let new_key = result["field"]["key"].as_str().unwrap().to_string();
+    assert_eq!(new_key, "status_integer");
+    let binding = get_binding(&repo, &layout_id).await.unwrap().unwrap();
+    let update = binding.row_update.unwrap();
+    assert!(update.set_values.get("status").is_none());
+    assert_eq!(update.set_values.get(&new_key), Some(&json!("15")));
+    let published = repo.get_published_layout(&layout_id).await.unwrap().unwrap();
+    assert_eq!(published.data_capture.as_ref().unwrap()["row_update"]["set_values"][&new_key], json!("15"));
 }

@@ -23,6 +23,7 @@ use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 pub(crate) mod display;
@@ -1145,6 +1146,11 @@ pub struct RowUpdate {
     /// Optional column that receives the submit time.
     #[serde(default)]
     pub stamp_key: String,
+    /// Fixed column values written on every successful row update, such as
+    /// `checked_out = true` on laptop sign-out. Empty on layouts saved before
+    /// this field existed.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub set_values: BTreeMap<String, Value>,
 }
 
 impl LayoutBinding {
@@ -1225,6 +1231,7 @@ impl RowUpdate {
             }
         }
         self.clear_keys = clear;
+        self.sanitize_set_values();
         if let Some(id) = self.log_table_id.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             if id.len() <= 64 && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
                 self.log_table_id = Some(id);
@@ -1232,6 +1239,22 @@ impl RowUpdate {
         }
         self.mode = "insert".into();
         self
+    }
+
+    fn sanitize_set_values(&mut self) {
+        let match_key = self.match_key.clone();
+        let mut kept = BTreeMap::new();
+        for (key, value) in std::mem::take(&mut self.set_values) {
+            let key = key.trim().to_string();
+            if !valid_key(&key) || key == match_key || kept.len() >= 40 {
+                continue;
+            }
+            if set_value_too_large(&value) {
+                continue;
+            }
+            kept.insert(key, value);
+        }
+        self.set_values = kept;
     }
 
     fn clean(mut self) -> Result<Option<Self>, String> {
@@ -1273,6 +1296,10 @@ impl RowUpdate {
             }
         }
         self.clear_keys = clear;
+        if self.set_values.keys().any(|key| key.trim() == self.match_key) {
+            return Err("Also set these columns cannot include the match column".into());
+        }
+        self.sanitize_set_values();
         if let Some(id) = self.log_table_id.take().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
             if id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
                 return Err("The log table is not valid".into());
@@ -1281,6 +1308,24 @@ impl RowUpdate {
         }
         self.mode = "update".into();
         Ok(Some(self))
+    }
+}
+
+fn set_value_too_large(value: &Value) -> bool {
+    serde_json::to_string(value).map(|s| s.len() > 4096).unwrap_or(true)
+}
+
+/// True when a stored cell counts as filled / occupied.
+/// JSON `false` is available; JSON `true` is filled. Other types keep the
+/// historical rule: null or empty/whitespace text is available.
+pub fn column_is_filled(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(Value::String(s)) => !s.trim().is_empty(),
+        Some(Value::Number(_)) => true,
+        Some(Value::Array(items)) => !items.is_empty(),
+        Some(Value::Object(map)) => map.get("name").and_then(Value::as_str).map(|s| !s.trim().is_empty()).unwrap_or(!map.is_empty()),
     }
 }
 
@@ -3019,6 +3064,10 @@ fn rebind_row_update(update: &mut RowUpdate, from_key: &str, to_key: &str) -> bo
             changed = true;
         }
     }
+    if let Some(value) = update.set_values.remove(from_key) {
+        update.set_values.entry(to_key.to_string()).or_insert(value);
+        changed = true;
+    }
     changed
 }
 
@@ -3055,6 +3104,12 @@ fn rebind_capture(capture: &mut Value, table_id: &str, from_id: &str, to_id: &st
                 }
                 if let Some(v) = update.get_mut("clear_keys") {
                     changed |= rebind_string_list(v, from_key, to_key);
+                }
+                if let Some(map) = update.get_mut("set_values").and_then(Value::as_object_mut) {
+                    if let Some(value) = map.remove(from_key) {
+                        map.entry(to_key.to_string()).or_insert(value);
+                        changed = true;
+                    }
                 }
             }
         }

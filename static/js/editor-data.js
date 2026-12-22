@@ -144,7 +144,8 @@
   }
 
   function ensureRowUpdate(D) {
-    D.row_update = D.row_update || { mode: 'insert', match_key: '', match_widget_id: '', on_occupied: 'refuse', guard_key: '', clear_keys: [], log_table_id: '', stamp_key: '' };
+    D.row_update = D.row_update || { mode: 'insert', match_key: '', match_widget_id: '', on_occupied: 'refuse', guard_key: '', clear_keys: [], log_table_id: '', stamp_key: '', set_values: {} };
+    D.row_update.set_values = D.row_update.set_values && typeof D.row_update.set_values === 'object' && !Array.isArray(D.row_update.set_values) ? D.row_update.set_values : {};
     return D.row_update;
   }
 
@@ -286,9 +287,83 @@
     if (ru.on_occupied === 'overwrite') return false;
     if (ru.match_key || ru.match_widget_id || ru.guard_key || ru.stamp_key || ru.log_table_id) return false;
     if ((ru.clear_keys || []).length) return false;
+    if (setValueKeys(ru).length) return false;
     return true;
   }
   IX.updateSettingsAreDefault = updateSettingsAreDefault;
+
+  function fieldType(field) {
+    return (field && (field.type || field.field_type)) || 'text';
+  }
+
+  function setValueKeys(ru) {
+    const values = ru && ru.set_values;
+    if (!values || typeof values !== 'object' || Array.isArray(values)) return [];
+    return Object.keys(values).filter(Boolean);
+  }
+
+  function formatSetValue(field, value) {
+    const ty = fieldType(field);
+    if (ty === 'bool') return value === true || value === 'true' || value === 'yes' || value === 'Yes' ? 'Yes' : 'No';
+    if (value == null) return '';
+    return String(value);
+  }
+
+  function defaultSetValue(field) {
+    const ty = fieldType(field);
+    if (ty === 'bool') return true;
+    if (ty === 'integer' || ty === 'number') return 0;
+    if (ty === 'select') {
+      const options = field && field.config && Array.isArray(field.config.options) ? field.config.options : [];
+      return options[0] || '';
+    }
+    return '';
+  }
+
+  function coerceSetValue(field, raw) {
+    const ty = fieldType(field);
+    if (ty === 'bool') return raw === true || raw === 'true' || raw === 'yes' || raw === 'Yes' || raw === '1';
+    if (ty === 'integer') {
+      const n = parseInt(raw, 10);
+      return Number.isFinite(n) ? n : 0;
+    }
+    if (ty === 'number') {
+      const n = Number(raw);
+      return Number.isFinite(n) ? n : 0;
+    }
+    return raw == null ? '' : String(raw);
+  }
+
+  function setValueControlHtml(fields, key, value, inputStyle) {
+    const field = (fields || []).find((f) => (f.key || f.id) === key) || { key, type: 'text' };
+    const ty = fieldType(field);
+    const id = `ix-set-value-${esc(key)}`;
+    if (ty === 'bool') {
+      const yes = value === true || value === 'true' || value === 'yes' || value === 'Yes';
+      return `<select data-set-value="${esc(key)}" id="${id}" style="${inputStyle}"><option value="true" ${yes ? 'selected' : ''}>Yes</option><option value="false" ${yes ? '' : 'selected'}>No</option></select>`;
+    }
+    if (ty === 'select') {
+      const options = field.config && Array.isArray(field.config.options) ? field.config.options : [];
+      const current = value == null ? '' : String(value);
+      return `<select data-set-value="${esc(key)}" id="${id}" style="${inputStyle}"><option value="">Choose a value</option>${options.map((opt) => `<option value="${esc(opt)}" ${current === String(opt) ? 'selected' : ''}>${esc(opt)}</option>`).join('')}</select>`;
+    }
+    if (ty === 'integer' || ty === 'number') {
+      const step = ty === 'integer' ? '1' : 'any';
+      return `<input data-set-value="${esc(key)}" id="${id}" type="number" step="${step}" value="${esc(value == null ? '' : value)}" style="${inputStyle}">`;
+    }
+    return `<input data-set-value="${esc(key)}" id="${id}" type="text" value="${esc(value == null ? '' : value)}" style="${inputStyle}">`;
+  }
+
+  function guessCheckedOutBool(fields) {
+    for (const field of fields || []) {
+      if (fieldType(field) !== 'bool') continue;
+      const hay = `${field.label || ''} ${String(field.key || '').replace(/_/g, ' ')}`;
+      if (/name|time/i.test(hay)) continue;
+      if (/checked[-\s]?out\b/i.test(hay)) return field.key || field.id || '';
+    }
+    return '';
+  }
+  IX.guessCheckedOutBool = guessCheckedOutBool;
 
   function guessColumn(fields, patterns) {
     for (const field of fields || []) {
@@ -320,11 +395,17 @@
       if (!opts.keepExisting) {
         ru.on_occupied = 'refuse';
         ru.clear_keys = [];
+        ru.set_values = {};
       }
-      const guard = guessColumn(fields, [/checked[-\s]?out\s*name/, /checked.?out.?name/]);
+      const checkedOut = guessCheckedOutBool(fields);
+      const guard = checkedOut || guessColumn(fields, [/checked[-\s]?out\s*name/, /checked.?out.?name/]);
       const stamp = guessColumn(fields, [/checked[-\s]?out\s*time/, /checked.?out.?(time|at)/]);
       if (guard && (!opts.keepExisting || !ru.guard_key)) { ru.guard_key = guard; D._suggested.guard_key = true; }
       if (stamp && (!opts.keepExisting || !ru.stamp_key)) { ru.stamp_key = stamp; D._suggested.stamp_key = true; }
+      if (checkedOut && (!opts.keepExisting || !setValueKeys(ru).length)) {
+        ru.set_values = Object.assign({}, ru.set_values || {}, { [checkedOut]: true });
+        D._suggested.set_values = true;
+      }
       const drop = widgets.find((w) => w.id === ru.match_widget_id && (w.type || w.widget_type) === 'dropdown');
       if (drop) {
         drop.props = drop.props || {};
@@ -337,12 +418,22 @@
       return { note: '' };
     }
     if (name === 'return') {
-      if (!opts.keepExisting) ru.on_occupied = 'overwrite';
-      const guard = ru.guard_key || guessColumn(fields, [/checked[-\s]?out\s*name/, /checked.?out.?name/]);
+      if (!opts.keepExisting) {
+        ru.on_occupied = 'overwrite';
+        ru.set_values = {};
+      }
+      const checkedOut = guessCheckedOutBool(fields);
+      const guard = ru.guard_key || checkedOut || guessColumn(fields, [/checked[-\s]?out\s*name/, /checked.?out.?name/]);
       if (guard && !ru.guard_key) { ru.guard_key = guard; D._suggested.guard_key = true; }
       const stamp = guessColumn(fields, [/checked[-\s]?in\s*time/, /checked.?in.?(time|at)/]);
       if (stamp && (!opts.keepExisting || !ru.stamp_key)) { ru.stamp_key = stamp; D._suggested.stamp_key = true; }
-      if (!opts.keepExisting || !(ru.clear_keys || []).length) {
+      if (checkedOut) {
+        if (!opts.keepExisting || !setValueKeys(ru).length) {
+          ru.set_values = Object.assign({}, ru.set_values || {}, { [checkedOut]: false });
+          D._suggested.set_values = true;
+        }
+        if (!opts.keepExisting) ru.clear_keys = [];
+      } else if (!opts.keepExisting || !(ru.clear_keys || []).length) {
         const written = widgets.map((w) => mappedColumnKey(w, fields)).filter((key) => key && key !== ru.match_key);
         const clears = [];
         written.concat(guard ? [guard] : []).forEach((key) => { if (key && key !== ru.match_key && clears.indexOf(key) < 0) clears.push(key); });
@@ -377,6 +468,18 @@
       const written = new Set(widgets.map((w) => mappedColumnKey(w, fields)).filter(Boolean));
       const overlap = (ru.clear_keys || []).filter((key) => written.has(key) && key !== ru.match_key);
       if (overlap.length) warnings.push({ text: 'Clear these fields includes a column that a widget writes to.', control: 'ix-clear', more: true, info: true });
+      const setKeys = setValueKeys(ru);
+      if (ru.match_key && setKeys.indexOf(ru.match_key) >= 0) {
+        warnings.push({ text: 'Also set these columns includes the match column.', control: 'ix-set-values' });
+      }
+      const clearOverlap = setKeys.filter((key) => (ru.clear_keys || []).indexOf(key) >= 0);
+      if (clearOverlap.length) {
+        warnings.push({ text: 'A column is both cleared and set to a fixed value on submit.', control: 'ix-set-values', more: true });
+      }
+      const widgetOverlap = setKeys.filter((key) => written.has(key) && key !== ru.match_key);
+      if (widgetOverlap.length) {
+        warnings.push({ text: 'A widget writes a column that is also set to a fixed value on submit.', control: 'ix-set-values', info: true });
+      }
     }
     if (updating && ru.log_table_id && D.table_id && ru.log_table_id === D.table_id) {
       warnings.push({ text: 'The log table is the same table as the directory being updated.', control: 'ix-log-table', more: true });
@@ -416,6 +519,10 @@
     if (ru.on_occupied === 'overwrite') parts.push('Overwrites a row that already has a value.');
     else if (ru.guard_key) parts.push(`Refuses if ${fieldLabel(fields, ru.guard_key)} is already filled.`);
     if ((ru.clear_keys || []).length) parts.push(`Clears ${ru.clear_keys.length} field${ru.clear_keys.length === 1 ? '' : 's'}.`);
+    setValueKeys(ru).forEach((key) => {
+      const field = (fields || []).find((f) => (f.key || f.id) === key);
+      parts.push(`Sets ${fieldLabel(fields, key)} to ${formatSetValue(field, ru.set_values[key])}.`);
+    });
     if (ru.stamp_key) parts.push(`Writes the time to ${fieldLabel(fields, ru.stamp_key)}.`);
     if (ru.log_table_id) parts.push(`Also adds a history row to "${tableNameOf(tables, ru.log_table_id) || ru.log_table_id}".`);
     return parts.join(' ');
@@ -427,6 +534,7 @@
     const bits = [];
     bits.push(ru.on_occupied === 'overwrite' ? 'Overwrites if already filled' : 'Refuses if already out');
     bits.push((ru.clear_keys || []).length ? `Clears ${ru.clear_keys.length} field${ru.clear_keys.length === 1 ? '' : 's'}` : 'Clears none');
+    bits.push(setValueKeys(ru).length ? `Sets ${setValueKeys(ru).length} column${setValueKeys(ru).length === 1 ? '' : 's'}` : 'Sets none');
     bits.push(ru.stamp_key ? `Stamps ${fieldLabel(fields, ru.stamp_key)}` : 'No time stamp');
     bits.push(ru.log_table_id ? `Logs to ${tableNameOf(tables, ru.log_table_id) || ru.log_table_id}` : 'No log');
     return bits.join(' · ');
@@ -439,6 +547,7 @@
     if (ru.on_occupied === 'overwrite') return true;
     if (ru.guard_key || ru.stamp_key || ru.log_table_id) return true;
     if ((ru.clear_keys || []).length) return true;
+    if (setValueKeys(ru).length) return true;
     return false;
   }
   IX.moreOptionsShouldOpen = moreOptionsShouldOpen;
@@ -474,6 +583,7 @@
         clear_keys: (b.row_update && b.row_update.clear_keys) || [],
         log_table_id: (b.row_update && b.row_update.log_table_id) || '',
         stamp_key: (b.row_update && b.row_update.stamp_key) || '',
+        set_values: (b.row_update && b.row_update.set_values && typeof b.row_update.set_values === 'object' && !Array.isArray(b.row_update.set_values)) ? Object.assign({}, b.row_update.set_values) : {},
       },
     };
   }
@@ -600,6 +710,12 @@
       const warnings = clientWarnings(layout, D, tables, fields);
       const moreOpen = self._ixMoreOptionsOpen == null ? moreOptionsShouldOpen(D, warnings) : !!self._ixMoreOptionsOpen;
       const suggestedMark = (key) => suggested[key] ? ' <small class="ix-suggested">Suggested</small>' : '';
+      const setEntries = setValueKeys(ru);
+      const unusedSetCols = fields.filter((f) => f.key && f.key !== ru.match_key && setEntries.indexOf(f.key) < 0);
+      const setRowsHtml = setEntries.map((key) => {
+        const colOpts = fields.map((f) => `<option value="${esc(f.key)}" ${f.key === key ? 'selected' : ''} ${f.key === ru.match_key ? 'disabled' : ''}>${esc(f.label || f.key)}</option>`).join('');
+        return `<div class="ix-set-row"><select data-set-key="${esc(key)}" style="${inputStyle}">${colOpts}</select>${setValueControlHtml(fields, key, ru.set_values[key], inputStyle)}<button type="button" class="btn btn-secondary btn-sm ix-set-remove" data-set-remove="${esc(key)}" title="Remove">×</button></div>`;
+      }).join('');
       const sentence = updating
         ? `<div class="ix-sentence">When submitted, <select id="ix-submit-mode" style="${inputStyle}"><option value="insert">Add a new row</option><option value="update" selected>Update the matching row</option></select> in <select id="ix-table" style="${inputStyle}">${tableOpts}</select> where <select id="ix-match-key" style="${inputStyle}">${col(ru.match_key, 'Choose a column')}</select> matches <select id="ix-match-widget" style="${inputStyle}">${widgetOpts}</select>.</div>`
         : `<div class="ix-sentence">When submitted, <select id="ix-submit-mode" style="${inputStyle}"><option value="insert" selected>Add a new row</option><option value="update">Update the matching row</option></select> to <select id="ix-table" style="${inputStyle}">${tableOpts}</select>.</div>`;
@@ -615,6 +731,12 @@
         <div class="ix-summary-ok">${esc(summaryText(layout, D, tables, fields))}</div>
         ${warnings.map((item) => `<div class="ix-warn${item.info ? ' is-info' : ''}">⚠ ${esc(item.text)}${item.fix ? ` <button type="button" class="btn btn-secondary btn-sm" data-dd-fix="${esc(item.widgetId)}" data-dd-table="${esc(item.tableId || '')}" data-dd-value="${esc(item.valueKey || '')}">${esc(item.fix)}</button>` : ''}</div>`).join('')}
         <div id="ix-update-box" ${updating ? '' : 'hidden'}>
+          <div class="prop-group ix-set-values" id="ix-set-values">
+            <label>Also set these columns on submit${suggestedMark('set_values')}</label>
+            <small class="tpl-field-help" style="display:block;color:#888;margin-bottom:.35rem;">Write a fixed value without adding a form widget. A laptop return can set Checked Out to No and leave the last borrower's name in place.</small>
+            ${setRowsHtml || '<small class="ix-map-muted" style="display:block;margin:0 0 .35rem;">No extra columns are set yet.</small>'}
+            <button type="button" class="btn btn-secondary btn-sm" id="ix-add-set-value" ${unusedSetCols.length ? '' : 'disabled'}>+ Add column to set</button>
+          </div>
           <details class="ix-more-options" id="ix-more-options" ${moreOpen ? 'open' : ''}>
             <summary>More options (optional) · ${esc(moreOptionsSummary(D, tables, fields))}${warnings.some((w) => w.more) ? ' · ⚠' : ''}</summary>
             <div class="ix-more-options-body">
@@ -928,6 +1050,60 @@
           repaint();
         };
       });
+      const fieldsNow = () => (D._fields && D._fields.fields) || [];
+      const addSet = body.querySelector('#ix-add-set-value');
+      if (addSet) addSet.onclick = () => {
+        ru.set_values = ru.set_values && typeof ru.set_values === 'object' ? ru.set_values : {};
+        const used = setValueKeys(ru);
+        const next = fieldsNow().find((f) => f.key && f.key !== ru.match_key && used.indexOf(f.key) < 0);
+        if (!next) return;
+        ru.set_values[next.key] = defaultSetValue(next);
+        if (D._suggested) D._suggested.set_values = false;
+        markDirty();
+        repaint();
+      };
+      body.querySelectorAll('[data-set-remove]').forEach((btn) => {
+        btn.onclick = () => {
+          const key = btn.getAttribute('data-set-remove');
+          if (ru.set_values) delete ru.set_values[key];
+          if (D._suggested) D._suggested.set_values = false;
+          markDirty();
+          repaint();
+        };
+      });
+      body.querySelectorAll('[data-set-key]').forEach((sel) => {
+        sel.onchange = () => {
+          const prev = sel.getAttribute('data-set-key');
+          const next = sel.value;
+          if (!next || next === prev) { sel.value = prev; return; }
+          ru.set_values = ru.set_values && typeof ru.set_values === 'object' ? ru.set_values : {};
+          if (ru.set_values[next] != null && next !== prev) { sel.value = prev; return; }
+          const value = ru.set_values[prev];
+          delete ru.set_values[prev];
+          const field = fieldsNow().find((f) => f.key === next);
+          ru.set_values[next] = field ? coerceSetValue(field, value) : value;
+          if (D._suggested) D._suggested.set_values = false;
+          markDirty();
+          repaint();
+        };
+      });
+      body.querySelectorAll('[data-set-value]').forEach((el) => {
+        const apply = () => {
+          const key = el.getAttribute('data-set-value');
+          const field = fieldsNow().find((f) => f.key === key);
+          ru.set_values = ru.set_values && typeof ru.set_values === 'object' ? ru.set_values : {};
+          ru.set_values[key] = coerceSetValue(field, el.value);
+          if (D._suggested) D._suggested.set_values = false;
+          markDirty();
+          if (el.tagName === 'SELECT') repaint();
+          else {
+            const summary = body.querySelector('.ix-summary-ok');
+            if (summary) summary.textContent = summaryText(liveLayout(), D, tables, fieldsNow());
+          }
+        };
+        el.onchange = apply;
+        if (el.tagName !== 'SELECT') el.oninput = apply;
+      });
       const fromBtn = body.querySelector('#ix-from-layout');
       if (fromBtn) fromBtn.onclick = async () => {
         const name = window.prompt('Name for the new table', `${layout.name} data`);
@@ -1057,6 +1233,7 @@
         clear_keys: (D.row_update && D.row_update.clear_keys) || [],
         log_table_id: (D.row_update && D.row_update.log_table_id) || null,
         stamp_key: (D.row_update && D.row_update.stamp_key) || '',
+        set_values: (D.row_update && D.row_update.set_values && typeof D.row_update.set_values === 'object' && !Array.isArray(D.row_update.set_values)) ? D.row_update.set_values : {},
       },
     };
   }
