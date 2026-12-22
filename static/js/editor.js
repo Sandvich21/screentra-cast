@@ -1945,8 +1945,8 @@ const Editor = {
     const events = dockClosed ? 'none' : 'auto';
     const choiceShell = sharedInteractive && RipleyInteractive.choiceStyled && RipleyInteractive.choiceStyled(w);
     const modernShell = choiceShell || (sharedInteractive && previewLayout && RipleyInteractive.isModern(previewLayout));
-    return `<div class="interactive-widget${modernShell ? ' ix-shell' : ''} ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" data-wtype="${this.esc(w.type || w.widget_type || '')}" style="left:${x}%;top:${y}%;width:${drawWidth}%;height:${drawHeight}%;z-index:${z};transform:${transform};transform-origin:center center;opacity:${opacity};pointer-events:${events};will-change:transform,opacity${modernShell ? ';overflow:hidden' : ''}">
-      <div class="interactive-widget-content${sharedInteractive ? ' ix-shared' : ''}"${w.type === 'button' ? ` style="opacity:${this._buttonOpacityPercent(w.props?.opacity) / 100};"` : ''}>${this.layoutWidgetInner(w)}</div>
+    return `<div class="interactive-widget${modernShell ? ' ix-shell' : ''} ${this.esc(sel)}" data-id="${this.esc(w.id)}" data-type="layout" data-wtype="${this.esc(w.type || w.widget_type || '')}" style="left:${x}%;top:${y}%;width:${drawWidth}%;height:${drawHeight}%;z-index:${z};transform:${transform};transform-origin:center center;opacity:${opacity};pointer-events:${events};will-change:transform,opacity">
+      <div class="interactive-widget-content${sharedInteractive ? ' ix-shared' : ''}${modernShell ? ' ix-shell-clip' : ''}"${w.type === 'button' ? ` style="opacity:${this._buttonOpacityPercent(w.props?.opacity) / 100};"` : ''}>${this.layoutWidgetInner(w)}</div>
       ${touchBadge}
       <div class="rotation-handle" title="Drag to rotate" aria-label="Drag to rotate">↻</div>
       ${this.ixDataLinkLabelHtml ? this.ixDataLinkLabelHtml(w, label) : `<div class="interactive-widget-label"><span class="interactive-widget-label-text">${this.esc(label)}</span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-ne"></span><span class="interactive-widget-label-arrow interactive-widget-label-arrow-sw"></span></div>`}
@@ -3094,6 +3094,7 @@ const Editor = {
       const selected = this.selectedWidget;
       const selectedType = selected && (selected.type || selected.widget_type);
       if (this.paneMode === 'data' || selectedType === 'directory-person' || selectedType === 'checkin-lookup' || selectedType === 'dropdown') this.renderProps();
+      if (this._ixDataPopover && this.ixPaintDataLinkPopover) this.ixPaintDataLinkPopover();
     });
   },
 
@@ -3416,6 +3417,7 @@ const Editor = {
         this._dirCtx.loadingField = null;
         this._dirCtx.fields[id] = detail || { fields: [] };
         if (this.paneMode === 'data' || (this.selectedWidget && this.selectedWidget.id === w.id)) this.renderProps();
+        if (this._ixDataPopover && this._ixDataPopover.widgetId === w.id && this.ixPaintDataLinkPopover) this.ixPaintDataLinkPopover();
       }).catch(() => { if (this._dirCtx) this._dirCtx.loadingField = null; });
     });
   },

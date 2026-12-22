@@ -17,7 +17,9 @@
 .canvas-preview-resolution select { padding:.2rem .4rem; border-radius:6px; border:1px solid var(--border,#30363d); background:var(--bg,#0d1117); color:var(--text,#e6edf3); }
 .keyboard-toolbar { position:relative; display:flex; align-items:center; gap:.2rem; }
 .keyboard-settings-popover { position:absolute; top:calc(100% + 6px); left:0; z-index:30; width:min(320px, 80vw); padding:.7rem; border:1px solid var(--border,#30363d); border-radius:8px; background:var(--bg-card,#161b22); box-shadow:0 12px 28px rgba(0,0,0,.35); }
-.interactive-widget.ix-shell { overflow:hidden; align-items:stretch; justify-content:stretch; }
+.interactive-widget.ix-shell { overflow:visible; align-items:stretch; justify-content:stretch; }
+.interactive-widget.ix-shell > .interactive-widget-content,
+.interactive-widget-content.ix-shell-clip { overflow:hidden; }
 .interactive-widget-content:not(.ix-shared) label, .interactive-widget-content:not(.ix-shared) fieldset { width:100%; color:#fff; border:0; font-size:clamp(.65rem, 1.2cqw, 1.2rem); }
 .interactive-widget-content:not(.ix-shared) select, .interactive-widget-content:not(.ix-shared) input[type="text"] { width:100%; margin-top:.25rem; padding:.4rem .55rem; border-radius:8px; border:1px solid rgba(255,255,255,.25); background:rgba(0,0,0,.45); color:#fff; }
 .interactive-check { display:block; margin:.18rem 0; }
