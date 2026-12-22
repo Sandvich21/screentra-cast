@@ -2,6 +2,14 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.12] — 2026-12-22 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.12.md`](docs/release-notes/2026-12-22-0.1.22-rc.12.md). Not the latest stable release; `v0.1.20` is.
+
+### Changed
+
+- **Data panel scoped to the selected widget (PR #28).** When a widget is selected, the Data tab shows only that widget's data properties, with a compact name/type header and a **Layout data settings** link. Layout-wide destinations, submission settings, warnings, and other widgets' mappings stay on the layout view shown when nothing is selected.
+
 ## [v0.1.22-rc.11] — 2026-12-22 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.11.md`](docs/release-notes/2026-12-22-0.1.22-rc.11.md). Not the latest stable release; `v0.1.20` is.
