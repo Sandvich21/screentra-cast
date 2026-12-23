@@ -199,6 +199,10 @@ pub fn printer_json(r: &[DVal]) -> Value {
     })
 }
 
+fn parse_geom(v: &DVal) -> f32 {
+    v.s().parse::<f32>().ok().or_else(|| v.int().map(|n| n as f32)).unwrap_or(0.0)
+}
+
 pub async fn load_template(repo: &ClientRepository, layout_id: &str) -> Result<Value, String> {
     let rows = q(
         repo,
@@ -207,7 +211,7 @@ pub async fn load_template(repo: &ClientRepository, layout_id: &str) -> Result<V
         &[DVal::t(layout_id)],
     ).await?;
     let r = rows.first().ok_or("label template not found")?;
-    let widgets = q(repo, "SELECT id, widget_type, x, y, w, h, z, props FROM widgets WHERE layout_id = ?1 ORDER BY z, id", &[DVal::t(layout_id)]).await?;
+    let widgets = q(repo, "SELECT id, widget_type, x::text, y::text, w::text, h::text, z, props FROM widgets WHERE layout_id = ?1 ORDER BY z, id", &[DVal::t(layout_id)]).await?;
     let bindings = q(repo, "SELECT widget_id, source, field_id, builtin_key, format, prefix FROM label_bindings WHERE layout_id = ?1", &[DVal::t(layout_id)]).await?;
     Ok(json!({
         "layout_id": r[0].s(),
@@ -221,10 +225,10 @@ pub async fn load_template(repo: &ClientRepository, layout_id: &str) -> Result<V
         "name": r[8].s(),
         "widgets": widgets.iter().map(|w| json!({
             "id": w[0].s(), "widget_type": w[1].s(),
-            "x": w[2].s().parse::<f32>().unwrap_or(0.0),
-            "y": w[3].s().parse::<f32>().unwrap_or(0.0),
-            "w": w[4].s().parse::<f32>().unwrap_or(0.0),
-            "h": w[5].s().parse::<f32>().unwrap_or(0.0),
+            "x": parse_geom(&w[2]),
+            "y": parse_geom(&w[3]),
+            "w": parse_geom(&w[4]),
+            "h": parse_geom(&w[5]),
             "z": w[6].int().unwrap_or(0),
             "props": serde_json::from_str::<Value>(&w[7].s()).unwrap_or(json!({})),
         })).collect::<Vec<_>>(),
@@ -452,5 +456,78 @@ mod tests {
         assert_eq!(mismatch_action("dk-1201", "dk-1201", false), "print");
         assert_eq!(mismatch_action("dk-1201", "dk-1202", false), "hold");
         assert_eq!(mismatch_action("dk-1201", "dk-1202", true), "scale");
+    }
+
+    fn sample_label_layout(id: &str) -> crate::models::Layout {
+        crate::models::Layout {
+            id: id.into(),
+            name: "Geometry round trip".into(),
+            widgets: vec![
+                crate::models::Widget { id: format!("{id}-border"), widget_type: crate::models::WidgetType::Rectangle, x: 2.0, y: 2.0, w: 96.0, h: 96.0, z: 1, props: json!({"fill": false}) },
+                crate::models::Widget { id: format!("{id}-title"), widget_type: crate::models::WidgetType::Text, x: 8.0, y: 10.0, w: 84.0, h: 18.0, z: 2, props: json!({"text":"VISITOR","font_size":22,"align":"center","bold":true}) },
+                crate::models::Widget { id: format!("{id}-qr"), widget_type: crate::models::WidgetType::Qr, x: 70.0, y: 70.0, w: 22.0, h: 22.0, z: 3, props: json!({"source":"builtin","builtin_key":"record_id"}) },
+            ],
+            interactive: false,
+            canvas_orientation: "portrait".into(),
+            folder_id: None,
+            page_type: "single".into(),
+            timing_mode: "global".into(),
+            duration: 15,
+            shuffle: false,
+            items: vec![],
+            created_at: "2026-12-23T00:00:00Z".into(),
+            updated_at: "2026-12-23T00:00:00Z".into(),
+            data_capture: None,
+            interactive_theme: None,
+            kind: "label".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn label_widget_geometry_round_trips_from_postgres_floats() {
+        let repo = crate::test_db::repo().await;
+        store::ensure_ready(&repo).await.expect("seed");
+        let id = format!("label-geom-{}", uuid::Uuid::new_v4());
+        repo.save_layout(&sample_label_layout(&id)).await.expect("save layout");
+        x(&repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at) VALUES (?1,NULL,'dk-1201',90,'fixed',true,'{}',?2,?2)", &[DVal::t(&id), DVal::t("2026-12-23T00:00:00Z")]).await.expect("insert template");
+
+        let stored = q(&repo, "SELECT x::text, y::text, w::text, h::text FROM widgets WHERE id=?1", &[DVal::t(format!("{id}-title"))]).await.expect("stored geometry");
+        assert_eq!(stored[0][0].s().parse::<f32>().unwrap(), 8.0);
+        assert_eq!(stored[0][1].s().parse::<f32>().unwrap(), 10.0);
+
+        let loaded = load_template(&repo, &id).await.expect("load template");
+        let widgets = loaded["widgets"].as_array().expect("widgets");
+        let title = widgets.iter().find(|w| w["id"] == json!(format!("{id}-title"))).expect("title widget");
+        assert_eq!(title["x"].as_f64().unwrap(), 8.0);
+        assert_eq!(title["y"].as_f64().unwrap(), 10.0);
+        assert_eq!(title["w"].as_f64().unwrap(), 84.0);
+        assert_eq!(title["h"].as_f64().unwrap(), 18.0);
+        assert!(widgets.iter().all(|w| w["w"].as_f64().unwrap() > 0.0 && w["h"].as_f64().unwrap() > 0.0), "saved sizes must survive the load");
+
+        let size = store::get_size(&repo, "dk-1201").await.expect("size").expect("dk-1201");
+        let png = render_template(&repo, &loaded, &size, None, None, true).await.expect("preview");
+        let (width, height, pixels) = crate::printing::png1::decode_png_luma(&png).expect("decode preview");
+        assert_eq!((width, height), (306, 991));
+        let mut ink_outside_corner = false;
+        for y in 0..height {
+            for x in 0..width {
+                if pixels[(y * width + x) as usize] == 0 && !(x >= 272 && y <= 42) {
+                    ink_outside_corner = true;
+                }
+            }
+        }
+        assert!(ink_outside_corner, "preview must paint widgets across the label, not only the rotated top-right corner");
+    }
+
+    #[tokio::test]
+    async fn dval_reads_double_precision_widget_columns() {
+        let repo = crate::test_db::repo().await;
+        let id = format!("float-probe-{}", uuid::Uuid::new_v4());
+        repo.save_layout(&sample_label_layout(&id)).await.expect("save layout");
+        let rows = q(&repo, "SELECT x, y, w, h FROM widgets WHERE id=?1", &[DVal::t(format!("{id}-title"))]).await.expect("read floats");
+        assert_eq!(rows[0][0].s().parse::<f32>().unwrap(), 8.0);
+        assert_eq!(rows[0][1].s().parse::<f32>().unwrap(), 10.0);
+        assert_eq!(rows[0][2].s().parse::<f32>().unwrap(), 84.0);
+        assert_eq!(rows[0][3].s().parse::<f32>().unwrap(), 18.0);
     }
 }

@@ -31,6 +31,7 @@ where
         .route("/api/label-templates", get(list_templates).post(create_template))
         .route("/api/label-templates/auto-generate", post(auto_generate))
         .route("/api/label-templates/{id}", get(get_template).patch(patch_template).delete(delete_template))
+        .route("/api/label-templates/{id}/duplicate", post(duplicate_template))
         .route("/api/label-templates/{id}/preview", post(preview_template))
         .route("/api/layouts/{id}/print-triggers", get(get_triggers).put(put_triggers))
         .route("/api/print-jobs", get(list_jobs).post(create_job))
@@ -356,6 +357,37 @@ async fn patch_template(State(repo): State<ClientRepository>, Path(id): Path<Str
     }
 }
 
+async fn duplicate_template(State(repo): State<ClientRepository>, Path(id): Path<String>, principal: Option<Extension<AuthenticatedPrincipal>>) -> Response {
+    let current = match jobs::load_template(&repo, &id).await {
+        Ok(t) => t,
+        Err(_) => return err(StatusCode::NOT_FOUND, "Label template not found"),
+    };
+    let mut body = current.clone();
+    body["name"] = json!(format!("{} copy", current["name"].as_str().unwrap_or("Label")));
+    if let Some(widgets) = body.get_mut("widgets").and_then(Value::as_array_mut) {
+        let mut map = std::collections::HashMap::new();
+        for widget in widgets.iter_mut() {
+            let old = widget.get("id").and_then(Value::as_str).unwrap_or("w").to_string();
+            let new_id = store::new_id();
+            map.insert(old, new_id.clone());
+            widget["id"] = json!(new_id);
+        }
+        if let Some(bindings) = body.get_mut("bindings").and_then(Value::as_array_mut) {
+            for binding in bindings {
+                if let Some(old) = binding.get("widget_id").and_then(Value::as_str).map(str::to_string) {
+                    if let Some(new_id) = map.get(&old) {
+                        binding["widget_id"] = json!(new_id);
+                    }
+                }
+            }
+        }
+    }
+    match save_template(&repo, None, body, principal.as_ref().map(|p| p.username.as_str())).await {
+        Ok(t) => (StatusCode::CREATED, Json(t)).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 async fn delete_template(State(repo): State<ClientRepository>, Path(id): Path<String>, principal: Option<Extension<AuthenticatedPrincipal>>) -> Response {
     let _ = x(&repo, "DELETE FROM layouts WHERE id=?1 AND kind='label'", &[DVal::t(&id)]).await;
     audit(&repo, principal.as_ref().map(|p| &p.0), "label_template.delete", Some(&id), json!({})).await;
@@ -401,11 +433,13 @@ async fn save_template(repo: &ClientRepository, id: Option<String>, body: Value,
     let size_id = body.get("size_id").and_then(Value::as_str).unwrap_or("dk-1201");
     let table_id = body.get("table_id").and_then(Value::as_str);
     let rotation = body.get("rotation").and_then(Value::as_i64).unwrap_or(0);
-    x(repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, continuous_length_mm, monochrome_preview, options_json, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,CAST(?6 AS text)::double precision,true,?7,?8,?8) ON CONFLICT (layout_id) DO UPDATE SET table_id=EXCLUDED.table_id, size_id=EXCLUDED.size_id, rotation=EXCLUDED.rotation, length_mode=EXCLUDED.length_mode, continuous_length_mm=EXCLUDED.continuous_length_mm, options_json=EXCLUDED.options_json, updated_at=EXCLUDED.updated_at", &[
+    let monochrome = body.get("monochrome_preview").and_then(Value::as_bool).unwrap_or(true);
+    x(repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, continuous_length_mm, monochrome_preview, options_json, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,CAST(?6 AS text)::double precision,(?9='true'),?7,?8,?8) ON CONFLICT (layout_id) DO UPDATE SET table_id=EXCLUDED.table_id, size_id=EXCLUDED.size_id, rotation=EXCLUDED.rotation, length_mode=EXCLUDED.length_mode, continuous_length_mm=EXCLUDED.continuous_length_mm, monochrome_preview=EXCLUDED.monochrome_preview, options_json=EXCLUDED.options_json, updated_at=EXCLUDED.updated_at", &[
         DVal::t(&layout_id), DVal::ot(table_id), DVal::t(size_id), DVal::i(rotation),
         DVal::t(body.get("length_mode").and_then(Value::as_str).unwrap_or("fixed")),
         DVal::ot(body.get("continuous_length_mm").and_then(Value::as_f64).map(|v| v.to_string()).as_deref()),
         DVal::t(body.get("options").cloned().unwrap_or(json!({})).to_string()), DVal::t(&stamp),
+        DVal::t(if monochrome { "true" } else { "false" }),
     ]).await?;
     x(repo, "DELETE FROM label_bindings WHERE layout_id=?1", &[DVal::t(&layout_id)]).await?;
     if let Some(bindings) = body.get("bindings").and_then(Value::as_array) {

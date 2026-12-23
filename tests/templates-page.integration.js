@@ -1,0 +1,23 @@
+#!/usr/bin/env node
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const root = path.join(__dirname, '..');
+function read(rel) { return fs.readFileSync(path.join(root, rel), 'utf8'); }
+function assert(cond, msg) { if (!cond) { console.error(msg); process.exit(1); } }
+
+const index = read('static/index.html');
+assert(index.includes('data-tab="all"') || read('static/js/templates-page.js').includes('data-tab="all"'), 'All tab');
+assert(read('static/js/templates-page.js').includes('data-tab="widget"'), 'Widget tab');
+assert(read('static/js/templates-page.js').includes('data-tab="page"'), 'Layout Page tab');
+assert(read('static/js/templates-page.js').includes('data-tab="label"'), 'Label tab');
+assert(read('static/js/templates-page.js').includes('templates-search'), 'search');
+assert(read('static/js/templates-page.js').includes('+ New') || index.includes('+ New'), 'new menu');
+assert(read('static/js/canvas-host.js').includes('LayoutModel.snapPosition'), 'shared snapping');
+assert(read('static/js/templates-page.js').includes('submitted_at'), 'built-in values');
+assert(read('static/js/templates-page.js').includes('insp-fill'), 'rectangle fill');
+assert(read('static/js/templates-page.js').includes('insp-src'), 'image source');
+assert(read('src/page_templates.rs').includes('strip_live_links'), 'save strips live links');
+assert(read('migrations/postgres/0028_page_templates.sql').includes('template_type'), 'additive migration');
+
+console.log('templates-page.integration.js ok');

@@ -8,7 +8,8 @@
     <link rel="stylesheet" href="/css/interactive-widgets.css?v=20261223-required-fields">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261222-data-pill-all">
     <link rel="stylesheet" href="/css/data-tables.css?v=20261222-data-reporting">
-    <link rel="stylesheet" href="/css/labels.css?v=20261223-label-print">
+    <link rel="stylesheet" href="/css/labels.css?v=20261223-templates">
+    <link rel="stylesheet" href="/css/templates.css?v=20261223-templates3">
 
 <style id="ripley-link-guard-style">
 .was-link,.ripley-was-link{display:inline-flex;align-items:center;gap:.45em;border:1px dashed rgba(125,211,252,.65);background:rgba(14,116,144,.16);color:#bae6fd;border-radius:999px;padding:.14em .55em;text-decoration:none;cursor:default;}
@@ -102,7 +103,7 @@
                     <span class="nav-icon">🗂</span><span class="nav-text">Data Tables</span>
                 </li>
                 <li class="nav-link" data-page="widget-templates">
-                    <span class="nav-icon">🎨</span><span class="nav-text">Widget Templates</span>
+                    <span class="nav-icon">🎨</span><span class="nav-text">Templates</span>
                 </li>
                 <li class="nav-link" data-page="schedules">
                     <span class="nav-icon">⏰</span><span class="nav-text">Schedules</span>
@@ -112,9 +113,6 @@
                 </li>
                 <li class="nav-link" data-page="google-directory">
                     <span class="nav-icon">👤</span><span class="nav-text">Google Workspace</span>
-                </li>
-                <li class="nav-link" data-page="labels">
-                    <span class="nav-icon">🏷️</span><span class="nav-text">Labels</span>
                 </li>
                 <li class="nav-link" data-page="printers">
                     <span class="nav-icon">🖨️</span><span class="nav-text">Printers</span>
@@ -163,6 +161,7 @@
                         <button id="btn-editor-undo" class="btn btn-secondary" type="button" title="Undo (Ctrl+Z)" aria-label="Undo" disabled style="padding:.3rem .6rem;">↶</button>
                         <button id="btn-editor-redo" class="btn btn-secondary" type="button" title="Redo (Ctrl+Shift+Z / Ctrl+Y)" aria-label="Redo" disabled style="padding:.3rem .6rem;">↷</button>
                         <button id="btn-editor-save" class="btn btn-success">Save</button>
+                        <button id="btn-editor-save-as-template" class="btn btn-secondary" type="button" title="Save this layout as a Layout Page template">Save as template</button>
                         <button id="btn-editor-delete" class="btn btn-danger">Delete</button>
                         <button id="btn-editor-publish" class="btn btn-primary" disabled title="Save the current layout and tell players to refresh">Publish</button>
                         <span id="editor-publish-status" role="status" aria-live="polite" style="font-size:.75rem;color:var(--text-dim);min-width:12rem;"></span>
@@ -332,7 +331,7 @@
             <!-- ── Widget Template Editor (page) ── -->
             <div id="page-widget-templates" class="page" style="flex-direction:column; height:calc(100vh - 60px); margin:0; padding:0;">
                 <div class="page-header" style="padding:1rem 1.5rem; border-bottom:1px solid var(--border,#333); display:flex; align-items:center; justify-content:space-between; flex-shrink:0;">
-                    <h2 style="margin:0;">🎨 Widget Templates</h2>
+                    <h2 style="margin:0;">Templates</h2>
                     <div style="display:flex; gap:.5rem; align-items:center;">
                         <button class="btn btn-accent" id="btn-reset-default-templates">↻ Default Templates</button>
                         <button class="btn btn-secondary" id="btn-import-template">⬆ Import</button>
@@ -371,7 +370,7 @@
                             <div style="text-align:center;">
                                 <div style="font-size:3rem; margin-bottom:1rem;">🎨</div>
                                 <div>Select a template from the sidebar to edit,</div>
-                                <div>or click <strong style="color:var(--accent,#4a90d9);">+ New Template</strong> to create one.</div>
+                                <div>or click <strong style="color:var(--accent,#4a90d9);">+ New</strong> to create one.</div>
                             </div>
                         </div>
                         <div id="tpl-page-form" style="display:none; flex:1; flex-direction:column; min-height:0;">
@@ -559,7 +558,7 @@
                 <div id="google-directory-root"></div>
             </div>
 
-            <div id="page-labels" class="page">
+            <div id="page-labels" class="page" hidden>
                 <div id="labels-root"></div>
             </div>
 
@@ -1177,7 +1176,8 @@
     <script src="/js/interactive-widgets.js?v=20261223-required-fields"></script>
     <script src="/js/data-table-datetime.js?v=20261223-datetime-format"></script>
     <script src="/js/inspector-schema.js?v=20261223-rc21"></script>
-    <script src="/js/editor.js?v=20261223-label-print"></script>
+    <script src="/js/editor.js?v=20261223-templates"></script>
+    <script src="/js/canvas-host.js?v=20261223-templates3"></script>
     <script src="/js/editor-data.js?v=20261223-rc21"></script>
     <script src="/js/widget-schemas.js?v=1789404930"></script>
     <script src="/js/widget-template-editor.js?v=1789404930"></script>
@@ -1200,9 +1200,10 @@
 <script defer src="/js/addon-manage.js?v=20261208-rc1"></script>
 <script defer src="/js/esign-bridge-admin.js?v=20261208-rc1"></script>
 <script defer src="/js/google-directory-admin.js?v=20261214-gdir"></script>
-<script defer src="/js/printers-admin.js?v=20261223-label-print"></script>
-<script defer src="/js/label-editor.js?v=20261223-label-print"></script>
-<script defer src="/js/app.js?v=20261223-label-print"></script>
+<script defer src="/js/printers-admin.js?v=20261223-templates2"></script>
+<script defer src="/js/label-editor.js?v=20261223-templates"></script>
+<script defer src="/js/templates-page.js?v=20261223-templates3"></script>
+<script defer src="/js/app.js?v=20261223-templates3"></script>
 <script defer src="/js/data-tables.js?v=20261223-label-print"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>

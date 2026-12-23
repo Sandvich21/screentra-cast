@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Templates page.** The sidebar item **Widget Templates** is now **Templates**. One page lists widget, layout page, and label templates with All / Widget / Layout Page / Label tabs, search, and a **+ New** menu. Label templates open on the shared central editing canvas. The separate Labels sidebar item is gone; `#labels` and `page=labels` still open Templates on the Label tab.
+- **Layout page templates.** Saved in the existing `templates` table (migration `0028_page_templates`). **Save layout as template** and **Create layout from template** keep widgets, styling, and page settings, and clear live table/field bindings, print triggers, e-sign bindings, and directory-row match/update targets so a new layout does not write to an existing table or fire a print trigger.
+
+### Fixed
+
+- **Label widget geometry.** `GET /api/label-templates/{id}` and preview now read `widgets.x/y/w/h` (`double precision`) instead of treating those columns as text, which previously collapsed every widget to `(0, 0)` size `0×0`.
+- **QL-800 discovery.** The client printer helper reports one physical printer with its USB serial when `/dev/usb/lp*` and sysfs both see the same device.
+- **Media type.** Status parsing accepts Brother `0x0A`/`0x0B` as well as `0x4A`/`0x4B`. Live QL-800 status bytes were not re-captured in this change.
+
 ## [v0.1.22-rc.22] — 2026-12-23 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.22.md`](docs/release-notes/2026-12-23-0.1.22-rc.22.md). Not the latest stable release; `v0.1.20` is.

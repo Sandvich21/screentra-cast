@@ -104,6 +104,28 @@ class RasterTests(unittest.TestCase):
         empty = raster.parse_status(b"")
         self.assertEqual(empty["error"], "editor_lite_on")
 
+    def _status(self, media_type, width=29, length=90):
+        buf = bytearray(32)
+        buf[0] = 0x80
+        buf[1] = 0x20
+        buf[4] = 0x38
+        buf[10] = width
+        buf[11] = media_type
+        buf[17] = length
+        return raster.parse_status(bytes(buf))
+
+    def test_status_media_type_accepts_print_and_legacy_bytes(self):
+        self.assertEqual(self._status(0x0B)["media_type"], "die_cut")
+        self.assertEqual(self._status(0x4B)["media_type"], "die_cut")
+        self.assertEqual(self._status(0x0A, length=0)["media_type"], "continuous")
+        self.assertEqual(self._status(0x4A, length=0)["media_type"], "continuous")
+        none = self._status(0x00, width=0, length=0)
+        self.assertEqual(none["media_type"], "none")
+        # Unknown type byte with DK-1201 dimensions still reports a loaded die-cut roll.
+        inferred = self._status(0x00, width=29, length=90)
+        self.assertEqual(inferred["media_type"], "die_cut")
+        self.assertEqual(inferred["media_type_byte"], 0x00)
+
     def test_dry_run_writes_file(self):
         png = make_png(306, 40)
         payload, _ = raster.build_raster(png, size_id="dk-1201")

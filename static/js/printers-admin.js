@@ -79,7 +79,7 @@
     const grouped = S.group ? S.groups.map((g) => `<h3>${esc(g.client_name || g.client_id)}</h3><table class="dt-grid"><thead><tr><th>Client</th><th>Model</th><th>Serial</th><th>Conn</th><th>Status</th><th>Detected roll</th><th>Effective roll</th><th>Last seen</th><th>Last print</th><th></th></tr></thead><tbody>${printerRows(g.printers || [])}</tbody></table>`).join('') : '';
     root().innerHTML = `<div>
       <h2 style="margin:0 0 .25rem;">Printers</h2>
-      <p style="margin:0 0 1rem;color:var(--text-dim,#888);">Brother QL-800 label printers on kiosk clients. Scan first, then add a discovered printer. Job history never includes field values.</p>
+      <p style="margin:0 0 1rem;color:var(--text-dim,#888);">Brother QL-800 label printers on kiosk clients. Scan first, then add a discovered printer. Job history never includes field values. <button type="button" class="btn btn-secondary btn-sm" id="pr-edit-labels">Edit label templates in Templates</button></p>
       <div id="pr-flash" role="status" style="min-height:1.2em;margin-bottom:.75rem;"></div>
       <div class="sys-card" style="padding:1rem 1.25rem;margin-bottom:1rem;display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;">
         <input id="pr-search" placeholder="Search client, model, serial, or roll" value="${esc(S.search)}" style="flex:1;min-width:220px;padding:.45rem .6rem;">
@@ -185,6 +185,13 @@
   }
 
   function bind() {
+    const editLabels = document.getElementById('pr-edit-labels');
+    if (editLabels) editLabels.onclick = (e) => {
+      e.preventDefault();
+      if (window.TemplatesPage) TemplatesPage._pendingTab = 'label';
+      const link = document.querySelector('.nav-link[data-page="widget-templates"]');
+      if (link) link.click();
+    };
     document.getElementById('pr-search').onchange = (e) => { S.search = e.target.value; load(); };
     document.getElementById('pr-group').onclick = () => { S.group = !S.group; load(); };
     document.getElementById('pr-scan').onclick = async () => {

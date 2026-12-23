@@ -100,38 +100,141 @@ def api(method, path, body=None, timeout=30):
         return 0, {"error": str(err)}
 
 
-def list_usb_printers():
-    found = []
-    for path in sorted(glob.glob("/dev/usb/lp*")):
-        found.append({"device": path, "model": "QL-800", "serial": Path(path).name, "vendor_id": "04f9", "product_id": "209b"})
-    sysfs = Path("/sys/bus/usb/devices")
+def _read_sysfs(path: Path) -> str:
+    try:
+        return path.read_text().strip()
+    except OSError:
+        return ""
+
+
+def _usb_device_for_lp(lp_name: str, usbmisc_root: Path, sysfs_root: Path):
+    """Resolve /dev/usb/lpN to the parent USB device under sysfs."""
+    start = usbmisc_root / lp_name / "device"
+    if not start.exists():
+        return None
+    try:
+        node = start.resolve()
+    except OSError:
+        return None
+    for _ in range(8):
+        if (node / "idVendor").is_file() and (node / "idProduct").is_file():
+            return node
+        if node.parent == node:
+            break
+        node = node.parent
+    # Fallback: match a sysfs USB node whose bus path is a prefix of the lp device.
+    if sysfs_root.is_dir():
+        try:
+            resolved = start.resolve()
+        except OSError:
+            return None
+        for candidate in sysfs_root.iterdir():
+            try:
+                if resolved == candidate.resolve() or candidate.resolve() in resolved.parents:
+                    if (candidate / "idVendor").is_file():
+                        return candidate
+            except OSError:
+                continue
+    return None
+
+
+def list_usb_printers(dev_glob="/dev/usb/lp*", sysfs_root="/sys/bus/usb/devices", usbmisc_root="/sys/class/usbmisc"):
+    sysfs = Path(sysfs_root)
+    usbmisc = Path(usbmisc_root)
+    by_key = {}
+
+    def remember(item):
+        serial = (item.get("serial") or "").strip()
+        device = item.get("device") or ""
+        key = serial if serial and not serial.startswith("lp") else (device or serial or item.get("model"))
+        existing = by_key.get(key)
+        if existing:
+            if not existing.get("device") and item.get("device"):
+                existing["device"] = item["device"]
+            if (not existing.get("serial") or str(existing.get("serial")).startswith("lp")) and serial and not serial.startswith("lp"):
+                existing["serial"] = serial
+            if item.get("model"):
+                existing["model"] = item["model"]
+            if item.get("vendor_id"):
+                existing["vendor_id"] = item["vendor_id"]
+            if item.get("product_id"):
+                existing["product_id"] = item["product_id"]
+            return
+        by_key[key] = item
+
     if sysfs.is_dir():
         for node in sysfs.iterdir():
             try:
-                vid = int((node / "idVendor").read_text().strip(), 16)
-                pid = int((node / "idProduct").read_text().strip(), 16)
-            except (OSError, ValueError):
+                vid = int(_read_sysfs(node / "idVendor"), 16)
+                pid = int(_read_sysfs(node / "idProduct"), 16)
+            except ValueError:
                 continue
             if vid != BROTHER_VID or pid not in QL_PIDS:
                 continue
-            serial = ""
-            try:
-                serial = (node / "serial").read_text().strip()
-            except OSError:
-                serial = node.name
+            serial = _read_sysfs(node / "serial") or node.name
             model = {0x209B: "QL-800", 0x209C: "QL-810W", 0x209D: "QL-820NWB"}.get(pid, "QL")
-            found.append({
+            remember({
                 "device": None,
                 "model": model,
-                "serial": serial or node.name,
+                "serial": serial,
                 "vendor_id": f"{vid:04x}",
                 "product_id": f"{pid:04x}",
+                "sysfs": str(node),
             })
-    # Deduplicate by serial.
-    uniq = {}
-    for item in found:
-        uniq[item["serial"]] = item
-    return list(uniq.values())
+
+    for path in sorted(glob.glob(dev_glob)):
+        lp_name = Path(path).name
+        usb = _usb_device_for_lp(lp_name, usbmisc, sysfs)
+        serial = ""
+        model = "QL-800"
+        vid_s, pid_s = "04f9", "209b"
+        if usb is not None:
+            serial = _read_sysfs(usb / "serial")
+            try:
+                vid = int(_read_sysfs(usb / "idVendor"), 16)
+                pid = int(_read_sysfs(usb / "idProduct"), 16)
+                vid_s, pid_s = f"{vid:04x}", f"{pid:04x}"
+                model = {0x209B: "QL-800", 0x209C: "QL-810W", 0x209D: "QL-820NWB"}.get(pid, "QL")
+            except ValueError:
+                pass
+            # Merge onto the sysfs entry for the same USB device when present.
+            for item in by_key.values():
+                if item.get("sysfs") and Path(item["sysfs"]).resolve() == usb.resolve():
+                    item["device"] = path
+                    if serial:
+                        item["serial"] = serial
+                    break
+            else:
+                remember({
+                    "device": path,
+                    "model": model,
+                    "serial": serial or lp_name,
+                    "vendor_id": vid_s,
+                    "product_id": pid_s,
+                })
+            continue
+        remember({
+            "device": path,
+            "model": model,
+            "serial": serial or lp_name,
+            "vendor_id": vid_s,
+            "product_id": pid_s,
+        })
+
+    printers = []
+    for item in by_key.values():
+        item.pop("sysfs", None)
+        printers.append(item)
+    # A leftover lpN entry and a serial entry for one physical printer: keep the serial.
+    serials = [p for p in printers if p.get("serial") and not str(p["serial"]).startswith("lp")]
+    leftovers = [p for p in printers if not p.get("serial") or str(p["serial"]).startswith("lp")]
+    if len(serials) == 1 and leftovers:
+        if not serials[0].get("device"):
+            serials[0]["device"] = leftovers[0].get("device")
+        printers = serials + [p for p in leftovers if p.get("device") and p.get("device") != serials[0].get("device") and not str(p.get("serial") or "").startswith("lp")]
+        if not printers:
+            printers = serials
+    return printers
 
 
 def open_device(printer):
@@ -158,7 +261,10 @@ def query_status(handle):
             buf += chunk
         else:
             time.sleep(0.05)
-    return raster.parse_status(buf)
+    parsed = raster.parse_status(buf)
+    if os.environ.get("SCREENTRA_PRINTER_DEBUG"):
+        sys.stderr.write("ql status raw=%s parsed=%s\n" % (buf[:32].hex(), parsed))
+    return parsed
 
 
 def job_expired(job) -> bool:

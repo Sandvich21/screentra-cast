@@ -1,0 +1,544 @@
+/* Unified Templates page: widget, layout page, and label templates. */
+(function () {
+  'use strict';
+
+  const S = {
+    tab: 'all',
+    search: '',
+    widgetType: '',
+    items: [],
+    current: null,
+    host: null,
+    sizes: [],
+    tables: [],
+    fields: [],
+    dirty: false,
+  };
+
+  const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+  function app() { return window.App || (typeof App !== 'undefined' ? App : null); }
+
+  async function api(method, url, body, raw) {
+    const init = { method, headers: {} };
+    if (body !== undefined) { init.headers['Content-Type'] = 'application/json'; init.body = JSON.stringify(body); }
+    const res = await fetch(url, init);
+    if (raw) return res;
+    const text = await res.text();
+    let data; try { data = text ? JSON.parse(text) : {}; } catch (_) { data = { error: text }; }
+    if (!res.ok) throw new Error((data && data.error) || ('HTTP ' + res.status));
+    return data;
+  }
+
+  function pageRoot() { return document.getElementById('page-widget-templates'); }
+
+  function ensureShell() {
+    const page = pageRoot();
+    if (!page || page.dataset.templatesShell === '1') return;
+    page.dataset.templatesShell = '1';
+    const heading = page.querySelector('.page-header h2');
+    if (heading) heading.textContent = 'Templates';
+    const headerActions = page.querySelector('.page-header > div');
+    if (headerActions && !document.getElementById('tpl-new-menu')) {
+      const neu = document.getElementById('btn-new-template-page');
+      if (neu) neu.style.display = 'none';
+      headerActions.insertAdjacentHTML('beforeend', `
+        <div class="templates-new-menu" id="tpl-new-menu">
+          <button type="button" class="btn btn-success" id="tpl-new-toggle">+ New</button>
+          <div class="menu">
+            <button type="button" data-new="widget">New widget template</button>
+            <button type="button" data-new="page-signage">New layout page template (Signage)</button>
+            <button type="button" data-new="page-interactive">New layout page template (Interactive)</button>
+            <button type="button" data-new="label">New label template</button>
+            <button type="button" data-new="label-auto">Auto-generate label</button>
+          </div>
+        </div>`);
+    }
+    if (!document.getElementById('templates-tabs')) {
+      page.querySelector('.page-header').insertAdjacentHTML('afterend', `
+        <div class="templates-toolbar">
+          <div class="templates-tabs" id="templates-tabs">
+            <button type="button" class="btn btn-secondary btn-sm active" data-tab="all">All</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-tab="widget">Widget</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-tab="page">Layout Page</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-tab="label">Label</button>
+          </div>
+          <input type="search" id="templates-search" placeholder="Search templates" style="min-width:180px;">
+          <span id="templates-save-status" role="status"></span>
+        </div>`);
+    }
+    if (!document.getElementById('templates-shared-editor')) {
+      const split = document.getElementById('tpl-page-sidebar') && document.getElementById('tpl-page-sidebar').parentElement;
+      (split || page).insertAdjacentHTML('beforeend', `
+        <div id="templates-shared-editor" hidden style="display:none; flex:1; min-height:0; flex-direction:column;">
+          <div class="templates-toolbar">
+            <input id="templates-doc-name" class="text-input" placeholder="Template name">
+            <button type="button" class="btn btn-secondary btn-sm" id="templates-undo">Undo</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="templates-redo">Redo</button>
+            <button type="button" class="btn btn-success btn-sm" id="templates-save">Save</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="templates-dup">Duplicate</button>
+            <button type="button" class="btn btn-danger btn-sm" id="templates-del">Delete</button>
+            <button type="button" class="btn btn-secondary btn-sm" id="templates-create-layout" hidden>Create layout from template</button>
+            <span id="templates-label-tools" hidden>
+              <label>Size <select id="templates-label-size"></select></label>
+              <label>Table <select id="templates-label-table"><option value="">None</option></select></label>
+              <label>Rotation <select id="templates-label-rot"><option value="0">0°</option><option value="90">90°</option></select></label>
+              <label><input type="checkbox" id="templates-label-mono"> Monochrome preview</label>
+              <button type="button" class="btn btn-secondary btn-sm" id="templates-label-preview">Preview with sample</button>
+            </span>
+          </div>
+          <div class="templates-rulers" id="templates-rulers"></div>
+          <div class="templates-main">
+            <div class="templates-stage-wrap">
+              <div id="templates-palette" class="templates-toolbar"></div>
+              <div id="templates-canvas" class="canvas-host-stage"></div>
+              <div id="templates-preview-box"></div>
+            </div>
+            <aside class="templates-inspector" id="templates-inspector"></aside>
+          </div>
+        </div>`);
+    }
+  }
+
+  async function refreshList() {
+    const [library, widgets] = await Promise.all([
+      api('GET', '/api/template-library').catch(() => ({ templates: [] })),
+      API.listWidgetPresets().catch(() => []),
+    ]);
+    const items = (library.templates || []).slice();
+    if (!items.some((i) => i.type === 'widget')) {
+      (widgets || []).forEach((w) => items.push({ type: 'widget', id: w.id, name: w.name, subtype: w.widget_type, updated_at: w.updated_at }));
+    }
+    S.items = items;
+    renderList();
+  }
+
+  function filteredItems() {
+    return S.items.filter((item) => {
+      if (S.tab !== 'all' && item.type !== S.tab) return false;
+      if (S.tab === 'widget' && S.widgetType && item.subtype !== S.widgetType) return false;
+      if (S.search && !String(item.name || '').toLowerCase().includes(S.search)) return false;
+      return true;
+    });
+  }
+
+  function renderList() {
+    const list = document.getElementById('tpl-page-list');
+    if (!list) return;
+    const items = filteredItems();
+    list.innerHTML = items.map((item) => `
+      <div class="templates-item${S.current && S.current.id === item.id && S.current.type === item.type ? ' active' : ''}" data-type="${esc(item.type)}" data-id="${esc(item.id)}">
+        <div class="templates-badge">${item.type === 'page' ? 'Layout Page' : item.type}</div>
+        <div>${esc(item.name)}</div>
+        <div class="templates-badge">${esc(item.subtype || '')}</div>
+      </div>`).join('') || '<p style="color:#888;padding:.5rem;">No templates match.</p>';
+    list.querySelectorAll('.templates-item').forEach((el) => {
+      el.onclick = () => openItem(el.dataset.type, el.dataset.id);
+    });
+  }
+
+  function showWidgetEditor(show) {
+    const widgetEditor = document.getElementById('tpl-page-editor');
+    const shared = document.getElementById('templates-shared-editor');
+    const legacySearch = document.getElementById('tpl-page-search');
+    if (widgetEditor) widgetEditor.style.display = show ? 'flex' : 'none';
+    if (legacySearch) legacySearch.style.display = 'none';
+    if (shared) { shared.hidden = show; shared.style.display = show ? 'none' : 'flex'; }
+  }
+
+  async function openItem(type, id) {
+    S.current = { type, id };
+    renderList();
+    if (type === 'widget') {
+      showWidgetEditor(true);
+      if (app()) await app().openTemplateEditor(id);
+      mountWidgetCanvas();
+      await refreshList();
+      return;
+    }
+    showWidgetEditor(false);
+    if (type === 'page') await openPage(id);
+    if (type === 'label') await openLabel(id);
+  }
+
+  function mountWidgetCanvas() {
+    const stage = document.getElementById('tpl-preview');
+    if (!stage || !window.CanvasHost || !app()) return;
+    const AppRef = app();
+    const size = AppRef._normalTemplateCanvasSize ? AppRef._normalTemplateCanvasSize() : { width: 400, height: 240 };
+    const widgets = (AppRef._tplElements || []).map((el) => ({
+      id: el.id,
+      widget_type: el.type,
+      x: ((Number(el.x) || 0) / size.width) * 100,
+      y: ((Number(el.y) || 0) / size.height) * 100,
+      w: ((Number(el.width) || 120) / size.width) * 100,
+      h: ((Number(el.height) || 80) / size.height) * 100,
+      z: Number(el.z) || 0,
+      props: el.props || {},
+      _src: el,
+    }));
+    if (S.host) S.host.destroy();
+    S.host = new CanvasHost({
+      stage,
+      mode: 'widget',
+      canvas: size,
+      statusEl: document.getElementById('templates-save-status'),
+      renderWidget: (w) => {
+        const p = (w._src && w._src.props) || w.props || {};
+        return '<span>' + esc(p.text || p.label || p.default_text || w.widget_type) + '</span>';
+      },
+      onSelect: (w) => { AppRef._tplSelectedElementId = w ? w.id : null; AppRef._renderTemplateElementProps && AppRef._renderTemplateElementProps(); },
+      onChange: (next) => {
+        AppRef._tplElements = next.map((w) => {
+          const src = (AppRef._tplElements || []).find((e) => e.id === w.id) || w._src || {};
+          return Object.assign({}, src, {
+            id: w.id, type: w.widget_type || src.type,
+            x: (w.x / 100) * size.width, y: (w.y / 100) * size.height,
+            width: (w.w / 100) * size.width, height: (w.h / 100) * size.height,
+            z: w.z, props: w.props || src.props || {},
+          });
+        });
+        AppRef._updateRawPropsView && AppRef._updateRawPropsView();
+        S.dirty = true;
+      },
+    });
+    S.host.setDocument({ mode: 'widget', canvas: size, widgets });
+  }
+
+  function ensureHost(mode, canvas, widgets, extra) {
+    const stage = document.getElementById('templates-canvas');
+    if (S.host) S.host.destroy();
+    S.host = new CanvasHost(Object.assign({
+      stage,
+      inspector: document.getElementById('templates-inspector'),
+      statusEl: document.getElementById('templates-save-status'),
+      mode,
+      canvas,
+      safeArea: mode === 'label',
+      renderWidget: (w) => {
+        const p = w.props || {};
+        if (w.widget_type === 'image' && (p.url || p.src)) return '<img src="' + esc(p.url || p.src) + '" alt="" style="width:100%;height:100%;object-fit:contain;">';
+        const align = p.align || 'left';
+        return '<span style="display:block;width:100%;text-align:' + esc(align) + ';">' + esc(p.text || p.content || p.label || p.field_key || w.widget_type) + '</span>';
+      },
+      onChange: () => { S.dirty = true; },
+      onSelect: () => renderModeInspector(),
+    }, extra || {}));
+    S.host.setDocument({ mode, canvas, widgets });
+  }
+
+  async function openPage(id) {
+    const metaList = await api('GET', '/api/templates');
+    const meta = (metaList || []).find((t) => t.id === id) || { name: 'Layout page' };
+    const layout = await api('GET', '/api/templates/' + encodeURIComponent(id));
+    S.current = { type: 'page', id, layout, name: meta.name || layout.name };
+    document.getElementById('templates-doc-name').value = S.current.name;
+    document.getElementById('templates-create-layout').hidden = false;
+    document.getElementById('templates-label-tools').hidden = true;
+    document.getElementById('templates-rulers').textContent = (layout.canvas_orientation || 'landscape') + ' · ' + (layout.interactive ? 'Interactive' : 'Signage') + ' · live table, print, and e-sign links are cleared on save';
+    document.getElementById('templates-palette').innerHTML = ['text', 'image', 'clock', 'rectangle', 'textbox', 'button', 'dropdown'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('');
+    const widgets = (layout.widgets || []).map((w) => ({ id: w.id, widget_type: w.widget_type || w.type, x: w.x, y: w.y, w: w.w, h: w.h, z: w.z, props: w.props || {} }));
+    const canvas = layout.canvas_orientation === 'portrait' ? { width: 1080, height: 1920 } : { width: 1920, height: 1080 };
+    ensureHost('page', canvas, widgets);
+    bindSharedChrome();
+    bindPalette();
+  }
+
+  async function openLabel(id) {
+    const [tpl, sizes, tables] = await Promise.all([
+      api('GET', '/api/label-templates/' + encodeURIComponent(id)),
+      api('GET', '/api/label-sizes'),
+      api('GET', '/api/data/tables').catch(() => ({ tables: [] })),
+    ]);
+    S.sizes = (sizes.sizes || []).filter((s) => !s.archived_at);
+    S.tables = tables.tables || tables || [];
+    S.current = { type: 'label', id, label: tpl };
+    if (tpl.table_id) {
+      const detail = await api('GET', '/api/data/tables/' + encodeURIComponent(tpl.table_id)).catch(() => ({ fields: [] }));
+      S.fields = detail.fields || [];
+    } else S.fields = [];
+    document.getElementById('templates-doc-name').value = tpl.name || '';
+    document.getElementById('templates-create-layout').hidden = true;
+    document.getElementById('templates-label-tools').hidden = false;
+    const sizeSel = document.getElementById('templates-label-size');
+    sizeSel.innerHTML = S.sizes.map((s) => `<option value="${esc(s.id)}" ${tpl.size_id === s.id ? 'selected' : ''}>${esc((s.dk_code || '') + ' ' + s.name)}</option>`).join('');
+    const tableSel = document.getElementById('templates-label-table');
+    tableSel.innerHTML = '<option value="">None</option>' + S.tables.map((t) => `<option value="${esc(t.id)}" ${tpl.table_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
+    document.getElementById('templates-label-rot').value = Number(tpl.rotation) === 90 ? '90' : '0';
+    document.getElementById('templates-label-mono').checked = tpl.monochrome_preview !== false;
+    const size = S.sizes.find((s) => s.id === tpl.size_id) || { printable_w: 306, printable_l: 991, width_mm: 29, length_mm: 90.3 };
+    let w = size.printable_w || 306, h = size.printable_l || 991;
+    if (Number(tpl.rotation) === 90) { const t = w; w = h; h = t; }
+    document.getElementById('templates-rulers').textContent = `${size.width_mm} mm × ${size.length_mm || size.default_length_mm || ''} mm · ${w} × ${h} dots · 300 dpi`;
+    document.getElementById('templates-palette').innerHTML = ['text', 'image', 'qr', 'rectangle', 'line'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('') +
+      '<div id="templates-label-fields" style="margin-top:.4rem;">' + (S.fields.map((f) => `<div class="lb-field" draggable="true" data-field-id="${esc(f.id)}" data-field-key="${esc(f.key || f.field_key)}">${esc(f.label)}</div>`).join('') || 'Link a table to pull fields.') + '</div>';
+    ensureHost('label', { width: w, height: h }, (tpl.widgets || []).map((wd) => Object.assign({}, wd)));
+    bindSharedChrome();
+    bindPalette();
+    bindLabelTools();
+  }
+
+  function renderModeInspector() {
+    const box = document.getElementById('templates-inspector');
+    if (!box || !S.host) return;
+    const w = S.host.selected();
+    let extra = '<div data-mode-inspector></div>';
+    if (w && S.current && S.current.type === 'label') {
+      const p = w.props || {};
+      const binding = ((S.current.label && S.current.label.bindings) || []).find((b) => b.widget_id === w.id) || {};
+      extra = `<div data-mode-inspector>
+        <label>Text <input id="insp-text" value="${esc(p.text || '')}"></label>
+        <label>Prefix <input id="insp-prefix" value="${esc(p.prefix || binding.prefix || '')}"></label>
+        <label>Font size <input id="insp-size" type="number" value="${esc(p.font_size || 18)}"></label>
+        <label><input id="insp-bold" type="checkbox" ${p.bold ? 'checked' : ''}> Bold</label>
+        <label>Align <select id="insp-align"><option value="left" ${!p.align || p.align === 'left' ? 'selected' : ''}>left</option><option value="center" ${p.align === 'center' ? 'selected' : ''}>center</option><option value="right" ${p.align === 'right' ? 'selected' : ''}>right</option></select></label>
+        <label>Date format <select id="insp-fmt"><option value="" ${!p.format && !binding.format ? 'selected' : ''}>raw</option><option value="short_datetime" ${(p.format || binding.format) === 'short_datetime' ? 'selected' : ''}>short_datetime</option><option value="date_only" ${(p.format || binding.format) === 'date_only' ? 'selected' : ''}>date_only</option><option value="time_24" ${(p.format || binding.format) === 'time_24' ? 'selected' : ''}>time_24</option></select></label>
+        <label>Field <select id="insp-field"><option value="">None</option>${S.fields.map((f) => `<option value="${esc(f.id)}" data-key="${esc(f.key || f.field_key)}" ${binding.field_id === f.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></label>
+        <label>Built-in <select id="insp-built"><option value="">None</option><option value="submitted_at" ${binding.builtin_key === 'submitted_at' ? 'selected' : ''}>Submitted date/time</option><option value="record_id" ${binding.builtin_key === 'record_id' ? 'selected' : ''}>Short record id</option><option value="client_name" ${binding.builtin_key === 'client_name' ? 'selected' : ''}>Client/kiosk name</option></select></label>
+        ${w.widget_type === 'image' ? `<label>Image URL <input id="insp-src" value="${esc(p.url || p.src || '')}"></label>` : ''}
+        ${w.widget_type === 'rectangle' ? `<label><input id="insp-fill" type="checkbox" ${p.fill ? 'checked' : ''}> Fill rectangle</label>` : ''}
+      </div>`;
+    } else if (w && S.current && S.current.type === 'page') {
+      const p = w.props || {};
+      extra = `<div data-mode-inspector>
+        <label>Label / text <input id="insp-text" value="${esc(p.content || p.text || p.label || '')}"></label>
+        <p class="tpl-field-help">Table, field, print, and e-sign links stay empty until you re-bind them on the created layout.</p>
+      </div>`;
+    }
+    const geomHost = document.createElement('div');
+    box.innerHTML = '';
+    S.host.inspector = geomHost;
+    S.host._renderInspector();
+    box.appendChild(geomHost);
+    box.insertAdjacentHTML('beforeend', extra);
+    bindInspectorFields();
+  }
+
+  function bindInspectorFields() {
+    const w = S.host && S.host.selected();
+    if (!w) return;
+    const apply = () => {
+      const p = w.props || (w.props = {});
+      const text = document.getElementById('insp-text');
+      if (text) { p.text = text.value; p.content = text.value; if (p.label != null || S.current.type === 'page') p.label = text.value; }
+      const prefix = document.getElementById('insp-prefix'); if (prefix) p.prefix = prefix.value;
+      const size = document.getElementById('insp-size'); if (size) p.font_size = Number(size.value || 18);
+      const bold = document.getElementById('insp-bold'); if (bold) p.bold = bold.checked;
+      const align = document.getElementById('insp-align'); if (align) p.align = align.value;
+      const fmt = document.getElementById('insp-fmt'); if (fmt) p.format = fmt.value;
+      const src = document.getElementById('insp-src'); if (src) { p.url = src.value; p.src = src.value; }
+      const fill = document.getElementById('insp-fill'); if (fill) p.fill = fill.checked;
+      if (S.current && S.current.type === 'label') {
+        S.current.label.bindings = (S.current.label.bindings || []).filter((b) => b.widget_id !== w.id);
+        const field = document.getElementById('insp-field');
+        const built = document.getElementById('insp-built');
+        if (field && field.value) {
+          p.source = 'field';
+          p.field_key = field.options[field.selectedIndex].dataset.key;
+          S.current.label.bindings.push({ widget_id: w.id, source: 'field', field_id: field.value, prefix: p.prefix, format: p.format });
+        } else if (built && built.value) {
+          p.source = 'builtin';
+          p.builtin_key = built.value;
+          S.current.label.bindings.push({ widget_id: w.id, source: 'builtin', builtin_key: built.value, format: p.format });
+        }
+        S.current.label.widgets = S.host.getWidgets();
+      }
+      S.dirty = true;
+      S.host.render();
+    };
+    ['insp-text', 'insp-prefix', 'insp-size', 'insp-bold', 'insp-align', 'insp-fmt', 'insp-field', 'insp-built', 'insp-src', 'insp-fill'].forEach((id) => {
+      const el = document.getElementById(id); if (el) el.onchange = apply;
+    });
+  }
+
+  function bindPalette() {
+    document.querySelectorAll('#templates-palette [data-add]').forEach((btn) => {
+      btn.onclick = () => {
+        const type = btn.dataset.add;
+        S.host.addWidget({ id: 'w-' + Date.now(), widget_type: type, x: 8, y: 8, w: 30, h: 12, z: (S.host.widgets.length + 1), props: { text: type === 'text' ? 'Text' : '', label: type, font_size: 18 } });
+      };
+    });
+    document.querySelectorAll('#templates-label-fields .lb-field').forEach((el) => {
+      el.ondragstart = (e) => e.dataTransfer.setData('text/plain', JSON.stringify({ field_id: el.dataset.fieldId, field_key: el.dataset.fieldKey, label: el.textContent }));
+    });
+    const canvas = document.getElementById('templates-canvas');
+    if (canvas) {
+      canvas.ondragover = (e) => e.preventDefault();
+      canvas.ondrop = (e) => {
+        e.preventDefault();
+        let data = {};
+        try { data = JSON.parse(e.dataTransfer.getData('text/plain') || '{}'); } catch (_) {}
+        if (!data.field_id || !S.host) return;
+        const id = 'f-' + Date.now();
+        S.host.addWidget({ id, widget_type: 'text', x: 8, y: 8, w: 80, h: 10, z: S.host.widgets.length + 1, props: { source: 'field', field_key: data.field_key, prefix: data.label + ': ', font_size: 16 } });
+        S.current.label.bindings = S.current.label.bindings || [];
+        S.current.label.bindings.push({ widget_id: id, source: 'field', field_id: data.field_id, prefix: data.label + ': ' });
+      };
+    }
+  }
+
+  function bindSharedChrome() {
+    const undo = document.getElementById('templates-undo'); if (undo) undo.onclick = () => S.host && S.host.undo();
+    const redo = document.getElementById('templates-redo'); if (redo) redo.onclick = () => S.host && S.host.redo();
+    const save = document.getElementById('templates-save'); if (save) save.onclick = saveCurrentSafe;
+    const dup = document.getElementById('templates-dup'); if (dup) dup.onclick = duplicateCurrent;
+    const del = document.getElementById('templates-del'); if (del) del.onclick = deleteCurrent;
+    const create = document.getElementById('templates-create-layout'); if (create) create.onclick = createLayout;
+  }
+
+  function bindLabelTools() {
+    const size = document.getElementById('templates-label-size');
+    if (size) size.onchange = () => { S.current.label.size_id = size.value; S.dirty = true; openLabel(S.current.id); };
+    const table = document.getElementById('templates-label-table');
+    if (table) table.onchange = async () => { S.current.label.table_id = table.value; await saveCurrent(); await openLabel(S.current.id); };
+    const rot = document.getElementById('templates-label-rot');
+    if (rot) rot.onchange = () => { S.current.label.rotation = Number(rot.value); S.dirty = true; openLabel(S.current.id); };
+    const mono = document.getElementById('templates-label-mono');
+    if (mono) mono.onchange = () => { S.current.label.monochrome_preview = mono.checked; S.dirty = true; };
+    const preview = document.getElementById('templates-label-preview');
+    if (preview) preview.onclick = previewLabel;
+  }
+
+  async function saveCurrent() {
+    if (!S.current) return;
+    const name = document.getElementById('templates-doc-name').value.trim() || S.current.name;
+    if (S.current.type === 'page') {
+      const layout = Object.assign({}, S.current.layout, { id: S.current.id, name, widgets: S.host.getWidgets() });
+      await api('PATCH', '/api/templates/' + encodeURIComponent(S.current.id), { name, layout });
+    } else if (S.current.type === 'label') {
+      const label = S.current.label;
+      await api('PATCH', '/api/label-templates/' + encodeURIComponent(S.current.id), {
+        name, table_id: label.table_id, size_id: document.getElementById('templates-label-size').value,
+        rotation: Number(document.getElementById('templates-label-rot').value),
+        monochrome_preview: document.getElementById('templates-label-mono').checked,
+        widgets: S.host.getWidgets(), bindings: label.bindings || [],
+      });
+    }
+    S.dirty = false;
+    if (S.host) S.host.markSaved();
+    await refreshList();
+  }
+
+  async function saveCurrentSafe() {
+    try { await saveCurrent(); }
+    catch (e) {
+      const status = document.getElementById('templates-save-status');
+      if (status) status.textContent = e.message || 'Save failed';
+      alert(e.message || 'Save failed');
+    }
+  }
+
+  async function duplicateCurrent() {
+    if (!S.current) return;
+    if (S.current.type === 'page') {
+      const copy = await api('POST', '/api/templates/' + encodeURIComponent(S.current.id) + '/duplicate', {});
+      await refreshList(); await openItem('page', copy.id);
+    } else if (S.current.type === 'label') {
+      const copy = await api('POST', '/api/label-templates/' + encodeURIComponent(S.current.id) + '/duplicate', {});
+      await refreshList(); await openItem('label', copy.layout_id);
+    }
+  }
+
+  async function deleteCurrent() {
+    if (!S.current || !confirm('Delete this template?')) return;
+    if (S.current.type === 'page') await api('DELETE', '/api/templates/' + encodeURIComponent(S.current.id));
+    if (S.current.type === 'label') await api('DELETE', '/api/label-templates/' + encodeURIComponent(S.current.id));
+    S.current = null;
+    await refreshList();
+  }
+
+  async function createLayout() {
+    if (!S.current || S.current.type !== 'page') return;
+    const layout = await api('POST', '/api/templates/' + encodeURIComponent(S.current.id) + '/create-layout', {});
+    alert('Created layout “' + layout.name + '”. Re-bind any table or print actions in the Layout Editor.');
+  }
+
+  async function previewLabel() {
+    await saveCurrent();
+    const res = await api('POST', '/api/label-templates/' + S.current.id + '/preview', { sample: true }, true);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const box = document.getElementById('templates-preview-box');
+    const mono = document.getElementById('templates-label-mono').checked;
+    box.innerHTML = `<div>Server 1-bit preview</div><img alt="Label preview" src="${url}" style="image-rendering:pixelated;max-width:100%;max-height:40vh;background:#fff;${mono ? 'filter:grayscale(1) contrast(1.2);' : ''}">`;
+    box.scrollIntoView({ block: 'nearest' });
+  }
+
+  async function createNew(kind) {
+    if (kind === 'widget') {
+      showWidgetEditor(true);
+      if (app()) app().openTemplateEditor(null);
+      return;
+    }
+    if (kind === 'page-signage' || kind === 'page-interactive') {
+      const interactive = kind === 'page-interactive';
+      const layout = { id: 'page-' + Date.now(), name: interactive ? 'Interactive page' : 'Signage page', interactive, canvas_orientation: 'landscape', page_type: interactive ? 'interactive' : 'single', timing_mode: 'global', duration: 15, widgets: [], kind: interactive ? 'interactive' : 'signage' };
+      const created = await api('POST', '/api/templates', { name: layout.name, category: 'page_template', layout });
+      await refreshList();
+      await openItem('page', created.id);
+      return;
+    }
+    if (kind === 'label') {
+      const t = await api('POST', '/api/label-templates', { name: 'New label', size_id: 'dk-1201', widgets: [{ id: 'title-' + Date.now(), widget_type: 'text', x: 5, y: 5, w: 90, h: 12, z: 1, props: { text: 'VISITOR', font_size: 22, align: 'center' } }] });
+      await refreshList();
+      await openItem('label', t.layout_id);
+      return;
+    }
+    if (kind === 'label-auto') {
+      setTab('label');
+      showWidgetEditor(false);
+      const tables = S.tables.length ? S.tables : ((await api('GET', '/api/data/tables').catch(() => ({ tables: [] }))).tables || []);
+      S.tables = tables;
+      const table_id = tables[0] && tables[0].id;
+      if (!table_id) { alert('Create a data table first.'); return; }
+      const detail = await api('GET', '/api/data/tables/' + encodeURIComponent(table_id));
+      const t = await api('POST', '/api/label-templates/auto-generate', {
+        table_id, field_ids: (detail.fields || []).map((f) => f.id), title: 'VISITOR',
+        show_datetime: true, validity_text: 'VALID TODAY ONLY', qr: true, logo: false, size_id: 'dk-1201',
+      });
+      await refreshList();
+      await openItem('label', t.layout_id);
+    }
+  }
+
+  function setTab(tab) {
+    S.tab = tab;
+    document.querySelectorAll('#templates-tabs [data-tab]').forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === tab));
+    const filter = document.getElementById('tpl-page-filter');
+    if (filter) filter.style.display = tab === 'widget' || tab === 'all' ? '' : 'none';
+    const palette = document.getElementById('tpl-element-palette');
+    if (palette) palette.style.display = tab === 'widget' || tab === 'all' ? '' : 'none';
+    renderList();
+  }
+
+  function bindShell() {
+    const page = pageRoot();
+    if (!page || page.dataset.templatesBound === '1') return;
+    page.dataset.templatesBound = '1';
+    document.querySelectorAll('#templates-tabs [data-tab]').forEach((btn) => { btn.onclick = () => setTab(btn.dataset.tab); });
+    const search = document.getElementById('templates-search');
+    if (search) search.oninput = () => { S.search = search.value.toLowerCase(); renderList(); };
+    const filter = document.getElementById('tpl-page-filter');
+    if (filter) filter.onchange = () => { S.widgetType = filter.value; renderList(); };
+    const toggle = document.getElementById('tpl-new-toggle');
+    const menu = document.getElementById('tpl-new-menu');
+    if (toggle && menu) {
+      toggle.onclick = (e) => { e.stopPropagation(); menu.classList.toggle('open'); };
+      menu.querySelectorAll('[data-new]').forEach((btn) => { btn.onclick = () => { menu.classList.remove('open'); createNew(btn.dataset.new); }; });
+    }
+  }
+
+  async function load(tab) {
+    ensureShell();
+    bindShell();
+    if (tab) setTab(tab);
+    if (app() && (S.tab === 'widget' || S.tab === 'all' || !S.tab)) {
+      await app().loadWidgetTemplatesPage();
+    }
+    await refreshList();
+  }
+
+  function openLabelTab() { return load('label'); }
+
+  window.TemplatesPage = { load, openLabelTab, setTab, openItem, mountWidgetCanvas, refreshList };
+})();

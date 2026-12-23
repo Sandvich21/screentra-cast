@@ -333,7 +333,13 @@ pub struct TemplateMeta {
     pub category: String,
     pub is_builtin: bool,
     pub created_at: String,
+    #[serde(default = "default_template_type")]
+    pub template_type: String,
+    #[serde(default)]
+    pub updated_at: String,
 }
+
+fn default_template_type() -> String { "page".to_string() }
 
 /// Represents a system backup/snapshot.
 #[derive(Debug, Clone, Serialize, Deserialize)]

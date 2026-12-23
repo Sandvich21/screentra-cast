@@ -109,6 +109,10 @@ impl DVal {
                 Type::INT8 => Self::Int(row.try_get::<_, Option<i64>>(index).ok().flatten()),
                 Type::INT4 => Self::Int(row.try_get::<_, Option<i32>>(index).ok().flatten().map(i64::from)),
                 Type::INT2 => Self::Int(row.try_get::<_, Option<i16>>(index).ok().flatten().map(i64::from)),
+                // widgets.x/y/w/h and other geometry columns are double precision.
+                // Reading them as TEXT fails, which previously turned every value into None.
+                Type::FLOAT8 => Self::Text(row.try_get::<_, Option<f64>>(index).ok().flatten().map(|v| v.to_string())),
+                Type::FLOAT4 => Self::Text(row.try_get::<_, Option<f32>>(index).ok().flatten().map(|v| v.to_string())),
                 _ => Self::Text(row.try_get::<_, Option<String>>(index).ok().flatten()),
             })
             .collect()
