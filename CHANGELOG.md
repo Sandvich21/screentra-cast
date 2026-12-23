@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.19] — 2026-12-23 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.19.md`](docs/release-notes/2026-12-23-0.1.22-rc.19.md). Not the latest stable release; `v0.1.20` is.
+
 ### Added
 
 - **Drop-down only-filled row filter.** Table-backed drop-downs can show every row, hide filled or checked (Yes) rows, or show only filled or checked rows. Check-in lists can keep devices that are currently out. Existing layouts that only store `options_hide_filled` keep hiding filled rows.
