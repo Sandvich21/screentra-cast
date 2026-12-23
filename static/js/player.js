@@ -2667,6 +2667,7 @@ async function startCountdownRuntime(root, currentLayout, clientId, layoutCache,
     // fallback if the fresh request fails.
     var target = await fetchAndCacheLayout(targetId, true) || layoutCache[targetId];
     if (!target) { lg('Countdown target layout missing: ' + targetId); return; }
+    resetInteractiveRuntime(root);
     root.innerHTML = (target.widgets || []).slice().sort(function(a,b){ return a.z - b.z; }).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id, _interactiveLayout: target})); }).join('');
     ripleyRefreshDataTables(root, 'player', clientId);
     bindFieldLookup(root, target, clientId, 'player');
@@ -2942,6 +2943,38 @@ function paintScanner(node, scanned) {
   }
 }
 
+function resetInteractiveRuntime(root) {
+  if (!root) return;
+  if (root.__ixScaleObserver) { try { root.__ixScaleObserver.disconnect(); } catch (e) {} root.__ixScaleObserver = null; }
+  if (root.__countdownTimer) { clearInterval(root.__countdownTimer); root.__countdownTimer = null; }
+  if (typeof root.__interactiveIdleCleanup === 'function') root.__interactiveIdleCleanup();
+  if (typeof root.__esignAvailabilityCleanup === 'function') root.__esignAvailabilityCleanup();
+  if (typeof root.__fieldLookupCleanup === 'function') root.__fieldLookupCleanup();
+  if (typeof root.__checkinLookupCleanup === 'function') root.__checkinLookupCleanup();
+  if (typeof root.__directoryLookupCleanup === 'function') root.__directoryLookupCleanup();
+  if (root.__keyboardDocDown && typeof document !== 'undefined' && document.removeEventListener) {
+    document.removeEventListener('pointerdown', root.__keyboardDocDown, true);
+    root.__keyboardDocDown = null;
+  }
+  if (root.__scannerFocusTimer) { clearTimeout(root.__scannerFocusTimer); root.__scannerFocusTimer = null; }
+  if (root.__fieldLookupTimer) { clearTimeout(root.__fieldLookupTimer); root.__fieldLookupTimer = null; }
+  root.__keyboardOpen = false;
+  root.__fieldLookupBound = false;
+  root.__interactiveIdleCleanup = null;
+  root.__esignAvailabilityCleanup = null;
+  if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.clearTheme) RipleyInteractive.clearTheme(root);
+  else if (root.classList) {
+    root.classList.remove('ix-root');
+    if (root.dataset) delete root.dataset.ixModern;
+    if (root.style && root.style.removeProperty) {
+      ['--ix-accent', '--ix-accent-text', '--ix-surface', '--ix-surface-text', '--ix-border', '--ix-danger', '--ix-radius', '--ix-touch', '--ix-font', '--ix-fast', '--ix-med'].forEach(function(name) {
+        root.style.removeProperty(name);
+      });
+    }
+  }
+  if (root.style) root.style.containerType = '';
+}
+
 function bindScannerInput(root, layout) {
   var nodes = Array.prototype.slice.call(root.querySelectorAll('[data-scanner-input]'));
   if (!nodes.length) return;
@@ -2983,7 +3016,10 @@ function bindScannerInput(root, layout) {
     paintScanner(node, !!(input.value && String(input.value).trim()));
   });
   var first = root.querySelector('[data-scanner-field]');
-  if (first) setTimeout(function(){ try { first.focus(); first.setSelectionRange(0, String(first.value || '').length); } catch (_e) {} }, 0);
+  if (first) {
+    if (root.__scannerFocusTimer) clearTimeout(root.__scannerFocusTimer);
+    root.__scannerFocusTimer = setTimeout(function(){ try { first.focus(); first.setSelectionRange(0, String(first.value || '').length); } catch (_e) {} }, 0);
+  }
 }
 
 function sourceWidgetValue(root, widgetId) {
@@ -3002,6 +3038,7 @@ function sourceWidgetValue(root, widgetId) {
 }
 
 function bindFieldLookup(root, layout, clientId, mode) {
+  if (typeof root.__fieldLookupCleanup === 'function') root.__fieldLookupCleanup();
   var boxes = Array.prototype.slice.call(root.querySelectorAll('[data-field-lookup]'));
   if (!boxes.length) return;
   function widgetById(id) {
@@ -3053,8 +3090,6 @@ function bindFieldLookup(root, layout, clientId, mode) {
     lookup(box, code);
   }
   boxes.forEach(function(box) { refresh(box, true); });
-  if (root.__fieldLookupBound) return;
-  root.__fieldLookupBound = true;
   function onSourceEvent(e, immediate) {
     var host = e.target && e.target.closest && (e.target.closest('[data-ripley-widget-id]') || e.target.closest('[data-interactive-widget-id]'));
     var from = host && (host.getAttribute('data-ripley-widget-id') || host.getAttribute('data-interactive-widget-id'));
@@ -3065,9 +3100,9 @@ function bindFieldLookup(root, layout, clientId, mode) {
       refresh(box, immediate);
     });
   }
-  root.addEventListener('input', function(e) { onSourceEvent(e, false); });
-  root.addEventListener('change', function(e) { onSourceEvent(e, true); });
-  root.addEventListener('screentra-scan', function(e) {
+  function onInput(e) { onSourceEvent(e, false); }
+  function onChange(e) { onSourceEvent(e, true); }
+  function onScan(e) {
     var from = e.detail && e.detail.widgetId;
     boxes.forEach(function(box) {
       var spec = widgetById(box.getAttribute('data-field-lookup-widget'));
@@ -3075,7 +3110,19 @@ function bindFieldLookup(root, layout, clientId, mode) {
       if (watch && from && String(watch) !== String(from)) return;
       refresh(box, true);
     });
-  });
+  }
+  root.addEventListener('input', onInput);
+  root.addEventListener('change', onChange);
+  root.addEventListener('screentra-scan', onScan);
+  root.__fieldLookupBound = true;
+  root.__fieldLookupCleanup = function() {
+    boxes.forEach(function(box) { clearTimeout(box.__fieldLookupTimer); });
+    root.removeEventListener('input', onInput);
+    root.removeEventListener('change', onChange);
+    root.removeEventListener('screentra-scan', onScan);
+    root.__fieldLookupBound = false;
+    root.__fieldLookupCleanup = null;
+  };
 }
 
 
@@ -3290,6 +3337,7 @@ async function init() {
     });
   }
   function bindDirectoryLookup(root, layout, clientId) {
+    if (typeof root.__directoryLookupCleanup === 'function') root.__directoryLookupCleanup();
     document.querySelectorAll('[data-directory-panel]').forEach(function(n){ n.remove(); });
     var panel = document.createElement('div');
     panel.setAttribute('data-directory-panel', '1');
@@ -3327,10 +3375,18 @@ async function init() {
       }
       panel.style.top = top + 'px';
     }
-    root.addEventListener('screentra-keyboard', function() {
+    function onKeyboardPlace() {
       var input = document.activeElement;
       if (input && input.dataset && input.dataset.directoryLookup === '1' && !panel.hidden) place(input);
-    });
+    }
+    root.addEventListener('screentra-keyboard', onKeyboardPlace);
+    root.__directoryLookupCleanup = function() {
+      root.removeEventListener('screentra-keyboard', onKeyboardPlace);
+      clearTimeout(timer);
+      if (aborter) try { aborter.abort(); } catch (e) {}
+      if (panel && panel.parentNode) panel.parentNode.removeChild(panel);
+      root.__directoryLookupCleanup = null;
+    };
     (layout.widgets || []).forEach(function(w) {
       var spec = directorySpec(layout, w);
       if (!spec) return;
@@ -3438,6 +3494,7 @@ async function init() {
   }
 
   function bindCheckinLookup(root, layout, clientId) {
+    if (typeof root.__checkinLookupCleanup === 'function') root.__checkinLookupCleanup();
     var boxes = Array.prototype.slice.call(root.querySelectorAll('[data-checkin-lookup]'));
     if (!boxes.length) return;
     function widgetById(id) {
@@ -3494,7 +3551,7 @@ async function init() {
       try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (e) { paint(box, { status: 'unknown' }); return; }
       paint(box, data);
     }
-    root.addEventListener('screentra-scan', function(e) {
+    function onCheckinScan(e) {
       var code = e.detail && e.detail.value ? String(e.detail.value).trim() : '';
       var from = e.detail && e.detail.widgetId;
       boxes.forEach(function(box) {
@@ -3504,11 +3561,19 @@ async function init() {
         if (!code) { paint(box, {}); return; }
         lookup(box, code);
       });
-    });
+    }
+    root.addEventListener('screentra-scan', onCheckinScan);
+    root.__checkinLookupCleanup = function() {
+      root.removeEventListener('screentra-scan', onCheckinScan);
+      root.__checkinLookupCleanup = null;
+    };
   }
 
   async function wireInteractiveRuntime(root, currentLayout, clientId) {
-    if (!currentLayout || !(currentLayout.interactive || currentLayout.data_capture)) return;
+    if (!currentLayout || !(currentLayout.interactive || currentLayout.data_capture)) {
+      resetInteractiveRuntime(root);
+      return;
+    }
     ripleyBindSecretToggles(root);
     ripleyRefreshDropdowns(root, currentLayout, clientId);
     if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.bindSecretToggles) RipleyInteractive.bindSecretToggles(root);
@@ -3517,6 +3582,10 @@ async function init() {
       // Classic markup does not read --u. Styled choice controls do, so the
       // kiosk publishes the same unit the editor preview uses.
       if (RipleyInteractive.isModern(currentLayout)) root.style.containerType = 'size';
+      else {
+        if (RipleyInteractive.clearTheme) RipleyInteractive.clearTheme(root);
+        root.style.containerType = '';
+      }
       var applyScale = function () {
         var display = { width: root.clientWidth || 0, height: root.clientHeight || 0 };
         RipleyInteractive.mount(root, currentLayout, display, display);
@@ -3538,7 +3607,10 @@ async function init() {
     bindScannerInput(root, currentLayout);
     bindFieldLookup(root, currentLayout, clientId, 'player');
     var scanField = root.querySelector('[data-scanner-field]') || root.querySelector('[data-scan-mode="1"]');
-    if (scanField) setTimeout(function(){ try { scanField.focus(); } catch (e) {} }, 0);
+    if (scanField) {
+      if (root.__scannerFocusTimer) clearTimeout(root.__scannerFocusTimer);
+      root.__scannerFocusTimer = setTimeout(function(){ try { scanField.focus(); } catch (e) {} }, 0);
+    }
     bindInteractiveIdleReset(root, currentLayout);
     bindEsignAvailability(root, currentLayout);
 
@@ -3584,12 +3656,10 @@ async function init() {
         // slideshow; for interactive layouts we just render straight into the
         // single region (the slideshow is paused while interactive is up).
         var rg = root;
-        rg.innerHTML = widgetsFilter(currentLayout.widgets).map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: currentLayout.id, _interactiveLayout: currentLayout})); }).join('');
-        ripleyFitTrafficTemplateText(rg);
-        cacheLayout(currentLayout);
         var targetWidgets = widgetsFilter(target.widgets).sort(function(a,b){ return a.z - b.z; });
         // Defer the swap so any error above doesn't strand the user.
         setTimeout(function(){
+          resetInteractiveRuntime(rg);
           rg.innerHTML = targetWidgets.map(function(widget){ return buildWidgetHTML(Object.assign({}, widget, {_layout_id: target.id, _interactiveLayout: target})); }).join('');
           ripleyRefreshDataTables(rg, 'player', clientId);
           bindFieldLookup(rg, target, clientId, 'player');
@@ -3629,6 +3699,7 @@ async function init() {
     try {
       var ly = await fetchAndCacheLayout(layoutId, forceFetch);
       if (!ly) throw new Error('layout not in cache and fetch failed');
+      resetInteractiveRuntime(layer);
       await ripleyHydrateTrafficTemplates(ly);
       ripleySetRenderOrientation(ly);
       var ws = (ly.widgets || []).slice().sort(function(a,b){ return a.z - b.z; });
@@ -4074,6 +4145,7 @@ if (ripleyPreviewMode || ripleyEmbedMode) {
     bindInteractiveKeyboardRuntime: bindInteractiveKeyboardRuntime,
     bindScannerInput: bindScannerInput,
     bindFieldLookup: function (root, layout) { return bindFieldLookup(root, layout, '', 'preview'); },
+    resetInteractiveRuntime: resetInteractiveRuntime,
   };
   if (ripleyEmbedMode) {
     Object.assign(window.RipleyPreviewRenderer, {

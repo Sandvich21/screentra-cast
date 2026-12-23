@@ -398,10 +398,21 @@
     }
     return { html: html, vars: vars, fonts: fonts, modern: isModern(layout) };
   }
+  var THEME_VARS = ['--ix-accent', '--ix-accent-text', '--ix-surface', '--ix-surface-text', '--ix-border', '--ix-danger', '--ix-radius', '--ix-touch', '--ix-font', '--ix-fast', '--ix-med'];
+  function clearTheme(rootEl) {
+    if (!rootEl) return;
+    if (rootEl.dataset) delete rootEl.dataset.ixModern;
+    if (rootEl.removeAttribute) rootEl.removeAttribute('data-ix-modern');
+    if (rootEl.classList) rootEl.classList.remove('ix-root');
+    if (rootEl.style && rootEl.style.removeProperty) {
+      THEME_VARS.forEach(function (name) { rootEl.style.removeProperty(name); });
+    }
+    if (rootEl.style) rootEl.style.containerType = '';
+  }
   function mount(rootEl, layout, display, frame) {
     if (!rootEl || !rootEl.style) return;
     if (!isModern(layout)) {
-      if (rootEl.dataset) delete rootEl.dataset.ixModern;
+      clearTheme(rootEl);
       // Classic markup does not read --u. Publishing it only scales a control
       // the user styled explicitly, which opts into the shared classes.
       var classicScreen = display && Number(display.width) && Number(display.height) ? display : { width: rootEl.clientWidth, height: rootEl.clientHeight };
@@ -480,6 +491,7 @@
     contrastText: contrastText,
     contrastRatio: contrastRatio,
     mount: mount,
+    clearTheme: clearTheme,
     fitAll: fitAll,
     suggestionClass: suggestionClass,
     bindChoiceImages: bindChoiceImages,
