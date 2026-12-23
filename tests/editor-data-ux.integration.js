@@ -20,6 +20,8 @@ assert.match(dataSrc, /Choose a widget\.\.\./);
 assert.match(editorSrc, /Column to check/);
 assert.match(editorSrc, /Hide rows that are filled or checked \(Yes\)/);
 assert.match(editorSrc, /Only show rows that are filled or checked \(Yes\)/);
+assert.match(editorSrc, /false counts as unchecked\/available/);
+assert.match(editorSrc, /blank counts as empty/);
 assert.match(editorSrc, /More list options/);
 assert.match(editorSrc, /Using the layout's table/);
 assert.doesNotMatch(editorSrc, /Field to check/);

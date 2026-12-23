@@ -6,8 +6,9 @@ Use **Data-table display** in the Widgets or Interactive Widgets palette to put 
 2. Tick the columns to display. Newly ticked columns are added at the end. Use **▲** / **▼** to change the displayed order. You can show one column or several, up to 12.
 3. On the Widget tab, set **Background color**, **Header background**, **Header text color**, **Alternating row color**, **Gridline color**, **Text color**, **Opacity (%)**, **Font size (px)**, and **Font Family**. Leave a color unset to keep the default Excel-style sheet. Leave font size blank to scale with the widget.
 4. For an interactive **Data-table**, optionally untick **Editable on kiosk** on columns that should stay locked. If every displayed column stays ticked, or the setting is left empty, all displayed columns remain editable.
-5. Select a **Filter column**, choose **Equals** or **Contains**, and enter a nonempty **Filter value**. The filter column does not have to be displayed. Matching is case-insensitive; **Contains** treats the value as literal text.
-6. Open **Browser Preview** to check the saved draft, then **Publish** to apply the configuration on assigned displays.
+5. For displayed **Date** or **Date & time** columns, open **Date & time format**. The default **As stored (ISO)** keeps the raw timestamp. Other presets include `12/23/2026 7:35 AM`, `7:35 AM`, `Dec 23, 7:35 AM`, and date-only forms, plus a custom pattern with a live example. Choose **Display local time**, **Server time zone**, or **UTC**. Formatting changes the screen only; the table still stores ISO-8601. On an interactive Data-table, tapping a date/time cell edits the stored value, not the formatted text.
+6. Select a **Filter column**, choose **Equals** or **Contains**, and enter a nonempty **Filter value**. The filter column does not have to be displayed. Matching is case-insensitive; **Contains** treats the value as literal text.
+7. Open **Browser Preview** to check the saved draft, then **Publish** to apply the configuration on assigned displays.
 
 For example, show **Asset** and **Room** from an inventory table, filtered to **Status equals Ready**. Viewers see Asset and Room, not Status or any other column.
 

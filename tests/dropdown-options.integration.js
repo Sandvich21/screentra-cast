@@ -44,6 +44,10 @@ assert.match(editorSrc, /Hide rows that are filled or checked \(Yes\)/);
 assert.match(editorSrc, /Only show rows that are filled or checked \(Yes\)/);
 assert.match(editorSrc, /Column to check/);
 assert.match(editorSrc, /options_filter_mode/);
+assert.match(editorSrc, /false counts as unchecked\/available/);
+assert.match(editorSrc, /blank counts as empty/);
+assert.doesNotMatch(editorSrc, /Hide rows that already have a value/);
+assert.doesNotMatch(editorSrc, /Hide choices whose field is filled/);
 assert.match(dataSrc, /Show all choices/);
 assert.match(dataSrc, /Only show rows that are filled or checked \(Yes\)/);
 assert.match(dataSrc, /Update the matching row/);
@@ -98,7 +102,23 @@ try {
   var picker = props.querySelector('[data-prop="options_filled_key"]');
   out.fieldShown = !!picker && !picker.closest('.prop-group').hidden;
   out.hasName = !!picker && !!picker.querySelector('option[value="checked_out_name"]');
+  out.hasBool = !!picker && !!picker.querySelector('option[value="signed_out"]');
+  out.genericHelp = props.textContent.indexOf('false counts as unchecked/available') >= 0
+    && props.textContent.indexOf('blank counts as empty') >= 0;
   out.checked = widget.props.options_hide_filled === true && widget.props.options_filter_mode === 'hide_filled';
+  picker.value = 'signed_out';
+  picker.dispatchEvent(new Event('change', { bubbles: true }));
+  draw();
+  props = document.getElementById('props');
+  out.boolHelp = props.textContent.indexOf('This Yes/No column hides a row when it is Yes (true)') >= 0
+    && props.textContent.indexOf('No (false) counts as unchecked/available') >= 0;
+  picker = props.querySelector('[data-prop="options_filled_key"]');
+  picker.value = 'checked_out_name';
+  picker.dispatchEvent(new Event('change', { bubbles: true }));
+  draw();
+  props = document.getElementById('props');
+  out.textHelp = props.textContent.indexOf('This column hides a row when it has a value') >= 0
+    && props.textContent.indexOf('Blank counts as empty') >= 0;
   mode = props.querySelector('[data-prop="options_filter_mode"]');
   mode.value = 'only_filled';
   mode.dispatchEvent(new Event('change', { bubbles: true }));
@@ -107,8 +127,8 @@ try {
   picker = props.querySelector('[data-prop="options_filled_key"]');
   out.onlyFilledShown = !!picker && !picker.closest('.prop-group').hidden;
   out.onlyFilled = widget.props.options_filter_mode === 'only_filled' && widget.props.options_hide_filled === false;
-  out.help = props.textContent.indexOf('false counts as unchecked/available') >= 0
-    && props.textContent.indexOf('blank counts as empty') >= 0;
+  out.help = props.textContent.indexOf('This column keeps a row when it has a value') >= 0
+    && props.textContent.indexOf('Blank counts as empty') >= 0;
   document.getElementById('result').textContent = JSON.stringify(out);
 } catch (error) {
   document.getElementById('result').textContent = JSON.stringify({ error: String(error && error.stack || error) });
@@ -152,7 +172,11 @@ function readChromeResult(url) {
     assert.strictEqual(out.fieldHidden, true, 'the field picker stays hidden until a filter mode is on');
     assert.strictEqual(out.fieldShown, true);
     assert.strictEqual(out.hasName, true);
+    assert.strictEqual(out.hasBool, true);
+    assert.strictEqual(out.genericHelp, true);
     assert.strictEqual(out.checked, true);
+    assert.strictEqual(out.boolHelp, true);
+    assert.strictEqual(out.textHelp, true);
     assert.strictEqual(out.onlyFilledShown, true);
     assert.strictEqual(out.onlyFilled, true);
     assert.strictEqual(out.help, true);

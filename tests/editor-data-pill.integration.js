@@ -33,6 +33,10 @@ assert.match(dataSrc, /Show all choices/);
 assert.match(dataSrc, /Hide rows that are filled or checked \(Yes\)/);
 assert.match(dataSrc, /Only show rows that are filled or checked \(Yes\)/);
 assert.match(dataSrc, /Column to check/);
+assert.match(dataSrc, /false counts as unchecked\/available/);
+assert.match(dataSrc, /blank counts as empty/);
+assert.doesNotMatch(dataSrc, /Hide choices where a column is already filled/);
+assert.doesNotMatch(dataSrc, /Hide choices whose field is filled/);
 assert.match(dataSrc, /More data settings/);
 assert.match(dataSrc, /Set up in Data tab/);
 assert.match(css, /\.ix-data-pill/);
@@ -168,8 +172,9 @@ window.fetch = async function (url, init) {
   }
   if (String(url).includes('/api/data/tables/dir')) {
     return json({ table: { id: 'dir', name: 'LaptopNumber Directory' }, fields: [
-      { id: 'f-num', key: 'laptop_number', label: 'Laptop Number' },
-      { id: 'f-name', key: 'checked_out_name', label: 'Checked-OUT Name' }
+      { id: 'f-num', key: 'laptop_number', label: 'Laptop Number', type: 'text' },
+      { id: 'f-name', key: 'checked_out_name', label: 'Checked-OUT Name', type: 'text' },
+      { id: 'f-out', key: 'signed_out', label: 'Signed out', type: 'bool' }
     ] });
   }
   if (String(url).includes('/api/data/tables/rooms')) {
@@ -269,9 +274,21 @@ function pop() { return document.querySelector('.ix-data-popover'); }
   await wait(40);
   const filled = pop().querySelector('#ix-pill-filled');
   out.filledPicker = !!filled;
-  filled.value = 'checked_out_name';
+  out.hideChoiceLabel = pop().textContent.indexOf('Hide rows that are filled or checked (Yes)') >= 0;
+  out.filledColumnLabel = pop().textContent.indexOf('Column to check') >= 0;
+  out.genericHelp = pop().textContent.indexOf('false counts as unchecked/available') >= 0
+    && pop().textContent.indexOf('blank counts as empty') >= 0;
+  filled.value = 'signed_out';
   filled.dispatchEvent(new Event('change', { bubbles: true }));
   await wait(40);
+  out.boolHelp = pop() && pop().textContent.indexOf('This Yes/No column hides a choice when it is Yes (true)') >= 0
+    && pop().textContent.indexOf('No (false) counts as unchecked/available') >= 0;
+  const filledAgain = pop().querySelector('#ix-pill-filled');
+  filledAgain.value = 'checked_out_name';
+  filledAgain.dispatchEvent(new Event('change', { bubbles: true }));
+  await wait(40);
+  out.textHelp = pop() && pop().textContent.indexOf('This column hides a choice when it has a value') >= 0
+    && pop().textContent.indexOf('Blank counts as empty') >= 0;
   out.hideFilled = drop.props.options_hide_filled === true && drop.props.options_filter_mode === 'hide_filled' && drop.props.options_filled_key === 'checked_out_name';
   const only = pop().querySelector('#ix-pill-filter');
   only.value = 'only_filled';
@@ -437,7 +454,7 @@ function readChromeResult(url) {
       'hasSetupLink', 'loadedWithoutDataTab', 'tableChosen', 'tableDirty', 'noPrematureBindingSave',
       'pillAfterTable', 'linked', 'mappedId', 'matchOnDrop', 'previousMatchCleared', 'matchBadge',
       'otherNoMatch', 'matchKeyFilled', 'pullOn', 'autoWiredTable', 'autoWiredValue', 'hideToggle',
-      'filledPicker', 'hideFilled', 'onlyFilled', 'unlinkedAgain', 'savedBinding', 'moreGoesToData',
+      'filledPicker', 'hideChoiceLabel', 'filledColumnLabel', 'genericHelp', 'boolHelp', 'textHelp', 'hideFilled', 'onlyFilled', 'unlinkedAgain', 'savedBinding', 'moreGoesToData',
       'classicPillsVisible', 'classicPopoversOpen', 'modernPillsVisible', 'modernPopoversOpen',
       'classic-styledPillsVisible', 'classic-styledPopoversOpen', 'displayWidgetsPlain',
     ].forEach((key) => assert.strictEqual(out[key], true, key + ' failed: ' + JSON.stringify(out)));

@@ -167,7 +167,9 @@
 
 /* Excel-style Data-table / Data-table display spreadsheet grid.
    Colors, type, and opacity come from CSS variables so the editor and player
-   can apply the admin's choices. Unset variables keep a crisp light sheet. */
+   can apply the admin's choices. Unset variables keep a crisp light sheet.
+   Appearance opacity is baked into background and border alpha; text stays
+   fully opaque so headers and cells remain readable. */
 .sc-sheet {
   --sc-sheet-bg: #ffffff;
   --sc-sheet-header-bg: #e7e6e6;
@@ -184,9 +186,10 @@
   box-sizing: border-box;
   color: var(--sc-sheet-color);
   background: var(--sc-sheet-bg);
+  border: 1px solid var(--sc-sheet-border);
   font-family: var(--sc-sheet-font-family);
   font-size: var(--sc-sheet-font-size);
-  opacity: var(--sc-sheet-opacity);
+  opacity: 1;
   line-height: 1.25;
   -webkit-overflow-scrolling: touch;
 }
@@ -213,6 +216,7 @@
   min-width: 4.5em;
   max-width: 18em;
   box-sizing: border-box;
+  opacity: 1;
 }
 .sc-sheet-table th {
   position: sticky;
@@ -236,6 +240,9 @@
 .sc-sheet-cell-editable {
   cursor: cell;
 }
+.sc-sheet-cell-editable:hover {
+  box-shadow: inset 0 0 0 1px var(--sc-sheet-border);
+}
 .sc-sheet-cell-active {
   outline: 2px solid #217346;
   outline-offset: -2px;
@@ -254,9 +261,14 @@
   color: inherit;
   font: inherit;
   box-sizing: border-box;
+  opacity: 1;
 }
+.sc-sheet-editor:hover,
 .sc-sheet-editor:focus {
   outline: none;
+  background: var(--sc-sheet-header-bg);
+  color: inherit;
+  opacity: 1;
 }
 .sc-sheet-editor[type="checkbox"] {
   width: 1.05em;
@@ -276,7 +288,13 @@
 .sc-sheet-empty {
   text-align: center;
   color: inherit;
-  opacity: 0.75;
+  opacity: 1;
+}
+.sc-sheet-status,
+.sc-sheet-table,
+.sc-sheet-table th,
+.sc-sheet-table td {
+  opacity: 1;
 }
 .sc-sheet-preview {
   pointer-events: none;

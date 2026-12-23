@@ -2515,6 +2515,119 @@ const Editor = {
     return Number.isFinite(n) ? Math.round(Math.max(0, Math.min(100, n))) / 100 : 1;
   },
 
+  _sheetNamedRgb(name) {
+    const table = {
+      aliceblue: 'f0f8ff', antiquewhite: 'faebd7', aqua: '00ffff', aquamarine: '7fffd4', azure: 'f0ffff',
+      beige: 'f5f5dc', bisque: 'ffe4c4', black: '000000', blanchedalmond: 'ffebcd', blue: '0000ff',
+      blueviolet: '8a2be2', brown: 'a52a2a', burlywood: 'deb887', cadetblue: '5f9ea0', chartreuse: '7fff00',
+      chocolate: 'd2691e', coral: 'ff7f50', cornflowerblue: '6495ed', cornsilk: 'fff8dc', crimson: 'dc143c',
+      cyan: '00ffff', darkblue: '00008b', darkcyan: '008b8b', darkgoldenrod: 'b8860b', darkgray: 'a9a9a9',
+      darkgreen: '006400', darkgrey: 'a9a9a9', darkkhaki: 'bdb76b', darkmagenta: '8b008b', darkolivegreen: '556b2f',
+      darkorange: 'ff8c00', darkorchid: '9932cc', darkred: '8b0000', darksalmon: 'e9967a', darkseagreen: '8fbc8f',
+      darkslateblue: '483d8b', darkslategray: '2f4f4f', darkslategrey: '2f4f4f', darkturquoise: '00ced1',
+      darkviolet: '9400d3', deeppink: 'ff1493', deepskyblue: '00bfff', dimgray: '696969', dimgrey: '696969',
+      dodgerblue: '1e90ff', firebrick: 'b22222', floralwhite: 'fffaf0', forestgreen: '228b22', fuchsia: 'ff00ff',
+      gainsboro: 'dcdcdc', ghostwhite: 'f8f8ff', gold: 'ffd700', goldenrod: 'daa520', gray: '808080',
+      green: '008000', greenyellow: 'adff2f', grey: '808080', honeydew: 'f0fff0', hotpink: 'ff69b4',
+      indianred: 'cd5c5c', indigo: '4b0082', ivory: 'fffff0', khaki: 'f0e68c', lavender: 'e6e6fa',
+      lavenderblush: 'fff0f5', lawngreen: '7cfc00', lemonchiffon: 'fffacd', lightblue: 'add8e6', lightcoral: 'f08080',
+      lightcyan: 'e0ffff', lightgoldenrodyellow: 'fafad2', lightgray: 'd3d3d3', lightgreen: '90ee90',
+      lightgrey: 'd3d3d3', lightpink: 'ffb6c1', lightsalmon: 'ffa07a', lightseagreen: '20b2aa', lightskyblue: '87cefa',
+      lightslategray: '778899', lightslategrey: '778899', lightsteelblue: 'b0c4de', lightyellow: 'ffffe0',
+      lime: '00ff00', limegreen: '32cd32', linen: 'faf0e6', magenta: 'ff00ff', maroon: '800000',
+      mediumaquamarine: '66cdaa', mediumblue: '0000cd', mediumorchid: 'ba55d3', mediumpurple: '9370db',
+      mediumseagreen: '3cb371', mediumslateblue: '7b68ee', mediumspringgreen: '00fa9a', mediumturquoise: '48d1cc',
+      mediumvioletred: 'c71585', midnightblue: '191970', mintcream: 'f5fffa', mistyrose: 'ffe4e1', moccasin: 'ffe4b5',
+      navajowhite: 'ffdead', navy: '000080', oldlace: 'fdf5e6', olive: '808000', olivedrab: '6b8e23',
+      orange: 'ffa500', orangered: 'ff4500', orchid: 'da70d6', palegoldenrod: 'eee8aa', palegreen: '98fb98',
+      paleturquoise: 'afeeee', palevioletred: 'db7093', papayawhip: 'ffefd5', peachpuff: 'ffdab9', peru: 'cd853f',
+      pink: 'ffc0cb', plum: 'dda0dd', powderblue: 'b0e0e6', purple: '800080', rebeccapurple: '663399',
+      red: 'ff0000', rosybrown: 'bc8f8f', royalblue: '4169e1', saddlebrown: '8b4513', salmon: 'fa8072',
+      sandybrown: 'f4a460', seagreen: '2e8b57', seashell: 'fff5ee', sienna: 'a0522d', silver: 'c0c0c0',
+      skyblue: '87ceeb', slateblue: '6a5acd', slategray: '708090', slategrey: '708090', snow: 'fffafa',
+      springgreen: '00ff7f', steelblue: '4682b4', tan: 'd2b48c', teal: '008080', thistle: 'd8bfd8',
+      tomato: 'ff6347', turquoise: '40e0d0', violet: 'ee82ee', wheat: 'f5deb3', white: 'ffffff',
+      whitesmoke: 'f5f5f5', yellow: 'ffff00', yellowgreen: '9acd32',
+    };
+    const hex = table[String(name || '').toLowerCase()];
+    return hex ? this._sheetParseColor('#' + hex) : null;
+  },
+
+  _sheetChannel(value, scale) {
+    const raw = String(value == null ? '' : value).trim();
+    if (!raw) return NaN;
+    if (raw.endsWith('%')) return (Number(raw.slice(0, -1)) / 100) * scale;
+    return Number(raw);
+  },
+
+  _sheetHueRgb(h, s, l) {
+    const hue = ((Number(h) % 360) + 360) % 360;
+    const sat = Math.max(0, Math.min(1, s > 1 ? s / 100 : s));
+    const lit = Math.max(0, Math.min(1, l > 1 ? l / 100 : l));
+    const a = sat * Math.min(lit, 1 - lit);
+    const f = (n) => {
+      const k = (n + hue / 30) % 12;
+      return lit - a * Math.max(Math.min(k - 3, 9 - k, 1), -1);
+    };
+    return { r: Math.round(f(0) * 255), g: Math.round(f(8) * 255), b: Math.round(f(4) * 255) };
+  },
+
+  _sheetParseColor(value) {
+    const s = String(value == null ? '' : value).trim();
+    if (!s) return null;
+    if (s.toLowerCase() === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
+    const hex = s.match(/^#([0-9a-f]{3,8})$/i);
+    if (hex) {
+      const h = hex[1];
+      if (h.length === 3 || h.length === 4) {
+        const r = parseInt(h[0] + h[0], 16);
+        const g = parseInt(h[1] + h[1], 16);
+        const b = parseInt(h[2] + h[2], 16);
+        const a = h.length === 4 ? parseInt(h[3] + h[3], 16) / 255 : 1;
+        return { r, g, b, a };
+      }
+      if (h.length === 6 || h.length === 8) {
+        return {
+          r: parseInt(h.slice(0, 2), 16),
+          g: parseInt(h.slice(2, 4), 16),
+          b: parseInt(h.slice(4, 6), 16),
+          a: h.length === 8 ? parseInt(h.slice(6, 8), 16) / 255 : 1,
+        };
+      }
+    }
+    const rgb = s.match(/^rgba?\(\s*([^\s,)/]+)\s*[, ]\s*([^\s,)/]+)\s*[, ]\s*([^\s,)/]+)(?:\s*[,/]\s*([^\s,)/]+))?\s*\)$/i);
+    if (rgb) {
+      const r = this._sheetChannel(rgb[1], 255);
+      const g = this._sheetChannel(rgb[2], 255);
+      const b = this._sheetChannel(rgb[3], 255);
+      let a = rgb[4] == null ? 1 : this._sheetChannel(rgb[4], 1);
+      if (![r, g, b, a].every(Number.isFinite)) return null;
+      if (String(rgb[4] || '').endsWith('%')) a = Number(String(rgb[4]).slice(0, -1)) / 100;
+      return { r: Math.round(r), g: Math.round(g), b: Math.round(b), a: Math.max(0, Math.min(1, a)) };
+    }
+    const hsl = s.match(/^hsla?\(\s*([^\s,)/]+)\s*[, ]\s*([^\s,)/]+)\s*[, ]\s*([^\s,)/]+)(?:\s*[,/]\s*([^\s,)/]+))?\s*\)$/i);
+    if (hsl) {
+      const rgbHsl = this._sheetHueRgb(parseFloat(hsl[1]), parseFloat(hsl[2]), parseFloat(hsl[3]));
+      let a = hsl[4] == null ? 1 : this._sheetChannel(hsl[4], 1);
+      if (String(hsl[4] || '').endsWith('%')) a = Number(String(hsl[4]).slice(0, -1)) / 100;
+      if (![rgbHsl.r, rgbHsl.g, rgbHsl.b, a].every(Number.isFinite)) return null;
+      return { r: rgbHsl.r, g: rgbHsl.g, b: rgbHsl.b, a: Math.max(0, Math.min(1, a)) };
+    }
+    return this._sheetNamedRgb(s);
+  },
+
+  _sheetCssAlpha(value) {
+    const n = Math.round(Math.max(0, Math.min(1, Number(value) || 0)) * 1000) / 1000;
+    return String(n);
+  },
+
+  _sheetFadeColor(value, opacity) {
+    const parsed = this._sheetParseColor(value);
+    if (!parsed) return value;
+    const factor = Number.isFinite(Number(opacity)) ? Math.max(0, Math.min(1, Number(opacity))) : 1;
+    return `rgba(${parsed.r}, ${parsed.g}, ${parsed.b}, ${this._sheetCssAlpha(parsed.a * factor)})`;
+  },
+
   _sheetFontSize(value) {
     const n = Number(value);
     return Number.isFinite(n) && n > 0 ? Math.max(8, Math.min(72, Math.round(n))) : 0;
@@ -2525,10 +2638,11 @@ const Editor = {
     const defaults = this._sheetDefaults(p);
     const color = (key) => this._sheetHex(p[key]) || defaults[key];
     const opacity = this._sheetOpacity(p.opacity);
+    const fade = (key) => this._sheetFadeColor(color(key), opacity);
     const fontSize = this._sheetFontSize(p.font_size);
     const family = String(p.font_family || p.fontFamily || '').trim();
     const safeFamily = /^[A-Za-z0-9 _,'"-]{1,160}$/.test(family) ? family.replace(/"/g, "'") : '';
-    let style = `--sc-sheet-bg:${color('background')};--sc-sheet-header-bg:${color('header_background')};--sc-sheet-header-color:${color('header_color')};--sc-sheet-zebra-bg:${color('zebra_color')};--sc-sheet-border:${color('border_color')};--sc-sheet-color:${color('color')};--sc-sheet-opacity:${opacity};`;
+    let style = `--sc-sheet-bg:${fade('background')};--sc-sheet-header-bg:${fade('header_background')};--sc-sheet-header-color:${color('header_color')};--sc-sheet-zebra-bg:${fade('zebra_color')};--sc-sheet-border:${fade('border_color')};--sc-sheet-color:${color('color')};--sc-sheet-opacity:${opacity};`;
     if (fontSize) style += `--sc-sheet-font-size:${this.editorFontCss(fontSize)};`;
     if (safeFamily) style += `--sc-sheet-font-family:${safeFamily};`;
     return style;
@@ -2683,11 +2797,22 @@ const Editor = {
     if (w.type === 'data-table-display') {
       const detail = this._tableDisplayContext?.details[p.display_table_id];
       const keys = Array.isArray(p.display_columns) ? p.display_columns : [];
-      const columns = keys.map((key) => detail?.fields?.find((f) => f.key === key)?.label || key);
+      const fieldFor = (key) => detail?.fields?.find((f) => f.key === key);
+      const columns = keys.map((key) => fieldFor(key)?.label || key);
       const headers = columns.length ? columns : ['Column A', 'Column B', 'Column C'];
-      const sample = headers.map((_, i) => i === 0 ? 'Sample' : (i === 1 ? 'A12' : 'Ready'));
+      const dt = typeof DataTableDateTime !== 'undefined' ? DataTableDateTime : (typeof window !== 'undefined' ? window.DataTableDateTime : null);
+      const config = dt ? dt.configFromProps(p, { serverTimeZone: this._serverTimeZone || '' }) : null;
+      const sampleCell = (key, index, fallback) => {
+        const type = fieldFor(key)?.type;
+        if (dt && (type === 'datetime' || type === 'date')) {
+          return dt.formatCell(type === 'date' ? dt.SAMPLE_DATE : dt.SAMPLE_DATETIME, config, key);
+        }
+        return fallback;
+      };
+      const sample = headers.map((_, i) => sampleCell(keys[i], i, i === 0 ? 'Sample' : (i === 1 ? 'A12' : 'Ready')));
+      const sample2 = headers.map((_, i) => sampleCell(keys[i], i, i === 0 ? 'Example' : (i === 1 ? 'B07' : 'Hold')));
       const row = (values) => `<tr>${values.map((value) => `<td>${this.esc(value)}</td>`).join('')}</tr>`;
-      return `<div class="sc-sheet sc-sheet-preview" style="${this.esc(this._sheetStyleAttr(p))}"><table class="sc-sheet-table"><thead><tr>${headers.map((label) => `<th scope="col">${this.esc(label)}</th>`).join('')}</tr></thead><tbody>${row(sample)}${row(headers.map((_, i) => i === 0 ? 'Example' : (i === 1 ? 'B07' : 'Hold')))}</tbody></table></div>`;
+      return `<div class="sc-sheet sc-sheet-preview" style="${this.esc(this._sheetStyleAttr(p))}"><table class="sc-sheet-table"><thead><tr>${headers.map((label) => `<th scope="col">${this.esc(label)}</th>`).join('')}</tr></thead><tbody>${row(sample)}${row(sample2)}</tbody></table></div>`;
     }
     if (w.type === 'keyboard') return this._keyboardPreviewHtml(w);
     return `<div style="font-size:12px;color:#888;">${this.esc(w.type)}</div>`;
@@ -3261,10 +3386,37 @@ const Editor = {
     const fieldLabel = (key) => fields.find((f) => f.key === key)?.label || key;
     const hasFilter = !!p.display_filter_key;
     const orderHtml = selectedKeys.length ? `<div class="prop-group"><label>Displayed column order</label>${selectedKeys.map((key, index) => `<div style="display:flex;gap:.35rem;align-items:center;margin:.2rem 0"><span style="flex:1">${this.esc(fieldLabel(key))}</span><button type="button" class="btn btn-secondary btn-sm" data-display-column-up="${this.esc(key)}" ${index === 0 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} up">▲</button><button type="button" class="btn btn-secondary btn-sm" data-display-column-down="${this.esc(key)}" ${index === selectedKeys.length - 1 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} down">▼</button>${p.editable ? `<label style="display:flex;gap:.3rem;align-items:center;white-space:nowrap"><input type="checkbox" data-display-editable value="${this.esc(key)}" ${editableAll || editableListed.includes(key) ? 'checked' : ''}> Editable on kiosk</label>` : ''}</div>`).join('')}</div>` : '';
+    const dateFields = selectedKeys.map((key) => fields.find((f) => f.key === key)).filter((f) => f && (f.type === 'datetime' || f.type === 'date'));
+    const formats = p.display_datetime_formats && typeof p.display_datetime_formats === 'object' ? p.display_datetime_formats : {};
+    const customs = p.display_datetime_custom && typeof p.display_datetime_custom === 'object' ? p.display_datetime_custom : {};
+    const tz = p.display_datetime_tz || 'local';
+    const dtApi = typeof DataTableDateTime !== 'undefined' ? DataTableDateTime : (typeof window !== 'undefined' ? window.DataTableDateTime : null);
+    const presetOptions = (selected) => (dtApi ? dtApi.PRESETS : [['raw', 'As stored (ISO)']]).map(([value, label]) => opt(value, label, selected)).join('');
+    const datetimeHtml = dateFields.length ? `<div class="prop-group" data-inspector-key="display_datetime_tz"><label>Date &amp; time format</label>
+      <small class="tpl-field-help" style="display:block;color:#888;">Display only. Stored values stay ISO-8601. Default is As stored (ISO) so existing layouts keep the raw timestamp.</small>
+      <label for="display-datetime-tz" style="display:block;margin-top:.45rem;">Time zone</label>
+      <select id="display-datetime-tz" class="select" style="width:100%">${opt('local', 'Display local time', tz)}${opt('server', 'Server time zone', tz)}${opt('utc', 'UTC', tz)}</select>
+      ${dateFields.map((field) => {
+        const format = formats[field.key] || 'raw';
+        const pattern = customs[field.key] || 'MM/DD/YYYY h:mm A';
+        const preview = dtApi ? dtApi.previewSample(format, pattern, tz, this._serverTimeZone || '', field.type) : '';
+        return `<div style="margin:.65rem 0 0;padding:.45rem 0 0;border-top:1px solid var(--border,#30363d);">
+          <label for="display-datetime-format-${this.esc(field.key)}">${this.esc(field.label)}</label>
+          <select id="display-datetime-format-${this.esc(field.key)}" class="select" style="width:100%" data-datetime-format="${this.esc(field.key)}">${presetOptions(format)}</select>
+          <div data-datetime-custom-wrap="${this.esc(field.key)}" ${format === 'custom' ? '' : 'hidden'}>
+            <label for="display-datetime-custom-${this.esc(field.key)}" style="display:block;margin-top:.35rem;">Custom pattern</label>
+            <input id="display-datetime-custom-${this.esc(field.key)}" class="text-input" style="width:100%" maxlength="80" data-datetime-custom="${this.esc(field.key)}" value="${this.esc(pattern)}" placeholder="MM/DD/YYYY h:mm A">
+            <small class="tpl-field-help" style="display:block;color:#888;">Tokens: YYYY YY MMM MM M DD D HH H hh h mm ss A a. Other characters stay as typed.</small>
+          </div>
+          <small class="tpl-field-help" data-datetime-preview="${this.esc(field.key)}" style="display:block;color:#888;margin-top:.25rem;">Example: ${this.esc(preview)}</small>
+        </div>`;
+      }).join('')}
+    </div>` : '';
     return `${table}${p.editable ? '<p class="tpl-field-help">On an interactive layout, tap a cell to edit it. Locked columns stay read-only. Leave every Editable on kiosk box ticked to keep all displayed columns editable.</p>' : '<p class="tpl-field-help">This widget is a read-only spreadsheet. Viewers cannot edit cells.</p>'}
       <div class="prop-group"><label>Columns to show</label>${fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0"><input type="checkbox" data-display-column value="${this.esc(f.key)}" ${selected.has(f.key) ? 'checked' : (selected.size >= 12 ? 'disabled' : '')}>${this.esc(f.label)}</label>`).join('') || '<p>No eligible columns.</p>'}
       <small class="tpl-field-help">Choose 1–12 columns. Newly ticked columns are added at the end. Hidden and personal columns are not available.</small></div>
       ${orderHtml}
+      ${datetimeHtml}
       <div class="prop-group"><label for="display-filter-key">Filter column (optional)</label><select id="display-filter-key" class="select" style="width:100%">${opt('', 'No filter', p.display_filter_key)}${fields.map((f) => opt(f.key, f.label, p.display_filter_key)).join('')}</select></div>
       <div class="prop-group"><label for="display-filter-op">Match</label><select id="display-filter-op" class="select" style="width:100%">${opt('none', 'No filter', hasFilter ? '' : 'none')}${opt('equals', 'Equals', hasFilter ? (p.display_filter_op || 'equals') : '')}${opt('contains', 'Contains', hasFilter ? p.display_filter_op : '')}</select></div>
       <div class="prop-group"><label for="display-filter-value">Filter value${hasFilter ? '' : ' (optional)'}</label><input id="display-filter-value" class="text-input" style="width:100%" maxlength="200" value="${this.esc(p.display_filter_value || '')}" ${hasFilter ? '' : 'disabled'}><small class="tpl-field-help">Choose a filter column and value to limit rows. Otherwise the latest 25 rows are shown. Matching ignores case.</small></div>`;
@@ -3306,7 +3458,35 @@ const Editor = {
         };
       });
     };
-    bind('#display-table', (p, value) => Object.assign(p, { display_table_id: value, display_columns: [], display_editable_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '' }), true);
+    bind('#display-table', (p, value) => Object.assign(p, { display_table_id: value, display_columns: [], display_editable_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '', display_datetime_formats: {}, display_datetime_custom: {}, display_datetime_tz: 'local' }), true);
+    if (!this._serverTimeZone && !this._serverTimeZonePending) {
+      this._serverTimeZonePending = fetch('/api/system/time').then((r) => r.ok ? r.json() : null).then((info) => {
+        this._serverTimeZone = info && info.timezone ? String(info.timezone) : '';
+        this._serverTimeZonePending = null;
+        if (this.selectedWidget?.type === 'data-table-display' && (this.selectedWidget.props?.display_datetime_tz === 'server')) refresh();
+      }).catch(() => { this._serverTimeZonePending = null; });
+    }
+    const pruneDatetime = (p) => {
+      const shown = new Set(Array.isArray(p.display_columns) ? p.display_columns : []);
+      ['display_datetime_formats', 'display_datetime_custom'].forEach((key) => {
+        if (!p[key] || typeof p[key] !== 'object') return;
+        Object.keys(p[key]).forEach((col) => { if (!shown.has(col)) delete p[key][col]; });
+        if (!Object.keys(p[key]).length) delete p[key];
+      });
+    };
+    const paintDatetimePreview = (key) => {
+      const widget = live();
+      const api = typeof DataTableDateTime !== 'undefined' ? DataTableDateTime : window.DataTableDateTime;
+      if (!widget || !api) return;
+      const field = ((this._tableDisplayContext?.details[widget.props?.display_table_id] || {}).fields || []).find((f) => f.key === key);
+      const formatEl = root.querySelector('[data-datetime-format="' + key + '"]');
+      const customEl = root.querySelector('[data-datetime-custom="' + key + '"]');
+      const previewEl = root.querySelector('[data-datetime-preview="' + key + '"]');
+      const wrap = root.querySelector('[data-datetime-custom-wrap="' + key + '"]');
+      const format = formatEl ? formatEl.value : 'raw';
+      if (wrap) wrap.hidden = format !== 'custom';
+      if (previewEl) previewEl.textContent = 'Example: ' + api.previewSample(format, customEl ? customEl.value : '', widget.props?.display_datetime_tz || 'local', this._serverTimeZone || '', field && field.type);
+    };
     bind('#display-filter-key', (p, value) => { p.display_filter_key = value; if (!value) p.display_filter_value = ''; }, true);
     bind('#display-filter-op', (p, value) => {
       if (value === 'none') {
@@ -3337,6 +3517,7 @@ const Editor = {
         } else {
           p.display_columns = current.filter((key) => key !== input.value);
           if (Array.isArray(p.display_editable_columns)) p.display_editable_columns = p.display_editable_columns.filter((key) => key !== input.value);
+          pruneDatetime(p);
           this.selectedWidget = widget;
           this.saveCurrent(); refresh();
           return;
@@ -3372,6 +3553,45 @@ const Editor = {
         syncEditable(p, input.closest('#ix-dest-body') || input.closest('#interactive-props-content') || root);
         this.selectedWidget = widget;
         this.saveCurrent(); this.renderCanvas();
+      };
+    });
+    bind('#display-datetime-tz', (p, value) => {
+      if (value === 'utc' || value === 'server') p.display_datetime_tz = value;
+      else delete p.display_datetime_tz;
+    }, true);
+    root.querySelectorAll('[data-datetime-format]').forEach((select) => {
+      select.onchange = () => {
+        const widget = live();
+        if (!widget) return;
+        const p = widget.props || (widget.props = {});
+        const key = select.getAttribute('data-datetime-format');
+        const formats = Object.assign({}, p.display_datetime_formats || {});
+        if (!select.value || select.value === 'raw') delete formats[key];
+        else formats[key] = select.value;
+        if (Object.keys(formats).length) p.display_datetime_formats = formats; else delete p.display_datetime_formats;
+        if (select.value === 'custom') {
+          const custom = Object.assign({}, p.display_datetime_custom || {});
+          if (!custom[key]) custom[key] = 'MM/DD/YYYY h:mm A';
+          p.display_datetime_custom = custom;
+        }
+        this.selectedWidget = widget;
+        this.saveCurrent(); refresh();
+      };
+    });
+    root.querySelectorAll('[data-datetime-custom]').forEach((input) => {
+      const key = input.getAttribute('data-datetime-custom');
+      input.oninput = () => paintDatetimePreview(key);
+      input.onchange = () => {
+        const widget = live();
+        if (!widget) return;
+        const p = widget.props || (widget.props = {});
+        const custom = Object.assign({}, p.display_datetime_custom || {});
+        const pattern = String(input.value || '').trim().slice(0, 80);
+        if (pattern) custom[key] = pattern; else delete custom[key];
+        if (Object.keys(custom).length) p.display_datetime_custom = custom; else delete p.display_datetime_custom;
+        this.selectedWidget = widget;
+        this.saveCurrent(); this.renderCanvas();
+        paintDatetimePreview(key);
       };
     });
   },
