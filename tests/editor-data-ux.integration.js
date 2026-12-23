@@ -26,8 +26,8 @@ assert.match(editorSrc, /More list options/);
 assert.match(editorSrc, /Using the layout's table/);
 assert.doesNotMatch(editorSrc, /Field to check/);
 assert.match(html, /editor\.css\?v=20261222-widget-data-scope/);
-assert.match(html, /editor\.js\?v=20261223-required-fields/);
-assert.match(html, /editor-data\.js\?v=20261223-required-fields/);
+assert.match(html, /editor\.js\?v=20261223-rc21/);
+assert.match(html, /editor-data\.js\?v=20261223-rc21/);
 assert.match(dataSrc, /Also set these columns on submit/);
 assert.match(dataSrc, /\+ Add column to set/);
 assert.match(dataSrc, /liveLayout/);
@@ -132,6 +132,7 @@ const fresh = { id: 'new', type: 'dropdown', props: { options_from: 'table' } };
 assert.strictEqual(IX.autoFillDropdown(fresh, wiredDraft), true);
 assert.strictEqual(fresh.props.options_table_id, 'dir');
 assert.strictEqual(fresh.props.options_value_key, 'asset_tag');
+assert.strictEqual(fresh.props.options_filter_mode, 'match_value');
 assert.deepStrictEqual(saves, []);
 
 (async () => {

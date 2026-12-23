@@ -668,10 +668,23 @@ mod edit_gate_tests {
         assert_eq!(filled.display_filter_op, FilterOp::Filled);
         assert!(filled.display_filter_value.is_empty());
         assert!(filled.display_filter_invert);
+        let empty = config(&json!({
+            "display_table_id": "table-1", "display_columns": ["name"],
+            "display_filter_key": "status", "display_filter_op": "empty", "display_filter_value": "",
+            "display_filter_invert": true
+        })).unwrap_or_else(|error| panic!("{error}"));
+        assert_eq!(empty.display_filter_op, FilterOp::Empty);
+        assert!(empty.display_filter_value.is_empty());
+        assert!(empty.display_filter_invert);
         assert!(config(&json!({
             "display_table_id": "table-1", "display_columns": ["name"],
             "display_filter_key": "status", "display_filter_op": "equals", "display_filter_value": ""
         })).is_err());
+        let unfiltered = config(&json!({
+            "display_table_id": "table-1", "display_columns": ["name"],
+            "display_filter_key": "", "display_filter_op": "equals", "display_filter_value": ""
+        })).unwrap_or_else(|error| panic!("{error}"));
+        assert!(unfiltered.display_filter_key.is_empty());
     }
 
     #[tokio::test]
@@ -738,6 +751,32 @@ mod edit_gate_tests {
         let hide_yes = DisplayConfig { display_filter_invert: true, ..yes.clone() };
         let hidden = read(&repo, &layout_for(&hide_yes), "table-1").await.unwrap_or_else(|error| panic!("{error}")).0;
         assert_eq!(names(&hidden), vec!["Bea", "Cara", "Dee"]);
+        let no = DisplayConfig { display_filter_value: "No".into(), ..yes.clone() };
+        let no_rows = read(&repo, &layout_for(&no), "table-1").await.unwrap_or_else(|error| panic!("{error}")).0;
+        assert_eq!(names(&no_rows), vec!["Bea"], "False (No) matches boolean false and not blank");
+        let hide_no = DisplayConfig { display_filter_invert: true, ..no.clone() };
+        let hide_no_rows = read(&repo, &layout_for(&hide_no), "table-1").await.unwrap_or_else(|error| panic!("{error}")).0;
+        assert_eq!(names(&hide_no_rows), vec!["Ada", "Cara", "Dee"]);
+        let none_bool = DisplayConfig {
+            display_filter_op: FilterOp::Empty,
+            display_filter_value: String::new(),
+            ..yes.clone()
+        };
+        let none_bool_rows = read(&repo, &layout_for(&none_bool), "table-1").await.unwrap_or_else(|error| panic!("{error}")).0;
+        assert_eq!(names(&none_bool_rows), vec!["Cara", "Dee"], "None on Yes/No matches unset, not False");
+        let not_none_bool = DisplayConfig { display_filter_invert: true, ..none_bool.clone() };
+        let not_none_bool_rows = read(&repo, &layout_for(&not_none_bool), "table-1").await.unwrap_or_else(|error| panic!("{error}")).0;
+        assert_eq!(names(&not_none_bool_rows), vec!["Ada", "Bea"]);
+        let none_text = DisplayConfig {
+            display_table_id: table.id.clone(),
+            display_columns: vec!["name".into()],
+            display_filter_key: "status".into(),
+            display_filter_op: FilterOp::Empty,
+            display_filter_value: String::new(),
+            display_filter_invert: false,
+        };
+        let none_text_rows = read(&repo, &layout_for(&none_text), "table-1").await.unwrap_or_else(|error| panic!("{error}")).0;
+        assert_eq!(names(&none_text_rows), vec!["Cara"]);
         let filled = DisplayConfig {
             display_table_id: table.id.clone(),
             display_columns: vec!["name".into()],

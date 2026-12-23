@@ -3100,7 +3100,7 @@ const Editor = {
   _dropdownFilterMode(p) {
     const mode = String((p && p.options_filter_mode) || '').trim();
     if (mode === 'hide_filled' || mode === 'only_filled' || mode === 'match_value' || mode === 'all') return mode;
-    return p && p.options_hide_filled ? 'hide_filled' : 'all';
+    return p && p.options_hide_filled ? 'hide_filled' : 'match_value';
   },
 
   _filterFieldType(cols, key) {
@@ -3108,20 +3108,40 @@ const Editor = {
     return field && (field.type || field.field_type);
   },
 
+  _filterOp(raw, opts) {
+    const op = String(raw || '').trim();
+    const allowFilled = !opts || opts.filled !== false;
+    const allowContains = !opts || opts.contains !== false;
+    if (op === 'contains' && allowContains) return 'contains';
+    if (op === 'filled' && allowFilled) return 'filled';
+    if (op === 'empty' || op === 'none' || op === 'blank') return 'empty';
+    return 'equals';
+  },
+
+  _filterOpNeedsValue(op) {
+    return op !== 'filled' && op !== 'empty';
+  },
+
   _boolFilterChoice(value) {
     const text = String(value == null ? '' : value).trim().toLowerCase();
+    if (!text || text === '__none__') return '';
     if (['false', 'no', 'n', '0', 'off'].includes(text)) return 'No';
-    return 'Yes';
+    if (['true', 'yes', 'y', '1', 'on', 'checked'].includes(text)) return 'Yes';
+    return '';
   },
 
   _filterValueControlHtml(opts) {
     const idAttr = opts.id ? ` id="${this.esc(opts.id)}"` : '';
+    const propAttr = opts.prop === 'options_filter_value' ? ' data-prop="options_filter_value"'
+      : opts.prop === 'lookup_filter_value' ? ' data-prop="lookup_filter_value"'
+      : '';
     const disabled = opts.disabled ? ' disabled' : '';
     if (opts.bool) {
-      const selected = this._boolFilterChoice(opts.value);
-      return `<select${idAttr} class="select" style="${opts.style || 'width:100%'}"${disabled}><option value="Yes" ${selected === 'Yes' ? 'selected' : ''}>Yes</option><option value="No" ${selected === 'No' ? 'selected' : ''}>No</option></select>`;
+      const none = opts.op === 'empty';
+      const selected = none ? '__none__' : this._boolFilterChoice(opts.value);
+      return `<select${idAttr}${propAttr} class="select" style="${opts.style || 'width:100%'}"${disabled}><option value="" ${!none && !selected ? 'selected' : ''}>Choose a value</option><option value="__none__" ${none ? 'selected' : ''}>None (empty / not set)</option><option value="No" ${selected === 'No' ? 'selected' : ''}>False (No)</option><option value="Yes" ${selected === 'Yes' ? 'selected' : ''}>True (Yes)</option></select>`;
     }
-    return `<input${idAttr} class="text-input" style="${opts.style || 'width:100%'}" maxlength="200" value="${this.esc(opts.value || '')}"${disabled}>`;
+    return `<input${idAttr}${propAttr} class="text-input" style="${opts.style || 'width:100%'}" maxlength="200" value="${this.esc(opts.value || '')}"${disabled}>`;
   },
 
   _dropdownFilterHelp(cols, filledKey, mode) {
@@ -3133,12 +3153,19 @@ const Editor = {
       return 'Yes/No: false counts as unchecked/available; true counts as checked/out. Text/other: blank counts as empty; any value counts as filled.';
     }
     if (mode === 'match_value') {
-      if (type === 'bool') return 'Yes matches true. No matches false. Blank does not match. Invert keeps rows that do not match, including blank.';
-      return 'Matching ignores case and surrounding spaces. Blank does not match. Invert keeps rows that do not match, including blank.';
+      if (type === 'bool') return 'True (Yes) matches true. False (No) matches false, not blank. None matches empty / not set. Invert keeps rows that do not match. Leave the column empty to show every row.';
+      return 'Matching ignores case and surrounding spaces. None matches blank, missing, or whitespace-only cells. Invert keeps rows that do not match. Leave the column empty to show every row.';
     }
     if (type === 'bool') return 'This Yes/No column hides a row when it is Yes (true). No (false) counts as unchecked/available and stays on the list.';
     if (filledKey && field) return 'This column hides a row when it has a value. Blank counts as empty and stays on the list.';
     return 'Yes/No: false counts as unchecked/available; true counts as checked/out. Text/other: blank counts as empty; any value counts as filled.';
+  },
+
+  _ensureDropdownMatchMode(props) {
+    if (!props) return;
+    const mode = String(props.options_filter_mode || '').trim();
+    if (!mode && !props.options_hide_filled) props.options_filter_mode = 'match_value';
+    if (this._dropdownFilterMode(props) === 'match_value' && !props.options_filter_op) props.options_filter_op = 'equals';
   },
 
   _dropdownTableOptionsHtml(p, widget) {
@@ -3159,8 +3186,9 @@ const Editor = {
     const filterOn = filterMode === 'hide_filled' || filterMode === 'only_filled' || filterMode === 'match_value';
     const matchValue = filterMode === 'match_value';
     const filledType = this._filterFieldType(cols, p.options_filled_key || '');
-    const matchOp = p.options_filter_op === 'contains' ? 'contains' : 'equals';
     const boolMatch = filledType === 'bool';
+    const matchOp = this._filterOp(p.options_filter_op, { filled: false, contains: !boolMatch });
+    const matchNeedsValue = matchValue && this._filterOpNeedsValue(matchOp);
     const sort = p.options_sort || 'natural';
     const draft = this._ixDraft && this.currentLayout && this._ixDraft.layoutId === this.currentLayout.id ? this._ixDraft : null;
     const layoutTable = draft && draft.table_id;
@@ -3183,10 +3211,10 @@ const Editor = {
       ${compact && followingValue ? `<div class="prop-group"><small class="tpl-field-help" style="display:block;color:#888;">Value column: ${this.esc(layoutMatch)} (same)</small><div hidden><select data-prop="options_value_key" class="select" style="${style}">${colOpts(p.options_value_key || '', '<option value="">Choose a column</option>')}</select></div></div>` : `<div class="prop-group"><label>Value column</label><select data-prop="options_value_key" class="select" style="${style}">${colOpts(p.options_value_key || '', '<option value="">Choose a column</option>')}</select>${tableId && !detail ? '<small class="tpl-field-help" style="display:block;color:#888;">Loading columns…</small>' : ''}</div>`}
       ${mismatch ? `<div class="ix-warn">⚠ ${this.esc(mismatch.text)} <button type="button" class="btn btn-secondary btn-sm" data-dd-fix="${this.esc(mismatch.widgetId)}" data-dd-table="${this.esc(mismatch.tableId || '')}" data-dd-value="${this.esc(mismatch.valueKey || '')}">${this.esc(mismatch.fix)}</button></div>` : ''}
       ${labelDefault ? '' : `<div class="prop-group"><label>Label column</label><select data-prop="options_label_key" class="select" style="${style}">${colOpts(p.options_label_key || '', '<option value="">Same as the value</option>')}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional. The kiosk can show a name while saving the value column.</small></div>`}
-      <div class="prop-group"><label>Row filter</label><select data-prop="options_filter_mode" class="select" style="${style}"><option value="all" ${filterMode === 'all' ? 'selected' : ''}>Show all rows</option><option value="hide_filled" ${filterMode === 'hide_filled' ? 'selected' : ''}>Hide rows that are filled or checked (Yes)</option><option value="only_filled" ${filterMode === 'only_filled' ? 'selected' : ''}>Only show rows that are filled or checked (Yes)</option><option value="match_value" ${filterMode === 'match_value' ? 'selected' : ''}>Match a specific value</option></select><small class="tpl-field-help" style="display:block;color:#888;">The list refreshes after each submit. Check-out hides filled rows; check-in shows only filled rows.</small></div>
+      <div class="prop-group"><label>Row filter</label><select data-prop="options_filter_mode" class="select" style="${style}"><option value="match_value" ${filterMode === 'match_value' ? 'selected' : ''}>Match a specific value</option><option value="all" ${filterMode === 'all' ? 'selected' : ''}>Show all rows</option><option value="hide_filled" ${filterMode === 'hide_filled' ? 'selected' : ''}>Hide rows that are filled or checked (Yes)</option><option value="only_filled" ${filterMode === 'only_filled' ? 'selected' : ''}>Only show rows that are filled or checked (Yes)</option></select><small class="tpl-field-help" style="display:block;color:#888;">Match a specific value is the default. Leave the column empty to show every row. Check-out hides filled rows; check-in shows only filled rows.</small></div>
       <div class="prop-group" ${filterOn ? '' : 'hidden'}><label>Column to check</label><select data-prop="options_filled_key" class="select" style="${style}">${colOpts(p.options_filled_key || '', '<option value="">Choose a column</option>')}</select><small class="tpl-field-help" style="display:block;color:#888;">${this.esc(this._dropdownFilterHelp(cols, p.options_filled_key || '', filterMode))}</small></div>
-      <div class="prop-group" ${matchValue ? '' : 'hidden'}><label>Match</label><select data-prop="options_filter_op" class="select" style="${style}"><option value="equals" ${matchOp === 'equals' ? 'selected' : ''}>Equals</option>${boolMatch ? '' : `<option value="contains" ${matchOp === 'contains' ? 'selected' : ''}>Contains</option>`}</select></div>
-      <div class="prop-group" ${matchValue ? '' : 'hidden'}><label>Value</label>${boolMatch ? `<select data-prop="options_filter_value" class="select" style="${style}"><option value="Yes" ${this._boolFilterChoice(p.options_filter_value) === 'Yes' ? 'selected' : ''}>Yes</option><option value="No" ${this._boolFilterChoice(p.options_filter_value) === 'No' ? 'selected' : ''}>No</option></select>` : `<input data-prop="options_filter_value" class="text-input" style="${style}" maxlength="200" value="${this.esc(p.options_filter_value || '')}">`}</div>
+      <div class="prop-group" ${matchValue ? '' : 'hidden'}><label>Match</label><select data-prop="options_filter_op" class="select" style="${style}"><option value="equals" ${matchOp === 'equals' ? 'selected' : ''}>Equals</option>${boolMatch ? '' : `<option value="contains" ${matchOp === 'contains' ? 'selected' : ''}>Contains</option>`}<option value="empty" ${matchOp === 'empty' ? 'selected' : ''}>None (empty / not set)</option></select></div>
+      <div class="prop-group" ${matchNeedsValue ? '' : 'hidden'}><label>Value</label>${this._filterValueControlHtml({ prop: 'options_filter_value', value: p.options_filter_value || '', bool: boolMatch, op: matchOp, style })}</div>
       <div class="prop-group" ${matchValue ? '' : 'hidden'}><label><input type="checkbox" data-prop="options_filter_invert" ${p.options_filter_invert ? 'checked' : ''}> Invert (hide matching rows instead)</label></div>
       <details class="ix-list-more" data-list-more="${this.esc(widgetId || '')}" ${listOpen ? 'open' : ''}><summary>More list options · ${this.esc(listSummary)}</summary>
         ${labelDefault ? `<div class="prop-group"><label>Label column</label><select data-prop="options_label_key" class="select" style="${style}">${colOpts(p.options_label_key || '', '<option value="">Same as the value</option>')}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional. The kiosk can show a name while saving the value column.</small></div>` : ''}
@@ -3393,15 +3421,16 @@ const Editor = {
       `;
       if (kind === 'directory_table') {
         const filterKey = p.lookup_filter_key || '';
-        const filterOp = p.lookup_filter_op === 'contains' || p.lookup_filter_op === 'filled' ? p.lookup_filter_op : 'equals';
         const filterType = this._filterFieldType(fields, filterKey);
         const boolFilter = filterType === 'bool';
+        const filterOp = this._filterOp(p.lookup_filter_op, { filled: true, contains: !boolFilter });
+        const filterNeedsValue = !!filterKey && this._filterOpNeedsValue(filterOp);
         const filterStyle = 'width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);';
         const keyOpts = ['<option value="">No filter</option>'].concat(fields.map((f) => `<option value="${this.esc(f.key)}" ${filterKey === f.key ? 'selected' : ''}>${this.esc(f.label)}</option>`)).join('');
         columns += `
-        <div class="prop-group"><label>Row filter column</label><select id="dir-lookup-filter-key" data-prop="lookup_filter_key" class="select" style="${filterStyle}">${keyOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional. Limit suggestions to rows that match this column. Matching ignores case.</small></div>
-        <div class="prop-group" ${filterKey ? '' : 'hidden'}><label>Match</label><select id="dir-lookup-filter-op" data-prop="lookup_filter_op" class="select" style="${filterStyle}"><option value="equals" ${filterOp === 'equals' ? 'selected' : ''}>Equals</option>${boolFilter ? '' : `<option value="contains" ${filterOp === 'contains' ? 'selected' : ''}>Contains</option>`}<option value="filled" ${filterOp === 'filled' ? 'selected' : ''}>Is filled or checked (Yes)</option></select></div>
-        <div class="prop-group" ${filterKey && filterOp !== 'filled' ? '' : 'hidden'}><label>Value</label>${boolFilter ? `<select id="dir-lookup-filter-value" data-prop="lookup_filter_value" class="select" style="${filterStyle}"><option value="Yes" ${this._boolFilterChoice(p.lookup_filter_value) === 'Yes' ? 'selected' : ''}>Yes</option><option value="No" ${this._boolFilterChoice(p.lookup_filter_value) === 'No' ? 'selected' : ''}>No</option></select>` : `<input id="dir-lookup-filter-value" data-prop="lookup_filter_value" class="text-input" style="${filterStyle}" maxlength="200" value="${this.esc(p.lookup_filter_value || '')}">`}</div>
+        <div class="prop-group"><label>Row filter column</label><select id="dir-lookup-filter-key" data-prop="lookup_filter_key" class="select" style="${filterStyle}">${keyOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional. Limit suggestions to rows that match this column. Matching ignores case. None matches empty / not set. For Yes/No columns, False (No) is not the same as None. Invert keeps rows that do not match. Leave the column empty to show every row.</small></div>
+        <div class="prop-group" ${filterKey ? '' : 'hidden'}><label>Match</label><select id="dir-lookup-filter-op" data-prop="lookup_filter_op" class="select" style="${filterStyle}"><option value="equals" ${filterOp === 'equals' ? 'selected' : ''}>Equals</option>${boolFilter ? '' : `<option value="contains" ${filterOp === 'contains' ? 'selected' : ''}>Contains</option>`}<option value="empty" ${filterOp === 'empty' ? 'selected' : ''}>None (empty / not set)</option><option value="filled" ${filterOp === 'filled' ? 'selected' : ''}>Is filled or checked (Yes)</option></select></div>
+        <div class="prop-group" ${filterNeedsValue ? '' : 'hidden'}><label>Value</label>${this._filterValueControlHtml({ id: 'dir-lookup-filter-value', prop: 'lookup_filter_value', value: p.lookup_filter_value || '', bool: boolFilter, op: filterOp, style: filterStyle })}</div>
         <div class="prop-group" ${filterKey ? '' : 'hidden'}><label><input type="checkbox" id="dir-lookup-filter-invert" data-prop="lookup_filter_invert" ${p.lookup_filter_invert ? 'checked' : ''}> Invert (hide matching rows instead)</label></div>`;
       }
     }
@@ -3433,8 +3462,8 @@ const Editor = {
     const hasFilter = !!p.display_filter_key;
     const filterField = fields.find((f) => f.key === p.display_filter_key);
     const filterBool = !!(filterField && filterField.type === 'bool');
-    const filterOp = p.display_filter_op === 'contains' || p.display_filter_op === 'filled' ? p.display_filter_op : 'equals';
-    const valueNeeded = hasFilter && filterOp !== 'filled';
+    const filterOp = this._filterOp(p.display_filter_op, { filled: true, contains: !filterBool });
+    const valueNeeded = hasFilter && this._filterOpNeedsValue(filterOp);
     const orderHtml = selectedKeys.length ? `<div class="prop-group"><label>Displayed column order</label>${selectedKeys.map((key, index) => {
       const canEdit = !!(p.editable && (editableAll || editableListed.includes(key)));
       return `<div style="display:flex;gap:.35rem;align-items:center;margin:.2rem 0;flex-wrap:wrap"><span style="flex:1">${this.esc(fieldLabel(key))}</span><button type="button" class="btn btn-secondary btn-sm" data-display-column-up="${this.esc(key)}" ${index === 0 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} up">▲</button><button type="button" class="btn btn-secondary btn-sm" data-display-column-down="${this.esc(key)}" ${index === selectedKeys.length - 1 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} down">▼</button>${p.editable ? `<label style="display:flex;gap:.3rem;align-items:center;white-space:nowrap"><input type="checkbox" data-display-editable value="${this.esc(key)}" ${canEdit ? 'checked' : ''}> Editable on kiosk</label>` : ''}${canEdit ? `<label style="display:flex;gap:.3rem;align-items:center;white-space:nowrap"><input type="checkbox" data-display-required value="${this.esc(key)}" ${requiredListed.includes(key) ? 'checked' : ''}> Required</label>` : ''}</div>`;
@@ -3471,8 +3500,8 @@ const Editor = {
       ${orderHtml}
       ${datetimeHtml}
       <div class="prop-group"><label for="display-filter-key">Filter column (optional)</label><select id="display-filter-key" class="select" style="width:100%">${opt('', 'No filter', p.display_filter_key)}${fields.map((f) => opt(f.key, f.label, p.display_filter_key)).join('')}</select></div>
-      <div class="prop-group"><label for="display-filter-op">Match</label><select id="display-filter-op" class="select" style="width:100%">${opt('none', 'No filter', hasFilter ? '' : 'none')}${opt('equals', 'Equals', hasFilter ? filterOp : '')}${filterBool ? '' : opt('contains', 'Contains', hasFilter ? filterOp : '')}${opt('filled', 'Is filled or checked (Yes)', hasFilter ? filterOp : '')}</select></div>
-      <div class="prop-group"><label for="display-filter-value">Filter value${valueNeeded ? '' : ' (optional)'}</label>${this._filterValueControlHtml({ id: 'display-filter-value', value: p.display_filter_value || (filterBool ? 'Yes' : ''), bool: filterBool && valueNeeded, disabled: !valueNeeded, style: 'width:100%' })}<small class="tpl-field-help">Choose a filter column and value to limit rows. Otherwise the latest 25 rows are shown. Matching ignores case. Invert keeps rows that do not match, including blank.</small></div>
+      <div class="prop-group"><label for="display-filter-op">Match</label><select id="display-filter-op" class="select" style="width:100%">${opt('none', 'No filter', hasFilter ? '' : 'none')}${opt('equals', 'Equals', hasFilter ? filterOp : '')}${filterBool ? '' : opt('contains', 'Contains', hasFilter ? filterOp : '')}${opt('empty', 'None (empty / not set)', hasFilter ? filterOp : '')}${opt('filled', 'Is filled or checked (Yes)', hasFilter ? filterOp : '')}</select></div>
+      <div class="prop-group"><label for="display-filter-value">Filter value${valueNeeded ? '' : ' (optional)'}</label>${this._filterValueControlHtml({ id: 'display-filter-value', value: p.display_filter_value || '', bool: filterBool && valueNeeded, op: filterOp, disabled: !valueNeeded, style: 'width:100%' })}<small class="tpl-field-help">Choose a filter column and value to limit rows. Otherwise the latest 25 rows are shown. Matching ignores case. None matches empty / not set, including whitespace-only text. For Yes/No columns, False (No) is not the same as None. Invert keeps rows that do not match.</small></div>
       <div class="prop-group"><label><input type="checkbox" id="display-filter-invert" ${p.display_filter_invert ? 'checked' : ''} ${hasFilter ? '' : 'disabled'}> Invert (hide matching rows instead)</label></div>`;
   },
 
@@ -3550,8 +3579,9 @@ const Editor = {
       } else {
         const field = (((this._tableDisplayContext || {}).details[p.display_table_id] || {}).fields || []).find((f) => f.key === value);
         if (field && field.type === 'bool') {
-          p.display_filter_op = p.display_filter_op === 'filled' ? 'filled' : 'equals';
-          p.display_filter_value = this._boolFilterChoice(p.display_filter_value);
+          p.display_filter_op = this._filterOp(p.display_filter_op, { filled: true, contains: false });
+          if (p.display_filter_op === 'equals') p.display_filter_value = this._boolFilterChoice(p.display_filter_value);
+          else p.display_filter_value = '';
         }
       }
     }, true);
@@ -3562,11 +3592,19 @@ const Editor = {
         p.display_filter_op = 'equals';
         p.display_filter_invert = false;
       } else {
-        p.display_filter_op = value;
-        if (value === 'filled') p.display_filter_value = '';
+        p.display_filter_op = this._filterOp(value, { filled: true, contains: true });
+        if (!this._filterOpNeedsValue(p.display_filter_op)) p.display_filter_value = '';
       }
     }, true);
-    bind('#display-filter-value', (p, value) => { p.display_filter_value = String(value || '').trim(); });
+    bind('#display-filter-value', (p, value) => {
+      if (String(value || '') === '__none__') {
+        p.display_filter_op = 'empty';
+        p.display_filter_value = '';
+      } else {
+        if (p.display_filter_op === 'empty') p.display_filter_op = 'equals';
+        p.display_filter_value = String(value || '').trim();
+      }
+    }, true);
     const invertBox = root.querySelector('#display-filter-invert');
     if (invertBox) invertBox.onchange = () => {
       const widget = live();
@@ -3844,26 +3882,52 @@ const Editor = {
   _wireWidgetDataSettings(w, root) {
     if (!root) return;
     const live = () => (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
-    const rerenderKeys = { options_from: 1, options_table_id: 1, options_filter_mode: 1, options_filled_key: 1, options_hide_filled: 1, options_filter_op: 1, options_filter_invert: 1, include_email: 1, source_kind: 1, lookup_table_id: 1, lookup_filter_key: 1, lookup_filter_op: 1, lookup_filter_invert: 1, open_table_id: 1 };
+    const rerenderKeys = { options_from: 1, options_table_id: 1, options_filter_mode: 1, options_filled_key: 1, options_hide_filled: 1, options_filter_op: 1, options_filter_value: 1, options_filter_invert: 1, include_email: 1, source_kind: 1, lookup_table_id: 1, lookup_filter_key: 1, lookup_filter_op: 1, lookup_filter_value: 1, lookup_filter_invert: 1, open_table_id: 1 };
     root.querySelectorAll('[data-prop]').forEach(input => {
       const handler = () => {
         const widget = live();
         widget.props = widget.props || {};
         widget.props[input.dataset.prop] = input.type === 'checkbox' ? !!input.checked : input.value;
+        if (input.dataset.prop === 'options_from' && input.value === 'table') this._ensureDropdownMatchMode(widget.props);
         if (input.dataset.prop === 'options_filter_mode') {
           widget.props.options_hide_filled = input.value === 'hide_filled';
           if (input.value === 'match_value' && !widget.props.options_filter_op) widget.props.options_filter_op = 'equals';
+        }
+        if (input.dataset.prop === 'options_filled_key' || input.dataset.prop === 'options_filter_op' || input.dataset.prop === 'options_filter_value' || input.dataset.prop === 'options_filter_invert') {
+          this._ensureDropdownMatchMode(widget.props);
+        }
+        if (input.dataset.prop === 'options_filter_op') {
+          widget.props.options_filter_op = this._filterOp(input.value, { filled: false, contains: true });
+          if (!this._filterOpNeedsValue(widget.props.options_filter_op)) widget.props.options_filter_value = '';
         }
         if (input.dataset.prop === 'options_filled_key' && this._dropdownFilterMode(widget.props) === 'match_value') {
           const tableId = widget.props.options_table_id;
           const cols = ((((this._dirCtx || {}).fields || {})[tableId] || {}).fields) || [];
           if (this._filterFieldType(cols, input.value) === 'bool') {
-            widget.props.options_filter_op = 'equals';
-            widget.props.options_filter_value = this._boolFilterChoice(widget.props.options_filter_value);
+            widget.props.options_filter_op = this._filterOp(widget.props.options_filter_op, { filled: false, contains: false });
+            if (widget.props.options_filter_op === 'equals') widget.props.options_filter_value = this._boolFilterChoice(widget.props.options_filter_value);
+            else widget.props.options_filter_value = '';
           }
         }
         if (input.dataset.prop === 'options_filter_value' || input.dataset.prop === 'lookup_filter_value') {
-          widget.props[input.dataset.prop] = String(input.value || '').trim();
+          const raw = String(input.value || '').trim();
+          if (raw === '__none__') {
+            if (input.dataset.prop === 'options_filter_value') {
+              widget.props.options_filter_op = 'empty';
+              widget.props.options_filter_value = '';
+            } else {
+              widget.props.lookup_filter_op = 'empty';
+              widget.props.lookup_filter_value = '';
+            }
+          } else {
+            if (input.dataset.prop === 'options_filter_value' && widget.props.options_filter_op === 'empty') widget.props.options_filter_op = 'equals';
+            if (input.dataset.prop === 'lookup_filter_value' && widget.props.lookup_filter_op === 'empty') widget.props.lookup_filter_op = 'equals';
+            widget.props[input.dataset.prop] = raw;
+          }
+        }
+        if (input.dataset.prop === 'lookup_filter_op') {
+          widget.props.lookup_filter_op = this._filterOp(input.value, { filled: true, contains: true });
+          if (!this._filterOpNeedsValue(widget.props.lookup_filter_op)) widget.props.lookup_filter_value = '';
         }
         if (input.dataset.prop === 'lookup_filter_key' && !input.value) {
           widget.props.lookup_filter_value = '';
@@ -3874,8 +3938,9 @@ const Editor = {
           const tableId = widget.props.lookup_table_id;
           const cols = ((((this._dirCtx || {}).fields || {})[tableId] || {}).fields) || [];
           if (this._filterFieldType(cols, input.value) === 'bool') {
-            widget.props.lookup_filter_op = widget.props.lookup_filter_op === 'filled' ? 'filled' : 'equals';
-            widget.props.lookup_filter_value = this._boolFilterChoice(widget.props.lookup_filter_value);
+            widget.props.lookup_filter_op = this._filterOp(widget.props.lookup_filter_op, { filled: true, contains: false });
+            if (widget.props.lookup_filter_op === 'equals') widget.props.lookup_filter_value = this._boolFilterChoice(widget.props.lookup_filter_value);
+            else widget.props.lookup_filter_value = '';
           }
         }
         this.selectedWidget = widget;
@@ -5307,7 +5372,14 @@ const Editor = {
           i.value = String(radius);
         } else live.props[k] = i.value;
         if (k === 'options_filter_mode') live.props.options_hide_filled = i.value === 'hide_filled';
-        if (k === 'options_filter_value' || k === 'lookup_filter_value') live.props[k] = String(i.value || '').trim();
+        if (k === 'options_filter_value' || k === 'lookup_filter_value') {
+          const raw = String(i.value || '').trim();
+          if (raw === '__none__') {
+            live.props[k] = '';
+            if (k === 'options_filter_value') live.props.options_filter_op = 'empty';
+            else live.props.lookup_filter_op = 'empty';
+          } else live.props[k] = raw;
+        }
         // A color edit on a button that has never stored a look is the moment it becomes a custom color.
         // Opening the panel shows Custom color and #2563eb without writing appearance.
         if (live.type === 'button' && (k === 'background' || k === 'text_color' || k === 'text_color_auto') && live.props.appearance !== 'image' && live.props.appearance !== 'color') {
@@ -5324,7 +5396,7 @@ const Editor = {
         this.selectedWidget = live;
         this.saveCurrent();
         this.renderCanvas();
-        if ({ action: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1, options_from: 1, options_table_id: 1, options_filter_mode: 1, options_filled_key: 1, options_hide_filled: 1, options_filter_op: 1, options_filter_invert: 1, lookup_filter_key: 1, lookup_filter_op: 1, lookup_filter_invert: 1 }[k]) this.renderProps();
+        if ({ action: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1, options_from: 1, options_table_id: 1, options_filter_mode: 1, options_filled_key: 1, options_hide_filled: 1, options_filter_op: 1, options_filter_value: 1, options_filter_invert: 1, lookup_filter_key: 1, lookup_filter_op: 1, lookup_filter_value: 1, lookup_filter_invert: 1 }[k]) this.renderProps();
       };
     });
     E.props.querySelectorAll('[data-goto-widget]').forEach((btn) => {

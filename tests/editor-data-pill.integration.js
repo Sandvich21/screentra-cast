@@ -15,8 +15,8 @@ const html = read('static/index.html');
 const css = read('static/css/editor.css');
 
 assert.match(html, /editor\.css\?v=20261222-widget-data-scope/);
-assert.match(html, /editor\.js\?v=20261223-required-fields/);
-assert.match(html, /editor-data\.js\?v=20261223-required-fields/);
+assert.match(html, /editor\.js\?v=20261223-rc21/);
+assert.match(html, /editor-data\.js\?v=20261223-rc21/);
 assert.match(html, /interactive-editor\.css\?v=20261222-data-pill-all/);
 assert.match(editorSrc, /ixDataLinkLabelHtml/);
 assert.match(editorSrc, /ixAfterCanvasRender/);
@@ -269,6 +269,8 @@ function pop() { return document.querySelector('.ix-data-popover'); }
   out.autoWiredValue = drop.props.options_value_key === 'laptop_number';
   out.hideToggle = !!(pop() && pop().querySelector('#ix-pill-filter'));
   const hide = pop().querySelector('#ix-pill-filter');
+  out.defaultMatch = !!hide && hide.value === 'match_value' && hide.options[0] && hide.options[0].value === 'match_value';
+  out.defaultNoneOp = !!(pop() && pop().querySelector('#ix-pill-filter-op option[value="empty"]'));
   hide.value = 'hide_filled';
   hide.dispatchEvent(new Event('change', { bubbles: true }));
   await wait(40);
@@ -459,6 +461,7 @@ function readChromeResult(url) {
       'hasSetupLink', 'loadedWithoutDataTab', 'tableChosen', 'tableDirty', 'noPrematureBindingSave',
       'pillAfterTable', 'linked', 'mappedId', 'matchOnDrop', 'previousMatchCleared', 'matchBadge',
       'otherNoMatch', 'matchKeyFilled', 'pullOn', 'autoWiredTable', 'autoWiredValue', 'hideToggle',
+      'defaultMatch', 'defaultNoneOp',
       'filledPicker', 'hideChoiceLabel', 'filledColumnLabel', 'genericHelp', 'boolHelp', 'textHelp', 'hideFilled', 'onlyFilled', 'matchValue', 'unlinkedAgain', 'savedBinding', 'moreGoesToData',
       'classicPillsVisible', 'classicPopoversOpen', 'modernPillsVisible', 'modernPopoversOpen',
       'classic-styledPillsVisible', 'classic-styledPopoversOpen', 'displayWidgetsPlain',

@@ -69,9 +69,9 @@ assert.match(previewHtml, /data-table-datetime\.js\?v=20261223-datetime-format/)
 assert.match(previewHtml, /player\.js\?v=20261223-required-fields/);
 assert.match(indexHtml, /interactive-widgets\.css\?v=20261223-required-fields/);
 assert.match(indexHtml, /data-table-datetime\.js\?v=20261223-datetime-format/);
-assert.match(indexHtml, /editor\.js\?v=20261223-required-fields/);
-assert.match(indexHtml, /inspector-schema\.js\?v=20261223-required-fields/);
-assert.match(indexHtml, /editor-data\.js\?v=20261223-required-fields/);
+assert.match(indexHtml, /editor\.js\?v=20261223-rc21/);
+assert.match(indexHtml, /inspector-schema\.js\?v=20261223-rc21/);
+assert.match(indexHtml, /editor-data\.js\?v=20261223-rc21/);
 assert.match(editorSrc, /display-filter-invert/);
 assert.match(editorSrc, /Is filled or checked \(Yes\)/);
 assert.match(editorSrc, /Invert \(hide matching rows instead\)/);
