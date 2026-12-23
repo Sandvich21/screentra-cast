@@ -2357,6 +2357,7 @@
       widget.props.display_table_id = displaySel.value;
       widget.props.display_columns = [];
       widget.props.display_editable_columns = [];
+      widget.props.display_required_columns = [];
       widget.props.display_filter_key = '';
       widget.props.display_filter_op = 'equals';
       widget.props.display_filter_value = '';

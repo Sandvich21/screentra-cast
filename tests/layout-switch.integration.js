@@ -11,11 +11,11 @@ const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
 const playerHtml = read('static/player.html');
 const previewHtml = read('static/preview.html');
 const indexHtml = read('static/index.html');
-assert.match(playerHtml, /interactive-widgets\.js\?v=20261222-layout-switch/);
-assert.match(playerHtml, /player\.js\?v=20261223-datetime-format/);
-assert.match(previewHtml, /interactive-widgets\.js\?v=20261222-layout-switch/);
-assert.match(previewHtml, /player\.js\?v=20261223-datetime-format/);
-assert.match(indexHtml, /interactive-widgets\.js\?v=20261222-layout-switch/);
+assert.match(playerHtml, /interactive-widgets\.js\?v=20261223-required-fields/);
+assert.match(playerHtml, /player\.js\?v=20261223-required-fields/);
+assert.match(previewHtml, /interactive-widgets\.js\?v=20261223-required-fields/);
+assert.match(previewHtml, /player\.js\?v=20261223-required-fields/);
+assert.match(indexHtml, /interactive-widgets\.js\?v=20261223-required-fields/);
 
 const playerSrc = read('static/js/player.js');
 assert.match(playerSrc, /function resetInteractiveRuntime/);
