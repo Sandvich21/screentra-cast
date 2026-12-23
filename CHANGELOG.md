@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.20] — 2026-12-23 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.20.md`](docs/release-notes/2026-12-23-0.1.22-rc.20.md). Not the latest stable release; `v0.1.20` is.
+
 ### Added
 
 - **Set-value row filters with invert.** Table-backed drop-downs, directory table lookup, and Data-table display can keep or hide rows that match a column value. Yes/No columns use a Yes/No picker. Invert keeps rows that do not match, including blank cells. Existing `hide_filled`, `only_filled`, and legacy `options_hide_filled` layouts stay unchanged.

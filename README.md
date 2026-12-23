@@ -13,9 +13,9 @@ updates.
 
 - **Latest stable release:** [`v0.1.20`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.20)
   (supersedes `v0.1.19`, whose GitHub release build failed and has no files). Notes: [`docs/release-notes/2026-12-07-0.1.20.md`](docs/release-notes/2026-12-07-0.1.20.md).
-- **Latest release candidate:** [`v0.1.22-rc.19`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.22-rc.19)
-  (pre-release; drop-down row filters, Data-table text opacity, and Data-table date/time formats). Servers on the default `stable`
-  update channel are not offered it; set the release channel to `rc` to opt in. Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.19.md`](docs/release-notes/2026-12-23-0.1.22-rc.19.md).
+- **Latest release candidate:** [`v0.1.22-rc.20`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.22-rc.20)
+  (pre-release; set-value row filters with invert for table-backed widgets). Servers on the default `stable`
+  update channel are not offered it; set the release channel to `rc` to opt in. Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.20.md`](docs/release-notes/2026-12-23-0.1.22-rc.20.md).
 - **Nightly:** [`nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly),
   rebuilt from `main`; untested, not for production
 - **Validated server platform:** Debian 13 amd64. Ubuntu Server amd64 with `apt`
