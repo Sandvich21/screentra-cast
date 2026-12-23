@@ -2,6 +2,18 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.22] — 2026-12-23 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.22.md`](docs/release-notes/2026-12-23-0.1.22-rc.22.md). Not the latest stable release; `v0.1.20` is.
+
+### Added
+
+- **QL-800 label printing (PR #42).** The server renders labels as 1-bit PNGs at 300 dpi with bundled DejaVu Sans fonts and queues them in a dedicated `print_jobs` queue. A form submit saves the record first, then enqueues printing. If the target printer is on the submitting client, that client prints locally; otherwise the server sends the job to the printer's client.
+- **Printers page (PR #42).** Admins can scan online clients, add discovered USB printers, search and group printers, override the roll, set auto-cut, send a test print, add custom sizes, and set job retention.
+- **Labels customizer (PR #42).** Label templates reuse the layout editor's geometry and snapping, pull data-table fields through separate `label_bindings`, can auto-generate a layout, and preview the server-rendered PNG.
+- **Client printer helper (PR #42).** The player client installer now installs `screentra-client-printer` with the QL raster encoder, the `99-screentra-ql-printer.rules` udev rule, and the `screentra-client-printer.service` systemd unit.
+- **Migrations (PR #42).** Additive migrations `0024_label_sizes`, `0025_printers`, `0026_label_templates` (adds `layouts.kind`, defaulting existing layouts to signage or interactive), and `0027_print_triggers_jobs`.
+
 ## [v0.1.22-rc.21] — 2026-12-23 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.21.md`](docs/release-notes/2026-12-23-0.1.22-rc.21.md). Not the latest stable release; `v0.1.20` is.
