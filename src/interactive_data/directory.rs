@@ -1593,8 +1593,17 @@ pub async fn apply_kiosk_update(
                 after.insert(key.clone(), value.clone());
             }
             let touched: Vec<String> = patch_for_report.keys().cloned().collect();
+            // `fields` is the published snapshot used for validation. Capture
+            // reads live column settings so reporting flags apply immediately.
+            let report_fields = match load_fields(repo, &table.id).await {
+                Ok(live) => live,
+                Err(error) => {
+                    log::warn!("data reporting live fields failed for table {}: {error}", table.id);
+                    Vec::new()
+                }
+            };
             super::reporting::capture_update_best_effort(
-                repo, table, fields, &record_id, Some(&payload.id), "kiosk_update", &before, &after, Some(&touched),
+                repo, table, &report_fields, &record_id, Some(&payload.id), "kiosk_update", &before, &after, Some(&touched),
             ).await;
             if !log_table_for_report.is_empty() && !logged_id.is_empty() {
                 if let Ok(Some(log_table_row)) = load_table(repo, &log_table_for_report).await {

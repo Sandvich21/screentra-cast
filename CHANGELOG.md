@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Kiosk reporting after a column change.** Enabling or disabling reporting on a Data Tables column now records or stops `data_report_events` immediately for kiosk form inserts and updates, even when the layout was published before that change.
+
 ## [v0.1.22-rc.17] — 2026-12-22 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.17.md`](docs/release-notes/2026-12-22-0.1.22-rc.17.md). Not the latest stable release; `v0.1.20` is.
