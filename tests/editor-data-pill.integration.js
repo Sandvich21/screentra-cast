@@ -16,7 +16,7 @@ const css = read('static/css/editor.css');
 
 assert.match(html, /editor\.css\?v=20261222-widget-data-scope/);
 assert.match(html, /editor\.js\?v=20261223-datetime-format/);
-assert.match(html, /editor-data\.js\?v=20261222-field-lookup/);
+assert.match(html, /editor-data\.js\?v=20261223-hide-filled-help/);
 assert.match(html, /interactive-editor\.css\?v=20261222-data-pill-all/);
 assert.match(editorSrc, /ixDataLinkLabelHtml/);
 assert.match(editorSrc, /ixAfterCanvasRender/);
@@ -29,7 +29,11 @@ assert.match(dataSrc, /Connect table/);
 assert.match(dataSrc, /Saves to column/);
 assert.match(dataSrc, /Match row with this field/);
 assert.match(dataSrc, /Pull choices from table/);
-assert.match(dataSrc, /Hide choices where a column is already filled/);
+assert.match(dataSrc, /Hide choices that are filled or checked \(Yes\)/);
+assert.match(dataSrc, /Column that hides a choice/);
+assert.match(dataSrc, /Yes\/No columns hide a choice when it is Yes \(true\)/);
+assert.doesNotMatch(dataSrc, /Hide choices where a column is already filled/);
+assert.doesNotMatch(dataSrc, /Hide choices whose field is filled/);
 assert.match(dataSrc, /More data settings/);
 assert.match(dataSrc, /Set up in Data tab/);
 assert.match(css, /\.ix-data-pill/);
@@ -165,8 +169,9 @@ window.fetch = async function (url, init) {
   }
   if (String(url).includes('/api/data/tables/dir')) {
     return json({ table: { id: 'dir', name: 'LaptopNumber Directory' }, fields: [
-      { id: 'f-num', key: 'laptop_number', label: 'Laptop Number' },
-      { id: 'f-name', key: 'checked_out_name', label: 'Checked-OUT Name' }
+      { id: 'f-num', key: 'laptop_number', label: 'Laptop Number', type: 'text' },
+      { id: 'f-name', key: 'checked_out_name', label: 'Checked-OUT Name', type: 'text' },
+      { id: 'f-out', key: 'signed_out', label: 'Signed out', type: 'bool' }
     ] });
   }
   if (String(url).includes('/api/data/tables/rooms')) {
@@ -266,8 +271,18 @@ function pop() { return document.querySelector('.ix-data-popover'); }
   await wait(40);
   const filled = pop().querySelector('#ix-pill-filled');
   out.filledPicker = !!filled;
-  filled.value = 'checked_out_name';
+  out.hideChoiceLabel = pop().textContent.indexOf('Hide choices that are filled or checked (Yes)') >= 0;
+  out.filledColumnLabel = pop().textContent.indexOf('Column that hides a choice') >= 0;
+  out.genericHelp = pop().textContent.indexOf('Yes/No columns hide a choice when it is Yes (true)') >= 0;
+  filled.value = 'signed_out';
   filled.dispatchEvent(new Event('change', { bubbles: true }));
+  await wait(40);
+  out.boolHelp = pop() && pop().textContent.indexOf('This Yes/No column hides a choice when it is Yes (true)') >= 0;
+  const filledAgain = pop().querySelector('#ix-pill-filled');
+  filledAgain.value = 'checked_out_name';
+  filledAgain.dispatchEvent(new Event('change', { bubbles: true }));
+  await wait(40);
+  out.textHelp = pop() && pop().textContent.indexOf('This column hides a choice when it has a value') >= 0;
   out.hideFilled = drop.props.options_hide_filled === true && drop.props.options_filled_key === 'checked_out_name';
 
   col.value = '';
@@ -428,7 +443,7 @@ function readChromeResult(url) {
       'hasSetupLink', 'loadedWithoutDataTab', 'tableChosen', 'tableDirty', 'noPrematureBindingSave',
       'pillAfterTable', 'linked', 'mappedId', 'matchOnDrop', 'previousMatchCleared', 'matchBadge',
       'otherNoMatch', 'matchKeyFilled', 'pullOn', 'autoWiredTable', 'autoWiredValue', 'hideToggle',
-      'filledPicker', 'hideFilled', 'unlinkedAgain', 'savedBinding', 'moreGoesToData',
+      'filledPicker', 'hideChoiceLabel', 'filledColumnLabel', 'genericHelp', 'boolHelp', 'textHelp', 'hideFilled', 'unlinkedAgain', 'savedBinding', 'moreGoesToData',
       'classicPillsVisible', 'classicPopoversOpen', 'modernPillsVisible', 'modernPopoversOpen',
       'classic-styledPillsVisible', 'classic-styledPopoversOpen', 'displayWidgetsPlain',
     ].forEach((key) => assert.strictEqual(out[key], true, key + ' failed: ' + JSON.stringify(out)));

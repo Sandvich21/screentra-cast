@@ -6,6 +6,14 @@
 
 - **Data-table date and time display formats.** Data-table display and interactive Data-table widgets can show `datetime` and `date` columns with admin-chosen presets or a custom pattern, in display local time, the server time zone, or UTC. Formatting is display-only: stored values, API payloads, CSV/exports, and reporting stay ISO-8601. Existing widgets with no format keep showing the stored timestamp.
 
+### Changed
+
+- **Drop-down hide-unavailable wording.** Table-backed drop-downs now explain that Yes/No columns hide rows set to Yes (true), while other columns hide rows that have a value. No (false) and blank stay on the kiosk list.
+
+### Fixed
+
+- **Data-table Appearance opacity.** Lowering opacity on Data-table and Data-table display widgets now fades the table background, header, alternating rows, gridlines, and borders while header, cell, and input text stay fully opaque.
+
 ## [v0.1.22-rc.18] — 2026-12-23 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.18.md`](docs/release-notes/2026-12-23-0.1.22-rc.18.md). Not the latest stable release; `v0.1.20` is.
