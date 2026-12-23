@@ -790,8 +790,8 @@ use axum::Extension;
 mod tests {
     use super::*;
     use crate::interactive_data::{
-        attach_data_capture, convert_field, create_table, load_table, set_binding, submit_record, ConvertPayload,
-        FieldInput, LayoutBinding, NewTable, RowUpdate, SubmitOutcome, SubmitPayload,
+        attach_data_capture, commit_schema, convert_field, create_table, load_table, set_binding, submit_record,
+        version_fields, ConvertPayload, FieldInput, LayoutBinding, NewTable, RowUpdate, SubmitOutcome, SubmitPayload,
     };
     use std::collections::BTreeMap;
 
@@ -1167,6 +1167,214 @@ mod tests {
         assert!(bay_events.iter().any(|row| row[1].s() == "set" && row[2].s() == "4"));
         assert!(bay_events.iter().any(|row| row[1].s() == "changed" && row[2].s() == "0"));
         assert!(events.iter().all(|row| row[5].s() == "kiosk_update"));
+    }
+
+    async fn patch_live_field(
+        repo: &ClientRepository,
+        table_id: &str,
+        key: &str,
+        edit: impl FnOnce(&mut FieldSpec, i64),
+    ) {
+        let table = load_table(repo, table_id).await.unwrap().unwrap();
+        let old = load_fields(repo, table_id).await.unwrap();
+        let mut new_fields = old.clone();
+        let field = new_fields.iter_mut().find(|field| field.key == key).expect("live field");
+        edit(field, table.schema_version);
+        commit_schema(repo, &table, &old, new_fields, "field.update", Some("tester"), vec![])
+            .await
+            .unwrap();
+    }
+
+    async fn set_live_reporting(repo: &ClientRepository, table_id: &str, key: &str, reporting: bool) {
+        patch_live_field(repo, table_id, key, |field, _| {
+            let mut config = field.config.as_object().cloned().unwrap_or_default();
+            if reporting {
+                config.insert("reporting".into(), json!(true));
+            } else {
+                config.remove("reporting");
+            }
+            field.config = Value::Object(config);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn kiosk_reporting_follows_live_column_flags_without_republish() {
+        let repo = crate::test_db::repo().await;
+
+        // Inserts: publish with reporting off, then flip the live flag.
+        let (insert_table, insert_fields) = create_table(
+            &repo,
+            NewTable {
+                name: "Live insert reports",
+                description: None,
+                fields: vec![text_field("Name", "name", false), text_field("Note", "note", true)],
+                source: "test",
+                template_id: None,
+                pii_level: None,
+                slug: None,
+                id: None,
+                kind: "submissions",
+                key_field: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let published_insert_version = insert_table.schema_version;
+        let (insert_layout, insert_rev) = publish_insert_layout(&repo, &insert_table, &insert_fields).await;
+        let first_insert = Uuid::new_v4().to_string();
+        assert!(matches!(
+            submit_record(&repo, submit(&first_insert, &insert_layout, insert_rev, json!({"name": "Ada", "note": "one"})), true, None)
+                .await
+                .unwrap(),
+            SubmitOutcome::Saved(_)
+        ));
+        let before_enable = event_rows(&repo, &insert_table.id).await;
+        assert_eq!(before_enable.len(), 1);
+        assert_eq!(before_enable[0][0].s(), "note");
+
+        set_live_reporting(&repo, &insert_table.id, "name", true).await;
+        set_live_reporting(&repo, &insert_table.id, "note", false).await;
+        let frozen_insert = version_fields(&repo, &insert_table.id, published_insert_version).await.unwrap().unwrap();
+        assert!(!field_reports(frozen_insert.iter().find(|field| field.key == "name").unwrap()));
+        assert!(field_reports(frozen_insert.iter().find(|field| field.key == "note").unwrap()));
+        let live_insert = load_fields(&repo, &insert_table.id).await.unwrap();
+        assert!(field_reports(live_insert.iter().find(|field| field.key == "name").unwrap()));
+        assert!(!field_reports(live_insert.iter().find(|field| field.key == "note").unwrap()));
+
+        let enabled_insert = Uuid::new_v4().to_string();
+        assert!(matches!(
+            submit_record(&repo, submit(&enabled_insert, &insert_layout, insert_rev, json!({"name": "Grace", "note": "two"})), true, None)
+                .await
+                .unwrap(),
+            SubmitOutcome::Saved(_)
+        ));
+        let after_enable = event_rows(&repo, &insert_table.id).await;
+        assert_eq!(after_enable.len(), 2);
+        assert_eq!(after_enable[1][0].s(), "name");
+        assert_eq!(after_enable[1][2].s(), "Grace");
+        assert_eq!(after_enable[1][5].s(), "kiosk_insert");
+
+        patch_live_field(&repo, &insert_table.id, "name", |field, _| {
+            field.label = "Visitor name".into();
+        })
+        .await;
+        let renamed_insert = Uuid::new_v4().to_string();
+        assert!(matches!(
+            submit_record(&repo, submit(&renamed_insert, &insert_layout, insert_rev, json!({"name": "Alan", "note": "three"})), true, None)
+                .await
+                .unwrap(),
+            SubmitOutcome::Saved(_)
+        ));
+        let after_rename = event_rows(&repo, &insert_table.id).await;
+        assert_eq!(after_rename.len(), 3);
+        assert_eq!(after_rename[2][0].s(), "name");
+        assert_eq!(after_rename[2][2].s(), "Alan");
+
+        set_live_reporting(&repo, &insert_table.id, "name", false).await;
+        let disabled_insert = Uuid::new_v4().to_string();
+        assert!(matches!(
+            submit_record(&repo, submit(&disabled_insert, &insert_layout, insert_rev, json!({"name": "Edsger", "note": "four"})), true, None)
+                .await
+                .unwrap(),
+            SubmitOutcome::Saved(_)
+        ));
+        assert_eq!(event_rows(&repo, &insert_table.id).await.len(), 3, "disabling reporting stops kiosk inserts immediately");
+
+        set_live_reporting(&repo, &insert_table.id, "name", true).await;
+        patch_live_field(&repo, &insert_table.id, "name", |field, version| {
+            field.hidden_in_version = Some(version + 1);
+        })
+        .await;
+        let hidden_insert = Uuid::new_v4().to_string();
+        assert!(matches!(
+            submit_record(&repo, submit(&hidden_insert, &insert_layout, insert_rev, json!({"name": "Hidden", "note": "five"})), true, None)
+                .await
+                .unwrap(),
+            SubmitOutcome::Saved(_)
+        ));
+        assert_eq!(event_rows(&repo, &insert_table.id).await.len(), 3, "a hidden live column is skipped without failing the submit");
+
+        // Updates: same live-flag behavior on a published row-update layout.
+        let (update_table, update_fields) = create_table(
+            &repo,
+            NewTable {
+                name: "Live update reports",
+                description: None,
+                fields: vec![
+                    text_field("Laptop number", "laptop_number", false),
+                    text_field("Checked-OUT Name", "checked_out_name", false),
+                ],
+                source: "test",
+                template_id: None,
+                pii_level: None,
+                slug: None,
+                id: None,
+                kind: "directory",
+                key_field: Some("laptop_number"),
+            },
+            Some("ada"),
+        )
+        .await
+        .unwrap();
+        let mut seed = Map::new();
+        seed.insert("laptop_number".into(), json!("3"));
+        seed.insert("checked_out_name".into(), json!(""));
+        crate::interactive_data::directory::save_directory_record(&repo, &update_table.id, None, seed, false, Some("ada"))
+            .await
+            .unwrap();
+        let published_update_version = update_table.schema_version;
+        let checkout = RowUpdate {
+            mode: "update".into(),
+            match_key: "laptop_number".into(),
+            match_widget_id: "laptop-drop".into(),
+            on_occupied: "overwrite".into(),
+            ..Default::default()
+        };
+        let (update_layout, update_rev) = publish_update(&repo, &update_table, &update_fields, checkout).await;
+        let mut first_update = submit(&Uuid::new_v4().to_string(), &update_layout, update_rev, json!({"laptop_number": "3", "checked_out_name": "Jane"}));
+        first_update.widget_values.insert("laptop-drop".into(), json!("3"));
+        assert!(matches!(submit_record(&repo, first_update, true, None).await.unwrap(), SubmitOutcome::Saved(_)));
+        assert!(event_rows(&repo, &update_table.id).await.is_empty());
+
+        set_live_reporting(&repo, &update_table.id, "checked_out_name", true).await;
+        let frozen_update = version_fields(&repo, &update_table.id, published_update_version).await.unwrap().unwrap();
+        assert!(!field_reports(frozen_update.iter().find(|field| field.key == "checked_out_name").unwrap()));
+        let mut enabled_update = submit(&Uuid::new_v4().to_string(), &update_layout, update_rev, json!({"laptop_number": "3", "checked_out_name": "Janet"}));
+        enabled_update.widget_values.insert("laptop-drop".into(), json!("3"));
+        assert!(matches!(submit_record(&repo, enabled_update, true, None).await.unwrap(), SubmitOutcome::Saved(_)));
+        let update_events = event_rows(&repo, &update_table.id).await;
+        assert_eq!(update_events.len(), 1);
+        assert_eq!(update_events[0][0].s(), "checked_out_name");
+        assert_eq!(update_events[0][1].s(), "changed");
+        assert_eq!(update_events[0][2].s(), "Janet");
+        assert_eq!(update_events[0][5].s(), "kiosk_update");
+
+        patch_live_field(&repo, &update_table.id, "checked_out_name", |field, _| {
+            field.label = "Borrower".into();
+        })
+        .await;
+        let mut renamed_update = submit(&Uuid::new_v4().to_string(), &update_layout, update_rev, json!({"laptop_number": "3", "checked_out_name": "Joan"}));
+        renamed_update.widget_values.insert("laptop-drop".into(), json!("3"));
+        assert!(matches!(submit_record(&repo, renamed_update, true, None).await.unwrap(), SubmitOutcome::Saved(_)));
+        assert_eq!(event_rows(&repo, &update_table.id).await.len(), 2);
+
+        set_live_reporting(&repo, &update_table.id, "checked_out_name", false).await;
+        let mut disabled_update = submit(&Uuid::new_v4().to_string(), &update_layout, update_rev, json!({"laptop_number": "3", "checked_out_name": "Jill"}));
+        disabled_update.widget_values.insert("laptop-drop".into(), json!("3"));
+        assert!(matches!(submit_record(&repo, disabled_update, true, None).await.unwrap(), SubmitOutcome::Saved(_)));
+        assert_eq!(event_rows(&repo, &update_table.id).await.len(), 2, "disabling reporting stops kiosk updates immediately");
+
+        set_live_reporting(&repo, &update_table.id, "checked_out_name", true).await;
+        patch_live_field(&repo, &update_table.id, "checked_out_name", |field, version| {
+            field.hidden_in_version = Some(version + 1);
+        })
+        .await;
+        let mut hidden_update = submit(&Uuid::new_v4().to_string(), &update_layout, update_rev, json!({"laptop_number": "3", "checked_out_name": "Hidden"}));
+        hidden_update.widget_values.insert("laptop-drop".into(), json!("3"));
+        assert!(matches!(submit_record(&repo, hidden_update, true, None).await.unwrap(), SubmitOutcome::Saved(_)));
+        assert_eq!(event_rows(&repo, &update_table.id).await.len(), 2, "a hidden live column is skipped without failing the update");
     }
 
     #[tokio::test]

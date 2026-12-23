@@ -2144,8 +2144,18 @@ pub(crate) async fn submit_to_capture(repo: &ClientRepository, p: SubmitPayload,
     }
     match tx(repo, &statements).await {
         Ok(_) => {
+            // Validation and unique keys stay on the published snapshot so older
+            // layouts keep working. Reporting flags are live column settings, so
+            // enabling or disabling reporting takes effect without republishing.
+            let report_fields = match load_fields(repo, &table_id).await {
+                Ok(live) => live,
+                Err(error) => {
+                    log::warn!("data reporting live fields failed for table {table_id}: {error}");
+                    Vec::new()
+                }
+            };
             reporting::capture_insert_best_effort(
-                repo, &table, &fields, &p.id, Some(&p.id), "kiosk_insert", &values,
+                repo, &table, &report_fields, &p.id, Some(&p.id), "kiosk_insert", &values,
             ).await;
             if let Some(close_id) = p.close_record_id.as_deref().filter(|id| valid_record_id(id)) {
                 if let Err(error) = crate::google_directory::close_open_entry(repo, &fields, &table_id, close_id, &values).await {
