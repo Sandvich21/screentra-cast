@@ -158,6 +158,7 @@
           <td class="dt-metacell">${fmtTime(r.collected_at)}</td>
           <td class="dt-metacell">${r.layout_revision != null ? 'rev ' + esc(r.layout_revision) : '—'} · v${esc(r.schema_version)}</td>
           <td class="dt-metacell">${esc(r.client_id || '')}${r.verified ? '' : ' <span class="dt-flag" title="Sent without a player credential (legacy)">unverified</span>'}</td>
+          <td class="dt-metacell"><button type="button" class="btn btn-secondary btn-sm" data-print-label="${esc(r.id)}">Print label</button></td>
         </tr>`).join('');
     const draftCells = (values, focus) => fields.map((f) => {
       const value = values && values[f.key] != null ? String(values[f.key]) : '';
@@ -190,7 +191,7 @@
           <thead><tr><th class="dt-check"></th>${head}
             <th class="dt-col dt-col-add" id="dt-add-field" title="Add a field">＋</th>
             ${hasExtras ? '<th class="dt-col dt-col-new">✨ New data</th>' : ''}
-            <th class="dt-metacol">Collected</th><th class="dt-metacol">Layout / table version</th><th class="dt-metacol">Player</th></tr></thead>
+            <th class="dt-metacol">Collected</th><th class="dt-metacol">Layout / table version</th><th class="dt-metacol">Player</th><th class="dt-metacol">Label</th></tr></thead>
           <tbody>${body}${draftRow}${ghost}${empty}</tbody>
         </table>
         ${view.piiMasked ? '<div class="dt-note">Personal data is masked for your role.</div>' : ''}
@@ -461,6 +462,19 @@
       if (more) more.onclick = () => this.loadRecords(false);
       wrap.querySelectorAll('[data-select]').forEach((cb) => {
         cb.onchange = () => { if (cb.checked) this.state.selected.add(cb.dataset.select); else this.state.selected.delete(cb.dataset.select); this.updateDeleteButton(); };
+      });
+      wrap.querySelectorAll('[data-print-label]').forEach((btn) => {
+        btn.onclick = async (e) => {
+          e.stopPropagation();
+          try {
+            const templates = await api('GET', '/api/label-templates');
+            const tableId = DT.state.current && DT.state.current.table && DT.state.current.table.id;
+            const match = (templates.templates || []).find((t) => t.table_id === tableId) || (templates.templates || [])[0];
+            if (!match) { DT.toast('Create a label template for this table first', 'err'); return; }
+            await api('POST', '/api/print-jobs', { template_id: match.layout_id, table_id: tableId, record_id: btn.dataset.printLabel });
+            DT.toast('Print job queued');
+          } catch (err) { DT.toast(err.message || 'Print failed', 'err'); }
+        };
       });
       wrap.querySelectorAll('tr[data-record-id]').forEach((tr) => {
         tr.classList.add('dt-row-edit');

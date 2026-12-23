@@ -83,9 +83,14 @@ pub enum WidgetType {
     ScannerInput,
     #[serde(rename = "data-table-display")]
     DataTableDisplay,
+    /// Straight line on a label template.
+    Line,
+    /// QR code on a label template.
+    Qr,
 }
 
 fn default_canvas_orientation() -> String { "landscape".to_string() }
+fn default_layout_kind() -> String { "signage".to_string() }
 
 /// A layout is a collection of widgets assigned to a specific display.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -128,6 +133,9 @@ pub struct Layout {
     /// Version 1 is the shared theme (scale, controls, preview).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interactive_theme: Option<serde_json::Value>,
+    /// `signage`, `interactive`, or `label`. Label layouts never show on displays or schedules.
+    #[serde(default = "default_layout_kind")]
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

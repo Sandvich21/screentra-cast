@@ -1,0 +1,192 @@
+use super::catalog::{self, BuiltinSize};
+use crate::api::ClientRepository;
+use crate::interactive_data::{q, x, DVal};
+use chrono::{Duration, Utc};
+use serde_json::{json, Value};
+use uuid::Uuid;
+
+pub fn now() -> String {
+    Utc::now().to_rfc3339()
+}
+
+pub async fn ensure_ready(repo: &ClientRepository) -> Result<(), String> {
+    seed_catalog(repo).await?;
+    let rows = q(repo, "SELECT id FROM print_settings WHERE id = 1", &[]).await?;
+    if rows.is_empty() {
+        x(repo, "INSERT INTO print_settings (id, image_retain_hours, history_retain_days, mismatch_hold, job_ttl_seconds, updated_at) VALUES (1, 0, 30, 1, 120, ?1) ON CONFLICT (id) DO NOTHING", &[DVal::t(now())]).await?;
+    }
+    Ok(())
+}
+
+async fn seed_catalog(repo: &ClientRepository) -> Result<(), String> {
+    let stamp = now();
+    for size in catalog::BUILTIN_SIZES {
+        upsert_builtin(repo, size, &stamp).await?;
+    }
+    Ok(())
+}
+
+async fn upsert_builtin(repo: &ClientRepository, size: &BuiltinSize, stamp: &str) -> Result<(), String> {
+    x(
+        repo,
+        "INSERT INTO label_sizes (id, name, dk_code, kind, width_mm, length_mm, default_length_mm, dots_total_w, dots_total_l, printable_w, printable_l, margin_top, margin_bottom, margin_left, margin_right, color, builtin, verified, notes, archived_at, created_by, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, CAST(?5 AS text)::double precision, CAST(?6 AS text)::double precision, CAST(?7 AS text)::double precision, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, true, (?17 = 'true'), ?18, NULL, 'system', ?19, ?19)
+         ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, dk_code=EXCLUDED.dk_code, kind=EXCLUDED.kind, width_mm=EXCLUDED.width_mm, length_mm=EXCLUDED.length_mm, default_length_mm=EXCLUDED.default_length_mm, dots_total_w=EXCLUDED.dots_total_w, dots_total_l=EXCLUDED.dots_total_l, printable_w=EXCLUDED.printable_w, printable_l=EXCLUDED.printable_l, margin_top=EXCLUDED.margin_top, margin_bottom=EXCLUDED.margin_bottom, margin_left=EXCLUDED.margin_left, margin_right=EXCLUDED.margin_right, color=EXCLUDED.color, builtin=true, verified=EXCLUDED.verified, notes=EXCLUDED.notes, updated_at=EXCLUDED.updated_at",
+        &[
+            DVal::t(size.id), DVal::t(size.name), DVal::ot(size.dk_code), DVal::t(size.kind),
+            DVal::t(format!("{}", size.width_mm)), DVal::ot(size.length_mm.map(|v| format!("{v}")).as_deref()),
+            DVal::ot(size.default_length_mm.map(|v| format!("{v}")).as_deref()),
+            DVal::i(size.dots_total_w as i64), DVal::i(size.dots_total_l as i64),
+            DVal::i(size.printable_w as i64), DVal::i(size.printable_l as i64),
+            DVal::i(size.margin_top as i64), DVal::i(size.margin_bottom as i64),
+            DVal::i(size.margin_left as i64), DVal::i(size.margin_right as i64),
+            DVal::t(size.color), DVal::t(if size.verified { "true" } else { "false" }), DVal::ot(size.notes), DVal::t(stamp),
+        ],
+    ).await?;
+    Ok(())
+}
+
+fn size_from_row(r: &[DVal]) -> Value {
+    json!({
+        "id": r[0].s(),
+        "name": r[1].s(),
+        "dk_code": r[2].text(),
+        "kind": r[3].s(),
+        "width_mm": r[4].s().parse::<f64>().unwrap_or(0.0),
+        "length_mm": r[5].text().and_then(|s| s.parse::<f64>().ok()),
+        "default_length_mm": r[6].text().and_then(|s| s.parse::<f64>().ok()),
+        "dots_total_w": r[7].int().unwrap_or(0),
+        "dots_total_l": r[8].int().unwrap_or(0),
+        "printable_w": r[9].int().unwrap_or(0),
+        "printable_l": r[10].int().unwrap_or(0),
+        "margin_top": r[11].int().unwrap_or(0),
+        "margin_bottom": r[12].int().unwrap_or(0),
+        "margin_left": r[13].int().unwrap_or(0),
+        "margin_right": r[14].int().unwrap_or(0),
+        "color": r[15].s(),
+        "builtin": truthy(&r[16]),
+        "verified": truthy(&r[17]),
+        "notes": r[18].text(),
+        "archived_at": r[19].text(),
+        "created_by": r[20].text(),
+        "created_at": r[21].s(),
+        "updated_at": r[22].s(),
+    })
+}
+
+const SIZE_COLS: &str = "id, name, dk_code, kind, width_mm::text, length_mm::text, default_length_mm::text, dots_total_w, dots_total_l, printable_w, printable_l, margin_top, margin_bottom, margin_left, margin_right, color, builtin::int, verified::int, notes, archived_at, created_by, created_at, updated_at";
+
+pub fn truthy(v: &DVal) -> bool {
+    matches!(v.int(), Some(n) if n != 0) || matches!(v.text().as_deref(), Some("t" | "true" | "1" | "TRUE"))
+}
+
+pub fn truthy_json(v: &Value) -> bool {
+    v.as_bool().unwrap_or(false) || v.as_i64() == Some(1) || v.as_str() == Some("true")
+}
+
+pub async fn list_sizes(repo: &ClientRepository, include_archived: bool) -> Result<Vec<Value>, String> {
+    ensure_ready(repo).await?;
+    let sql = if include_archived {
+        format!("SELECT {SIZE_COLS} FROM label_sizes ORDER BY builtin DESC, name")
+    } else {
+        format!("SELECT {SIZE_COLS} FROM label_sizes WHERE archived_at IS NULL ORDER BY builtin DESC, name")
+    };
+    Ok(q(repo, &sql, &[]).await?.iter().map(|r| size_from_row(r)).collect())
+}
+
+pub async fn get_size(repo: &ClientRepository, id: &str) -> Result<Option<Value>, String> {
+    let rows = q(repo, &format!("SELECT {SIZE_COLS} FROM label_sizes WHERE id = ?1"), &[DVal::t(id)]).await?;
+    Ok(rows.first().map(|r| size_from_row(r)))
+}
+
+pub async fn size_in_use(repo: &ClientRepository, id: &str) -> Result<bool, String> {
+    let a = q(repo, "SELECT 1 FROM printers WHERE override_size_id = ?1 OR detected_size_id = ?1 LIMIT 1", &[DVal::t(id)]).await?;
+    let b = q(repo, "SELECT 1 FROM label_templates WHERE size_id = ?1 LIMIT 1", &[DVal::t(id)]).await?;
+    Ok(!a.is_empty() || !b.is_empty())
+}
+
+pub async fn settings(repo: &ClientRepository) -> Result<Value, String> {
+    ensure_ready(repo).await?;
+    let rows = q(repo, "SELECT image_retain_hours, history_retain_days, mismatch_hold::int, job_ttl_seconds FROM print_settings WHERE id = 1", &[]).await?;
+    let r = rows.first().ok_or("print settings missing")?;
+    Ok(json!({
+        "image_retain_hours": r[0].int().unwrap_or(0),
+        "history_retain_days": r[1].int().unwrap_or(30),
+        "mismatch_hold": truthy(&r[2]),
+        "job_ttl_seconds": r[3].int().unwrap_or(120),
+    }))
+}
+
+pub fn job_dir() -> std::path::PathBuf {
+    std::path::PathBuf::from("./uploads/print-jobs")
+}
+
+pub fn write_png(job_id: &str, png: &[u8]) -> Result<String, String> {
+    let dir = job_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("print job dir: {e}"))?;
+    let path = dir.join(format!("{job_id}.png"));
+    std::fs::write(&path, png).map_err(|e| format!("write print png: {e}"))?;
+    Ok(path.to_string_lossy().into_owned())
+}
+
+pub fn read_png(path: &str) -> Result<Vec<u8>, String> {
+    std::fs::read(path).map_err(|e| format!("read print png: {e}"))
+}
+
+pub fn delete_png(path: &str) {
+    let _ = std::fs::remove_file(path);
+}
+
+pub async fn cleanup(repo: &ClientRepository) -> Result<(u64, u64), String> {
+    ensure_ready(repo).await?;
+    let cfg = settings(repo).await?;
+    let image_hours = cfg["image_retain_hours"].as_i64().unwrap_or(0).clamp(0, 24);
+    let history_days = cfg["history_retain_days"].as_i64().unwrap_or(30).max(1);
+    let stamp = Utc::now();
+    let expire_before = stamp.to_rfc3339();
+    let stale = q(repo, "SELECT id, raster_path FROM print_jobs WHERE status IN ('queued','sent','printing') AND expires_at < ?1", &[DVal::t(&expire_before)]).await?;
+    for row in &stale {
+        if let Some(path) = row[1].text() { delete_png(&path); }
+        x(repo, "UPDATE print_jobs SET status='expired', error_code='expired', error_text='Print job expired before it finished', raster_path=NULL, finished_at=?2 WHERE id=?1", &[DVal::t(row[0].s()), DVal::t(now())]).await?;
+        let _ = stamp;
+    }
+    let image_cutoff = (stamp - Duration::hours(image_hours)).to_rfc3339();
+    let finished = q(repo, "SELECT id, raster_path FROM print_jobs WHERE raster_path IS NOT NULL AND finished_at IS NOT NULL AND finished_at <= ?1", &[DVal::t(&image_cutoff)]).await?;
+    let mut images = 0u64;
+    for row in &finished {
+        if let Some(path) = row[1].text() { delete_png(&path); }
+        x(repo, "UPDATE print_jobs SET raster_path=NULL WHERE id=?1", &[DVal::t(row[0].s())]).await?;
+        images += 1;
+    }
+    let history_cutoff = (stamp - Duration::days(history_days)).to_rfc3339();
+    let old = q(repo, "SELECT id, raster_path FROM print_jobs WHERE created_at < ?1", &[DVal::t(&history_cutoff)]).await?;
+    let mut history = 0u64;
+    for row in &old {
+        if let Some(path) = row[1].text() { delete_png(&path); }
+        x(repo, "DELETE FROM print_jobs WHERE id=?1", &[DVal::t(row[0].s())]).await?;
+        history += 1;
+    }
+    Ok((images, history))
+}
+
+pub fn new_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn catalog_seeds_dk1201_and_flags_unverified_sizes() {
+        let repo = crate::test_db::repo().await;
+        ensure_ready(&repo).await.expect("seed");
+        let sizes = list_sizes(&repo, true).await.expect("list");
+        let dk = sizes.iter().find(|s| s["id"] == "dk-1201").expect("dk-1201");
+        assert_eq!(dk["printable_w"], 306);
+        assert_eq!(dk["printable_l"], 991);
+        assert_eq!(dk["verified"], true);
+        let small = sizes.iter().find(|s| s["id"] == "dk-1209").expect("dk-1209");
+        assert_eq!(small["verified"], false);
+    }
+}

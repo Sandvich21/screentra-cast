@@ -49,6 +49,10 @@ const DIRECTORY_TABLES_MIGRATION: &str = include_str!("../migrations/postgres/00
 const RECORD_SORT_MIGRATION: &str = include_str!("../migrations/postgres/0021_record_sort.sql");
 const DATA_TABLE_DELETION_GRACE_MIGRATION: &str = include_str!("../migrations/postgres/0022_data_table_deletion_grace.sql");
 const DATA_REPORTING_MIGRATION: &str = include_str!("../migrations/postgres/0023_data_reporting.sql");
+const LABEL_SIZES_MIGRATION: &str = include_str!("../migrations/postgres/0024_label_sizes.sql");
+const PRINTERS_MIGRATION: &str = include_str!("../migrations/postgres/0025_printers.sql");
+const LABEL_TEMPLATES_MIGRATION: &str = include_str!("../migrations/postgres/0026_label_templates.sql");
+const PRINT_TRIGGERS_JOBS_MIGRATION: &str = include_str!("../migrations/postgres/0027_print_triggers_jobs.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -2335,11 +2339,12 @@ impl PostgresStore {
             let trimmed = raw.trim();
             if trimmed.is_empty() { None } else { serde_json::from_str(trimmed).ok() }
         });
-        Ok(Layout { id: row.col(0)?, name: row.col(1)?, interactive: row.col(2)?, page_type: row.col(3)?, timing_mode: row.col(4)?, duration: row.col::<i32>(5)?.max(1), shuffle: row.col(6)?, canvas_orientation: row.col(7)?, folder_id: row.col(8)?, items, created_at: row.col(10)?, updated_at: row.col(11)?, widgets: Vec::new(), data_capture: None, interactive_theme })
+        let kind = row.col::<Option<String>>(13)?.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| if row.col::<bool>(2).unwrap_or(false) { "interactive".into() } else { "signage".into() });
+        Ok(Layout { id: row.col(0)?, name: row.col(1)?, interactive: row.col(2)?, page_type: row.col(3)?, timing_mode: row.col(4)?, duration: row.col::<i32>(5)?.max(1), shuffle: row.col(6)?, canvas_orientation: row.col(7)?, folder_id: row.col(8)?, items, created_at: row.col(10)?, updated_at: row.col(11)?, widgets: Vec::new(), data_capture: None, interactive_theme, kind })
     }
 
     pub async fn list_layouts(&self) -> Result<Vec<Layout>, String> {
-        let rows = self.db().await?.query("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at, interactive_theme FROM layouts ORDER BY updated_at DESC LIMIT 10000", &[]).await.map_err(|error| format!("list layouts: {error}"))?;
+        let rows = self.db().await?.query("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at, interactive_theme, kind FROM layouts ORDER BY updated_at DESC LIMIT 10000", &[]).await.map_err(|error| format!("list layouts: {error}"))?;
         let mut layouts = Vec::with_capacity(rows.len());
         for row in rows {
             let mut layout = Self::layout_from_row(&row)?;
@@ -2350,7 +2355,7 @@ impl PostgresStore {
     }
 
     pub async fn get_layout(&self, id: &str) -> Result<Option<Layout>, String> {
-        let row = self.db().await?.query_opt("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at, interactive_theme FROM layouts WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout: {error}"))?;
+        let row = self.db().await?.query_opt("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at, interactive_theme, kind FROM layouts WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout: {error}"))?;
         match row {
             Some(row) => { let mut layout = Self::layout_from_row(&row)?; layout.widgets = self.load_layout_widgets(&layout.id).await?; Ok(Some(layout)) }
             None => Ok(None),
@@ -2360,7 +2365,8 @@ impl PostgresStore {
     pub async fn save_layout(&self, layout: &Layout) -> Result<(), String> {
         let items = serde_json::to_string(&layout.items).map_err(|error| format!("encode layout items: {error}"))?;
         let interactive_theme = layout.interactive_theme.as_ref().map(|value| value.to_string());
-        self.db().await?.execute("INSERT INTO layouts (id,name,interactive,page_type,timing_mode,duration,shuffle,canvas_orientation,folder_id,items,created_at,updated_at,interactive_theme) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, interactive=EXCLUDED.interactive, page_type=EXCLUDED.page_type, timing_mode=EXCLUDED.timing_mode, duration=EXCLUDED.duration, shuffle=EXCLUDED.shuffle, canvas_orientation=EXCLUDED.canvas_orientation, folder_id=EXCLUDED.folder_id, items=EXCLUDED.items, updated_at=EXCLUDED.updated_at, interactive_theme=EXCLUDED.interactive_theme", &[&layout.id, &layout.name, &layout.interactive, &layout.page_type, &layout.timing_mode, &layout.duration, &layout.shuffle, &layout.canvas_orientation, &layout.folder_id, &items, &layout.created_at, &layout.updated_at, &interactive_theme]).await.map_err(|error| format!("save layout: {error}"))?;
+        let kind = if layout.kind.trim().is_empty() { if layout.interactive { "interactive" } else { "signage" } } else { layout.kind.as_str() };
+        self.db().await?.execute("INSERT INTO layouts (id,name,interactive,page_type,timing_mode,duration,shuffle,canvas_orientation,folder_id,items,created_at,updated_at,interactive_theme,kind) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, interactive=EXCLUDED.interactive, page_type=EXCLUDED.page_type, timing_mode=EXCLUDED.timing_mode, duration=EXCLUDED.duration, shuffle=EXCLUDED.shuffle, canvas_orientation=EXCLUDED.canvas_orientation, folder_id=EXCLUDED.folder_id, items=EXCLUDED.items, updated_at=EXCLUDED.updated_at, interactive_theme=EXCLUDED.interactive_theme, kind=EXCLUDED.kind", &[&layout.id, &layout.name, &layout.interactive, &layout.page_type, &layout.timing_mode, &layout.duration, &layout.shuffle, &layout.canvas_orientation, &layout.folder_id, &items, &layout.created_at, &layout.updated_at, &interactive_theme, &kind]).await.map_err(|error| format!("save layout: {error}"))?;
         self.db().await?.execute("DELETE FROM widgets WHERE layout_id=$1", &[&layout.id]).await.map_err(|error| format!("replace layout widgets: {error}"))?;
         for widget in &layout.widgets {
             let widget_type = serde_json::to_value(&widget.widget_type).map_err(|error| format!("encode widget type: {error}"))?.as_str().unwrap_or("text").to_string();
@@ -2406,7 +2412,7 @@ impl PostgresStore {
     pub async fn layout_round_trip_probe(&self) -> Result<(), String> {
         let id = format!("__postgres_layout_probe_{}", Uuid::new_v4());
         let widget = Widget { id: "probe-widget".into(), widget_type: WidgetType::Text, x: 0.1, y: 0.2, w: 0.5, h: 0.3, z: 1, props: serde_json::json!({"text": "hello"}) };
-        let layout = Layout { id: id.clone(), name: "PostgreSQL layout probe".into(), widgets: vec![widget], interactive: true, canvas_orientation: "portrait".into(), folder_id: None, page_type: "single".into(), timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into(), data_capture: None, interactive_theme: Some(serde_json::json!({"version": 1, "preset": "dark"})) };
+        let layout = Layout { id: id.clone(), name: "PostgreSQL layout probe".into(), widgets: vec![widget], interactive: true, canvas_orientation: "portrait".into(), folder_id: None, page_type: "single".into(), timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into(), data_capture: None, interactive_theme: Some(serde_json::json!({"version": 1, "preset": "dark"})), kind: "interactive".into() };
         self.save_layout(&layout).await?;
         let stored = self.get_layout(&id).await?.ok_or("layout missing")?;
         if stored.name != layout.name || !stored.interactive || stored.canvas_orientation != "portrait" || stored.widgets.len() != 1 || stored.widgets[0].widget_type != WidgetType::Text || stored.widgets[0].props["text"] != "hello" || stored.interactive_theme.as_ref().and_then(|value| value.get("version")).and_then(|value| value.as_i64()) != Some(1) || !self.list_layouts().await?.iter().any(|item| item.id == id && item.interactive_theme.as_ref().and_then(|value| value.get("preset")).and_then(|value| value.as_str()) == Some("dark")) { return Err("layout round-trip mismatch".into()); }
@@ -3343,6 +3349,10 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0021_record_sort", RECORD_SORT_MIGRATION),
         ("0022_data_table_deletion_grace", DATA_TABLE_DELETION_GRACE_MIGRATION),
         ("0023_data_reporting", DATA_REPORTING_MIGRATION),
+        ("0024_label_sizes", LABEL_SIZES_MIGRATION),
+        ("0025_printers", PRINTERS_MIGRATION),
+        ("0026_label_templates", LABEL_TEMPLATES_MIGRATION),
+        ("0027_print_triggers_jobs", PRINT_TRIGGERS_JOBS_MIGRATION),
     ] {
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])

@@ -63,6 +63,8 @@ pub static BUILTIN_WIDGET_TYPES: &[WidgetTypeInfo] = &[
     core("field-lookup", WidgetType::FieldLookup),
     core("scanner-input", WidgetType::ScannerInput),
     core("data-table-display", WidgetType::DataTableDisplay),
+    core("line", WidgetType::Line),
+    core("qr", WidgetType::Qr),
 ];
 
 /// Legacy spellings accepted when reading stored widget types, as
@@ -127,7 +129,7 @@ mod tests {
             assert_eq!(widget_type_from_wire(info.wire), info.widget_type);
             assert!(seen.insert(info.wire), "duplicate wire string {}", info.wire);
         }
-        assert_eq!(seen.len(), 27);
+        assert_eq!(seen.len(), 29);
     }
 
     #[test]

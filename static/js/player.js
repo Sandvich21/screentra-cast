@@ -2859,9 +2859,13 @@ function interactiveResetForm(root) {
   if (scan) setTimeout(function(){ try { scan.focus(); } catch (_e) {} }, 0);
 }
 
-function interactiveThankYou(root, capture) {
+function interactiveThankYou(root, capture, printInfo) {
   var message = (capture && capture.thank_you_message) || 'Thank you!';
   var seconds = Math.max(1, Math.min(60, Number(capture && capture.thank_you_seconds) || 4));
+  if (printInfo && printInfo.job_id) {
+    message = printInfo.message || 'Printing your badge...';
+    seconds = Math.max(seconds, 20);
+  }
   var overlay = document.createElement('div');
   overlay.className = 'interactive-thank-you';
   overlay.setAttribute('role', 'status');
@@ -2874,6 +2878,32 @@ function interactiveThankYou(root, capture) {
   overlay.appendChild(check); overlay.appendChild(text);
   overlay.addEventListener('click', function(){ if (overlay.parentNode) overlay.remove(); });
   root.appendChild(overlay);
+  if (printInfo && printInfo.job_id && printInfo.token) {
+    var started = Date.now();
+    (function poll() {
+      playerFetch('/api/print-jobs/' + encodeURIComponent(printInfo.job_id) + '/kiosk-status?token=' + encodeURIComponent(printInfo.token))
+        .then(function(res) { return readPlayerTextBounded(res); })
+        .then(function(textBody) { var st = {}; try { st = JSON.parse(textBody); } catch (_e) {} return st; })
+        .then(function(st) {
+          if (!overlay.parentNode) return;
+          if (st && st.status === 'printed') { text.textContent = 'Please take your badge'; return; }
+          if (st && (st.status === 'failed' || st.status === 'expired' || st.status === 'held')) {
+            text.textContent = 'Your badge could not be printed. Please see the front desk.';
+            return;
+          }
+          if (Date.now() - started > 20000) {
+            text.textContent = 'Your badge could not be printed. Please see the front desk.';
+            return;
+          }
+          text.textContent = 'Printing your badge...';
+          setTimeout(poll, 700);
+        })
+        .catch(function() {
+          if (Date.now() - started > 20000 && overlay.parentNode) text.textContent = 'Your badge could not be printed. Please see the front desk.';
+          else setTimeout(poll, 1000);
+        });
+    })();
+  }
   setTimeout(function(){ if (overlay.parentNode) overlay.remove(); }, seconds * 1000);
 }
 
@@ -3084,7 +3114,7 @@ async function runInteractiveSubmit(clientId, layout, widgets, root) {
     if (result.ok && result.handoff) { interactiveResetForm(root); return result; }
     if (result.ok) {
       await ripleyRefreshDropdowns(root, layout, clientId);
-      interactiveThankYou(root, layout.data_capture);
+      interactiveThankYou(root, layout.data_capture, result.data && result.data.print);
       interactiveResetForm(root);
     }
     else if (result.unavailable) interactiveSigningUnavailable(root, result.message, 10000);

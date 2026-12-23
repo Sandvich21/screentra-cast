@@ -1,0 +1,9 @@
+.label-editor { display:grid; grid-template-columns: 1fr 280px; gap: 1rem; }
+.label-toolbar, .label-rulers { display:flex; gap:.5rem; flex-wrap:wrap; align-items:center; margin-bottom:.5rem; }
+.label-canvas { position:relative; background:#fff; color:#000; border:1px solid #444; image-rendering: pixelated; overflow:hidden; }
+.label-safe { position:absolute; inset:0; border:1px dashed #94a3b8; pointer-events:none; }
+.label-widget { position:absolute; border:1px solid #64748b; background:rgba(15,23,42,.06); font: 12px/1.2 sans-serif; overflow:hidden; cursor:move; padding:2px; box-sizing:border-box; }
+.label-widget.selected { outline:2px solid #2563eb; }
+.lb-field { padding:.25rem .4rem; border:1px dashed #64748b; margin:.2rem 0; cursor:grab; }
+#lb-preview-box img { border:1px solid #444; margin-top:.4rem; }
+@media (max-width: 900px) { .label-editor { grid-template-columns: 1fr; } }

@@ -63,13 +63,13 @@ assert.match(dataSrc, /cols \+ \(cols === 1 \? ' col' : ' cols'\)/);
 
 assert.match(playerHtml, /interactive-widgets\.css\?v=20261223-required-fields/);
 assert.match(playerHtml, /data-table-datetime\.js\?v=20261223-datetime-format/);
-assert.match(playerHtml, /player\.js\?v=20261223-required-fields/);
+assert.match(playerHtml, /player\.js\?v=20261223-label-print/);
 assert.match(previewHtml, /interactive-widgets\.css\?v=20261223-required-fields/);
 assert.match(previewHtml, /data-table-datetime\.js\?v=20261223-datetime-format/);
-assert.match(previewHtml, /player\.js\?v=20261223-required-fields/);
+assert.match(previewHtml, /player\.js\?v=20261223-label-print/);
 assert.match(indexHtml, /interactive-widgets\.css\?v=20261223-required-fields/);
 assert.match(indexHtml, /data-table-datetime\.js\?v=20261223-datetime-format/);
-assert.match(indexHtml, /editor\.js\?v=20261223-rc21/);
+assert.match(indexHtml, /editor\.js\?v=20261223-label-print/);
 assert.match(indexHtml, /inspector-schema\.js\?v=20261223-rc21/);
 assert.match(indexHtml, /editor-data\.js\?v=20261223-rc21/);
 assert.match(editorSrc, /display-filter-invert/);
