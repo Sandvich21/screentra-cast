@@ -2,10 +2,18 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.21] — 2026-12-23 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.21.md`](docs/release-notes/2026-12-23-0.1.22-rc.21.md). Not the latest stable release; `v0.1.20` is.
+
 ### Added
 
 - **Required interactive widgets.** Drop-down, text box, check box, check-box list, radio, directory search, and scanner widgets can be marked Required. The default stays off, so existing layouts still accept a blank answer. Submit is refused on the kiosk and on the server when a required widget is empty, and nothing is written.
 - **Data-table per-column Required.** Editable Data-table columns can be marked Required independently of the table schema. A blank save is refused on the kiosk and on the server. Yes/No columns still store Yes or No; Required only refuses a blank cell.
+
+### Changed
+
+- **Match-value row filter defaults (PR #41).** Table-backed drop-downs list **Match a specific value** first and default to it in the editor. Matching can target **None (empty / not set)**, **False (No)**, and **True (Yes)**. Directory lookup and Data-table display use the same `empty` operator, invert behavior, and Yes/No labels. Saved `all`, `hide_filled`, `only_filled`, and legacy `options_hide_filled: true` keep their previous meaning.
 
 ## [v0.1.22-rc.20] — 2026-12-23 (pre-release)
 
