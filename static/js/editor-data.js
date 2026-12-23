@@ -309,6 +309,37 @@
     return (field && (field.type || field.field_type)) || 'text';
   }
 
+  function dropdownFilterMode(p) {
+    const mode = String((p && p.options_filter_mode) || '').trim();
+    if (mode === 'hide_filled' || mode === 'only_filled' || mode === 'all') return mode;
+    return p && p.options_hide_filled ? 'hide_filled' : 'all';
+  }
+
+  function setDropdownFilterMode(p, mode) {
+    p.options_filter_mode = mode;
+    p.options_hide_filled = mode === 'hide_filled';
+  }
+
+  function dropdownFilterHelp(fields, filledKey, mode) {
+    const field = (fields || []).find((item) => (item.key || item.id) === filledKey);
+    if (mode === 'only_filled') {
+      if (field && fieldType(field) === 'bool') {
+        return 'This Yes/No column keeps a choice when it is Yes (true). No (false) counts as unchecked/available and is hidden.';
+      }
+      if (filledKey && field) {
+        return 'This column keeps a choice when it has a value. Blank counts as empty and is hidden.';
+      }
+      return 'Yes/No: false counts as unchecked/available; true counts as checked/out. Text/other: blank counts as empty; any value counts as filled.';
+    }
+    if (field && fieldType(field) === 'bool') {
+      return 'This Yes/No column hides a choice when it is Yes (true). No (false) counts as unchecked/available and stays on the list.';
+    }
+    if (filledKey && field) {
+      return 'This column hides a choice when it has a value. Blank counts as empty and stays on the list.';
+    }
+    return 'Yes/No: false counts as unchecked/available; true counts as checked/out. Text/other: blank counts as empty; any value counts as filled.';
+  }
+
   function setValueKeys(ru) {
     const values = ru && ru.set_values;
     if (!values || typeof values !== 'object' || Array.isArray(values)) return [];
@@ -422,8 +453,8 @@
       const drop = widgets.find((w) => w.id === ru.match_widget_id && (w.type || w.widget_type) === 'dropdown');
       if (drop) {
         drop.props = drop.props || {};
-        if (drop.props.options_from === 'table' && guard && (!opts.keepExisting || !drop.props.options_hide_filled)) {
-          drop.props.options_hide_filled = true;
+        if (drop.props.options_from === 'table' && guard && (!opts.keepExisting || dropdownFilterMode(drop.props) === 'all')) {
+          setDropdownFilterMode(drop.props, 'hide_filled');
           drop.props.options_filled_key = guard;
           D._suggested.options_filled_key = drop.id;
         }
@@ -452,7 +483,16 @@
         written.concat(guard ? [guard] : []).forEach((key) => { if (key && key !== ru.match_key && clears.indexOf(key) < 0) clears.push(key); });
         ru.clear_keys = clears;
       }
-      return { note: 'The kiosk can hide rows that already have a value, but it cannot show only filled rows, so the drop-down still lists every laptop.' };
+      const drop = widgets.find((w) => w.id === ru.match_widget_id && (w.type || w.widget_type) === 'dropdown');
+      if (drop) {
+        drop.props = drop.props || {};
+        if (drop.props.options_from === 'table' && guard && (!opts.keepExisting || dropdownFilterMode(drop.props) === 'all')) {
+          setDropdownFilterMode(drop.props, 'only_filled');
+          drop.props.options_filled_key = guard;
+          D._suggested.options_filled_key = drop.id;
+        }
+      }
+      return { note: '' };
     }
     return { note: '' };
   }
@@ -505,7 +545,7 @@
     if (updating && ru.guard_key) {
       dropdownWidgets(layout).forEach((w) => {
         const p = w.props || {};
-        if (p.options_from === 'table' && p.options_hide_filled && p.options_filled_key && p.options_filled_key !== ru.guard_key) {
+        if (p.options_from === 'table' && dropdownFilterMode(p) === 'hide_filled' && p.options_filled_key && p.options_filled_key !== ru.guard_key) {
           warnings.push({ text: `The drop-down hides rows by ${fieldLabel(fields, p.options_filled_key)}, but checkout is blocked by ${fieldLabel(fields, ru.guard_key)}.`, info: true });
         }
       });
@@ -1249,7 +1289,7 @@
     const ru = (D && D.row_update) || {};
     if (type === 'dropdown' && ru.mode === 'update' && ru.guard_key) {
       const p = w.props || {};
-      if (p.options_from === 'table' && p.options_hide_filled && p.options_filled_key && p.options_filled_key !== ru.guard_key) {
+      if (p.options_from === 'table' && dropdownFilterMode(p) === 'hide_filled' && p.options_filled_key && p.options_filled_key !== ru.guard_key) {
         out.push({ text: `This drop-down hides rows by ${fieldLabel(fields, p.options_filled_key)}, but checkout is blocked by ${fieldLabel(fields, ru.guard_key)}.`, info: true });
       }
     }
@@ -2332,7 +2372,9 @@
     const updating = !!(D && D.row_update && D.row_update.mode === 'update');
     const isMatch = !!(updating && D.row_update.match_widget_id === w.id);
     const fromTable = type === 'dropdown' && w.props && w.props.options_from === 'table';
-    const hideFilled = !!(w.props && w.props.options_hide_filled);
+    const filterMode = dropdownFilterMode(w.props || {});
+    const filterOn = filterMode === 'hide_filled' || filterMode === 'only_filled';
+    const filledKey = (w.props && w.props.options_filled_key) || '';
     const tableOpts = `<option value="">Choose a table</option>` + tables.filter((t) => !t.archived_at || t.id === tableId).map((t) => `<option value="${esc(t.id)}" ${t.id === tableId ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
     const usedHere = new Set(formWidgetsOf(layout).filter((other) => other.id !== w.id).map((other) => mapOf(other, 'data')).filter(Boolean));
     const colOpts = `<option value="">Not linked</option>` + fields.map((f) => {
@@ -2363,8 +2405,8 @@
           <button type="button" data-pill-role="match" class="${isMatch ? 'is-on' : ''}">Match row with this field</button>
         </div></div>` : ''}
       ${type === 'dropdown' ? `<label class="ix-data-check"><input type="checkbox" data-pill-from-table ${fromTable ? 'checked' : ''}> Pull choices from table</label>
-        ${fromTable ? `<label class="ix-data-check"><input type="checkbox" data-pill-hide-filled ${hideFilled ? 'checked' : ''}> Hide choices where a column is already filled</label>
-          ${hideFilled ? `<div class="ix-data-field"><label for="ix-pill-filled">Hide choices whose field is filled</label><select id="ix-pill-filled">${filledOpts}</select></div>` : ''}` : ''}` : ''}
+        ${fromTable ? `<div class="ix-data-field"><label for="ix-pill-filter">Row filter</label><select id="ix-pill-filter"><option value="all" ${filterMode === 'all' ? 'selected' : ''}>Show all choices</option><option value="hide_filled" ${filterMode === 'hide_filled' ? 'selected' : ''}>Hide rows that are filled or checked (Yes)</option><option value="only_filled" ${filterMode === 'only_filled' ? 'selected' : ''}>Only show rows that are filled or checked (Yes)</option></select></div>
+          ${filterOn ? `<div class="ix-data-field"><label for="ix-pill-filled">Column to check</label><select id="ix-pill-filled">${filledOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">${esc(dropdownFilterHelp(fields, filledKey, filterMode))}</small></div>` : ''}` : ''}` : ''}
       <div class="ix-data-popover-foot">
         <button type="button" class="ix-data-more" data-pill-more>More data settings…</button>
         <button type="button" class="btn btn-primary btn-sm" data-pill-save>Save</button>
@@ -2436,12 +2478,13 @@
       this.ixPaintDataLinkPopover();
       syncDataTab(this);
     };
-    const hideBox = pop.querySelector('[data-pill-hide-filled]');
-    if (hideBox) hideBox.onchange = () => {
+    const filterSel = pop.querySelector('#ix-pill-filter');
+    if (filterSel) filterSel.onchange = () => {
       const live = (this.currentLayout.widgets || []).find((item) => item.id === w.id) || w;
       live.props = live.props || {};
-      live.props.options_hide_filled = !!hideBox.checked;
-      if (!hideBox.checked) live.props.options_filled_key = live.props.options_filled_key || '';
+      const mode = filterSel.value === 'hide_filled' || filterSel.value === 'only_filled' ? filterSel.value : 'all';
+      setDropdownFilterMode(live.props, mode);
+      if (mode === 'all') live.props.options_filled_key = live.props.options_filled_key || '';
       if (this.saveCurrent) this.saveCurrent({ silent: true });
       this.ixPaintDataLinkPopover();
       syncDataTab(this);
@@ -2453,6 +2496,7 @@
       live.props.options_filled_key = filledSel.value;
       if (this._ixDraft && this._ixDraft._suggested) this._ixDraft._suggested.options_filled_key = false;
       if (this.saveCurrent) this.saveCurrent({ silent: true });
+      this.ixPaintDataLinkPopover();
       syncDataTab(this);
     };
     const setup = pop.querySelector('[data-pill-setup]');

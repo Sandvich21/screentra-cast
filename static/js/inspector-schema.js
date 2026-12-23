@@ -33,7 +33,7 @@
     news: ['feedUrl', 'speed', 'font_family', 'rotation'],
     rectangle: ['color', 'shape_mode', 'radius', 'radius_tl', 'radius_tr', 'radius_br', 'radius_bl', 'opacity', 'line_thickness', 'rotation'],
     button: ['label', 'action', 'targetPageId', 'targetSoundWidgetId', 'fontSize', 'fit', 'appearance', 'opacity', 'background', 'text_color_auto', 'text_color', 'image_url', 'font_family', 'rotation'],
-    dropdown: ['label', 'options', 'selected', 'font_family', 'options_from', 'options_table_id', 'options_value_key', 'options_label_key', 'options_sort', 'options_dedupe', 'options_hide_filled', 'options_filled_key', 'rotation'],
+    dropdown: ['label', 'options', 'selected', 'font_family', 'options_from', 'options_table_id', 'options_value_key', 'options_label_key', 'options_sort', 'options_dedupe', 'options_filter_mode', 'options_hide_filled', 'options_filled_key', 'rotation'],
     checkbox: ['label', 'checked', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
     'checkbox-list': ['label', 'options', 'checkedValues', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
     radio: ['label', 'options', 'selected', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
@@ -79,6 +79,7 @@
     text: 1,
     dataField: 1,
     data_field_id: 1,
+    options_hide_filled: 1,
     dest_fields: 1,
     aspectRatio: 1,
     show_seconds: 1,
@@ -121,7 +122,7 @@
     open_table_id: 'data', open_name_key: 'data', close_open: 'data', department: 'data', org_unit: 'data', min_chars: 'data',
     lookup_table_id: 'data', search_keys: 'data', label_key: 'data', display_keys: 'data', fill_map: 'data', attribute_fields: 'data',
     options_from: 'data', options_table_id: 'data', options_value_key: 'data', options_label_key: 'data',
-    options_sort: 'data', options_dedupe: 'data', options_hide_filled: 'data', options_filled_key: 'data',
+    options_sort: 'data', options_dedupe: 'data', options_filter_mode: 'data', options_hide_filled: 'data', options_filled_key: 'data',
     scan_widget_id: 'data', device_key: 'data', name_key: 'data', directory_table_id: 'data', device_name_key: 'data', show_keys: 'data',
     lookup_table_id: 'data', source_widget_id: 'data', match_key: 'data', display_key: 'data', empty_text: 'data', not_found_text: 'data',
     display_table_id: 'data', display_columns: 'data', display_editable_columns: 'data', display_filter_key: 'data', display_filter_op: 'data', display_filter_value: 'data',
@@ -165,8 +166,12 @@
     options_label_key: (p) => p.options_from === 'table',
     options_sort: (p) => p.options_from === 'table',
     options_dedupe: (p) => p.options_from === 'table',
+    options_filter_mode: (p) => p.options_from === 'table',
     options_hide_filled: (p) => p.options_from === 'table',
-    options_filled_key: (p) => p.options_from === 'table' && !!p.options_hide_filled,
+    options_filled_key: (p) => p.options_from === 'table' && (
+      p.options_filter_mode === 'hide_filled' || p.options_filter_mode === 'only_filled' ||
+      ((!p.options_filter_mode || p.options_filter_mode === '') && !!p.options_hide_filled)
+    ),
   };
 
   function esc(v) {

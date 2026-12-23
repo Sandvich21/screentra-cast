@@ -1955,9 +1955,78 @@ async fn dropdown_options_hide_bool_true_and_keep_false_or_null() {
         "options_from": "table", "options_table_id": table.id, "options_value_key": "laptop_number",
         "options_sort": "natural", "options_dedupe": true, "options_hide_filled": true, "options_filled_key": "checked_out"
     }});
-    let options = directory::dropdown_options(&repo, &directory::dropdown_options_from_widget(&widget).unwrap()).await.unwrap();
+    let spec = directory::dropdown_options_from_widget(&widget).unwrap();
+    assert_eq!(spec.filter_mode, "hide_filled", "legacy options_hide_filled still means hide_filled");
+    let options = directory::dropdown_options(&repo, &spec).await.unwrap();
     let values: Vec<&str> = options.iter().filter_map(|o| o["value"].as_str()).collect();
     assert_eq!(values, vec!["2", "3"], "true is hidden; false and null stay listed");
+}
+
+#[tokio::test]
+async fn dropdown_options_only_filled_keeps_bool_true_and_hides_false_or_null() {
+    let repo = temp_repo().await;
+    let (table, _) = laptop_directory_with_checked_out(&repo).await;
+    let mut available = Map::new();
+    available.insert("laptop_number".into(), json!("2"));
+    available.insert("checked_out".into(), json!(false));
+    directory::save_directory_record(&repo, &table.id, None, available, false, Some("ada")).await.unwrap();
+    let mut missing = Map::new();
+    missing.insert("laptop_number".into(), json!("3"));
+    directory::save_directory_record(&repo, &table.id, None, missing, false, Some("ada")).await.unwrap();
+    let mut taken = Map::new();
+    taken.insert("laptop_number".into(), json!("10"));
+    taken.insert("checked_out".into(), json!(true));
+    directory::save_directory_record(&repo, &table.id, None, taken, false, Some("ada")).await.unwrap();
+    let widget = json!({"id": "laptops", "widget_type": "dropdown", "props": {
+        "options_from": "table", "options_table_id": table.id, "options_value_key": "laptop_number",
+        "options_sort": "natural", "options_dedupe": true, "options_filter_mode": "only_filled",
+        "options_hide_filled": false, "options_filled_key": "checked_out"
+    }});
+    let spec = directory::dropdown_options_from_widget(&widget).unwrap();
+    assert_eq!(spec.filter_mode, "only_filled");
+    assert!(!spec.hide_filled);
+    let options = directory::dropdown_options(&repo, &spec).await.unwrap();
+    let values: Vec<&str> = options.iter().filter_map(|o| o["value"].as_str()).collect();
+    assert_eq!(values, vec!["10"], "only boolean true stays listed; false and null are hidden");
+}
+
+#[tokio::test]
+async fn dropdown_options_only_filled_keeps_nonempty_text_and_hides_blank() {
+    let repo = temp_repo().await;
+    let (table, _) = laptop_directory(&repo).await;
+    directory::save_directory_record(&repo, &table.id, None, row_values("2", ""), false, Some("ada")).await.unwrap();
+    directory::save_directory_record(&repo, &table.id, None, row_values("10", "Ada"), false, Some("ada")).await.unwrap();
+    directory::save_directory_record(&repo, &table.id, None, row_values("3", "   "), false, Some("ada")).await.unwrap();
+    let mut missing = Map::new();
+    missing.insert("laptop_number".into(), json!("4"));
+    directory::save_directory_record(&repo, &table.id, None, missing, false, Some("ada")).await.unwrap();
+    let widget = json!({"id": "laptops", "widget_type": "dropdown", "props": {
+        "options_from": "table", "options_table_id": table.id, "options_value_key": "laptop_number",
+        "options_sort": "natural", "options_dedupe": true, "options_filter_mode": "only_filled",
+        "options_filled_key": "checked_out_name"
+    }});
+    let options = directory::dropdown_options(&repo, &directory::dropdown_options_from_widget(&widget).unwrap()).await.unwrap();
+    let values: Vec<&str> = options.iter().filter_map(|o| o["value"].as_str()).collect();
+    assert_eq!(values, vec!["10"], "non-empty text stays listed; empty, whitespace, and null are hidden");
+}
+
+#[tokio::test]
+async fn dropdown_options_legacy_hide_filled_without_filter_mode() {
+    let repo = temp_repo().await;
+    let (table, _) = laptop_directory(&repo).await;
+    directory::save_directory_record(&repo, &table.id, None, row_values("2", ""), false, Some("ada")).await.unwrap();
+    directory::save_directory_record(&repo, &table.id, None, row_values("10", "Ada"), false, Some("ada")).await.unwrap();
+    directory::save_directory_record(&repo, &table.id, None, row_values("3", ""), false, Some("ada")).await.unwrap();
+    let widget = json!({"id": "laptops", "widget_type": "dropdown", "props": {
+        "options_from": "table", "options_table_id": table.id, "options_value_key": "laptop_number",
+        "options_sort": "natural", "options_dedupe": true, "options_hide_filled": true, "options_filled_key": "checked_out_name"
+    }});
+    let spec = directory::dropdown_options_from_widget(&widget).unwrap();
+    assert_eq!(spec.filter_mode, "hide_filled");
+    assert!(spec.hide_filled);
+    let options = directory::dropdown_options(&repo, &spec).await.unwrap();
+    let values: Vec<&str> = options.iter().filter_map(|o| o["value"].as_str()).collect();
+    assert_eq!(values, vec!["2", "3"], "legacy hide_filled still hides filled text rows");
 }
 
 #[tokio::test]

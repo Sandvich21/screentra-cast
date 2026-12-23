@@ -15,8 +15,8 @@ const html = read('static/index.html');
 const css = read('static/css/editor.css');
 
 assert.match(html, /editor\.css\?v=20261222-widget-data-scope/);
-assert.match(html, /editor\.js\?v=20261222-data-table-style/);
-assert.match(html, /editor-data\.js\?v=20261222-field-lookup/);
+assert.match(html, /editor\.js\?v=20261223-dropdown-filter-mode/);
+assert.match(html, /editor-data\.js\?v=20261223-dropdown-filter-mode/);
 assert.match(html, /interactive-editor\.css\?v=20261222-data-pill-all/);
 assert.match(editorSrc, /ixDataLinkLabelHtml/);
 assert.match(editorSrc, /ixAfterCanvasRender/);
@@ -29,7 +29,10 @@ assert.match(dataSrc, /Connect table/);
 assert.match(dataSrc, /Saves to column/);
 assert.match(dataSrc, /Match row with this field/);
 assert.match(dataSrc, /Pull choices from table/);
-assert.match(dataSrc, /Hide choices where a column is already filled/);
+assert.match(dataSrc, /Show all choices/);
+assert.match(dataSrc, /Hide rows that are filled or checked \(Yes\)/);
+assert.match(dataSrc, /Only show rows that are filled or checked \(Yes\)/);
+assert.match(dataSrc, /Column to check/);
 assert.match(dataSrc, /More data settings/);
 assert.match(dataSrc, /Set up in Data tab/);
 assert.match(css, /\.ix-data-pill/);
@@ -259,16 +262,22 @@ function pop() { return document.querySelector('.ix-data-popover'); }
   out.pullOn = drop.props.options_from === 'table';
   out.autoWiredTable = drop.props.options_table_id === 'dir';
   out.autoWiredValue = drop.props.options_value_key === 'laptop_number';
-  out.hideToggle = !!(pop() && pop().querySelector('[data-pill-hide-filled]'));
-  const hide = pop().querySelector('[data-pill-hide-filled]');
-  hide.checked = true;
+  out.hideToggle = !!(pop() && pop().querySelector('#ix-pill-filter'));
+  const hide = pop().querySelector('#ix-pill-filter');
+  hide.value = 'hide_filled';
   hide.dispatchEvent(new Event('change', { bubbles: true }));
   await wait(40);
   const filled = pop().querySelector('#ix-pill-filled');
   out.filledPicker = !!filled;
   filled.value = 'checked_out_name';
   filled.dispatchEvent(new Event('change', { bubbles: true }));
-  out.hideFilled = drop.props.options_hide_filled === true && drop.props.options_filled_key === 'checked_out_name';
+  await wait(40);
+  out.hideFilled = drop.props.options_hide_filled === true && drop.props.options_filter_mode === 'hide_filled' && drop.props.options_filled_key === 'checked_out_name';
+  const only = pop().querySelector('#ix-pill-filter');
+  only.value = 'only_filled';
+  only.dispatchEvent(new Event('change', { bubbles: true }));
+  await wait(40);
+  out.onlyFilled = drop.props.options_filter_mode === 'only_filled' && drop.props.options_hide_filled === false && !!pop().querySelector('#ix-pill-filled');
 
   col.value = '';
   // re-query because popover repainted
@@ -428,7 +437,7 @@ function readChromeResult(url) {
       'hasSetupLink', 'loadedWithoutDataTab', 'tableChosen', 'tableDirty', 'noPrematureBindingSave',
       'pillAfterTable', 'linked', 'mappedId', 'matchOnDrop', 'previousMatchCleared', 'matchBadge',
       'otherNoMatch', 'matchKeyFilled', 'pullOn', 'autoWiredTable', 'autoWiredValue', 'hideToggle',
-      'filledPicker', 'hideFilled', 'unlinkedAgain', 'savedBinding', 'moreGoesToData',
+      'filledPicker', 'hideFilled', 'onlyFilled', 'unlinkedAgain', 'savedBinding', 'moreGoesToData',
       'classicPillsVisible', 'classicPopoversOpen', 'modernPillsVisible', 'modernPopoversOpen',
       'classic-styledPillsVisible', 'classic-styledPopoversOpen', 'displayWidgetsPlain',
     ].forEach((key) => assert.strictEqual(out[key], true, key + ' failed: ' + JSON.stringify(out)));
