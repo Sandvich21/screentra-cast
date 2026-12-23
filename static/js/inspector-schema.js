@@ -171,16 +171,13 @@
     options_dedupe: (p) => p.options_from === 'table',
     options_filter_mode: (p) => p.options_from === 'table',
     options_hide_filled: (p) => p.options_from === 'table',
-    options_filled_key: (p) => p.options_from === 'table' && (
-      p.options_filter_mode === 'hide_filled' || p.options_filter_mode === 'only_filled' || p.options_filter_mode === 'match_value' ||
-      ((!p.options_filter_mode || p.options_filter_mode === '') && !!p.options_hide_filled)
-    ),
-    options_filter_op: (p) => p.options_from === 'table' && p.options_filter_mode === 'match_value',
-    options_filter_value: (p) => p.options_from === 'table' && p.options_filter_mode === 'match_value',
-    options_filter_invert: (p) => p.options_from === 'table' && p.options_filter_mode === 'match_value',
+    options_filled_key: (p) => p.options_from === 'table' && p.options_filter_mode !== 'all',
+    options_filter_op: (p) => p.options_from === 'table' && (p.options_filter_mode === 'match_value' || ((!p.options_filter_mode || p.options_filter_mode === '') && !p.options_hide_filled)),
+    options_filter_value: (p) => p.options_from === 'table' && (p.options_filter_mode === 'match_value' || ((!p.options_filter_mode || p.options_filter_mode === '') && !p.options_hide_filled)) && p.options_filter_op !== 'empty',
+    options_filter_invert: (p) => p.options_from === 'table' && (p.options_filter_mode === 'match_value' || ((!p.options_filter_mode || p.options_filter_mode === '') && !p.options_hide_filled)),
     lookup_filter_key: (p) => p.source_kind === 'directory_table' && !!p.lookup_table_id,
     lookup_filter_op: (p) => p.source_kind === 'directory_table' && !!p.lookup_table_id && !!p.lookup_filter_key,
-    lookup_filter_value: (p) => p.source_kind === 'directory_table' && !!p.lookup_table_id && !!p.lookup_filter_key && p.lookup_filter_op !== 'filled',
+    lookup_filter_value: (p) => p.source_kind === 'directory_table' && !!p.lookup_table_id && !!p.lookup_filter_key && p.lookup_filter_op !== 'filled' && p.lookup_filter_op !== 'empty',
     lookup_filter_invert: (p) => p.source_kind === 'directory_table' && !!p.lookup_table_id && !!p.lookup_filter_key,
     display_filter_invert: (p) => !!p.display_filter_key,
   };

@@ -1327,6 +1327,8 @@ pub struct DropdownOptions {
 
 /// `all`, `hide_filled`, `only_filled`, or `match_value`. Unset/empty `options_filter_mode`
 /// keeps the legacy checkbox: `options_hide_filled` means hide filled rows.
+/// The editor defaults new drop-downs to `match_value`, but an unset mode with no
+/// saved hide flag still means show every row so older layouts stay unchanged.
 fn dropdown_filter_mode(props: &Value) -> &'static str {
     match props.get("options_filter_mode").and_then(Value::as_str).unwrap_or("").trim() {
         "hide_filled" => "hide_filled",

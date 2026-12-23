@@ -200,6 +200,11 @@
     const p = widget.props = widget.props || {};
     if (p.options_from !== 'table') return false;
     let changed = false;
+    if (!p.options_filter_mode && !p.options_hide_filled) {
+      p.options_filter_mode = 'match_value';
+      if (!p.options_filter_op) p.options_filter_op = 'equals';
+      changed = true;
+    }
     if (!p.options_table_id && D.table_id) {
       p.options_table_id = D.table_id;
       changed = true;
@@ -312,13 +317,40 @@
   function dropdownFilterMode(p) {
     const mode = String((p && p.options_filter_mode) || '').trim();
     if (mode === 'hide_filled' || mode === 'only_filled' || mode === 'match_value' || mode === 'all') return mode;
-    return p && p.options_hide_filled ? 'hide_filled' : 'all';
+    return p && p.options_hide_filled ? 'hide_filled' : 'match_value';
+  }
+
+  function dropdownFilterIdle(p) {
+    const mode = dropdownFilterMode(p);
+    if (mode === 'hide_filled' || mode === 'only_filled') return false;
+    if (mode === 'all') return true;
+    const key = String((p && p.options_filled_key) || '').trim();
+    if (!key) return true;
+    const op = String((p && p.options_filter_op) || 'equals').trim();
+    if (op === 'empty' || op === 'filled') return false;
+    return !String((p && p.options_filter_value) || '').trim();
+  }
+
+  function filterOp(raw, opts) {
+    const op = String(raw || '').trim();
+    const allowFilled = !opts || opts.filled !== false;
+    const allowContains = !opts || opts.contains !== false;
+    if (op === 'contains' && allowContains) return 'contains';
+    if (op === 'filled' && allowFilled) return 'filled';
+    if (op === 'empty' || op === 'none' || op === 'blank') return 'empty';
+    return 'equals';
+  }
+
+  function filterOpNeedsValue(op) {
+    return op !== 'filled' && op !== 'empty';
   }
 
   function boolFilterChoice(value) {
     const text = String(value == null ? '' : value).trim().toLowerCase();
+    if (!text || text === '__none__') return '';
     if (['false', 'no', 'n', '0', 'off'].includes(text)) return 'No';
-    return 'Yes';
+    if (['true', 'yes', 'y', '1', 'on', 'checked'].includes(text)) return 'Yes';
+    return '';
   }
 
   function setDropdownFilterMode(p, mode) {
@@ -339,9 +371,9 @@
     }
     if (mode === 'match_value') {
       if (field && fieldType(field) === 'bool') {
-        return 'Yes matches true. No matches false. Blank does not match. Invert keeps rows that do not match, including blank.';
+        return 'True (Yes) matches true. False (No) matches false, not blank. None matches empty / not set. Invert keeps rows that do not match. Leave the column empty to show every choice.';
       }
-      return 'Matching ignores case and surrounding spaces. Blank does not match. Invert keeps rows that do not match, including blank.';
+      return 'Matching ignores case and surrounding spaces. None matches blank, missing, or whitespace-only cells. Invert keeps rows that do not match. Leave the column empty to show every choice.';
     }
     if (field && fieldType(field) === 'bool') {
       return 'This Yes/No column hides a choice when it is Yes (true). No (false) counts as unchecked/available and stays on the list.';
@@ -465,7 +497,7 @@
       const drop = widgets.find((w) => w.id === ru.match_widget_id && (w.type || w.widget_type) === 'dropdown');
       if (drop) {
         drop.props = drop.props || {};
-        if (drop.props.options_from === 'table' && guard && (!opts.keepExisting || dropdownFilterMode(drop.props) === 'all')) {
+        if (drop.props.options_from === 'table' && guard && (!opts.keepExisting || dropdownFilterIdle(drop.props))) {
           setDropdownFilterMode(drop.props, 'hide_filled');
           drop.props.options_filled_key = guard;
           D._suggested.options_filled_key = drop.id;
@@ -498,7 +530,7 @@
       const drop = widgets.find((w) => w.id === ru.match_widget_id && (w.type || w.widget_type) === 'dropdown');
       if (drop) {
         drop.props = drop.props || {};
-        if (drop.props.options_from === 'table' && guard && (!opts.keepExisting || dropdownFilterMode(drop.props) === 'all')) {
+        if (drop.props.options_from === 'table' && guard && (!opts.keepExisting || dropdownFilterIdle(drop.props))) {
           setDropdownFilterMode(drop.props, 'only_filled');
           drop.props.options_filled_key = guard;
           D._suggested.options_filled_key = drop.id;
@@ -2390,8 +2422,10 @@
     const filledKey = (w.props && w.props.options_filled_key) || '';
     const filledField = fields.find((f) => (f.key || f.id) === filledKey);
     const boolMatch = !!(filledField && fieldType(filledField) === 'bool');
-    const matchOp = (w.props && w.props.options_filter_op) === 'contains' ? 'contains' : 'equals';
-    const matchVal = (w.props && w.props.options_filter_value) || (boolMatch ? 'Yes' : '');
+    const matchOp = filterOp(w.props && w.props.options_filter_op, { filled: false, contains: !boolMatch });
+    const matchNeedsValue = matchValue && filterOpNeedsValue(matchOp);
+    const matchVal = (w.props && w.props.options_filter_value) || '';
+    const boolChoice = matchOp === 'empty' ? '__none__' : boolFilterChoice(matchVal);
     const tableOpts = `<option value="">Choose a table</option>` + tables.filter((t) => !t.archived_at || t.id === tableId).map((t) => `<option value="${esc(t.id)}" ${t.id === tableId ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
     const usedHere = new Set(formWidgetsOf(layout).filter((other) => other.id !== w.id).map((other) => mapOf(other, 'data')).filter(Boolean));
     const colOpts = `<option value="">Not linked</option>` + fields.map((f) => {
@@ -2422,10 +2456,10 @@
           <button type="button" data-pill-role="match" class="${isMatch ? 'is-on' : ''}">Match row with this field</button>
         </div></div>` : ''}
       ${type === 'dropdown' ? `<label class="ix-data-check"><input type="checkbox" data-pill-from-table ${fromTable ? 'checked' : ''}> Pull choices from table</label>
-        ${fromTable ? `<div class="ix-data-field"><label for="ix-pill-filter">Row filter</label><select id="ix-pill-filter"><option value="all" ${filterMode === 'all' ? 'selected' : ''}>Show all choices</option><option value="hide_filled" ${filterMode === 'hide_filled' ? 'selected' : ''}>Hide rows that are filled or checked (Yes)</option><option value="only_filled" ${filterMode === 'only_filled' ? 'selected' : ''}>Only show rows that are filled or checked (Yes)</option><option value="match_value" ${filterMode === 'match_value' ? 'selected' : ''}>Match a specific value</option></select></div>
+        ${fromTable ? `<div class="ix-data-field"><label for="ix-pill-filter">Row filter</label><select id="ix-pill-filter"><option value="match_value" ${filterMode === 'match_value' ? 'selected' : ''}>Match a specific value</option><option value="all" ${filterMode === 'all' ? 'selected' : ''}>Show all choices</option><option value="hide_filled" ${filterMode === 'hide_filled' ? 'selected' : ''}>Hide rows that are filled or checked (Yes)</option><option value="only_filled" ${filterMode === 'only_filled' ? 'selected' : ''}>Only show rows that are filled or checked (Yes)</option></select></div>
           ${filterOn ? `<div class="ix-data-field"><label for="ix-pill-filled">Column to check</label><select id="ix-pill-filled">${filledOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">${esc(dropdownFilterHelp(fields, filledKey, filterMode))}</small></div>` : ''}
-          ${matchValue ? `<div class="ix-data-field"><label for="ix-pill-filter-op">Match</label><select id="ix-pill-filter-op"><option value="equals" ${matchOp === 'equals' ? 'selected' : ''}>Equals</option>${boolMatch ? '' : `<option value="contains" ${matchOp === 'contains' ? 'selected' : ''}>Contains</option>`}</select></div>
-          <div class="ix-data-field"><label for="ix-pill-filter-value">Value</label>${boolMatch ? `<select id="ix-pill-filter-value"><option value="Yes" ${boolFilterChoice(matchVal) === 'Yes' ? 'selected' : ''}>Yes</option><option value="No" ${boolFilterChoice(matchVal) === 'No' ? 'selected' : ''}>No</option></select>` : `<input id="ix-pill-filter-value" class="text-input" maxlength="200" value="${esc(matchVal)}">`}</div>
+          ${matchValue ? `<div class="ix-data-field"><label for="ix-pill-filter-op">Match</label><select id="ix-pill-filter-op"><option value="equals" ${matchOp === 'equals' ? 'selected' : ''}>Equals</option>${boolMatch ? '' : `<option value="contains" ${matchOp === 'contains' ? 'selected' : ''}>Contains</option>`}<option value="empty" ${matchOp === 'empty' ? 'selected' : ''}>None (empty / not set)</option></select></div>
+          ${matchNeedsValue ? `<div class="ix-data-field"><label for="ix-pill-filter-value">Value</label>${boolMatch ? `<select id="ix-pill-filter-value"><option value="" ${!boolChoice ? 'selected' : ''}>Choose a value</option><option value="__none__" ${boolChoice === '__none__' ? 'selected' : ''}>None (empty / not set)</option><option value="No" ${boolChoice === 'No' ? 'selected' : ''}>False (No)</option><option value="Yes" ${boolChoice === 'Yes' ? 'selected' : ''}>True (Yes)</option></select>` : `<input id="ix-pill-filter-value" class="text-input" maxlength="200" value="${esc(matchVal)}">`}</div>` : ''}
           <label class="ix-data-check"><input type="checkbox" id="ix-pill-filter-invert" ${w.props && w.props.options_filter_invert ? 'checked' : ''}> Invert (hide matching rows instead)</label>` : ''}` : ''}` : ''}
       <div class="ix-data-popover-foot">
         <button type="button" class="ix-data-more" data-pill-more>More data settings…</button>
@@ -2491,6 +2525,10 @@
       live.props = live.props || {};
       live.props.options_from = fromTableBox.checked ? 'table' : 'typed';
       if (fromTableBox.checked) {
+        if (!live.props.options_filter_mode && !live.props.options_hide_filled) {
+          live.props.options_filter_mode = 'match_value';
+          if (!live.props.options_filter_op) live.props.options_filter_op = 'equals';
+        }
         await ensureDataLinkMeta(this);
         autoFillDropdown(live, this._ixDraft);
       }
@@ -2502,7 +2540,7 @@
     if (filterSel) filterSel.onchange = () => {
       const live = (this.currentLayout.widgets || []).find((item) => item.id === w.id) || w;
       live.props = live.props || {};
-      const mode = filterSel.value === 'hide_filled' || filterSel.value === 'only_filled' || filterSel.value === 'match_value' ? filterSel.value : 'all';
+      const mode = filterSel.value === 'hide_filled' || filterSel.value === 'only_filled' || filterSel.value === 'all' ? filterSel.value : 'match_value';
       setDropdownFilterMode(live.props, mode);
       if (mode === 'all') live.props.options_filled_key = live.props.options_filled_key || '';
       if (mode === 'match_value' && !live.props.options_filter_op) live.props.options_filter_op = 'equals';
@@ -2518,8 +2556,9 @@
       if (dropdownFilterMode(live.props) === 'match_value') {
         const field = fields.find((item) => (item.key || item.id) === filledSel.value);
         if (field && fieldType(field) === 'bool') {
-          live.props.options_filter_op = 'equals';
-          live.props.options_filter_value = boolFilterChoice(live.props.options_filter_value);
+          live.props.options_filter_op = filterOp(live.props.options_filter_op, { filled: false, contains: false });
+          if (live.props.options_filter_op === 'equals') live.props.options_filter_value = boolFilterChoice(live.props.options_filter_value);
+          else live.props.options_filter_value = '';
         }
       }
       if (this._ixDraft && this._ixDraft._suggested) this._ixDraft._suggested.options_filled_key = false;
@@ -2531,7 +2570,8 @@
     if (filterOpSel) filterOpSel.onchange = () => {
       const live = (this.currentLayout.widgets || []).find((item) => item.id === w.id) || w;
       live.props = live.props || {};
-      live.props.options_filter_op = filterOpSel.value === 'contains' ? 'contains' : 'equals';
+      live.props.options_filter_op = filterOp(filterOpSel.value, { filled: false, contains: true });
+      if (!filterOpNeedsValue(live.props.options_filter_op)) live.props.options_filter_value = '';
       if (this.saveCurrent) this.saveCurrent({ silent: true });
       this.ixPaintDataLinkPopover();
       syncDataTab(this);
@@ -2540,8 +2580,16 @@
     if (filterVal) filterVal.onchange = () => {
       const live = (this.currentLayout.widgets || []).find((item) => item.id === w.id) || w;
       live.props = live.props || {};
-      live.props.options_filter_value = String(filterVal.value || '').trim();
+      const raw = String(filterVal.value || '').trim();
+      if (raw === '__none__') {
+        live.props.options_filter_op = 'empty';
+        live.props.options_filter_value = '';
+      } else {
+        if (live.props.options_filter_op === 'empty') live.props.options_filter_op = 'equals';
+        live.props.options_filter_value = raw;
+      }
       if (this.saveCurrent) this.saveCurrent({ silent: true });
+      this.ixPaintDataLinkPopover();
       syncDataTab(this);
     };
     const filterInvert = pop.querySelector('#ix-pill-filter-invert');
