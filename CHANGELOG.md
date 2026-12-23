@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Data-table Appearance opacity.** Lowering opacity on Data-table and Data-table display widgets now fades the table background, header, alternating rows, gridlines, and borders while header, cell, and input text stay fully opaque.
+
 ## [v0.1.22-rc.18] — 2026-12-23 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.18.md`](docs/release-notes/2026-12-23-0.1.22-rc.18.md). Not the latest stable release; `v0.1.20` is.

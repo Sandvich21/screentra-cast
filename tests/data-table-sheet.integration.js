@@ -26,6 +26,8 @@ assert.match(css, /--sc-sheet-border/);
 assert.match(css, /--sc-sheet-font-size/);
 assert.match(css, /--sc-sheet-font-family/);
 assert.match(css, /--sc-sheet-opacity/);
+assert.match(css, /\.sc-sheet\s*\{[^}]*opacity:\s*1/);
+assert.doesNotMatch(css, /\.sc-sheet\s*\{[^}]*opacity:\s*var\(--sc-sheet-opacity\)/);
 assert.doesNotMatch(css, /\.sc-sheet-light/);
 assert.doesNotMatch(css, /\.sc-sheet-dark/);
 assert.doesNotMatch(css, /\.sc-sheet-auto/);
@@ -59,12 +61,12 @@ assert.match(editorSrc, /display_editable_columns/);
 assert.match(editorSrc, /current\.push\(input\.value\)/);
 assert.match(dataSrc, /cols \+ \(cols === 1 \? ' col' : ' cols'\)/);
 
-assert.match(playerHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
-assert.match(playerHtml, /player\.js\?v=20261222-layout-switch/);
-assert.match(previewHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
-assert.match(previewHtml, /player\.js\?v=20261222-layout-switch/);
-assert.match(indexHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
-assert.match(indexHtml, /editor\.js\?v=20261222-data-table-style/);
+assert.match(playerHtml, /interactive-widgets\.css\?v=20261223-data-table-opacity/);
+assert.match(playerHtml, /player\.js\?v=20261223-data-table-opacity/);
+assert.match(previewHtml, /interactive-widgets\.css\?v=20261223-data-table-opacity/);
+assert.match(previewHtml, /player\.js\?v=20261223-data-table-opacity/);
+assert.match(indexHtml, /interactive-widgets\.css\?v=20261223-data-table-opacity/);
+assert.match(indexHtml, /editor\.js\?v=20261223-data-table-opacity/);
 assert.match(indexHtml, /inspector-schema\.js\?v=20261222-data-table-style/);
 assert.match(indexHtml, /editor-data\.js\?v=20261222-field-lookup/);
 
@@ -174,7 +176,7 @@ const html = sandbox.buildWidgetHTML({
   props: { display_theme: 'dark', editable: true },
 });
 assert.match(html, /class="sc-sheet sc-sheet-status"/);
-assert.match(html, /--sc-sheet-bg:#0d1117/);
+assert.match(html, /--sc-sheet-bg:rgba\(13, 17, 23, 1\)/);
 assert.match(html, /data-table-display-editable="1"/);
 assert.doesNotMatch(html, /sc-sheet-dark/);
 assert.doesNotMatch(html, /data-table-display-theme/);
@@ -187,11 +189,11 @@ const styled = sandbox.buildWidgetHTML({
     opacity: 80, font_size: 18, font_family: 'Georgia, serif', editable: true,
   },
 });
-assert.match(styled, /--sc-sheet-bg:#112233/);
-assert.match(styled, /--sc-sheet-header-bg:#445566/);
+assert.match(styled, /--sc-sheet-bg:rgba\(17, 34, 51, 0\.8\)/);
+assert.match(styled, /--sc-sheet-header-bg:rgba\(68, 85, 102, 0\.8\)/);
 assert.match(styled, /--sc-sheet-header-color:#f8fafc/);
-assert.match(styled, /--sc-sheet-zebra-bg:#1e293b/);
-assert.match(styled, /--sc-sheet-border:#94a3b8/);
+assert.match(styled, /--sc-sheet-zebra-bg:rgba\(30, 41, 59, 0\.8\)/);
+assert.match(styled, /--sc-sheet-border:rgba\(148, 163, 184, 0\.8\)/);
 assert.match(styled, /--sc-sheet-color:#e2e8f0/);
 assert.match(styled, /--sc-sheet-opacity:0.8/);
 assert.match(styled, /--sc-sheet-font-family:Georgia, serif/);
