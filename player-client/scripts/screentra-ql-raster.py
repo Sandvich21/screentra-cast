@@ -169,7 +169,21 @@ def parse_status(buf: bytes):
         errors.append("cover_open")
     if err2 & 0x40:
         errors.append("media_end")
-    kind = "continuous" if media_type == 0x4A else "die_cut" if media_type == 0x4B else "none"
+    # Print commands write 0x0A/0x0B. Some Brother docs and older firmware also
+    # report 0x4A/0x4B. 0x00 means no media. Live QL-800 status bytes were not
+    # captured in this change; both encodings are accepted.
+    if media_type in (0x0A, 0x4A):
+        kind = "continuous"
+    elif media_type in (0x0B, 0x4B):
+        kind = "die_cut"
+    else:
+        kind = "none"
+        # Display-only fallback: a known die-cut width/length with an unknown
+        # type byte is still a loaded roll, not "none".
+        if width and length:
+            kind = "die_cut"
+        elif width and not length:
+            kind = "continuous"
     model = {0x38: "QL-800", 0x39: "QL-810W", 0x41: "QL-820NWB"}.get(buf[4], "QL")
     return {
         "ok": not errors,
@@ -179,8 +193,10 @@ def parse_status(buf: bytes):
         "media_width_mm": width,
         "media_length_mm": length,
         "media_type": kind,
+        "media_type_byte": media_type,
         "status_type": status_type,
         "printing_done": status_type == 0x01,
+        "raw_status": buf[:32].hex(),
     }
 
 
