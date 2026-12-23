@@ -496,13 +496,13 @@ impl ClientRepository {
         }
     }
 
-    async fn list_templates(&self) -> Result<Vec<TemplateMeta>, String> {
+    pub(crate) async fn list_templates(&self) -> Result<Vec<TemplateMeta>, String> {
         match self {
             Self::Postgres(db) => db.list_templates().await,
         }
     }
 
-    async fn get_template(&self, id: &str) -> Result<Option<String>, String> {
+    pub(crate) async fn get_template(&self, id: &str) -> Result<Option<String>, String> {
         match self {
             Self::Postgres(db) => db.get_template(id).await,
         }
@@ -522,13 +522,34 @@ impl ClientRepository {
         }
     }
 
+    pub(crate) async fn save_page_template(
+        &self,
+        id: &str,
+        name: &str,
+        category: &str,
+        is_builtin: bool,
+        layout_json: &str,
+        stamp: &str,
+        template_type: &str,
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(db) => db.save_page_template(id, name, category, is_builtin, layout_json, stamp, template_type).await,
+        }
+    }
+
+    pub(crate) async fn get_template_meta(&self, id: &str) -> Result<Option<crate::models::TemplateMeta>, String> {
+        match self {
+            Self::Postgres(db) => db.get_template_meta(id).await,
+        }
+    }
+
     async fn delete_template(&self, id: &str) -> Result<(), String> {
         match self {
             Self::Postgres(db) => db.delete_template(id).await,
         }
     }
 
-    async fn list_widget_presets(
+    pub(crate) async fn list_widget_presets(
         &self,
         widget_type: Option<&str>,
     ) -> Result<Vec<WidgetPresetMeta>, String> {
@@ -619,7 +640,7 @@ impl ClientRepository {
         }
     }
 
-    async fn list_layouts(&self) -> Result<Vec<Layout>, String> {
+    pub(crate) async fn list_layouts(&self) -> Result<Vec<Layout>, String> {
         match self {
             Self::Postgres(db) => db.list_layouts().await,
         }
@@ -1409,7 +1430,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         .route(
             "/api/templates/{id}",
-            get(get_template).delete(delete_template),
+            get(get_template).patch(crate::page_templates::patch_template).delete(delete_template),
         )
         .route(
             "/api/display-overrides",
@@ -1705,6 +1726,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .merge(crate::esign_bridge::api::router())
         .merge(crate::google_directory::router())
         .merge(crate::printing::router())
+        .merge(crate::page_templates::router())
         .layer(axum::middleware::from_fn_with_state(
             rate_limit_state,
             crate::api::rate_limit_files_layer,
@@ -3613,8 +3635,17 @@ async fn create_template(
         .and_then(|v| v.as_str())
         .unwrap_or("general")
         .to_string();
-    let layout = body.get("layout").unwrap_or(&serde_json::Value::Null);
-    let layout_json = serde_json::to_string(layout)
+    let mut layout_value = body.get("layout").cloned().unwrap_or(serde_json::Value::Null);
+    if let Some(obj) = layout_value.as_object_mut() {
+        obj.entry("id").or_insert(serde_json::json!("pending"));
+        obj.entry("name").or_insert(serde_json::json!(name.clone()));
+        obj.entry("widgets").or_insert(serde_json::json!([]));
+    }
+    if let Ok(mut layout) = serde_json::from_value::<Layout>(layout_value.clone()) {
+        crate::page_templates::strip_live_links(&mut layout);
+        layout_value = serde_json::to_value(&layout).map_err(|_| internal_server_error())?;
+    }
+    let layout_json = serde_json::to_string(&layout_value)
         .map_err(|_| internal_server_error())?;
 
     let final_id = if id.is_empty() {

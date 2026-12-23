@@ -490,6 +490,7 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     if path.starts_with("/api/layouts")
         || path.starts_with("/api/layout-folders")
         || path.starts_with("/api/templates")
+        || path.starts_with("/api/template-library")
         || path.starts_with("/api/scenes")
         || path.starts_with("/api/layout-sets")
     {

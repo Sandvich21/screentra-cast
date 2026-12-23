@@ -8,10 +8,13 @@ function assert(cond, msg) { if (!cond) { console.error(msg); process.exit(1); }
 
 const index = read('static/index.html');
 assert(index.includes('data-page="printers"'), 'Printers nav missing');
-assert(index.includes('data-page="labels"'), 'Labels nav missing');
-assert(index.includes('printers-admin.js?v=20261223-label-print'), 'printers cache bust');
-assert(index.includes('label-editor.js?v=20261223-label-print'), 'label editor cache bust');
-assert(index.includes('labels.css?v=20261223-label-print'), 'labels css cache bust');
+assert(!index.includes('data-page="labels"'), 'Labels sidebar item should be removed');
+assert(index.includes('>Templates<'), 'Templates nav rename');
+assert(index.includes('data-page="widget-templates"'), 'Templates keeps widget-templates routing key');
+assert(index.includes('printers-admin.js?v=20261223-templates2'), 'printers cache bust');
+assert(index.includes('templates-page.js?v=20261223-templates3'), 'templates page cache bust');
+assert(index.includes('canvas-host.js?v=20261223-templates3'), 'canvas host cache bust');
+assert(index.includes('templates.css?v=20261223-templates3'), 'templates css cache bust');
 
 const player = read('static/player.html');
 assert(player.includes('player.js?v=20261223-label-print'), 'player cache bust');
@@ -22,12 +25,29 @@ const printers = read('static/js/printers-admin.js');
 assert(printers.includes('Scan for printers'), 'scan button');
 assert(printers.includes('/api/printers/scan'), 'scan API');
 assert(printers.includes('Test print'), 'test print');
+assert(printers.includes('Edit label templates in Templates'), 'printers shortcut to Templates');
+assert(printers.includes('id="pr-edit-labels"'), 'printers shortcut is a button');
 
-const editor = read('static/js/label-editor.js');
-assert(editor.includes('Auto-generate label'), 'auto generate');
-assert(editor.includes('Data table fields'), 'field picker');
-assert(editor.includes('/preview'), 'server preview');
-assert(editor.includes('LayoutModel'), 'reuses layout model');
+const templates = read('static/js/templates-page.js');
+assert(templates.includes('Layout Page'), 'layout page tab');
+assert(templates.includes('Auto-generate label'), 'auto generate');
+assert(templates.includes('Preview with sample'), 'server preview');
+assert(templates.includes('CanvasHost'), 'shared canvas');
+assert(templates.includes('templates-label-mono'), 'monochrome toggle');
+assert(templates.includes('Create layout from template'), 'create layout from template');
+
+const canvas = read('static/js/canvas-host.js');
+assert(canvas.includes('canvas-host-handle'), 'resize handles');
+assert(canvas.includes('undo'), 'undo');
+assert(canvas.includes('ArrowLeft'), 'nudge');
+
+const app = read('static/js/app.js');
+assert(app.includes("hash === 'labels'"), 'legacy labels hash redirect');
+assert(app.includes("page === 'labels'"), 'legacy labels page redirect');
+
+const editor = read('static/js/editor.js');
+assert(editor.includes('saveCurrentAsTemplate'), 'save layout as template');
+assert(editor.includes('/save-as-template'), 'save as template API');
 
 const playerJs = read('static/js/player.js');
 assert(playerJs.includes('Printing your badge'), 'kiosk printing status');

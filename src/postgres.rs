@@ -53,6 +53,7 @@ const LABEL_SIZES_MIGRATION: &str = include_str!("../migrations/postgres/0024_la
 const PRINTERS_MIGRATION: &str = include_str!("../migrations/postgres/0025_printers.sql");
 const LABEL_TEMPLATES_MIGRATION: &str = include_str!("../migrations/postgres/0026_label_templates.sql");
 const PRINT_TRIGGERS_JOBS_MIGRATION: &str = include_str!("../migrations/postgres/0027_print_triggers_jobs.sql");
+const PAGE_TEMPLATES_MIGRATION: &str = include_str!("../migrations/postgres/0028_page_templates.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -2007,7 +2008,7 @@ impl PostgresStore {
     }
 
     pub async fn list_templates(&self) -> Result<Vec<TemplateMeta>, String> {
-        self.db().await?.query("SELECT id,name,category,is_builtin,created_at FROM templates ORDER BY name LIMIT 4096", &[]).await.and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(TemplateMeta { id: row.try_get(0)?, name: row.try_get(1)?, category: row.try_get(2)?, is_builtin: row.try_get(3)?, created_at: row.try_get(4)? }) }).collect()).map_err(|error| format!("list templates: {error}"))
+        self.db().await?.query("SELECT id,name,category,is_builtin,created_at,COALESCE(template_type,'page'),COALESCE(updated_at,created_at) FROM templates ORDER BY name LIMIT 4096", &[]).await.and_then(|rows| rows.into_iter().map(|row| -> PgResult<_> { Ok(TemplateMeta { id: row.try_get(0)?, name: row.try_get(1)?, category: row.try_get(2)?, is_builtin: row.try_get(3)?, created_at: row.try_get(4)?, template_type: row.try_get(5)?, updated_at: row.try_get(6)? }) }).collect()).map_err(|error| format!("list templates: {error}"))
     }
 
     pub async fn get_template(&self, id: &str) -> Result<Option<String>, String> {
@@ -2015,7 +2016,15 @@ impl PostgresStore {
     }
 
     pub async fn save_template(&self, id: &str, name: &str, category: &str, is_builtin: bool, layout_json: &str, created_at: &str) -> Result<(), String> {
-        self.db().await?.execute("INSERT INTO templates (id,name,category,is_builtin,layout_json,created_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,category=EXCLUDED.category,is_builtin=EXCLUDED.is_builtin,layout_json=EXCLUDED.layout_json", &[&id, &name, &category, &is_builtin, &layout_json, &created_at]).await.map(|_| ()).map_err(|error| format!("save template: {error}"))
+        self.save_page_template(id, name, category, is_builtin, layout_json, created_at, "page").await
+    }
+
+    pub async fn save_page_template(&self, id: &str, name: &str, category: &str, is_builtin: bool, layout_json: &str, stamp: &str, template_type: &str) -> Result<(), String> {
+        self.db().await?.execute("INSERT INTO templates (id,name,category,is_builtin,layout_json,created_at,template_type,updated_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$6) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name,category=EXCLUDED.category,is_builtin=EXCLUDED.is_builtin,layout_json=EXCLUDED.layout_json,template_type=EXCLUDED.template_type,updated_at=EXCLUDED.updated_at", &[&id, &name, &category, &is_builtin, &layout_json, &stamp, &template_type]).await.map(|_| ()).map_err(|error| format!("save template: {error}"))
+    }
+
+    pub async fn get_template_meta(&self, id: &str) -> Result<Option<TemplateMeta>, String> {
+        self.db().await?.query_opt("SELECT id,name,category,is_builtin,created_at,COALESCE(template_type,'page'),COALESCE(updated_at,created_at) FROM templates WHERE id=$1", &[&id]).await.and_then(|row| row.map(|row| -> PgResult<_> { Ok(TemplateMeta { id: row.try_get(0)?, name: row.try_get(1)?, category: row.try_get(2)?, is_builtin: row.try_get(3)?, created_at: row.try_get(4)?, template_type: row.try_get(5)?, updated_at: row.try_get(6)? }) }).transpose()).map_err(|error| format!("get template meta: {error}"))
     }
 
     pub async fn delete_template(&self, id: &str) -> Result<(), String> {
@@ -3353,6 +3362,7 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0025_printers", PRINTERS_MIGRATION),
         ("0026_label_templates", LABEL_TEMPLATES_MIGRATION),
         ("0027_print_triggers_jobs", PRINT_TRIGGERS_JOBS_MIGRATION),
+        ("0028_page_templates", PAGE_TEMPLATES_MIGRATION),
     ] {
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])

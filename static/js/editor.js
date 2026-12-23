@@ -262,6 +262,8 @@ const Editor = {
       else if (v) this.switchToLayout(v);
     };
     E.saveBtn.onclick = () => this.saveCurrent({ silent: false }).catch(error => alert(error.message));
+    const saveAsTpl = document.getElementById('btn-editor-save-as-template');
+    if (saveAsTpl) saveAsTpl.onclick = () => this.saveCurrentAsTemplate();
     if (E.publishBtn) E.publishBtn.onclick = () => this.publishCurrent();
     E.previewBtn.onclick = () => this.openPreview();
     E.exportBtn.onclick = () => this.exportAll();
@@ -5889,6 +5891,20 @@ const Editor = {
       this.switchToLayout(saved.id);
       this.renderSidebar();
     } catch (e) { alert('Failed to create layout: ' + e.message); }
+  },
+
+  async saveCurrentAsTemplate() {
+    if (!this.currentLayoutId) { alert('Open a layout first.'); return; }
+    try {
+      await this.saveCurrent({ silent: false });
+      const name = (this.currentLayout && this.currentLayout.name) || 'Layout page';
+      const res = await fetch('/api/layouts/' + encodeURIComponent(this.currentLayoutId) + '/save-as-template', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || 'Could not save template');
+      alert('Saved Layout Page template “' + (data.name || name) + '”. Table, print, and e-sign links were cleared.');
+    } catch (e) { alert(e.message); }
   },
 
   async saveCurrent(options = {}) {

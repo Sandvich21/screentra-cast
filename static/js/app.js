@@ -564,6 +564,7 @@ async function copyToClipboard(text) {
 const App = {
     init() {
         this.bindNav();
+        this.bindLegacyTemplateRoutes();
         Editor.init();
         this.refreshAddonPages();
         // Apply persisted system variables (theme, etc.) before any UI renders.
@@ -640,14 +641,35 @@ const App = {
     },
 
 
+    bindLegacyTemplateRoutes() {
+        const go = () => {
+            const hash = String(location.hash || '').replace(/^#/, '').toLowerCase();
+            const params = new URLSearchParams(location.search);
+            const page = (params.get('page') || '').toLowerCase();
+            if (hash === 'labels' || hash === 'label' || hash === 'templates-label' || page === 'labels') {
+                if (window.TemplatesPage) TemplatesPage._pendingTab = 'label';
+                const link = document.querySelector('.nav-link[data-page="widget-templates"]');
+                if (link) link.click();
+            }
+        };
+        window.addEventListener('hashchange', go);
+        go();
+    },
+
     bindNav() {
         document.querySelectorAll('.nav-link').forEach(link => {
             link.onclick = () => {
-                const page = link.dataset.page;
+                let page = link.dataset.page;
+                if (page === 'labels') {
+                    page = 'widget-templates';
+                    if (window.TemplatesPage) TemplatesPage._pendingTab = 'label';
+                }
                 document.querySelectorAll('.nav-link').forEach(l => l.classList.remove('active'));
-                link.classList.add('active');
+                const active = page === 'widget-templates' ? document.querySelector('.nav-link[data-page="widget-templates"]') : link;
+                if (active) active.classList.add('active');
                 document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
-                document.getElementById(`page-${page}`).classList.add('active');
+                const pane = document.getElementById(`page-${page}`);
+                if (pane) pane.classList.add('active');
 
                 if (page === 'editor') {
                     if (typeof Editor !== 'undefined' && typeof Editor.resetZoomToFit === 'function') Editor.resetZoomToFit();
@@ -656,12 +678,16 @@ const App = {
                 }
                 if (page === 'displays') this.loadConnectedClientsPage ? this.loadConnectedClientsPage() : this.loadDisplaysPage();
                 if (page === 'schedules') this.loadSchedulesPage();
-                if (page === 'widget-templates') this.loadWidgetTemplatesPage();
+                if (page === 'widget-templates') {
+                    const tab = (window.TemplatesPage && TemplatesPage._pendingTab) || undefined;
+                    if (window.TemplatesPage) { TemplatesPage._pendingTab = null; TemplatesPage.load(tab); }
+                    else this.loadWidgetTemplatesPage();
+                }
                 if (page === 'system') this.loadSystemPage();
                 if (page === 'interactive-data' && window.DataTables) window.DataTables.load();
                 if (page === 'google-directory' && window.GoogleDirectoryAdmin) window.GoogleDirectoryAdmin.load();
                 if (page === 'printers' && window.PrintersAdmin) window.PrintersAdmin.load();
-                if (page === 'labels' && window.LabelEditor) window.LabelEditor.load();
+                if (page === 'labels' && window.TemplatesPage) TemplatesPage.openLabelTab();
                 
             };
         });
@@ -3976,6 +4002,7 @@ ${targetSection}
                     alert('✓ ' + (result.message || 'Default templates reset'));
                     this._tplSidebarCache = null;
                     await this._renderTemplateSidebar();
+                    if (window.TemplatesPage && TemplatesPage.refreshList) await TemplatesPage.refreshList();
                 } catch (err) { alert('Reset failed: ' + err.message); }
             };
         }
@@ -4270,6 +4297,8 @@ ${targetSection}
         if (wtEl) { const sec = document.getElementById('tpl-assets-section'); if (sec) sec.style.display = (wtEl.value === 'weather') ? 'block' : 'none'; }
         // Re-render the sidebar to highlight the active template
         this._renderTemplateSidebar();
+        if (window.TemplatesPage && TemplatesPage.mountWidgetCanvas) TemplatesPage.mountWidgetCanvas();
+        if (window.TemplatesPage && TemplatesPage.refreshList) TemplatesPage.refreshList();
     },
 
     async _renderTemplateSidebar() {
@@ -4805,6 +4834,10 @@ ${targetSection}
             document.addEventListener('mouseup', up);
         };
         canvas.onclick = () => { this._tplSelectedElementId = null; this._renderTemplateCanvas(); this._renderTemplateElementProps(); };
+        if (window.TemplatesPage && TemplatesPage.mountWidgetCanvas && !this._tplCanvasHostLock) {
+            this._tplCanvasHostLock = true;
+            try { TemplatesPage.mountWidgetCanvas(); } finally { this._tplCanvasHostLock = false; }
+        }
     },
 
     _renderTemplateElementProps() {

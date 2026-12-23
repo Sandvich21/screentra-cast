@@ -19,6 +19,7 @@
   function sizeOf(id) { return S.sizes.find((s) => s.id === id) || S.sizes.find((s) => s.id === 'dk-1201') || { printable_w: 306, printable_l: 991, width_mm: 29, length_mm: 90.3 }; }
 
   async function load() {
+    if (window.TemplatesPage) { TemplatesPage.openLabelTab(); return; }
     if (!root()) return;
     const [templates, sizes, tables] = await Promise.all([
       api('GET', '/api/label-templates'),

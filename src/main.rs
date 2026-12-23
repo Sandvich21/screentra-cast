@@ -38,6 +38,7 @@ mod version;
 #[cfg(test)]
 mod test_db;
 mod printing;
+mod page_templates;
 mod widget_registry;
 
 use crate::api::{
