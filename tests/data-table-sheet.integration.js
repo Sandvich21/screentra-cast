@@ -64,9 +64,9 @@ assert.match(playerHtml, /player\.js\?v=20261222-layout-switch/);
 assert.match(previewHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
 assert.match(previewHtml, /player\.js\?v=20261222-layout-switch/);
 assert.match(indexHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
-assert.match(indexHtml, /editor\.js\?v=20261222-data-table-style/);
+assert.match(indexHtml, /editor\.js\?v=20261223-hide-filled-help/);
 assert.match(indexHtml, /inspector-schema\.js\?v=20261222-data-table-style/);
-assert.match(indexHtml, /editor-data\.js\?v=20261222-field-lookup/);
+assert.match(indexHtml, /editor-data\.js\?v=20261223-hide-filled-help/);
 
 function makeEl(tag) {
   const el = {

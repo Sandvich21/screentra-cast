@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Drop-down hide-unavailable wording.** Table-backed drop-downs now explain that Yes/No columns hide rows set to Yes (true), while other columns hide rows that have a value. No (false) and blank stay on the kiosk list.
+
 ## [v0.1.22-rc.18] — 2026-12-23 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.18.md`](docs/release-notes/2026-12-23-0.1.22-rc.18.md). Not the latest stable release; `v0.1.20` is.

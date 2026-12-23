@@ -309,6 +309,17 @@
     return (field && (field.type || field.field_type)) || 'text';
   }
 
+  function hideFilledHelp(fields, filledKey) {
+    const field = (fields || []).find((item) => (item.key || item.id) === filledKey);
+    if (field && fieldType(field) === 'bool') {
+      return 'This Yes/No column hides a choice when it is Yes (true). No (false) or blank stays on the list.';
+    }
+    if (filledKey && field) {
+      return 'This column hides a choice when it has a value. Blank stays on the list. A checkout that writes Checked-OUT Name hides that device until check-in clears it.';
+    }
+    return 'Yes/No columns hide a choice when it is Yes (true). No (false) or blank stays on the list. Other columns hide a choice when it has a value. Blank stays on the list. Examples: Signed out, or Checked-OUT Name.';
+  }
+
   function setValueKeys(ru) {
     const values = ru && ru.set_values;
     if (!values || typeof values !== 'object' || Array.isArray(values)) return [];
@@ -452,7 +463,7 @@
         written.concat(guard ? [guard] : []).forEach((key) => { if (key && key !== ru.match_key && clears.indexOf(key) < 0) clears.push(key); });
         ru.clear_keys = clears;
       }
-      return { note: 'The kiosk can hide rows that already have a value, but it cannot show only filled rows, so the drop-down still lists every laptop.' };
+      return { note: 'The kiosk can hide unavailable rows, but it cannot show only filled rows, so the drop-down still lists every laptop.' };
     }
     return { note: '' };
   }
@@ -2333,6 +2344,7 @@
     const isMatch = !!(updating && D.row_update.match_widget_id === w.id);
     const fromTable = type === 'dropdown' && w.props && w.props.options_from === 'table';
     const hideFilled = !!(w.props && w.props.options_hide_filled);
+    const filledKey = (w.props && w.props.options_filled_key) || '';
     const tableOpts = `<option value="">Choose a table</option>` + tables.filter((t) => !t.archived_at || t.id === tableId).map((t) => `<option value="${esc(t.id)}" ${t.id === tableId ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
     const usedHere = new Set(formWidgetsOf(layout).filter((other) => other.id !== w.id).map((other) => mapOf(other, 'data')).filter(Boolean));
     const colOpts = `<option value="">Not linked</option>` + fields.map((f) => {
@@ -2363,8 +2375,8 @@
           <button type="button" data-pill-role="match" class="${isMatch ? 'is-on' : ''}">Match row with this field</button>
         </div></div>` : ''}
       ${type === 'dropdown' ? `<label class="ix-data-check"><input type="checkbox" data-pill-from-table ${fromTable ? 'checked' : ''}> Pull choices from table</label>
-        ${fromTable ? `<label class="ix-data-check"><input type="checkbox" data-pill-hide-filled ${hideFilled ? 'checked' : ''}> Hide choices where a column is already filled</label>
-          ${hideFilled ? `<div class="ix-data-field"><label for="ix-pill-filled">Hide choices whose field is filled</label><select id="ix-pill-filled">${filledOpts}</select></div>` : ''}` : ''}` : ''}
+        ${fromTable ? `<label class="ix-data-check"><input type="checkbox" data-pill-hide-filled ${hideFilled ? 'checked' : ''}> Hide choices that are filled or checked (Yes)</label>
+          ${hideFilled ? `<div class="ix-data-field"><label for="ix-pill-filled">Column that hides a choice</label><select id="ix-pill-filled">${filledOpts}</select><small class="tpl-field-help" style="display:block;color:#888;">${esc(hideFilledHelp(fields, filledKey))}</small></div>` : ''}` : ''}` : ''}
       <div class="ix-data-popover-foot">
         <button type="button" class="ix-data-more" data-pill-more>More data settings…</button>
         <button type="button" class="btn btn-primary btn-sm" data-pill-save>Save</button>
@@ -2453,6 +2465,7 @@
       live.props.options_filled_key = filledSel.value;
       if (this._ixDraft && this._ixDraft._suggested) this._ixDraft._suggested.options_filled_key = false;
       if (this.saveCurrent) this.saveCurrent({ silent: true });
+      this.ixPaintDataLinkPopover();
       syncDataTab(this);
     };
     const setup = pop.querySelector('[data-pill-setup]');
