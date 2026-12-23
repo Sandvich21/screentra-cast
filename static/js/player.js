@@ -1445,7 +1445,9 @@ function ripleyEnsureServerTimeZone() {
   var fetcher = typeof playerFetch === 'function' ? playerFetch : (typeof fetch === 'function' ? fetch : null);
   if (!fetcher) return Promise.resolve('');
   ripleyServerTimeZonePending = fetcher('/api/system/time', { cache: 'no-store' }).then(function(response) {
-    return response && response.ok ? response.json() : null;
+    if (!response || !response.ok) return null;
+    if (typeof readPlayerJsonBounded === 'function') return readPlayerJsonBounded(response);
+    return null;
   }).then(function(info) {
     ripleyServerTimeZone = info && info.timezone ? String(info.timezone) : '';
     return ripleyServerTimeZone;
