@@ -1,3 +1,260 @@
+// Cached/offline players load only player.js, so keep the Data-table date formatter here too.
+if (typeof DataTableDateTime === 'undefined') {
+/* Display-only date/time formatting for Data-table widgets.
+ * Stored ISO-8601 values are never rewritten; this only formats cell text. */
+(function (root) {
+  'use strict';
+
+  const SAMPLE_DATETIME = '2026-12-23T12:35:06.37+00:00';
+  const SAMPLE_DATE = '2026-12-23';
+  const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+  const PRESETS = [
+    ['raw', 'As stored (ISO)'],
+    ['short_datetime', 'Date & 12-hour time'],
+    ['short_datetime_sec', 'Date & 12-hour time with seconds'],
+    ['medium_datetime', 'Month name, date & 12-hour time'],
+    ['month_day_time', 'Short date & time'],
+    ['datetime_24', 'Date & 24-hour time'],
+    ['date_only', 'Date only'],
+    ['date_iso', 'ISO date only'],
+    ['time_12', '12-hour time only'],
+    ['time_12_sec', '12-hour time with seconds'],
+    ['time_24', '24-hour time only'],
+    ['custom', 'Custom pattern'],
+  ];
+  const PRESET_IDS = PRESETS.map((item) => item[0]);
+  const TOKENS = ['YYYY', 'YY', 'MMM', 'MM', 'M', 'DD', 'D', 'HH', 'H', 'hh', 'h', 'mm', 'ss', 'A', 'a'];
+
+  function pad(n, width) {
+    const s = String(Math.abs(Number(n) || 0));
+    return s.length >= width ? s : ('0000' + s).slice(-width);
+  }
+
+  function validYmd(y, m, d) {
+    if (!(y >= 1 && m >= 1 && m <= 12 && d >= 1 && d <= 31)) return false;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  }
+
+  function parseStored(value) {
+    if (value == null) return { empty: true, raw: '' };
+    const raw = String(value);
+    const s = raw.trim();
+    if (!s) return { empty: true, raw: raw };
+    const dateOnly = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
+    if (dateOnly) {
+      const y = Number(dateOnly[1]);
+      const m = Number(dateOnly[2]);
+      const d = Number(dateOnly[3]);
+      if (!validYmd(y, m, d)) return { invalid: true, raw: raw };
+      return { kind: 'date', y: y, m: m, d: d, raw: raw };
+    }
+    if (!/^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?$/.test(s)) {
+      return { invalid: true, raw: raw };
+    }
+    const normalized = s.indexOf(' ') === 10 ? s.replace(' ', 'T') : s;
+    const ms = Date.parse(normalized);
+    if (!Number.isFinite(ms)) return { invalid: true, raw: raw };
+    return { kind: 'datetime', instant: new Date(ms), raw: raw };
+  }
+
+  function resolveTimeZone(tz, serverTimeZone) {
+    const mode = String(tz || 'local').toLowerCase();
+    if (mode === 'utc') return 'UTC';
+    if (mode === 'server') {
+      const candidate = String(serverTimeZone || '').trim();
+      if (candidate) {
+        try {
+          new Intl.DateTimeFormat('en-US', { timeZone: candidate }).format();
+          return candidate;
+        } catch (_) {}
+      }
+    }
+    return undefined;
+  }
+
+  function partsFromDate(parsed, timeZone) {
+    if (!parsed || parsed.empty || parsed.invalid) return null;
+    if (parsed.kind === 'date') {
+      return {
+        year: parsed.y, month: parsed.m, day: parsed.d,
+        hour24: 0, minute: 0, second: 0, dateOnly: true,
+      };
+    }
+    const opts = {
+      year: 'numeric', month: '2-digit', day: '2-digit',
+      hour: '2-digit', minute: '2-digit', second: '2-digit',
+      hourCycle: 'h23',
+    };
+    if (timeZone) opts.timeZone = timeZone;
+    let bag;
+    try {
+      bag = new Intl.DateTimeFormat('en-US', opts).formatToParts(parsed.instant)
+        .reduce((out, part) => { out[part.type] = part.value; return out; }, {});
+    } catch (_) {
+      return null;
+    }
+    const year = Number(bag.year);
+    const month = Number(bag.month);
+    const day = Number(bag.day);
+    let hour24 = Number(bag.hour);
+    if (hour24 === 24) hour24 = 0;
+    const minute = Number(bag.minute);
+    const second = Number(bag.second);
+    if (![year, month, day, hour24, minute, second].every(Number.isFinite)) return null;
+    return { year: year, month: month, day: day, hour24: hour24, minute: minute, second: second, dateOnly: false };
+  }
+
+  function hour12(hour24) {
+    const h = hour24 % 12;
+    return h === 0 ? 12 : h;
+  }
+
+  function ampm(hour24, upper) {
+    const text = hour24 < 12 ? 'am' : 'pm';
+    return upper ? text.toUpperCase() : text;
+  }
+
+  function applyPreset(preset, parts) {
+    const month = parts.month;
+    const day = parts.day;
+    const year = parts.year;
+    const h12 = hour12(parts.hour24);
+    const mm = pad(parts.minute, 2);
+    const ss = pad(parts.second, 2);
+    const ap = ampm(parts.hour24, true);
+    switch (preset) {
+      case 'short_datetime':
+        return pad(month, 2) + '/' + pad(day, 2) + '/' + year + ' ' + h12 + ':' + mm + ' ' + ap;
+      case 'short_datetime_sec':
+        return pad(month, 2) + '/' + pad(day, 2) + '/' + year + ' ' + h12 + ':' + mm + ':' + ss + ' ' + ap;
+      case 'medium_datetime':
+        return MONTHS[month - 1] + ' ' + day + ', ' + year + ' ' + h12 + ':' + mm + ' ' + ap;
+      case 'month_day_time':
+        return MONTHS[month - 1] + ' ' + day + ', ' + h12 + ':' + mm + ' ' + ap;
+      case 'datetime_24':
+        return year + '-' + pad(month, 2) + '-' + pad(day, 2) + ' ' + pad(parts.hour24, 2) + ':' + mm;
+      case 'date_only':
+        return pad(month, 2) + '/' + pad(day, 2) + '/' + year;
+      case 'date_iso':
+        return year + '-' + pad(month, 2) + '-' + pad(day, 2);
+      case 'time_12':
+        return h12 + ':' + mm + ' ' + ap;
+      case 'time_12_sec':
+        return h12 + ':' + mm + ':' + ss + ' ' + ap;
+      case 'time_24':
+        return pad(parts.hour24, 2) + ':' + mm;
+      default:
+        return null;
+    }
+  }
+
+  function applyCustom(pattern, parts) {
+    const src = String(pattern || '');
+    if (!src) return null;
+    let out = '';
+    for (let i = 0; i < src.length; ) {
+      let matched = '';
+      for (let t = 0; t < TOKENS.length; t++) {
+        const token = TOKENS[t];
+        if (src.slice(i, i + token.length) === token) { matched = token; break; }
+      }
+      if (!matched) {
+        out += src.charAt(i);
+        i += 1;
+        continue;
+      }
+      switch (matched) {
+        case 'YYYY': out += String(parts.year); break;
+        case 'YY': out += pad(parts.year % 100, 2); break;
+        case 'MMM': out += MONTHS[parts.month - 1]; break;
+        case 'MM': out += pad(parts.month, 2); break;
+        case 'M': out += String(parts.month); break;
+        case 'DD': out += pad(parts.day, 2); break;
+        case 'D': out += String(parts.day); break;
+        case 'HH': out += pad(parts.hour24, 2); break;
+        case 'H': out += String(parts.hour24); break;
+        case 'hh': out += pad(hour12(parts.hour24), 2); break;
+        case 'h': out += String(hour12(parts.hour24)); break;
+        case 'mm': out += pad(parts.minute, 2); break;
+        case 'ss': out += pad(parts.second, 2); break;
+        case 'A': out += ampm(parts.hour24, true); break;
+        case 'a': out += ampm(parts.hour24, false); break;
+        default: out += matched;
+      }
+      i += matched.length;
+    }
+    return out;
+  }
+
+  function columnFormat(config, key) {
+    const formats = config && config.formats && typeof config.formats === 'object' ? config.formats : {};
+    const raw = key && formats[key] != null ? String(formats[key]) : 'raw';
+    return PRESET_IDS.indexOf(raw) >= 0 ? raw : 'raw';
+  }
+
+  function columnCustom(config, key) {
+    const custom = config && config.custom && typeof config.custom === 'object' ? config.custom : {};
+    return key && custom[key] != null ? String(custom[key]) : '';
+  }
+
+  function formatValue(value, options) {
+    const opts = options || {};
+    const parsed = parseStored(value);
+    if (parsed.empty) return '';
+    const preset = PRESET_IDS.indexOf(opts.format) >= 0 ? opts.format : 'raw';
+    if (preset === 'raw' || parsed.invalid) return parsed.raw;
+    const timeZone = resolveTimeZone(opts.tz, opts.serverTimeZone);
+    const parts = partsFromDate(parsed, timeZone);
+    if (!parts) return parsed.raw;
+    const formatted = preset === 'custom' ? applyCustom(opts.pattern, parts) : applyPreset(preset, parts);
+    if (formatted == null || formatted === '' || /invalid date|nan/i.test(formatted)) return parsed.raw;
+    return formatted;
+  }
+
+  function formatCell(value, config, key) {
+    const format = columnFormat(config, key);
+    return formatValue(value, {
+      format: format,
+      pattern: columnCustom(config, key),
+      tz: config && config.tz,
+      serverTimeZone: config && config.serverTimeZone,
+    });
+  }
+
+  function previewSample(format, pattern, tz, serverTimeZone, fieldType) {
+    const sample = fieldType === 'date' ? SAMPLE_DATE : SAMPLE_DATETIME;
+    return formatValue(sample, { format: format || 'raw', pattern: pattern, tz: tz, serverTimeZone: serverTimeZone });
+  }
+
+  function configFromProps(props, extras) {
+    const p = props || {};
+    return {
+      formats: p.display_datetime_formats && typeof p.display_datetime_formats === 'object' ? p.display_datetime_formats : {},
+      custom: p.display_datetime_custom && typeof p.display_datetime_custom === 'object' ? p.display_datetime_custom : {},
+      tz: p.display_datetime_tz || 'local',
+      columns: Array.isArray(p.display_columns) ? p.display_columns : [],
+      serverTimeZone: extras && extras.serverTimeZone,
+    };
+  }
+
+  const api = {
+    SAMPLE_DATETIME: SAMPLE_DATETIME,
+    SAMPLE_DATE: SAMPLE_DATE,
+    PRESETS: PRESETS,
+    PRESET_IDS: PRESET_IDS,
+    parseStored: parseStored,
+    formatValue: formatValue,
+    formatCell: formatCell,
+    previewSample: previewSample,
+    configFromProps: configFromProps,
+    resolveTimeZone: resolveTimeZone,
+  };
+
+  root.DataTableDateTime = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
+})(typeof window !== 'undefined' ? window : (typeof globalThis !== 'undefined' ? globalThis : this));
+}
 
 var rendered = {};
 const PLAYER_URL_PARAMS = new URLSearchParams(window.location.search);
@@ -1175,6 +1432,60 @@ function ripleySheetDisplayValue(value) {
   if (typeof value === 'boolean') return value ? 'Yes' : 'No';
   return String(value);
 }
+var ripleyServerTimeZone = '';
+var ripleyServerTimeZonePending = null;
+function ripleySheetDateTimeApi() {
+  if (typeof DataTableDateTime !== 'undefined' && DataTableDateTime) return DataTableDateTime;
+  if (typeof window !== 'undefined' && window.DataTableDateTime) return window.DataTableDateTime;
+  return null;
+}
+function ripleyEnsureServerTimeZone() {
+  if (ripleyServerTimeZone) return Promise.resolve(ripleyServerTimeZone);
+  if (ripleyServerTimeZonePending) return ripleyServerTimeZonePending;
+  var fetcher = typeof playerFetch === 'function' ? playerFetch : (typeof fetch === 'function' ? fetch : null);
+  if (!fetcher) return Promise.resolve('');
+  ripleyServerTimeZonePending = fetcher('/api/system/time', { cache: 'no-store' }).then(function(response) {
+    return response && response.ok ? response.json() : null;
+  }).then(function(info) {
+    ripleyServerTimeZone = info && info.timezone ? String(info.timezone) : '';
+    return ripleyServerTimeZone;
+  }).catch(function() { return ''; }).then(function(tz) {
+    ripleyServerTimeZonePending = null;
+    return tz;
+  });
+  return ripleyServerTimeZonePending;
+}
+function ripleySheetDateTimeConfig(node) {
+  var api = ripleySheetDateTimeApi();
+  var raw = node && node.getAttribute ? node.getAttribute('data-sheet-datetime') : '';
+  var parsed = {};
+  if (raw) {
+    try { parsed = JSON.parse(raw) || {}; } catch (_) { parsed = {}; }
+  }
+  var config = api ? api.configFromProps({
+    display_datetime_formats: parsed.formats,
+    display_datetime_custom: parsed.custom,
+    display_datetime_tz: parsed.tz,
+    display_columns: parsed.columns,
+  }, { serverTimeZone: ripleyServerTimeZone }) : parsed;
+  if (node) node.__sheetDatetime = config;
+  return config;
+}
+function ripleySheetColumnKey(colIndex, data, node) {
+  if (data && Array.isArray(data.column_keys) && data.column_keys[colIndex]) return String(data.column_keys[colIndex]);
+  if (data && Array.isArray(data.edit_fields) && data.edit_fields[colIndex] && data.edit_fields[colIndex].key) return String(data.edit_fields[colIndex].key);
+  var config = (node && node.__sheetDatetime) || {};
+  if (Array.isArray(config.columns) && config.columns[colIndex]) return String(config.columns[colIndex]);
+  return '';
+}
+function ripleyFormatSheetCell(value, colIndex, node, data) {
+  var raw = ripleySheetDisplayValue(value);
+  var api = ripleySheetDateTimeApi();
+  if (!api) return raw;
+  var config = (node && node.__sheetDatetime) || ripleySheetDateTimeConfig(node);
+  config.serverTimeZone = ripleyServerTimeZone;
+  return api.formatCell(value == null ? '' : value, config, ripleySheetColumnKey(colIndex, data, node));
+}
 function ripleySheetControlValue(control) {
   if (!control) return '';
   if (control.type === 'checkbox') return control.checked;
@@ -1213,6 +1524,7 @@ function ripleySheetMakeEditor(field, rawValue, label) {
     control = document.createElement('input');
     control.type = type === 'date' ? 'date' : (type === 'number' || type === 'integer' ? 'number' : 'text');
     if (control.type === 'number') control.step = type === 'integer' ? '1' : 'any';
+    // Date/time cells edit the stored ISO value, never the display-only formatted string.
     control.value = rawValue == null ? '' : String(rawValue);
     control.setAttribute('data-interactive-value', 'value');
   }
@@ -1224,6 +1536,7 @@ function ripleySheetMakeEditor(field, rawValue, label) {
 function ripleyRenderDataTable(node, columns, rows, data, mode, clientId) {
   var editable = mode === 'player' && node.dataset.tableDisplayEditable === '1' && Array.isArray(data.record_ids) && Array.isArray(data.row_versions) && Array.isArray(data.edit_fields);
   var allowed = Array.isArray(data.editable_columns) ? data.editable_columns : (editable ? data.edit_fields.map(function(field) { return field && field.key; }).filter(Boolean) : []);
+  ripleySheetDateTimeConfig(node);
   node.className = ripleySheetClassName();
   var table = document.createElement('table');
   table.className = 'sc-sheet-table';
@@ -1241,7 +1554,8 @@ function ripleyRenderDataTable(node, columns, rows, data, mode, clientId) {
     return !!(editable && field && typeof field.key === 'string' && allowed.indexOf(field.key) !== -1);
   }
   function paintCell(cell, rowIndex, colIndex) {
-    var display = rows[rowIndex] && rows[rowIndex][colIndex] != null ? String(rows[rowIndex][colIndex]) : '';
+    var source = rows[rowIndex] && rows[rowIndex][colIndex] != null ? rows[rowIndex][colIndex] : '';
+    var display = ripleyFormatSheetCell(source, colIndex, node, data);
     cell.replaceChildren();
     cell.textContent = display;
     cell.classList.remove('sc-sheet-cell-active', 'sc-sheet-cell-saving', 'sc-sheet-cell-error');
@@ -1278,7 +1592,7 @@ function ripleyRenderDataTable(node, columns, rows, data, mode, clientId) {
     }).then(function(saved) {
       if (typeof saved.received_at === 'string') data.row_versions[state.rowIndex] = saved.received_at;
       if (Array.isArray(data.raw_rows) && Array.isArray(data.raw_rows[state.rowIndex])) data.raw_rows[state.rowIndex][state.colIndex] = nextValue;
-      rows[state.rowIndex][state.colIndex] = ripleySheetDisplayValue(nextValue);
+      rows[state.rowIndex][state.colIndex] = nextValue;
       paintCell(state.cell, state.rowIndex, state.colIndex);
       state.cell.classList.add('sc-sheet-cell-saved');
       window.setTimeout(function() { state.cell.classList.remove('sc-sheet-cell-saved'); }, 900);
@@ -1377,6 +1691,8 @@ function ripleyRefreshDataTables(root, mode, clientId) {
       }
       var data = await readPlayerJsonBounded(r);
       if (!Array.isArray(data.columns) || !data.columns.length || !Array.isArray(data.rows)) throw new Error('Invalid table response');
+      var datetimeConfig = ripleySheetDateTimeConfig(node);
+      if (datetimeConfig && datetimeConfig.tz === 'server') await ripleyEnsureServerTimeZone();
       ripleyRenderDataTable(node, data.columns, data.rows, data, mode, clientId);
     } catch (_) {
       node.textContent = 'Table data unavailable';
@@ -1462,7 +1778,13 @@ function buildWidgetHTML(w) {
     var emptyText = p.empty_text || 'Enter a value to look up';
     html += '<div data-field-lookup="1" data-field-lookup-widget="' + ripleyTplEsc(w.id || '') + '" data-field-lookup-layout="' + ripleyTplEsc(w._layout_id || '') + '" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.35em;padding:.4em .6em;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div data-field-lookup-label style="font-weight:700;font-size:clamp(12px,1.4vw,20px);color:#94a3b8;">' + ripleyTplEsc(p.label || 'Field lookup') + '</div><div data-field-lookup-value style="font-weight:800;font-size:clamp(22px,3.4vw,52px);line-height:1.15;">' + ripleyTplEsc(emptyText) + '</div></div>';
   } else if (w.widget_type === 'data-table-display') {
-    html += '<div class="' + ripleySheetClassName('sc-sheet-status') + '" data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '"' + (p.editable === true ? ' data-table-display-editable="1"' : '') + ' style="' + ripleyTplEsc(ripleySheetStyleAttr(p)) + '">Table data requires a server connection</div>';
+    var sheetDatetime = ripleyTplEsc(JSON.stringify({
+      formats: p.display_datetime_formats && typeof p.display_datetime_formats === 'object' ? p.display_datetime_formats : {},
+      custom: p.display_datetime_custom && typeof p.display_datetime_custom === 'object' ? p.display_datetime_custom : {},
+      tz: p.display_datetime_tz || 'local',
+      columns: Array.isArray(p.display_columns) ? p.display_columns : [],
+    }));
+    html += '<div class="' + ripleySheetClassName('sc-sheet-status') + '" data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '"' + (p.editable === true ? ' data-table-display-editable="1"' : '') + ' data-sheet-datetime="' + sheetDatetime + '" style="' + ripleyTplEsc(ripleySheetStyleAttr(p)) + '">Table data requires a server connection</div>';
   } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
     // Phase 5: a camera of the screentra.camera add-on.
     html += ripleyAddonSlots.slotHTML('screentra.camera', 'view', Object.assign(ripleyAddonSlots.props(p, 'camera'), { camera: p.addon_camera }));

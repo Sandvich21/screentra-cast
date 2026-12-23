@@ -42,7 +42,7 @@
     'checkin-lookup': ['scan_widget_id', 'open_table_id', 'device_key', 'name_key', 'directory_table_id', 'device_name_key', 'show_keys', 'rotation'],
     'field-lookup': ['label', 'lookup_table_id', 'source_widget_id', 'match_key', 'display_key', 'empty_text', 'not_found_text', 'rotation'],
     'scanner-input': ['label', 'placeholder', 'terminator', 'value', 'rotation'],
-    'data-table-display': ['display_table_id', 'display_columns', 'display_editable_columns', 'display_filter_key', 'display_filter_op', 'display_filter_value', 'background', 'header_background', 'header_color', 'zebra_color', 'border_color', 'color', 'opacity', 'font_size', 'font_family', 'rotation'],
+    'data-table-display': ['display_table_id', 'display_columns', 'display_editable_columns', 'display_filter_key', 'display_filter_op', 'display_filter_value', 'display_datetime_formats', 'display_datetime_custom', 'display_datetime_tz', 'background', 'header_background', 'header_color', 'zebra_color', 'border_color', 'color', 'opacity', 'font_size', 'font_family', 'rotation'],
     keyboard: ['label', 'mode', 'font_family', 'allowNegative', 'allowDecimal', 'visibility', 'rotation'],
   };
 
@@ -106,7 +106,7 @@
     'directory-person': { source_kind: 'dir-source-kind', lookup_table_id: 'dir-lookup-table', search_keys: 'data-dir-search', label_key: 'dir-label-key', display_keys: 'data-dir-display', fill_map: 'data-dir-fill', attribute_fields: 'data-attr="email"' },
     'checkin-lookup': { scan_widget_id: 'checkin-scan', open_table_id: 'checkin-open', device_key: 'checkin-device', name_key: 'checkin-name', directory_table_id: 'checkin-directory', device_name_key: 'checkin-device-name', show_keys: 'data-checkin-show' },
     'field-lookup': { lookup_table_id: 'field-lookup-table', source_widget_id: 'field-lookup-source', match_key: 'field-lookup-match', display_key: 'field-lookup-display', empty_text: 'field-lookup-empty', not_found_text: 'field-lookup-missing', label: 'field-lookup-label' },
-    'data-table-display': { display_table_id: 'display-table', display_columns: 'data-display-column', display_editable_columns: 'data-display-editable', display_filter_key: 'display-filter-key', display_filter_op: 'display-filter-op', display_filter_value: 'display-filter-value' },
+    'data-table-display': { display_table_id: 'display-table', display_columns: 'data-display-column', display_editable_columns: 'data-display-editable', display_filter_key: 'display-filter-key', display_filter_op: 'display-filter-op', display_filter_value: 'display-filter-value', display_datetime_formats: 'data-datetime-format', display_datetime_custom: 'data-datetime-custom', display_datetime_tz: 'display-datetime-tz' },
     keyboard: { visibility: 'data-keyboard-section' },
     clock: { show_seconds: 'data-prop="format"' },
   };
@@ -125,6 +125,7 @@
     scan_widget_id: 'data', device_key: 'data', name_key: 'data', directory_table_id: 'data', device_name_key: 'data', show_keys: 'data',
     lookup_table_id: 'data', source_widget_id: 'data', match_key: 'data', display_key: 'data', empty_text: 'data', not_found_text: 'data',
     display_table_id: 'data', display_columns: 'data', display_editable_columns: 'data', display_filter_key: 'data', display_filter_op: 'data', display_filter_value: 'data',
+    display_datetime_formats: 'data', display_datetime_custom: 'data', display_datetime_tz: 'data',
     header_background: 'appearance', header_color: 'appearance', zebra_color: 'appearance', border_color: 'appearance',
     data_field_id: 'data', dest_fields: 'data',
 

@@ -60,12 +60,15 @@ assert.match(editorSrc, /current\.push\(input\.value\)/);
 assert.match(dataSrc, /cols \+ \(cols === 1 \? ' col' : ' cols'\)/);
 
 assert.match(playerHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
-assert.match(playerHtml, /player\.js\?v=20261222-layout-switch/);
+assert.match(playerHtml, /data-table-datetime\.js\?v=20261223-datetime-format/);
+assert.match(playerHtml, /player\.js\?v=20261223-datetime-format/);
 assert.match(previewHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
-assert.match(previewHtml, /player\.js\?v=20261222-layout-switch/);
+assert.match(previewHtml, /data-table-datetime\.js\?v=20261223-datetime-format/);
+assert.match(previewHtml, /player\.js\?v=20261223-datetime-format/);
 assert.match(indexHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
-assert.match(indexHtml, /editor\.js\?v=20261222-data-table-style/);
-assert.match(indexHtml, /inspector-schema\.js\?v=20261222-data-table-style/);
+assert.match(indexHtml, /data-table-datetime\.js\?v=20261223-datetime-format/);
+assert.match(indexHtml, /editor\.js\?v=20261223-datetime-format/);
+assert.match(indexHtml, /inspector-schema\.js\?v=20261223-datetime-format/);
 assert.match(indexHtml, /editor-data\.js\?v=20261222-field-lookup/);
 
 function makeEl(tag) {

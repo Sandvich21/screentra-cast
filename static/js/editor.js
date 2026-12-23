@@ -2683,11 +2683,22 @@ const Editor = {
     if (w.type === 'data-table-display') {
       const detail = this._tableDisplayContext?.details[p.display_table_id];
       const keys = Array.isArray(p.display_columns) ? p.display_columns : [];
-      const columns = keys.map((key) => detail?.fields?.find((f) => f.key === key)?.label || key);
+      const fieldFor = (key) => detail?.fields?.find((f) => f.key === key);
+      const columns = keys.map((key) => fieldFor(key)?.label || key);
       const headers = columns.length ? columns : ['Column A', 'Column B', 'Column C'];
-      const sample = headers.map((_, i) => i === 0 ? 'Sample' : (i === 1 ? 'A12' : 'Ready'));
+      const dt = typeof DataTableDateTime !== 'undefined' ? DataTableDateTime : (typeof window !== 'undefined' ? window.DataTableDateTime : null);
+      const config = dt ? dt.configFromProps(p, { serverTimeZone: this._serverTimeZone || '' }) : null;
+      const sampleCell = (key, index, fallback) => {
+        const type = fieldFor(key)?.type;
+        if (dt && (type === 'datetime' || type === 'date')) {
+          return dt.formatCell(type === 'date' ? dt.SAMPLE_DATE : dt.SAMPLE_DATETIME, config, key);
+        }
+        return fallback;
+      };
+      const sample = headers.map((_, i) => sampleCell(keys[i], i, i === 0 ? 'Sample' : (i === 1 ? 'A12' : 'Ready')));
+      const sample2 = headers.map((_, i) => sampleCell(keys[i], i, i === 0 ? 'Example' : (i === 1 ? 'B07' : 'Hold')));
       const row = (values) => `<tr>${values.map((value) => `<td>${this.esc(value)}</td>`).join('')}</tr>`;
-      return `<div class="sc-sheet sc-sheet-preview" style="${this.esc(this._sheetStyleAttr(p))}"><table class="sc-sheet-table"><thead><tr>${headers.map((label) => `<th scope="col">${this.esc(label)}</th>`).join('')}</tr></thead><tbody>${row(sample)}${row(headers.map((_, i) => i === 0 ? 'Example' : (i === 1 ? 'B07' : 'Hold')))}</tbody></table></div>`;
+      return `<div class="sc-sheet sc-sheet-preview" style="${this.esc(this._sheetStyleAttr(p))}"><table class="sc-sheet-table"><thead><tr>${headers.map((label) => `<th scope="col">${this.esc(label)}</th>`).join('')}</tr></thead><tbody>${row(sample)}${row(sample2)}</tbody></table></div>`;
     }
     if (w.type === 'keyboard') return this._keyboardPreviewHtml(w);
     return `<div style="font-size:12px;color:#888;">${this.esc(w.type)}</div>`;
@@ -3241,10 +3252,37 @@ const Editor = {
     const fieldLabel = (key) => fields.find((f) => f.key === key)?.label || key;
     const hasFilter = !!p.display_filter_key;
     const orderHtml = selectedKeys.length ? `<div class="prop-group"><label>Displayed column order</label>${selectedKeys.map((key, index) => `<div style="display:flex;gap:.35rem;align-items:center;margin:.2rem 0"><span style="flex:1">${this.esc(fieldLabel(key))}</span><button type="button" class="btn btn-secondary btn-sm" data-display-column-up="${this.esc(key)}" ${index === 0 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} up">▲</button><button type="button" class="btn btn-secondary btn-sm" data-display-column-down="${this.esc(key)}" ${index === selectedKeys.length - 1 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} down">▼</button>${p.editable ? `<label style="display:flex;gap:.3rem;align-items:center;white-space:nowrap"><input type="checkbox" data-display-editable value="${this.esc(key)}" ${editableAll || editableListed.includes(key) ? 'checked' : ''}> Editable on kiosk</label>` : ''}</div>`).join('')}</div>` : '';
+    const dateFields = selectedKeys.map((key) => fields.find((f) => f.key === key)).filter((f) => f && (f.type === 'datetime' || f.type === 'date'));
+    const formats = p.display_datetime_formats && typeof p.display_datetime_formats === 'object' ? p.display_datetime_formats : {};
+    const customs = p.display_datetime_custom && typeof p.display_datetime_custom === 'object' ? p.display_datetime_custom : {};
+    const tz = p.display_datetime_tz || 'local';
+    const dtApi = typeof DataTableDateTime !== 'undefined' ? DataTableDateTime : (typeof window !== 'undefined' ? window.DataTableDateTime : null);
+    const presetOptions = (selected) => (dtApi ? dtApi.PRESETS : [['raw', 'As stored (ISO)']]).map(([value, label]) => opt(value, label, selected)).join('');
+    const datetimeHtml = dateFields.length ? `<div class="prop-group" data-inspector-key="display_datetime_tz"><label>Date &amp; time format</label>
+      <small class="tpl-field-help" style="display:block;color:#888;">Display only. Stored values stay ISO-8601. Default is As stored (ISO) so existing layouts keep the raw timestamp.</small>
+      <label for="display-datetime-tz" style="display:block;margin-top:.45rem;">Time zone</label>
+      <select id="display-datetime-tz" class="select" style="width:100%">${opt('local', 'Display local time', tz)}${opt('server', 'Server time zone', tz)}${opt('utc', 'UTC', tz)}</select>
+      ${dateFields.map((field) => {
+        const format = formats[field.key] || 'raw';
+        const pattern = customs[field.key] || 'MM/DD/YYYY h:mm A';
+        const preview = dtApi ? dtApi.previewSample(format, pattern, tz, this._serverTimeZone || '', field.type) : '';
+        return `<div style="margin:.65rem 0 0;padding:.45rem 0 0;border-top:1px solid var(--border,#30363d);">
+          <label for="display-datetime-format-${this.esc(field.key)}">${this.esc(field.label)}</label>
+          <select id="display-datetime-format-${this.esc(field.key)}" class="select" style="width:100%" data-datetime-format="${this.esc(field.key)}">${presetOptions(format)}</select>
+          <div data-datetime-custom-wrap="${this.esc(field.key)}" ${format === 'custom' ? '' : 'hidden'}>
+            <label for="display-datetime-custom-${this.esc(field.key)}" style="display:block;margin-top:.35rem;">Custom pattern</label>
+            <input id="display-datetime-custom-${this.esc(field.key)}" class="text-input" style="width:100%" maxlength="80" data-datetime-custom="${this.esc(field.key)}" value="${this.esc(pattern)}" placeholder="MM/DD/YYYY h:mm A">
+            <small class="tpl-field-help" style="display:block;color:#888;">Tokens: YYYY YY MMM MM M DD D HH H hh h mm ss A a. Other characters stay as typed.</small>
+          </div>
+          <small class="tpl-field-help" data-datetime-preview="${this.esc(field.key)}" style="display:block;color:#888;margin-top:.25rem;">Example: ${this.esc(preview)}</small>
+        </div>`;
+      }).join('')}
+    </div>` : '';
     return `${table}${p.editable ? '<p class="tpl-field-help">On an interactive layout, tap a cell to edit it. Locked columns stay read-only. Leave every Editable on kiosk box ticked to keep all displayed columns editable.</p>' : '<p class="tpl-field-help">This widget is a read-only spreadsheet. Viewers cannot edit cells.</p>'}
       <div class="prop-group"><label>Columns to show</label>${fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0"><input type="checkbox" data-display-column value="${this.esc(f.key)}" ${selected.has(f.key) ? 'checked' : (selected.size >= 12 ? 'disabled' : '')}>${this.esc(f.label)}</label>`).join('') || '<p>No eligible columns.</p>'}
       <small class="tpl-field-help">Choose 1–12 columns. Newly ticked columns are added at the end. Hidden and personal columns are not available.</small></div>
       ${orderHtml}
+      ${datetimeHtml}
       <div class="prop-group"><label for="display-filter-key">Filter column (optional)</label><select id="display-filter-key" class="select" style="width:100%">${opt('', 'No filter', p.display_filter_key)}${fields.map((f) => opt(f.key, f.label, p.display_filter_key)).join('')}</select></div>
       <div class="prop-group"><label for="display-filter-op">Match</label><select id="display-filter-op" class="select" style="width:100%">${opt('none', 'No filter', hasFilter ? '' : 'none')}${opt('equals', 'Equals', hasFilter ? (p.display_filter_op || 'equals') : '')}${opt('contains', 'Contains', hasFilter ? p.display_filter_op : '')}</select></div>
       <div class="prop-group"><label for="display-filter-value">Filter value${hasFilter ? '' : ' (optional)'}</label><input id="display-filter-value" class="text-input" style="width:100%" maxlength="200" value="${this.esc(p.display_filter_value || '')}" ${hasFilter ? '' : 'disabled'}><small class="tpl-field-help">Choose a filter column and value to limit rows. Otherwise the latest 25 rows are shown. Matching ignores case.</small></div>`;
@@ -3286,7 +3324,35 @@ const Editor = {
         };
       });
     };
-    bind('#display-table', (p, value) => Object.assign(p, { display_table_id: value, display_columns: [], display_editable_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '' }), true);
+    bind('#display-table', (p, value) => Object.assign(p, { display_table_id: value, display_columns: [], display_editable_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '', display_datetime_formats: {}, display_datetime_custom: {}, display_datetime_tz: 'local' }), true);
+    if (!this._serverTimeZone && !this._serverTimeZonePending) {
+      this._serverTimeZonePending = fetch('/api/system/time').then((r) => r.ok ? r.json() : null).then((info) => {
+        this._serverTimeZone = info && info.timezone ? String(info.timezone) : '';
+        this._serverTimeZonePending = null;
+        if (this.selectedWidget?.type === 'data-table-display' && (this.selectedWidget.props?.display_datetime_tz === 'server')) refresh();
+      }).catch(() => { this._serverTimeZonePending = null; });
+    }
+    const pruneDatetime = (p) => {
+      const shown = new Set(Array.isArray(p.display_columns) ? p.display_columns : []);
+      ['display_datetime_formats', 'display_datetime_custom'].forEach((key) => {
+        if (!p[key] || typeof p[key] !== 'object') return;
+        Object.keys(p[key]).forEach((col) => { if (!shown.has(col)) delete p[key][col]; });
+        if (!Object.keys(p[key]).length) delete p[key];
+      });
+    };
+    const paintDatetimePreview = (key) => {
+      const widget = live();
+      const api = typeof DataTableDateTime !== 'undefined' ? DataTableDateTime : window.DataTableDateTime;
+      if (!widget || !api) return;
+      const field = ((this._tableDisplayContext?.details[widget.props?.display_table_id] || {}).fields || []).find((f) => f.key === key);
+      const formatEl = root.querySelector('[data-datetime-format="' + key + '"]');
+      const customEl = root.querySelector('[data-datetime-custom="' + key + '"]');
+      const previewEl = root.querySelector('[data-datetime-preview="' + key + '"]');
+      const wrap = root.querySelector('[data-datetime-custom-wrap="' + key + '"]');
+      const format = formatEl ? formatEl.value : 'raw';
+      if (wrap) wrap.hidden = format !== 'custom';
+      if (previewEl) previewEl.textContent = 'Example: ' + api.previewSample(format, customEl ? customEl.value : '', widget.props?.display_datetime_tz || 'local', this._serverTimeZone || '', field && field.type);
+    };
     bind('#display-filter-key', (p, value) => { p.display_filter_key = value; if (!value) p.display_filter_value = ''; }, true);
     bind('#display-filter-op', (p, value) => {
       if (value === 'none') {
@@ -3317,6 +3383,7 @@ const Editor = {
         } else {
           p.display_columns = current.filter((key) => key !== input.value);
           if (Array.isArray(p.display_editable_columns)) p.display_editable_columns = p.display_editable_columns.filter((key) => key !== input.value);
+          pruneDatetime(p);
           this.selectedWidget = widget;
           this.saveCurrent(); refresh();
           return;
@@ -3352,6 +3419,45 @@ const Editor = {
         syncEditable(p, input.closest('#ix-dest-body') || input.closest('#interactive-props-content') || root);
         this.selectedWidget = widget;
         this.saveCurrent(); this.renderCanvas();
+      };
+    });
+    bind('#display-datetime-tz', (p, value) => {
+      if (value === 'utc' || value === 'server') p.display_datetime_tz = value;
+      else delete p.display_datetime_tz;
+    }, true);
+    root.querySelectorAll('[data-datetime-format]').forEach((select) => {
+      select.onchange = () => {
+        const widget = live();
+        if (!widget) return;
+        const p = widget.props || (widget.props = {});
+        const key = select.getAttribute('data-datetime-format');
+        const formats = Object.assign({}, p.display_datetime_formats || {});
+        if (!select.value || select.value === 'raw') delete formats[key];
+        else formats[key] = select.value;
+        if (Object.keys(formats).length) p.display_datetime_formats = formats; else delete p.display_datetime_formats;
+        if (select.value === 'custom') {
+          const custom = Object.assign({}, p.display_datetime_custom || {});
+          if (!custom[key]) custom[key] = 'MM/DD/YYYY h:mm A';
+          p.display_datetime_custom = custom;
+        }
+        this.selectedWidget = widget;
+        this.saveCurrent(); refresh();
+      };
+    });
+    root.querySelectorAll('[data-datetime-custom]').forEach((input) => {
+      const key = input.getAttribute('data-datetime-custom');
+      input.oninput = () => paintDatetimePreview(key);
+      input.onchange = () => {
+        const widget = live();
+        if (!widget) return;
+        const p = widget.props || (widget.props = {});
+        const custom = Object.assign({}, p.display_datetime_custom || {});
+        const pattern = String(input.value || '').trim().slice(0, 80);
+        if (pattern) custom[key] = pattern; else delete custom[key];
+        if (Object.keys(custom).length) p.display_datetime_custom = custom; else delete p.display_datetime_custom;
+        this.selectedWidget = widget;
+        this.saveCurrent(); this.renderCanvas();
+        paintDatetimePreview(key);
       };
     });
   },

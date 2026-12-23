@@ -124,12 +124,82 @@ fn sheet_font_size(value: &Value) -> Option<i64> {
     }
 }
 
+const DATETIME_FORMATS: &[&str] = &[
+    "raw", "short_datetime", "short_datetime_sec", "medium_datetime", "month_day_time",
+    "datetime_24", "date_only", "date_iso", "time_12", "time_12_sec", "time_24", "custom",
+];
+
+fn sheet_datetime_tz(value: &Value) -> Option<&'static str> {
+    match value.as_str().map(str::trim) {
+        Some("utc") => Some("utc"),
+        Some("server") => Some("server"),
+        Some("local") => Some("local"),
+        _ => None,
+    }
+}
+
+fn sheet_display_columns(value: &Value) -> Option<Vec<String>> {
+    let items = value.as_array()?;
+    let keys: Vec<String> = items.iter().filter_map(Value::as_str).filter(|key| valid_key(key)).take(MAX_COLUMNS).map(str::to_owned).collect();
+    if keys.is_empty() { None } else { Some(keys) }
+}
+
+fn sheet_datetime_formats(value: &Value) -> Option<Value> {
+    let map = value.as_object()?;
+    let mut out = serde_json::Map::new();
+    for (key, item) in map {
+        if !valid_key(key) {
+            continue;
+        }
+        let Some(format) = item.as_str().map(str::trim) else { continue };
+        if DATETIME_FORMATS.contains(&format) {
+            out.insert(key.clone(), json!(format));
+        }
+    }
+    if out.is_empty() { None } else { Some(Value::Object(out)) }
+}
+
+fn sheet_datetime_pattern(value: &Value) -> Option<String> {
+    let raw = value.as_str()?.trim();
+    if raw.is_empty() || raw.chars().count() > 80 || raw.chars().any(char::is_control) {
+        None
+    } else {
+        Some(raw.to_owned())
+    }
+}
+
+fn sheet_datetime_custom(value: &Value) -> Option<Value> {
+    let map = value.as_object()?;
+    let mut out = serde_json::Map::new();
+    for (key, item) in map {
+        if !valid_key(key) {
+            continue;
+        }
+        if let Some(pattern) = sheet_datetime_pattern(item) {
+            out.insert(key.clone(), json!(pattern));
+        }
+    }
+    if out.is_empty() { None } else { Some(Value::Object(out)) }
+}
+
 fn player_sheet_props(props: &Value, editable: bool) -> Value {
     let mut out = serde_json::Map::new();
     out.insert("rotation".into(), props.get("rotation").cloned().unwrap_or(Value::Null));
     out.insert("editable".into(), json!(editable));
     if let Some(theme) = display_theme(props) {
         out.insert("display_theme".into(), json!(theme));
+    }
+    if let Some(columns) = props.get("display_columns").and_then(sheet_display_columns) {
+        out.insert("display_columns".into(), json!(columns));
+    }
+    if let Some(formats) = props.get("display_datetime_formats").and_then(sheet_datetime_formats) {
+        out.insert("display_datetime_formats".into(), formats);
+    }
+    if let Some(custom) = props.get("display_datetime_custom").and_then(sheet_datetime_custom) {
+        out.insert("display_datetime_custom".into(), custom);
+    }
+    if let Some(tz) = props.get("display_datetime_tz").and_then(sheet_datetime_tz) {
+        out.insert("display_datetime_tz".into(), json!(tz));
     }
     for key in ["background", "header_background", "header_color", "zebra_color", "border_color", "color"] {
         if let Some(color) = props.get(key).and_then(sheet_hex_color) {
@@ -188,9 +258,13 @@ async fn read(repo: &ClientRepository, layout: &Layout, widget_id: &str) -> Resu
     let (cfg, columns) = resolve(repo, &widget.props).await?;
     let editable = widget_is_editable(layout, widget_id);
     let editable_columns = if editable { resolve_editable_columns(&widget.props, &cfg.display_columns) } else { Vec::new() };
+    let all_fields = load_fields(repo, &cfg.display_table_id).await?;
+    let column_keys = cfg.display_columns.clone();
+    let column_types: Vec<String> = cfg.display_columns.iter().map(|key| {
+        all_fields.iter().find(|field| field.key == *key).map(|field| field.field_type.clone()).unwrap_or_default()
+    }).collect();
     let fields = if editable {
-        let all = load_fields(repo, &cfg.display_table_id).await?;
-        cfg.display_columns.iter().filter_map(|key| all.iter().find(|field| field.key == *key && safe_column(field)))
+        cfg.display_columns.iter().filter_map(|key| all_fields.iter().find(|field| field.key == *key && safe_column(field)))
             .map(|field| json!({"key":field.key,"label":field.label,"type":field.field_type,"required":field.required,"config":field.config}))
             .collect::<Vec<_>>()
     } else { Vec::new() };
@@ -208,9 +282,9 @@ async fn read(repo: &ClientRepository, layout: &Layout, widget_id: &str) -> Resu
     }).collect();
     let rows: Vec<Vec<String>> = raw_rows.iter().map(|row| row.iter().map(display_cell).collect()).collect();
     if editable {
-        Ok(Json(json!({"columns": columns, "rows": rows, "raw_rows": raw_rows, "record_ids": record_ids, "row_versions": row_versions, "edit_fields": fields, "editable_columns": editable_columns})))
+        Ok(Json(json!({"columns": columns, "column_keys": column_keys, "column_types": column_types, "rows": rows, "raw_rows": raw_rows, "record_ids": record_ids, "row_versions": row_versions, "edit_fields": fields, "editable_columns": editable_columns})))
     } else {
-        Ok(Json(json!({"columns": columns, "rows": rows})))
+        Ok(Json(json!({"columns": columns, "column_keys": column_keys, "column_types": column_types, "rows": rows})))
     }
 }
 
@@ -387,6 +461,33 @@ mod edit_gate_tests {
         assert!(widgets[0].props.get("font_family").is_none());
         assert!(widgets[0].props.get("opacity").is_none());
         assert!(widgets[0].props.get("font_size").is_none());
+    }
+
+    #[test]
+    fn player_payload_passes_datetime_display_props() {
+        let styled = json!({"interactive":true,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{
+            "display_table_id":"private-table",
+            "display_columns":["signout_time","asset"],
+            "display_datetime_formats":{"signout_time":"time_12","asset":"nope","Bad Key":"date_only"},
+            "display_datetime_custom":{"signout_time":"h:mm A","bad key":"YYYY"},
+            "display_datetime_tz":"utc"
+        }}]});
+        let widgets: Vec<Widget> = player_widgets(&styled).collect();
+        assert_eq!(widgets[0].props["display_columns"], json!(["signout_time", "asset"]));
+        assert_eq!(widgets[0].props["display_datetime_formats"]["signout_time"], "time_12");
+        assert!(widgets[0].props["display_datetime_formats"].get("asset").is_none());
+        assert_eq!(widgets[0].props["display_datetime_custom"]["signout_time"], "h:mm A");
+        assert_eq!(widgets[0].props["display_datetime_tz"], "utc");
+        assert!(widgets[0].props.get("display_table_id").is_none());
+        let rejected = json!({"interactive":false,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{
+            "display_datetime_tz":"mars",
+            "display_datetime_formats":{"signout_time":"javascript:alert(1)"},
+            "display_datetime_custom":{"signout_time":"YYYY\nHH"}
+        }}]});
+        let widgets: Vec<Widget> = player_widgets(&rejected).collect();
+        assert!(widgets[0].props.get("display_datetime_tz").is_none());
+        assert!(widgets[0].props.get("display_datetime_formats").is_none());
+        assert!(widgets[0].props.get("display_datetime_custom").is_none());
     }
 
     #[test]
