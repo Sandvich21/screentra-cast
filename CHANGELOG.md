@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Drop-down hide-unavailable wording.** Table-backed drop-downs now explain that Yes/No columns hide rows set to Yes (true), while other columns hide rows that have a value. No (false) and blank stay on the kiosk list.
+
 ### Fixed
 
 - **Data-table Appearance opacity.** Lowering opacity on Data-table and Data-table display widgets now fades the table background, header, alternating rows, gridlines, and borders while header, cell, and input text stay fully opaque.

@@ -3086,6 +3086,18 @@ const Editor = {
     return this._addonWidgetForType(type);
   },
 
+  _hideFilledHelp(cols, filledKey) {
+    const field = (cols || []).find((f) => f.key === filledKey);
+    const type = field && (field.type || field.field_type);
+    if (type === 'bool') {
+      return 'This Yes/No column hides a row when it is Yes (true). No (false) or blank stays on the list.';
+    }
+    if (filledKey && field) {
+      return 'This column hides a row when it has a value. Blank stays on the list. A checkout that writes Checked-OUT Name hides that device until check-in clears it.';
+    }
+    return 'Yes/No columns hide a row when it is Yes (true). No (false) or blank stays on the list. Other columns hide a row when it has a value. Blank stays on the list. Examples: Signed out, or Checked-OUT Name.';
+  },
+
   _dropdownTableOptionsHtml(p, widget) {
     this._ensureDirectoryContext();
     const ctx = this._dirCtx || { loading: true, tables: [], fields: {} };
@@ -3123,8 +3135,8 @@ const Editor = {
       ${compact && followingValue ? `<div class="prop-group"><small class="tpl-field-help" style="display:block;color:#888;">Value column: ${this.esc(layoutMatch)} (same)</small><div hidden><select data-prop="options_value_key" class="select" style="${style}">${colOpts(p.options_value_key || '', '<option value="">Choose a column</option>')}</select></div></div>` : `<div class="prop-group"><label>Value column</label><select data-prop="options_value_key" class="select" style="${style}">${colOpts(p.options_value_key || '', '<option value="">Choose a column</option>')}</select>${tableId && !detail ? '<small class="tpl-field-help" style="display:block;color:#888;">Loading columns…</small>' : ''}</div>`}
       ${mismatch ? `<div class="ix-warn">⚠ ${this.esc(mismatch.text)} <button type="button" class="btn btn-secondary btn-sm" data-dd-fix="${this.esc(mismatch.widgetId)}" data-dd-table="${this.esc(mismatch.tableId || '')}" data-dd-value="${this.esc(mismatch.valueKey || '')}">${this.esc(mismatch.fix)}</button></div>` : ''}
       ${labelDefault ? '' : `<div class="prop-group"><label>Label column</label><select data-prop="options_label_key" class="select" style="${style}">${colOpts(p.options_label_key || '', '<option value="">Same as the value</option>')}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional. The kiosk can show a name while saving the value column.</small></div>`}
-      <div class="prop-group"><label><input type="checkbox" data-prop="options_hide_filled" ${hide ? 'checked' : ''}> Hide rows that already have a value</label><small class="tpl-field-help" style="display:block;color:#888;">Unchecked shows every row. The list refreshes after each submit.</small></div>
-      <div class="prop-group" ${hide ? '' : 'hidden'}><label>Hide choices whose field is filled</label><select data-prop="options_filled_key" class="select" style="${style}">${colOpts(p.options_filled_key || '', '<option value="">Choose a column</option>')}</select><small class="tpl-field-help" style="display:block;color:#888;">Rows where this field is filled are left off the kiosk list. A checkout that writes Checked-OUT Name hides that device until check-in clears it.</small></div>
+      <div class="prop-group"><label><input type="checkbox" data-prop="options_hide_filled" ${hide ? 'checked' : ''}> Hide rows that are filled or checked (Yes)</label><small class="tpl-field-help" style="display:block;color:#888;">Unchecked shows every row. The list refreshes after each submit.</small></div>
+      <div class="prop-group" ${hide ? '' : 'hidden'}><label>Column that hides a row</label><select data-prop="options_filled_key" class="select" style="${style}">${colOpts(p.options_filled_key || '', '<option value="">Choose a column</option>')}</select><small class="tpl-field-help" style="display:block;color:#888;">${this.esc(this._hideFilledHelp(cols, p.options_filled_key || ''))}</small></div>
       <details class="ix-list-more" data-list-more="${this.esc(widgetId || '')}" ${listOpen ? 'open' : ''}><summary>More list options · ${this.esc(listSummary)}</summary>
         ${labelDefault ? `<div class="prop-group"><label>Label column</label><select data-prop="options_label_key" class="select" style="${style}">${colOpts(p.options_label_key || '', '<option value="">Same as the value</option>')}</select><small class="tpl-field-help" style="display:block;color:#888;">Optional. The kiosk can show a name while saving the value column.</small></div>` : ''}
         <div class="prop-group"><label>Sort</label><select data-prop="options_sort" class="select" style="${style}"><option value="natural" ${sort === 'natural' ? 'selected' : ''}>Natural (Laptop 2 before Laptop 10)</option><option value="value" ${sort === 'value' ? 'selected' : ''}>Value</option><option value="label" ${sort === 'label' ? 'selected' : ''}>Label</option></select></div>
@@ -3622,7 +3634,7 @@ const Editor = {
   _wireWidgetDataSettings(w, root) {
     if (!root) return;
     const live = () => (this.currentLayout?.widgets || []).find(x => x.id === w.id) || w;
-    const rerenderKeys = { options_from: 1, options_table_id: 1, options_hide_filled: 1, include_email: 1, source_kind: 1, lookup_table_id: 1, open_table_id: 1 };
+    const rerenderKeys = { options_from: 1, options_table_id: 1, options_hide_filled: 1, options_filled_key: 1, include_email: 1, source_kind: 1, lookup_table_id: 1, open_table_id: 1 };
     root.querySelectorAll('[data-prop]').forEach(input => {
       const handler = () => {
         const widget = live();

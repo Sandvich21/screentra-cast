@@ -39,8 +39,14 @@ const editorSrc = fs.readFileSync(path.join(root, 'static/js/editor.js'), 'utf8'
 const dataSrc = fs.readFileSync(path.join(root, 'static/js/editor-data.js'), 'utf8');
 const playerSrc = fs.readFileSync(path.join(root, 'static/js/player.js'), 'utf8');
 const previewSrc = fs.readFileSync(path.join(root, 'static/js/preview.js'), 'utf8');
-assert.match(editorSrc, /Hide rows that already have a value/);
-assert.match(editorSrc, /Hide choices whose field is filled/);
+assert.match(editorSrc, /Hide rows that are filled or checked \(Yes\)/);
+assert.match(editorSrc, /Column that hides a row/);
+assert.match(editorSrc, /Yes\/No columns hide a row when it is Yes \(true\)/);
+assert.match(editorSrc, /No \(false\) or blank stays on the list/);
+assert.doesNotMatch(editorSrc, /Hide rows that already have a value/);
+assert.doesNotMatch(editorSrc, /Hide choices whose field is filled/);
+assert.match(dataSrc, /Hide choices that are filled or checked \(Yes\)/);
+assert.match(dataSrc, /Column that hides a choice/);
 assert.match(dataSrc, /Update the matching row/);
 assert.match(dataSrc, /already checked out/);
 assert.match(playerSrc, /ripleyRefreshDropdowns/);
@@ -68,8 +74,9 @@ try {
   Editor._populateFontFamilySelects = function () {};
   Editor.renderCanvas = function () {};
   Editor._dirCtx = { loading: false, tables: [{ id: 't1', name: 'LaptopNumber Directory', kind: 'directory' }], fields: { t1: { fields: [
-    { key: 'laptop_number', label: 'Laptop number' },
-    { key: 'checked_out_name', label: 'Checked-OUT Name' }
+    { key: 'laptop_number', label: 'Laptop number', type: 'text' },
+    { key: 'checked_out_name', label: 'Checked-OUT Name', type: 'text' },
+    { key: 'signed_out', label: 'Signed out', type: 'bool' }
   ] } }, google: false };
   // Since the Data tab consolidation (Dec 16) the drop-down option settings live on the Data tab.
   var draw = function () {
@@ -81,7 +88,7 @@ try {
   draw();
   var props = document.getElementById('props');
   var out = {};
-  out.hideLabel = props.textContent.indexOf('Hide rows that already have a value') >= 0;
+  out.hideLabel = props.textContent.indexOf('Hide rows that are filled or checked (Yes)') >= 0;
   out.fieldHidden = !props.querySelector('[data-prop="options_filled_key"]') || props.querySelector('[data-prop="options_filled_key"]').closest('.prop-group').hidden;
   var box = props.querySelector('[data-prop="options_hide_filled"]');
   box.checked = true;
@@ -92,7 +99,23 @@ try {
   var picker = props.querySelector('[data-prop="options_filled_key"]');
   out.fieldShown = !!picker && !picker.closest('.prop-group').hidden;
   out.hasName = !!picker && !!picker.querySelector('option[value="checked_out_name"]');
+  out.hasBool = !!picker && !!picker.querySelector('option[value="signed_out"]');
+  out.genericHelp = props.textContent.indexOf('Yes/No columns hide a row when it is Yes (true)') >= 0
+    && props.textContent.indexOf('Other columns hide a row when it has a value') >= 0;
   out.checked = widget.props.options_hide_filled === true;
+  picker.value = 'signed_out';
+  picker.dispatchEvent(new Event('change', { bubbles: true }));
+  draw();
+  props = document.getElementById('props');
+  out.boolHelp = props.textContent.indexOf('This Yes/No column hides a row when it is Yes (true)') >= 0
+    && props.textContent.indexOf('No (false) or blank stays on the list') >= 0;
+  picker = props.querySelector('[data-prop="options_filled_key"]');
+  picker.value = 'checked_out_name';
+  picker.dispatchEvent(new Event('change', { bubbles: true }));
+  draw();
+  props = document.getElementById('props');
+  out.textHelp = props.textContent.indexOf('This column hides a row when it has a value') >= 0
+    && props.textContent.indexOf('Blank stays on the list') >= 0;
   document.getElementById('result').textContent = JSON.stringify(out);
 } catch (error) {
   document.getElementById('result').textContent = JSON.stringify({ error: String(error && error.stack || error) });
@@ -136,7 +159,11 @@ function readChromeResult(url) {
     assert.strictEqual(out.fieldHidden, true, 'the field picker stays hidden until the checkbox is on');
     assert.strictEqual(out.fieldShown, true);
     assert.strictEqual(out.hasName, true);
+    assert.strictEqual(out.hasBool, true);
+    assert.strictEqual(out.genericHelp, true);
     assert.strictEqual(out.checked, true);
+    assert.strictEqual(out.boolHelp, true);
+    assert.strictEqual(out.textHelp, true);
     console.log('dropdown-options.integration.js: ok');
   } finally {
     server.close();

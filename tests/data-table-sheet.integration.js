@@ -68,7 +68,7 @@ assert.match(previewHtml, /player\.js\?v=20261223-data-table-opacity/);
 assert.match(indexHtml, /interactive-widgets\.css\?v=20261223-data-table-opacity/);
 assert.match(indexHtml, /editor\.js\?v=20261223-data-table-opacity/);
 assert.match(indexHtml, /inspector-schema\.js\?v=20261222-data-table-style/);
-assert.match(indexHtml, /editor-data\.js\?v=20261222-field-lookup/);
+assert.match(indexHtml, /editor-data\.js\?v=20261223-hide-filled-help/);
 
 function makeEl(tag) {
   const el = {
