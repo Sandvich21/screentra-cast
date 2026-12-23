@@ -1704,6 +1704,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         // E-sign bridge (screentra.esign-bridge package): a separate e-sign server (src/esign_bridge).
         .merge(crate::esign_bridge::api::router())
         .merge(crate::google_directory::router())
+        .merge(crate::printing::router())
         .layer(axum::middleware::from_fn_with_state(
             rate_limit_state,
             crate::api::rate_limit_files_layer,
@@ -2059,6 +2060,9 @@ async fn create_layout(
     if layout.duration < 1 {
         layout.duration = 15;
     }
+    if layout.kind.trim().is_empty() {
+        layout.kind = if layout.interactive { "interactive".into() } else { "signage".into() };
+    }
     if layout.created_at.is_empty() {
         layout.created_at = now.clone();
     }
@@ -2107,6 +2111,13 @@ async fn update_layout(
     }
     if layout.duration < 1 {
         layout.duration = 15;
+    }
+    if layout.kind.trim().is_empty() {
+        layout.kind = if existing.kind.trim().is_empty() {
+            if layout.interactive { "interactive".into() } else { "signage".into() }
+        } else {
+            existing.kind.clone()
+        };
     }
     layout.updated_at = Utc::now().to_rfc3339();
     crate::layout_normalize::normalize_layout(&mut layout);
@@ -9032,6 +9043,9 @@ async fn get_player_layout(
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
+    if layout.kind == "label" {
+        return Err((StatusCode::NOT_FOUND, "Layout not found".to_string()));
+    }
     redact_calendar_sources(&mut layout);
     // Players render the layout row; the data-capture pin (table, schema
     // version, fields) comes from the latest published revision so every
@@ -9854,7 +9868,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None, interactive_theme: None,
+            data_capture: None, interactive_theme: None, kind: "signage".into(),
         };
 
         assert_eq!(
@@ -9895,7 +9909,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None, interactive_theme: None,
+            data_capture: None, interactive_theme: None, kind: "signage".into(),
         };
         let mut redacted = existing.clone();
         redact_calendar_sources(&mut redacted);
@@ -9974,7 +9988,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None, interactive_theme: None,
+            data_capture: None, interactive_theme: None, kind: "signage".into(),
         };
         assert!(validate_layout_payload(&valid).is_ok());
         let mut oversized = valid;
@@ -10008,7 +10022,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None, interactive_theme: None,
+            data_capture: None, interactive_theme: None, kind: "signage".into(),
         };
         let err = validate_layout_payload(&layout).unwrap_err();
         assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);

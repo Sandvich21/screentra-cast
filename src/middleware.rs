@@ -230,6 +230,27 @@ fn is_open_path(path: &str, method: &str) -> bool {
     if method == "POST" && is_client_resource_path(path, &["command", "ack"]) {
         return true;
     }
+    if let Some(rest) = path.strip_prefix("/api/clients/") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        if parts.len() == 3 && parts[1] == "printers" && parts[2] == "report" && method == "POST" {
+            return true;
+        }
+        if parts.len() == 3 && parts[1] == "print-jobs" && parts[2] == "next" && method == "GET" {
+            return true;
+        }
+        if parts.len() == 4 && parts[1] == "print-jobs" && parts[3] == "status" && method == "POST" {
+            return true;
+        }
+        if parts.len() == 2 && parts[1] == "print-jobs" && method == "POST" {
+            return true;
+        }
+        if parts.len() == 2 && parts[1] == "print-requests" && method == "GET" {
+            return true;
+        }
+    }
+    if method == "GET" && path.starts_with("/api/print-jobs/") && path.ends_with("/kiosk-status") {
+        return true;
+    }
     if method == "POST" && is_client_resource_path(path, &["addons", "status"]) {
         return true;
     }
@@ -425,6 +446,18 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     }
     if path.starts_with("/api/google-directory") {
         return "server_admin";
+    }
+    if path.starts_with("/api/printers")
+        || path.starts_with("/api/label-sizes")
+        || path.starts_with("/api/print-settings")
+    {
+        return "server_admin";
+    }
+    if path.starts_with("/api/label-templates")
+        || path.starts_with("/api/print-jobs")
+        || (path.starts_with("/api/layouts/") && path.ends_with("/print-triggers"))
+    {
+        return if is_unsafe_method(method) { "manage_layouts" } else { "data_view" };
     }
     if path.starts_with("/api/esign-bridge/") {
         // The layout editor lists the forms; everything else is the e-sign admin's.

@@ -1,0 +1,456 @@
+use super::render::{self, RenderRequest, RenderSize, RenderWidget};
+use super::store::{self, now};
+use crate::api::ClientRepository;
+use crate::interactive_data::{q, x, DVal};
+use chrono::{Duration, Utc};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+
+pub fn hash_token(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(token.as_bytes());
+    hasher.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn new_kiosk_token() -> String {
+    format!("{}{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4())
+}
+
+pub async fn after_submit(
+    repo: &ClientRepository,
+    layout_id: &str,
+    record_id: &str,
+    table_id: &str,
+    client_id: &str,
+) -> Option<Value> {
+    if let Err(error) = store::ensure_ready(repo).await {
+        log::warn!("print catalog unavailable: {error}");
+        return None;
+    }
+    let triggers = match q(
+        repo,
+        "SELECT id, template_id, target, printer_id, copies FROM print_triggers WHERE layout_id = ?1 AND event = 'submit' AND enabled = true",
+        &[DVal::t(layout_id)],
+    ).await {
+        Ok(rows) => rows,
+        Err(error) => {
+            log::warn!("print trigger lookup failed: {error}");
+            return None;
+        }
+    };
+    let trigger = triggers.first()?;
+    let template_id = trigger[1].s();
+    let target = trigger[2].s();
+    let printer_id = trigger[3].text();
+    let copies = trigger[4].int().unwrap_or(1).clamp(1, 5);
+    match enqueue(
+        repo,
+        Enqueue {
+            template_id,
+            table_id: Some(table_id.to_string()),
+            record_id: Some(record_id.to_string()),
+            trigger: "submit".into(),
+            reprint_of: None,
+            copies,
+            requested_by: None,
+            submitting_client: Some(client_id.to_string()),
+            printer_id: if target == "same_client" { None } else { printer_id },
+            sample: false,
+        },
+    ).await {
+        Ok(job) => Some(job),
+        Err(error) => {
+            log::warn!("print enqueue after submit failed: {error}");
+            Some(json!({"status": "failed", "error": "print_unavailable", "message": "Your badge could not be printed. Please see the front desk."}))
+        }
+    }
+}
+
+pub struct Enqueue {
+    pub template_id: String,
+    pub table_id: Option<String>,
+    pub record_id: Option<String>,
+    pub trigger: String,
+    pub reprint_of: Option<String>,
+    pub copies: i64,
+    pub requested_by: Option<String>,
+    pub submitting_client: Option<String>,
+    pub printer_id: Option<String>,
+    pub sample: bool,
+}
+
+pub async fn enqueue(repo: &ClientRepository, req: Enqueue) -> Result<Value, String> {
+    store::ensure_ready(repo).await?;
+    let printer = resolve_printer(repo, req.printer_id.as_deref(), req.submitting_client.as_deref()).await?;
+    let Some(printer) = printer else {
+        return Err("no printer available".into());
+    };
+    if !store::truthy_json(&printer["enabled"]) {
+        return Err("printer is disabled".into());
+    }
+    let template = load_template(repo, &req.template_id).await?;
+    let settings = store::settings(repo).await?;
+    let ttl = settings["job_ttl_seconds"].as_i64().unwrap_or(120).clamp(30, 600);
+    let expires = (Utc::now() + Duration::seconds(ttl)).to_rfc3339();
+    let (png, hold) = render_for_printer(repo, &template, &printer, req.table_id.as_deref(), req.record_id.as_deref(), req.sample).await?;
+    let job_id = store::new_id();
+    let token = new_kiosk_token();
+    let token_exp = (Utc::now() + Duration::minutes(10)).to_rfc3339();
+    let sha = crate::printing::png1::sha256_hex(&png);
+    let path = if hold.is_some() { None } else { Some(store::write_png(&job_id, &png)?) };
+    let status = if hold.is_some() { "held" } else { "queued" };
+    let error_code = hold.clone();
+    let local = req.submitting_client.as_deref() == printer["client_id"].as_str();
+    x(
+        repo,
+        "INSERT INTO print_jobs (id, printer_id, client_id, template_id, table_id, record_id, trigger, reprint_of, copies, status, attempts, error_code, error_text, raster_path, raster_sha256, requested_by, kiosk_token_hash, kiosk_token_expires_at, local_route, created_at, expires_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,0,?11,?12,?13,?14,?15,?16,?17,(?18 = 'true'),?19,?20)",
+        &[
+            DVal::t(&job_id),
+            DVal::t(printer["id"].as_str().unwrap_or("")),
+            DVal::t(printer["client_id"].as_str().unwrap_or("")),
+            DVal::t(&req.template_id),
+            DVal::ot(req.table_id.as_deref()),
+            DVal::ot(req.record_id.as_deref()),
+            DVal::t(&req.trigger),
+            DVal::ot(req.reprint_of.as_deref()),
+            DVal::i(req.copies),
+            DVal::t(status),
+            DVal::ot(error_code.as_deref()),
+            DVal::ot(hold.as_ref().map(|_| "The loaded roll does not match this label. Ask staff to check the printer.")),
+            DVal::ot(path.as_deref()),
+            DVal::t(&sha),
+            DVal::ot(req.requested_by.as_deref()),
+            DVal::t(hash_token(&token)),
+            DVal::t(&token_exp),
+            DVal::t(if local { "true" } else { "false" }),
+            DVal::t(now()),
+            DVal::t(&expires),
+        ],
+    ).await?;
+    Ok(json!({
+        "job_id": job_id,
+        "status": status,
+        "token": token,
+        "printer_id": printer["id"],
+        "client_id": printer["client_id"],
+        "local": local,
+        "error_code": error_code,
+        "message": if status == "held" { "Your badge could not be printed. Please see the front desk." } else { "Printing your badge..." },
+    }))
+}
+
+async fn resolve_printer(repo: &ClientRepository, printer_id: Option<&str>, client_id: Option<&str>) -> Result<Option<Value>, String> {
+    if let Some(id) = printer_id.filter(|s| !s.is_empty()) {
+        return get_printer(repo, id).await;
+    }
+    if let Some(client) = client_id {
+        let rows = q(repo, "SELECT id FROM printers WHERE client_id = ?1 AND enabled = true ORDER BY last_seen DESC NULLS LAST LIMIT 1", &[DVal::t(client)]).await?;
+        if let Some(row) = rows.first() {
+            return get_printer(repo, &row[0].s()).await;
+        }
+    }
+    let rows = q(repo, "SELECT id FROM printers WHERE enabled = true ORDER BY last_seen DESC NULLS LAST LIMIT 1", &[]).await?;
+    if let Some(row) = rows.first() {
+        return get_printer(repo, &row[0].s()).await;
+    }
+    Ok(None)
+}
+
+pub async fn get_printer(repo: &ClientRepository, id: &str) -> Result<Option<Value>, String> {
+    let rows = q(
+        repo,
+        "SELECT p.id, p.client_id, c.name, p.connection, p.vendor_id, p.product_id, p.model, p.serial, p.status, p.detected_width_mm, p.detected_length_mm, p.detected_media_type, p.detected_size_id, p.override_size_id, p.auto_cut::int, p.cut_every, p.default_template_id, p.scale_to_fit::int, p.enabled::int, p.last_seen, p.last_error, p.last_print_result, p.editor_lite_hint::int, p.created_at, p.updated_at
+         FROM printers p LEFT JOIN clients c ON c.id = p.client_id WHERE p.id = ?1",
+        &[DVal::t(id)],
+    ).await?;
+    Ok(rows.first().map(|r| printer_json(r)))
+}
+
+pub fn printer_json(r: &[DVal]) -> Value {
+    json!({
+        "id": r[0].s(),
+        "client_id": r[1].s(),
+        "client_name": r[2].text(),
+        "connection": r[3].s(),
+        "vendor_id": r[4].text(),
+        "product_id": r[5].text(),
+        "model": r[6].text(),
+        "serial": r[7].s(),
+        "status": r[8].s(),
+        "detected_width_mm": r[9].int(),
+        "detected_length_mm": r[10].int(),
+        "detected_media_type": r[11].text(),
+        "detected_size_id": r[12].text(),
+        "override_size_id": r[13].text(),
+        "auto_cut": store::truthy(&r[14]),
+        "cut_every": r[15].int().unwrap_or(1),
+        "default_template_id": r[16].text(),
+        "scale_to_fit": store::truthy(&r[17]),
+        "enabled": store::truthy(&r[18]),
+        "last_seen": r[19].text(),
+        "last_error": r[20].text(),
+        "last_print_result": r[21].text(),
+        "editor_lite_hint": store::truthy(&r[22]),
+        "created_at": r[23].s(),
+        "updated_at": r[24].s(),
+        "effective_size_id": r[13].text().or_else(|| r[12].text()),
+    })
+}
+
+pub async fn load_template(repo: &ClientRepository, layout_id: &str) -> Result<Value, String> {
+    let rows = q(
+        repo,
+        "SELECT t.layout_id, t.table_id, t.size_id, t.rotation, t.length_mode, t.continuous_length_mm::text, t.monochrome_preview::int, t.options_json, l.name, l.items
+         FROM label_templates t JOIN layouts l ON l.id = t.layout_id WHERE t.layout_id = ?1",
+        &[DVal::t(layout_id)],
+    ).await?;
+    let r = rows.first().ok_or("label template not found")?;
+    let widgets = q(repo, "SELECT id, widget_type, x, y, w, h, z, props FROM widgets WHERE layout_id = ?1 ORDER BY z, id", &[DVal::t(layout_id)]).await?;
+    let bindings = q(repo, "SELECT widget_id, source, field_id, builtin_key, format, prefix FROM label_bindings WHERE layout_id = ?1", &[DVal::t(layout_id)]).await?;
+    Ok(json!({
+        "layout_id": r[0].s(),
+        "table_id": r[1].text(),
+        "size_id": r[2].text(),
+        "rotation": r[3].int().unwrap_or(0),
+        "length_mode": r[4].s(),
+        "continuous_length_mm": r[5].text().and_then(|s| s.parse::<f64>().ok()),
+        "monochrome_preview": store::truthy(&r[6]),
+        "options": serde_json::from_str::<Value>(&r[7].s()).unwrap_or(json!({})),
+        "name": r[8].s(),
+        "widgets": widgets.iter().map(|w| json!({
+            "id": w[0].s(), "widget_type": w[1].s(),
+            "x": w[2].s().parse::<f32>().unwrap_or(0.0),
+            "y": w[3].s().parse::<f32>().unwrap_or(0.0),
+            "w": w[4].s().parse::<f32>().unwrap_or(0.0),
+            "h": w[5].s().parse::<f32>().unwrap_or(0.0),
+            "z": w[6].int().unwrap_or(0),
+            "props": serde_json::from_str::<Value>(&w[7].s()).unwrap_or(json!({})),
+        })).collect::<Vec<_>>(),
+        "bindings": bindings.iter().map(|b| json!({
+            "widget_id": b[0].s(), "source": b[1].s(), "field_id": b[2].text(),
+            "builtin_key": b[3].text(), "format": b[4].text(), "prefix": b[5].text(),
+        })).collect::<Vec<_>>(),
+    }))
+}
+
+async fn render_for_printer(
+    repo: &ClientRepository,
+    template: &Value,
+    printer: &Value,
+    table_id: Option<&str>,
+    record_id: Option<&str>,
+    sample: bool,
+) -> Result<(Vec<u8>, Option<String>), String> {
+    let template_size_id = template["size_id"].as_str().unwrap_or("dk-1201");
+    let effective = printer["override_size_id"].as_str()
+        .or_else(|| printer["detected_size_id"].as_str())
+        .unwrap_or(template_size_id);
+    let scale = printer["scale_to_fit"].as_bool().unwrap_or(false);
+    let mismatch = effective != template_size_id;
+    if mismatch && !scale {
+        let size = store::get_size(repo, template_size_id).await?.ok_or("label size missing")?;
+        let png = render_template(repo, template, &size, table_id, record_id, sample).await?;
+        return Ok((png, Some("wrong_media".into())));
+    }
+    let render_size_id = if mismatch && scale { effective } else { template_size_id };
+    let size = store::get_size(repo, render_size_id).await?.ok_or("label size missing")?;
+    let mut png = render_template(repo, template, &size, table_id, record_id, sample).await?;
+    if mismatch && scale {
+        let dest = store::get_size(repo, effective).await?.ok_or("effective size missing")?;
+        png = render::scale_to_fit(&png, dest["printable_w"].as_i64().unwrap_or(306) as u32, dest["printable_l"].as_i64().unwrap_or(991).max(150) as u32)?;
+    }
+    Ok((png, None))
+}
+
+pub async fn render_template(
+    repo: &ClientRepository,
+    template: &Value,
+    size: &Value,
+    table_id: Option<&str>,
+    record_id: Option<&str>,
+    sample: bool,
+) -> Result<Vec<u8>, String> {
+    let mut values = HashMap::new();
+    if sample {
+        values.insert("sample".into(), "SAMPLE".into());
+        if let Some(tid) = table_id.or(template["table_id"].as_str()) {
+            let fields = q(repo, "SELECT field_key, label FROM data_fields WHERE table_id = ?1", &[DVal::t(tid)]).await?;
+            for f in fields {
+                values.insert(f[0].s(), format!("Sample {}", f[1].s()));
+            }
+        }
+    } else if let (Some(tid), Some(rid)) = (table_id.or(template["table_id"].as_str()), record_id) {
+        let rows = q(repo, "SELECT values_json FROM data_records WHERE id = ?1 AND table_id = ?2 AND deleted_at IS NULL", &[DVal::t(rid), DVal::t(tid)]).await?;
+        if let Some(row) = rows.first() {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&row[0].s()) {
+                for (k, v) in map {
+                    values.insert(k, value_text(&v));
+                }
+            }
+        }
+    }
+    let mut builtins = HashMap::new();
+    builtins.insert("submitted_at".into(), now());
+    builtins.insert("record_id".into(), record_id.unwrap_or("TEST").chars().take(8).collect());
+    builtins.insert("client_name".into(), "Kiosk".into());
+    if sample {
+        builtins.insert("client_name".into(), "Test print".into());
+        builtins.insert("record_id".into(), "TESTPRNT".into());
+    }
+    let field_keys = if let Some(tid) = table_id.or(template["table_id"].as_str()) {
+        q(repo, "SELECT id, field_key FROM data_fields WHERE table_id = ?1", &[DVal::t(tid)]).await.unwrap_or_default()
+    } else { Vec::new() };
+    let mut widgets = Vec::new();
+    if let Some(list) = template["widgets"].as_array() {
+        for w in list {
+            let mut props = w["props"].clone();
+            if let Some(binding) = template["bindings"].as_array().and_then(|bs| bs.iter().find(|b| b["widget_id"] == w["id"])) {
+                props["source"] = binding["source"].clone();
+                if let Some(fid) = binding["field_id"].as_str() {
+                    if let Some(row) = field_keys.iter().find(|r| r[0].s() == fid) {
+                        props["field_key"] = json!(row[1].s());
+                    }
+                }
+                if let Some(key) = binding["builtin_key"].as_str() { props["builtin_key"] = json!(key); }
+                if let Some(fmt) = binding["format"].as_str() { props["format"] = json!(fmt); }
+                if let Some(prefix) = binding["prefix"].as_str() { props["prefix"] = json!(prefix); }
+            }
+            widgets.push(RenderWidget {
+                id: w["id"].as_str().unwrap_or("").into(),
+                widget_type: w["widget_type"].as_str().unwrap_or("text").into(),
+                x: w["x"].as_f64().unwrap_or(0.0) as f32,
+                y: w["y"].as_f64().unwrap_or(0.0) as f32,
+                w: w["w"].as_f64().unwrap_or(0.0) as f32,
+                h: w["h"].as_f64().unwrap_or(0.0) as f32,
+                z: w["z"].as_i64().unwrap_or(0) as i32,
+                props,
+            });
+        }
+    }
+    let mut printable_l = size["printable_l"].as_i64().unwrap_or(0);
+    if size["kind"] == "continuous" {
+        let mm = template["continuous_length_mm"].as_f64().or_else(|| size["default_length_mm"].as_f64()).unwrap_or(90.0);
+        printable_l = crate::printing::catalog::mm_to_dots(mm) as i64;
+    }
+    let req = RenderRequest {
+        size: RenderSize {
+            printable_w: size["printable_w"].as_i64().unwrap_or(306) as i32,
+            printable_l: printable_l as i32,
+            kind: size["kind"].as_str().unwrap_or("die_cut").into(),
+            rotation: template["rotation"].as_i64().unwrap_or(0) as i32,
+        },
+        widgets: &widgets,
+        values: &values,
+        builtins: &builtins,
+        images: &HashMap::new(),
+    };
+    let (_w, _h, png) = render::render_label(&req)?;
+    Ok(png)
+}
+
+fn value_text(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Number(n) => n.to_string(),
+        Value::Bool(b) => if *b { "Yes".into() } else { "No".into() },
+        Value::Array(items) => items.iter().map(value_text).collect::<Vec<_>>().join(", "),
+        Value::Object(map) => map.get("name").map(value_text).unwrap_or_else(|| v.to_string()),
+        Value::Null => String::new(),
+    }
+}
+
+pub async fn claim_next(repo: &ClientRepository, client_id: &str) -> Result<Option<Value>, String> {
+    store::cleanup(repo).await.ok();
+    let now = now();
+    let rows = q(
+        repo,
+        "SELECT id FROM print_jobs WHERE client_id = ?1 AND status = 'queued' AND expires_at >= ?2 ORDER BY created_at LIMIT 1",
+        &[DVal::t(client_id), DVal::t(&now)],
+    ).await?;
+    let Some(row) = rows.first() else { return Ok(None); };
+    let id = row[0].s();
+    x(repo, "UPDATE print_jobs SET status='sent', claimed_at=?2, attempts=attempts+1 WHERE id=?1 AND status='queued'", &[DVal::t(&id), DVal::t(&now)]).await?;
+    job_payload(repo, &id, true).await
+}
+
+pub async fn job_payload(repo: &ClientRepository, id: &str, include_png: bool) -> Result<Option<Value>, String> {
+    let rows = q(
+        repo,
+        "SELECT j.id, j.printer_id, j.client_id, j.template_id, j.status, j.copies, j.error_code, j.error_text, j.raster_path, j.expires_at, j.trigger, j.local_route::int, p.auto_cut::int, p.cut_every, COALESCE(p.override_size_id, p.detected_size_id), p.scale_to_fit::int
+         FROM print_jobs j LEFT JOIN printers p ON p.id = j.printer_id WHERE j.id = ?1",
+        &[DVal::t(id)],
+    ).await?;
+    let Some(r) = rows.first() else { return Ok(None); };
+    let mut payload = json!({
+        "id": r[0].s(),
+        "printer_id": r[1].text(),
+        "client_id": r[2].text(),
+        "template_id": r[3].text(),
+        "status": r[4].s(),
+        "copies": r[5].int().unwrap_or(1),
+        "error_code": r[6].text(),
+        "error_text": r[7].text(),
+        "expires_at": r[9].s(),
+        "trigger": r[10].s(),
+        "local_route": store::truthy(&r[11]),
+        "auto_cut": store::truthy(&r[12]),
+        "cut_every": r[13].int().unwrap_or(1),
+        "size_id": r[14].text(),
+        "scale_to_fit": store::truthy(&r[15]),
+    });
+    if include_png {
+        if let Some(path) = r[8].text() {
+            if let Ok(png) = store::read_png(&path) {
+                payload["png_base64"] = json!(base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png));
+            }
+        }
+        if let Some(size_id) = r[14].text() {
+            payload["size"] = store::get_size(repo, &size_id).await?.unwrap_or(json!({}));
+        }
+    }
+    Ok(Some(payload))
+}
+
+pub fn kiosk_public_status(status: &str, error_code: Option<&str>) -> Value {
+    let message = match status {
+        "printed" => "Please take your badge",
+        "queued" | "sent" | "printing" => "Printing your badge...",
+        _ => "Your badge could not be printed. Please see the front desk.",
+    };
+    json!({
+        "status": status,
+        "message": message,
+        "error": if matches!(status, "failed" | "expired" | "held" | "cancelled") { Some("front_desk") } else { None },
+        "error_code": error_code.filter(|_| false),
+    })
+}
+
+pub fn route_is_local(printer_client: &str, submitting_client: &str) -> bool {
+    !printer_client.is_empty() && printer_client == submitting_client
+}
+
+pub fn mismatch_action(template_size: &str, effective_size: &str, scale_to_fit: bool) -> &'static str {
+    if template_size == effective_size { "print" }
+    else if scale_to_fit { "scale" }
+    else { "hold" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_route_when_printer_is_on_same_client() {
+        assert!(route_is_local("kiosk-a", "kiosk-a"));
+        assert!(!route_is_local("kiosk-b", "kiosk-a"));
+    }
+
+    #[test]
+    fn mismatch_holds_unless_scale_to_fit() {
+        assert_eq!(mismatch_action("dk-1201", "dk-1201", false), "print");
+        assert_eq!(mismatch_action("dk-1201", "dk-1202", false), "hold");
+        assert_eq!(mismatch_action("dk-1201", "dk-1202", true), "scale");
+    }
+}

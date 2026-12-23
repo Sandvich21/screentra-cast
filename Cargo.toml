@@ -52,6 +52,8 @@ subtle = "2"
 
 # Misc
 uuid = { version = "1", features = ["v4"] }
+ab_glyph = "0.2"
+qrcode = { version = "0.14", default-features = false }
 
 # TLS (HTTPS support, optional)
 axum-server = { version = "0.8", features = ["tls-rustls"] }

@@ -8,6 +8,7 @@
     <link rel="stylesheet" href="/css/interactive-widgets.css?v=20261223-required-fields">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261222-data-pill-all">
     <link rel="stylesheet" href="/css/data-tables.css?v=20261222-data-reporting">
+    <link rel="stylesheet" href="/css/labels.css?v=20261223-label-print">
 
 <style id="ripley-link-guard-style">
 .was-link,.ripley-was-link{display:inline-flex;align-items:center;gap:.45em;border:1px dashed rgba(125,211,252,.65);background:rgba(14,116,144,.16);color:#bae6fd;border-radius:999px;padding:.14em .55em;text-decoration:none;cursor:default;}
@@ -111,6 +112,12 @@
                 </li>
                 <li class="nav-link" data-page="google-directory">
                     <span class="nav-icon">👤</span><span class="nav-text">Google Workspace</span>
+                </li>
+                <li class="nav-link" data-page="labels">
+                    <span class="nav-icon">🏷️</span><span class="nav-text">Labels</span>
+                </li>
+                <li class="nav-link" data-page="printers">
+                    <span class="nav-icon">🖨️</span><span class="nav-text">Printers</span>
                 </li>
                 <li class="nav-link" data-page="system">
                     <span class="nav-icon">⚙️</span><span class="nav-text">System</span>
@@ -550,6 +557,14 @@
             <!-- ── Google Workspace directory (core) ── -->
             <div id="page-google-directory" class="page">
                 <div id="google-directory-root"></div>
+            </div>
+
+            <div id="page-labels" class="page">
+                <div id="labels-root"></div>
+            </div>
+
+            <div id="page-printers" class="page">
+                <div id="printers-root"></div>
             </div>
 
             <!-- ── System Page ── -->
@@ -1162,7 +1177,7 @@
     <script src="/js/interactive-widgets.js?v=20261223-required-fields"></script>
     <script src="/js/data-table-datetime.js?v=20261223-datetime-format"></script>
     <script src="/js/inspector-schema.js?v=20261223-rc21"></script>
-    <script src="/js/editor.js?v=20261223-rc21"></script>
+    <script src="/js/editor.js?v=20261223-label-print"></script>
     <script src="/js/editor-data.js?v=20261223-rc21"></script>
     <script src="/js/widget-schemas.js?v=1789404930"></script>
     <script src="/js/widget-template-editor.js?v=1789404930"></script>
@@ -1182,11 +1197,13 @@
         </div>
     </div>
 
-<script defer src="/js/data-tables.js?v=20261222-data-reporting"></script>
 <script defer src="/js/addon-manage.js?v=20261208-rc1"></script>
 <script defer src="/js/esign-bridge-admin.js?v=20261208-rc1"></script>
 <script defer src="/js/google-directory-admin.js?v=20261214-gdir"></script>
-<script defer src="/js/app.js?v=20261221-power-schedule-overlap"></script>
+<script defer src="/js/printers-admin.js?v=20261223-label-print"></script>
+<script defer src="/js/label-editor.js?v=20261223-label-print"></script>
+<script defer src="/js/app.js?v=20261223-label-print"></script>
+<script defer src="/js/data-tables.js?v=20261223-label-print"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>
 </body>

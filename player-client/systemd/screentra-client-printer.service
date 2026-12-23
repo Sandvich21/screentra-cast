@@ -1,0 +1,14 @@
+[Unit]
+Description=Screentra Cast label printer helper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Restart=always
+RestartSec=3
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/bin/python3 INSTALL_DIR/screentra-client-printer.py
+
+[Install]
+WantedBy=multi-user.target

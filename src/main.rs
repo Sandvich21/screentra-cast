@@ -37,6 +37,7 @@ mod system;
 mod version;
 #[cfg(test)]
 mod test_db;
+mod printing;
 mod widget_registry;
 
 use crate::api::{
@@ -716,6 +717,10 @@ async fn main() {
     crate::esign_bridge::spawn_monitor(runtime_state.client_repository());
     // Google Workspace directory: pulls the staff list for kiosk name lookup. Idle until an admin saves a key.
     crate::google_directory::spawn(runtime_state.client_repository());
+    {
+        let print_repo = runtime_state.client_repository();
+        tokio::spawn(async move { crate::printing::spawn_ready(print_repo).await; });
+    }
 
     // Background task: periodic maintenance. Every 15 minutes:
     // purge expired sessions and count stale clients. Both calls
@@ -1090,6 +1095,13 @@ pub(crate) async fn run_maintenance_loop(
             Ok(n) if n > 0 => log::info!("Maintenance: pruned {n} expired data reporting events"),
             Ok(_) => {}
             Err(e) => log::warn!("Maintenance: prune_expired_events failed: {e}"),
+        }
+        match crate::printing::cleanup(&repository).await {
+            Ok((images, history)) if images > 0 || history > 0 => {
+                log::info!("Maintenance: removed {images} print images and {history} expired print jobs");
+            }
+            Ok(_) => {}
+            Err(e) => log::warn!("Maintenance: print cleanup failed: {e}"),
         }
         // Refresh news feeds every 5 minutes. The fetch is HTTP and can
         // be slow, so we run it on a blocking task so the rest of the

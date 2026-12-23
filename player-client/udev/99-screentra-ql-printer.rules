@@ -1,0 +1,6 @@
+# Brother QL-800/810W/820NWB USB printers. Vendor 0x04f9.
+# QL-800 product id 0x209b is from the raster guide appendix; confirm on hardware.
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04f9", ATTRS{idProduct}=="209b", MODE="0660", GROUP="lp", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04f9", ATTRS{idProduct}=="209c", MODE="0660", GROUP="lp", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04f9", ATTRS{idProduct}=="209d", MODE="0660", GROUP="lp", TAG+="uaccess"
+KERNEL=="lp[0-9]*", ATTRS{idVendor}=="04f9", MODE="0660", GROUP="lp", TAG+="uaccess"

@@ -17,6 +17,8 @@ SECTIONS = {
     "PY_DETECT_FILE":         PLAYER_ROOT / "scripts/screentra-display-detect.py",
     "PY_DISPLAY_GOVERNANCE":  PLAYER_ROOT / "scripts/screentra-display-governance.py",
     "PY_ACTOR":               PLAYER_ROOT / "scripts/screentra-player-actor.py",
+    "PY_PRINTER":             PLAYER_ROOT / "scripts/screentra-client-printer.py",
+    "PY_QL_RASTER":           PLAYER_ROOT / "scripts/screentra-ql-raster.py",
     "PY_TRANSCRIPTION_ADMISSION": PLAYER_ROOT / "scripts/screentra-stt-transcription-request-admission.py",
     "PY_ROLLBACK_ADMISSION": PLAYER_ROOT / "scripts/screentra-client-service-rollback-request-admission.py",
     "PY_STATUS_ADMISSION": PLAYER_ROOT / "scripts/screentra-client-service-status-request-admission.py",

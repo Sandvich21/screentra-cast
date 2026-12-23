@@ -116,6 +116,8 @@ PREFLIGHT="$INSTALL_DIR/screentra-client-preflight.py"
 DISPLAY_GOVERNANCE="$INSTALL_DIR/screentra-display-governance.py"
 STATUS="$BIN_DIR/screentra-client-status"
 ACTOR="$INSTALL_DIR/screentra-client-actor.py"
+PRINTER="$INSTALL_DIR/screentra-client-printer.py"
+QL_RASTER="$INSTALL_DIR/screentra-ql-raster.py"
 TRANSCRIPTION_ADMISSION="$INSTALL_DIR/screentra-stt-transcription-request-admission.py"
 ROLLBACK_ADMISSION="$INSTALL_DIR/screentra-client-service-rollback-request-admission.py"
 STATUS_ADMISSION="$INSTALL_DIR/screentra-client-service-status-request-admission.py"
@@ -6981,6 +6983,15 @@ PY_ACTOR
 chmod +x "$ACTOR"
 ln -sf "$ACTOR" "$BIN_DIR/screentra-client-actor"
 
+cat > "$QL_RASTER" <<'PY_QL_RASTER'
+PY_QL_RASTER
+chmod +x "$QL_RASTER"
+
+cat > "$PRINTER" <<'PY_PRINTER'
+PY_PRINTER
+chmod +x "$PRINTER"
+ln -sf "$PRINTER" "$BIN_DIR/screentra-client-printer"
+
 cat > "$STATUS" <<'SH_STATUS'
 #!/usr/bin/env bash
 set -euo pipefail
@@ -7571,6 +7582,45 @@ run_privileged rm -f /etc/systemd/system/screentra-client-admin.service
 player_systemctl daemon-reload
 player_systemctl enable screentra-client-actor.service
 player_systemctl restart screentra-client-actor.service
+
+# USB label printer helper: independent of the 30 s heartbeat.
+run_privileged tee /etc/udev/rules.d/99-screentra-ql-printer.rules >/dev/null <<'EOF_QL_UDEV'
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04f9", ATTRS{idProduct}=="209b", MODE="0660", GROUP="lp", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04f9", ATTRS{idProduct}=="209c", MODE="0660", GROUP="lp", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="04f9", ATTRS{idProduct}=="209d", MODE="0660", GROUP="lp", TAG+="uaccess"
+KERNEL=="lp[0-9]*", ATTRS{idVendor}=="04f9", MODE="0660", GROUP="lp", TAG+="uaccess"
+EOF_QL_UDEV
+run_privileged udevadm control --reload-rules >/dev/null 2>&1 || true
+SYSTEM_PRINTER_UNIT="/etc/systemd/system/screentra-client-printer.service"
+run_privileged tee "$SYSTEM_PRINTER_UNIT" >/dev/null <<EOF_SYSTEM_PRINTER
+[Unit]
+Description=Screentra Cast Label Printer Helper
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$BOARD_USER
+Group=$BOARD_USER
+SupplementaryGroups=lp
+WorkingDirectory=$INSTALL_DIR
+Environment=HOME=$BOARD_HOME
+Environment=RIPLEY_CLIENT_DIR=$INSTALL_DIR
+Environment=RIPLEY_CA_CERT=$INSTALL_DIR/screentra-cast-signage-ca.crt
+Environment=RIPLEY_CLIENT_AUTH_TOKEN_FILE=$INSTALL_DIR/client-auth-token
+Environment=RIPLEY_SERVER_URL=$SERVER_URL
+Environment=RIPLEY_CLIENT_ID=$CLIENT_ID
+Environment=PYTHONUNBUFFERED=1
+ExecStart=$PRINTER
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF_SYSTEM_PRINTER
+player_systemctl daemon-reload
+player_systemctl enable screentra-client-printer.service
+player_systemctl restart screentra-client-printer.service
 
 # Final ownership pass: generated helpers and service metadata must be
 # readable by the appliance runtime user.

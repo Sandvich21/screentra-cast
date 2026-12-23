@@ -846,8 +846,8 @@ const Editor = {
     const byName = (a, b) => String(a.name || '').localeCompare(String(b.name || ''), undefined, { numeric: true, sensitivity: 'base' });
     const byUpdated = (a, b) => String(b.updated_at || '').localeCompare(String(a.updated_at || '')) || byName(a, b);
     const visibleLayouts = (search
-      ? this.layouts.filter(l => String(l.name || '').toLowerCase().includes(search))
-      : this.layouts.filter(l => (l.folder_id || null) === (this.browserFolderId || null))
+      ? this.layouts.filter(l => l.kind !== 'label' && String(l.name || '').toLowerCase().includes(search))
+      : this.layouts.filter(l => (l.folder_id || null) === (this.browserFolderId || null) && l.kind !== 'label')
     ).slice().sort(this.browserSort === 'name' ? byName : byUpdated);
     const ago = iso => {
       const t = Date.parse(iso || '');

@@ -660,6 +660,8 @@ const App = {
                 if (page === 'system') this.loadSystemPage();
                 if (page === 'interactive-data' && window.DataTables) window.DataTables.load();
                 if (page === 'google-directory' && window.GoogleDirectoryAdmin) window.GoogleDirectoryAdmin.load();
+                if (page === 'printers' && window.PrintersAdmin) window.PrintersAdmin.load();
+                if (page === 'labels' && window.LabelEditor) window.LabelEditor.load();
                 
             };
         });
@@ -2935,7 +2937,7 @@ const App = {
 
         const existing = scheduleId ? allSchedules.find(s => s.id === scheduleId) : null;
 
-        const layoutOptions = layouts.map(l =>
+        const layoutOptions = layouts.filter(l => l.kind !== 'label').map(l =>
             `<option value="${esc(l.id)}" ${existing && existing.layout_id === l.id ? 'selected' : ''}>${esc(l.name)}</option>`
         ).join('');
 

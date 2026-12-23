@@ -626,6 +626,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             updated_at: "2026-10-01T00:00:00Z".into(),
             data_capture: None,
             interactive_theme: None,
+            kind: "interactive".into(),
         };
         db.save_layout(&classic).await.expect("save classic");
         let stored = db.get_layout(&classic.id).await.expect("get classic").expect("classic row");
@@ -669,7 +670,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             items: vec![],
             created_at: "2026-10-01T00:00:00Z".into(),
             updated_at: "2026-10-01T00:00:00Z".into(),
-            data_capture: None, interactive_theme: None,
+            data_capture: None, interactive_theme: None, kind: "signage".into(),
         };
         let snapshot = serde_json::to_string(&layout).expect("encode snapshot");
         db.db().await.expect("test connection")

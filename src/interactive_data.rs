@@ -3841,8 +3841,23 @@ pub(crate) async fn submit_handler(
         }
     };
     let address = crate::auth::client_ip(&headers, conn.as_ref().map(|info| info.0 .0.ip()));
+    let layout_id = p.layout_id.clone();
+    let client_id = p.client_id.clone();
     match submit_record(&repo, p, verified, Some(&address)).await {
-        Ok(SubmitOutcome::Saved(v)) => (StatusCode::OK, Json(v)).into_response(),
+        Ok(SubmitOutcome::Saved(mut v)) => {
+            // Record is already saved. Printing is best-effort and never rolls the record back.
+            if let (Some(record_id), Some(table_id)) = (
+                v.get("id").and_then(|x| x.as_str()).map(str::to_string),
+                v.get("table_id").and_then(|x| x.as_str()).map(str::to_string),
+            ) {
+                if let Some(print) = crate::printing::jobs::after_submit(&repo, &layout_id, &record_id, &table_id, &client_id).await {
+                    if let Some(obj) = v.as_object_mut() {
+                        obj.insert("print".into(), print);
+                    }
+                }
+            }
+            (StatusCode::OK, Json(v)).into_response()
+        }
         Ok(SubmitOutcome::Duplicate(v)) => (StatusCode::OK, Json(v)).into_response(),
         Err(response) => response,
     }
