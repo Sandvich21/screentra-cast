@@ -22,6 +22,43 @@
       return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c];
     });
   }
+  var REQUIRED_INPUT_TYPES = { textbox: 1, dropdown: 1, radio: 1, checkbox: 1, 'checkbox-list': 1, 'directory-person': 1, 'scanner-input': 1 };
+  function widgetIsRequired(w) {
+    return !!(w && w.props && w.props.required && REQUIRED_INPUT_TYPES[String(w.widget_type || w.type || '')]);
+  }
+  function requiredMark(p) {
+    return p && p.required ? ' <span class="ix-required" title="Required">*</span>' : '';
+  }
+  function labeled(text, p) {
+    return esc(text) + requiredMark(p);
+  }
+  function widgetValueMissing(type, value) {
+    type = String(type || '');
+    if (type === 'checkbox') {
+      return !(value === true || value === 1 || /^(true|yes|y|1|on|checked)$/i.test(String(value == null ? '' : value).trim()));
+    }
+    if (type === 'checkbox-list') {
+      if (Array.isArray(value)) return value.filter(function (item) { return String(item == null ? '' : item).trim() !== ''; }).length === 0;
+      return value == null || String(value).trim() === '';
+    }
+    if (type === 'directory-person' && value && typeof value === 'object') {
+      return String(value.name == null ? '' : value.name).trim() === '';
+    }
+    if (typeof value === 'string') return value.trim() === '';
+    return value == null || value === '';
+  }
+  function requiredWidgetErrors(widgets, valuesById) {
+    var errors = [];
+    (widgets || []).forEach(function (w) {
+      if (!widgetIsRequired(w)) return;
+      var type = String(w.widget_type || w.type || '');
+      var value = valuesById ? valuesById[w.id] : undefined;
+      if (!widgetValueMissing(type, value)) return;
+      var label = (w.props && w.props.label) || type || w.id;
+      errors.push({ key: 'w:' + w.id, label: label, message: 'Required', widgetId: w.id });
+    });
+    return errors;
+  }
   function hex(v) { return /^#[0-9a-fA-F]{3,8}$/.test(String(v || '')) ? String(v) : ''; }
   function contrastText(color) {
     var m = /^#([0-9a-f]{3}|[0-9a-f]{6})$/i.exec(String(color || '').trim());
@@ -227,23 +264,23 @@
     var font18 = fontCss(18, portraitOf(layout));
     if (type === 'textbox' || type === 'directory-person') {
       var directory = type === 'directory-person';
-      return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '"' + (p.masked ? ' data-secret="1"' : '') + ' style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;' + (p.masked ? '-webkit-text-security:disc;' : '') + '">' + esc(p.value || '') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" data-secret="1" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + ((!directory && p.masked) ? secretToggle() : '') + '</label>';
+      return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + labeled(p.label || (directory ? 'Name' : 'Text'), p) + '</span>' + (!directory && p.multiline ? '<textarea data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '"' + (p.masked ? ' data-secret="1"' : '') + ' style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;' + (p.masked ? '-webkit-text-security:disc;' : '') + '">' + esc(p.value || '') + '</textarea>' : '<input data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" data-secret="1" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">') + ((!directory && p.masked) ? secretToggle() : '') + '</label>';
     }
     if (type === 'dropdown') {
       var tableOptions = p.options_from === 'table';
-      return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + esc(p.label || 'Choose') + '</span><select data-interactive-value="selected"' + (tableOptions ? ' data-options-from="table" data-options-widget="' + esc(w.id || '') + '"' : '') + ' style="font:inherit;padding:.5em;border-radius:.5em;">' + (tableOptions ? '<option value="">Loading…</option>' : [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('')) + '</select></label>';
+      return '<label style="width:100%;display:grid;gap:.35rem;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';"><span>' + labeled(p.label || 'Choose', p) + '</span><select data-interactive-value="selected"' + (tableOptions ? ' data-options-from="table" data-options-widget="' + esc(w.id || '') + '"' : '') + ' style="font:inherit;padding:.5em;border-radius:.5em;">' + (tableOptions ? '<option value="">Loading…</option>' : [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('')) + '</select></label>';
     }
     if (type === 'checkbox') {
       if (choiceDecor(p, 'checkbox').explicit) return modernControlHTML(w, layout || { interactive_theme: { version: 1 } });
-      return '<label style="color:#fff;font-family:system-ui,sans-serif;font-size:' + font18 + ';"><input data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + '> ' + esc(p.label || 'Checkbox') + '</label>';
+      return '<label style="color:#fff;font-family:system-ui,sans-serif;font-size:' + font18 + ';"><input data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + '> ' + labeled(p.label || 'Checkbox', p) + '</label>';
     }
     if (type === 'checkbox-list') {
       if (choiceDecor(p, 'checkbox').explicit) return modernControlHTML(w, layout || { interactive_theme: { version: 1 } });
-      return '<fieldset style="width:100%;height:100%;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';border:0;"><legend>' + esc(p.label || 'Select') + '</legend>' + (p.options || []).map(function (o) { return '<label style="display:block"><input data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + '> ' + esc(o) + '</label>'; }).join('') + '</fieldset>';
+      return '<fieldset style="width:100%;height:100%;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';border:0;"><legend>' + labeled(p.label || 'Select', p) + '</legend>' + (p.options || []).map(function (o) { return '<label style="display:block"><input data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + '> ' + esc(o) + '</label>'; }).join('') + '</fieldset>';
     }
     if (type === 'radio') {
       if (choiceDecor(p, 'radio').explicit) return modernControlHTML(w, layout || { interactive_theme: { version: 1 } });
-      return '<fieldset style="width:100%;height:100%;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';border:0;"><legend>' + esc(p.label || 'Pick one') + '</legend>' + (p.options || []).map(function (o) { return '<label style="display:block"><input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + '> ' + esc(o) + '</label>'; }).join('') + '</fieldset>';
+      return '<fieldset style="width:100%;height:100%;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';border:0;"><legend>' + labeled(p.label || 'Pick one', p) + '</legend>' + (p.options || []).map(function (o) { return '<label style="display:block"><input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + '> ' + esc(o) + '</label>'; }).join('') + '</fieldset>';
     }
     if (type === 'button') return legacyButton(w, layout);
     if (type === 'keyboard') return legacyKeyboard(w);
@@ -251,7 +288,7 @@
       var terminator = p.terminator === 'enter' || p.terminator === 'tab' ? p.terminator : 'both';
       return '<div class="scanner-input" data-scanner-input="1" data-scanner-state="ready" data-scanner-terminator="' + esc(terminator) + '" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.35rem;padding:.35rem .5rem;box-sizing:border-box;color:#fff;font-family:system-ui,sans-serif;font-size:' + font16 + ';">'
         + '<div data-scanner-status style="font-weight:700;font-size:.85em;color:#86efac;">Ready to scan</div>'
-        + '<label style="display:grid;gap:.3rem;"><span>' + esc(p.label || 'Scan') + '</span>'
+        + '<label style="display:grid;gap:.3rem;"><span>' + labeled(p.label || 'Scan', p) + '</span>'
         + '<input data-interactive-value="value" data-scanner-field="1" data-scan-mode="1" autocomplete="off" value="' + esc(p.value || '') + '" placeholder="' + esc(p.placeholder || 'Scan a code') + '" style="font:inherit;padding:.5em;border-radius:.5em;border:1px solid #64748b;">'
         + '</label>'
         + '<div data-scanner-value style="font-weight:800;min-height:1.2em;"></div>'
@@ -308,23 +345,23 @@
       var directory = type === 'directory-person';
       var input = '<input class="ix-input" data-interactive-value="value" autocomplete="off"' + (p.scan_mode ? ' data-scan-mode="1"' : '') + (directory ? ' data-directory-lookup="1"' : '') + (p.masked ? ' type="password" data-secret="1" inputmode="numeric"' : '') + ' value="' + (p.masked ? '' : esc(p.value || '')) + '" placeholder="' + esc(p.placeholder || (directory ? 'Type a name' : '')) + '">';
       if (!directory && p.multiline) input = '<textarea class="ix-input" data-interactive-value="value" placeholder="' + esc(p.placeholder || '') + '"' + (p.masked ? ' data-secret="1" style="-webkit-text-security:disc;"' : '') + '>' + esc(p.value || '') + '</textarea>';
-      return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + esc(p.label || (directory ? 'Name' : 'Text')) + '</span>' + input + ((!directory && p.masked) ? secretToggle() : '') + '</label>';
+      return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + labeled(p.label || (directory ? 'Name' : 'Text'), p) + '</span>' + input + ((!directory && p.masked) ? secretToggle() : '') + '</label>';
     }
     if (type === 'dropdown') {
       var modernTable = p.options_from === 'table';
-      return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + esc(p.label || 'Choose') + '</span><select class="ix-select" data-interactive-value="selected"' + (modernTable ? ' data-options-from="table" data-options-widget="' + esc(w.id || '') + '"' : '') + '>' + (modernTable ? '<option value="">Loading…</option>' : [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('')) + '</select></label>';
+      return '<label class="ix-field"' + fit + '><span class="ix-label' + scrim + '">' + labeled(p.label || 'Choose', p) + '</span><select class="ix-select" data-interactive-value="selected"' + (modernTable ? ' data-options-from="table" data-options-widget="' + esc(w.id || '') + '"' : '') + '>' + (modernTable ? '<option value="">Loading…</option>' : [''].concat(p.options || []).map(function (o) { return '<option value="' + esc(o) + '" ' + (o === (p.selected || '') ? 'selected' : '') + '>' + esc(o || '— Select —') + '</option>'; }).join('')) + '</select></label>';
     }
     if (type === 'checkbox') {
       var checkDecor = choiceDecor(p, 'checkbox');
-      return '<label class="' + choiceClass(checkDecor, 'ix-check') + '"' + fit + choiceStyle(checkDecor) + '>' + choiceFace(checkDecor, '<input class="ix-check-input" data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + choiceAria(checkDecor, p.label || 'Checkbox') + '>') + '<span class="ix-label' + scrim + '">' + esc(p.label || 'Checkbox') + '</span></label>';
+      return '<label class="' + choiceClass(checkDecor, 'ix-check') + '"' + fit + choiceStyle(checkDecor) + '>' + choiceFace(checkDecor, '<input class="ix-check-input" data-interactive-value="checked" type="checkbox" ' + (p.checked ? 'checked' : '') + choiceAria(checkDecor, p.label || 'Checkbox') + '>') + '<span class="ix-label' + scrim + '">' + labeled(p.label || 'Checkbox', p) + '</span></label>';
     }
     if (type === 'checkbox-list') {
       var listDecor = choiceDecor(p, 'checkbox');
-      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;' + choiceVars(listDecor) + '"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Select') + '</legend>' + (p.options || []).map(function (o) { return '<label class="' + choiceClass(listDecor, 'ix-check') + '">' + choiceFace(listDecor, '<input class="ix-check-input" data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + choiceAria(listDecor, o) + '>') + '<span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
+      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;' + choiceVars(listDecor) + '"><legend class="ix-label' + scrim + '">' + labeled(p.label || 'Select', p) + '</legend>' + (p.options || []).map(function (o) { return '<label class="' + choiceClass(listDecor, 'ix-check') + '">' + choiceFace(listDecor, '<input class="ix-check-input" data-interactive-list="checkedValues" value="' + esc(o) + '" type="checkbox" ' + ((p.checkedValues || []).indexOf(o) >= 0 ? 'checked' : '') + choiceAria(listDecor, o) + '>') + '<span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
     }
     if (type === 'radio') {
       var radioDecor = choiceDecor(p, 'radio');
-      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;' + choiceVars(radioDecor) + '"><legend class="ix-label' + scrim + '">' + esc(p.label || 'Pick one') + '</legend>' + (p.options || []).map(function (o) { return '<label class="' + choiceClass(radioDecor, 'ix-choice') + '">' + choiceFace(radioDecor, '<input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + choiceAria(radioDecor, o) + '>') + '<span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
+      return '<fieldset class="ix-field"' + fit + ' style="border:0;min-width:0;' + choiceVars(radioDecor) + '"><legend class="ix-label' + scrim + '">' + labeled(p.label || 'Pick one', p) + '</legend>' + (p.options || []).map(function (o) { return '<label class="' + choiceClass(radioDecor, 'ix-choice') + '">' + choiceFace(radioDecor, '<input data-interactive-value="selected" name="' + esc(w.id) + '" value="' + esc(o) + '" type="radio" ' + (o === (p.selected || '') ? 'checked' : '') + choiceAria(radioDecor, o) + '>') + '<span>' + esc(o) + '</span></label>'; }).join('') + '</fieldset>';
     }
     if (type === 'button') {
       var label = buttonLabel(p);
@@ -352,7 +389,7 @@
       var scanTerminator = p.terminator === 'enter' || p.terminator === 'tab' ? p.terminator : 'both';
       return '<div class="scanner-input ix-field" data-scanner-input="1" data-scanner-state="ready" data-scanner-terminator="' + esc(scanTerminator) + '"' + fit + '>'
         + '<div data-scanner-status class="ix-label' + scrim + '" style="color:#86efac;">Ready to scan</div>'
-        + '<span class="ix-label' + scrim + '">' + esc(p.label || 'Scan') + '</span>'
+        + '<span class="ix-label' + scrim + '">' + labeled(p.label || 'Scan', p) + '</span>'
         + '<input class="ix-input" data-interactive-value="value" data-scanner-field="1" data-scan-mode="1" autocomplete="off" value="' + esc(p.value || '') + '" placeholder="' + esc(p.placeholder || 'Scan a code') + '">'
         + '<div data-scanner-value style="font-weight:800;"></div>'
         + '</div>';
@@ -501,7 +538,12 @@
       if (type !== 'checkbox' && type !== 'checkbox-list' && type !== 'radio') return false;
       return choiceDecor((w && w.props) || {}, type === 'radio' ? 'radio' : 'checkbox').explicit;
     },
-    esc: esc
+    esc: esc,
+    REQUIRED_INPUT_TYPES: REQUIRED_INPUT_TYPES,
+    widgetIsRequired: widgetIsRequired,
+    widgetValueMissing: widgetValueMissing,
+    requiredWidgetErrors: requiredWidgetErrors,
+    requiredMark: requiredMark
   };
   root.RipleyInteractive = api;
   if (typeof window !== 'undefined' && window !== root) window.RipleyInteractive = api;

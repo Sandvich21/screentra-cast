@@ -366,6 +366,17 @@ class PlayerClientAuditTests(unittest.TestCase):
         self.assertNotIn('.json()', source)
         self.assertNotIn('.text()', source)
 
+    def test_player_and_preview_block_blank_required_widgets_before_submit(self):
+        player = (ROOT / 'static/js/player.js').read_text()
+        preview = (ROOT / 'static/js/preview.js').read_text()
+        widgets = (ROOT / 'static/js/interactive-widgets.js').read_text()
+        self.assertIn('function interactiveRequiredErrors', player)
+        self.assertIn('interactiveFocusFirstError', player)
+        self.assertIn("Required: ' + names", player)
+        self.assertIn('requiredWidgetErrors', widgets)
+        self.assertIn('requiredWidgetErrors', preview)
+        self.assertIn('required_columns', player)
+
     def test_font_picker_browser_reads_are_bounded(self):
         source = (ROOT / 'static/js/font-picker.js').read_text()
         self.assertIn('readJsonBounded', source)

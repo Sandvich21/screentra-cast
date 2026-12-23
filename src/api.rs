@@ -13128,6 +13128,17 @@ async fn post_interactive_submission_handler(
     let payload_json = validate_payload(widget_type, &payload.payload)
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid payload".to_string()))?;
 
+    if let Some(message) = crate::interactive_data::refuse_blank_required_legacy_widget(
+        &repository,
+        interactive_layout_id.as_deref(),
+        &widget_id,
+        &payload.payload,
+    )
+    .await
+    {
+        return Err((StatusCode::BAD_REQUEST, message));
+    }
+
     let id = repository
         .insert_interactive_submission(
             &client_id,

@@ -33,16 +33,16 @@
     news: ['feedUrl', 'speed', 'font_family', 'rotation'],
     rectangle: ['color', 'shape_mode', 'radius', 'radius_tl', 'radius_tr', 'radius_br', 'radius_bl', 'opacity', 'line_thickness', 'rotation'],
     button: ['label', 'action', 'targetPageId', 'targetSoundWidgetId', 'fontSize', 'fit', 'appearance', 'opacity', 'background', 'text_color_auto', 'text_color', 'image_url', 'font_family', 'rotation'],
-    dropdown: ['label', 'options', 'selected', 'font_family', 'options_from', 'options_table_id', 'options_value_key', 'options_label_key', 'options_sort', 'options_dedupe', 'options_filter_mode', 'options_hide_filled', 'options_filled_key', 'options_filter_op', 'options_filter_value', 'options_filter_invert', 'rotation'],
-    checkbox: ['label', 'checked', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
-    'checkbox-list': ['label', 'options', 'checkedValues', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
-    radio: ['label', 'options', 'selected', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
-    textbox: ['label', 'placeholder', 'value', 'multiline', 'scan_mode', 'fill_from', 'masked', 'fit', 'font_family', 'rotation'],
-    'directory-person': ['label', 'placeholder', 'scan_mode', 'source_kind', 'include_email', 'sources', 'open_table_id', 'open_name_key', 'close_open', 'department', 'org_unit', 'min_chars', 'lookup_table_id', 'search_keys', 'label_key', 'display_keys', 'fill_map', 'lookup_filter_key', 'lookup_filter_op', 'lookup_filter_value', 'lookup_filter_invert', 'fit', 'font_family', 'attribute_fields', 'rotation'],
+    dropdown: ['label', 'options', 'selected', 'required', 'font_family', 'options_from', 'options_table_id', 'options_value_key', 'options_label_key', 'options_sort', 'options_dedupe', 'options_filter_mode', 'options_hide_filled', 'options_filled_key', 'options_filter_op', 'options_filter_value', 'options_filter_invert', 'rotation'],
+    checkbox: ['label', 'checked', 'required', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
+    'checkbox-list': ['label', 'options', 'checkedValues', 'required', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
+    radio: ['label', 'options', 'selected', 'required', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
+    textbox: ['label', 'placeholder', 'value', 'multiline', 'scan_mode', 'required', 'fill_from', 'masked', 'fit', 'font_family', 'rotation'],
+    'directory-person': ['label', 'placeholder', 'scan_mode', 'required', 'source_kind', 'include_email', 'sources', 'open_table_id', 'open_name_key', 'close_open', 'department', 'org_unit', 'min_chars', 'lookup_table_id', 'search_keys', 'label_key', 'display_keys', 'fill_map', 'lookup_filter_key', 'lookup_filter_op', 'lookup_filter_value', 'lookup_filter_invert', 'fit', 'font_family', 'attribute_fields', 'rotation'],
     'checkin-lookup': ['scan_widget_id', 'open_table_id', 'device_key', 'name_key', 'directory_table_id', 'device_name_key', 'show_keys', 'rotation'],
     'field-lookup': ['label', 'lookup_table_id', 'source_widget_id', 'match_key', 'display_key', 'empty_text', 'not_found_text', 'rotation'],
-    'scanner-input': ['label', 'placeholder', 'terminator', 'value', 'rotation'],
-    'data-table-display': ['display_table_id', 'display_columns', 'display_editable_columns', 'display_filter_key', 'display_filter_op', 'display_filter_value', 'display_filter_invert', 'display_datetime_formats', 'display_datetime_custom', 'display_datetime_tz', 'background', 'header_background', 'header_color', 'zebra_color', 'border_color', 'color', 'opacity', 'font_size', 'font_family', 'rotation'],
+    'scanner-input': ['label', 'placeholder', 'terminator', 'value', 'required', 'rotation'],
+    'data-table-display': ['display_table_id', 'display_columns', 'display_editable_columns', 'display_required_columns', 'display_filter_key', 'display_filter_op', 'display_filter_value', 'display_filter_invert', 'display_datetime_formats', 'display_datetime_custom', 'display_datetime_tz', 'background', 'header_background', 'header_color', 'zebra_color', 'border_color', 'color', 'opacity', 'font_size', 'font_family', 'rotation'],
     keyboard: ['label', 'mode', 'font_family', 'allowNegative', 'allowDecimal', 'visibility', 'rotation'],
   };
 
@@ -107,7 +107,7 @@
     'directory-person': { source_kind: 'dir-source-kind', lookup_table_id: 'dir-lookup-table', search_keys: 'data-dir-search', label_key: 'dir-label-key', display_keys: 'data-dir-display', fill_map: 'data-dir-fill', lookup_filter_key: 'dir-lookup-filter-key', lookup_filter_op: 'dir-lookup-filter-op', lookup_filter_value: 'dir-lookup-filter-value', lookup_filter_invert: 'dir-lookup-filter-invert', attribute_fields: 'data-attr="email"' },
     'checkin-lookup': { scan_widget_id: 'checkin-scan', open_table_id: 'checkin-open', device_key: 'checkin-device', name_key: 'checkin-name', directory_table_id: 'checkin-directory', device_name_key: 'checkin-device-name', show_keys: 'data-checkin-show' },
     'field-lookup': { lookup_table_id: 'field-lookup-table', source_widget_id: 'field-lookup-source', match_key: 'field-lookup-match', display_key: 'field-lookup-display', empty_text: 'field-lookup-empty', not_found_text: 'field-lookup-missing', label: 'field-lookup-label' },
-    'data-table-display': { display_table_id: 'display-table', display_columns: 'data-display-column', display_editable_columns: 'data-display-editable', display_filter_key: 'display-filter-key', display_filter_op: 'display-filter-op', display_filter_value: 'display-filter-value', display_filter_invert: 'display-filter-invert', display_datetime_formats: 'data-datetime-format', display_datetime_custom: 'data-datetime-custom', display_datetime_tz: 'display-datetime-tz' },
+    'data-table-display': { display_table_id: 'display-table', display_columns: 'data-display-column', display_editable_columns: 'data-display-editable', display_required_columns: 'data-display-required', display_filter_key: 'display-filter-key', display_filter_op: 'display-filter-op', display_filter_value: 'display-filter-value', display_filter_invert: 'display-filter-invert', display_datetime_formats: 'data-datetime-format', display_datetime_custom: 'data-datetime-custom', display_datetime_tz: 'display-datetime-tz' },
     keyboard: { visibility: 'data-keyboard-section' },
     clock: { show_seconds: 'data-prop="format"' },
   };
@@ -115,7 +115,7 @@
   const sectionOf = {
     align: 'text', text_shadow_enabled: 'text', text_shadow_x: 'text', text_shadow_y: 'text', text_shadow_blur: 'text', text_shadow_color: 'text',
     text_outline_enabled: 'text', text_outline_width: 'text', text_outline_color: 'text', font_size: 'text', fontSize: 'text', font_family: 'text', color: 'text', fit: 'text',
-    masked: 'behavior', scan_mode: 'behavior', allowNegative: 'behavior', allowDecimal: 'behavior', priority: 'behavior', visibility: 'behavior',
+    masked: 'behavior', scan_mode: 'behavior', required: 'behavior', allowNegative: 'behavior', allowDecimal: 'behavior', priority: 'behavior', visibility: 'behavior',
     web_type: 'content', slide_duration: 'behavior', aspect_ratio: 'appearance',
 
     fill_from: 'data', include_email: 'data', source_kind: 'data', sources: 'data',
@@ -127,7 +127,7 @@
     options_filter_op: 'data', options_filter_value: 'data', options_filter_invert: 'data',
     scan_widget_id: 'data', device_key: 'data', name_key: 'data', directory_table_id: 'data', device_name_key: 'data', show_keys: 'data',
     lookup_table_id: 'data', source_widget_id: 'data', match_key: 'data', display_key: 'data', empty_text: 'data', not_found_text: 'data',
-    display_table_id: 'data', display_columns: 'data', display_editable_columns: 'data', display_filter_key: 'data', display_filter_op: 'data', display_filter_value: 'data', display_filter_invert: 'data',
+    display_table_id: 'data', display_columns: 'data', display_editable_columns: 'data', display_required_columns: 'data', display_filter_key: 'data', display_filter_op: 'data', display_filter_value: 'data', display_filter_invert: 'data',
     display_datetime_formats: 'data', display_datetime_custom: 'data', display_datetime_tz: 'data',
     header_background: 'appearance', header_color: 'appearance', zebra_color: 'appearance', border_color: 'appearance',
     data_field_id: 'data', dest_fields: 'data',
@@ -222,6 +222,15 @@
     }
     if (type === 'textbox') {
       bits.behavior += check('masked', 'Hide typed text', !!p.masked, 'The kiosk shows dots and a small eye control so the person can reveal what they typed. An e-sign PIN turns this on by itself.');
+    }
+    if (type === 'dropdown' || type === 'checkbox' || type === 'checkbox-list' || type === 'radio' || type === 'textbox' || type === 'directory-person' || type === 'scanner-input') {
+      let requiredHelp = 'Off by default, so existing layouts keep accepting a blank answer. When on, Submit stops until this widget has a value.';
+      if (type === 'textbox' || type === 'scanner-input') requiredHelp = 'Off by default. When on, a blank or whitespace-only answer is refused. Number, date, and time answers use this same text box.';
+      if (type === 'dropdown' || type === 'radio') requiredHelp = 'Off by default. When on, Submit needs a chosen option. The empty “Select” row does not count.';
+      if (type === 'directory-person') requiredHelp = 'Off by default. When on, Submit needs a typed or picked name.';
+      if (type === 'checkbox') requiredHelp = 'Off by default. When on, the box must be checked. Unchecked counts as missing.';
+      if (type === 'checkbox-list') requiredHelp = 'Off by default. When on, at least one item must be checked.';
+      bits.behavior += check('required', 'Required', !!p.required, requiredHelp);
     }
     if (type === 'video') {
       bits.behavior += num('priority', 'YouTube sound priority', p.priority == null ? 50 : p.priority, 0, 100, 'Higher numbers win when more than one video wants the speakers.');

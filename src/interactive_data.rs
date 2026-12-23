@@ -1433,6 +1433,182 @@ pub(crate) fn widget_type_name(widget: &crate::models::Widget) -> String {
 
 pub(crate) const FORM_WIDGETS: &[&str] = &["textbox", "dropdown", "radio", "checkbox", "checkbox-list", "directory-person"];
 
+/// Interactive widgets that submit a value with the form. `required` on these
+/// widgets is independent of the mapped table column's required flag.
+pub(crate) const REQUIRED_INPUT_WIDGETS: &[&str] = &[
+    "textbox", "dropdown", "radio", "checkbox", "checkbox-list", "directory-person", "scanner-input",
+];
+
+fn snapshot_widget_type(widget: &Value) -> String {
+    let raw = widget
+        .get("widget_type")
+        .or_else(|| widget.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    crate::widget_registry::canonical_wire(raw).to_string()
+}
+
+fn widget_prop_required(props: &Value) -> bool {
+    props.get("required").and_then(Value::as_bool) == Some(true)
+}
+
+fn checkbox_is_checked(value: &Value) -> bool {
+    match value {
+        Value::Bool(true) => true,
+        Value::Number(n) if n.as_i64() == Some(1) => true,
+        Value::String(s) => matches!(
+            s.trim().to_ascii_lowercase().as_str(),
+            "true" | "yes" | "y" | "1" | "on" | "checked"
+        ),
+        _ => false,
+    }
+}
+
+/// Empty/missing for a required interactive widget.
+/// Text-like widgets: trimmed empty. Dropdown/radio/directory: no selection.
+/// Checkbox-list: no items. Standalone checkbox: unchecked.
+pub(crate) fn required_widget_value_missing(widget_type: &str, value: &Value) -> bool {
+    match widget_type {
+        "checkbox" => !checkbox_is_checked(value),
+        "checkbox-list" => match value {
+            Value::Array(items) => items.iter().all(is_blank),
+            other => is_blank(other),
+        },
+        "directory-person" => {
+            if let Some(map) = value.as_object() {
+                map.get("name").map(is_blank).unwrap_or(true)
+            } else {
+                is_blank(value)
+            }
+        }
+        _ => is_blank(value),
+    }
+}
+
+fn capture_widget_key(capture: &Value, widget_id: &str) -> Option<String> {
+    if let Some(key) = capture
+        .get("widget_keys")
+        .and_then(Value::as_object)
+        .and_then(|keys| keys.get(widget_id))
+        .and_then(Value::as_str)
+        .filter(|key| !key.is_empty())
+    {
+        return Some(key.to_string());
+    }
+    capture.get("destinations").and_then(Value::as_array).into_iter().flatten().find_map(|dest| {
+        dest.get("widget_keys")
+            .and_then(Value::as_object)
+            .and_then(|keys| keys.get(widget_id))
+            .and_then(Value::as_str)
+            .filter(|key| !key.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn submitted_widget_value(widget: &Value, payload: &SubmitPayload, capture: &Value) -> Value {
+    let id = widget.get("id").and_then(Value::as_str).unwrap_or("");
+    if !id.is_empty() {
+        if let Some(value) = payload.widget_values.get(id) {
+            return value.clone();
+        }
+    }
+    if let Some(key) = capture_widget_key(capture, id) {
+        if let Some(value) = payload.values.get(&key) {
+            return value.clone();
+        }
+    }
+    if let Ok(parsed) = serde_json::from_value::<crate::models::Widget>(widget.clone()) {
+        let key = fallback_key(&parsed);
+        if let Some(value) = payload.values.get(&key) {
+            return value.clone();
+        }
+    }
+    Value::Null
+}
+
+fn widget_required_label(widget: &Value) -> String {
+    widget
+        .get("props")
+        .and_then(|props| props.get("label"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .map(str::to_string)
+        .or_else(|| widget.get("id").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| "Field".into())
+}
+
+/// Required interactive widgets that are blank in this submission.
+pub(crate) fn required_widget_errors(snapshot: &Value, payload: &SubmitPayload) -> Vec<FieldError> {
+    let capture = snapshot.get("data_capture").unwrap_or(snapshot);
+    let mut errors = Vec::new();
+    for widget in snapshot.get("widgets").and_then(Value::as_array).into_iter().flatten() {
+        let widget_type = snapshot_widget_type(widget);
+        if !REQUIRED_INPUT_WIDGETS.contains(&widget_type.as_str()) {
+            continue;
+        }
+        let props = widget.get("props").cloned().unwrap_or(Value::Null);
+        if !widget_prop_required(&props) {
+            continue;
+        }
+        let value = submitted_widget_value(widget, payload, capture);
+        if required_widget_value_missing(&widget_type, &value) {
+            let id = widget.get("id").and_then(Value::as_str).unwrap_or("");
+            let label = widget_required_label(widget);
+            errors.push(FieldError {
+                key: if id.is_empty() { label.clone() } else { format!("w:{id}") },
+                label,
+                message: "Required".into(),
+            });
+        }
+    }
+    errors
+}
+
+pub(crate) fn required_widget_refusal(errors: &[FieldError]) -> Response {
+    let names: Vec<&str> = errors.iter().map(|error| error.label.as_str()).collect();
+    let error = if names.is_empty() {
+        "Required fields are missing".to_string()
+    } else {
+        format!("Required: {}", names.join(", "))
+    };
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({"error": error, "errors": errors})),
+    )
+        .into_response()
+}
+
+/// Look up a published widget and refuse a blank payload when that widget is required.
+pub(crate) async fn refuse_blank_required_legacy_widget(
+    repo: &ClientRepository,
+    layout_id: Option<&str>,
+    widget_id: &str,
+    payload: &Value,
+) -> Option<String> {
+    let layout_id = layout_id.filter(|id| !id.is_empty())?;
+    let layout = repo.get_published_layout(layout_id).await.ok().flatten()?;
+    let widget = layout.widgets.iter().find(|widget| widget.id == widget_id)?;
+    let widget_type = widget_type_name(widget);
+    if !REQUIRED_INPUT_WIDGETS.contains(&widget_type.as_str()) {
+        return None;
+    }
+    if !widget_prop_required(&widget.props) {
+        return None;
+    }
+    if !required_widget_value_missing(&widget_type, payload) {
+        return None;
+    }
+    let label = widget
+        .props
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|label| !label.is_empty())
+        .unwrap_or(widget_id);
+    Some(format!("Required: {label}"))
+}
+
 /// Rebuild the used-by index for one layout. Called after every layout save.
 pub(crate) async fn sync_layout_bindings(repo: &ClientRepository, layout: &crate::models::Layout) -> Result<(), String> {
     let binding = get_binding(repo, &layout.id).await?;
@@ -2052,6 +2228,10 @@ pub(crate) async fn submit_record(repo: &ClientRepository, p: SubmitPayload, ver
     // validates or stores anything, so a multi-destination form writes nothing anywhere.
     if uses_builtin_esign(capture) {
         return Err(bad(StatusCode::CONFLICT, BUILTIN_ESIGN_REMOVED));
+    }
+    let required_errors = required_widget_errors(&snapshot, &p);
+    if !required_errors.is_empty() {
+        return Err(required_widget_refusal(&required_errors));
     }
     let close_for_checkin = p.close_record_id.clone();
     let values_for_checkin = p.values.clone();
@@ -3109,6 +3289,9 @@ fn rebind_widget_props(props: &mut Value, table_id: &str, from_id: &str, to_id: 
                 changed |= rebind_string_list(v, from_key, to_key);
             }
             if let Some(v) = map.get_mut("display_editable_columns") {
+                changed |= rebind_string_list(v, from_key, to_key);
+            }
+            if let Some(v) = map.get_mut("display_required_columns") {
                 changed |= rebind_string_list(v, from_key, to_key);
             }
             if let Some(v) = map.get_mut("display_datetime_formats") {

@@ -1651,10 +1651,19 @@ function ripleyRenderDataTable(node, columns, rows, data, mode, clientId) {
   var table = document.createElement('table');
   table.className = 'sc-sheet-table';
   var head = table.createTHead().insertRow();
-  columns.forEach(function(label) {
+  var requiredCols = Array.isArray(data.required_columns) ? data.required_columns : [];
+  columns.forEach(function(label, index) {
     var cell = document.createElement('th');
     cell.scope = 'col';
     cell.textContent = label;
+    var key = ripleySheetColumnKey(index, data, node);
+    if (key && requiredCols.indexOf(key) !== -1) {
+      var mark = document.createElement('span');
+      mark.className = 'sc-sheet-required';
+      mark.title = 'Required';
+      mark.textContent = '*';
+      cell.appendChild(mark);
+    }
     head.appendChild(cell);
   });
   var body = table.createTBody();
@@ -1687,6 +1696,15 @@ function ripleyRenderDataTable(node, columns, rows, data, mode, clientId) {
       paintCell(state.cell, state.rowIndex, state.colIndex);
       return Promise.resolve();
     }
+    var blankRequired = requiredCols.indexOf(state.field.key) !== -1 && (
+      nextValue == null || nextValue === '' || (typeof nextValue === 'string' && nextValue.trim() === '') || (Array.isArray(nextValue) && nextValue.length === 0)
+    );
+    if (blankRequired) {
+      paintCell(state.cell, state.rowIndex, state.colIndex);
+      state.cell.classList.add('sc-sheet-cell-error');
+      state.cell.title = (state.field.label || state.field.key) + ' is required';
+      return Promise.resolve();
+    }
     state.cell.classList.add('sc-sheet-cell-saving');
     state.cell.classList.remove('sc-sheet-cell-active');
     var values = {};
@@ -1697,7 +1715,13 @@ function ripleyRenderDataTable(node, columns, rows, data, mode, clientId) {
       body: JSON.stringify({record_id: data.record_ids[state.rowIndex], expected_received_at: data.row_versions[state.rowIndex], values: values}),
       signal: AbortSignal.timeout(10000),
     }).then(function(response) {
-      if (!response.ok) throw new Error(response.status === 409 ? 'This row changed elsewhere. Reload before retrying.' : 'Save failed. Try again.');
+      if (!response.ok) {
+        return readPlayerTextBounded(response).then(function(text) {
+          var message = response.status === 409 ? 'This row changed elsewhere. Reload before retrying.' : 'Save failed. Try again.';
+          try { var body = JSON.parse(text); if (body && body.error) message = body.error; } catch (_) {}
+          throw new Error(message);
+        });
+      }
       return readPlayerJsonBounded(response);
     }).then(function(saved) {
       if (typeof saved.received_at === 'string') data.row_versions[state.rowIndex] = saved.received_at;
@@ -1706,10 +1730,10 @@ function ripleyRenderDataTable(node, columns, rows, data, mode, clientId) {
       paintCell(state.cell, state.rowIndex, state.colIndex);
       state.cell.classList.add('sc-sheet-cell-saved');
       window.setTimeout(function() { state.cell.classList.remove('sc-sheet-cell-saved'); }, 900);
-    }).catch(function() {
+    }).catch(function(error) {
       paintCell(state.cell, state.rowIndex, state.colIndex);
       state.cell.classList.add('sc-sheet-cell-error');
-      state.cell.title = 'Save failed. Tap to retry.';
+      state.cell.title = (error && error.message) || 'Save failed. Tap to retry.';
     });
   }
   function startEdit(cell, rowIndex, colIndex) {
@@ -2963,7 +2987,7 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
     root.__interactiveSubmitId = null;
     return {ok:false, unavailable:true, message: data.error || 'Signing is unavailable right now. Please try again later.'};
   }
-  if (res.status === 422 || res.status === 409) {
+  if (res.status === 400 || res.status === 422 || res.status === 409) {
     interactiveShowErrors(root, collected.nodes, data.errors);
     // A rejected record was not stored: the next attempt is a new record.
     root.__interactiveSubmitId = null;
@@ -3018,9 +3042,43 @@ async function postInteractivePageSubmissions(clientId, layout, widgets, root) {
   }
 }
 
+function interactiveRequiredErrors(layout, widgets, root) {
+  var collected = interactiveCollectValues(layout, widgets, root);
+  var api = typeof RipleyInteractive !== 'undefined' ? RipleyInteractive : null;
+  if (api && typeof api.requiredWidgetErrors === 'function') {
+    return { collected: collected, errors: api.requiredWidgetErrors(widgets, collected.widgets) };
+  }
+  var errors = [];
+  (widgets || []).forEach(function(w) {
+    if (!w || !w.props || !w.props.required || !INTERACTIVE_VALUE_TYPES[w.widget_type]) return;
+    var value = collected.widgets[w.id];
+    var missing = w.widget_type === 'checkbox' ? value !== true
+      : (w.widget_type === 'checkbox-list' ? !(Array.isArray(value) && value.length) : (value == null || String(value).trim() === ''));
+    if (missing) errors.push({ key: 'w:' + w.id, label: w.props.label || w.widget_type, message: 'Required' });
+  });
+  return { collected: collected, errors: errors };
+}
+
+function interactiveFocusFirstError(root, nodes, errors) {
+  var first = (errors || [])[0];
+  if (!first) return;
+  var node = nodes[first.key];
+  if (!node) return;
+  var input = node.querySelector('input,select,textarea');
+  try { (input || node).focus(); } catch (_) {}
+}
+
 // One entry point for submit buttons and countdown "submit page".
 async function runInteractiveSubmit(clientId, layout, widgets, root) {
   interactiveClearErrors(root);
+  var required = interactiveRequiredErrors(layout, widgets, root);
+  if (required.errors.length) {
+    interactiveShowErrors(root, required.collected.nodes, required.errors);
+    interactiveFocusFirstError(root, required.collected.nodes, required.errors);
+    var names = required.errors.map(function(err) { return err.label; }).join(', ');
+    interactiveBanner(root, 'Required: ' + names);
+    return {ok:false, message:'Required: ' + names};
+  }
   if (layout && layout.data_capture && layout.data_capture.table_id) {
     var result = await submitInteractiveRecord(clientId, layout, widgets, root);
     if (result.ok && result.handoff) { interactiveResetForm(root); return result; }
