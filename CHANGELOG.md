@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.23] — 2026-12-23 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.23.md`](docs/release-notes/2026-12-23-0.1.22-rc.23.md). Not the latest stable release; `v0.1.20` is.
+
 ### Added
 
 - **Templates page.** The sidebar item **Widget Templates** is now **Templates**. One page lists widget, layout page, and label templates with All / Widget / Layout Page / Label tabs, search, and a **+ New** menu. Label templates open on the shared central editing canvas. The separate Labels sidebar item is gone; `#labels` and `page=labels` still open Templates on the Label tab.
