@@ -26,6 +26,7 @@ const dataKeys = [
   'scan_widget_id', 'device_key', 'name_key', 'directory_table_id', 'device_name_key', 'show_keys',
   'source_widget_id', 'match_key', 'display_key', 'empty_text', 'not_found_text',
   'display_table_id', 'display_columns', 'display_editable_columns', 'display_filter_key', 'display_filter_op', 'display_filter_value',
+  'display_datetime_formats', 'display_datetime_custom', 'display_datetime_tz',
   'data_field_id', 'dest_fields',
 ];
 dataKeys.forEach((key) => {

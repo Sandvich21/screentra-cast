@@ -12,9 +12,9 @@ const playerHtml = read('static/player.html');
 const previewHtml = read('static/preview.html');
 const indexHtml = read('static/index.html');
 assert.match(playerHtml, /interactive-widgets\.js\?v=20261222-layout-switch/);
-assert.match(playerHtml, /player\.js\?v=20261223-data-table-opacity/);
+assert.match(playerHtml, /player\.js\?v=20261223-datetime-format/);
 assert.match(previewHtml, /interactive-widgets\.js\?v=20261222-layout-switch/);
-assert.match(previewHtml, /player\.js\?v=20261223-data-table-opacity/);
+assert.match(previewHtml, /player\.js\?v=20261223-datetime-format/);
 assert.match(indexHtml, /interactive-widgets\.js\?v=20261222-layout-switch/);
 
 const playerSrc = read('static/js/player.js');

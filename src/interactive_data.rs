@@ -3034,6 +3034,19 @@ fn rebind_object_values(value: &mut Value, from: &str, to: &str) -> bool {
     changed
 }
 
+fn rebind_object_keys(value: &mut Value, from: &str, to: &str) -> bool {
+    let Some(map) = value.as_object_mut() else { return false };
+    if from == to {
+        return false;
+    }
+    if let Some(item) = map.remove(from) {
+        map.entry(to.to_owned()).or_insert(item);
+        true
+    } else {
+        false
+    }
+}
+
 /// Rewrite one widget's field-id and table-column references after a conversion.
 fn rebind_widget_props(props: &mut Value, table_id: &str, from_id: &str, to_id: &str, from_key: &str, to_key: &str) -> bool {
     let Some(map) = props.as_object_mut() else { return false };
@@ -3093,6 +3106,12 @@ fn rebind_widget_props(props: &mut Value, table_id: &str, from_id: &str, to_id: 
             }
             if let Some(v) = map.get_mut("display_editable_columns") {
                 changed |= rebind_string_list(v, from_key, to_key);
+            }
+            if let Some(v) = map.get_mut("display_datetime_formats") {
+                changed |= rebind_object_keys(v, from_key, to_key);
+            }
+            if let Some(v) = map.get_mut("display_datetime_custom") {
+                changed |= rebind_object_keys(v, from_key, to_key);
             }
         }
     }
