@@ -1251,7 +1251,20 @@ pub struct DropdownOptions {
     pub sort: String,
     pub dedupe: bool,
     pub hide_filled: bool,
+    pub filter_mode: String,
     pub filled_key: String,
+}
+
+/// `all`, `hide_filled`, or `only_filled`. Unset/empty `options_filter_mode`
+/// keeps the legacy checkbox: `options_hide_filled` means hide filled rows.
+fn dropdown_filter_mode(props: &Value) -> &'static str {
+    match props.get("options_filter_mode").and_then(Value::as_str).unwrap_or("").trim() {
+        "hide_filled" => "hide_filled",
+        "only_filled" => "only_filled",
+        "all" => "all",
+        _ if props.get("options_hide_filled").and_then(Value::as_bool).unwrap_or(false) => "hide_filled",
+        _ => "all",
+    }
 }
 
 pub fn dropdown_options_from_widget(widget: &Value) -> Option<DropdownOptions> {
@@ -1275,7 +1288,13 @@ pub fn dropdown_options_from_widget(widget: &Value) -> Option<DropdownOptions> {
         _ => "natural",
     };
     let filled_key = props.get("options_filled_key").and_then(Value::as_str).unwrap_or("").trim();
-    let hide_filled = props.get("options_hide_filled").and_then(Value::as_bool).unwrap_or(false) && valid_key(filled_key);
+    let requested = dropdown_filter_mode(props);
+    let filter_mode = if (requested == "hide_filled" || requested == "only_filled") && valid_key(filled_key) {
+        requested
+    } else {
+        "all"
+    };
+    let hide_filled = filter_mode == "hide_filled";
     Some(DropdownOptions {
         table_id: table_id.to_string(),
         value_key: value_key.to_string(),
@@ -1283,7 +1302,8 @@ pub fn dropdown_options_from_widget(widget: &Value) -> Option<DropdownOptions> {
         sort: sort.to_string(),
         dedupe: props.get("options_dedupe").and_then(Value::as_bool).unwrap_or(true),
         hide_filled,
-        filled_key: if hide_filled { filled_key.to_string() } else { String::new() },
+        filter_mode: filter_mode.to_string(),
+        filled_key: if filter_mode == "all" { String::new() } else { filled_key.to_string() },
     })
 }
 
@@ -1328,20 +1348,37 @@ pub async fn dropdown_options(repo: &ClientRepository, spec: &DropdownOptions) -
     let label_key = if !spec.label_key.is_empty() && visible(&spec.label_key) { spec.label_key.as_str() } else { "" };
     // JSON false is available (a returned laptop). JSON true is filled.
     // Other types keep the historical rule: null or empty/whitespace text is empty.
+    // hide_filled keeps the original SQL. only_filled is the inverse for check-in.
     let sql = "SELECT values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL \
         AND trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?2), '')) <> '' \
         AND (?3 = '0' OR ( \
             CASE \
-                WHEN jsonb_typeof((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END) -> ?4) = 'boolean' \
-                    THEN (CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END -> ?4) IS DISTINCT FROM 'true'::jsonb \
-                ELSE trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?4), '')) = '' \
+                WHEN ?3 = 'hide' THEN \
+                    CASE \
+                        WHEN jsonb_typeof((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END) -> ?4) = 'boolean' \
+                            THEN (CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END -> ?4) IS DISTINCT FROM 'true'::jsonb \
+                        ELSE trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?4), '')) = '' \
+                    END \
+                WHEN ?3 = 'only' THEN \
+                    CASE \
+                        WHEN jsonb_typeof((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END) -> ?4) = 'boolean' \
+                            THEN (CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END -> ?4) = 'true'::jsonb \
+                        ELSE trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?4), '')) <> '' \
+                    END \
+                ELSE TRUE \
             END \
         )) \
         LIMIT 2000";
+    let filter_flag = match spec.filter_mode.as_str() {
+        "hide_filled" => "hide",
+        "only_filled" => "only",
+        _ if spec.hide_filled => "hide",
+        _ => "0",
+    };
     let rows = q(repo, sql, &[
         DVal::t(&spec.table_id),
         DVal::t(&spec.value_key),
-        DVal::t(if spec.hide_filled { "1" } else { "0" }),
+        DVal::t(filter_flag),
         DVal::t(if spec.filled_key.is_empty() { spec.value_key.as_str() } else { spec.filled_key.as_str() }),
     ]).await?;
     let mut options: Vec<(String, String)> = Vec::new();

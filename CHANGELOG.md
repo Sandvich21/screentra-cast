@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Drop-down only-filled row filter.** Table-backed drop-downs can show every row, hide filled or checked (Yes) rows, or show only filled or checked rows. Check-in lists can keep devices that are currently out. Existing layouts that only store `options_hide_filled` keep hiding filled rows.
 - **Data-table date and time display formats.** Data-table display and interactive Data-table widgets can show `datetime` and `date` columns with admin-chosen presets or a custom pattern, in display local time, the server time zone, or UTC. Formatting is display-only: stored values, API payloads, CSV/exports, and reporting stay ISO-8601. Existing widgets with no format keep showing the stored timestamp.
 
 ### Changed

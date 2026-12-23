@@ -22,7 +22,7 @@ const dataKeys = [
   'close_open', 'department', 'org_unit', 'min_chars', 'lookup_table_id', 'search_keys',
   'label_key', 'display_keys', 'fill_map', 'attribute_fields',
   'options_from', 'options_table_id', 'options_value_key', 'options_label_key',
-  'options_sort', 'options_dedupe', 'options_hide_filled', 'options_filled_key',
+  'options_sort', 'options_dedupe', 'options_filter_mode', 'options_hide_filled', 'options_filled_key',
   'scan_widget_id', 'device_key', 'name_key', 'directory_table_id', 'device_name_key', 'show_keys',
   'source_widget_id', 'match_key', 'display_key', 'empty_text', 'not_found_text',
   'display_table_id', 'display_columns', 'display_editable_columns', 'display_filter_key', 'display_filter_op', 'display_filter_value',

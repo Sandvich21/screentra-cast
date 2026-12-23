@@ -69,9 +69,9 @@ assert.match(previewHtml, /data-table-datetime\.js\?v=20261223-datetime-format/)
 assert.match(previewHtml, /player\.js\?v=20261223-datetime-format/);
 assert.match(indexHtml, /interactive-widgets\.css\?v=20261223-data-table-opacity/);
 assert.match(indexHtml, /data-table-datetime\.js\?v=20261223-datetime-format/);
-assert.match(indexHtml, /editor\.js\?v=20261223-datetime-format/);
-assert.match(indexHtml, /inspector-schema\.js\?v=20261223-datetime-format/);
-assert.match(indexHtml, /editor-data\.js\?v=20261223-hide-filled-help/);
+assert.match(indexHtml, /editor\.js\?v=20261223-dropdown-filter-mode/);
+assert.match(indexHtml, /inspector-schema\.js\?v=20261223-dropdown-filter-mode/);
+assert.match(indexHtml, /editor-data\.js\?v=20261223-dropdown-filter-mode/);
 
 function makeEl(tag) {
   const el = {
