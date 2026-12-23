@@ -42,14 +42,19 @@ const previewSrc = fs.readFileSync(path.join(root, 'static/js/preview.js'), 'utf
 assert.match(editorSrc, /Show all rows/);
 assert.match(editorSrc, /Hide rows that are filled or checked \(Yes\)/);
 assert.match(editorSrc, /Only show rows that are filled or checked \(Yes\)/);
+assert.match(editorSrc, /Match a specific value/);
+assert.match(editorSrc, /Invert \(hide matching rows instead\)/);
 assert.match(editorSrc, /Column to check/);
 assert.match(editorSrc, /options_filter_mode/);
+assert.match(editorSrc, /options_filter_invert/);
 assert.match(editorSrc, /false counts as unchecked\/available/);
 assert.match(editorSrc, /blank counts as empty/);
 assert.doesNotMatch(editorSrc, /Hide rows that already have a value/);
 assert.doesNotMatch(editorSrc, /Hide choices whose field is filled/);
 assert.match(dataSrc, /Show all choices/);
 assert.match(dataSrc, /Only show rows that are filled or checked \(Yes\)/);
+assert.match(dataSrc, /Match a specific value/);
+assert.match(dataSrc, /Invert \(hide matching rows instead\)/);
 assert.match(dataSrc, /Update the matching row/);
 assert.match(dataSrc, /already checked out/);
 assert.match(playerSrc, /ripleyRefreshDropdowns/);
@@ -129,6 +134,20 @@ try {
   out.onlyFilled = widget.props.options_filter_mode === 'only_filled' && widget.props.options_hide_filled === false;
   out.help = props.textContent.indexOf('This column keeps a row when it has a value') >= 0
     && props.textContent.indexOf('Blank counts as empty') >= 0;
+  mode = props.querySelector('[data-prop="options_filter_mode"]');
+  mode.value = 'match_value';
+  mode.dispatchEvent(new Event('change', { bubbles: true }));
+  draw();
+  props = document.getElementById('props');
+  picker = props.querySelector('[data-prop="options_filled_key"]');
+  picker.value = 'signed_out';
+  picker.dispatchEvent(new Event('change', { bubbles: true }));
+  draw();
+  props = document.getElementById('props');
+  out.matchValue = widget.props.options_filter_mode === 'match_value' && widget.props.options_hide_filled === false;
+  out.boolSelect = !!props.querySelector('[data-prop="options_filter_value"]') && props.querySelector('[data-prop="options_filter_value"]').tagName === 'SELECT';
+  out.invertBox = !!props.querySelector('[data-prop="options_filter_invert"]');
+  out.containsHidden = !props.querySelector('[data-prop="options_filter_op"] option[value="contains"]');
   document.getElementById('result').textContent = JSON.stringify(out);
 } catch (error) {
   document.getElementById('result').textContent = JSON.stringify({ error: String(error && error.stack || error) });
@@ -180,6 +199,10 @@ function readChromeResult(url) {
     assert.strictEqual(out.onlyFilledShown, true);
     assert.strictEqual(out.onlyFilled, true);
     assert.strictEqual(out.help, true);
+    assert.strictEqual(out.matchValue, true);
+    assert.strictEqual(out.boolSelect, true);
+    assert.strictEqual(out.invertBox, true);
+    assert.strictEqual(out.containsHidden, true);
     console.log('dropdown-options.integration.js: ok');
   } finally {
     server.close();

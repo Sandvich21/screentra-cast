@@ -30,6 +30,7 @@ pub(crate) mod access;
 pub(crate) mod display;
 pub(crate) mod lookup;
 pub(crate) mod reporting;
+pub(crate) mod row_filter;
 
 // ── Defaults for the open questions (change here) ────────────────────────────
 /// Q4: the client IP is not stored on new records.
@@ -3073,6 +3074,9 @@ fn rebind_widget_props(props: &mut Value, table_id: &str, from_id: &str, to_id: 
             if let Some(v) = map.get_mut("label_key") {
                 changed |= rebind_string(v, from_key, to_key);
             }
+            if let Some(v) = map.get_mut("lookup_filter_key") {
+                changed |= rebind_string(v, from_key, to_key);
+            }
             for key in ["search_keys", "display_keys"] {
                 if let Some(v) = map.get_mut(key) {
                     changed |= rebind_string_list(v, from_key, to_key);
@@ -3213,6 +3217,9 @@ fn rebind_field_config(config: &mut Value, table_id: &str, from_key: &str, to_ke
     }
     if prop_table_matches(&snapshot, "lookup_table_id", table_id) {
         if let Some(v) = map.get_mut("label_key") {
+            changed |= rebind_string(v, from_key, to_key);
+        }
+        if let Some(v) = map.get_mut("lookup_filter_key") {
             changed |= rebind_string(v, from_key, to_key);
         }
         for key in ["search_keys", "display_keys"] {
@@ -3722,7 +3729,7 @@ fn directory_widget_props(f: &FieldSpec) -> Value {
         "min_chars": f.config.get("min_chars").and_then(Value::as_u64).unwrap_or(2),
         "sources": f.config.get("sources").and_then(Value::as_str).unwrap_or("directory"),
     });
-    for key in ["source_kind", "lookup_table_id", "label_key", "search_keys", "display_keys", "fill_map"] {
+    for key in ["source_kind", "lookup_table_id", "label_key", "search_keys", "display_keys", "fill_map", "lookup_filter_key", "lookup_filter_op", "lookup_filter_value", "lookup_filter_invert"] {
         if let Some(value) = f.config.get(key) {
             props[key] = value.clone();
         }

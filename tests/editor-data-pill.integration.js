@@ -15,8 +15,8 @@ const html = read('static/index.html');
 const css = read('static/css/editor.css');
 
 assert.match(html, /editor\.css\?v=20261222-widget-data-scope/);
-assert.match(html, /editor\.js\?v=20261223-dropdown-filter-mode/);
-assert.match(html, /editor-data\.js\?v=20261223-dropdown-filter-mode/);
+assert.match(html, /editor\.js\?v=20261223-row-filter-invert/);
+assert.match(html, /editor-data\.js\?v=20261223-row-filter-invert/);
 assert.match(html, /interactive-editor\.css\?v=20261222-data-pill-all/);
 assert.match(editorSrc, /ixDataLinkLabelHtml/);
 assert.match(editorSrc, /ixAfterCanvasRender/);
@@ -295,6 +295,11 @@ function pop() { return document.querySelector('.ix-data-popover'); }
   only.dispatchEvent(new Event('change', { bubbles: true }));
   await wait(40);
   out.onlyFilled = drop.props.options_filter_mode === 'only_filled' && drop.props.options_hide_filled === false && !!pop().querySelector('#ix-pill-filled');
+  const match = pop().querySelector('#ix-pill-filter');
+  match.value = 'match_value';
+  match.dispatchEvent(new Event('change', { bubbles: true }));
+  await wait(40);
+  out.matchValue = drop.props.options_filter_mode === 'match_value' && drop.props.options_hide_filled === false && !!pop().querySelector('#ix-pill-filter-invert');
 
   col.value = '';
   // re-query because popover repainted
@@ -454,7 +459,7 @@ function readChromeResult(url) {
       'hasSetupLink', 'loadedWithoutDataTab', 'tableChosen', 'tableDirty', 'noPrematureBindingSave',
       'pillAfterTable', 'linked', 'mappedId', 'matchOnDrop', 'previousMatchCleared', 'matchBadge',
       'otherNoMatch', 'matchKeyFilled', 'pullOn', 'autoWiredTable', 'autoWiredValue', 'hideToggle',
-      'filledPicker', 'hideChoiceLabel', 'filledColumnLabel', 'genericHelp', 'boolHelp', 'textHelp', 'hideFilled', 'onlyFilled', 'unlinkedAgain', 'savedBinding', 'moreGoesToData',
+      'filledPicker', 'hideChoiceLabel', 'filledColumnLabel', 'genericHelp', 'boolHelp', 'textHelp', 'hideFilled', 'onlyFilled', 'matchValue', 'unlinkedAgain', 'savedBinding', 'moreGoesToData',
       'classicPillsVisible', 'classicPopoversOpen', 'modernPillsVisible', 'modernPopoversOpen',
       'classic-styledPillsVisible', 'classic-styledPopoversOpen', 'displayWidgetsPlain',
     ].forEach((key) => assert.strictEqual(out[key], true, key + ' failed: ' + JSON.stringify(out)));

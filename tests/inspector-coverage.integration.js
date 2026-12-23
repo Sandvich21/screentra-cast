@@ -78,7 +78,7 @@ assert.match(dataSrc, /ix-summary-lines/);
 // Database and data-source keys belong in the Data section, not Content/Behavior.
 [
   'fill_from', 'include_email', 'source_kind', 'options_from', 'options_table_id', 'options_value_key',
-  'lookup_table_id', 'scan_widget_id', 'source_widget_id', 'match_key', 'display_key', 'display_table_id', 'display_columns', 'display_filter_key',
+  'lookup_table_id', 'lookup_filter_key', 'scan_widget_id', 'source_widget_id', 'match_key', 'display_key', 'display_table_id', 'display_columns', 'display_filter_key',
   'data_field_id', 'dest_fields', 'display_datetime_formats', 'display_datetime_custom', 'display_datetime_tz',
 ].forEach((key) => assert.strictEqual(schema.groupFor(key), 'data', key + ' belongs in the Data section'));
 assert.strictEqual(schema.groupFor('scan_mode'), 'behavior');

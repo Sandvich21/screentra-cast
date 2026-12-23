@@ -965,6 +965,7 @@ async fn directory_search_is_a_contains_match_and_hides_personal_columns() {
         label_key: "name".into(),
         display_keys: vec!["department".into(), "phone".into()],
         fill_map: Map::from_iter([("w-phone".into(), json!("phone")), ("w-dept".into(), json!("department"))]),
+        ..Default::default()
     };
     // Phone is personal. It is displayed, so the suggestion may include it.
     // A second lookup hides it when it is not a display column.
@@ -1019,6 +1020,7 @@ async fn directory_search_is_a_contains_match_and_hides_personal_columns() {
         label_key: name_key.clone(),
         display_keys: vec![],
         fill_map: Map::new(),
+        ..Default::default()
     };
     let hits = directory::search_table(&repo, &today, "pat", 10).await.unwrap();
     assert_eq!(hits.len(), 1);
@@ -2027,6 +2029,121 @@ async fn dropdown_options_legacy_hide_filled_without_filter_mode() {
     let options = directory::dropdown_options(&repo, &spec).await.unwrap();
     let values: Vec<&str> = options.iter().filter_map(|o| o["value"].as_str()).collect();
     assert_eq!(values, vec!["2", "3"], "legacy hide_filled still hides filled text rows");
+}
+
+#[tokio::test]
+async fn dropdown_options_match_value_and_invert_cover_bool_text_and_blank() {
+    let repo = temp_repo().await;
+    let (table, _) = laptop_directory_with_checked_out(&repo).await;
+    let mut yes = Map::new();
+    yes.insert("laptop_number".into(), json!("2"));
+    yes.insert("checked_out".into(), json!(true));
+    yes.insert("note".into(), json!("Repair"));
+    directory::save_directory_record(&repo, &table.id, None, yes, false, Some("ada")).await.unwrap();
+    let mut no = Map::new();
+    no.insert("laptop_number".into(), json!("3"));
+    no.insert("checked_out".into(), json!(false));
+    no.insert("note".into(), json!("Ready"));
+    directory::save_directory_record(&repo, &table.id, None, no, false, Some("ada")).await.unwrap();
+    let mut blank = Map::new();
+    blank.insert("laptop_number".into(), json!("4"));
+    directory::save_directory_record(&repo, &table.id, None, blank, false, Some("ada")).await.unwrap();
+    let mut padded = Map::new();
+    padded.insert("laptop_number".into(), json!("10"));
+    padded.insert("note".into(), json!("  repair "));
+    directory::save_directory_record(&repo, &table.id, None, padded, false, Some("ada")).await.unwrap();
+
+    let widget = |extra: Value| {
+        let mut props = json!({
+            "options_from": "table", "options_table_id": table.id, "options_value_key": "laptop_number",
+            "options_sort": "natural", "options_dedupe": true, "options_filter_mode": "match_value"
+        });
+        if let (Some(base), Some(more)) = (props.as_object_mut(), extra.as_object()) {
+            for (k, v) in more { base.insert(k.clone(), v.clone()); }
+        }
+        json!({"id": "laptops", "widget_type": "dropdown", "props": props})
+    };
+    let values_of = |options: Vec<Value>| options.iter().filter_map(|o| o["value"].as_str().map(str::to_string)).collect::<Vec<_>>();
+
+    let yes_only = directory::dropdown_options(&repo, &directory::dropdown_options_from_widget(&widget(json!({
+        "options_filled_key": "checked_out", "options_filter_op": "equals", "options_filter_value": "Yes"
+    }))).unwrap()).await.unwrap();
+    assert_eq!(values_of(yes_only), vec!["2"], "equals Yes keeps only boolean true");
+
+    let hide_yes = directory::dropdown_options(&repo, &directory::dropdown_options_from_widget(&widget(json!({
+        "options_filled_key": "checked_out", "options_filter_op": "equals", "options_filter_value": "yes", "options_filter_invert": true
+    }))).unwrap()).await.unwrap();
+    assert_eq!(values_of(hide_yes), vec!["3", "4", "10"], "invert hides true and keeps false and blank");
+
+    let repair = directory::dropdown_options(&repo, &directory::dropdown_options_from_widget(&widget(json!({
+        "options_filled_key": "note", "options_filter_op": "equals", "options_filter_value": "REPAIR"
+    }))).unwrap()).await.unwrap();
+    assert_eq!(values_of(repair), vec!["2", "10"], "text equals is trimmed and case-insensitive");
+
+    let hide_repair = directory::dropdown_options(&repo, &directory::dropdown_options_from_widget(&widget(json!({
+        "options_filled_key": "note", "options_filter_op": "equals", "options_filter_value": "Repair", "options_filter_invert": true
+    }))).unwrap()).await.unwrap();
+    assert_eq!(values_of(hide_repair), vec!["3", "4"], "invert keeps Ready and blank");
+
+    let contains = directory::dropdown_options(&repo, &directory::dropdown_options_from_widget(&widget(json!({
+        "options_filled_key": "note", "options_filter_op": "contains", "options_filter_value": "pai"
+    }))).unwrap()).await.unwrap();
+    assert_eq!(values_of(contains), vec!["2", "10"]);
+}
+
+#[tokio::test]
+async fn directory_search_lookup_filter_equals_contains_filled_and_invert() {
+    let repo = temp_repo().await;
+    let (table, _) = create_table(&repo, NewTable {
+        name: "Filter Staff",
+        description: None,
+        fields: vec![
+            FieldInput { label: Some("Name".into()), field_type: Some("text".into()), required: Some(true), key: Some("name".into()), ..Default::default() },
+            FieldInput { label: Some("Status".into()), field_type: Some("text".into()), key: Some("status".into()), ..Default::default() },
+            FieldInput { label: Some("Signed out".into()), field_type: Some("bool".into()), key: Some("signed_out".into()), ..Default::default() },
+        ],
+        source: "test", template_id: None, pii_level: None, slug: None, id: None, kind: "directory", key_field: Some("name"),
+    }, Some("ada")).await.unwrap();
+    for (name, status, signed) in [
+        ("Ada", Some("Repair"), Some(true)),
+        ("Bea", Some("Ready"), Some(false)),
+        ("Cara", None, None),
+        ("Dee", Some("  repair "), None),
+    ] {
+        let mut values = Map::new();
+        values.insert("name".into(), json!(name));
+        if let Some(status) = status { values.insert("status".into(), json!(status)); }
+        if let Some(signed) = signed { values.insert("signed_out".into(), json!(signed)); }
+        directory::save_directory_record(&repo, &table.id, None, values, false, Some("ada")).await.unwrap();
+    }
+    let lookup = |key: &str, op: &str, value: &str, invert: bool| directory::TableLookup {
+        table_id: table.id.clone(),
+        search_keys: vec!["name".into()],
+        label_key: "name".into(),
+        filter_key: key.into(),
+        filter_op: op.into(),
+        filter_value: value.into(),
+        filter_invert: invert,
+        ..Default::default()
+    };
+    let names = |hits: Vec<Value>| {
+        let mut out: Vec<String> = hits.iter().filter_map(|m| m["name"].as_str().map(str::to_string)).collect();
+        out.sort();
+        out
+    };
+    assert_eq!(names(directory::search_table(&repo, &lookup("signed_out", "equals", "Yes", false), "", 10).await.unwrap()), vec!["Ada"]);
+    assert_eq!(names(directory::search_table(&repo, &lookup("signed_out", "equals", "Yes", true), "", 10).await.unwrap()), vec!["Bea", "Cara", "Dee"]);
+    assert_eq!(names(directory::search_table(&repo, &lookup("status", "equals", "repair", false), "", 10).await.unwrap()), vec!["Ada", "Dee"]);
+    assert_eq!(names(directory::search_table(&repo, &lookup("status", "equals", "Repair", true), "", 10).await.unwrap()), vec!["Bea", "Cara"]);
+    assert_eq!(names(directory::search_table(&repo, &lookup("status", "contains", "pai", false), "", 10).await.unwrap()), vec!["Ada", "Dee"]);
+    assert_eq!(names(directory::search_table(&repo, &lookup("status", "filled", "", false), "", 10).await.unwrap()), vec!["Ada", "Bea", "Dee"]);
+    assert_eq!(names(directory::search_table(&repo, &lookup("status", "filled", "", true), "", 10).await.unwrap()), vec!["Cara"]);
+    let parsed = directory::lookup_from(&json!({
+        "lookup_table_id": table.id, "label_key": "name", "search_keys": ["name"],
+        "lookup_filter_key": "signed_out", "lookup_filter_op": "equals", "lookup_filter_value": " No ", "lookup_filter_invert": false
+    }));
+    assert_eq!(parsed.filter_key, "signed_out");
+    assert_eq!(parsed.filter_value, "No");
 }
 
 #[tokio::test]

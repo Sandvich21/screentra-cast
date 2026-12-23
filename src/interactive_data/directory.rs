@@ -7,6 +7,7 @@ use super::{
     audit_stmt, build_field, commit_schema, is_blank, load_fields, load_table, now, q, st, st_expect, tx, tx_err, x,
     unique_hash, unique_key, valid_key, DVal, FieldInput, FieldSpec, OpError, TableRow, TxError, RECORD_COLUMNS,
 };
+use super::row_filter::{self, FilterOp};
 use crate::api::ClientRepository;
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
@@ -34,6 +35,28 @@ pub struct TableLookup {
     pub display_keys: Vec<String>,
     /// Form widget id → directory column key.
     pub fill_map: Map<String, Value>,
+    /// Optional row filter. Empty `filter_key` means no extra filter.
+    pub filter_key: String,
+    pub filter_op: String,
+    pub filter_value: String,
+    pub filter_invert: bool,
+}
+
+impl Default for TableLookup {
+    fn default() -> Self {
+        Self {
+            mode: "directory_table".into(),
+            table_id: String::new(),
+            search_keys: Vec::new(),
+            label_key: String::new(),
+            display_keys: Vec::new(),
+            fill_map: Map::new(),
+            filter_key: String::new(),
+            filter_op: "equals".into(),
+            filter_value: String::new(),
+            filter_invert: false,
+        }
+    }
 }
 
 pub fn normalize_kind(kind: &str) -> Result<&'static str, String> {
@@ -126,6 +149,15 @@ pub fn lookup_from(config: &Value) -> TableLookup {
             fill_map.insert(widget.to_string(), json!(column));
         }
     }
+    let filter_key = config.get("lookup_filter_key").and_then(Value::as_str).map(str::trim).filter(|s| valid_key(s)).unwrap_or("").to_string();
+    let filter_op = FilterOp::parse(config.get("lookup_filter_op").and_then(Value::as_str).unwrap_or("equals"));
+    let filter_value = config
+        .get("lookup_filter_value")
+        .and_then(Value::as_str)
+        .and_then(row_filter::sanitize_filter_value)
+        .unwrap_or_default();
+    let filter_invert = config.get("lookup_filter_invert").and_then(Value::as_bool).unwrap_or(false);
+    let filter_ready = !filter_key.is_empty() && (!filter_op.needs_value() || !filter_value.is_empty());
     TableLookup {
         mode: mode.to_string(),
         table_id,
@@ -133,6 +165,10 @@ pub fn lookup_from(config: &Value) -> TableLookup {
         label_key: config.get("label_key").and_then(Value::as_str).map(str::trim).filter(|s| valid_key(s)).unwrap_or("").to_string(),
         display_keys: string_list(config, "display_keys", 12),
         fill_map,
+        filter_key: if filter_ready { filter_key } else { String::new() },
+        filter_op: filter_op.as_str().to_string(),
+        filter_value: if filter_ready { filter_value } else { String::new() },
+        filter_invert: filter_ready && filter_invert,
     }
 }
 
@@ -160,6 +196,18 @@ pub fn merge_lookup_config(obj: &Map<String, Value>, out: &mut Map<String, Value
     }
     if obj.contains_key("fill_map") {
         out.insert("fill_map".into(), Value::Object(lookup_from(&Value::Object(obj.clone())).fill_map));
+    }
+    if let Some(key) = obj.get("lookup_filter_key").and_then(Value::as_str).map(str::trim).filter(|s| valid_key(s)) {
+        out.insert("lookup_filter_key".into(), json!(key));
+    }
+    if obj.contains_key("lookup_filter_op") {
+        out.insert("lookup_filter_op".into(), json!(FilterOp::parse(obj.get("lookup_filter_op").and_then(Value::as_str).unwrap_or("equals")).as_str()));
+    }
+    if let Some(value) = obj.get("lookup_filter_value").and_then(Value::as_str).and_then(row_filter::sanitize_filter_value) {
+        out.insert("lookup_filter_value".into(), json!(value));
+    }
+    if obj.contains_key("lookup_filter_invert") {
+        out.insert("lookup_filter_invert".into(), json!(obj.get("lookup_filter_invert").and_then(Value::as_bool).unwrap_or(false)));
     }
 }
 
@@ -248,6 +296,25 @@ pub async fn search_table(repo: &ClientRepository, lookup: &TableLookup, query: 
         sql.push_str(&format!(" ILIKE ?{pattern_idx} ESCAPE '\\'"));
     }
     sql.push(')');
+    if !lookup.filter_key.is_empty() {
+        if !visible(&lookup.filter_key) {
+            return Ok(Vec::new());
+        }
+        let op = FilterOp::parse(&lookup.filter_op);
+        if op.needs_value() && lookup.filter_value.is_empty() {
+            return Ok(Vec::new());
+        }
+        params.push(DVal::t(&lookup.filter_key));
+        let key_idx = params.len();
+        params.push(DVal::t(&lookup.filter_value));
+        let value_idx = params.len();
+        params.push(DVal::t(op.as_str()));
+        let op_idx = params.len();
+        params.push(DVal::t(row_filter::invert_flag(lookup.filter_invert)));
+        let invert_idx = params.len();
+        sql.push_str(" AND ");
+        sql.push_str(&row_filter::sql_predicate(row_filter::values_json_doc(), key_idx, value_idx, op_idx, invert_idx));
+    }
     if signins {
         sql.push_str(" ORDER BY collected_at DESC, id DESC");
     } else {
@@ -1253,14 +1320,18 @@ pub struct DropdownOptions {
     pub hide_filled: bool,
     pub filter_mode: String,
     pub filled_key: String,
+    pub filter_op: String,
+    pub filter_value: String,
+    pub filter_invert: bool,
 }
 
-/// `all`, `hide_filled`, or `only_filled`. Unset/empty `options_filter_mode`
+/// `all`, `hide_filled`, `only_filled`, or `match_value`. Unset/empty `options_filter_mode`
 /// keeps the legacy checkbox: `options_hide_filled` means hide filled rows.
 fn dropdown_filter_mode(props: &Value) -> &'static str {
     match props.get("options_filter_mode").and_then(Value::as_str).unwrap_or("").trim() {
         "hide_filled" => "hide_filled",
         "only_filled" => "only_filled",
+        "match_value" => "match_value",
         "all" => "all",
         _ if props.get("options_hide_filled").and_then(Value::as_bool).unwrap_or(false) => "hide_filled",
         _ => "all",
@@ -1289,8 +1360,17 @@ pub fn dropdown_options_from_widget(widget: &Value) -> Option<DropdownOptions> {
     };
     let filled_key = props.get("options_filled_key").and_then(Value::as_str).unwrap_or("").trim();
     let requested = dropdown_filter_mode(props);
+    let filter_op = FilterOp::parse(props.get("options_filter_op").and_then(Value::as_str).unwrap_or("equals"));
+    let filter_value = props
+        .get("options_filter_value")
+        .and_then(Value::as_str)
+        .and_then(row_filter::sanitize_filter_value)
+        .unwrap_or_default();
+    let filter_invert = props.get("options_filter_invert").and_then(Value::as_bool).unwrap_or(false);
     let filter_mode = if (requested == "hide_filled" || requested == "only_filled") && valid_key(filled_key) {
         requested
+    } else if requested == "match_value" && valid_key(filled_key) && (!filter_op.needs_value() || !filter_value.is_empty()) {
+        "match_value"
     } else {
         "all"
     };
@@ -1304,6 +1384,9 @@ pub fn dropdown_options_from_widget(widget: &Value) -> Option<DropdownOptions> {
         hide_filled,
         filter_mode: filter_mode.to_string(),
         filled_key: if filter_mode == "all" { String::new() } else { filled_key.to_string() },
+        filter_op: if filter_mode == "match_value" { filter_op.as_str().to_string() } else { "equals".into() },
+        filter_value: if filter_mode == "match_value" { filter_value } else { String::new() },
+        filter_invert: filter_mode == "match_value" && filter_invert,
     })
 }
 
@@ -1346,41 +1429,41 @@ pub async fn dropdown_options(repo: &ClientRepository, spec: &DropdownOptions) -
         return Ok(Vec::new());
     }
     let label_key = if !spec.label_key.is_empty() && visible(&spec.label_key) { spec.label_key.as_str() } else { "" };
+    let filtering = spec.filter_mode != "all" || spec.hide_filled;
+    if filtering {
+        if spec.filled_key.is_empty() || !visible(&spec.filled_key) {
+            return Ok(Vec::new());
+        }
+    }
     // JSON false is available (a returned laptop). JSON true is filled.
     // Other types keep the historical rule: null or empty/whitespace text is empty.
-    // hide_filled keeps the original SQL. only_filled is the inverse for check-in.
-    let sql = "SELECT values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL \
-        AND trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?2), '')) <> '' \
-        AND (?3 = '0' OR ( \
-            CASE \
-                WHEN ?3 = 'hide' THEN \
-                    CASE \
-                        WHEN jsonb_typeof((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END) -> ?4) = 'boolean' \
-                            THEN (CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END -> ?4) IS DISTINCT FROM 'true'::jsonb \
-                        ELSE trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?4), '')) = '' \
-                    END \
-                WHEN ?3 = 'only' THEN \
-                    CASE \
-                        WHEN jsonb_typeof((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END) -> ?4) = 'boolean' \
-                            THEN (CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END -> ?4) = 'true'::jsonb \
-                        ELSE trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?4), '')) <> '' \
-                    END \
-                ELSE TRUE \
-            END \
-        )) \
-        LIMIT 2000";
-    let filter_flag = match spec.filter_mode.as_str() {
-        "hide_filled" => "hide",
-        "only_filled" => "only",
-        _ if spec.hide_filled => "hide",
-        _ => "0",
+    // hide_filled / only_filled / match_value share the row-filter helper.
+    let (op, value, invert) = match spec.filter_mode.as_str() {
+        "hide_filled" => (FilterOp::Filled, String::new(), true),
+        "only_filled" => (FilterOp::Filled, String::new(), false),
+        "match_value" => (FilterOp::parse(&spec.filter_op), spec.filter_value.clone(), spec.filter_invert),
+        _ if spec.hide_filled => (FilterOp::Filled, String::new(), true),
+        _ => (FilterOp::Equals, String::new(), false),
     };
-    let rows = q(repo, sql, &[
-        DVal::t(&spec.table_id),
-        DVal::t(&spec.value_key),
-        DVal::t(filter_flag),
-        DVal::t(if spec.filled_key.is_empty() { spec.value_key.as_str() } else { spec.filled_key.as_str() }),
-    ]).await?;
+    let mut sql = String::from(
+        "SELECT values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL \
+        AND trim(coalesce((CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?2), '')) <> ''",
+    );
+    let mut params = vec![DVal::t(&spec.table_id), DVal::t(&spec.value_key)];
+    if filtering {
+        params.push(DVal::t(&spec.filled_key));
+        let key_idx = params.len();
+        params.push(DVal::t(&value));
+        let value_idx = params.len();
+        params.push(DVal::t(op.as_str()));
+        let op_idx = params.len();
+        params.push(DVal::t(row_filter::invert_flag(invert)));
+        let invert_idx = params.len();
+        sql.push_str(" AND ");
+        sql.push_str(&row_filter::sql_predicate(row_filter::values_json_doc(), key_idx, value_idx, op_idx, invert_idx));
+    }
+    sql.push_str(" LIMIT 2000");
+    let rows = q(repo, &sql, &params).await?;
     let mut options: Vec<(String, String)> = Vec::new();
     for row in rows {
         let doc: Value = row[0].text().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or(Value::Null);
