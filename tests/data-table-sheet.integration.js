@@ -60,9 +60,9 @@ assert.match(editorSrc, /current\.push\(input\.value\)/);
 assert.match(dataSrc, /cols \+ \(cols === 1 \? ' col' : ' cols'\)/);
 
 assert.match(playerHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
-assert.match(playerHtml, /player\.js\?v=20261222-data-table-style/);
+assert.match(playerHtml, /player\.js\?v=20261222-layout-switch/);
 assert.match(previewHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
-assert.match(previewHtml, /player\.js\?v=20261222-data-table-style/);
+assert.match(previewHtml, /player\.js\?v=20261222-layout-switch/);
 assert.match(indexHtml, /interactive-widgets\.css\?v=20261222-data-table-style/);
 assert.match(indexHtml, /editor\.js\?v=20261222-data-table-style/);
 assert.match(indexHtml, /inspector-schema\.js\?v=20261222-data-table-style/);

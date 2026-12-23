@@ -535,14 +535,12 @@ pub(crate) async fn player_update(
     {
         return Err(fail(StatusCode::BAD_REQUEST, "Invalid Data-table edit request"));
     }
-    let (assigned, _) = repo.get_display_config(&request.client_id, request.display_index).await
-        .map_err(|error| { log::error!("data table edit assignment: {error}"); fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error") })?;
-    let assigned = assigned.ok_or_else(|| fail(StatusCode::FORBIDDEN, "Layout is not assigned to this display"))?;
-    if assigned != request.display.layout_id {
-        let sets = repo.get_layout_sets_for_layouts(std::slice::from_ref(&assigned)).await
-            .map_err(|error| { log::error!("data table edit layout set: {error}"); fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error") })?;
-        if !sets.get(&assigned).is_some_and(|set| set.items.iter().any(|item| item.layout_id == request.display.layout_id)) {
-            return Err(fail(StatusCode::FORBIDDEN, "Layout is not assigned to this display"));
+    match crate::interactive_data::access::display_allows_layout(&repo, &request.client_id, request.display_index, &request.display.layout_id).await {
+        Ok(true) => {}
+        Ok(false) => return Err(fail(StatusCode::FORBIDDEN, "Layout is not assigned to this display")),
+        Err(error) => {
+            log::error!("data table edit assignment: {error}");
+            return Err(fail(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error"));
         }
     }
     let layout = repo.get_published_layout(&request.display.layout_id).await
@@ -599,13 +597,10 @@ pub(crate) async fn player(
     validate_client_display_index(request.display_index)?;
     require_client_or_admin_or_player(&repo, &auth, &request.client_id, Some(request.display_index), &headers).await?;
     if !request.display.valid() { return Err((StatusCode::BAD_REQUEST, "Invalid display request".into())); }
-    let (assigned, _) = repo.get_display_config(&request.client_id, request.display_index).await.map_err(internal)?;
-    let assigned = assigned.ok_or_else(forbidden)?;
-    if assigned != request.display.layout_id {
-        let sets = repo.get_layout_sets_for_layouts(std::slice::from_ref(&assigned)).await.map_err(internal)?;
-        if !sets.get(&assigned).is_some_and(|set| set.items.iter().any(|item| item.layout_id == request.display.layout_id)) {
-            return Err(forbidden());
-        }
+    match crate::interactive_data::access::display_allows_layout(&repo, &request.client_id, request.display_index, &request.display.layout_id).await {
+        Ok(true) => {}
+        Ok(false) => return Err(forbidden()),
+        Err(error) => return Err(internal(error)),
     }
     let layout = repo.get_published_layout(&request.display.layout_id).await.map_err(internal)?
         .ok_or((StatusCode::NOT_FOUND, "Published layout not found".into()))?;

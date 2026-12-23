@@ -220,13 +220,10 @@ pub(crate) async fn player(
     if request.client_id.is_empty() || request.client_id.len() > 128 || request.client_id.chars().any(char::is_control) || !request.lookup.valid() {
         return Err((StatusCode::BAD_REQUEST, "Invalid field lookup request".into()));
     }
-    let (assigned, _) = repo.get_display_config(&request.client_id, request.display_index).await.map_err(internal)?;
-    let assigned = assigned.ok_or_else(forbidden)?;
-    if assigned != request.lookup.layout_id {
-        let sets = repo.get_layout_sets_for_layouts(std::slice::from_ref(&assigned)).await.map_err(internal)?;
-        if !sets.get(&assigned).is_some_and(|set| set.items.iter().any(|item| item.layout_id == request.lookup.layout_id)) {
-            return Err(forbidden());
-        }
+    match crate::interactive_data::access::display_allows_layout(&repo, &request.client_id, request.display_index, &request.lookup.layout_id).await {
+        Ok(true) => {}
+        Ok(false) => return Err(forbidden()),
+        Err(error) => return Err(internal(error)),
     }
     let layout = repo.get_published_layout(&request.lookup.layout_id).await.map_err(internal)?
         .ok_or((StatusCode::NOT_FOUND, "Published layout not found".into()))?;

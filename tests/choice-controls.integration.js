@@ -107,7 +107,7 @@ assert.match(editor, /bindChoiceImages/);
 
 const playerSource = fs.readFileSync(path.join(root, 'static/js/player.js'), 'utf8');
 const wireAt = playerSource.indexOf('async function wireInteractiveRuntime');
-const wire = playerSource.slice(wireAt, wireAt + 1800);
+const wire = playerSource.slice(wireAt, wireAt + 2800);
 assert.match(wire, /mount\(root, currentLayout, display, display\)/);
 assert.match(wire, /isModern\(currentLayout\)\) root\.style\.containerType/);
 assert.match(wire, /bindChoiceImages\(root\)/);

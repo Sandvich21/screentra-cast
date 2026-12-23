@@ -2,6 +2,11 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Layout switch theme cleanup.** Switching the player from a modern-themed layout to a classic layout now clears leftover modern-theme classes, attributes, and CSS variables, and drops per-layout listeners and timers.
+- **Navigation layout authorization.** Data-table display, field lookup, and related player data endpoints now allow layouts reached by button or countdown navigation from the display's assigned layout or layout set. Unrelated layouts still return 403.
+
 ## [v0.1.22-rc.16] — 2026-12-22 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-22-0.1.22-rc.16.md`](docs/release-notes/2026-12-22-0.1.22-rc.16.md). Not the latest stable release; `v0.1.20` is.
