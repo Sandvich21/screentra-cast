@@ -1,4 +1,5 @@
 use super::*;
+use axum::http::StatusCode;
 use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 
@@ -2198,4 +2199,108 @@ async fn conversion_rebinds_set_values_keys() {
     assert_eq!(update.set_values.get(&new_key), Some(&json!("15")));
     let published = repo.get_published_layout(&layout_id).await.unwrap().unwrap();
     assert_eq!(published.data_capture.as_ref().unwrap()["row_update"]["set_values"][&new_key], json!("15"));
+}
+
+#[test]
+fn required_widget_emptiness_matches_each_input_type() {
+    assert!(required_widget_value_missing("textbox", &json!("  ")));
+    assert!(!required_widget_value_missing("textbox", &json!("Ada")));
+    assert!(required_widget_value_missing("dropdown", &json!("")));
+    assert!(required_widget_value_missing("radio", &Value::Null));
+    assert!(required_widget_value_missing("checkbox", &json!(false)));
+    assert!(!required_widget_value_missing("checkbox", &json!(true)));
+    assert!(required_widget_value_missing("checkbox-list", &json!([])));
+    assert!(!required_widget_value_missing("checkbox-list", &json!(["A"])));
+    assert!(required_widget_value_missing("directory-person", &json!({"name": " "})));
+    assert!(!required_widget_value_missing("directory-person", &json!("Ada")));
+    assert!(required_widget_value_missing("scanner-input", &json!("")));
+}
+
+/// Widget-level Required is independent of the table column. A missing required
+/// widget is refused with 400 and writes nothing. Optional widgets and layouts
+/// that never stored `required` keep accepting a blank answer.
+#[tokio::test]
+async fn required_widgets_reject_blank_submit_and_leave_optional_widgets_alone() {
+    let repo = temp_repo().await;
+    let (table, fields) = create_table(
+        &repo,
+        NewTable {
+            name: "Required widget form",
+            description: None,
+            fields: vec![
+                FieldInput { label: Some("Name".into()), field_type: Some("text".into()), required: Some(false), ..Default::default() },
+                FieldInput { label: Some("Note".into()), field_type: Some("text".into()), required: Some(false), ..Default::default() },
+            ],
+            source: "test",
+            template_id: None,
+            pii_level: None,
+            slug: None,
+            id: None,
+            kind: "submissions",
+            key_field: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let name_field = fields.iter().find(|field| field.label == "Name").unwrap();
+    let note_field = fields.iter().find(|field| field.label == "Note").unwrap();
+    let layout_id = uuid::Uuid::new_v4().to_string();
+    let mut layout: crate::models::Layout = serde_json::from_value(json!({
+        "id": layout_id, "name": "Required form", "interactive": true, "duration": 15,
+        "widgets": [
+            {"id": "name-box", "widget_type": "textbox", "x": 10.0, "y": 10.0, "w": 40.0, "h": 10.0, "z": 2,
+             "props": {"label": "Name", "required": true, "data_field_id": name_field.id}},
+            {"id": "note-box", "widget_type": "textbox", "x": 10.0, "y": 22.0, "w": 40.0, "h": 10.0, "z": 2,
+             "props": {"label": "Note", "data_field_id": note_field.id}},
+            {"id": "go", "widget_type": "button", "x": 10.0, "y": 36.0, "w": 20.0, "h": 8.0, "z": 3,
+             "props": {"label": "Submit", "action": "submit_page"}}
+        ]
+    })).unwrap();
+    repo.save_layout(&layout).await.unwrap();
+    set_binding(&repo, &layout_id, &LayoutBinding { table_id: Some(table.id.clone()), ..Default::default() }).await.unwrap();
+    attach_data_capture(&repo, &mut layout).await.unwrap();
+    let rev = repo.publish_layout_revision(&layout, Some("tester")).await.unwrap().revision;
+
+    let blank = submit_record(
+        &repo,
+        submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(rev), json!({ (name_field.key.clone()): "  ", (note_field.key.clone()): "" })),
+        true,
+        None,
+    ).await;
+    match blank {
+        Err(resp) => assert_eq!(resp.status(), StatusCode::BAD_REQUEST),
+        Ok(_) => panic!("blank required widget accepted"),
+    }
+    let (records, _) = list_records(&repo, &table.id, &RecordQuery::default(), &[], 10).await.unwrap();
+    assert!(records.is_empty(), "a refused required submit writes nothing");
+
+    let saved = submit_record(
+        &repo,
+        submit(&uuid::Uuid::new_v4().to_string(), &layout_id, Some(rev), json!({ (name_field.key.clone()): "Ada", (note_field.key.clone()): "" })),
+        true,
+        None,
+    ).await;
+    assert!(matches!(saved, Ok(SubmitOutcome::Saved(_))), "filled required widget with optional blank note saves");
+
+    let mut legacy: crate::models::Layout = serde_json::from_value(json!({
+        "id": uuid::Uuid::new_v4().to_string(), "name": "Legacy form", "interactive": true, "duration": 15,
+        "widgets": [
+            {"id": "legacy-name", "widget_type": "textbox", "x": 10.0, "y": 10.0, "w": 40.0, "h": 10.0, "z": 2,
+             "props": {"label": "Name", "data_field_id": name_field.id}},
+            {"id": "legacy-go", "widget_type": "button", "x": 10.0, "y": 36.0, "w": 20.0, "h": 8.0, "z": 3,
+             "props": {"label": "Submit", "action": "submit_page"}}
+        ]
+    })).unwrap();
+    repo.save_layout(&legacy).await.unwrap();
+    set_binding(&repo, &legacy.id, &LayoutBinding { table_id: Some(table.id.clone()), ..Default::default() }).await.unwrap();
+    attach_data_capture(&repo, &mut legacy).await.unwrap();
+    let legacy_rev = repo.publish_layout_revision(&legacy, Some("tester")).await.unwrap().revision;
+    let legacy_saved = submit_record(
+        &repo,
+        submit(&uuid::Uuid::new_v4().to_string(), &legacy.id, Some(legacy_rev), json!({ (name_field.key.clone()): "" })),
+        true,
+        None,
+    ).await;
+    assert!(matches!(legacy_saved, Ok(SubmitOutcome::Saved(_))), "layouts without required keep accepting a blank optional field");
 }

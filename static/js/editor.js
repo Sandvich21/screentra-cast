@@ -3428,13 +3428,17 @@ const Editor = {
     const selected = new Set(selectedKeys);
     const editableListed = Array.isArray(p.display_editable_columns) ? p.display_editable_columns : [];
     const editableAll = !editableListed.length;
+    const requiredListed = Array.isArray(p.display_required_columns) ? p.display_required_columns : [];
     const fieldLabel = (key) => fields.find((f) => f.key === key)?.label || key;
     const hasFilter = !!p.display_filter_key;
     const filterField = fields.find((f) => f.key === p.display_filter_key);
     const filterBool = !!(filterField && filterField.type === 'bool');
     const filterOp = p.display_filter_op === 'contains' || p.display_filter_op === 'filled' ? p.display_filter_op : 'equals';
     const valueNeeded = hasFilter && filterOp !== 'filled';
-    const orderHtml = selectedKeys.length ? `<div class="prop-group"><label>Displayed column order</label>${selectedKeys.map((key, index) => `<div style="display:flex;gap:.35rem;align-items:center;margin:.2rem 0"><span style="flex:1">${this.esc(fieldLabel(key))}</span><button type="button" class="btn btn-secondary btn-sm" data-display-column-up="${this.esc(key)}" ${index === 0 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} up">▲</button><button type="button" class="btn btn-secondary btn-sm" data-display-column-down="${this.esc(key)}" ${index === selectedKeys.length - 1 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} down">▼</button>${p.editable ? `<label style="display:flex;gap:.3rem;align-items:center;white-space:nowrap"><input type="checkbox" data-display-editable value="${this.esc(key)}" ${editableAll || editableListed.includes(key) ? 'checked' : ''}> Editable on kiosk</label>` : ''}</div>`).join('')}</div>` : '';
+    const orderHtml = selectedKeys.length ? `<div class="prop-group"><label>Displayed column order</label>${selectedKeys.map((key, index) => {
+      const canEdit = !!(p.editable && (editableAll || editableListed.includes(key)));
+      return `<div style="display:flex;gap:.35rem;align-items:center;margin:.2rem 0;flex-wrap:wrap"><span style="flex:1">${this.esc(fieldLabel(key))}</span><button type="button" class="btn btn-secondary btn-sm" data-display-column-up="${this.esc(key)}" ${index === 0 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} up">▲</button><button type="button" class="btn btn-secondary btn-sm" data-display-column-down="${this.esc(key)}" ${index === selectedKeys.length - 1 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} down">▼</button>${p.editable ? `<label style="display:flex;gap:.3rem;align-items:center;white-space:nowrap"><input type="checkbox" data-display-editable value="${this.esc(key)}" ${canEdit ? 'checked' : ''}> Editable on kiosk</label>` : ''}${canEdit ? `<label style="display:flex;gap:.3rem;align-items:center;white-space:nowrap"><input type="checkbox" data-display-required value="${this.esc(key)}" ${requiredListed.includes(key) ? 'checked' : ''}> Required</label>` : ''}</div>`;
+    }).join('')}<small class="tpl-field-help" style="display:block;color:#888;">Required is off for every column until you tick it. A required column cannot be saved blank. Yes/No columns always store Yes or No once edited; Required only refuses a blank cell, and No is allowed.</small></div>` : '';
     const dateFields = selectedKeys.map((key) => fields.find((f) => f.key === key)).filter((f) => f && (f.type === 'datetime' || f.type === 'date'));
     const formats = p.display_datetime_formats && typeof p.display_datetime_formats === 'object' ? p.display_datetime_formats : {};
     const customs = p.display_datetime_custom && typeof p.display_datetime_custom === 'object' ? p.display_datetime_custom : {};
@@ -3508,7 +3512,7 @@ const Editor = {
         };
       });
     };
-    bind('#display-table', (p, value) => Object.assign(p, { display_table_id: value, display_columns: [], display_editable_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '', display_filter_invert: false, display_datetime_formats: {}, display_datetime_custom: {}, display_datetime_tz: 'local' }), true);
+    bind('#display-table', (p, value) => Object.assign(p, { display_table_id: value, display_columns: [], display_editable_columns: [], display_required_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '', display_filter_invert: false, display_datetime_formats: {}, display_datetime_custom: {}, display_datetime_tz: 'local' }), true);
     if (!this._serverTimeZone && !this._serverTimeZonePending) {
       this._serverTimeZonePending = fetch('/api/system/time').then((r) => r.ok ? r.json() : null).then((info) => {
         this._serverTimeZone = info && info.timezone ? String(info.timezone) : '';
@@ -3592,6 +3596,7 @@ const Editor = {
         } else {
           p.display_columns = current.filter((key) => key !== input.value);
           if (Array.isArray(p.display_editable_columns)) p.display_editable_columns = p.display_editable_columns.filter((key) => key !== input.value);
+          if (Array.isArray(p.display_required_columns)) p.display_required_columns = p.display_required_columns.filter((key) => key !== input.value);
           pruneDatetime(p);
           this.selectedWidget = widget;
           this.saveCurrent(); refresh();
@@ -3626,6 +3631,22 @@ const Editor = {
         if (!widget) return;
         const p = widget.props || (widget.props = {});
         syncEditable(p, input.closest('#ix-dest-body') || input.closest('#interactive-props-content') || root);
+        if (!input.checked && Array.isArray(p.display_required_columns)) {
+          p.display_required_columns = p.display_required_columns.filter((key) => key !== input.value);
+          if (!p.display_required_columns.length) delete p.display_required_columns;
+        }
+        this.selectedWidget = widget;
+        this.saveCurrent(); this.renderCanvas();
+      };
+    });
+    root.querySelectorAll('[data-display-required]').forEach((input) => {
+      input.onchange = () => {
+        const widget = live();
+        if (!widget) return;
+        const p = widget.props || (widget.props = {});
+        const current = Array.isArray(p.display_required_columns) ? p.display_required_columns.filter((key) => key !== input.value) : [];
+        if (input.checked) current.push(input.value);
+        if (current.length) p.display_required_columns = current; else delete p.display_required_columns;
         this.selectedWidget = widget;
         this.saveCurrent(); this.renderCanvas();
       };

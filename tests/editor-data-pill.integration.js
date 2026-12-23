@@ -15,8 +15,8 @@ const html = read('static/index.html');
 const css = read('static/css/editor.css');
 
 assert.match(html, /editor\.css\?v=20261222-widget-data-scope/);
-assert.match(html, /editor\.js\?v=20261223-row-filter-invert/);
-assert.match(html, /editor-data\.js\?v=20261223-row-filter-invert/);
+assert.match(html, /editor\.js\?v=20261223-required-fields/);
+assert.match(html, /editor-data\.js\?v=20261223-required-fields/);
 assert.match(html, /interactive-editor\.css\?v=20261222-data-pill-all/);
 assert.match(editorSrc, /ixDataLinkLabelHtml/);
 assert.match(editorSrc, /ixAfterCanvasRender/);

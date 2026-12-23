@@ -776,6 +776,11 @@ pub(crate) async fn test_submit(repo: &ClientRepository, p: &SubmitPayload) -> R
     let mut layout = repo.get_layout(&p.layout_id).await.map_err(|e| OpError::Internal(e).into_response())?.ok_or_else(|| deny(StatusCode::NOT_FOUND, "Layout not found"))?;
     crate::interactive_data::attach_data_capture(repo, &mut layout).await.map_err(|e| e.into_response())?;
     let capture = layout.data_capture.clone().ok_or_else(|| deny(StatusCode::CONFLICT, "This layout does not send its data anywhere yet. Choose a destination under Properties."))?;
+    let snapshot = serde_json::to_value(&layout).unwrap_or(Value::Null);
+    let required_errors = crate::interactive_data::required_widget_errors(&snapshot, p);
+    if !required_errors.is_empty() {
+        return Err(crate::interactive_data::required_widget_refusal(&required_errors));
+    }
     let legacy = capture.get("destinations").is_none() && p.widget_values.is_empty();
     let wv = widget_values(p, &capture);
     let mut entries = entries_of(&capture);

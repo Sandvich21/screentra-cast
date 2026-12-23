@@ -191,9 +191,26 @@ async function previewTestSubmit(layout, stage, btn){
   if(typeof v==='string') v=v.trim();
   widgetValues[w.id]=v;
  });
+ var requiredErrors=(typeof RipleyInteractive!=='undefined'&&RipleyInteractive.requiredWidgetErrors)?RipleyInteractive.requiredWidgetErrors(layout.widgets||[], widgetValues):[];
  stage.querySelectorAll('.interactive-field-error').forEach(function(n){n.remove();});
  stage.querySelectorAll('[data-interactive-invalid]').forEach(function(n){n.removeAttribute('data-interactive-invalid');n.style.outline='';});
  var old=document.getElementById('preview-test-result'); if(old) old.remove();
+ if(requiredErrors.length){
+  requiredErrors.forEach(function(err){
+   var node=stage.querySelector('[data-interactive-widget-id="'+CSS.escape(String(err.widgetId||String(err.key||'').slice(2)))+'"]');
+   if(!node) return;
+   node.setAttribute('data-interactive-invalid','1');node.style.outline='3px solid #ef4444';
+   var tip=document.createElement('div');tip.className='interactive-field-error';tip.textContent=err.message||'Required';
+   tip.style.cssText='position:absolute;right:4px;bottom:4px;max-width:calc(100% - 8px);overflow:hidden;text-overflow:ellipsis;z-index:50;background:#ef4444;color:#fff;font:600 12px system-ui,sans-serif;padding:3px 8px;border-radius:6px;white-space:nowrap;pointer-events:none;';
+   node.appendChild(tip);
+  });
+  var names=requiredErrors.map(function(err){return err.label;}).join(', ');
+  previewShowTestResult({message:'Required: '+names,deliveries:[]},false);
+  if(msg){msg.textContent='Test: Required: '+names;msg.className='error';}
+  var first=stage.querySelector('[data-interactive-invalid] input, [data-interactive-invalid] select, [data-interactive-invalid] textarea');
+  if(first) try{first.focus();}catch(_e){}
+  return;
+ }
  var label=btn?btn.textContent:''; if(btn){btn.disabled=true;btn.textContent='Testing…';}
  var headers={'Content-Type':'application/json'};
  try{var tok=localStorage.getItem('signage.adminToken'); if(tok) headers['Authorization']='Bearer '+tok;}catch(_e){}

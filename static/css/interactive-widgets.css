@@ -36,6 +36,7 @@
   overflow: hidden;
 }
 .ix-label { line-height: 1.15; max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
+.ix-required, .interactive-required, .sc-sheet-required { color: #f87171; font-weight: 700; margin-left: 0.15em; }
 .ix-scrim-subtle { background: color-mix(in srgb, var(--ix-surface, #0f172a) 72%, transparent); padding: 0.15em 0.35em; border-radius: 0.35em; }
 .ix-scrim-solid { background: var(--ix-surface, #0f172a); color: var(--ix-surface-text, #f8fafc); padding: 0.15em 0.35em; border-radius: 0.35em; }
 .ix-input, .ix-select {

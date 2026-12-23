@@ -13,8 +13,8 @@ const html = read('static/index.html');
 const dataSrc = read('static/js/editor-data.js');
 const editorSrc = read('static/js/editor.js');
 
-assert.match(html, /editor-data\.js\?v=20261223-row-filter-invert/);
-assert.match(html, /editor\.js\?v=20261223-row-filter-invert/);
+assert.match(html, /editor-data\.js\?v=20261223-required-fields/);
+assert.match(html, /editor\.js\?v=20261223-required-fields/);
 assert.match(html, /editor\.css\?v=20261222-widget-data-scope/);
 assert.match(dataSrc, /Layout data settings/);
 assert.match(dataSrc, /This widget has no data properties/);
