@@ -13,6 +13,7 @@
 .templates-inspector input, .templates-inspector select, .templates-inspector label { max-width:100%; box-sizing:border-box; }
 .canvas-host-stage { flex:1; display:flex; align-items:center; justify-content:center; background:#0b1220; min-height:320px; }
 .canvas-host-board { position:relative; width:auto; height:min(68vh, 760px); max-width:100%; background:#fff; color:#111; overflow:visible; }
+.canvas-host-board.canvas-host-board-panel { height:auto; width:min(92%, 640px); max-height:min(68vh, 520px); }
 .canvas-host-stage { overflow:auto; }
 .canvas-host-safe { position:absolute; inset:4%; border:1px dashed #94a3b8; pointer-events:none; }
 .canvas-host-widget { position:absolute; border:1px solid #64748b; background:rgba(15,23,42,.06); overflow:visible; cursor:move; box-sizing:border-box; padding:2px; font:12px/1.2 sans-serif; }

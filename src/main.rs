@@ -12,6 +12,7 @@ mod db_tls;
 mod destinations;
 mod display;
 mod esign_bridge;
+mod hall_pass;
 mod discovery;
 mod fonts;
 mod layout_normalize;

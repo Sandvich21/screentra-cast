@@ -172,7 +172,7 @@
     this.stage.innerHTML = '';
     this.stage.classList.add('canvas-host-stage');
     const board = document.createElement('div');
-    board.className = 'canvas-host-board';
+    board.className = 'canvas-host-board' + (this.mode === 'hall_pass' ? ' canvas-host-board-panel' : '');
     board.style.aspectRatio = String(aspect);
     if (this.safeArea) {
       const safe = document.createElement('div');

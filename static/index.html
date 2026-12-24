@@ -9,7 +9,8 @@
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261222-data-pill-all">
     <link rel="stylesheet" href="/css/data-tables.css?v=20261222-data-reporting">
     <link rel="stylesheet" href="/css/labels.css?v=20261223-templates">
-    <link rel="stylesheet" href="/css/templates.css?v=20261223-templates3">
+    <link rel="stylesheet" href="/css/templates.css?v=20261224-hallpass">
+    <link rel="stylesheet" href="/css/hall-pass.css?v=20261224-hallpass">
 
 <style id="ripley-link-guard-style">
 .was-link,.ripley-was-link{display:inline-flex;align-items:center;gap:.45em;border:1px dashed rgba(125,211,252,.65);background:rgba(14,116,144,.16);color:#bae6fd;border-radius:999px;padding:.14em .55em;text-decoration:none;cursor:default;}
@@ -104,6 +105,9 @@
                 </li>
                 <li class="nav-link" data-page="widget-templates">
                     <span class="nav-icon">🎨</span><span class="nav-text">Templates</span>
+                </li>
+                <li class="nav-link" id="nav-hall-pass" data-page="hall-pass" hidden>
+                    <span class="nav-icon">🎫</span><span class="nav-text">Hall Pass</span>
                 </li>
                 <li class="nav-link" data-page="schedules">
                     <span class="nav-icon">⏰</span><span class="nav-text">Schedules</span>
@@ -561,6 +565,8 @@
             <div id="page-labels" class="page" hidden>
                 <div id="labels-root"></div>
             </div>
+
+            <div id="page-hall-pass" class="page"></div>
 
             <div id="page-printers" class="page">
                 <div id="printers-root"></div>
@@ -1177,7 +1183,7 @@
     <script src="/js/data-table-datetime.js?v=20261223-datetime-format"></script>
     <script src="/js/inspector-schema.js?v=20261223-rc21"></script>
     <script src="/js/editor.js?v=20261223-templates"></script>
-    <script src="/js/canvas-host.js?v=20261223-templates3"></script>
+    <script src="/js/canvas-host.js?v=20261224-hallpass"></script>
     <script src="/js/editor-data.js?v=20261223-rc21"></script>
     <script src="/js/widget-schemas.js?v=1789404930"></script>
     <script src="/js/widget-template-editor.js?v=1789404930"></script>
@@ -1202,8 +1208,9 @@
 <script defer src="/js/google-directory-admin.js?v=20261214-gdir"></script>
 <script defer src="/js/printers-admin.js?v=20261223-templates2"></script>
 <script defer src="/js/label-editor.js?v=20261223-templates"></script>
-<script defer src="/js/templates-page.js?v=20261223-templates3"></script>
-<script defer src="/js/app.js?v=20261223-templates3"></script>
+<script defer src="/js/templates-page.js?v=20261224-hallpass"></script>
+<script defer src="/js/hall-pass-admin.js?v=20261224-hallpass3"></script>
+<script defer src="/js/app.js?v=20261224-hallpass2"></script>
 <script defer src="/js/data-tables.js?v=20261223-label-print"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>

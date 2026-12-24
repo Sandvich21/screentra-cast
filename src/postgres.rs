@@ -54,6 +54,7 @@ const PRINTERS_MIGRATION: &str = include_str!("../migrations/postgres/0025_print
 const LABEL_TEMPLATES_MIGRATION: &str = include_str!("../migrations/postgres/0026_label_templates.sql");
 const PRINT_TRIGGERS_JOBS_MIGRATION: &str = include_str!("../migrations/postgres/0027_print_triggers_jobs.sql");
 const PAGE_TEMPLATES_MIGRATION: &str = include_str!("../migrations/postgres/0028_page_templates.sql");
+const HALL_PASS_MIGRATION: &str = include_str!("../migrations/postgres/0029_hall_pass.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -3363,6 +3364,7 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0026_label_templates", LABEL_TEMPLATES_MIGRATION),
         ("0027_print_triggers_jobs", PRINT_TRIGGERS_JOBS_MIGRATION),
         ("0028_page_templates", PAGE_TEMPLATES_MIGRATION),
+        ("0029_hall_pass", HALL_PASS_MIGRATION),
     ] {
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])

@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Hall pass add-on (`screentra.hall-pass`).** First-party package, shipped disabled. Adds a Hall Pass dashboard (destinations, capacity, overdue flags, test issue/return) and an **E-Paper Hall Pass** template type for Santek EZ Sign 4.2" 400×300 monochrome badges. PNG preview/download is active; NFC writer hardware is not wired yet. Docs: `docs/hall-pass.md`.
+
 ## [v0.1.22-rc.23] — 2026-12-23 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.23.md`](docs/release-notes/2026-12-23-0.1.22-rc.23.md). Not the latest stable release; `v0.1.20` is.

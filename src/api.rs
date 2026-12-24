@@ -1724,6 +1724,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         // E-sign bridge (screentra.esign-bridge package): a separate e-sign server (src/esign_bridge).
         .merge(crate::esign_bridge::api::router())
+        .merge(crate::hall_pass::api::router())
         .merge(crate::google_directory::router())
         .merge(crate::printing::router())
         .merge(crate::page_templates::router())

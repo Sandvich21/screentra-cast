@@ -459,6 +459,12 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     {
         return if is_unsafe_method(method) { "manage_layouts" } else { "data_view" };
     }
+    if path.starts_with("/api/hall-pass/") {
+        if path == "/api/hall-pass/history.csv" {
+            return "data_export";
+        }
+        return if is_unsafe_method(method) { "manage_layouts" } else { "data_view" };
+    }
     if path.starts_with("/api/esign-bridge/") {
         // The layout editor lists the forms; everything else is the e-sign admin's.
         if path.starts_with("/api/esign-bridge/templates") && method == "GET" {
@@ -933,6 +939,11 @@ mod authorization_tests {
         assert!(!role_has_capability("operator", "server_admin"));
         assert!(role_has_capability("admin", "server_admin"));
         assert_eq!(required_capability("/api/esign-bridge/templates/x/starter-layout", "POST"), "esign_manage");
+        assert_eq!(required_capability("/api/hall-pass/status", "GET"), "data_view");
+        assert_eq!(required_capability("/api/hall-pass/passes", "POST"), "manage_layouts");
+        assert_eq!(required_capability("/api/hall-pass/history.csv", "GET"), "data_export");
+        assert!(!is_open_path("/api/hall-pass/status", "GET"));
+        assert!(!is_open_path("/api/hall-pass/passes", "POST"));
         assert!(!role_has_capability("layout-manager", "esign_manage"));
         assert!(!is_open_path("/api/data/tables", "GET"));
         assert!(role_has_capability("layout-manager", "data_schema"));

@@ -181,6 +181,8 @@ async function waitForServerRestart(setStatus, opts = {}) {
                     return;
                 }
                 hideOverlay();
+                if (window.HallPassAdmin) window.HallPassAdmin.refreshStatus();
+                if (window.TemplatesPage && TemplatesPage.refreshList) TemplatesPage.refreshList();
                 // Refresh only the page the user is currently viewing. Hidden
                 // pages load lazily when opened instead of competing with the
                 // initial dashboard render.
@@ -687,6 +689,7 @@ const App = {
                 if (page === 'interactive-data' && window.DataTables) window.DataTables.load();
                 if (page === 'google-directory' && window.GoogleDirectoryAdmin) window.GoogleDirectoryAdmin.load();
                 if (page === 'printers' && window.PrintersAdmin) window.PrintersAdmin.load();
+                if (page === 'hall-pass' && window.HallPassAdmin) window.HallPassAdmin.load();
                 if (page === 'labels' && window.TemplatesPage) TemplatesPage.openLabelTab();
                 
             };

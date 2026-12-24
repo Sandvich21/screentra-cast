@@ -231,6 +231,7 @@ async fn template_library(State(repo): State<ClientRepository>) -> Result<Json<V
     for row in labels {
         items.push(json!({"type":"label","id": row[0].s(), "name": row[1].s(), "subtype": row[3].s(), "updated_at": row[2].s()}));
     }
+    items.extend(crate::hall_pass::store::library_items(&repo).await);
     Ok(Json(json!({"templates": items})))
 }
 
