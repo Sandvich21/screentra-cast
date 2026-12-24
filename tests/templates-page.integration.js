@@ -11,6 +11,10 @@ assert(index.includes('data-tab="all"') || read('static/js/templates-page.js').i
 assert(read('static/js/templates-page.js').includes('data-tab="widget"'), 'Widget tab');
 assert(read('static/js/templates-page.js').includes('data-tab="page"'), 'Layout Page tab');
 assert(read('static/js/templates-page.js').includes('data-tab="label"'), 'Label tab');
+assert(read('static/js/templates-page.js').includes('data-tab="hall_pass"'), 'E-Paper Hall Pass tab');
+assert(read('static/js/templates-page.js').includes('templates-tab-hall-pass'), 'hall pass tab gated');
+assert(read('static/index.html').includes('nav-hall-pass'), 'Hall Pass nav item');
+assert(read('static/js/hall-pass-admin.js').includes('Issue Test Pass'), 'test pass form');
 assert(read('static/js/templates-page.js').includes('templates-search'), 'search');
 assert(read('static/js/templates-page.js').includes('+ New') || index.includes('+ New'), 'new menu');
 assert(read('static/js/canvas-host.js').includes('LayoutModel.snapPosition'), 'shared snapping');

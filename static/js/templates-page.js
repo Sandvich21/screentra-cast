@@ -13,6 +13,8 @@
     tables: [],
     fields: [],
     dirty: false,
+    hallPassOn: false,
+    hallPassPresets: [],
   };
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -51,6 +53,7 @@
             <button type="button" data-new="page-interactive">New layout page template (Interactive)</button>
             <button type="button" data-new="label">New label template</button>
             <button type="button" data-new="label-auto">Auto-generate label</button>
+            <button type="button" data-new="hall-pass" id="tpl-new-hall-pass" hidden>New E-Paper Hall Pass</button>
           </div>
         </div>`);
     }
@@ -62,6 +65,7 @@
             <button type="button" class="btn btn-secondary btn-sm" data-tab="widget">Widget</button>
             <button type="button" class="btn btn-secondary btn-sm" data-tab="page">Layout Page</button>
             <button type="button" class="btn btn-secondary btn-sm" data-tab="label">Label</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-tab="hall_pass" id="templates-tab-hall-pass" hidden>E-Paper Hall Pass</button>
           </div>
           <input type="search" id="templates-search" placeholder="Search templates" style="min-width:180px;">
           <span id="templates-save-status" role="status"></span>
@@ -86,6 +90,22 @@
               <label><input type="checkbox" id="templates-label-mono"> Monochrome preview</label>
               <button type="button" class="btn btn-secondary btn-sm" id="templates-label-preview">Preview with sample</button>
             </span>
+            <span id="templates-hall-tools" hidden>
+              <label>Preset <select id="templates-hall-preset"></select></label>
+              <label>Width <input id="templates-hall-w" type="number" min="64" max="800" style="width:5rem;"></label>
+              <label>Height <input id="templates-hall-h" type="number" min="64" max="800" style="width:5rem;"></label>
+              <label>Color <select id="templates-hall-color"><option value="bw">B/W</option><option value="bwr">B/W/Red</option></select></label>
+              <label>Identifier <select id="templates-hall-id">
+                <option value="first_last_initial">First name + last initial</option>
+                <option value="initials">Initials</option>
+                <option value="pass_id">Pass ID only</option>
+                <option value="full_name">Full name</option>
+              </select></label>
+              <label><input type="checkbox" id="templates-hall-dither"> Dither</label>
+              <label><input type="checkbox" id="templates-hall-qr" checked> Pass ID / QR</label>
+              <label>State <select id="templates-hall-state"><option value="active">Active pass</option><option value="idle">Idle / checked-in</option></select></label>
+              <button type="button" class="btn btn-secondary btn-sm" id="templates-hall-preview">Preview badge</button>
+            </span>
           </div>
           <div class="templates-rulers" id="templates-rulers"></div>
           <div class="templates-main">
@@ -100,7 +120,23 @@
     }
   }
 
+  async function refreshHallPassGate() {
+    try {
+      const status = await api('GET', '/api/hall-pass/status');
+      S.hallPassOn = !!status.addon_active;
+      S.hallPassPresets = status.presets || [];
+    } catch (_) {
+      S.hallPassOn = false;
+    }
+    const tab = document.getElementById('templates-tab-hall-pass');
+    const neu = document.getElementById('tpl-new-hall-pass');
+    if (tab) tab.hidden = !S.hallPassOn;
+    if (neu) neu.hidden = !S.hallPassOn;
+    if (!S.hallPassOn && S.tab === 'hall_pass') S.tab = 'all';
+  }
+
   async function refreshList() {
+    await refreshHallPassGate();
     const [library, widgets] = await Promise.all([
       api('GET', '/api/template-library').catch(() => ({ templates: [] })),
       API.listWidgetPresets().catch(() => []),
@@ -128,7 +164,7 @@
     const items = filteredItems();
     list.innerHTML = items.map((item) => `
       <div class="templates-item${S.current && S.current.id === item.id && S.current.type === item.type ? ' active' : ''}" data-type="${esc(item.type)}" data-id="${esc(item.id)}">
-        <div class="templates-badge">${item.type === 'page' ? 'Layout Page' : item.type}</div>
+        <div class="templates-badge">${item.type === 'page' ? 'Layout Page' : item.type === 'hall_pass' ? 'E-Paper Hall Pass' : item.type}</div>
         <div>${esc(item.name)}</div>
         <div class="templates-badge">${esc(item.subtype || '')}</div>
       </div>`).join('') || '<p style="color:#888;padding:.5rem;">No templates match.</p>';
@@ -159,6 +195,7 @@
     showWidgetEditor(false);
     if (type === 'page') await openPage(id);
     if (type === 'label') await openLabel(id);
+    if (type === 'hall_pass') await openHallPass(id);
   }
 
   function mountWidgetCanvas() {
@@ -235,6 +272,8 @@
     document.getElementById('templates-doc-name').value = S.current.name;
     document.getElementById('templates-create-layout').hidden = false;
     document.getElementById('templates-label-tools').hidden = true;
+    const hallToolsOff = document.getElementById('templates-hall-tools');
+    if (hallToolsOff) hallToolsOff.hidden = true;
     document.getElementById('templates-rulers').textContent = (layout.canvas_orientation || 'landscape') + ' · ' + (layout.interactive ? 'Interactive' : 'Signage') + ' · live table, print, and e-sign links are cleared on save';
     document.getElementById('templates-palette').innerHTML = ['text', 'image', 'clock', 'rectangle', 'textbox', 'button', 'dropdown'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('');
     const widgets = (layout.widgets || []).map((w) => ({ id: w.id, widget_type: w.widget_type || w.type, x: w.x, y: w.y, w: w.w, h: w.h, z: w.z, props: w.props || {} }));
@@ -260,6 +299,8 @@
     document.getElementById('templates-doc-name').value = tpl.name || '';
     document.getElementById('templates-create-layout').hidden = true;
     document.getElementById('templates-label-tools').hidden = false;
+    const hallToolsLabel = document.getElementById('templates-hall-tools');
+    if (hallToolsLabel) hallToolsLabel.hidden = true;
     const sizeSel = document.getElementById('templates-label-size');
     sizeSel.innerHTML = S.sizes.map((s) => `<option value="${esc(s.id)}" ${tpl.size_id === s.id ? 'selected' : ''}>${esc((s.dk_code || '') + ' ' + s.name)}</option>`).join('');
     const tableSel = document.getElementById('templates-label-table');
@@ -276,6 +317,75 @@
     bindSharedChrome();
     bindPalette();
     bindLabelTools();
+  }
+
+  async function openHallPass(id) {
+    const tpl = await api('GET', '/api/hall-pass/templates/' + encodeURIComponent(id));
+    S.current = { type: 'hall_pass', id, hall: tpl, idle: false };
+    document.getElementById('templates-doc-name').value = tpl.name || '';
+    document.getElementById('templates-create-layout').hidden = true;
+    document.getElementById('templates-label-tools').hidden = true;
+    const tools = document.getElementById('templates-hall-tools');
+    if (tools) tools.hidden = false;
+    const presetSel = document.getElementById('templates-hall-preset');
+    const presets = S.hallPassPresets.length ? S.hallPassPresets : [{ id: 'santek_se0420c1', label: 'Santek EZ Sign 4.2" B/W (SE0420C1)', width: 400, height: 300, color_mode: 'bw' }];
+    presetSel.innerHTML = presets.map((p) => `<option value="${esc(p.id)}" ${tpl.preset === p.id ? 'selected' : ''}>${esc(p.label)}</option>`).join('');
+    document.getElementById('templates-hall-w').value = tpl.width || 400;
+    document.getElementById('templates-hall-h').value = tpl.height || 300;
+    document.getElementById('templates-hall-color').value = tpl.color_mode === 'bwr' ? 'bwr' : 'bw';
+    document.getElementById('templates-hall-id').value = tpl.identifier_mode || 'first_last_initial';
+    document.getElementById('templates-hall-dither').checked = !!tpl.dither;
+    document.getElementById('templates-hall-qr').checked = tpl.show_qr !== false;
+    document.getElementById('templates-hall-state').value = 'active';
+    const w = Number(tpl.width) || 400, h = Number(tpl.height) || 300;
+    document.getElementById('templates-rulers').textContent = `${w} × ${h} px · exact panel pixels · ${tpl.color_mode === 'bwr' ? 'B/W/Red' : 'strict B/W #000/#FFF'} · threshold${tpl.dither ? ' + dither' : ''}`;
+    document.getElementById('templates-palette').innerHTML = ['text', 'image', 'qr', 'rectangle', 'line'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('');
+    const widgets = ((tpl.widgets) || []).map((wd) => Object.assign({}, wd));
+    ensureHost('hall_pass', { width: w, height: h }, widgets);
+    const stage = document.querySelector('#templates-canvas .canvas-host-board') || document.getElementById('templates-canvas');
+    if (stage) { stage.style.filter = 'grayscale(1) contrast(1.4)'; stage.style.background = '#fff'; }
+    bindSharedChrome();
+    bindPalette();
+    bindHallTools();
+  }
+
+  function bindHallTools() {
+    const applyPreset = () => {
+      const preset = (S.hallPassPresets || []).find((p) => p.id === document.getElementById('templates-hall-preset').value);
+      if (preset && preset.id !== 'custom') {
+        document.getElementById('templates-hall-w').value = preset.width;
+        document.getElementById('templates-hall-h').value = preset.height;
+        document.getElementById('templates-hall-color').value = preset.color_mode;
+      }
+      S.dirty = true;
+    };
+    const preset = document.getElementById('templates-hall-preset'); if (preset) preset.onchange = applyPreset;
+    const state = document.getElementById('templates-hall-state');
+    if (state) state.onchange = () => {
+      if (!S.current || !S.current.hall) return;
+      S.current.idle = state.value === 'idle';
+      const widgets = (S.current.idle ? S.current.hall.idle_widgets : S.current.hall.widgets) || [];
+      const w = Number(document.getElementById('templates-hall-w').value) || 400;
+      const h = Number(document.getElementById('templates-hall-h').value) || 300;
+      ensureHost('hall_pass', { width: w, height: h }, widgets.map((wd) => Object.assign({}, wd)));
+    };
+    const preview = document.getElementById('templates-hall-preview');
+    if (preview) preview.onclick = previewHallPass;
+  }
+
+  async function previewHallPass() {
+    await saveCurrent();
+    const idle = document.getElementById('templates-hall-state').value === 'idle';
+    const res = await api('POST', '/api/hall-pass/preview', {
+      template_id: S.current.id, idle,
+      student_name: 'Jordan Miller', destination: 'Nurse', origin_room: '204',
+      identifier_mode: document.getElementById('templates-hall-id').value,
+      dither: document.getElementById('templates-hall-dither').checked,
+    }, true);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const box = document.getElementById('templates-preview-box');
+    box.innerHTML = `<div>Server e-paper preview (${idle ? 'idle / checked-in' : 'active pass'})</div><img alt="Hall pass preview" src="${url}" style="image-rendering:pixelated;max-width:100%;background:#fff;">`;
   }
 
   function renderModeInspector() {
@@ -297,6 +407,24 @@
         <label>Built-in <select id="insp-built"><option value="">None</option><option value="submitted_at" ${binding.builtin_key === 'submitted_at' ? 'selected' : ''}>Submitted date/time</option><option value="record_id" ${binding.builtin_key === 'record_id' ? 'selected' : ''}>Short record id</option><option value="client_name" ${binding.builtin_key === 'client_name' ? 'selected' : ''}>Client/kiosk name</option></select></label>
         ${w.widget_type === 'image' ? `<label>Image URL <input id="insp-src" value="${esc(p.url || p.src || '')}"></label>` : ''}
         ${w.widget_type === 'rectangle' ? `<label><input id="insp-fill" type="checkbox" ${p.fill ? 'checked' : ''}> Fill rectangle</label>` : ''}
+      </div>`;
+    } else if (w && S.current && S.current.type === 'hall_pass') {
+      const p = w.props || {};
+      extra = `<div data-mode-inspector>
+        <label>Text <input id="insp-text" value="${esc(p.text || '')}"></label>
+        <label>Prefix <input id="insp-prefix" value="${esc(p.prefix || '')}"></label>
+        <label>Font size <input id="insp-size" type="number" value="${esc(p.font_size || 16)}"></label>
+        <label><input id="insp-bold" type="checkbox" ${p.bold ? 'checked' : ''}> Bold</label>
+        <label>Align <select id="insp-align"><option value="left" ${!p.align || p.align === 'left' ? 'selected' : ''}>left</option><option value="center" ${p.align === 'center' ? 'selected' : ''}>center</option><option value="right" ${p.align === 'right' ? 'selected' : ''}>right</option></select></label>
+        <label>Built-in <select id="insp-built"><option value="">Static text</option>
+          <option value="student" ${p.builtin_key === 'student' ? 'selected' : ''}>Student identifier</option>
+          <option value="destination" ${p.builtin_key === 'destination' ? 'selected' : ''}>Destination</option>
+          <option value="origin" ${p.builtin_key === 'origin' ? 'selected' : ''}>Origin room</option>
+          <option value="departed" ${p.builtin_key === 'departed' ? 'selected' : ''}>Departure time</option>
+          <option value="return_by" ${p.builtin_key === 'return_by' ? 'selected' : ''}>Return-by time</option>
+          <option value="pass_id" ${p.builtin_key === 'pass_id' ? 'selected' : ''}>Pass ID</option>
+          <option value="route_map" ${p.builtin_key === 'route_map' ? 'selected' : ''}>Route map</option>
+        </select></label>
       </div>`;
     } else if (w && S.current && S.current.type === 'page') {
       const p = w.props || {};
@@ -328,6 +456,13 @@
       const fmt = document.getElementById('insp-fmt'); if (fmt) p.format = fmt.value;
       const src = document.getElementById('insp-src'); if (src) { p.url = src.value; p.src = src.value; }
       const fill = document.getElementById('insp-fill'); if (fill) p.fill = fill.checked;
+      if (S.current && S.current.type === 'hall_pass') {
+        const built = document.getElementById('insp-built');
+        if (built && built.value) { p.source = 'builtin'; p.builtin_key = built.value; }
+        else { p.source = 'static'; }
+        if (S.current.idle) S.current.hall.idle_widgets = S.host.getWidgets();
+        else S.current.hall.widgets = S.host.getWidgets();
+      }
       if (S.current && S.current.type === 'label') {
         S.current.label.bindings = (S.current.label.bindings || []).filter((b) => b.widget_id !== w.id);
         const field = document.getElementById('insp-field');
@@ -413,6 +548,21 @@
         monochrome_preview: document.getElementById('templates-label-mono').checked,
         widgets: S.host.getWidgets(), bindings: label.bindings || [],
       });
+    } else if (S.current.type === 'hall_pass') {
+      const hall = S.current.hall;
+      if (S.current.idle) hall.idle_widgets = S.host.getWidgets();
+      else hall.widgets = S.host.getWidgets();
+      await api('PUT', '/api/hall-pass/templates/' + encodeURIComponent(S.current.id), {
+        name,
+        preset: document.getElementById('templates-hall-preset').value,
+        width: Number(document.getElementById('templates-hall-w').value),
+        height: Number(document.getElementById('templates-hall-h').value),
+        color_mode: document.getElementById('templates-hall-color').value,
+        dither: document.getElementById('templates-hall-dither').checked,
+        identifier_mode: document.getElementById('templates-hall-id').value,
+        show_qr: document.getElementById('templates-hall-qr').checked,
+        widgets: hall.widgets, idle_widgets: hall.idle_widgets,
+      });
     }
     S.dirty = false;
     if (S.host) S.host.markSaved();
@@ -443,6 +593,7 @@
     if (!S.current || !confirm('Delete this template?')) return;
     if (S.current.type === 'page') await api('DELETE', '/api/templates/' + encodeURIComponent(S.current.id));
     if (S.current.type === 'label') await api('DELETE', '/api/label-templates/' + encodeURIComponent(S.current.id));
+    if (S.current.type === 'hall_pass') await api('DELETE', '/api/hall-pass/templates/' + encodeURIComponent(S.current.id));
     S.current = null;
     await refreshList();
   }
@@ -482,6 +633,12 @@
       const t = await api('POST', '/api/label-templates', { name: 'New label', size_id: 'dk-1201', widgets: [{ id: 'title-' + Date.now(), widget_type: 'text', x: 5, y: 5, w: 90, h: 12, z: 1, props: { text: 'VISITOR', font_size: 22, align: 'center' } }] });
       await refreshList();
       await openItem('label', t.layout_id);
+      return;
+    }
+    if (kind === 'hall-pass') {
+      const t = await api('POST', '/api/hall-pass/templates', { name: 'E-Paper Hall Pass', preset: 'santek_se0420c1', identifier_mode: 'first_last_initial' });
+      await refreshList();
+      await openItem('hall_pass', t.id);
       return;
     }
     if (kind === 'label-auto') {
@@ -540,5 +697,5 @@
 
   function openLabelTab() { return load('label'); }
 
-  window.TemplatesPage = { load, openLabelTab, setTab, openItem, mountWidgetCanvas, refreshList };
+  window.TemplatesPage = { load, openLabelTab, setTab, openItem, mountWidgetCanvas, refreshList, refreshHallPassGate };
 })();

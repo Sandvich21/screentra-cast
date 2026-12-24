@@ -39,8 +39,9 @@ fn response_error(error: &PkgError) -> (StatusCode, String) {
 }
 
 async fn record(state: &RuntimeState, principal: &crate::middleware::AuthenticatedPrincipal, events: &[AuditEvent]) {
-    // Any package change may switch the e-sign bridge on or off.
+    // Any package change may switch the e-sign bridge or hall pass on or off.
     crate::esign_bridge::invalidate();
+    crate::hall_pass::invalidate();
     for event in events {
         audit_addon_event(state, principal, event.event_type, &event.target, event.outcome, &event.detail).await;
     }
@@ -246,6 +247,7 @@ async fn toggle(
         .await
         .map_err(|_| internal_server_error())?;
     crate::esign_bridge::invalidate();
+    crate::hall_pass::invalidate();
     if !enable {
         // Take effect at once: kill provider helpers / service processes instead of waiting for the sweep.
         crate::addon_runtime::http::stop_addon(&stop_id).await;
