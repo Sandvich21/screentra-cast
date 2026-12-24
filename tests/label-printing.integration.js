@@ -12,9 +12,9 @@ assert(!index.includes('data-page="labels"'), 'Labels sidebar item should be rem
 assert(index.includes('>Templates<'), 'Templates nav rename');
 assert(index.includes('data-page="widget-templates"'), 'Templates keeps widget-templates routing key');
 assert(index.includes('printers-admin.js?v=20261223-templates2'), 'printers cache bust');
-assert(index.includes('templates-page.js?v=20261223-templates3'), 'templates page cache bust');
-assert(index.includes('canvas-host.js?v=20261223-templates3'), 'canvas host cache bust');
-assert(index.includes('templates.css?v=20261223-templates3'), 'templates css cache bust');
+assert(index.includes('templates-page.js?v=20261224-hallpass'), 'templates page cache bust');
+assert(index.includes('canvas-host.js?v=20261224-hallpass'), 'canvas host cache bust');
+assert(index.includes('templates.css?v=20261224-hallpass'), 'templates css cache bust');
 
 const player = read('static/player.html');
 assert(player.includes('player.js?v=20261223-label-print'), 'player cache bust');
