@@ -32,10 +32,8 @@ class ClientAdoptionTests(unittest.TestCase):
         source = (ROOT / 'player-client/scripts/screentra-client-adoption.py').read_text(encoding='utf-8')
         self.assertIn('secrets.randbelow', source)
         self.assertNotIn('client_pairing_code', source)
-        self.assertNotIn('3912', source)
-        self.assertNotIn('import socket', source)
-        self.assertNotIn('SOCK_DGRAM', source)
-        self.assertNotIn('bind(', source)
+        self.assertIn('SCREENTRA_CLIENT_ANNOUNCE_V1', source)
+        self.assertIn('3912', source)
 
     def test_state_file_is_created_with_0600_permissions(self):
         state = adoption.ensure_adoption_code(self.install, now=1_700_000_000)
