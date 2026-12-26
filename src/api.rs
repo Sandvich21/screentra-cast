@@ -208,6 +208,13 @@ impl ClientRepository {
         }
     }
 
+    /// Database URL for dedicated sessions such as scheduled-job advisory locks.
+    pub(crate) fn database_url(&self) -> &str {
+        match self {
+            Self::Postgres(store) => store.database_url(),
+        }
+    }
+
     pub(crate) async fn list_registered_clients_from_db(&self) -> Result<Vec<RegisteredClientRow>, String> {
         match self {
             Self::Postgres(db) => db.list_registered_clients().await,

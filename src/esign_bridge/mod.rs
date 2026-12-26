@@ -566,23 +566,33 @@ pub fn spawn_monitor(repo: ClientRepository) {
             tokio::time::sleep(Duration::from_secs(30)).await;
             if crate::maintenance::writes_paused() { continue; }
             if !mode_active() || load_config(&repo).await.ok().flatten().is_none() { continue; }
-            let peer = load_config(&repo).await.ok().flatten().map(|c| c.peer_id).unwrap_or_default();
-            let was = health_of(&peer).reachable;
-            let ok = ping(&repo).await.is_ok();
-            if ok {
-                if was != Some(true) || queue_counts(&repo).await["pending"].as_i64().unwrap_or(0) > 0 {
-                    match drain_now(&repo).await {
-                        Ok(n) if n > 0 => log::info!("e-sign bridge: sent {n} waiting entr{}", if n == 1 { "y" } else { "ies" }),
-                        Ok(_) => {}
-                        Err(e) => log::warn!("e-sign bridge: could not drain the queue: {e}"),
+            let Some(()) = crate::advisory_lock::try_with_job_lock_for_repo(
+                &repo,
+                crate::advisory_lock::JOB_ESIGN_MONITOR,
+                || async {
+                    let peer = load_config(&repo).await.ok().flatten().map(|c| c.peer_id).unwrap_or_default();
+                    let was = health_of(&peer).reachable;
+                    let ok = ping(&repo).await.is_ok();
+                    if ok {
+                        if was != Some(true) || queue_counts(&repo).await["pending"].as_i64().unwrap_or(0) > 0 {
+                            match drain_now(&repo).await {
+                                Ok(n) if n > 0 => log::info!("e-sign bridge: sent {n} waiting entr{}", if n == 1 { "y" } else { "ies" }),
+                                Ok(_) => {}
+                                Err(e) => log::warn!("e-sign bridge: could not drain the queue: {e}"),
+                            }
+                        }
+                        if last_sync.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
+                            match sync_displays(&repo).await { Ok(_) => last_sync = Some(Instant::now()), Err(e) => log::warn!("e-sign bridge: display sync failed: {}", e.message()) }
+                        }
+                    } else if was != Some(false) {
+                        log::warn!("e-sign bridge: e-sign server unreachable: {}", health_of(&peer).last_error.unwrap_or_default());
                     }
-                }
-                if last_sync.is_none_or(|t| t.elapsed() > Duration::from_secs(600)) {
-                    match sync_displays(&repo).await { Ok(_) => last_sync = Some(Instant::now()), Err(e) => log::warn!("e-sign bridge: display sync failed: {}", e.message()) }
-                }
-            } else if was != Some(false) {
-                log::warn!("e-sign bridge: e-sign server unreachable: {}", health_of(&peer).last_error.unwrap_or_default());
-            }
+                },
+            )
+            .await
+            else {
+                continue;
+            };
         }
     });
 }

@@ -28,6 +28,7 @@ mod observability;
 mod oidc;
 mod player_boot;
 mod postgres;
+mod advisory_lock;
 mod rate_limit;
 mod schedule;
 mod shutdown;
@@ -809,6 +810,7 @@ async fn main() {
     // Phase 6: legacy `rtsp-stream` camera widgets become screentra.camera cameras (one-time, idempotent).
     crate::api::migrate_legacy_layouts(&runtime_state.client_repository()).await;
     // Starts the add-on runtime (on by default since Phase 3), its scheduler and, when opted in, the service supervisor.
+    crate::advisory_lock::remember_database_url(runtime_state.postgres_store().database_url());
     crate::addon_runtime::http::init_background();
 
     let scheduler_repository = runtime_state.client_repository();
@@ -1168,8 +1170,8 @@ async fn refresh_repository_news_feeds(
 ///   * Count stale clients every 15 minutes (for the /api/system/health
 ///     endpoint to surface a "stale_clients" count).
 /// Both operations are O(N) over small tables and complete in well
-/// under a millisecond on the live DB. Cheap enough to run in every
-/// replica without coordination.
+/// under a millisecond on the live DB. A session advisory lock keeps
+/// at most one node in a shared-database cluster running the tick.
 pub(crate) async fn run_maintenance_loop(
     repository: crate::api::ClientRepository,
     auth_repository: crate::auth::AuthRepository,
@@ -1188,49 +1190,59 @@ pub(crate) async fn run_maintenance_loop(
             log::debug!("Maintenance: skipping write tick while read-only maintenance is on");
             continue;
         }
-        match auth_repository.purge_expired_sessions().await {
-            Ok(n) if n > 0 => log::info!("Maintenance: purged {n} expired sessions"),
-            Ok(_) => {}
-            Err(e) => log::warn!("Maintenance: purge_expired_sessions failed: {e}"),
-        }
-        // Count stale clients (no heartbeat in the last 5 minutes).
-        // We don't write anything here - the API just reads the count.
-        match repository
-            .count_stale_clients(crate::checkin::stale_threshold_secs())
-            .await
-        {
-            Ok(n) => log::debug!("Maintenance: {n} clients have last_seen > 5m ago"),
-            Err(e) => log::warn!("Maintenance: count_stale_clients failed: {e}"),
-        }
-        match crate::interactive_data::purge_expired_tables(&repository).await {
-            Ok(n) if n > 0 => log::info!("Maintenance: permanently removed {n} data tables past the 30-day deletion window"),
-            Ok(_) => {}
-            Err(e) => log::warn!("Maintenance: purge_expired_tables failed: {e}"),
-        }
-        match crate::interactive_data::reporting::prune_expired_events(&repository).await {
-            Ok(n) if n > 0 => log::info!("Maintenance: pruned {n} expired data reporting events"),
-            Ok(_) => {}
-            Err(e) => log::warn!("Maintenance: prune_expired_events failed: {e}"),
-        }
-        match crate::printing::cleanup(&repository).await {
-            Ok((images, history)) if images > 0 || history > 0 => {
-                log::info!("Maintenance: removed {images} print images and {history} expired print jobs");
-            }
-            Ok(_) => {}
-            Err(e) => log::warn!("Maintenance: print cleanup failed: {e}"),
-        }
-        // Refresh news feeds every 5 minutes. The fetch is HTTP and can
-        // be slow, so we run it on a blocking task so the rest of the
-        // maintenance loop (and the rest of the server) keeps making
-        // progress.
-        if last_news_refresh.elapsed() >= std::time::Duration::from_secs(5 * 60) {
-            last_news_refresh = std::time::Instant::now();
-            match refresh_repository_news_feeds(&repository, 5 * 60).await {
-                Ok(n) if n > 0 => log::info!("Maintenance: refreshed {n} news feeds"),
-                Ok(_) => log::debug!("Maintenance: no news feeds needed refresh"),
-                Err(e) => log::warn!("Maintenance: news refresh failed: {e}"),
-            }
-        }
+        let Some(()) = crate::advisory_lock::try_with_job_lock_for_repo(
+            &repository,
+            crate::advisory_lock::JOB_MAINTENANCE,
+            || async {
+                match auth_repository.purge_expired_sessions().await {
+                    Ok(n) if n > 0 => log::info!("Maintenance: purged {n} expired sessions"),
+                    Ok(_) => {}
+                    Err(e) => log::warn!("Maintenance: purge_expired_sessions failed: {e}"),
+                }
+                // Count stale clients (no heartbeat in the last 5 minutes).
+                // We don't write anything here - the API just reads the count.
+                match repository
+                    .count_stale_clients(crate::checkin::stale_threshold_secs())
+                    .await
+                {
+                    Ok(n) => log::debug!("Maintenance: {n} clients have last_seen > 5m ago"),
+                    Err(e) => log::warn!("Maintenance: count_stale_clients failed: {e}"),
+                }
+                match crate::interactive_data::purge_expired_tables(&repository).await {
+                    Ok(n) if n > 0 => log::info!("Maintenance: permanently removed {n} data tables past the 30-day deletion window"),
+                    Ok(_) => {}
+                    Err(e) => log::warn!("Maintenance: purge_expired_tables failed: {e}"),
+                }
+                match crate::interactive_data::reporting::prune_expired_events(&repository).await {
+                    Ok(n) if n > 0 => log::info!("Maintenance: pruned {n} expired data reporting events"),
+                    Ok(_) => {}
+                    Err(e) => log::warn!("Maintenance: prune_expired_events failed: {e}"),
+                }
+                match crate::printing::cleanup(&repository).await {
+                    Ok((images, history)) if images > 0 || history > 0 => {
+                        log::info!("Maintenance: removed {images} print images and {history} expired print jobs");
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("Maintenance: print cleanup failed: {e}"),
+                }
+                // Refresh news feeds every 5 minutes. The fetch is HTTP and can
+                // be slow, so we run it on a blocking task so the rest of the
+                // maintenance loop (and the rest of the server) keeps making
+                // progress.
+                if last_news_refresh.elapsed() >= std::time::Duration::from_secs(5 * 60) {
+                    last_news_refresh = std::time::Instant::now();
+                    match refresh_repository_news_feeds(&repository, 5 * 60).await {
+                        Ok(n) if n > 0 => log::info!("Maintenance: refreshed {n} news feeds"),
+                        Ok(_) => log::debug!("Maintenance: no news feeds needed refresh"),
+                        Err(e) => log::warn!("Maintenance: news refresh failed: {e}"),
+                    }
+                }
+            },
+        )
+        .await
+        else {
+            continue;
+        };
     }
 }
 

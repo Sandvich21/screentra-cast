@@ -297,18 +297,30 @@ pub async fn run_repository_scheduler(repository: crate::api::ClientRepository) 
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
     loop {
         interval.tick().await;
-        if crate::maintenance::writes_paused() {
-            continue;
-        }
-        if let Err(e) = apply_repository_schedules_at(
-            &repository,
-            Local::now(),
-        )
-        .await
-        {
-            log::error!("Scheduler error: {e}");
-        }
+        run_repository_scheduler_tick(&repository).await;
     }
+}
+
+/// One scheduler tick. Read-only maintenance skips the tick without taking the
+/// cluster lock. When another node holds `screentra.job.schedule_runner`, the
+/// tick is skipped. Returns whether this process ran the schedule pass.
+pub(crate) async fn run_repository_scheduler_tick(
+    repository: &crate::api::ClientRepository,
+) -> bool {
+    if crate::maintenance::writes_paused() {
+        return false;
+    }
+    crate::advisory_lock::try_with_job_lock_for_repo(
+        repository,
+        crate::advisory_lock::JOB_SCHEDULE_RUNNER,
+        || async {
+            if let Err(e) = apply_repository_schedules_at(repository, Local::now()).await {
+                log::error!("Scheduler error: {e}");
+            }
+        },
+    )
+    .await
+    .is_some()
 }
 
 async fn apply_repository_schedules_at(
@@ -1318,6 +1330,67 @@ mod tests {
             .unwrap()
             .expect("assignment should now exist");
         assert_eq!(assignment.layout_id.as_deref(), Some("layout-A"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_tick_skips_when_advisory_lock_is_held() {
+        let sched = active_schedule("s-lock", "LockDisplay", "layout-lock");
+        let db = fresh_db().await;
+        insert_layout(&db, "layout-lock").await;
+        db.create_schedule(&sched).await.expect("create_schedule");
+        let repo = crate::api::ClientRepository::Postgres(db.clone());
+        let held = crate::advisory_lock::try_acquire(
+            db.database_url(),
+            crate::advisory_lock::JOB_SCHEDULE_RUNNER,
+        )
+        .await
+        .expect("hold schedule lock")
+        .expect("schedule lock should be free");
+        assert!(
+            !run_repository_scheduler_tick(&repo).await,
+            "held lock must skip the scheduler tick"
+        );
+        assert!(
+            db.get_display_assignment("LockDisplay")
+                .await
+                .unwrap()
+                .is_none(),
+            "skipped tick must not apply the schedule"
+        );
+        held.release().await;
+        assert!(run_repository_scheduler_tick(&repo).await);
+        let assignment = db
+            .get_display_assignment("LockDisplay")
+            .await
+            .unwrap()
+            .expect("assignment after the lock is released");
+        assert_eq!(assignment.layout_id.as_deref(), Some("layout-lock"));
+    }
+
+    #[tokio::test]
+    async fn scheduler_tick_still_skips_during_read_only_maintenance() {
+        let _lock = crate::maintenance::TEST_LOCK.lock().await;
+        let sched = active_schedule("s-ro", "RoDisplay", "layout-ro");
+        let db = fresh_db().await;
+        insert_layout(&db, "layout-ro").await;
+        db.create_schedule(&sched).await.expect("create_schedule");
+        let repo = crate::api::ClientRepository::Postgres(db.clone());
+        let guard = crate::maintenance::TestGuard::activate();
+        guard.enable(Some("pause writers"));
+        assert!(!run_repository_scheduler_tick(&repo).await);
+        assert!(db
+            .get_display_assignment("RoDisplay")
+            .await
+            .unwrap()
+            .is_none());
+        guard.disable();
+        assert!(run_repository_scheduler_tick(&repo).await);
+        let assignment = db
+            .get_display_assignment("RoDisplay")
+            .await
+            .unwrap()
+            .expect("assignment after read-only ends");
+        assert_eq!(assignment.layout_id.as_deref(), Some("layout-ro"));
     }
 
     #[tokio::test]

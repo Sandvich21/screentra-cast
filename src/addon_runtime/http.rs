@@ -82,7 +82,11 @@ impl Runtime {
                         log::warn!("add-on service reconcile: {e}");
                     }
                 }
-                scheduler.tick(&rt.gateway, Utc::now(), Instant::now()).await;
+                let _ = crate::advisory_lock::try_with_configured_job_lock(
+                    crate::advisory_lock::JOB_ADDON_SCHEDULER,
+                    || scheduler.tick(&rt.gateway, Utc::now(), Instant::now()),
+                )
+                .await;
             }
         });
     }
