@@ -120,7 +120,7 @@ pub async fn settings(repo: &ClientRepository) -> Result<Value, String> {
 pub fn job_dir() -> std::path::PathBuf {
     crate::storage::default_storage()
         .contained_category_dir("print-jobs")
-        .unwrap_or_else(|_| std::path::PathBuf::from("./uploads/print-jobs"))
+        .unwrap_or_else(|_| crate::storage::media_uploads_dir().join("print-jobs"))
 }
 
 fn print_job_stored_name(path: &str) -> Result<String, String> {
@@ -211,5 +211,40 @@ mod tests {
         assert_eq!(dk["verified"], true);
         let small = sizes.iter().find(|s| s["id"] == "dk-1209").expect("dk-1209");
         assert_eq!(small["verified"], false);
+    }
+
+    #[test]
+    fn legacy_raster_path_resolves_from_data_dir_print_jobs() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        let data_dir = std::env::temp_dir().join(format!(
+            "screentra-print-raster-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let raster_dir = data_dir.join("uploads/print-jobs");
+        std::fs::create_dir_all(&raster_dir).unwrap();
+        std::fs::write(raster_dir.join("job-legacy.png"), b"png-bytes").unwrap();
+        let old = std::env::var_os("SIGNAGE_DATA_DIR");
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
+        }
+        let from_legacy = read_png("./uploads/print-jobs/job-legacy.png");
+        let from_relative = read_png("uploads/print-jobs/job-legacy.png");
+        let stored = write_png("job-new", b"new-bytes").expect("write");
+        let from_new = read_png(&stored);
+        unsafe {
+            match old {
+                Some(value) => std::env::set_var("SIGNAGE_DATA_DIR", value),
+                None => std::env::remove_var("SIGNAGE_DATA_DIR"),
+            }
+        }
+        assert_eq!(from_legacy.unwrap(), b"png-bytes");
+        assert_eq!(from_relative.unwrap(), b"png-bytes");
+        assert_eq!(stored, "./uploads/print-jobs/job-new.png");
+        assert_eq!(from_new.unwrap(), b"new-bytes");
+        assert!(data_dir.join("uploads/print-jobs/job-new.png").is_file());
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

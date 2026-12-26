@@ -1,10 +1,9 @@
 //! Media storage abstraction.
 //!
-//! All media reads and writes go through [`MediaStorage`]. The first
-//! implementation, [`LocalFsStorage`], keeps the legacy working-directory
-//! roots (`./uploads` and `./trash`) so this change is behavior-preserving.
-//! Later work can move those roots, add content-hashed names, or plug in a
-//! NAS/S3/replicated backend without rewriting HTTP handlers.
+//! All media reads and writes go through [`MediaStorage`]. [`LocalFsStorage`]
+//! stores files under `$SIGNAGE_DATA_DIR/uploads` and `$SIGNAGE_DATA_DIR/trash`.
+//! Later work can add content-hashed names or plug in a NAS/S3/replicated
+//! backend without rewriting HTTP handlers.
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
@@ -13,7 +12,6 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
 use std::time::SystemTime;
 use tower::ServiceExt;
 
@@ -208,13 +206,36 @@ pub struct LocalFsStorage {
     trash_root: PathBuf,
 }
 
+/// Resolve `SIGNAGE_DATA_DIR` the same way the rest of the server does.
+pub fn signage_data_dir() -> PathBuf {
+    std::env::var("SIGNAGE_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("/home/board/data"))
+}
+
+/// `$SIGNAGE_DATA_DIR/uploads`.
+pub fn media_uploads_dir() -> PathBuf {
+    signage_data_dir().join("uploads")
+}
+
+/// `$SIGNAGE_DATA_DIR/trash`.
+pub fn media_trash_dir() -> PathBuf {
+    signage_data_dir().join("trash")
+}
+
 impl LocalFsStorage {
-    /// Legacy roots used by the current server: `./uploads` and `./trash`.
+    /// Legacy working-directory roots: `./uploads` and `./trash`.
+    /// Used only as the migration source; runtime storage uses [`Self::from_env`].
     pub fn legacy() -> Self {
         Self {
             uploads_root: PathBuf::from("uploads"),
             trash_root: PathBuf::from("trash"),
         }
+    }
+
+    /// Runtime roots under the configured data directory.
+    pub fn from_env() -> Self {
+        Self::with_roots(media_uploads_dir(), media_trash_dir())
     }
 
     pub fn with_roots(uploads_root: impl Into<PathBuf>, trash_root: impl Into<PathBuf>) -> Self {
@@ -844,11 +865,12 @@ impl Drop for LocalMediaSink {
     }
 }
 
-static DEFAULT_STORAGE: OnceLock<LocalFsStorage> = OnceLock::new();
-
-/// Process-wide media storage. PR #1 keeps the legacy cwd roots.
-pub fn default_storage() -> &'static LocalFsStorage {
-    DEFAULT_STORAGE.get_or_init(LocalFsStorage::legacy)
+/// Process-wide media storage rooted at `$SIGNAGE_DATA_DIR`.
+///
+/// Paths are resolved from the environment on every call so tests (and a
+/// restore that rewrites `SIGNAGE_DATA_DIR`) see the current data directory.
+pub fn default_storage() -> LocalFsStorage {
+    LocalFsStorage::from_env()
 }
 
 pub fn validate_category(category: &str) -> Result<(), StorageError> {
@@ -1178,5 +1200,31 @@ mod tests {
         let storage = LocalFsStorage::legacy();
         assert_eq!(storage.uploads_root(), Path::new("uploads"));
         assert_eq!(storage.trash_root(), Path::new("trash"));
+    }
+
+    #[test]
+    fn default_roots_live_under_signage_data_dir() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        let data_dir =
+            std::env::temp_dir().join(format!("screentra-storage-data-{}", uuid::Uuid::new_v4()));
+        let old = std::env::var_os("SIGNAGE_DATA_DIR");
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
+        }
+        let storage = default_storage();
+        let uploads = storage.uploads_root().to_path_buf();
+        let trash = storage.trash_root().to_path_buf();
+        unsafe {
+            match old {
+                Some(value) => std::env::set_var("SIGNAGE_DATA_DIR", value),
+                None => std::env::remove_var("SIGNAGE_DATA_DIR"),
+            }
+        }
+        assert_eq!(uploads, data_dir.join("uploads"));
+        assert_eq!(trash, data_dir.join("trash"));
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }
