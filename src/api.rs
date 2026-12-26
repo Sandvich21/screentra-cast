@@ -3771,13 +3771,7 @@ async fn serve_upload(request: axum::extract::Request) -> Response {
         .unwrap_or("/");
     let stripped = path_and_query.strip_prefix("/uploads").unwrap_or("/");
     *request.uri_mut() = stripped.parse().unwrap_or_else(|_| axum::http::Uri::from_static("/"));
-    let mut response = match tower_http::services::ServeDir::new("uploads")
-        .oneshot(request)
-        .await
-    {
-        Ok(response) => response.into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
+    let mut response = crate::storage::default_storage().serve_uploads(request).await;
     // User uploads are public player assets. Prevent content sniffing for all
     // of them, and force potentially active formats to download instead of
     // being interpreted as same-origin documents/scripts.
@@ -3817,17 +3811,9 @@ fn uploads_dir(category: &str) -> Result<PathBuf, (StatusCode, String)> {
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid category".to_string()));
     }
-    let root = std::env::current_dir()
-        .map_err(|_| internal_server_error())?
-        .join("uploads");
-    let dir = root.join(category);
-    // Final canonical containment check.
-    let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-    let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    if !canonical.starts_with(&canonical_root) {
-        return Err((StatusCode::BAD_REQUEST, "Invalid category".to_string()));
-    }
-    Ok(dir)
+    crate::storage::default_storage()
+        .contained_category_dir(category)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid category".to_string()))
 }
 
 const MAX_UPLOAD_FILENAME_BYTES: usize = 256;
@@ -4014,14 +4000,15 @@ async fn list_files(
     Path(category): Path<String>,
 ) -> Result<AxumJson<Vec<FileEntry>>, (StatusCode, String)> {
     const MAX_FILE_LIST_ENTRIES: usize = 10_000;
-    let dir = uploads_dir(&category)?;
-    if !dir.exists() {
+    let _ = uploads_dir(&category)?;
+    let storage = crate::storage::default_storage();
+    if !storage.category_exists(&category) {
         return Ok(AxumJson(vec![]));
     }
     let mut entries = Vec::new();
     let mut scanned_entries = 0usize;
-    if let Ok(read_dir) = fs::read_dir(&dir) {
-        for entry in read_dir.flatten() {
+    if let Ok(dirents) = storage.scan_category(&category) {
+        for entry in dirents {
             scanned_entries = scanned_entries.saturating_add(1);
             if scanned_entries > MAX_FILE_LIST_ENTRIES || entries.len() >= MAX_FILE_LIST_ENTRIES {
                 return Err((
@@ -4029,16 +4016,13 @@ async fn list_files(
                     "Too many uploaded files".to_string(),
                 ));
             }
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    let url = format!("/uploads/{}/{}", category, name);
-                    entries.push(FileEntry {
-                        name,
-                        url,
-                        size: meta.len(),
-                    });
-                }
+            if entry.is_file {
+                let url = format!("/uploads/{}/{}", category, entry.name);
+                entries.push(FileEntry {
+                    name: entry.name,
+                    url,
+                    size: entry.size,
+                });
             }
         }
     }
@@ -4050,8 +4034,11 @@ async fn upload_file(
     Path(category): Path<String>,
     mut multipart: Multipart,
 ) -> Result<AxumJson<FileEntry>, (StatusCode, String)> {
-    let dir = uploads_dir(&category)?;
-    fs::create_dir_all(&dir).map_err(|_| internal_server_error())?;
+    let _ = uploads_dir(&category)?;
+    let storage = crate::storage::default_storage();
+    storage
+        .ensure_category(&category)
+        .map_err(|_| internal_server_error())?;
 
     if let Ok(Some(field)) = multipart.next_field().await {
         let filename = field.file_name().unwrap_or("unnamed").to_string();
@@ -4063,8 +4050,10 @@ async fn upload_file(
             ));
         }
         const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
-        let tmp_path = dir.join(format!(".upload-{}", Uuid::new_v4()));
-        let mut tmp = fs::File::create(&tmp_path).map_err(|_| internal_server_error())?;
+        let tmp_name = format!(".upload-{}", Uuid::new_v4());
+        let mut tmp = storage
+            .begin_write(&category, &tmp_name)
+            .map_err(|_| internal_server_error())?;
         let mut total = 0u64;
         let mut field = field;
         loop {
@@ -4072,54 +4061,57 @@ async fn upload_file(
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(_) => {
-                    let _ = fs::remove_file(&tmp_path);
+                    tmp.abort();
                     return Err((StatusCode::BAD_REQUEST, "Unable to read upload".to_string()));
                 }
             };
             total = total.saturating_add(chunk.len() as u64);
             if total > MAX_UPLOAD_BYTES {
-                let _ = fs::remove_file(&tmp_path);
+                tmp.abort();
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "Upload is too large".to_string(),
                 ));
             }
-            if tmp.write_all(&chunk).is_err() {
-                let _ = fs::remove_file(&tmp_path);
+            if tmp.write_chunk(&chunk).is_err() {
+                tmp.abort();
                 return Err(internal_server_error());
             }
         }
-        if tmp.flush().is_err() {
-            let _ = fs::remove_file(&tmp_path);
+        if tmp.flush_sink().is_err() {
+            tmp.abort();
             return Err(internal_server_error());
         }
-        drop(tmp);
+        if tmp.finish().is_err() {
+            let _ = storage.delete(&category, &tmp_name);
+            return Err(internal_server_error());
+        }
 
         let mut image_data: Option<Vec<u8>> = None;
         let safe_name = if category == "images" || category == "icons" {
             const MAX_IMAGE_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
             if total > MAX_IMAGE_UPLOAD_BYTES as u64 {
-                let _ = fs::remove_file(&tmp_path);
+                let _ = storage.delete(&category, &tmp_name);
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "Image upload is too large".to_string(),
                 ));
             }
-            let data = match read_bounded_file(&tmp_path, MAX_IMAGE_UPLOAD_BYTES) {
+            let data = match storage.read_bounded(&category, &tmp_name, MAX_IMAGE_UPLOAD_BYTES) {
                 Ok(data) => data,
                 Err(_) => {
-                    let _ = fs::remove_file(&tmp_path);
+                    let _ = storage.delete(&category, &tmp_name);
                     return Err(internal_server_error());
                 }
             };
             let ext = match image_extension_from_upload(&original_name, &data) {
                 Ok(ext) => ext,
                 Err(error) => {
-                    let _ = fs::remove_file(&tmp_path);
+                    let _ = storage.delete(&category, &tmp_name);
                     return Err(error);
                 }
             };
-            if fs::remove_file(&tmp_path).is_err() {
+            if storage.delete(&category, &tmp_name).is_err() {
                 return Err(internal_server_error());
             }
             image_data = Some(data);
@@ -4127,16 +4119,17 @@ async fn upload_file(
         } else {
             original_name
         };
-        let dest = dir.join(&safe_name);
 
         if category == "images" || category == "icons" {
-            fs::write(&dest, image_data.as_deref().unwrap_or_default())
+            storage
+                .put(&category, &safe_name, image_data.as_deref().unwrap_or_default())
                 .map_err(|_| internal_server_error())?;
-        } else {
-            if fs::rename(&tmp_path, &dest).is_err() {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(internal_server_error());
-            }
+        } else if storage
+            .rename_within_category(&category, &tmp_name, &safe_name)
+            .is_err()
+        {
+            let _ = storage.delete(&category, &tmp_name);
+            return Err(internal_server_error());
         }
 
         let url = format!("/uploads/{}/{}", category, safe_name);
@@ -4154,15 +4147,12 @@ async fn delete_file(
     Path((category, name)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let safe_name = safe_filename(&name)?;
-    let path = uploads_dir(&category)?.join(&safe_name);
-    if !path.exists() {
+    let _ = uploads_dir(&category)?;
+    let storage = crate::storage::default_storage();
+    if !storage.exists(&category, &safe_name) {
         return Err((StatusCode::NOT_FOUND, "File not found".to_string()));
     }
     // Move to trash instead of deleting
-    let trash_dir = std::path::Path::new("trash");
-    if !trash_dir.exists() {
-        fs::create_dir_all(trash_dir).map_err(|_| internal_server_error())?;
-    }
     let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S_%f").to_string();
     let ext = std::path::Path::new(&name)
         .extension()
@@ -4174,8 +4164,9 @@ async fn delete_file(
         let stem = &name[..name.len() - ext.len() - 1];
         format!("{}_{}.{}", ts, stem, ext)
     };
-    let final_trash_path = trash_dir.join(&trash_name);
-    fs::rename(&path, &final_trash_path).map_err(|_| internal_server_error())?;
+    storage
+        .move_to_trash(&category, &safe_name, &trash_name)
+        .map_err(|_| internal_server_error())?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4193,13 +4184,13 @@ struct TrashEntry {
 
 async fn list_trash() -> Result<Json<Vec<TrashEntry>>, (StatusCode, String)> {
     const MAX_TRASH_ENTRIES: usize = 10_000;
-    let trash_dir = std::path::Path::new("trash");
-    if !trash_dir.exists() {
+    let storage = crate::storage::default_storage();
+    if !storage.trash_exists() {
         return Ok(Json(vec![]));
     }
     let mut entries = Vec::new();
     let mut scanned_entries = 0usize;
-    for entry in fs::read_dir(trash_dir).map_err(|_| internal_server_error())? {
+    for entry in storage.scan_trash_dirents().map_err(|_| internal_server_error())? {
         scanned_entries = scanned_entries.saturating_add(1);
         if scanned_entries > MAX_TRASH_ENTRIES {
             return Err((
@@ -4207,10 +4198,8 @@ async fn list_trash() -> Result<Json<Vec<TrashEntry>>, (StatusCode, String)> {
                 "Too many trash entries".to_string(),
             ));
         }
-        let entry = entry.map_err(|_| internal_server_error())?;
-        let path = entry.path();
-        if !path.is_file() { continue; }
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
+        if !entry.is_file { continue; }
+        let name = entry.name;
         let deleted_at;
         let original_name;
         if name.len() > 15 && name.chars().nth(8) == Some('_') {
@@ -4224,7 +4213,7 @@ async fn list_trash() -> Result<Json<Vec<TrashEntry>>, (StatusCode, String)> {
             deleted_at = "unknown".to_string();
             original_name = name.clone();
         }
-        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let size = entry.size;
         let category: &'static str = if original_name.ends_with(".mp4") || original_name.ends_with(".webm") || original_name.ends_with(".mov") {
             "videos"
         } else if original_name.ends_with(".png") || original_name.ends_with(".jpg") || original_name.ends_with(".jpeg") || original_name.ends_with(".gif") || original_name.ends_with(".webp") {
@@ -4256,9 +4245,8 @@ async fn restore_trash(Path(id): Path<String>) -> Result<Json<serde_json::Value>
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid trash entry".to_string()));
     }
-    let trash_dir = std::path::Path::new("trash");
-    let trash_path = trash_dir.join(&id);
-    if !trash_path.exists() {
+    let storage = crate::storage::default_storage();
+    if !storage.trash_entry_exists(&id) {
         return Err((StatusCode::NOT_FOUND, "File not found in trash".to_string()));
     }
     let original_name = id
@@ -4276,10 +4264,9 @@ async fn restore_trash(Path(id): Path<String>) -> Result<Json<serde_json::Value>
     } else {
         "other"
     };
-    let uploads_dir = std::path::Path::new("uploads").join(category);
-    fs::create_dir_all(&uploads_dir).map_err(|_| internal_server_error())?;
-    let dest = uploads_dir.join(&original_name);
-    fs::rename(&trash_path, &dest).map_err(|_| internal_server_error())?;
+    storage
+        .restore_from_trash(&id, category, &original_name)
+        .map_err(|_| internal_server_error())?;
     let restored_json = serde_json::json!({"restored": true, "name": original_name.clone(), "category": category});
     Ok(Json(restored_json))
 }

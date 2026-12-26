@@ -33,6 +33,7 @@ mod shutdown;
 mod signing_key;
 mod safe_archive;
 mod screenshot;
+mod storage;
 mod system;
 mod version;
 #[cfg(test)]
@@ -650,36 +651,14 @@ async fn main() {
     // Purge trash files older than 14 days on startup
     {
         const MAX_TRASH_PURGE_ENTRIES: usize = 10_000;
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let trash_dir = std::path::Path::new("trash");
-        if trash_dir.exists() {
-            let cutoff = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-                .saturating_sub(14 * 24 * 3600);
-            for entry in std::fs::read_dir(trash_dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .take(MAX_TRASH_PURGE_ENTRIES)
-            {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Ok(meta) = std::fs::metadata(&path) {
-                        if let Ok(modified) = meta.modified() {
-                            let modified_secs = modified
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            if modified_secs < cutoff {
-                                let _ = std::fs::remove_file(path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let cutoff_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            .saturating_sub(14 * 24 * 3600);
+        let cutoff = UNIX_EPOCH + Duration::from_secs(cutoff_secs);
+        let _ = crate::storage::default_storage().purge_trash_older_than(cutoff, MAX_TRASH_PURGE_ENTRIES);
     }
 
     if let Err(error) = configured_repository_backend() {

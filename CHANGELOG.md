@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Media storage abstraction.** Uploads, trash, fonts, the Google Fonts preview cache, and print-job rasters now go through a `MediaStorage` interface with a local filesystem backend. Paths, filenames, HTTP routes, and security checks are unchanged; later releases can move the media root or add other backends without rewriting handlers.
+
 ## [v0.1.22-rc.24] — 2026-12-25 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-25-0.1.22-rc.24.md`](docs/release-notes/2026-12-25-0.1.22-rc.24.md). Not the latest stable release; `v0.1.20` is.

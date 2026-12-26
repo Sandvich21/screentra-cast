@@ -118,23 +118,46 @@ pub async fn settings(repo: &ClientRepository) -> Result<Value, String> {
 }
 
 pub fn job_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from("./uploads/print-jobs")
+    crate::storage::default_storage()
+        .contained_category_dir("print-jobs")
+        .unwrap_or_else(|_| std::path::PathBuf::from("./uploads/print-jobs"))
+}
+
+fn print_job_stored_name(path: &str) -> Result<String, String> {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "read print png: invalid raster path".to_string())?;
+    if name.is_empty() || !name.ends_with(".png") {
+        return Err("read print png: invalid raster path".to_string());
+    }
+    Ok(name.to_string())
 }
 
 pub fn write_png(job_id: &str, png: &[u8]) -> Result<String, String> {
-    let dir = job_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("print job dir: {e}"))?;
-    let path = dir.join(format!("{job_id}.png"));
-    std::fs::write(&path, png).map_err(|e| format!("write print png: {e}"))?;
-    Ok(path.to_string_lossy().into_owned())
+    crate::storage::default_storage()
+        .ensure_category("print-jobs")
+        .map_err(|e| format!("print job dir: {e}"))?;
+    let _ = job_dir();
+    let stored_name = format!("{job_id}.png");
+    crate::storage::default_storage()
+        .put("print-jobs", &stored_name, png)
+        .map_err(|e| format!("write print png: {e}"))?;
+    Ok(format!("./uploads/print-jobs/{job_id}.png"))
 }
 
 pub fn read_png(path: &str) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("read print png: {e}"))
+    let stored_name = print_job_stored_name(path)?;
+    crate::storage::default_storage()
+        .open("print-jobs", &stored_name, None)
+        .map(|opened| opened.bytes)
+        .map_err(|e| format!("read print png: {e}"))
 }
 
 pub fn delete_png(path: &str) {
-    let _ = std::fs::remove_file(path);
+    if let Ok(stored_name) = print_job_stored_name(path) {
+        let _ = crate::storage::default_storage().delete("print-jobs", &stored_name);
+    }
 }
 
 pub async fn cleanup(repo: &ClientRepository) -> Result<(u64, u64), String> {
