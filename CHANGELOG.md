@@ -5,6 +5,7 @@
 ### Changed
 
 - **Media storage abstraction.** Uploads, trash, fonts, the Google Fonts preview cache, and print-job rasters now go through a `MediaStorage` interface with a local filesystem backend. Paths, filenames, HTTP routes, and security checks are unchanged; later releases can move the media root or add other backends without rewriting handlers.
+- **Media roots under the data directory.** Uploads and trash now live in `$SIGNAGE_DATA_DIR/uploads` and `$SIGNAGE_DATA_DIR/trash`. Existing `./uploads` and `./trash` trees next to the server are copied there on startup (SHA-256 verified, no silent overwrite, no symlinks) and renamed to `*.migrated-<timestamp>`. Use `screentra-cast --migrate-media-root [--dry-run] [--reverse]` to run or roll back the move. Filenames and `/uploads/...` URLs are unchanged; print-job rows that still store `./uploads/print-jobs/<id>.png` keep resolving.
 
 ## [v0.1.22-rc.24] — 2026-12-25 (pre-release)
 

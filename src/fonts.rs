@@ -55,7 +55,7 @@ fn font_file_sha256(filename: &str) -> String {
     }
 }
 
-fn media() -> &'static crate::storage::LocalFsStorage {
+fn media() -> crate::storage::LocalFsStorage {
     crate::storage::default_storage()
 }
 
@@ -1743,12 +1743,31 @@ mod tests {
 
     #[test]
     fn preview_cache_path_validates_family_id() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        let data_dir = std::env::temp_dir().join(format!(
+            "screentra-font-cache-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let old = std::env::var_os("SIGNAGE_DATA_DIR");
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
+        }
         assert!(preview_cache_path("", 400).is_err());
         assert!(preview_cache_path(&"a".repeat(65), 400).is_err());
         assert!(preview_cache_path("evil/path", 400).is_err());
         assert!(preview_cache_path("evil..path", 400).is_err());
         assert!(preview_cache_path("roboto", 400).is_ok());
         assert!(preview_cache_path("open-sans", 400).is_ok());
+        unsafe {
+            match old {
+                Some(value) => std::env::set_var("SIGNAGE_DATA_DIR", value),
+                None => std::env::remove_var("SIGNAGE_DATA_DIR"),
+            }
+        }
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     // ============================================================

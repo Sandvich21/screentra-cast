@@ -33,6 +33,7 @@ mod shutdown;
 mod signing_key;
 mod safe_archive;
 mod screenshot;
+mod media_migrate;
 mod storage;
 mod system;
 mod version;
@@ -123,6 +124,24 @@ async fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--migrate-media-root") {
+        let dry_run = args.iter().any(|arg| arg == "--dry-run");
+        let reverse = args.iter().any(|arg| arg == "--reverse");
+        match crate::media_migrate::run_cli(dry_run, reverse) {
+            Ok(report) => {
+                print!("{report}");
+                if report.has_conflicts() {
+                    std::process::exit(1);
+                }
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if args.iter().any(|arg| arg == "--rotate-signing-key") {
         // Run as the service user (it must own the key file), then restart the service.
         match crate::signing_key::rotate() {
@@ -641,12 +660,19 @@ async fn main() {
         return;
     }
 
-    let data_dir = std::env::var("SIGNAGE_DATA_DIR")
-        .unwrap_or_else(|_| "/home/board/data".to_string());
-    ensure_data_dir(std::path::Path::new(&data_dir)).unwrap_or_else(|error| {
+    let data_dir = crate::storage::signage_data_dir();
+    ensure_data_dir(&data_dir).unwrap_or_else(|error| {
         eprintln!("FATAL: failed to create data directory: {error}");
         std::process::exit(1);
     });
+    if let Err(error) = crate::media_migrate::ensure_media_roots(&data_dir) {
+        eprintln!("FATAL: failed to create media directories: {error}");
+        std::process::exit(1);
+    }
+    if let Err(error) = crate::media_migrate::migrate_at_startup() {
+        eprintln!("FATAL: media root migration failed: {error}");
+        std::process::exit(1);
+    }
 
     // Purge trash files older than 14 days on startup
     {
@@ -722,7 +748,7 @@ async fn main() {
 
     // Background task: pre-cache Google Font previews. One weight
     // (400) of every catalog family is downloaded to
-    // ./uploads/google-fonts-cache/ so the font picker can show
+    // $SIGNAGE_DATA_DIR/uploads/google-fonts-cache/ so the font picker can show
     // each family's real face in its preview. The loop is rate-
     // limited (~10 req/s) and self-throttles (only re-downloads
     // uncached families) so the cost on a steady-state system is

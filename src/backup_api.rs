@@ -1693,6 +1693,24 @@ pub async fn restore_backup(
         }
     }
 
+    // Older backups stored media under the install directory. Move those trees
+    // into $SIGNAGE_DATA_DIR so this release can serve them. Startup retries if
+    // this step fails; restore itself has already swapped the directories.
+    match crate::media_migrate::migrate_install_media_into_data_dir(
+        StdPath::new(&install_dir),
+        StdPath::new(&data_dir),
+    ) {
+        Ok(report) if report.has_conflicts() => {
+            warnings.push(format!(
+                "media root migration after restore found conflicting files:\n{report}"
+            ));
+        }
+        Ok(_) => {}
+        Err(error) => {
+            warnings.push(format!("media root migration after restore failed: {error}"));
+        }
+    }
+
     if let Some(rollback_path) = postgres_rollback_path.as_ref() {
         if let Err(error) = fs::remove_file(rollback_path) {
             warnings.push(format!("could not remove PostgreSQL rollback dump: {error}"));
@@ -2353,7 +2371,11 @@ mod tests {
         let data_dir = parent.join("data");
         std::fs::create_dir_all(&install_dir).unwrap();
         std::fs::create_dir_all(data_dir.join("trusted-services/example.weather")).unwrap();
+        std::fs::create_dir_all(data_dir.join("uploads/images")).unwrap();
+        std::fs::create_dir_all(data_dir.join("trash")).unwrap();
         std::fs::write(install_dir.join("server"), b"server binary").unwrap();
+        std::fs::write(data_dir.join("uploads/images/logo.png"), b"backed-up media").unwrap();
+        std::fs::write(data_dir.join("trash/old.png"), b"backed-up trash").unwrap();
         std::fs::write(
             data_dir.join("trusted-services/example.weather/manifest.json"),
             b"staged manifest",
@@ -2401,6 +2423,12 @@ mod tests {
         assert_eq!(std::fs::metadata(archive_path).unwrap().permissions().mode() & 0o777, 0o600);
         assert!(safe_archive::archive_contains_path(archive_path, std::path::Path::new("app/server")).unwrap());
         assert!(safe_archive::archive_contains_path(archive_path, std::path::Path::new("data/postgresql.sql")).unwrap());
+        assert!(safe_archive::archive_contains_path(
+            archive_path,
+            std::path::Path::new("data/uploads/images/logo.png")
+        )
+        .unwrap());
+        assert!(safe_archive::archive_contains_path(archive_path, std::path::Path::new("data/trash/old.png")).unwrap());
         assert!(!safe_archive::archive_contains_path(archive_path, std::path::Path::new("data/signage.db")).unwrap());
         let extracted = parent.join("extracted");
         safe_archive::extract_tar_gz(archive_path, &extracted, 0).unwrap();
@@ -2656,6 +2684,112 @@ mod tests {
         );
         let pre_restore_dir = payload["result"]["pre_restore_dir"].as_str().unwrap();
         assert!(std::path::Path::new(pre_restore_dir).is_dir());
+        let _ = std::fs::remove_dir_all(pre_restore_dir);
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[tokio::test]
+    async fn restore_legacy_layout_backup_moves_media_into_data_dir() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let parent = test_root("legacy-media");
+        let install_dir = parent.join("install");
+        let data_dir = parent.join("data");
+        std::fs::create_dir_all(&install_dir).unwrap();
+        std::fs::create_dir_all(data_dir.join("backups")).unwrap();
+        std::fs::write(install_dir.join("old.txt"), b"old install").unwrap();
+        std::fs::write(data_dir.join("notes.txt"), b"old data").unwrap();
+
+        let archive_path = data_dir.join("backups/backup.tar.gz");
+        let archive_file = std::fs::File::create(&archive_path).unwrap();
+        let encoder = GzEncoder::new(archive_file, Compression::default());
+        let mut builder = Builder::new(encoder);
+        append_test_file(&mut builder, "app/restored.txt", b"restored install");
+        append_test_file(&mut builder, "app/uploads/images/legacy.png", b"legacy-media");
+        append_test_file(&mut builder, "app/trash/legacy-trash.png", b"legacy-trash");
+        append_test_file(&mut builder, "data/notes.txt", b"restored data");
+        append_test_file(&mut builder, "data/postgresql.sql", TEST_DUMP);
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let database = BackupDatabase::new().await;
+        database.store.insert_backup(&crate::models::Backup {
+            id: "legacy-media".to_string(),
+            name: "Legacy media".to_string(),
+            created_at: chrono::Utc::now().to_rfc3339(),
+            file_path: archive_path.to_string_lossy().to_string(),
+            size_bytes: std::fs::metadata(&archive_path).unwrap().len(),
+        })
+        .await
+        .unwrap();
+
+        let old_cwd = std::env::current_dir().unwrap();
+        let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
+        let old_service_name = std::env::var_os("SIGNAGE_SERVICE_NAME");
+        let old_service_kind = std::env::var_os("SIGNAGE_SERVICE_KIND");
+        std::env::set_current_dir(&install_dir).unwrap();
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
+            std::env::set_var("SIGNAGE_SERVICE_NAME", "screentra-cast-test-no-such.service");
+            std::env::set_var("SIGNAGE_SERVICE_KIND", "user");
+        }
+        let app = Router::new()
+            .route("/api/backups/{id}", put(restore_backup))
+            .with_state(database.repository());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/backups/legacy-media?confirm=true")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+
+        std::env::set_current_dir(old_cwd).unwrap();
+        if let Some(value) = old_data_dir {
+            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
+        } else {
+            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+        }
+        if let Some(value) = old_service_name {
+            unsafe { std::env::set_var("SIGNAGE_SERVICE_NAME", value); }
+        } else {
+            unsafe { std::env::remove_var("SIGNAGE_SERVICE_NAME"); }
+        }
+        if let Some(value) = old_service_kind {
+            unsafe { std::env::set_var("SIGNAGE_SERVICE_KIND", value); }
+        } else {
+            unsafe { std::env::remove_var("SIGNAGE_SERVICE_KIND"); }
+        }
+
+        assert_eq!(status, StatusCode::OK, "body={}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            std::fs::read(data_dir.join("uploads/images/legacy.png")).unwrap(),
+            b"legacy-media"
+        );
+        assert_eq!(
+            std::fs::read(data_dir.join("trash/legacy-trash.png")).unwrap(),
+            b"legacy-trash"
+        );
+        assert!(std::fs::symlink_metadata(install_dir.join("uploads")).is_err());
+        assert!(std::fs::symlink_metadata(install_dir.join("trash")).is_err());
+        let migrated_uploads = std::fs::read_dir(&install_dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .any(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with("uploads.migrated-")
+            });
+        assert!(migrated_uploads, "legacy uploads should be renamed aside");
+        let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let pre_restore_dir = payload["result"]["pre_restore_dir"].as_str().unwrap();
         let _ = std::fs::remove_dir_all(pre_restore_dir);
         let _ = std::fs::remove_dir_all(parent);
     }

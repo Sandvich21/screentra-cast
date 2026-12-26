@@ -5304,14 +5304,12 @@ async fn get_version() -> Result<AxumJson<crate::version::VersionInfo>, (StatusC
     use std::path::PathBuf;
 
     let exe = std::env::current_exe().unwrap_or_default();
-    let data_dir = std::env::var("SIGNAGE_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/home/board/data"));
+    let data_dir = crate::storage::signage_data_dir();
     let static_dir = std::env::var("SIGNAGE_STATIC_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| crate::version::static_dir_path());
     let backups_dir = data_dir.join("backups");
-    let uploads_dir = data_dir.join("uploads");
+    let uploads_dir = crate::storage::media_uploads_dir();
     let install_dir = static_dir.parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("/home/board/server"));
