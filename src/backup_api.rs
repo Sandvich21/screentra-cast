@@ -2146,7 +2146,7 @@ pub async fn restore_backup(
         warnings.push(format!("backup metadata re-registration failed: {error}"));
     }
 
-    crate::response_cache::invalidate_all();
+    crate::pg_notify::invalidate_all().await;
 
     // Staging dir should now be empty (we moved app/ and data/ out).
     let _ = fs::remove_dir_all(&staging_root);

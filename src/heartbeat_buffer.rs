@@ -262,6 +262,12 @@ pub fn invalidate_auth(client_id: &str) {
     lock_state().auth.remove(client_id);
 }
 
+/// Drop every cached token hash. Used after a LISTEN reconnect so a missed
+/// credential notification cannot leave a stale hash in memory.
+pub fn invalidate_all_auth() {
+    lock_state().auth.clear();
+}
+
 pub async fn cached_token_hash(
     repository: &ClientRepository,
     client_id: &str,

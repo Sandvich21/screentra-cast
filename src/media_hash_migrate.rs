@@ -281,7 +281,7 @@ async fn migrate_forward(
     }
 
     report.removed_old_names = remove_old_unhashed_names(storage, store).await?;
-    crate::response_cache::invalidate_all();
+    crate::pg_notify::invalidate_all().await;
     let report_json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
     store
         .record_media_migration(HASH_MIGRATION_STEP, &report_json)
@@ -372,7 +372,7 @@ async fn migrate_reverse(
         }
     }
 
-    crate::response_cache::invalidate_all();
+    crate::pg_notify::invalidate_all().await;
     let report_json = serde_json::to_string(&report).unwrap_or_else(|_| "{}".to_string());
     store
         .record_media_migration(HASH_MIGRATION_REVERSE_STEP, &report_json)

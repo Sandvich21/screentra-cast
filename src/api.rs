@@ -252,7 +252,7 @@ impl ClientRepository {
         match self {
             Self::Postgres(db) => db.register_client(client, displays).await,
         }?;
-        crate::heartbeat_buffer::invalidate_auth(&client.id);
+        crate::pg_notify::invalidate_token(&client.id).await;
         Ok(())
     }
 
@@ -376,6 +376,8 @@ impl ClientRepository {
         }?;
         if changed {
             crate::heartbeat_buffer::invalidate_client(client_id);
+            crate::pg_notify::notify_invalidate(&crate::pg_notify::InvalidateScope::token(client_id))
+                .await;
         }
         Ok(changed)
     }
@@ -1003,6 +1005,7 @@ impl ClientRepository {
         }?;
         if deleted {
             crate::heartbeat_buffer::invalidate_client(id);
+            crate::pg_notify::invalidate_client_auth(id).await;
         }
         Ok(deleted)
     }
@@ -1013,6 +1016,7 @@ impl ClientRepository {
         }?;
         if deleted {
             crate::heartbeat_buffer::invalidate_client(id);
+            crate::pg_notify::invalidate_client_auth(id).await;
         }
         Ok(deleted)
     }
@@ -2268,7 +2272,7 @@ async fn update_layout(
         .save_layout(&layout)
         .await
         .map_err(|_| internal_server_error())?;
-    crate::response_cache::invalidate_layout(&layout.id);
+    crate::pg_notify::invalidate_layout(&layout.id).await;
     if let Err(error) = crate::interactive_data::sync_layout_bindings(&repository, &layout).await {
         log::warn!("could not index data field bindings for layout {}: {error}", layout.id);
     }
@@ -2435,7 +2439,7 @@ async fn publish_snapshot(
             reload_queued += 1;
         }
     }
-    crate::response_cache::invalidate_layout(id);
+    crate::pg_notify::invalidate_layout(id).await;
     log::info!("layout published layout_id={} revision={} refresh_epoch={} reload_queued={} restored_from={:?}", id, revision.revision, epoch, reload_queued, restored_from);
     Ok(serde_json::json!({
         "layout_id": id,
@@ -2457,7 +2461,7 @@ async fn delete_layout(
         .delete_layout(&id)
         .await
         .map_err(|_| internal_server_error())?;
-    crate::response_cache::invalidate_layout(&id);
+    crate::pg_notify::invalidate_layout(&id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2560,7 +2564,7 @@ async fn set_display_state(
             .await
             .map_err(|_| internal_server_error())?;
     }
-    crate::response_cache::invalidate_all();
+    crate::pg_notify::invalidate_all().await;
     Ok(AxumJson(state))
 }
 
@@ -2580,7 +2584,7 @@ async fn delete_display_state(
         .delete_display_assignment(&display)
         .await
         .map_err(|_| internal_server_error())?;
-    crate::response_cache::invalidate_all();
+    crate::pg_notify::invalidate_all().await;
     Ok(AxumJson(
         serde_json::json!({"deleted": rows, "display": display}),
     ))
@@ -2724,7 +2728,7 @@ async fn set_addon_storage(
             log::error!("addon storage write failed: {error}");
             internal_server_error()
         })?;
-    crate::response_cache::invalidate_addon(&addon_id);
+    crate::pg_notify::invalidate_addon(&addon_id).await;
     Ok(AxumJson(value))
 }
 
@@ -2741,7 +2745,7 @@ async fn delete_addon_storage(
         log::error!("addon storage delete failed: {error}");
         internal_server_error()
     })?;
-    crate::response_cache::invalidate_addon(&addon_id);
+    crate::pg_notify::invalidate_addon(&addon_id).await;
     Ok(AxumJson(serde_json::json!({ "deleted": deleted })))
 }
 
@@ -3256,7 +3260,7 @@ async fn set_addon_enabled_audited(
     let event_type = if enabled { "addon.enable" } else { "addon.disable" };
     match crate::addons::set_enabled(id, enabled) {
         Ok(record) => {
-            crate::response_cache::invalidate_addon(id);
+            crate::pg_notify::invalidate_addon(id).await;
             audit_addon_event(state, principal, event_type, id, "success", &format!("version={}", record.manifest.version)).await;
             Ok(AxumJson(record))
         }
@@ -3301,7 +3305,7 @@ async fn delete_addon(
         audit_addon_event(&state, &principal, "addon.remove", &id, "failure", "rejected").await;
         return Err(addon_error_response(error));
     }
-    crate::response_cache::invalidate_addon(&id);
+    crate::pg_notify::invalidate_addon(&id).await;
     log::info!("removed addon id={} storage_rows={deleted_storage}", id);
     audit_addon_event(&state, &principal, "addon.remove", &id, "success", &format!("storage_rows={deleted_storage}")).await;
     Ok(StatusCode::NO_CONTENT)
@@ -3330,7 +3334,7 @@ async fn bump_refresh(
         .bump_refresh_epoch()
         .await
         .map_err(|_| internal_server_error())?;
-    crate::response_cache::invalidate_all();
+    crate::pg_notify::invalidate_all().await;
     Ok(AxumJson(serde_json::json!({"epoch": epoch})))
 }
 
@@ -3848,6 +3852,10 @@ async fn set_override(
         .set_display_override(display, width, height)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::publish_override(crate::pg_notify::OverrideEvent::set(
+        display, width, height,
+    ))
+    .await;
     Ok(AxumJson(
         serde_json::json!({"display": display, "width": width, "height": height}),
     ))
@@ -3863,6 +3871,7 @@ async fn clear_override(
         .clear_display_override(&display)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::publish_override(crate::pg_notify::OverrideEvent::clear(&display)).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -5025,6 +5034,7 @@ async fn create_schedule(
         .create_schedule(&entry)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_all().await;
     Ok(AxumJson(entry))
 }
 
@@ -5053,6 +5063,7 @@ async fn update_schedule(
         .update_schedule(&entry)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_all().await;
     Ok(AxumJson(entry))
 }
 
@@ -5065,6 +5076,7 @@ async fn delete_schedule(
         .delete_schedule(&id)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_all().await;
     Ok(StatusCode::NO_CONTENT)
 }
 // ── Layout Set handlers ─────────────────────────────────────
@@ -5121,6 +5133,7 @@ async fn create_layout_set(
             eprintln!("create_layout_set error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    crate::pg_notify::invalidate_all().await;
     match repository.get_layout_set(&payload.id).await {
         Ok(Some(s)) => Ok(Json(s)),
         Ok(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -5169,7 +5182,7 @@ async fn update_layout_set(
             eprintln!("update_layout_set error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    crate::response_cache::invalidate_all();
+    crate::pg_notify::invalidate_all().await;
     match repository.get_layout_set(&id).await {
         Ok(Some(s)) => Ok(Json(s)),
         Ok(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -5188,7 +5201,7 @@ async fn delete_layout_set(
         return StatusCode::BAD_REQUEST;
     }
     if repository.delete_layout_set(&id).await.is_ok() {
-        crate::response_cache::invalidate_all();
+        crate::pg_notify::invalidate_all().await;
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
@@ -5228,7 +5241,7 @@ async fn replace_layout_set_entries(
             eprintln!("replace_layout_set_entries error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
-    crate::response_cache::invalidate_all();
+    crate::pg_notify::invalidate_all().await;
     match repository.get_layout_set(&layout_set_id).await {
         Ok(Some(s)) => Ok(Json(s)),
         Ok(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -7176,7 +7189,7 @@ async fn set_client_assignment(
         .set_client_assignment(&id, payload.layout_id.as_deref())
         .await
         .map_err(|_| internal_server_error())?;
-    crate::response_cache::invalidate_client(&id);
+    crate::pg_notify::invalidate_client(&id).await;
     let layout_id = repository
         .get_client_assignment(&id)
         .await
@@ -7350,7 +7363,7 @@ async fn set_client_theme(
     if !updated {
         return Err((StatusCode::NOT_FOUND, "client not found".to_string()));
     }
-    crate::response_cache::invalidate_client(&id);
+    crate::pg_notify::invalidate_client(&id).await;
     Ok(AxumJson(serde_json::json!({
         "client_id": id,
         "theme": payload.theme,
@@ -7624,7 +7637,7 @@ async fn bulk_assign_clients(
         .await
         .map_err(|_| internal_server_error())?;
     for client_id in &payload.client_ids {
-        crate::response_cache::invalidate_client(client_id);
+        crate::pg_notify::invalidate_client(client_id).await;
     }
     Ok(AxumJson(BulkAssignResult {
         updated,
@@ -8649,7 +8662,7 @@ async fn publish_scene_to_client(
         .publish_scene_assignments(&client_id, &assignment_rows)
         .await
         .map_err(|_| internal_server_error())?;
-    crate::response_cache::invalidate_client(&client_id);
+    crate::pg_notify::invalidate_client(&client_id).await;
     let indexes: Vec<i64> = scene.assignments.iter().map(|a| a.display_index).collect();
     let command_payload = serde_json::json!({
         "scene_id": id,
@@ -8976,7 +8989,7 @@ async fn bulk_assign_displays(
         .bulk_set_display_layout(&id, payload.layout_id.as_deref())
         .await
         .map_err(|_| internal_server_error())?;
-    crate::response_cache::invalidate_client(&id);
+    crate::pg_notify::invalidate_client(&id).await;
     Ok(AxumJson(BulkAssignDisplaysResult {
         updated,
         client_id: id,
@@ -9136,7 +9149,7 @@ async fn set_client_display_layout(
         .set_display_layout(&id, index, payload.layout_id.as_deref())
         .await
         .map_err(|_| internal_server_error())?;
-    crate::response_cache::invalidate_client(&id);
+    crate::pg_notify::invalidate_client(&id).await;
     let command_payload = serde_json::json!({
         "display_index": index,
         "assigned_layout_id": payload.layout_id,
@@ -9251,7 +9264,7 @@ async fn set_client_display_orientation(
     if updated == 0 {
         return Err((StatusCode::NOT_FOUND, "Display not found".to_string()));
     }
-    crate::response_cache::invalidate_client(&id);
+    crate::pg_notify::invalidate_client(&id).await;
     let command_payload = serde_json::json!({
         "display_index": index,
         "orientation": orientation,
@@ -9360,7 +9373,7 @@ async fn delete_client(
         .map_err(|_| internal_server_error())?;
     nudge_registry().last_nudge.lock().unwrap().remove(&id);
     nudge_registry().observed_layouts.lock().unwrap().retain(|key, _| key != &id && !key.starts_with(&format!("{}:", id)));
-    crate::response_cache::invalidate_client(&id);
+    crate::pg_notify::invalidate_client(&id).await;
     Ok(AxumJson(DeleteClientResponse {
         deleted,
         client_id: id,
@@ -15354,7 +15367,7 @@ async fn set_virtual_client_layout(
     if updated == 0 {
         return Err((StatusCode::NOT_FOUND, "Virtual client not found".to_string()));
     }
-    crate::response_cache::invalidate_client(&id);
+    crate::pg_notify::invalidate_client(&id).await;
     Ok(AxumJson(serde_json::json!({
         "client_id": id,
         "assigned_layout_id": req.layout_id,
