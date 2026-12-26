@@ -658,10 +658,12 @@ mod tests {
         }
         let parsed: crate::api::ClientRegisterRequest =
             serde_json::from_value(payload).expect("register payload");
-        crate::api::register_client(axum::extract::State(repository.clone()), axum::Json(parsed))
+        let state = crate::api::RuntimeState::postgres(repository.postgres_store());
+        let value = crate::api::register_client(axum::extract::State(state), axum::Json(parsed))
             .await
             .expect("register")
-            .0
+            .0;
+        serde_json::from_value(value).expect("register response")
     }
 
     #[test]

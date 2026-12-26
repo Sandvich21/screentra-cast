@@ -42,6 +42,7 @@ mod state_store;
 mod maintenance;
 mod checkin;
 mod heartbeat_buffer;
+mod cluster_hooks;
 mod response_cache;
 mod system;
 mod version;
@@ -778,6 +779,12 @@ async fn main() {
     .await;
     crate::heartbeat_buffer::init(runtime_state.postgres_store());
     crate::heartbeat_buffer::spawn_flush_loop();
+    // No paid cluster add-on ships in this release. Register the no-op
+    // implementation so check-in and maintenance stay on the default path.
+    // A future compiled-in add-on (esign-bridge pattern) replaces this.
+    if crate::cluster_hooks::register_cluster_hooks(crate::cluster_hooks::cluster_hooks()).is_err() {
+        log::warn!("cluster hooks were already registered");
+    }
     crate::maintenance::spawn_backup_quiesce_poller();
     {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(14)).to_rfc3339();
