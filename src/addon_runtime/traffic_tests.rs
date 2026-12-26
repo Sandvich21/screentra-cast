@@ -177,6 +177,8 @@ async fn only_the_public_channels_are_public() {
     let d = addon.public_descriptor().expect("first-party add-on with public channels");
     let names: Vec<&str> = d["channels"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec!["events", "map"]);
+    assert_eq!(d["player_cache"], "cacheable");
+    assert!(d["channels"].as_array().unwrap().iter().all(|c| c["player_cache"] == "cacheable"));
     assert!(!d.to_string().contains(PENNDOT));
     for hidden in ["events_latest", "penndot_rcrs", "google_static_map"] {
         let r = t.gateway.request_public(TRAFFIC, hidden, &BTreeMap::new(), now(), Instant::now()).await;

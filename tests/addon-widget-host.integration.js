@@ -33,8 +33,16 @@ function makeClock() {
 }
 
 function makeDom() {
+  const store = Object.create(null);
   const win = {
     listeners: [],
+    localStorage: {
+      get length() { return Object.keys(store).length; },
+      key(i) { return Object.keys(store)[i] || null; },
+      getItem(k) { return Object.prototype.hasOwnProperty.call(store, k) ? store[k] : null; },
+      setItem(k, v) { store[k] = String(v); },
+      removeItem(k) { delete store[k]; }
+    },
     addEventListener(t, f) { if (t === 'message') this.listeners.push(f); },
     removeEventListener(t, f) { this.listeners = this.listeners.filter((x) => x !== f); },
     deliver(event) { this.listeners.slice().forEach((f) => f(event)); }
@@ -465,6 +473,108 @@ const types = (frame) => frame.posted.map((p) => p.m.type);
     await tick();
     assert.strictEqual(other.frame.posted.map((p) => p.m).find((m) => m.id === 'o1').type, 'media.error');
     assert.strictEqual(asked.length, 2);
+  }
+
+  // ---- player_cache: cacheable reuses localStorage; live-only never falls back silently -------------
+  {
+    assert.strictEqual(Host._resolvePlayerCache({ player_cache: 'cacheable', channels: [{ name: 'weather' }] }, 'weather'), 'cacheable');
+    assert.strictEqual(Host._resolvePlayerCache({ player_cache: 'cacheable', channels: [{ name: 'weather', player_cache: 'live-only' }] }, 'weather'), 'live-only');
+    assert.strictEqual(Host._resolvePlayerCache({ channels: [{ name: 'weather' }] }, 'weather'), '', 'older descriptors omit the field');
+
+    const cacheableDesc = descriptor({
+      player_cache: 'cacheable',
+      channels: [{ name: 'weather', granted: true, params: ['city'], min_interval_s: 1, player_cache: 'cacheable' }]
+    });
+    let calls = 0;
+    const cacheable = mount({
+      descriptor: cacheableDesc,
+      fetchJson: () => {
+        calls++;
+        if (calls === 1) return Promise.resolve({ status: 200, json: { payload: { temp: 12 }, stale: false, at: 't1' } });
+        return Promise.reject(new Error('offline'));
+      }
+    });
+    cacheable.send(msg('ready'));
+    cacheable.send(msg('data.get', { channel: 'weather', params: { city: 'Oslo' } }, 'c1'));
+    await tick();
+    const first = cacheable.frame.posted.find((p) => p.m.id === 'c1').m;
+    assert.strictEqual(first.type, 'data.result');
+    assert.deepStrictEqual(first.payload.payload, { temp: 12 });
+    cacheable.send(msg('data.get', { channel: 'weather', params: { city: 'Oslo' } }, 'c2'));
+    await tick();
+    const fallback = cacheable.frame.posted.find((p) => p.m.id === 'c2').m;
+    assert.strictEqual(fallback.type, 'data.result', 'cacheable serves the last good answer while offline');
+    assert.deepStrictEqual(fallback.payload.payload, { temp: 12 });
+    assert.strictEqual(fallback.payload.stale, false, 'cacheable fallback has no stale warning');
+    assert(!cacheable.dom.container.children.some((c) => c.attrs.class === 'addon-widget-stale'), 'cacheable shows no stale marker');
+
+    const errFallback = mount({
+      descriptor: cacheableDesc,
+      fetchJson: (() => {
+        let n = 0;
+        return () => {
+          n++;
+          if (n === 1) return Promise.resolve({ status: 200, json: { payload: { temp: 9 }, stale: false, at: 't2' } });
+          return Promise.resolve({ status: 502, json: { error: 'bad_gateway' } });
+        };
+      })()
+    });
+    errFallback.send(msg('ready'));
+    errFallback.send(msg('data.get', { channel: 'weather', params: { city: 'Oslo' } }, 'e1'));
+    await tick();
+    errFallback.send(msg('data.get', { channel: 'weather', params: { city: 'Oslo' } }, 'e2'));
+    await tick();
+    const errCached = errFallback.frame.posted.find((p) => p.m.id === 'e2').m;
+    assert.strictEqual(errCached.type, 'data.result');
+    assert.deepStrictEqual(errCached.payload.payload, { temp: 9 });
+    assert.strictEqual(errCached.payload.stale, false);
+
+    const unchanged = mount({
+      descriptor: cacheableDesc,
+      fetchJson: (() => {
+        let n = 0;
+        return () => {
+          n++;
+          if (n === 1) return Promise.resolve({ status: 200, json: { payload: { temp: 4 }, stale: false, at: 't3' } });
+          return Promise.resolve({ status: 304, json: null });
+        };
+      })()
+    });
+    unchanged.send(msg('ready'));
+    unchanged.send(msg('data.get', { channel: 'weather', params: { city: 'Oslo' } }, 'u1'));
+    await tick();
+    unchanged.send(msg('data.get', { channel: 'weather', params: { city: 'Oslo' } }, 'u2'));
+    await tick();
+    const reused = unchanged.frame.posted.find((p) => p.m.id === 'u2').m;
+    assert.strictEqual(reused.type, 'data.result', 'cacheable reuses localStorage on 304');
+    assert.deepStrictEqual(reused.payload.payload, { temp: 4 });
+
+    const liveDesc = descriptor({
+      id: 'screentra.camera',
+      player_cache: 'live-only',
+      channels: [{ name: 'weather', granted: true, params: ['city'], min_interval_s: 1, player_cache: 'live-only' }],
+      components: [{ id: 'main', frame_url: `/addon-assets/screentra.camera/${DIGEST}/web/index.html` }]
+    });
+    const live = mount({
+      descriptor: liveDesc,
+      fetchJson: (() => {
+        let n = 0;
+        return () => {
+          n++;
+          if (n === 1) return Promise.resolve({ status: 200, json: { payload: { frame: 1 }, stale: false, at: 'live' } });
+          return Promise.reject(new Error('offline'));
+        };
+      })()
+    });
+    live.send(msg('ready'));
+    live.send(msg('data.get', { channel: 'weather', params: { city: 'Oslo' } }, 'l1'));
+    await tick();
+    assert.strictEqual(live.frame.posted.find((p) => p.m.id === 'l1').m.type, 'data.result');
+    live.send(msg('data.get', { channel: 'weather', params: { city: 'Oslo' } }, 'l2'));
+    await tick();
+    const liveMiss = live.frame.posted.find((p) => p.m.id === 'l2').m;
+    assert.strictEqual(liveMiss.type, 'data.error', 'live-only never silently serves a cached answer');
+    assert(live.dom.container.children.some((c) => c.attrs.class === 'addon-widget-stale' && /Live data unavailable/.test(c.textContent)), 'live-only shows a visible stale marker');
   }
 
   // ---- static files: valid JS, no inline scripts, no network primitives in the host ------------------

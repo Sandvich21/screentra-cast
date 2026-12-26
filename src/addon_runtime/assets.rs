@@ -10,7 +10,10 @@
 //! on disk still hash to the digest the manifest lists.
 
 use super::{RuntimeError, HOST_API_VERSION};
-use crate::addon_pkg::channels::{parse_channels, parse_publications, ChannelDecl, PublishDecl};
+use crate::addon_pkg::channels::{
+    addon_is_live_media, parse_channels, parse_publications, resolve_addon_player_cache, resolve_player_cache, ChannelDecl,
+    PublishDecl,
+};
 use crate::addon_pkg::manifest::{parse_digest, validate_id, validate_relative_path, PackageManifest, MANIFEST_FILE, SIGNATURE_FILE};
 use crate::addon_pkg::store::{Grant, PackageStore, VersionRecord};
 use crate::addon_pkg::trust::TrustStore;
@@ -243,25 +246,39 @@ impl ActiveAddon {
             .filter_map(|c| c.entry.as_ref().map(|entry| (c, entry)))
             .map(|(c, entry)| serde_json::json!({ "id": c.id, "frame_url": self.asset_url(entry) }))
             .collect();
+        let live_media = addon_is_live_media(&self.manifest, &self.channels);
+        let addon_cache = resolve_addon_player_cache(&self.manifest, &self.channels);
         let channels: Vec<_> = self
             .channels
             .iter()
-            .map(|c| match c {
-                ChannelDecl::Http(h) => serde_json::json!({
-                    "name": h.name, "type": "http", "params": h.params.keys().collect::<Vec<_>>(),
-                    "cache_s": h.cache_s, "min_interval_s": h.min_interval_s,
-                    "granted": self.grant.capabilities.iter().any(|g| g == c.required_capability()),
-                }),
-                ChannelDecl::Provider(p) => serde_json::json!({
-                    "name": p.name, "type": "provider", "params": p.params.keys().collect::<Vec<_>>(),
-                    "cache_s": p.cache_s, "min_interval_s": p.min_interval_s, "schedule_s": p.schedule_s,
-                    "public": p.public,
-                    "granted": self.grant.capabilities.iter().any(|g| g == c.required_capability()),
-                }),
-                ChannelDecl::Internal(i) => serde_json::json!({
-                    "name": i.name, "type": "internal",
-                    "granted": self.grant.capabilities.iter().any(|g| g == c.required_capability()),
-                }),
+            .map(|c| {
+                let player_cache = resolve_player_cache(
+                    self.manifest.player_cache,
+                    c.declared_player_cache(),
+                    live_media,
+                    c.has_cache_s(),
+                )
+                .as_str();
+                match c {
+                    ChannelDecl::Http(h) => serde_json::json!({
+                        "name": h.name, "type": "http", "params": h.params.keys().collect::<Vec<_>>(),
+                        "cache_s": h.cache_s, "min_interval_s": h.min_interval_s,
+                        "player_cache": player_cache,
+                        "granted": self.grant.capabilities.iter().any(|g| g == c.required_capability()),
+                    }),
+                    ChannelDecl::Provider(p) => serde_json::json!({
+                        "name": p.name, "type": "provider", "params": p.params.keys().collect::<Vec<_>>(),
+                        "cache_s": p.cache_s, "min_interval_s": p.min_interval_s, "schedule_s": p.schedule_s,
+                        "public": p.public,
+                        "player_cache": player_cache,
+                        "granted": self.grant.capabilities.iter().any(|g| g == c.required_capability()),
+                    }),
+                    ChannelDecl::Internal(i) => serde_json::json!({
+                        "name": i.name, "type": "internal",
+                        "player_cache": player_cache,
+                        "granted": self.grant.capabilities.iter().any(|g| g == c.required_capability()),
+                    }),
+                }
             })
             .collect();
         serde_json::json!({
@@ -270,6 +287,7 @@ impl ActiveAddon {
             "version": self.record.version,
             "digest": self.record.manifest_sha256,
             "host_api": HOST_API_VERSION,
+            "player_cache": addon_cache.as_str(),
             "components": components,
             "channels": channels,
             "providers_approved": self.grant.has_approval(crate::addon_pkg::store::APPROVAL_PROVIDERS),
