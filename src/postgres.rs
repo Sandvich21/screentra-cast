@@ -55,6 +55,8 @@ const LABEL_TEMPLATES_MIGRATION: &str = include_str!("../migrations/postgres/002
 const PRINT_TRIGGERS_JOBS_MIGRATION: &str = include_str!("../migrations/postgres/0027_print_triggers_jobs.sql");
 const PAGE_TEMPLATES_MIGRATION: &str = include_str!("../migrations/postgres/0028_page_templates.sql");
 const MEDIA_OBJECTS_MIGRATION: &str = include_str!("../migrations/postgres/0029_media_objects.sql");
+const CLIENT_ADDON_STATUS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0030_client_addon_status.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -387,6 +389,147 @@ impl PostgresStore {
             )
             .await
             .map_err(|error| format!("delete addon storage namespace: {error}"))
+    }
+
+    pub async fn list_addon_storage(
+        &self,
+        addon_id: &str,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        crate::addons::validate_addon_storage_namespace(addon_id)?;
+        self.db()
+            .await?
+            .query(
+                "SELECT storage_key, value_json, updated_at FROM addon_storage WHERE addon_id = $1 ORDER BY storage_key",
+                &[&addon_id],
+            )
+            .await
+            .and_then(|rows| {
+                rows.into_iter()
+                    .map(|row| {
+                        Ok((
+                            row.try_get(0)?,
+                            row.try_get(1)?,
+                            row.try_get(2)?,
+                        ))
+                    })
+                    .collect()
+            })
+            .map_err(|error| format!("list addon storage: {error}"))
+    }
+
+    fn validate_client_addon_status_row(
+        client_id: &str,
+        report_json: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        crate::addons::validate_client_status_client_id(client_id)
+            .map_err(|error| error.to_string())?;
+        if report_json.is_empty()
+            || report_json.len() > crate::addons::MAX_CLIENT_STATUS_BYTES
+            || serde_json::from_str::<serde_json::Value>(report_json).is_err()
+        {
+            return Err("Invalid client addon status payload".to_string());
+        }
+        if updated_at.is_empty() || updated_at.len() > 80 || updated_at.chars().any(|ch| ch.is_control())
+        {
+            return Err("Invalid client addon status timestamp".to_string());
+        }
+        Ok(())
+    }
+
+    pub async fn put_client_addon_status(
+        &self,
+        client_id: &str,
+        report_json: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        Self::validate_client_addon_status_row(client_id, report_json, updated_at)?;
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_addon_status (client_id, report_json, updated_at)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (client_id) DO UPDATE SET
+                 report_json = EXCLUDED.report_json, updated_at = EXCLUDED.updated_at",
+                &[&client_id, &report_json, &updated_at],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("put client addon status: {error}"))
+    }
+
+    /// Insert a status row only when the client has none yet. Used by the
+    /// one-time file import so a live Postgres row is never overwritten.
+    pub async fn insert_client_addon_status_if_absent(
+        &self,
+        client_id: &str,
+        report_json: &str,
+        updated_at: &str,
+    ) -> Result<bool, String> {
+        Self::validate_client_addon_status_row(client_id, report_json, updated_at)?;
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_addon_status (client_id, report_json, updated_at)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (client_id) DO NOTHING",
+                &[&client_id, &report_json, &updated_at],
+            )
+            .await
+            .map(|count| count > 0)
+            .map_err(|error| format!("insert client addon status: {error}"))
+    }
+
+    pub async fn get_client_addon_status(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        crate::addons::validate_client_status_client_id(client_id)
+            .map_err(|error| error.to_string())?;
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT report_json, updated_at FROM client_addon_status WHERE client_id = $1",
+                &[&client_id],
+            )
+            .await
+            .and_then(|row| {
+                row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+                    .transpose()
+            })
+            .map_err(|error| format!("get client addon status: {error}"))
+    }
+
+    pub async fn list_client_addon_status(
+        &self,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT client_id, report_json, updated_at FROM client_addon_status ORDER BY client_id",
+                &[],
+            )
+            .await
+            .and_then(|rows| {
+                rows.into_iter()
+                    .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
+                    .collect()
+            })
+            .map_err(|error| format!("list client addon status: {error}"))
+    }
+
+    pub async fn delete_client_addon_status(&self, client_id: &str) -> Result<bool, String> {
+        crate::addons::validate_client_status_client_id(client_id)
+            .map_err(|error| error.to_string())?;
+        self.db()
+            .await?
+            .execute(
+                "DELETE FROM client_addon_status WHERE client_id = $1",
+                &[&client_id],
+            )
+            .await
+            .map(|count| count > 0)
+            .map_err(|error| format!("delete client addon status: {error}"))
     }
 
     pub async fn insert_backup(&self, backup: &Backup) -> Result<(), String> {
@@ -2842,6 +2985,10 @@ impl PostgresStore {
             .execute("DELETE FROM client_heartbeats WHERE client_id=$1", &[&client_id])
             .await
             .map_err(|error| format!("delete client heartbeats: {error}"))?;
+        transaction
+            .execute("DELETE FROM client_addon_status WHERE client_id=$1", &[&client_id])
+            .await
+            .map_err(|error| format!("delete client addon status: {error}"))?;
         let deleted = transaction
             .execute("DELETE FROM clients WHERE id=$1", &[&client_id])
             .await
@@ -2888,6 +3035,10 @@ impl PostgresStore {
             .execute("DELETE FROM client_heartbeats WHERE client_id=$1", &[&client_id])
             .await
             .map_err(|error| format!("delete virtual client heartbeats: {error}"))?;
+        transaction
+            .execute("DELETE FROM client_addon_status WHERE client_id=$1", &[&client_id])
+            .await
+            .map_err(|error| format!("delete virtual client addon status: {error}"))?;
         let deleted = transaction
             .execute("DELETE FROM clients WHERE id=$1", &[&client_id])
             .await
@@ -3365,6 +3516,7 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0027_print_triggers_jobs", PRINT_TRIGGERS_JOBS_MIGRATION),
         ("0028_page_templates", PAGE_TEMPLATES_MIGRATION),
         ("0029_media_objects", MEDIA_OBJECTS_MIGRATION),
+        ("0030_client_addon_status", CLIENT_ADDON_STATUS_MIGRATION),
     ] {
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])

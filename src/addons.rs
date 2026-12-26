@@ -505,62 +505,22 @@ fn checked_addon_dir(create: bool, id: &str) -> Result<Option<PathBuf>, AddonErr
     Ok(Some(addon_dir(&root, id)?))
 }
 
-fn validate_client_status_client_id(client_id: &str) -> Result<(), AddonError> {
+pub(crate) fn validate_client_status_client_id(client_id: &str) -> Result<(), AddonError> {
     if client_id.is_empty() || client_id.len() > 200 || client_id.chars().any(|ch| ch.is_control()) {
         return Err(AddonError::Invalid("Invalid client id".to_string()));
     }
     Ok(())
 }
 
-fn client_status_path(status_dir: &Path, client_id: &str) -> Result<PathBuf, AddonError> {
+pub(crate) fn client_status_file_name(client_id: &str) -> Result<String, AddonError> {
     validate_client_status_client_id(client_id)?;
     let digest = Sha256::digest(client_id.as_bytes());
-    Ok(status_dir.join(format!("{:x}.json", digest)))
+    Ok(format!("{:x}.json", digest))
 }
 
-fn checked_client_status_dir(create: bool) -> Result<Option<PathBuf>, AddonError> {
-    let Some(data_root) = checked_data_dir(create)? else {
-        return Ok(None);
-    };
-    let dir = data_root.join("addon-client-status");
-    match fs::symlink_metadata(&dir) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => Err(
-            AddonError::Invalid("Invalid addon client status directory".to_string()),
-        ),
-        Ok(metadata) => {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                if metadata.permissions().mode() & 0o777 != 0o700 {
-                    return Err(AddonError::Invalid(
-                        "Invalid addon client status directory permissions".to_string(),
-                    ));
-                }
-            }
-            Ok(Some(dir))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && create => {
-            fs::create_dir_all(&dir).map_err(io_error)?;
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let mut permissions = fs::symlink_metadata(&dir)
-                    .map_err(io_error)?
-                    .permissions();
-                permissions.set_mode(0o700);
-                fs::set_permissions(&dir, permissions).map_err(io_error)?;
-            }
-            let metadata = fs::symlink_metadata(&dir).map_err(io_error)?;
-            if metadata.file_type().is_symlink() || !metadata.is_dir() {
-                return Err(AddonError::Invalid(
-                    "Invalid addon client status directory".to_string(),
-                ));
-            }
-            Ok(Some(dir))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(io_error(error)),
-    }
+#[cfg(test)]
+fn client_status_path(status_dir: &Path, client_id: &str) -> Result<PathBuf, AddonError> {
+    Ok(status_dir.join(client_status_file_name(client_id)?))
 }
 
 fn validate_client_status_text(
@@ -714,63 +674,41 @@ fn validate_client_status_report(report: &ClientAddonStatusReport) -> Result<(),
     )
 }
 
-pub fn save_client_status(
+pub(crate) fn encode_client_status_payload(
     client_id: &str,
-    report: ClientAddonStatusReport,
-) -> Result<(), AddonError> {
+    report: &ClientAddonStatusReport,
+) -> Result<(String, String), AddonError> {
     validate_client_status_client_id(client_id)?;
-    validate_client_status_report(&report)?;
-    let status_dir = checked_client_status_dir(true)?
-        .ok_or_else(|| AddonError::Io("Addon status directory is unavailable".to_string()))?;
-    let path = client_status_path(&status_dir, client_id)?;
+    validate_client_status_report(report)?;
+    let received_at = chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
     let payload = serde_json::json!({
         "client_id": client_id,
-        "received_at": chrono::Utc::now()
-            .format("%Y-%m-%dT%H:%M:%SZ")
-            .to_string(),
+        "received_at": received_at,
         "report": report,
     });
-    let bytes = serde_json::to_vec_pretty(&payload).map_err(io_error)?;
-    if bytes.len() > MAX_CLIENT_STATUS_BYTES {
+    let encoded = serde_json::to_string(&payload).map_err(io_error)?;
+    if encoded.len() > MAX_CLIENT_STATUS_BYTES {
         return Err(AddonError::Invalid(
             "Addon status payload is too large".to_string(),
         ));
     }
-    write_addon_file_atomic(&path, &bytes, "status")
+    Ok((encoded, received_at))
 }
 
-pub fn load_client_status(client_id: &str) -> Result<Option<serde_json::Value>, AddonError> {
-    validate_client_status_client_id(client_id)?;
-    let Some(status_dir) = checked_client_status_dir(false)? else {
-        return Ok(None);
-    };
-    let path = client_status_path(&status_dir, client_id)?;
-    let metadata = match fs::symlink_metadata(&path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error(error)),
-    };
-    if metadata.file_type().is_symlink() || !metadata.is_file() {
-        return Err(AddonError::Invalid(
-            "Invalid stored addon status".to_string(),
-        ));
+/// Parse a stored status document. Invalid or mismatched rows are treated as
+/// absent so a read-only inventory request does not become a server error.
+pub(crate) fn decode_stored_client_status(
+    client_id: &str,
+    report_json: &str,
+) -> Option<serde_json::Value> {
+    if report_json.len() > MAX_CLIENT_STATUS_BYTES {
+        return None;
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        if metadata.nlink() != 1 || metadata.permissions().mode() & 0o777 != 0o600 {
-            return Err(AddonError::Invalid(
-                "Invalid stored addon status permissions".to_string(),
-            ));
-        }
-    }
-    let bytes = read_bounded_addon_file(&path, MAX_CLIENT_STATUS_BYTES, "stored addon status")?;
-    let payload: StoredClientStatusPayload = match serde_json::from_slice(&bytes) {
-        Ok(payload) => payload,
-        Err(_) => return Ok(None),
-    };
+    let payload: StoredClientStatusPayload = serde_json::from_str(report_json).ok()?;
     if payload.client_id != client_id {
-        return Ok(None);
+        return None;
     }
     if validate_client_status_timestamp(
         Some(&payload.received_at),
@@ -778,17 +716,69 @@ pub fn load_client_status(client_id: &str) -> Result<Option<serde_json::Value>, 
     )
     .is_err()
     {
-        // A stale or partially-written local cache must not turn a read-only
-        // inventory request into a server error. The next authenticated client
-        // heartbeat will replace it with a fresh payload.
-        return Ok(None);
+        return None;
     }
     if validate_client_status_report(&payload.report).is_err() {
-        return Ok(None);
+        return None;
     }
-    serde_json::to_value(payload)
-        .map(Some)
-        .map_err(|error| AddonError::Io(format!("Invalid stored addon status: {error}")))
+    serde_json::to_value(payload).ok()
+}
+
+/// Parse a legacy on-disk status file for the one-time Postgres import.
+pub(crate) fn parse_legacy_client_status_file(
+    bytes: &[u8],
+    expected_file_name: Option<&str>,
+) -> Result<(String, String, String), AddonError> {
+    if bytes.len() > MAX_CLIENT_STATUS_BYTES {
+        return Err(AddonError::Invalid(
+            "stored addon status exceeds the byte limit".to_string(),
+        ));
+    }
+    let payload: StoredClientStatusPayload = serde_json::from_slice(bytes).map_err(|_| {
+        AddonError::Invalid("Invalid stored addon status".to_string())
+    })?;
+    validate_client_status_client_id(&payload.client_id)?;
+    if let Some(expected_file_name) = expected_file_name {
+        if client_status_file_name(&payload.client_id)? != expected_file_name {
+            return Err(AddonError::Invalid(
+                "Stored addon status file name does not match the client id".to_string(),
+            ));
+        }
+    }
+    validate_client_status_timestamp(
+        Some(&payload.received_at),
+        "stored addon status timestamp",
+    )?;
+    validate_client_status_report(&payload.report)?;
+    let encoded = serde_json::to_string(&payload).map_err(io_error)?;
+    Ok((payload.client_id, encoded, payload.received_at))
+}
+
+pub async fn save_client_status(
+    store: &crate::state_store::StateStore,
+    client_id: &str,
+    report: ClientAddonStatusReport,
+) -> Result<(), AddonError> {
+    let (report_json, updated_at) = encode_client_status_payload(client_id, &report)?;
+    store
+        .put_client_addon_status(client_id, &report_json, &updated_at)
+        .await
+        .map_err(AddonError::Io)
+}
+
+pub async fn load_client_status(
+    store: &crate::state_store::StateStore,
+    client_id: &str,
+) -> Result<Option<serde_json::Value>, AddonError> {
+    validate_client_status_client_id(client_id)?;
+    let Some((report_json, _)) = store
+        .get_client_addon_status(client_id)
+        .await
+        .map_err(AddonError::Io)?
+    else {
+        return Ok(None);
+    };
+    Ok(decode_stored_client_status(client_id, &report_json))
 }
 
 fn validate_id(id: &str) -> Result<(), AddonError> {
@@ -2572,6 +2562,13 @@ mod tests {
 
     use std::sync::Mutex;
 
+    fn validate_status_write(
+        client_id: &str,
+        report: ClientAddonStatusReport,
+    ) -> Result<(), AddonError> {
+        encode_client_status_payload(client_id, &report).map(|_| ())
+    }
+
     #[cfg(unix)]
     use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -4280,7 +4277,7 @@ mod tests {
         unsafe {
             std::env::set_var("SIGNAGE_DATA_DIR", &data_root);
         }
-        let result = save_client_status(
+        let result = validate_status_write(
             "client-1",
             ClientAddonStatusReport {
                 at: None,
@@ -4301,7 +4298,7 @@ mod tests {
             "2026-10-19T12:00:00+00:00",
             "2026-10-19T12:00:00.123Z",
         ] {
-            let invalid_timestamp = save_client_status(
+            let invalid_timestamp = validate_status_write(
                 "client-1",
                 ClientAddonStatusReport {
                     at: Some(timestamp.to_string()),
@@ -4313,7 +4310,7 @@ mod tests {
             );
             assert!(invalid_timestamp.is_err(), "timestamp should be rejected: {timestamp}");
         }
-        let duplicate_addons = save_client_status(
+        let duplicate_addons = validate_status_write(
             "client-1",
             ClientAddonStatusReport {
                 at: Some("2026-10-19T12:00:00Z".to_string()),
@@ -4374,7 +4371,7 @@ mod tests {
             "/dev/video0",
             "line\nstatus",
         ] {
-            let result = save_client_status(
+            let result = validate_status_write(
                 "client-1",
                 ClientAddonStatusReport {
                     at: Some("2026-10-19T12:00:00Z".to_string()),
@@ -4390,7 +4387,7 @@ mod tests {
             );
             assert!(result.is_err(), "unsafe detail should be rejected: {detail:?}");
         }
-        let oversized_detail = save_client_status(
+        let oversized_detail = validate_status_write(
             "client-1",
             ClientAddonStatusReport {
                 at: Some("2026-10-19T12:00:00Z".to_string()),
@@ -4405,7 +4402,7 @@ mod tests {
             },
         );
         assert!(oversized_detail.is_err());
-        let oversized_error = save_client_status(
+        let oversized_error = validate_status_write(
             "client-1",
             ClientAddonStatusReport {
                 at: Some("2026-10-19T12:00:00Z".to_string()),
@@ -4422,7 +4419,7 @@ mod tests {
             format!("client/{}", "x".repeat(154)),
             "client/\u{1}".to_string(),
         ] {
-            let invalid_entrypoint = save_client_status(
+            let invalid_entrypoint = validate_status_write(
                 "client-1",
                 ClientAddonStatusReport {
                     at: Some("2026-10-19T12:00:00Z".to_string()),
@@ -4440,7 +4437,7 @@ mod tests {
             );
             assert!(invalid_entrypoint.is_err(), "entrypoint should be rejected: {entrypoint:?}");
         }
-        let empty_detail = save_client_status(
+        let empty_detail = validate_status_write(
             "client-1",
             ClientAddonStatusReport {
                 at: Some("2026-10-19T12:00:00Z".to_string()),
@@ -4455,7 +4452,7 @@ mod tests {
             },
         );
         assert!(empty_detail.is_err());
-        let empty_error = save_client_status(
+        let empty_error = validate_status_write(
             "client-1",
             ClientAddonStatusReport {
                 at: Some("2026-10-19T12:00:00Z".to_string()),
@@ -4466,7 +4463,7 @@ mod tests {
             },
         );
         assert!(empty_error.is_err());
-        let error_state = save_client_status(
+        let error_state = validate_status_write(
             "client-1",
             ClientAddonStatusReport {
                 at: Some("2026-10-19T12:00:00Z".to_string()),
@@ -4481,7 +4478,7 @@ mod tests {
             },
         );
         assert!(error_state.is_err());
-        let missing_timestamp = save_client_status(
+        let missing_timestamp = validate_status_write(
             "client-1",
             ClientAddonStatusReport {
                 at: None,
@@ -4492,7 +4489,7 @@ mod tests {
             },
         );
         assert!(missing_timestamp.is_err());
-        let invalid_timestamp = save_client_status(
+        let invalid_timestamp = validate_status_write(
             "client-1",
             ClientAddonStatusReport {
                 at: Some("not-a-rfc3339-timestamp".to_string()),
@@ -4640,7 +4637,7 @@ mod tests {
                 "services": [service]
             }))
             .expect("model identity test status should deserialize");
-            let error = save_client_status("client-1", report).expect_err("malformed identity");
+            let error = validate_status_write("client-1", report).expect_err("malformed identity");
             assert!(!error.to_string().contains(secret_value));
         }
 
@@ -4652,8 +4649,8 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn client_service_model_identity_persists_through_status_storage() {
+    #[tokio::test]
+    async fn client_service_model_identity_persists_through_status_storage() {
         let _guard = crate::PROCESS_ENV_TEST_LOCK
             .get_or_init(|| Mutex::new(()))
             .lock()
@@ -4666,6 +4663,7 @@ mod tests {
         let data_root = root.join("data");
         let old_data_root = std::env::var_os("SIGNAGE_DATA_DIR");
         unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &data_root); }
+        let store = crate::state_store::StateStore::new(crate::test_db::store().await);
         let report: ClientAddonStatusReport = serde_json::from_value(serde_json::json!({
             "at": "2026-10-19T12:00:00Z",
             "addons": [],
@@ -4679,12 +4677,16 @@ mod tests {
             }]
         }))
         .expect("model identity report should deserialize");
-        save_client_status("client-1", report).expect("model identity report should persist");
-        let loaded = load_client_status("client-1")
+        save_client_status(&store, "client-1", report)
+            .await
+            .expect("model identity report should persist");
+        let loaded = load_client_status(&store, "client-1")
+            .await
             .expect("model identity report should load")
             .expect("model identity report should exist");
         assert_eq!(loaded["report"]["services"][0]["model_id"], "whisper-tiny.en");
         assert_eq!(loaded["report"]["services"][0]["model_sha256"], "b".repeat(64));
+        assert!(!data_root.join("addon-client-status").exists());
 
         if let Some(value) = old_data_root {
             unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
@@ -4694,8 +4696,8 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn saves_bounded_client_status_snapshot() {
+    #[tokio::test]
+    async fn saves_bounded_client_status_snapshot() {
         let _guard = crate::PROCESS_ENV_TEST_LOCK
             .get_or_init(|| Mutex::new(()))
             .lock()
@@ -4706,11 +4708,14 @@ mod tests {
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
         ));
         let data_root = root.join("data");
+        fs::create_dir_all(&data_root).unwrap();
         let old_data_root = std::env::var_os("SIGNAGE_DATA_DIR");
         unsafe {
             std::env::set_var("SIGNAGE_DATA_DIR", &data_root);
         }
+        let store = crate::state_store::StateStore::new(crate::test_db::store().await);
         save_client_status(
+            &store,
             "client-1",
             ClientAddonStatusReport {
                 at: Some("2026-10-15T12:00:00Z".to_string()),
@@ -4738,52 +4743,17 @@ mod tests {
                 error: None,
             },
         )
+        .await
         .unwrap();
-        let status_dir = data_root.join("addon-client-status");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mode = fs::symlink_metadata(&status_dir)
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777;
-            assert_eq!(mode, 0o700);
-        }
-        let entries = fs::read_dir(&status_dir)
+        assert!(!data_root.join("addon-client-status").exists());
+        let loaded = load_client_status(&store, "client-1")
+            .await
             .unwrap()
-            .collect::<Result<Vec<_>, _>>()
             .unwrap();
-        assert_eq!(entries.len(), 1);
-        let saved: serde_json::Value =
-            serde_json::from_slice(&fs::read(entries[0].path()).unwrap()).unwrap();
-        assert_eq!(saved["client_id"], "client-1");
-        let loaded = load_client_status("client-1").unwrap().unwrap();
+        assert_eq!(loaded["client_id"], "client-1");
         assert_eq!(loaded["report"]["addons"][0]["state"], "verified_cached");
         assert_eq!(loaded["report"]["capabilities"][0]["id"], "render_only");
         assert_eq!(loaded["report"]["services"][0]["state"], "running");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = fs::symlink_metadata(&status_dir).unwrap().permissions();
-            permissions.set_mode(0o755);
-            fs::set_permissions(&status_dir, permissions).unwrap();
-            assert!(load_client_status("client-1").is_err());
-            let mut permissions = fs::symlink_metadata(&status_dir).unwrap().permissions();
-            permissions.set_mode(0o700);
-            fs::set_permissions(&status_dir, permissions).unwrap();
-            let mut file_permissions = fs::symlink_metadata(entries[0].path())
-                .unwrap()
-                .permissions();
-            file_permissions.set_mode(0o644);
-            fs::set_permissions(entries[0].path(), file_permissions).unwrap();
-            assert!(load_client_status("client-1").is_err());
-            let mut file_permissions = fs::symlink_metadata(entries[0].path())
-                .unwrap()
-                .permissions();
-            file_permissions.set_mode(0o600);
-            fs::set_permissions(entries[0].path(), file_permissions).unwrap();
-        }
         let invalid_report: ClientAddonStatusReport = serde_json::from_value(serde_json::json!({
             "at": "2026-10-19T12:01:00Z",
             "addons": [
@@ -4794,73 +4764,111 @@ mod tests {
             "services": []
         }))
         .unwrap();
-        assert!(save_client_status("client-1", invalid_report).is_err());
-        let retained = load_client_status("client-1").unwrap().unwrap();
+        assert!(save_client_status(&store, "client-1", invalid_report)
+            .await
+            .is_err());
+        let retained = load_client_status(&store, "client-1")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(retained["report"]["addons"][0]["state"], "verified_cached");
-        let raw_saved = fs::read_to_string(entries[0].path()).unwrap();
-        let duplicated_client_id = raw_saved.replacen(
-            "  \"client_id\": \"client-1\",\n",
-            "  \"client_id\": \"client-1\",\n  \"client_id\": \"client-1\",\n",
-            1,
-        );
-        assert_ne!(duplicated_client_id, raw_saved);
-        fs::write(entries[0].path(), duplicated_client_id).unwrap();
-        assert!(load_client_status("client-1").unwrap().is_none());
-        let duplicated_received_at = raw_saved.replacen(
-            "  \"received_at\": ",
-            "  \"received_at\": \"2026-10-19T12:00:00Z\",\n  \"received_at\": ",
-            1,
-        );
-        assert_ne!(duplicated_received_at, raw_saved);
-        fs::write(entries[0].path(), duplicated_received_at).unwrap();
-        assert!(load_client_status("client-1").unwrap().is_none());
-        let mut tampered = saved.clone();
-        tampered["report"]["capabilities"][0]["detail"] =
-            serde_json::Value::String("password=redacted".to_string());
-        fs::write(entries[0].path(), serde_json::to_vec(&tampered).unwrap()).unwrap();
-        assert!(load_client_status("client-1").unwrap().is_none());
-        let mut unknown_field = saved.clone();
-        unknown_field["report"]["unexpected"] = serde_json::Value::Bool(true);
-        fs::write(entries[0].path(), serde_json::to_vec(&unknown_field).unwrap()).unwrap();
-        assert!(load_client_status("client-1").unwrap().is_none());
-        let mut invalid_timestamp = saved.clone();
-        invalid_timestamp["received_at"] =
-            serde_json::Value::String("not-a-rfc3339-timestamp".to_string());
-        fs::write(
-            entries[0].path(),
-            serde_json::to_vec(&invalid_timestamp).unwrap(),
-        )
-        .unwrap();
-        assert!(load_client_status("client-1").unwrap().is_none());
-        let mut duplicate_addons = saved.clone();
-        duplicate_addons["report"]["addons"] = serde_json::json!([
-            {"id": "weather", "state": "verified"},
-            {"id": "weather", "state": "failed"}
-        ]);
-        fs::write(
-            entries[0].path(),
-            serde_json::to_vec(&duplicate_addons).unwrap(),
-        )
-        .unwrap();
-        assert!(load_client_status("client-1").unwrap().is_none());
-        let mut wrong_identity = saved;
-        wrong_identity["client_id"] = serde_json::Value::String("client-2".to_string());
-        fs::write(entries[0].path(), serde_json::to_vec(&wrong_identity).unwrap()).unwrap();
-        assert!(load_client_status("client-1").unwrap().is_none());
-        #[cfg(unix)]
-        {
-            let outside = root.join("outside-status.json");
-            fs::write(&outside, raw_saved.as_bytes()).unwrap();
-            fs::remove_file(entries[0].path()).unwrap();
-            fs::hard_link(&outside, entries[0].path()).unwrap();
-            let mut file_permissions = fs::symlink_metadata(entries[0].path())
-                .unwrap()
-                .permissions();
-            use std::os::unix::fs::PermissionsExt;
-            file_permissions.set_mode(0o600);
-            fs::set_permissions(entries[0].path(), file_permissions).unwrap();
-            assert!(load_client_status("client-1").is_err());
-        }
+
+        let saved = loaded.clone();
+        store
+            .put_client_addon_status(
+                "client-1",
+                &serde_json::to_string(&{
+                    let mut tampered = saved.clone();
+                    tampered["report"]["capabilities"][0]["detail"] =
+                        serde_json::Value::String("password=redacted".to_string());
+                    tampered
+                })
+                .unwrap(),
+                "2026-10-15T12:00:00Z",
+            )
+            .await
+            .unwrap();
+        assert!(load_client_status(&store, "client-1")
+            .await
+            .unwrap()
+            .is_none());
+
+        store
+            .put_client_addon_status(
+                "client-1",
+                &serde_json::to_string(&{
+                    let mut unknown_field = saved.clone();
+                    unknown_field["report"]["unexpected"] = serde_json::Value::Bool(true);
+                    unknown_field
+                })
+                .unwrap(),
+                "2026-10-15T12:00:00Z",
+            )
+            .await
+            .unwrap();
+        assert!(load_client_status(&store, "client-1")
+            .await
+            .unwrap()
+            .is_none());
+
+        store
+            .put_client_addon_status(
+                "client-1",
+                &serde_json::to_string(&{
+                    let mut invalid_timestamp = saved.clone();
+                    invalid_timestamp["received_at"] =
+                        serde_json::Value::String("not-a-rfc3339-timestamp".to_string());
+                    invalid_timestamp
+                })
+                .unwrap(),
+                "2026-10-15T12:00:00Z",
+            )
+            .await
+            .unwrap();
+        assert!(load_client_status(&store, "client-1")
+            .await
+            .unwrap()
+            .is_none());
+
+        store
+            .put_client_addon_status(
+                "client-1",
+                &serde_json::to_string(&{
+                    let mut duplicate_addons = saved.clone();
+                    duplicate_addons["report"]["addons"] = serde_json::json!([
+                        {"id": "weather", "state": "verified"},
+                        {"id": "weather", "state": "failed"}
+                    ]);
+                    duplicate_addons
+                })
+                .unwrap(),
+                "2026-10-15T12:00:00Z",
+            )
+            .await
+            .unwrap();
+        assert!(load_client_status(&store, "client-1")
+            .await
+            .unwrap()
+            .is_none());
+
+        store
+            .put_client_addon_status(
+                "client-1",
+                &serde_json::to_string(&{
+                    let mut wrong_identity = saved;
+                    wrong_identity["client_id"] = serde_json::Value::String("client-2".to_string());
+                    wrong_identity
+                })
+                .unwrap(),
+                "2026-10-15T12:00:00Z",
+            )
+            .await
+            .unwrap();
+        assert!(load_client_status(&store, "client-1")
+            .await
+            .unwrap()
+            .is_none());
+
         if let Some(value) = old_data_root {
             unsafe {
                 std::env::set_var("SIGNAGE_DATA_DIR", value);

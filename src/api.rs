@@ -180,6 +180,12 @@ impl FromRef<RuntimeState> for backup_api::BackupMetadataRepository {
 type RegisteredClientRow = crate::postgres::RegisteredClientTuple;
 
 impl ClientRepository {
+    pub(crate) fn postgres_store(&self) -> Arc<crate::postgres::PostgresStore> {
+        match self {
+            Self::Postgres(store) => store.clone(),
+        }
+    }
+
     async fn list_registered_clients(&self) -> Result<Vec<RegisteredClientRow>, String> {
         match self {
             Self::Postgres(db) => db.list_registered_clients().await,
@@ -7187,7 +7193,10 @@ async fn get_client_addons(
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     require_client_or_admin(&repository, &auth, &id, &headers).await?;
     let addons = crate::addons::enabled_client_extensions().map_err(addon_error_response)?;
-    let status = crate::addons::load_client_status(&id).map_err(addon_error_response)?;
+    let store = crate::state_store::StateStore::new(repository.postgres_store());
+    let status = crate::addons::load_client_status(&store, &id)
+        .await
+        .map_err(addon_error_response)?;
     Ok(AxumJson(serde_json::json!({
         "client_id": id,
         "client_api_version": "1",
@@ -7204,7 +7213,9 @@ async fn post_client_addon_status(
     Json(report): Json<ClientAddonStatusReport>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     require_client_or_admin(&repository, &auth, &id, &headers).await?;
-    crate::addons::save_client_status(&id, report)
+    let store = crate::state_store::StateStore::new(repository.postgres_store());
+    crate::addons::save_client_status(&store, &id, report)
+        .await
         .map_err(addon_error_response)?;
     Ok(AxumJson(serde_json::json!({"client_id": id, "saved": true})))
 }
@@ -10995,6 +11006,138 @@ mod tests {
         .await
         .expect_err("deleted addon storage should be absent");
         assert_eq!(missing.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn client_addon_status_http_round_trip_uses_postgres() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "screentra-client-addon-status-http-{}",
+            Uuid::new_v4()
+        ));
+        let data_root = root.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
+        let old_allow_default = std::env::var_os("SIGNAGE_ALLOW_DEFAULT_PASSWORD");
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_root);
+            std::env::set_var("SIGNAGE_ALLOW_DEFAULT_PASSWORD", "1");
+        }
+
+        let repository = crate::test_db::repo().await;
+        let token = "a".repeat(32);
+        repository
+            .register_client(
+                &ClientRegistration {
+                    id: "status-client".into(),
+                    name: "Status client".into(),
+                    address: "127.0.0.1".into(),
+                    role: "player".into(),
+                    version: None,
+                    uptime_seconds: None,
+                    cpu_usage: None,
+                    cpu_temp: None,
+                    memory_used: None,
+                    memory_total: None,
+                    disk_used: None,
+                    disk_total: None,
+                    active_layout_id: None,
+                    last_seen: "2026-12-26T00:00:00Z".into(),
+                    last_command_result: None,
+                    last_command_at: None,
+                    installer_detected_max_displays: None,
+                    touch_binding: None,
+                    theme: None,
+                    max_displays: None,
+                    client_auth_token_hash: Some(hash_client_auth_token(&token)),
+                },
+                &[],
+            )
+            .await
+            .expect("register client");
+
+        let auth = crate::auth::AuthState::from_env();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-SCREENTRA-CLIENT-TOKEN",
+            token.parse().expect("client token header"),
+        );
+        let report = ClientAddonStatusReport {
+            at: Some("2026-12-26T12:00:00Z".to_string()),
+            addons: vec![crate::addons::ClientAddonStatus {
+                id: "example.weather".to_string(),
+                version: Some("1.0.0".to_string()),
+                state: "verified".to_string(),
+                entrypoint: Some("client/index.js".to_string()),
+                error: None,
+            }],
+            capabilities: Vec::new(),
+            services: Vec::new(),
+            error: None,
+        };
+
+        let saved = post_client_addon_status(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path("status-client".to_string()),
+            Json(report),
+        )
+        .await
+        .expect("client should save addon status");
+        assert_eq!(saved.0["saved"], true);
+        assert!(!data_root.join("addon-client-status").exists());
+
+        let listed = get_client_addons(
+            State(repository.clone()),
+            Extension(auth),
+            headers,
+            Path("status-client".to_string()),
+        )
+        .await
+        .expect("client should read addon inventory");
+        assert_eq!(listed.0["client_id"], "status-client");
+        assert_eq!(listed.0["status"]["report"]["addons"][0]["state"], "verified");
+
+        let store = crate::state_store::StateStore::new(repository.postgres_store());
+        assert!(store
+            .get_client_addon_status("status-client")
+            .await
+            .unwrap()
+            .is_some());
+
+        repository
+            .delete_client("status-client")
+            .await
+            .expect("delete client");
+        assert!(store
+            .get_client_addon_status("status-client")
+            .await
+            .unwrap()
+            .is_none());
+
+        if let Some(value) = old_data_dir {
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
+        } else {
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
+        }
+        if let Some(value) = old_allow_default {
+            unsafe {
+                std::env::set_var("SIGNAGE_ALLOW_DEFAULT_PASSWORD", value);
+            }
+        } else {
+            unsafe {
+                std::env::remove_var("SIGNAGE_ALLOW_DEFAULT_PASSWORD");
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
