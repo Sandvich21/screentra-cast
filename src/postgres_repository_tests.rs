@@ -186,6 +186,44 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
     }
 
     #[tokio::test]
+    async fn client_addon_status_round_trip_and_client_delete_cleanup() {
+        let db = crate::test_db::store().await;
+        let payload = "{\"client_id\":\"status-client\",\"received_at\":\"2026-12-26T12:00:00Z\",\"report\":{\"at\":\"2026-12-26T12:00:00Z\",\"addons\":[],\"capabilities\":[],\"services\":[]}}";
+        db.put_client_addon_status("status-client", payload, "2026-12-26T12:00:00Z")
+            .await
+            .expect("insert client addon status");
+        assert_eq!(
+            db.get_client_addon_status("status-client").await.expect("read status"),
+            Some((payload.to_string(), "2026-12-26T12:00:00Z".to_string()))
+        );
+        assert!(!db
+            .insert_client_addon_status_if_absent(
+                "status-client",
+                "{\"client_id\":\"status-client\",\"received_at\":\"2026-12-26T13:00:00Z\",\"report\":{\"at\":\"2026-12-26T13:00:00Z\",\"addons\":[],\"capabilities\":[],\"services\":[]}}",
+                "2026-12-26T13:00:00Z",
+            )
+            .await
+            .expect("keep existing status"));
+        assert_eq!(
+            db.get_client_addon_status("status-client")
+                .await
+                .expect("read kept status")
+                .unwrap()
+                .1,
+            "2026-12-26T12:00:00Z"
+        );
+        let listed = db.list_client_addon_status().await.expect("list status");
+        assert_eq!(listed.len(), 1);
+        sql(&db, "INSERT INTO clients (id, name, address, last_seen) VALUES ('status-client', 'Status client', '127.0.0.1', '2026-12-26T12:00:00Z')").await;
+        assert!(db.delete_client("status-client").await.expect("delete client"));
+        assert!(db
+            .get_client_addon_status("status-client")
+            .await
+            .expect("status removed with client")
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn delete_display_assignment_removes_targeted_row() {
         let db = crate::test_db::store().await;
         db.set_display_assignment("DP-1", Some("layout-A")).await

@@ -253,6 +253,16 @@ PostgreSQL is the only supported database. The server reads
 start-up. `SIGNAGE_REPOSITORY_BACKEND` may be left unset or set to `postgres`;
 the old `sqlite` value is refused at start-up.
 
+Durable server state is split on purpose. Postgres holds layouts, clients,
+sessions, add-on key/value rows, and each client's latest add-on status report
+(`client_addon_status`). Signed add-on packages (`addons-v2/`, `addons/`),
+secrets and keys (`addon-secrets/`, `signing.key`, `google-directory.key`,
+`esign/google-service-account.json`), `esign/pdfs`, `certs`, and media stay on
+disk and are included in the existing full backup archive. In-memory nudge
+observations and screenshots are not restored onto a promoted standby; clients
+refill them on the next heartbeat or screenshot upload. See
+`docs/runbooks/durable-state.md`.
+
 For a PostgreSQL server on another machine, turn on TLS with the libpq
 settings `sslmode`, `sslrootcert`, and optionally `sslcert`/`sslkey` in the
 connection string, or `SIGNAGE_DATABASE_SSLMODE`, `SIGNAGE_DATABASE_SSLROOTCERT`,

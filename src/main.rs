@@ -37,6 +37,7 @@ mod media_catalog;
 mod media_hash_migrate;
 mod media_migrate;
 mod storage;
+mod state_store;
 mod system;
 mod version;
 #[cfg(test)]
@@ -719,6 +720,13 @@ async fn main() {
         &runtime_state.postgres_store(),
     )
     .await;
+    if let Err(error) = crate::state_store::StateStore::new(runtime_state.postgres_store())
+        .import_legacy_client_addon_status()
+        .await
+    {
+        eprintln!("FATAL: client addon status import failed: {error}");
+        std::process::exit(1);
+    }
     {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(14)).to_rfc3339();
         let _ = crate::media_catalog::purge_catalog_trash_older_than(

@@ -1,0 +1,46 @@
+# Durable state
+
+Screentra Cast keeps durable state in two places. The existing full backup
+archives both: `pg_dump` of Postgres, plus the install directory and
+`$SIGNAGE_DATA_DIR`.
+
+## Postgres
+
+Covered by `pg_dump`:
+
+- Core tables (layouts, clients, schedules, sessions, users, and the rest of
+  the schema)
+- `addon_storage` (namespaced add-on key/value documents)
+- `client_addon_status` (latest add-on status report per client)
+
+`src/state_store.rs` is the shared API for this key/value and document state.
+New features should use it instead of writing JSON files under the data
+directory.
+
+On first start after this change, leftover
+`$SIGNAGE_DATA_DIR/addon-client-status/*.json` files (and a legacy
+`./addon-client-status` directory if one is present) are imported when Postgres
+has no row for that client. Imported files are renamed with a `.migrated`
+suffix. Existing Postgres rows are kept. Malformed files are skipped and left
+in place.
+
+## Files kept on disk
+
+These stay on disk by design and are included in the full backup archive:
+
+- Signed add-on packages: `addons-v2/`, `addons/`
+- Secrets and keys: `addon-secrets/`, `signing.key`, `google-directory.key`,
+  `esign/google-service-account.json`
+- `esign/pdfs`
+- `certs`
+- Media: `$SIGNAGE_DATA_DIR/uploads` and `$SIGNAGE_DATA_DIR/trash`
+
+## In-memory state
+
+These live in the running process only:
+
+- `NUDGE_REGISTRY` (`observed_layouts` and last-nudge times)
+- Client screenshots
+
+A promoted standby starts without them. Screenshots are re-sent by clients.
+Nudge observations refill on the next heartbeat.
