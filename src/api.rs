@@ -123,6 +123,7 @@ pub struct RuntimeState {
     auth_repository: crate::auth::AuthRepository,
     backup_repository: backup_api::BackupMetadataRepository,
     pub(crate) metrics: crate::observability::Metrics,
+    cluster_hooks: std::sync::Arc<dyn crate::cluster_hooks::ClusterHooks>,
 }
 
 impl RuntimeState {
@@ -141,7 +142,22 @@ impl RuntimeState {
             auth_repository: crate::auth::AuthRepository::Postgres(store.clone()),
             backup_repository: backup_api::BackupMetadataRepository::Postgres(store),
             metrics: crate::observability::Metrics::new(),
+            cluster_hooks: crate::cluster_hooks::cluster_hooks(),
         }
+    }
+
+    pub(crate) fn cluster_hooks(&self) -> std::sync::Arc<dyn crate::cluster_hooks::ClusterHooks> {
+        self.cluster_hooks.clone()
+    }
+
+    /// Override hooks for one test process without mutating the global OnceLock.
+    #[cfg(test)]
+    pub(crate) fn with_cluster_hooks(
+        mut self,
+        hooks: std::sync::Arc<dyn crate::cluster_hooks::ClusterHooks>,
+    ) -> Self {
+        self.cluster_hooks = hooks;
+        self
     }
 
     pub(crate) fn client_repository(&self) -> ClientRepository {
@@ -174,6 +190,12 @@ impl FromRef<RuntimeState> for AddonStorageRepository {
 impl FromRef<RuntimeState> for backup_api::BackupMetadataRepository {
     fn from_ref(state: &RuntimeState) -> Self {
         state.backup_repository.clone()
+    }
+}
+
+impl FromRef<RuntimeState> for std::sync::Arc<dyn crate::cluster_hooks::ClusterHooks> {
+    fn from_ref(state: &RuntimeState) -> Self {
+        state.cluster_hooks.clone()
     }
 }
 
@@ -6928,7 +6950,7 @@ async fn delete_user(
     ))
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ConnectedClientInfo {
     pub(crate) id: String,
     pairing_code: String,
@@ -7040,6 +7062,10 @@ pub(crate) struct ClientRegisterRequest {
     /// the server hashes it immediately and never persists or logs it.
     #[serde(default)]
     client_auth_token: Option<String>,
+    /// Optional list of servers this client could not reach. Older clients omit
+    /// the field; empty or missing values are ignored.
+    #[serde(default)]
+    pub(crate) failed_servers: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -9717,9 +9743,11 @@ fn validate_client_registration_payload(
 }
 
 pub(crate) async fn register_client(
-    State(repository): State<ClientRepository>,
+    State(state): State<RuntimeState>,
     Json(payload): Json<ClientRegisterRequest>,
-) -> Result<AxumJson<ConnectedClientInfo>, (StatusCode, String)> {
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    let repository = state.client_repository();
+    let hooks = state.cluster_hooks();
     validate_client_registration_display_count(payload.displays.len())?;
     validate_client_registration_payload(&payload)?;
     let client_auth_token = payload.client_auth_token.as_deref();
@@ -9731,7 +9759,9 @@ pub(crate) async fn register_client(
             ));
         }
     }
-    let now = Utc::now().to_rfc3339();
+    let received_at = Utc::now();
+    let now = received_at.to_rfc3339();
+    let failed_servers = crate::cluster_hooks::normalize_failed_servers(&payload.failed_servers);
     let address = payload
         .address
         .or_else(request_peer_ip)
@@ -9771,8 +9801,25 @@ pub(crate) async fn register_client(
         }
         None => {}
     }
-    let role = payload.role.unwrap_or_else(|| "player".to_string());
+    let role = payload.role.clone().unwrap_or_else(|| "player".to_string());
     let client_agent = payload.client_agent;
+    let heartbeat_report = crate::cluster_hooks::HeartbeatReport {
+        hostname: Some(name.clone()),
+        address: Some(address.clone()),
+        role: Some(role.clone()),
+        version: payload.version.clone(),
+        uptime_seconds: payload.uptime_seconds,
+        cpu_usage: payload.cpu_usage,
+        cpu_temp: payload.cpu_temp,
+        memory_used: payload.memory_used,
+        memory_total: payload.memory_total,
+        disk_used: payload.disk_used,
+        disk_total: payload.disk_total,
+        active_layout_id: payload.active_layout_id.clone(),
+        display_count: payload.displays.len(),
+        client_agent,
+        failed_servers: failed_servers.clone(),
+    };
     let identity_source = payload
         .identity_source
         .as_deref()
@@ -9959,22 +10006,37 @@ pub(crate) async fn register_client(
         }
     }
 
+    hooks.on_heartbeat(&id, received_at, &heartbeat_report);
+    if !failed_servers.is_empty() {
+        hooks.on_primary_unreachable_report(&id, received_at, &failed_servers);
+    }
+
     let policy = refresh_checkin_policy(&repository).await;
     let row = repository
         .get_registered_client(&id)
         .await
         .map_err(|_| internal_server_error())?;
-    load_registered_clients_from_rows(row.into_iter().collect())
+    let info = load_registered_clients_from_rows(row.into_iter().collect())
         .into_iter()
         .next()
         .map(|mut info| {
             info.next_checkin_seconds = policy.next_checkin_seconds();
-            AxumJson(info)
+            info
         })
         .ok_or((
             StatusCode::INTERNAL_SERVER_ERROR,
             "registered client not found".to_string(),
-        ))
+        ))?;
+    let mut response = serde_json::to_value(&info).map_err(|_| internal_server_error())?;
+    hooks.on_checkin_response(
+        &crate::cluster_hooks::CheckinClientContext {
+            client_id: id,
+            enrolled: was_enrolled,
+            client_agent,
+        },
+        &mut response,
+    );
+    Ok(AxumJson(response))
 }
 
 fn collect_connected_clients_from_rows(rows: Vec<RegisteredClientRow>, run_search: bool) -> Vec<ConnectedClientInfo> {
@@ -11882,10 +11944,12 @@ mod tests {
             "client_auth_token": token,
         }))
         .expect("register payload");
-        register_client(State(repository.clone()), Json(payload))
+        let state = RuntimeState::postgres(repository.postgres_store());
+        let value = register_client(State(state), Json(payload))
             .await
             .expect("register")
-            .0
+            .0;
+        serde_json::from_value(value).expect("register response")
     }
 
     #[tokio::test]
