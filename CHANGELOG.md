@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+- **Printers label sizes.** The Label sizes list on the Printers page is a collapsible menu, closed by default, so the full size table stays off the page until it is opened.
+
 ## [v0.1.22-rc.23] — 2026-12-23 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.23.md`](docs/release-notes/2026-12-23-0.1.22-rc.23.md). Not the latest stable release; `v0.1.20` is.
