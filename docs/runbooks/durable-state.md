@@ -48,3 +48,6 @@ These live in the running process only:
 
 A promoted standby starts without them. Screenshots are re-sent by clients.
 Nudge observations refill on the next heartbeat.
+
+Cold-standby backup, restore, CA handling, and media rollback copies are in
+`docs/runbooks/cold-standby.md`.

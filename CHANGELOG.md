@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Consistent backups and cold-standby restore.** `POST /api/backups` pauses writes for the snapshot, writes `data/backup-manifest.json` (server version, schema migrations, media layout, hash-migration state, and media SHA-256 values), and records `consistent_read_only` in the backup metadata. Restore validates the manifest when present, rejects archives whose schema is newer than this binary, checks media hashes, and still accepts older archives with no manifest. Use `screentra-cast --backup-create <dir>` and `screentra-cast --backup-restore <archive> [--dry-run]` with the service stopped or, for create, running. See `docs/runbooks/cold-standby.md`.
 - **Read-only maintenance mode.** Admins can put the server in read-only maintenance (`GET /api/system/maintenance`, `POST /api/system/maintenance/read-only`). The desired state is stored in `server_runtime_state` (migration `0031_server_runtime_state`) and restored on restart. While it is on, displays keep playing: `GET`/`HEAD`/`OPTIONS`, player check-in POSTs, and auth login/logout stay available. Admin writes and kiosk submissions (`POST /api/data/submit`, `POST /api/interactive/submit`, `POST /api/data/display/player/update`) return `503` with `Retry-After: 30` and `{"error":"maintenance_read_only","maintenance":true,"read_only":true}`. Background writers pause until the mode is turned off. `GET /api/system/readiness` includes `"read_only"` and still returns `200`. The dashboard shows a banner and a System-page toggle.
 
 ### Changed

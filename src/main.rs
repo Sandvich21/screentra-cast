@@ -7,6 +7,7 @@ mod addon_capabilities;
 mod auth;
 mod backup_api;
 mod backup_crypto;
+mod backup_manifest;
 mod records;
 mod db_tls;
 mod destinations;
@@ -138,6 +139,38 @@ async fn main() {
                     std::process::exit(1);
                 }
             }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(index) = args.iter().position(|arg| arg == "--backup-create") {
+        let destination = args.get(index + 1).cloned().unwrap_or_else(|| {
+            eprintln!("--backup-create requires an output directory");
+            std::process::exit(2);
+        });
+        match crate::backup_api::run_cli_backup_create(std::path::Path::new(&destination)).await {
+            Ok(path) => println!("{path}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(index) = args.iter().position(|arg| arg == "--backup-restore") {
+        let archive = args.get(index + 1).cloned().unwrap_or_else(|| {
+            eprintln!("--backup-restore requires a backup archive path");
+            std::process::exit(2);
+        });
+        let dry_run = args.iter().any(|arg| arg == "--dry-run");
+        match crate::backup_api::run_cli_backup_restore(std::path::Path::new(&archive), dry_run).await
+        {
+            Ok(report) => print!("{report}"),
             Err(error) => {
                 eprintln!("{error}");
                 std::process::exit(1);
@@ -736,6 +769,7 @@ async fn main() {
         eprintln!("FATAL: failed to load read-only maintenance state: {error}");
         std::process::exit(1);
     }
+    crate::maintenance::spawn_backup_quiesce_poller();
     {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(14)).to_rfc3339();
         let _ = crate::media_catalog::purge_catalog_trash_older_than(

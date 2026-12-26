@@ -623,8 +623,23 @@ impl PostgresStore {
             created_at: chrono::Utc::now().to_rfc3339(),
             file_path: file_path.to_string(),
             size_bytes: u64::try_from(size_bytes).map_err(|_| "backup size must not be negative".to_string())?,
+            consistency_mode: None,
+            consistent_read_only: None,
         };
         self.insert_backup(&backup).await
+    }
+
+    /// Ordered applied migration IDs from `schema_migrations`.
+    pub async fn list_schema_migrations(&self) -> Result<Vec<String>, String> {
+        let rows = self
+            .db()
+            .await?
+            .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+            .await
+            .map_err(|error| format!("list schema migrations: {error}"))?;
+        rows.into_iter()
+            .map(|row| row.try_get(0).map_err(|error| format!("read schema migration: {error}")))
+            .collect()
     }
 
     pub async fn get_backup_file_path(&self, id: &str) -> Result<String, String> {
@@ -647,12 +662,17 @@ impl PostgresStore {
         rows.into_iter()
             .map(|row| {
                 let size: i64 = row.try_get(4).map_err(|error| format!("read column 4: {error}"))?;
+                let file_path: String = row.try_get(3).map_err(|error| format!("read column 3: {error}"))?;
+                let (consistency_mode, consistent_read_only) =
+                    crate::backup_manifest::read_backup_sidecar_metadata(&file_path);
                 Ok(Backup {
                     id: row.try_get(0).map_err(|error| format!("read column 0: {error}"))?,
                     name: row.try_get(1).map_err(|error| format!("read column 1: {error}"))?,
                     created_at: row.try_get(2).map_err(|error| format!("read column 2: {error}"))?,
-                    file_path: row.try_get(3).map_err(|error| format!("read column 3: {error}"))?,
+                    file_path,
                     size_bytes: u64::try_from(size).map_err(|_| "negative backup size".to_string())?,
+                    consistency_mode,
+                    consistent_read_only,
                 })
             })
             .collect()
@@ -3524,6 +3544,8 @@ impl PostgresStore {
             created_at: "1970-01-01T00:00:00Z".into(),
             file_path: "/var/tmp/postgres-probe.tar.gz".into(),
             size_bytes: 1,
+            consistency_mode: None,
+            consistent_read_only: None,
         };
         self.insert_backup(&backup).await?;
         let path = self.get_backup_file_path(&id).await?;
@@ -3538,26 +3560,9 @@ impl PostgresStore {
     }
 }
 
-pub async fn apply_initial_schema() -> Result<(), String> {
-    apply_initial_schema_at(&configured_database_url()?).await
-}
-
-/// Create or upgrade the schema in the database at `url`.
-pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
-    let mut client = connect_url(url).await?;
-    client
-        .batch_execute("CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
-        .await
-        .map_err(|error| format!("PostgreSQL migration ledger failed: {error}"))?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(|error| format!("begin PostgreSQL migrations: {error}"))?;
-    transaction
-        .query_one("SELECT pg_advisory_xact_lock(hashtextextended('screentra.schema_migrations', 0))", &[])
-        .await
-        .map_err(|error| format!("lock PostgreSQL migrations: {error}"))?;
-    for (version, sql) in [
+/// Ordered schema migrations this binary knows how to apply.
+pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
+    &[
         ("0001_initial", INITIAL_SCHEMA),
         ("0002_runtime_columns", RUNTIME_COLUMNS_MIGRATION),
         ("0003_addon_storage", ADDON_STORAGE_MIGRATION),
@@ -3591,7 +3596,36 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0029_media_objects", MEDIA_OBJECTS_MIGRATION),
         ("0030_client_addon_status", CLIENT_ADDON_STATUS_MIGRATION),
         ("0031_server_runtime_state", SERVER_RUNTIME_STATE_MIGRATION),
-    ] {
+    ]
+}
+
+/// Migration IDs this binary can apply, in ledger order.
+pub fn known_schema_migration_ids() -> Vec<&'static str> {
+    schema_migrations().iter().map(|(version, _)| *version).collect()
+}
+
+pub async fn apply_initial_schema() -> Result<(), String> {
+    apply_initial_schema_at(&configured_database_url()?).await
+}
+
+/// Create or upgrade the schema in the database at `url`.
+pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
+    let mut client = connect_url(url).await?;
+    client
+        .batch_execute("CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
+        .await
+        .map_err(|error| format!("PostgreSQL migration ledger failed: {error}"))?;
+    let transaction = client
+        .transaction()
+        .await
+        .map_err(|error| format!("begin PostgreSQL migrations: {error}"))?;
+    transaction
+        .query_one("SELECT pg_advisory_xact_lock(hashtextextended('screentra.schema_migrations', 0))", &[])
+        .await
+        .map_err(|error| format!("lock PostgreSQL migrations: {error}"))?;
+    for (version, sql) in schema_migrations() {
+        let version = *version;
+        let sql = *sql;
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])
             .await

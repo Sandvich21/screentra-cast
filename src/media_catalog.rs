@@ -412,6 +412,44 @@ impl PostgresStore {
         Ok(row.map(|row| media_object_from_row(&row)))
     }
 
+    pub async fn list_media_objects(&self) -> Result<Vec<MediaObject>, String> {
+        let rows = self
+            .db()
+            .await?
+            .query(
+                "SELECT category, stored_name, sha256, size_bytes, content_type, created_at
+                 FROM media_objects ORDER BY category, stored_name",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list media objects: {error}"))?;
+        Ok(rows.iter().map(media_object_from_row).collect())
+    }
+
+    pub async fn list_media_migrations(&self) -> Result<Vec<(String, String, String)>, String> {
+        let rows = self
+            .db()
+            .await?
+            .query(
+                "SELECT step, completed_at, report_json FROM media_migrations ORDER BY step",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list media migrations: {error}"))?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get(0)
+                        .map_err(|error| format!("read media migration step: {error}"))?,
+                    row.try_get(1)
+                        .map_err(|error| format!("read media migration completed_at: {error}"))?,
+                    row.try_get(2)
+                        .map_err(|error| format!("read media migration report: {error}"))?,
+                ))
+            })
+            .collect()
+    }
+
     pub async fn upsert_media_object(&self, object: &MediaObject) -> Result<(), String> {
         self.db()
             .await?
