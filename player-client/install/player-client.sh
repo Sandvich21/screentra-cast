@@ -7771,10 +7771,9 @@ fi
 run_privileged chown -R "${SCREENTRA_BOARD_USER:-board}:${SCREENTRA_BOARD_USER:-board}" "$INSTALL_DIR"
 
 if [ "$SCREENTRA_INSTALL_MODE" = offline ]; then
+    echo "Offline install: skipping the first check-in; the heartbeat service registers with $SERVER_URL on first boot."
     if [ "$UNADOPTED_INSTALL" = "1" ]; then
-        echo "Offline unadopted install: skipping the first check-in; the heartbeat waits for a server URL on first boot."
-    else
-        echo "Offline install: skipping the first check-in; the heartbeat service registers with $SERVER_URL on first boot."
+        echo "Unadopted install: the heartbeat waits for a server URL on first boot."
     fi
 elif [ "$UNADOPTED_INSTALL" = "1" ]; then
     echo "Unadopted install: skipping the first check-in until a server adopts this client."
