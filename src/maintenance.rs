@@ -23,7 +23,13 @@ const MAX_REASON_CHARS: usize = 512;
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static READ_ONLY: AtomicBool = AtomicBool::new(false);
+static LOCAL_BACKUP_QUIESCE: AtomicBool = AtomicBool::new(false);
+static REMOTE_BACKUP_QUIESCE: AtomicBool = AtomicBool::new(false);
 static META: OnceLock<RwLock<MaintenanceMeta>> = OnceLock::new();
+
+const BACKUP_LOCK_NAME: &str = ".consistent-backup.lock";
+const BACKUP_ACK_NAME: &str = ".consistent-backup.ack";
+const BACKUP_POLL_MS: u64 = 200;
 
 #[cfg(test)]
 pub(crate) static TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -86,13 +92,99 @@ fn apply_memory(enabled: bool, meta_value: MaintenanceMeta) {
 }
 
 /// Fast process-wide check used by the HTTP guard and background loops.
+/// Backup quiesce also reports read-only so writes pause for a consistent snapshot.
 pub fn is_read_only() -> bool {
+    maintenance_read_only() || backup_quiesce_active()
+}
+
+/// Admin-persisted read-only maintenance, independent of a backup snapshot.
+pub fn maintenance_read_only() -> bool {
     ACTIVE.load(Ordering::SeqCst) && READ_ONLY.load(Ordering::SeqCst)
+}
+
+pub fn backup_quiesce_active() -> bool {
+    LOCAL_BACKUP_QUIESCE.load(Ordering::SeqCst) || REMOTE_BACKUP_QUIESCE.load(Ordering::SeqCst)
 }
 
 /// Shared pause check for background writers.
 pub fn writes_paused() -> bool {
     is_read_only()
+}
+
+fn backup_lock_path() -> std::path::PathBuf {
+    crate::storage::signage_data_dir().join(BACKUP_LOCK_NAME)
+}
+
+fn backup_ack_path() -> std::path::PathBuf {
+    crate::storage::signage_data_dir().join(BACKUP_ACK_NAME)
+}
+
+fn write_backup_marker(path: &std::path::Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|error| format!("create backup quiesce directory: {error}"))?;
+    }
+    std::fs::write(path, format!("{}\n", chrono::Utc::now().to_rfc3339()))
+        .map_err(|error| format!("write {}: {error}", path.display()))
+}
+
+fn remove_backup_marker(path: &std::path::Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+fn backup_lock_present() -> bool {
+    std::fs::symlink_metadata(backup_lock_path())
+        .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Observe a lock file written by this or another process (CLI backup).
+/// Only the running server poller writes the ack file.
+pub fn refresh_backup_quiesce_from_disk() {
+    REMOTE_BACKUP_QUIESCE.store(backup_lock_present(), Ordering::SeqCst);
+}
+
+fn acknowledge_backup_lock_from_server() {
+    let locked = backup_lock_present();
+    REMOTE_BACKUP_QUIESCE.store(locked, Ordering::SeqCst);
+    if locked {
+        let _ = write_backup_marker(&backup_ack_path());
+    } else if !LOCAL_BACKUP_QUIESCE.load(Ordering::SeqCst) {
+        remove_backup_marker(&backup_ack_path());
+    }
+}
+
+/// Enter backup quiesce in this process and publish the lock file so a running
+/// server can pause writes. Does not persist admin read-only maintenance.
+pub fn begin_backup_quiesce() -> Result<(), String> {
+    LOCAL_BACKUP_QUIESCE.store(true, Ordering::SeqCst);
+    write_backup_marker(&backup_lock_path())?;
+    refresh_backup_quiesce_from_disk();
+    Ok(())
+}
+
+/// Leave backup quiesce and remove the lock/ack files.
+pub fn end_backup_quiesce() {
+    LOCAL_BACKUP_QUIESCE.store(false, Ordering::SeqCst);
+    remove_backup_marker(&backup_lock_path());
+    remove_backup_marker(&backup_ack_path());
+    REMOTE_BACKUP_QUIESCE.store(false, Ordering::SeqCst);
+}
+
+pub fn backup_ack_present() -> bool {
+    std::fs::symlink_metadata(backup_ack_path())
+        .map(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+        .unwrap_or(false)
+}
+
+/// Poll the lock file so a CLI `--backup-create` can pause a running server.
+pub fn spawn_backup_quiesce_poller() {
+    tokio::spawn(async move {
+        loop {
+            acknowledge_backup_lock_from_server();
+            tokio::time::sleep(std::time::Duration::from_millis(BACKUP_POLL_MS)).await;
+        }
+    });
 }
 
 pub fn status() -> MaintenanceStatus {
@@ -220,6 +312,7 @@ pub fn request_allowed(method: &Method, path: &str) -> bool {
             | "/api/setup"
             | "/api/setup/"
             | "/api/system/maintenance/read-only"
+            | "/api/backups"
     ) || is_client_path(path, &["addons", "status"])
         || is_client_path(path, &["command", "ack"])
         || is_screenshot_post(path)
@@ -247,7 +340,7 @@ fn blocked_response() -> Response {
 }
 
 pub async fn maintenance_guard(req: Request, next: Next) -> Response {
-    if !is_read_only() {
+    if !writes_paused() {
         return next.run(req).await;
     }
     if request_allowed(req.method(), req.uri().path()) {
@@ -301,6 +394,7 @@ impl Drop for TestGuard {
         apply_memory(self.previous_read_only, self.previous_meta.clone());
         ACTIVE.store(self.previous_active, Ordering::SeqCst);
         READ_ONLY.store(self.previous_read_only, Ordering::SeqCst);
+        end_backup_quiesce();
     }
 }
 
@@ -311,6 +405,7 @@ pub(crate) fn reset_memory_for_test() {
     apply_memory(false, MaintenanceMeta::default());
     ACTIVE.store(false, Ordering::SeqCst);
     READ_ONLY.store(false, Ordering::SeqCst);
+    end_backup_quiesce();
 }
 
 #[cfg(test)]
@@ -450,6 +545,7 @@ mod tests {
         assert!(request_allowed(&Method::POST, "/player.html"));
         assert!(request_allowed(&Method::POST, "/api/auth/login"));
         assert!(request_allowed(&Method::POST, "/api/auth/logout"));
+        assert!(request_allowed(&Method::POST, "/api/backups"));
         assert!(request_allowed(&Method::POST, "/api/setup"));
         assert!(request_allowed(
             &Method::POST,

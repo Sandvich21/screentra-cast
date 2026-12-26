@@ -569,6 +569,8 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             created_at: "2026-09-24T00:00:00Z".into(),
             file_path: "/tmp/backup-1.tar.gz".into(),
             size_bytes: 42,
+            consistency_mode: None,
+            consistent_read_only: None,
         };
         db.insert_backup(&backup).await.expect("insert backup");
         assert_eq!(

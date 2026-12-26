@@ -349,6 +349,12 @@ pub struct Backup {
     pub created_at: String,
     pub file_path: String,
     pub size_bytes: u64,
+    /// Consistency mode recorded when the archive was created, e.g. `consistent_read_only`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistency_mode: Option<String>,
+    /// True when the archive was taken under read-only maintenance / backup quiesce.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consistent_read_only: Option<bool>,
 }
 
 // ── Widget Presets ──────────────────────────────────────────

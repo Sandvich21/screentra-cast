@@ -261,7 +261,9 @@ secrets and keys (`addon-secrets/`, `signing.key`, `google-directory.key`,
 disk and are included in the existing full backup archive. In-memory nudge
 observations and screenshots are not restored onto a promoted standby; clients
 refill them on the next heartbeat or screenshot upload. See
-`docs/runbooks/durable-state.md`.
+`docs/runbooks/durable-state.md`. Consistent backups, the archive manifest,
+and cold-standby restore (`--backup-create` / `--backup-restore`) are in
+`docs/runbooks/cold-standby.md`.
 
 For a PostgreSQL server on another machine, turn on TLS with the libpq
 settings `sslmode`, `sslrootcert`, and optionally `sslcert`/`sslkey` in the

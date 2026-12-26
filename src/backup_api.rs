@@ -72,7 +72,12 @@ fn postgres_tool_environment_from_key_value(
         ("PGHOST".to_string(), host),
         (
             "PGPORT".to_string(),
-            config.get_ports().first().copied().unwrap_or(5432).to_string(),
+            config
+                .get_ports()
+                .first()
+                .copied()
+                .unwrap_or(5432)
+                .to_string(),
         ),
         ("PGDATABASE".to_string(), database.to_string()),
     ];
@@ -105,7 +110,8 @@ fn postgres_tool_environment_without_tls(
     if !trimmed.contains("://") && trimmed.contains('=') {
         return postgres_tool_environment_from_key_value(trimmed);
     }
-    let parsed = url::Url::parse(database_url).map_err(|_| "Invalid PostgreSQL database URL".to_string())?;
+    let parsed =
+        url::Url::parse(database_url).map_err(|_| "Invalid PostgreSQL database URL".to_string())?;
     if parsed.scheme() != "postgres" && parsed.scheme() != "postgresql" {
         return Err("PostgreSQL database URL is required".to_string());
     }
@@ -285,29 +291,100 @@ async fn restore_postgres_dump(input_path: &StdPath) -> Result<(), String> {
 pub async fn list_backups(
     State(db): State<AppState>,
 ) -> Result<AxumJson<Vec<Backup>>, (StatusCode, String)> {
-    db.list_backups().await
-        .map(AxumJson)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))
+    db.list_backups().await.map(AxumJson).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })
 }
 
-pub async fn create_backup(
-    State(db): State<AppState>,
-) -> Result<AxumJson<Backup>, (StatusCode, String)> {
+struct BackupQuiesceGuard;
+
+impl BackupQuiesceGuard {
+    async fn enter() -> Result<Self, String> {
+        crate::maintenance::begin_backup_quiesce()?;
+        // Give in-flight writers and background loops a moment to observe the pause.
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        crate::maintenance::refresh_backup_quiesce_from_disk();
+        Ok(Self)
+    }
+}
+
+impl Drop for BackupQuiesceGuard {
+    fn drop(&mut self) {
+        crate::maintenance::end_backup_quiesce();
+    }
+}
+
+fn backup_store(db: &AppState) -> std::sync::Arc<crate::postgres::PostgresStore> {
+    match db {
+        BackupMetadataRepository::Postgres(store) => store.clone(),
+    }
+}
+
+async fn wait_for_running_server_quiesce() -> Result<(), String> {
+    if !server_seems_running().await {
+        return Ok(());
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    while std::time::Instant::now() < deadline {
+        crate::maintenance::refresh_backup_quiesce_from_disk();
+        if crate::maintenance::backup_ack_present() {
+            return Ok(());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    Err("the running server did not pause writes for a consistent backup".to_string())
+}
+
+async fn server_seems_running() -> bool {
+    let addr = std::env::var("SIGNAGE_LISTEN_ADDR").unwrap_or_else(|_| "[::]:3000".to_string());
+    tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .is_some()
+}
+
+fn refuse_unmigrated_legacy_media(install_dir: &StdPath) -> Result<(), String> {
+    if crate::backup_manifest::legacy_media_files_present(install_dir)? {
+        return Err(
+            "unmigrated legacy media is still present under ./uploads or ./trash; run screentra-cast --migrate-media-root before taking a backup"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
+/// Create a consistent backup archive in `backup_dir`. Used by HTTP and CLI.
+pub(crate) async fn create_backup_archive(
+    store: &crate::postgres::PostgresStore,
+    backup_dir: &StdPath,
+    wait_for_remote_ack: bool,
+) -> Result<Backup, String> {
+    refuse_unmigrated_legacy_media(
+        &std::env::current_dir().map_err(|error| format!("resolve working directory: {error}"))?,
+    )?;
+    let _quiesce = BackupQuiesceGuard::enter().await?;
+    if wait_for_remote_ack {
+        wait_for_running_server_quiesce().await?;
+    }
+
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();
     let safe_ts = now.replace(':', "-");
     let name = format!("Backup {}", &now[..16]);
-    // Optional encryption (backup_crypto); a configured but unusable key fails the backup instead of writing plaintext.
-    let encryption_key = crate::backup_crypto::configured_key().map_err(|error| {
-        log::error!("backup encryption key unusable: {error}");
-        (StatusCode::INTERNAL_SERVER_ERROR, "The backup encryption key is not usable; see the server log".to_string())
-    })?;
+    let encryption_key = crate::backup_crypto::configured_key()
+        .map_err(|error| format!("backup encryption key unusable: {error}"))?;
 
     let data_dir = signage_data_dir();
     let app_root =
-        std::env::current_dir().map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
-    let backup_dir = checked_backup_dir(true)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+        std::env::current_dir().map_err(|error| format!("resolve working directory: {error}"))?;
+    fs::create_dir_all(backup_dir).map_err(|error| format!("create backup directory: {error}"))?;
 
     let filename = format!("ripley-signage-{}-{}.tar.gz", safe_ts, id);
     let full_path = format!("{}/{}", backup_dir.display(), filename);
@@ -332,18 +409,23 @@ pub async fn create_backup(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|| ".".to_string());
     let postgres_dump_path = {
-        let parent = StdPath::new(&data_dir).parent().ok_or((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Internal server error".to_string(),
-        ))?;
+        let parent = StdPath::new(&data_dir)
+            .parent()
+            .ok_or_else(|| "data directory has no parent for the PostgreSQL dump".to_string())?;
         let path = parent.join(format!(".screentra-postgres-dump-{id}.sql"));
-        create_postgres_dump(&path).await.map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "PostgreSQL backup failed".to_string(),
-            )
-        })?;
+        create_postgres_dump(&path).await?;
         Some(path)
+    };
+    let manifest =
+        crate::backup_manifest::build_manifest(store, &app_root, StdPath::new(&data_dir), &now)
+            .await?;
+    let manifest_path = {
+        let parent = StdPath::new(&data_dir)
+            .parent()
+            .ok_or_else(|| "data directory has no parent for the backup manifest".to_string())?;
+        let path = parent.join(format!(".screentra-backup-manifest-{id}.json"));
+        crate::backup_manifest::write_manifest_file(&path, &manifest)?;
+        path
     };
 
     // Exclude pre-transform paths: `./<install_basename>/target` etc.
@@ -371,6 +453,11 @@ pub async fn create_backup(
         .arg(format!("--exclude=./{}/backups", data_basename))
         // The PostgreSQL-native dump is added separately below.
         .arg(format!("--exclude=./{}/postgresql.sql", data_basename))
+        // A restored data dir may still hold the previous archive's manifest; the fresh one is added below.
+        .arg(format!(
+            "--exclude=./{}/backup-manifest.json",
+            data_basename
+        ))
         // Transform: `./<install_basename>` -> `./app`, `./<data_basename>` -> `./data`.
         // Without the parent-cd trick above, the basenames don't appear in
         // archive paths and the transforms silently no-op.
@@ -388,34 +475,42 @@ pub async fn create_backup(
         let filename = path
             .file_name()
             .and_then(|name| name.to_str())
-            .ok_or((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "Internal server error".to_string(),
-            ))?;
+            .ok_or_else(|| "PostgreSQL dump path is not valid UTF-8".to_string())?;
         cmd.arg("--transform")
             .arg(format!("s|./{filename}|./data/postgresql.sql|"))
             .arg("-C")
             .arg(path.parent().unwrap_or_else(|| StdPath::new(".")))
             .arg(format!("./{filename}"));
     }
+    let manifest_filename = manifest_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "backup manifest path is not valid UTF-8".to_string())?;
+    cmd.arg("--transform")
+        .arg(format!(
+            "s|./{manifest_filename}|./data/backup-manifest.json|"
+        ))
+        .arg("-C")
+        .arg(manifest_path.parent().unwrap_or_else(|| StdPath::new(".")))
+        .arg(format!("./{manifest_filename}"));
 
     let status = run_bounded_status(cmd, BACKUP_COMMAND_TIMEOUT).await;
     if let Some(path) = &postgres_dump_path {
         let _ = fs::remove_file(path);
     }
-    let status = status
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    let _ = fs::remove_file(&manifest_path);
+    let status = status?;
 
     if !status.success() {
         log::error!("backup tar creation failed");
         let _ = fs::remove_file(&full_path);
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+        return Err("backup archive creation failed".to_string());
     }
 
     if let Err(error) = restrict_backup_file(StdPath::new(&full_path)) {
         log::error!("restrict created backup permissions failed: {error}");
         let _ = fs::remove_file(&full_path);
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+        return Err(error);
     }
 
     let full_path = match encryption_key {
@@ -423,17 +518,20 @@ pub async fn create_backup(
         Some(key) => {
             let encrypted_path = format!("{full_path}{}", crate::backup_crypto::ENCRYPTED_SUFFIX);
             let (src, dst) = (PathBuf::from(&full_path), PathBuf::from(&encrypted_path));
-            let result = tokio::task::spawn_blocking(move || crate::backup_crypto::encrypt_file(&key, &src, &dst)).await;
+            let result = tokio::task::spawn_blocking(move || {
+                crate::backup_crypto::encrypt_file(&key, &src, &dst)
+            })
+            .await;
             let _ = fs::remove_file(&full_path);
             if !matches!(result, Ok(Ok(()))) {
                 log::error!("backup encryption failed: {result:?}");
                 let _ = fs::remove_file(&encrypted_path);
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, "Backup encryption failed".to_string()));
+                return Err("Backup encryption failed".to_string());
             }
             if let Err(error) = restrict_backup_file(StdPath::new(&encrypted_path)) {
                 log::error!("restrict encrypted backup permissions failed: {error}");
                 let _ = fs::remove_file(&encrypted_path);
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+                return Err(error);
             }
             encrypted_path
         }
@@ -444,24 +542,67 @@ pub async fn create_backup(
         Err(error) => {
             log::error!("inspect created backup failed: {error}");
             let _ = fs::remove_file(&full_path);
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+            return Err(format!("inspect created backup: {error}"));
         }
     };
 
-    let backup = Backup {
-        id: id.clone(),
-        name: name.clone(),
-        created_at: now.clone(),
-        file_path: full_path.clone(),
+    crate::backup_manifest::write_backup_sidecar_metadata(
+        &full_path,
+        &manifest.consistency_mode,
+        manifest.consistent_read_only,
+    )?;
+
+    Ok(Backup {
+        id,
+        name,
+        created_at: now,
+        file_path: full_path,
         size_bytes: size,
-    };
+        consistency_mode: Some(manifest.consistency_mode),
+        consistent_read_only: Some(manifest.consistent_read_only),
+    })
+}
 
+pub async fn create_backup(
+    State(db): State<AppState>,
+) -> Result<AxumJson<Backup>, (StatusCode, String)> {
+    let backup_dir = checked_backup_dir(true).map_err(|error| {
+        log::error!("backup directory unavailable: {error}");
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
+    let store = backup_store(&db);
+    let backup = create_backup_archive(&store, &backup_dir, false)
+        .await
+        .map_err(|error| {
+            log::error!("create backup failed: {error}");
+            if error.contains("encryption key") {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "The backup encryption key is not usable; see the server log".to_string(),
+                )
+            } else if error.contains("unmigrated legacy media") {
+                (StatusCode::CONFLICT, error)
+            } else if error == "Backup encryption failed" {
+                (StatusCode::INTERNAL_SERVER_ERROR, error)
+            } else {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error".to_string(),
+                )
+            }
+        })?;
     if let Err(error) = db.insert_backup(&backup).await {
-        let _ = fs::remove_file(&full_path);
+        let _ = fs::remove_file(&backup.file_path);
+        let _ = fs::remove_file(crate::backup_manifest::sidecar_path(&backup.file_path));
         log::error!("register created backup failed: {error}");
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        ));
     }
-
     Ok(AxumJson(backup))
 }
 
@@ -599,11 +740,17 @@ fn save_software_backup_settings(settings: &SoftwareBackupSettings) -> Result<()
     let parent = path
         .parent()
         .ok_or_else(|| "software backup settings has no parent".to_string())?;
-    fs::create_dir_all(parent).map_err(|error| format!("create backup settings directory: {error}"))?;
-    let temporary = parent.join(format!(".{}.tmp-{}", SOFTWARE_BACKUP_SETTINGS_FILE, Uuid::new_v4()));
+    fs::create_dir_all(parent)
+        .map_err(|error| format!("create backup settings directory: {error}"))?;
+    let temporary = parent.join(format!(
+        ".{}.tmp-{}",
+        SOFTWARE_BACKUP_SETTINGS_FILE,
+        Uuid::new_v4()
+    ));
     let bytes = serde_json::to_vec_pretty(settings)
         .map_err(|error| format!("serialize software backup settings: {error}"))?;
-    fs::write(&temporary, bytes).map_err(|error| format!("write software backup settings: {error}"))?;
+    fs::write(&temporary, bytes)
+        .map_err(|error| format!("write software backup settings: {error}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -637,10 +784,15 @@ fn validate_software_backup_share(raw: &str, test_write: bool) -> Result<PathBuf
     let metadata = fs::symlink_metadata(&path)
         .map_err(|error| format!("Shared backup folder is unavailable: {error}"))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        return Err("Shared backup folder must be an existing directory, not a symlink".to_string());
+        return Err(
+            "Shared backup folder must be an existing directory, not a symlink".to_string(),
+        );
     }
     if test_write {
-        let probe = path.join(format!(".screentra-cast-backup-write-test-{}", Uuid::new_v4()));
+        let probe = path.join(format!(
+            ".screentra-cast-backup-write-test-{}",
+            Uuid::new_v4()
+        ));
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -661,7 +813,8 @@ fn local_software_backup_dir(test_write: bool) -> Result<PathBuf, String> {
     let data_dir = PathBuf::from(signage_data_dir());
     checked_backup_dir(true)?;
     let path = data_dir.join("software-backups");
-    fs::create_dir_all(&path).map_err(|error| format!("create local software backup folder: {error}"))?;
+    fs::create_dir_all(&path)
+        .map_err(|error| format!("create local software backup folder: {error}"))?;
     let metadata = fs::symlink_metadata(&path)
         .map_err(|error| format!("inspect local software backup folder: {error}"))?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
@@ -686,7 +839,8 @@ fn copy_software_backup_to_destination(
     }
     let temporary = destination.join(format!(".{}.tmp-{}", filename, Uuid::new_v4()));
     let result = (|| {
-        fs::copy(source, &temporary).map_err(|_| "copy backup to destination failed".to_string())?;
+        fs::copy(source, &temporary)
+            .map_err(|_| "copy backup to destination failed".to_string())?;
         restrict_backup_file(&temporary)?;
         let copied_sha256 = crate::version::sha256_of_file(&temporary)?;
         if copied_sha256 != expected_sha256 {
@@ -745,7 +899,10 @@ fn share_helper_socket_path() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(SOFTWARE_BACKUP_SHARE_HELPER_SOCKET))
 }
 
-async fn share_helper_exchange_socket(socket: &StdPath, payload: &[u8]) -> Result<(bool, Vec<u8>), String> {
+async fn share_helper_exchange_socket(
+    socket: &StdPath,
+    payload: &[u8],
+) -> Result<(bool, Vec<u8>), String> {
     let exchange = async {
         let mut stream = tokio::net::UnixStream::connect(socket)
             .await
@@ -785,10 +942,13 @@ async fn share_helper_exchange_sudo(payload: &[u8]) -> Result<(bool, Vec<u8>), S
             .await
             .map_err(|_| "server share helper request failed".to_string())?;
     }
-    let output = tokio::time::timeout(std::time::Duration::from_secs(120), child.wait_with_output())
-        .await
-        .map_err(|_| "server share helper timed out".to_string())?
-        .map_err(|_| "server share helper failed".to_string())?;
+    let output = tokio::time::timeout(
+        std::time::Duration::from_secs(120),
+        child.wait_with_output(),
+    )
+    .await
+    .map_err(|_| "server share helper timed out".to_string())?
+    .map_err(|_| "server share helper failed".to_string())?;
     Ok((output.status.success(), output.stdout))
 }
 
@@ -809,7 +969,8 @@ fn parse_share_helper_output(success: bool, stdout: &[u8]) -> Result<ShareHelper
 }
 
 async fn run_share_helper(request: &ShareHelperRequest<'_>) -> Result<ShareHelperResponse, String> {
-    let payload = serde_json::to_vec(request).map_err(|_| "share request could not be prepared".to_string())?;
+    let payload = serde_json::to_vec(request)
+        .map_err(|_| "share request could not be prepared".to_string())?;
     let socket = share_helper_socket_path();
     let (success, stdout) = if socket.exists() {
         share_helper_exchange_socket(&socket, &payload).await?
@@ -859,10 +1020,19 @@ fn software_backup_settings_response(
     let mounted = settings
         .share_path
         .as_deref()
-        .map(|path| if settings.share.managed { path_is_mounted(StdPath::new(path)) } else { available })
+        .map(|path| {
+            if settings.share.managed {
+                path_is_mounted(StdPath::new(path))
+            } else {
+                available
+            }
+        })
         .unwrap_or(false);
     let (local_available, local_writable) = match local_software_backup_dir(true) {
-        Ok(path) => (true, validate_software_backup_share(&path.to_string_lossy(), true).is_ok()),
+        Ok(path) => (
+            true,
+            validate_software_backup_share(&path.to_string_lossy(), true).is_ok(),
+        ),
         Err(_) => (false, false),
     };
     SoftwareBackupSettingsResponse {
@@ -885,8 +1055,12 @@ fn software_backup_settings_response(
 
 pub async fn get_software_backup_settings(
 ) -> Result<AxumJson<SoftwareBackupSettingsResponse>, (StatusCode, String)> {
-    let settings = load_software_backup_settings()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    let settings = load_software_backup_settings().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
     Ok(AxumJson(software_backup_settings_response(settings)))
 }
 
@@ -899,21 +1073,47 @@ pub async fn save_software_backup_share(
         || request.username.is_some()
         || request.password.is_some()
         || request.domain.is_some();
-    let mut settings = load_software_backup_settings()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    let mut settings = load_software_backup_settings().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
 
     if managed {
-        let kind = request.kind.as_deref().ok_or((StatusCode::BAD_REQUEST, "Select SMB or NFS".to_string()))?;
+        let kind = request
+            .kind
+            .as_deref()
+            .ok_or((StatusCode::BAD_REQUEST, "Select SMB or NFS".to_string()))?;
         if kind != "smb" && kind != "nfs" {
             return Err((StatusCode::BAD_REQUEST, "Share type is invalid".to_string()));
         }
-        let server = request.server.as_deref().ok_or((StatusCode::BAD_REQUEST, "Enter the share server".to_string()))?;
-        let remote_path = request.remote_path.as_deref().ok_or((StatusCode::BAD_REQUEST, "Enter the SMB share or NFS export".to_string()))?;
-        if server.trim().is_empty() || server.len() > 255 || remote_path.trim().is_empty() || remote_path.len() > 1024 {
-            return Err((StatusCode::BAD_REQUEST, "Share connection details are invalid".to_string()));
+        let server = request.server.as_deref().ok_or((
+            StatusCode::BAD_REQUEST,
+            "Enter the share server".to_string(),
+        ))?;
+        let remote_path = request.remote_path.as_deref().ok_or((
+            StatusCode::BAD_REQUEST,
+            "Enter the SMB share or NFS export".to_string(),
+        ))?;
+        if server.trim().is_empty()
+            || server.len() > 255
+            || remote_path.trim().is_empty()
+            || remote_path.len() > 1024
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Share connection details are invalid".to_string(),
+            ));
         }
-        if kind == "smb" && (request.username.as_deref().unwrap_or("").is_empty() || request.password.as_deref().unwrap_or("").is_empty()) {
-            return Err((StatusCode::BAD_REQUEST, "SMB username and password are required".to_string()));
+        if kind == "smb"
+            && (request.username.as_deref().unwrap_or("").is_empty()
+                || request.password.as_deref().unwrap_or("").is_empty())
+        {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "SMB username and password are required".to_string(),
+            ));
         }
         let helper_request = ShareHelperRequest {
             operation: "configure",
@@ -928,47 +1128,77 @@ pub async fn save_software_backup_share(
             .await
             .map_err(|error| (StatusCode::BAD_GATEWAY, error))?;
         if !helper_response.mounted {
-            return Err((StatusCode::BAD_GATEWAY, "Server share did not become mounted".to_string()));
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                "Server share did not become mounted".to_string(),
+            ));
         }
         let mount_path = helper_response
             .mount_path
             .filter(|path| path == SOFTWARE_BACKUP_MANAGED_MOUNT_PATH)
-            .ok_or((StatusCode::BAD_GATEWAY, "Server share helper returned an invalid mount path".to_string()))?;
+            .ok_or((
+                StatusCode::BAD_GATEWAY,
+                "Server share helper returned an invalid mount path".to_string(),
+            ))?;
         settings.share_path = Some(mount_path);
         settings.share = SoftwareBackupShareConfig {
             kind: Some(kind.to_string()),
             server: Some(server.to_string()),
             remote_path: Some(remote_path.to_string()),
-            label: request.label.as_deref().map(str::trim).filter(|value| !value.is_empty()).map(str::to_string),
+            label: request
+                .label
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string),
             managed: true,
         };
     } else {
-        let raw_path = request.share_path.as_deref().ok_or((StatusCode::BAD_REQUEST, "Enter a share or configure SMB/NFS details".to_string()))?;
+        let raw_path = request.share_path.as_deref().ok_or((
+            StatusCode::BAD_REQUEST,
+            "Enter a share or configure SMB/NFS details".to_string(),
+        ))?;
         let path = validate_software_backup_share(raw_path, true)
             .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
         settings.share_path = Some(path.to_string_lossy().to_string());
         settings.share = SoftwareBackupShareConfig::default();
     }
-    save_software_backup_settings(&settings)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    save_software_backup_settings(&settings).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
     Ok(AxumJson(software_backup_settings_response(settings)))
 }
 
 pub async fn save_software_backup_destination(
     Json(request): Json<SoftwareBackupDestinationRequest>,
 ) -> Result<AxumJson<SoftwareBackupSettingsResponse>, (StatusCode, String)> {
-    let mut settings = load_software_backup_settings()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    let mut settings = load_software_backup_settings().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
     settings.destination = request.destination;
-    save_software_backup_settings(&settings)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    save_software_backup_settings(&settings).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
     Ok(AxumJson(software_backup_settings_response(settings)))
 }
 
 pub async fn clear_software_backup_share(
 ) -> Result<AxumJson<SoftwareBackupSettingsResponse>, (StatusCode, String)> {
-    let mut settings = load_software_backup_settings()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    let mut settings = load_software_backup_settings().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
     if settings.share.managed {
         let helper_request = ShareHelperRequest {
             operation: "remove",
@@ -985,19 +1215,30 @@ pub async fn clear_software_backup_share(
     }
     settings.share_path = None;
     settings.share = SoftwareBackupShareConfig::default();
-    save_software_backup_settings(&settings)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    save_software_backup_settings(&settings).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
     Ok(AxumJson(software_backup_settings_response(settings)))
 }
 
 pub async fn create_software_backup(
 ) -> Result<AxumJson<SoftwareBackupSettingsResponse>, (StatusCode, String)> {
-    let mut settings = load_software_backup_settings()
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    let mut settings = load_software_backup_settings().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
     let destination = settings.destination;
     let local = if destination.needs_local() {
         Some(local_software_backup_dir(true).map_err(|_| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "Local software backup folder is unavailable".to_string())
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Local software backup folder is unavailable".to_string(),
+            )
         })?)
     } else {
         None
@@ -1007,40 +1248,64 @@ pub async fn create_software_backup(
             StatusCode::BAD_REQUEST,
             "Configure and test a remote shared folder first".to_string(),
         ))?;
-        Some(validate_software_backup_share(&configured_path, true).map_err(|error| {
-            (StatusCode::BAD_REQUEST, error)
-        })?)
+        Some(
+            validate_software_backup_share(&configured_path, true)
+                .map_err(|error| (StatusCode::BAD_REQUEST, error))?,
+        )
     } else {
         None
     };
 
     let data_dir = PathBuf::from(signage_data_dir());
     checked_backup_dir(true).map_err(|_| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "Server software backup staging is unavailable".to_string())
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Server software backup staging is unavailable".to_string(),
+        )
     })?;
-    let source = data_dir.join(format!(".screentra-server-software-backup-{}.tar.gz", Uuid::new_v4()));
+    let source = data_dir.join(format!(
+        ".screentra-server-software-backup-{}.tar.gz",
+        Uuid::new_v4()
+    ));
     let manifest = match crate::version::export_update_bundle(&source) {
         Ok(manifest) => manifest,
         Err(error) => {
             let _ = fs::remove_file(&source);
             log::error!("server software backup export failed: {error}");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Server software backup failed".to_string()));
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Server software backup failed".to_string(),
+            ));
         }
     };
     let size = fs::metadata(&source)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Server software backup failed".to_string()))?
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Server software backup failed".to_string(),
+            )
+        })?
         .len();
     if size == 0 || size > MAX_SOFTWARE_BACKUP_BYTES {
         let _ = fs::remove_file(&source);
-        return Err((StatusCode::PAYLOAD_TOO_LARGE, "Server software backup is outside the permitted size limit".to_string()));
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Server software backup is outside the permitted size limit".to_string(),
+        ));
     }
     restrict_backup_file(&source).map_err(|_| {
         let _ = fs::remove_file(&source);
-        (StatusCode::INTERNAL_SERVER_ERROR, "Server software backup failed".to_string())
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Server software backup failed".to_string(),
+        )
     })?;
     let sha256 = crate::version::sha256_of_file(&source).map_err(|_| {
         let _ = fs::remove_file(&source);
-        (StatusCode::INTERNAL_SERVER_ERROR, "Server software backup could not be verified".to_string())
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Server software backup could not be verified".to_string(),
+        )
     })?;
     let now = Utc::now();
     let filename = format!(
@@ -1048,18 +1313,45 @@ pub async fn create_software_backup(
         now.format("%Y%m%dT%H%M%SZ"),
         &Uuid::new_v4().to_string()[..8]
     );
-    let local_result = local.map(|path| match copy_software_backup_to_destination(&source, &path, &filename, &sha256) {
-        Ok(()) => SoftwareBackupDestinationResult { filename: Some(filename.clone()), success: true, error: None },
-        Err(_) => SoftwareBackupDestinationResult { filename: None, success: false, error: Some("local destination failed".to_string()) },
+    let local_result = local.map(|path| {
+        match copy_software_backup_to_destination(&source, &path, &filename, &sha256) {
+            Ok(()) => SoftwareBackupDestinationResult {
+                filename: Some(filename.clone()),
+                success: true,
+                error: None,
+            },
+            Err(_) => SoftwareBackupDestinationResult {
+                filename: None,
+                success: false,
+                error: Some("local destination failed".to_string()),
+            },
+        }
     });
-    let remote_result = remote.map(|path| match copy_software_backup_to_destination(&source, &path, &filename, &sha256) {
-        Ok(()) => SoftwareBackupDestinationResult { filename: Some(filename.clone()), success: true, error: None },
-        Err(_) => SoftwareBackupDestinationResult { filename: None, success: false, error: Some("remote destination failed".to_string()) },
+    let remote_result = remote.map(|path| {
+        match copy_software_backup_to_destination(&source, &path, &filename, &sha256) {
+            Ok(()) => SoftwareBackupDestinationResult {
+                filename: Some(filename.clone()),
+                success: true,
+                error: None,
+            },
+            Err(_) => SoftwareBackupDestinationResult {
+                filename: None,
+                success: false,
+                error: Some("remote destination failed".to_string()),
+            },
+        }
     });
-    let local_ok = local_result.as_ref().map(|result| result.success).unwrap_or(false);
-    let remote_ok = remote_result.as_ref().map(|result| result.success).unwrap_or(false);
+    let local_ok = local_result
+        .as_ref()
+        .map(|result| result.success)
+        .unwrap_or(false);
+    let remote_ok = remote_result
+        .as_ref()
+        .map(|result| result.success)
+        .unwrap_or(false);
     let any_success = local_ok || remote_ok;
-    let all_success = (!destination.needs_local() || local_ok) && (!destination.needs_remote() || remote_ok);
+    let all_success =
+        (!destination.needs_local() || local_ok) && (!destination.needs_remote() || remote_ok);
     let record = SoftwareBackupRecord {
         filename,
         bytes: size,
@@ -1073,10 +1365,16 @@ pub async fn create_software_backup(
     let _ = fs::remove_file(&source);
     settings.last_backup = Some(record);
     save_software_backup_settings(&settings).map_err(|_| {
-        (StatusCode::INTERNAL_SERVER_ERROR, "Server software backup metadata could not be saved".to_string())
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Server software backup metadata could not be saved".to_string(),
+        )
     })?;
     if !any_success {
-        return Err((StatusCode::INTERNAL_SERVER_ERROR, "Server software backup could not be stored".to_string()));
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Server software backup could not be stored".to_string(),
+        ));
     }
     if !all_success {
         log::warn!("server software backup completed with a destination failure");
@@ -1173,7 +1471,10 @@ fn validate_backup_id(id: &str) -> Result<(), (StatusCode, String)> {
         || id.len() > MAX_BACKUP_ID_BYTES
         || id.chars().any(|character| character.is_control())
     {
-        return Err((StatusCode::BAD_REQUEST, "Invalid backup identifier".to_string()));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid backup identifier".to_string(),
+        ));
     }
     Ok(())
 }
@@ -1208,7 +1509,36 @@ struct RestoreDryRunReport {
     would_extract_to_install: bool,
     would_extract_to_data: bool,
     would_restart_service: bool,
+    contains_backup_manifest: bool,
+    media_layout: Option<String>,
+    consistency_mode: Option<String>,
     warnings: Vec<String>,
+}
+
+fn inspect_archive_manifest(
+    archive_path: &str,
+) -> Result<Option<crate::backup_manifest::BackupManifest>, String> {
+    let contains = safe_archive::archive_contains_path(
+        StdPath::new(archive_path),
+        StdPath::new(crate::backup_manifest::MANIFEST_ARCHIVE_PATH),
+    )?;
+    if !contains {
+        return Ok(None);
+    }
+    let extraction_root =
+        std::env::temp_dir().join(format!("screentra-manifest-{}", Uuid::new_v4()));
+    let result = (|| {
+        safe_archive::extract_tar_gz(StdPath::new(archive_path), &extraction_root, 0)?;
+        crate::backup_manifest::load_extracted_manifest(&extraction_root)
+    })();
+    let _ = fs::remove_dir_all(&extraction_root);
+    result
+}
+
+fn validate_staged_restore(
+    staging_root: &StdPath,
+) -> Result<Option<crate::backup_manifest::BackupManifest>, String> {
+    crate::backup_manifest::load_extracted_manifest(staging_root)
 }
 
 #[derive(serde::Serialize)]
@@ -1233,7 +1563,10 @@ async fn plaintext_archive(
 ) -> Result<(String, Option<crate::backup_crypto::TempPlaintext>), (StatusCode, String)> {
     let encrypted = crate::backup_crypto::is_encrypted(StdPath::new(path)).map_err(|error| {
         log::warn!("backup inspection failed: {error}");
-        (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
     })?;
     if !encrypted {
         return Ok((path.to_string(), None));
@@ -1243,24 +1576,42 @@ async fn plaintext_archive(
         Ok(None) => {
             return Err((
                 StatusCode::BAD_REQUEST,
-                format!("This backup is encrypted. Set {} to its key file to use it.", crate::backup_crypto::KEY_FILE_ENV),
+                format!(
+                    "This backup is encrypted. Set {} to its key file to use it.",
+                    crate::backup_crypto::KEY_FILE_ENV
+                ),
             ))
         }
         Err(error) => {
             log::error!("backup encryption key unusable: {error}");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "The backup encryption key is not usable; see the server log".to_string()));
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "The backup encryption key is not usable; see the server log".to_string(),
+            ));
         }
     };
-    let dir = StdPath::new(path).parent().unwrap_or_else(|| StdPath::new(".")).to_path_buf();
+    let dir = StdPath::new(path)
+        .parent()
+        .unwrap_or_else(|| StdPath::new("."))
+        .to_path_buf();
     let tmp = dir.join(format!(".decrypted-{}.tar.gz", Uuid::new_v4()));
     let guard = crate::backup_crypto::TempPlaintext(tmp.clone());
     let src = PathBuf::from(path);
-    let result = tokio::task::spawn_blocking(move || crate::backup_crypto::decrypt_file(&key, &src, &tmp))
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    let result =
+        tokio::task::spawn_blocking(move || crate::backup_crypto::decrypt_file(&key, &src, &tmp))
+            .await
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error".to_string(),
+                )
+            })?;
     if let Err(error) = result {
         log::warn!("backup decryption failed: {error}");
-        return Err((StatusCode::BAD_REQUEST, format!("The encrypted backup could not be decrypted: {error}")));
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("The encrypted backup could not be decrypted: {error}"),
+        ));
     }
     Ok((guard.0.to_string_lossy().to_string(), Some(guard)))
 }
@@ -1270,11 +1621,13 @@ fn tar_top_level_entries(tarball: &str) -> Result<Vec<String>, String> {
 }
 
 fn validate_postgres_archive(path: &StdPath) -> Result<(), String> {
-    let contains_dump = safe_archive::archive_contains_path(path, StdPath::new("data/postgresql.sql"))?;
+    let contains_dump =
+        safe_archive::archive_contains_path(path, StdPath::new("data/postgresql.sql"))?;
     if !contains_dump {
         return Err("backup archive does not contain data/postgresql.sql".to_string());
     }
-    let extraction_root = std::env::temp_dir().join(format!("screentra-pg-upload-{}", Uuid::new_v4()));
+    let extraction_root =
+        std::env::temp_dir().join(format!("screentra-pg-upload-{}", Uuid::new_v4()));
     let result = (|| {
         safe_archive::extract_tar_gz(path, &extraction_root, 0)?;
         validate_postgres_dump_file(&extraction_root.join("data/postgresql.sql"))
@@ -1382,13 +1735,15 @@ async fn systemctl_action_real(action: &str, service: &str, kind: &str) -> Resul
         // The hardened unit cannot sudo; this exits for systemd to restart when it is the supervised main process.
         let service = service.to_string();
         let kind = kind.to_string();
-        return tokio::task::spawn_blocking(move || crate::version::restart_service(&service, &kind))
-            .await
-            .map_err(|_| "service action failed".to_string())?
-            .map_err(|error| {
-                eprintln!("systemctl action failed: {error}");
-                "service action failed".to_string()
-            });
+        return tokio::task::spawn_blocking(move || {
+            crate::version::restart_service(&service, &kind)
+        })
+        .await
+        .map_err(|_| "service action failed".to_string())?
+        .map_err(|error| {
+            eprintln!("systemctl action failed: {error}");
+            "service action failed".to_string()
+        });
     }
     let mut cmd = if kind == "user" {
         let mut c = Command::new("systemctl");
@@ -1423,19 +1778,22 @@ pub async fn restore_backup(
     validate_backup_id(&id)?;
     use axum::body::Body;
     use axum::http::{header, StatusCode as SC};
-    let backup_file_path = db
-        .get_backup_file_path(&id)
-        .await
-        .map_err(|_| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
-        })?;
+    let backup_file_path = db.get_backup_file_path(&id).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
 
     match checked_backup_file(&backup_file_path) {
         Ok(true) => {}
         Ok(false) => return Err((StatusCode::NOT_FOUND, "Backup not found".to_string())),
         Err(error) => {
             log::warn!("backup path validation failed: {error}");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            ));
         }
     }
 
@@ -1453,14 +1811,18 @@ pub async fn restore_backup(
         Ok(top) => top,
         Err(error) => {
             log::warn!("backup archive inspection failed: {error}");
-            return Err((StatusCode::BAD_REQUEST, "Invalid backup archive".to_string()));
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid backup archive".to_string(),
+            ));
         }
     };
-    let sha = sha256_file(&backup_file_path)
-        .await
-        .map_err(|_| {
-            (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string())
-        })?;
+    let sha = sha256_file(&backup_file_path).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
 
     let contains_postgresql_dump = safe_archive::archive_contains_path(
         StdPath::new(&archive_path),
@@ -1468,7 +1830,10 @@ pub async fn restore_backup(
     )
     .map_err(|error| {
         log::warn!("backup archive inspection failed: {error}");
-        (StatusCode::BAD_REQUEST, "Invalid backup archive".to_string())
+        (
+            StatusCode::BAD_REQUEST,
+            "Invalid backup archive".to_string(),
+        )
     })?;
     let contains_trusted_service_staging = safe_archive::archive_contains_path_prefix(
         StdPath::new(&archive_path),
@@ -1476,7 +1841,10 @@ pub async fn restore_backup(
     )
     .map_err(|error| {
         log::warn!("backup archive inspection failed: {error}");
-        (StatusCode::BAD_REQUEST, "Invalid backup archive".to_string())
+        (
+            StatusCode::BAD_REQUEST,
+            "Invalid backup archive".to_string(),
+        )
     })?;
 
     let mut warnings: Vec<String> = Vec::new();
@@ -1501,6 +1869,20 @@ pub async fn restore_backup(
         );
     }
 
+    let manifest = match inspect_archive_manifest(&archive_path) {
+        Ok(manifest) => manifest,
+        Err(error) => {
+            log::warn!("backup manifest rejected: {error}");
+            return Err((StatusCode::BAD_REQUEST, error));
+        }
+    };
+    if manifest.is_none() {
+        warnings.push(
+            "tarball has no `data/backup-manifest.json` — restoring as a legacy archive"
+                .to_string(),
+        );
+    }
+
     let report = RestoreDryRunReport {
         install_dir: install_dir.clone(),
         data_dir: data_dir.clone(),
@@ -1516,6 +1898,9 @@ pub async fn restore_backup(
         would_extract_to_install: would_app,
         would_extract_to_data: would_data,
         would_restart_service: true,
+        contains_backup_manifest: manifest.is_some(),
+        media_layout: manifest.as_ref().map(|item| item.media_layout.clone()),
+        consistency_mode: manifest.as_ref().map(|item| item.consistency_mode.clone()),
         warnings: warnings.clone(),
     };
 
@@ -1532,7 +1917,12 @@ pub async fn restore_backup(
             .status(SC::OK)
             .header(header::CONTENT_TYPE, "application/json")
             .body(Body::from(body.to_string()))
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+            .map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error".to_string(),
+                )
+            })?;
         return Ok(resp);
     }
 
@@ -1566,11 +1956,8 @@ pub async fn restore_backup(
         ));
     }
 
-    let extract_result = safe_archive::extract_tar_gz(
-        StdPath::new(&archive_path),
-        StdPath::new(&staging_root),
-        0,
-    );
+    let extract_result =
+        safe_archive::extract_tar_gz(StdPath::new(&archive_path), StdPath::new(&staging_root), 0);
     // The decrypted copy lives under the data directory, which is swapped below; delete it now.
     drop(plaintext_guard);
     if let Err(error) = extract_result {
@@ -1594,13 +1981,21 @@ pub async fn restore_backup(
         if let Err(error) = validate_postgres_dump_file(&path) {
             log::warn!("PostgreSQL backup dump rejected: {error}");
             let _ = fs::remove_dir_all(&staging_root);
-            return Err((StatusCode::BAD_REQUEST, "Invalid PostgreSQL dump".to_string()));
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid PostgreSQL dump".to_string(),
+            ));
         }
         Some(path)
     };
+    if let Err(error) = validate_staged_restore(StdPath::new(&staging_root)) {
+        log::warn!("backup restore manifest rejected: {error}");
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err((StatusCode::BAD_REQUEST, error));
+    }
     let postgres_rollback_path = {
-        let path = StdPath::new(&staging_parent)
-            .join(format!("screentra-postgres-rollback-{ts}.sql"));
+        let path =
+            StdPath::new(&staging_parent).join(format!("screentra-postgres-rollback-{ts}.sql"));
         if let Err(error) = create_postgres_dump(&path).await {
             log::error!("PostgreSQL rollback dump failed: {error}");
             let _ = fs::remove_dir_all(&staging_root);
@@ -1707,13 +2102,17 @@ pub async fn restore_backup(
         }
         Ok(_) => {}
         Err(error) => {
-            warnings.push(format!("media root migration after restore failed: {error}"));
+            warnings.push(format!(
+                "media root migration after restore failed: {error}"
+            ));
         }
     }
 
     if let Some(rollback_path) = postgres_rollback_path.as_ref() {
         if let Err(error) = fs::remove_file(rollback_path) {
-            warnings.push(format!("could not remove PostgreSQL rollback dump: {error}"));
+            warnings.push(format!(
+                "could not remove PostgreSQL rollback dump: {error}"
+            ));
         }
     }
 
@@ -1723,10 +2122,14 @@ pub async fn restore_backup(
     let new_backups = StdPath::new(&data_dir).join("backups");
     if old_backups.is_dir() && fs::symlink_metadata(&new_backups).is_err() {
         if let Err(error) = fs::rename(&old_backups, &new_backups) {
-            warnings.push(format!("could not carry local backups over to the restored data directory: {error}"));
+            warnings.push(format!(
+                "could not carry local backups over to the restored data directory: {error}"
+            ));
         }
     }
 
+    let (consistency_mode, consistent_read_only) =
+        crate::backup_manifest::read_backup_sidecar_metadata(&backup_file_path);
     let restored_backup = Backup {
         id: id.clone(),
         name: format!("Restored backup {}", &restored_at[..16]),
@@ -1735,6 +2138,8 @@ pub async fn restore_backup(
         size_bytes: fs::metadata(&backup_file_path)
             .map(|metadata| metadata.len())
             .unwrap_or_default(),
+        consistency_mode,
+        consistent_read_only,
     };
     if let Err(error) = db.insert_backup(&restored_backup).await {
         warnings.push(format!("backup metadata re-registration failed: {error}"));
@@ -1777,7 +2182,12 @@ pub async fn restore_backup(
         .status(SC::OK)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(body.to_string()))
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            )
+        })?;
     Ok(resp)
 }
 
@@ -1786,16 +2196,21 @@ pub async fn delete_backup(
     Path(id): Path<String>,
 ) -> Result<axum::http::StatusCode, (StatusCode, String)> {
     validate_backup_id(&id)?;
-    let file_path = db
-        .get_backup_file_path(&id)
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    let file_path = db.get_backup_file_path(&id).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
 
     match checked_backup_file(&file_path) {
         Ok(true) | Ok(false) => {}
         Err(error) => {
             log::warn!("backup path validation failed: {error}");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            ));
         }
     }
 
@@ -1804,14 +2219,21 @@ pub async fn delete_backup(
     if let Err(error) = fs::remove_file(&file_path) {
         if error.kind() != std::io::ErrorKind::NotFound {
             log::error!("delete backup file failed: {error}");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            ));
         }
     }
+    let _ = fs::remove_file(crate::backup_manifest::sidecar_path(&file_path));
 
     // Always delete the database record once the file is gone or already absent.
-    db.delete_backup(&id)
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    db.delete_backup(&id).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
     Ok(axum::http::StatusCode::NO_CONTENT)
 }
 
@@ -1819,8 +2241,12 @@ pub async fn upload_backup(
     State(db): State<AppState>,
     mut multipart: Multipart,
 ) -> Result<axum::http::StatusCode, (StatusCode, String)> {
-    let backup_dir = checked_backup_dir(true)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    let backup_dir = checked_backup_dir(true).map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
 
     if let Ok(Some(field)) = multipart.next_field().await {
         let filename = field.file_name().unwrap_or("uploaded.tar.gz").to_string();
@@ -1835,9 +2261,14 @@ pub async fn upload_backup(
             .to_string();
         if safe_name.is_empty()
             || safe_name.contains("..")
-            || safe_name.chars().any(|character| character.is_ascii_control() || character == '"')
+            || safe_name
+                .chars()
+                .any(|character| character.is_ascii_control() || character == '"')
         {
-            return Err((StatusCode::BAD_REQUEST, "Invalid backup filename".to_string()));
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "Invalid backup filename".to_string(),
+            ));
         }
         let storage_name = format!("{}-{}", Uuid::new_v4(), safe_name);
         let full_path = format!("{}/{}", backup_dir.display(), storage_name);
@@ -1845,9 +2276,12 @@ pub async fn upload_backup(
         // Stream to a private temporary file rather than buffering an entire
         // multipart backup in memory. The limit is enforced while reading.
         let probe_path = format!("{}/.upload-{}", backup_dir.display(), Uuid::new_v4());
-        let mut probe_file = tokio::fs::File::create(&probe_path)
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+        let mut probe_file = tokio::fs::File::create(&probe_path).await.map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            )
+        })?;
         let mut size = 0_u64;
         let mut field = field;
         loop {
@@ -1858,33 +2292,48 @@ pub async fn upload_backup(
                     drop(probe_file);
                     let _ = tokio::fs::remove_file(&probe_path).await;
                     log::warn!("backup multipart read failed: {error}");
-                    return Err((StatusCode::BAD_REQUEST, "Invalid multipart upload".to_string()));
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "Invalid multipart upload".to_string(),
+                    ));
                 }
             };
             size = size.saturating_add(chunk.len() as u64);
             if size > MAX_BACKUP_UPLOAD_BYTES {
                 drop(probe_file);
                 let _ = tokio::fs::remove_file(&probe_path).await;
-                return Err((StatusCode::PAYLOAD_TOO_LARGE, "Backup upload is too large".to_string()));
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Backup upload is too large".to_string(),
+                ));
             }
             if let Err(error) = probe_file.write_all(&chunk).await {
                 drop(probe_file);
                 let _ = tokio::fs::remove_file(&probe_path).await;
                 log::error!("write backup upload probe failed: {error}");
-                return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Internal server error".to_string(),
+                ));
             }
         }
         if let Err(error) = probe_file.flush().await {
             drop(probe_file);
             let _ = tokio::fs::remove_file(&probe_path).await;
             log::error!("flush backup upload probe failed: {error}");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            ));
         }
         drop(probe_file);
         if let Err(error) = restrict_backup_file(StdPath::new(&probe_path)) {
             log::error!("restrict uploaded backup permissions failed: {error}");
             let _ = fs::remove_file(&probe_path);
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            ));
         }
 
         // An encrypted upload is checked through a decrypted temporary copy; the encrypted file is what gets kept.
@@ -1903,7 +2352,10 @@ pub async fn upload_backup(
             Err(error) => {
                 let _ = fs::remove_file(&probe_path);
                 log::warn!("uploaded backup is not a valid tarball: {error}");
-                return Err((StatusCode::BAD_REQUEST, "Uploaded file is not a valid backup".to_string()));
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Uploaded file is not a valid backup".to_string(),
+                ));
             }
         };
         if !top.iter().any(|e| e == "app") && !top.iter().any(|e| e == "data") {
@@ -1926,7 +2378,10 @@ pub async fn upload_backup(
         if let Err(error) = fs::rename(&probe_path, &full_path) {
             let _ = fs::remove_file(&probe_path);
             log::error!("store uploaded backup failed: {error}");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            ));
         }
 
         // Register in DB so the operator can pick this backup for restore
@@ -1941,11 +2396,16 @@ pub async fn upload_backup(
             created_at: now.clone(),
             file_path: full_path.clone(),
             size_bytes: size as u64,
+            consistency_mode: None,
+            consistent_read_only: None,
         };
         if let Err(error) = db.insert_backup(&_backup).await {
             let _ = fs::remove_file(&full_path);
             log::error!("register uploaded backup failed: {error}");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            ));
         }
 
         return Ok(axum::http::StatusCode::CREATED);
@@ -1959,17 +2419,22 @@ pub async fn download_backup(
     State(db): State<AppState>,
 ) -> Result<Response<axum::body::Body>, (StatusCode, String)> {
     validate_backup_id(&id)?;
-    let file_path = db
-        .get_backup_file_path(&id)
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+    let file_path = db.get_backup_file_path(&id).await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Internal server error".to_string(),
+        )
+    })?;
 
     match checked_backup_file(&file_path) {
         Ok(true) => {}
         Ok(false) => return Err((StatusCode::NOT_FOUND, "Backup not found".to_string())),
         Err(error) => {
             log::warn!("backup path validation failed: {error}");
-            return Err((StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()));
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            ));
         }
     }
 
@@ -1988,8 +2453,8 @@ pub async fn download_backup(
             }
         })
         .collect();
-    let metadata = fs::metadata(path)
-        .map_err(|_| (StatusCode::NOT_FOUND, "Backup not found".to_string()))?;
+    let metadata =
+        fs::metadata(path).map_err(|_| (StatusCode::NOT_FOUND, "Backup not found".to_string()))?;
 
     let file = tokio::fs::File::open(path)
         .await
@@ -2001,7 +2466,11 @@ pub async fn download_backup(
     let response = Response::builder()
         .header(
             "Content-Type",
-            if header_filename.ends_with(crate::backup_crypto::ENCRYPTED_SUFFIX) { "application/octet-stream" } else { "application/gzip" },
+            if header_filename.ends_with(crate::backup_crypto::ENCRYPTED_SUFFIX) {
+                "application/octet-stream"
+            } else {
+                "application/gzip"
+            },
         )
         .header(
             "Content-Disposition",
@@ -2009,8 +2478,234 @@ pub async fn download_backup(
         )
         .header("Content-Length", metadata.len().to_string())
         .body(body)
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "Internal server error".to_string()))?;
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Internal server error".to_string(),
+            )
+        })?;
     Ok(response)
+}
+
+/// `screentra-cast --backup-create <dir>`
+pub async fn run_cli_backup_create(destination: &StdPath) -> Result<String, String> {
+    if destination.as_os_str().is_empty() {
+        return Err("--backup-create requires an output directory".to_string());
+    }
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(format!(
+                "backup destination is not a real directory: {}",
+                destination.display()
+            ));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(destination)
+                .map_err(|error| format!("create backup destination: {error}"))?;
+        }
+        Err(error) => return Err(format!("inspect backup destination: {error}")),
+    }
+    let store = crate::postgres::PostgresStore::connect().await?;
+    let backup = create_backup_archive(&store, destination, true).await?;
+    Ok(backup.file_path)
+}
+
+/// `screentra-cast --backup-restore <archive> [--dry-run]`
+pub async fn run_cli_backup_restore(archive: &StdPath, dry_run: bool) -> Result<String, String> {
+    let archive_path = archive
+        .canonicalize()
+        .map_err(|error| format!("open backup archive {}: {error}", archive.display()))?;
+    let metadata = fs::symlink_metadata(&archive_path)
+        .map_err(|error| format!("inspect backup archive: {error}"))?;
+    if metadata.file_type().is_symlink() || !metadata.is_file() {
+        return Err("backup archive is not a regular file".to_string());
+    }
+    if !dry_run && server_seems_running().await {
+        return Err(
+            "the Screentra Cast service is running; stop it before --backup-restore".to_string(),
+        );
+    }
+
+    let archive_str = archive_path.to_string_lossy().to_string();
+    let (plaintext, _guard) = plaintext_archive(&archive_str)
+        .await
+        .map_err(|(_, message)| message)?;
+    let top = tar_top_level_entries(&plaintext)?;
+    let contains_postgresql_dump = safe_archive::archive_contains_path(
+        StdPath::new(&plaintext),
+        StdPath::new("data/postgresql.sql"),
+    )?;
+    if !contains_postgresql_dump {
+        return Err("backup archive does not contain data/postgresql.sql".to_string());
+    }
+    let manifest = inspect_archive_manifest(&plaintext)?;
+    let install_dir =
+        std::env::current_dir().map_err(|error| format!("resolve working directory: {error}"))?;
+    let data_dir = signage_data_dir();
+    let mut plan = String::new();
+    plan.push_str("backup restore");
+    if dry_run {
+        plan.push_str(" (dry-run)\n");
+    } else {
+        plan.push('\n');
+    }
+    plan.push_str(&format!("archive: {}\n", archive_path.display()));
+    plan.push_str(&format!("install dir: {}\n", install_dir.display()));
+    plan.push_str(&format!("data dir: {data_dir}\n"));
+    plan.push_str(&format!("top-level entries: {}\n", top.join(", ")));
+    plan.push_str("contains data/postgresql.sql: yes\n");
+    match &manifest {
+        Some(manifest) => {
+            plan.push_str("manifest: data/backup-manifest.json\n");
+            plan.push_str(&format!("server_version: {}\n", manifest.server_version));
+            plan.push_str(&format!(
+                "schema_migrations: {}\n",
+                manifest.schema_migrations.join(", ")
+            ));
+            plan.push_str(&format!("media_layout: {}\n", manifest.media_layout));
+            plan.push_str(&format!(
+                "hash_migration_state: {} ({}, {} objects)\n",
+                manifest.hash_migration_state.status,
+                if manifest.hash_migration_state.completed {
+                    "completed"
+                } else {
+                    "not completed"
+                },
+                manifest.hash_migration_state.object_count
+            ));
+            plan.push_str(&format!(
+                "consistency_mode: {} (consistent_read_only: {})\n",
+                manifest.consistency_mode, manifest.consistent_read_only
+            ));
+            plan.push_str(&format!(
+                "media_objects: {}\n",
+                manifest.media_objects.len()
+            ));
+            if manifest.media_layout == crate::backup_manifest::MEDIA_LAYOUT_LEGACY_CWD {
+                plan.push_str(
+                    "legacy media layout: restore will move app/uploads and app/trash into the data dir\n",
+                );
+            }
+        }
+        None => {
+            plan.push_str("manifest: none (legacy archive; restore stays backward-compatible)\n");
+            plan.push_str(
+                "legacy media: restore will move app/uploads and app/trash into the data dir if present\n",
+            );
+        }
+    }
+    if dry_run {
+        plan.push_str("no files or database rows were changed\n");
+        return Ok(plan);
+    }
+
+    restore_archive_cli(&plaintext, &install_dir, StdPath::new(&data_dir)).await?;
+    plan.push_str("restore completed; start the service when ready\n");
+    Ok(plan)
+}
+
+async fn restore_archive_cli(
+    archive_path: &str,
+    install_dir: &StdPath,
+    data_dir: &StdPath,
+) -> Result<(), String> {
+    fs::create_dir_all(install_dir).map_err(|error| format!("create install dir: {error}"))?;
+    fs::create_dir_all(data_dir).map_err(|error| format!("create data dir: {error}"))?;
+    let ts = chrono::Utc::now().timestamp_millis();
+    let staging_parent = install_dir
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .ok_or_else(|| "failed to determine staging parent".to_string())?;
+    let staging_root = staging_parent.join(format!("ripley-restore-{}-{}", std::process::id(), ts));
+    fs::create_dir_all(&staging_root)
+        .map_err(|error| format!("create restore staging: {error}"))?;
+    if let Err(error) = safe_archive::extract_tar_gz(StdPath::new(archive_path), &staging_root, 0) {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(format!("invalid backup archive: {error}"));
+    }
+    let dump_path = staging_root.join("data/postgresql.sql");
+    if !dump_path.is_file() {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err("PostgreSQL backup is missing data/postgresql.sql".to_string());
+    }
+    if let Err(error) = validate_postgres_dump_file(&dump_path) {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+    if let Err(error) = validate_staged_restore(&staging_root) {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+
+    let rollback_path = staging_parent.join(format!("screentra-postgres-rollback-{ts}.sql"));
+    let have_live_db = crate::postgres::configured_database_url().is_ok();
+    if have_live_db {
+        if let Err(error) = create_postgres_dump(&rollback_path).await {
+            let _ = fs::remove_dir_all(&staging_root);
+            let _ = fs::remove_file(&rollback_path);
+            return Err(format!("PostgreSQL rollback dump failed: {error}"));
+        }
+    }
+
+    let pre_restore_app = format!("{}.pre-restore-{}", install_dir.display(), ts);
+    let pre_restore_data = format!("{}.pre-restore-{}", data_dir.display(), ts);
+    if install_dir.exists() {
+        fs::rename(install_dir, &pre_restore_app)
+            .map_err(|error| format!("rename install dir aside: {error}"))?;
+    }
+    if data_dir.exists() {
+        if let Err(error) = fs::rename(data_dir, &pre_restore_data) {
+            let _ = fs::rename(&pre_restore_app, install_dir);
+            let _ = fs::remove_dir_all(&staging_root);
+            return Err(format!("rename data dir aside: {error}"));
+        }
+    }
+    if let Err(error) = fs::rename(staging_root.join("app"), install_dir) {
+        let _ = fs::rename(&pre_restore_app, install_dir);
+        let _ = fs::rename(&pre_restore_data, data_dir);
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(format!("place restored install dir: {error}"));
+    }
+    if let Err(error) = fs::rename(staging_root.join("data"), data_dir) {
+        let _ = fs::remove_dir_all(install_dir);
+        let _ = fs::rename(&pre_restore_app, install_dir);
+        let _ = fs::rename(&pre_restore_data, data_dir);
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(format!("place restored data dir: {error}"));
+    }
+
+    let live_dump = data_dir.join("postgresql.sql");
+    if let Err(error) = restore_postgres_dump(&live_dump).await {
+        let _ = fs::remove_dir_all(install_dir);
+        let _ = fs::remove_dir_all(data_dir);
+        let _ = fs::rename(&pre_restore_app, install_dir);
+        let _ = fs::rename(&pre_restore_data, data_dir);
+        if have_live_db {
+            let _ = restore_postgres_dump(&rollback_path).await;
+            let _ = fs::remove_file(&rollback_path);
+        }
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(format!(
+            "PostgreSQL restore failed; filesystem rollback was attempted: {error}"
+        ));
+    }
+    let _ = fs::remove_file(&live_dump);
+    if let Err(error) =
+        crate::media_migrate::migrate_install_media_into_data_dir(install_dir, data_dir)
+    {
+        log::warn!("media root migration after CLI restore failed: {error}");
+    }
+    if have_live_db {
+        let _ = fs::remove_file(&rollback_path);
+    }
+    let old_backups = StdPath::new(&pre_restore_data).join("backups");
+    let new_backups = data_dir.join("backups");
+    if old_backups.is_dir() && fs::symlink_metadata(&new_backups).is_err() {
+        let _ = fs::rename(&old_backups, &new_backups);
+    }
+    let _ = fs::remove_dir_all(&staging_root);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2034,24 +2729,44 @@ mod tests {
             request
         });
         let payload = serde_json::to_vec(&ShareHelperRequest {
-            operation: "status", kind: None, server: None, remote_path: None, username: None, password: None, domain: None,
+            operation: "status",
+            kind: None,
+            server: None,
+            remote_path: None,
+            username: None,
+            password: None,
+            domain: None,
         })
         .unwrap();
-        let (success, stdout) = share_helper_exchange_socket(&socket, &payload).await.unwrap();
+        let (success, stdout) = share_helper_exchange_socket(&socket, &payload)
+            .await
+            .unwrap();
         let response = parse_share_helper_output(success, &stdout).unwrap();
         assert!(response.mounted);
-        assert_eq!(response.mount_path.as_deref(), Some(SOFTWARE_BACKUP_MANAGED_MOUNT_PATH));
+        assert_eq!(
+            response.mount_path.as_deref(),
+            Some(SOFTWARE_BACKUP_MANAGED_MOUNT_PATH)
+        );
         let received = server.await.unwrap();
-        assert_eq!(received, payload, "the helper must receive the JSON request and EOF");
+        assert_eq!(
+            received, payload,
+            "the helper must receive the JSON request and EOF"
+        );
         std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]
     fn share_helper_errors_stay_generic() {
-        let failed = br#"{"ok": false, "mounted": false, "mount_path": null, "error": "mount failed"}"#;
-        assert_eq!(parse_share_helper_output(true, failed).err().as_deref(), Some("mount failed"));
+        let failed =
+            br#"{"ok": false, "mounted": false, "mount_path": null, "error": "mount failed"}"#;
+        assert_eq!(
+            parse_share_helper_output(true, failed).err().as_deref(),
+            Some("mount failed")
+        );
         assert!(parse_share_helper_output(true, b"not json").is_err());
-        assert!(parse_share_helper_output(true, &vec![b' '; SHARE_HELPER_MAX_RESPONSE + 1]).is_err());
+        assert!(
+            parse_share_helper_output(true, &vec![b' '; SHARE_HELPER_MAX_RESPONSE + 1]).is_err()
+        );
     }
     use axum::{
         body::to_bytes,
@@ -2060,9 +2775,9 @@ mod tests {
         Router,
     };
     use flate2::{write::GzEncoder, Compression};
-    use std::sync::Mutex;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
+    use std::sync::Mutex;
     use tar::Builder;
     use tower::ServiceExt;
 
@@ -2086,11 +2801,19 @@ mod tests {
         async fn new() -> Self {
             let url = crate::test_db::fresh_url().await;
             let store = std::sync::Arc::new(
-                crate::postgres::PostgresStore::connect_url(&url).await.expect("open backup test store"),
+                crate::postgres::PostgresStore::connect_url(&url)
+                    .await
+                    .expect("open backup test store"),
             );
             let old_url = std::env::var_os("SIGNAGE_DATABASE_URL");
-            unsafe { std::env::set_var("SIGNAGE_DATABASE_URL", &url); }
-            Self { store, url, old_url }
+            unsafe {
+                std::env::set_var("SIGNAGE_DATABASE_URL", &url);
+            }
+            Self {
+                store,
+                url,
+                old_url,
+            }
         }
 
         fn repository(&self) -> BackupMetadataRepository {
@@ -2099,7 +2822,9 @@ mod tests {
 
         /// A new connection, for reading after a restore replaced the tables.
         async fn reopen(&self) -> crate::postgres::PostgresStore {
-            crate::postgres::PostgresStore::connect_url(&self.url).await.expect("reopen backup test store")
+            crate::postgres::PostgresStore::connect_url(&self.url)
+                .await
+                .expect("reopen backup test store")
         }
     }
 
@@ -2128,9 +2853,13 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         assert!(validate_software_backup_share("relative/share", false).is_err());
         assert!(validate_software_backup_share(
-            &root.join("..").join(root.file_name().unwrap()).to_string_lossy(),
+            &root
+                .join("..")
+                .join(root.file_name().unwrap())
+                .to_string_lossy(),
             false,
-        ).is_err());
+        )
+        .is_err());
         assert!(validate_software_backup_share(&root.to_string_lossy(), true).is_ok());
         assert!(std::fs::read_dir(&root).unwrap().next().is_none());
         let _ = std::fs::remove_dir_all(root);
@@ -2145,7 +2874,9 @@ mod tests {
         let root = test_root("software-destination");
         std::fs::create_dir_all(&root).unwrap();
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
-        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &root); }
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &root);
+        }
         for destination in [
             SoftwareBackupDestination::Local,
             SoftwareBackupDestination::Remote,
@@ -2163,11 +2894,21 @@ mod tests {
         }
         let legacy = br#"{"share_path":null,"last_backup":null}"#;
         std::fs::write(software_backup_settings_path(), legacy).unwrap();
-        assert_eq!(load_software_backup_settings().unwrap().destination.as_str(), "remote");
+        assert_eq!(
+            load_software_backup_settings()
+                .unwrap()
+                .destination
+                .as_str(),
+            "remote"
+        );
         if let Some(value) = old_data_dir {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
         }
         let _ = std::fs::remove_dir_all(root);
     }
@@ -2184,10 +2925,22 @@ mod tests {
         let digest = crate::version::sha256_of_file(&source).unwrap();
         copy_software_backup_to_destination(&source, &local, "backup.tar.gz", &digest).unwrap();
         copy_software_backup_to_destination(&source, &remote, "backup.tar.gz", &digest).unwrap();
-        assert_eq!(std::fs::read(local.join("backup.tar.gz")).unwrap(), b"signed software bundle bytes");
-        assert_eq!(std::fs::read(remote.join("backup.tar.gz")).unwrap(), b"signed software bundle bytes");
-        assert!(std::fs::read_dir(&local).unwrap().all(|entry| !entry.unwrap().file_name().to_string_lossy().contains(".tmp-")));
-        assert!(copy_software_backup_to_destination(&source, &local, "bad.tar.gz", "wrong").is_err());
+        assert_eq!(
+            std::fs::read(local.join("backup.tar.gz")).unwrap(),
+            b"signed software bundle bytes"
+        );
+        assert_eq!(
+            std::fs::read(remote.join("backup.tar.gz")).unwrap(),
+            b"signed software bundle bytes"
+        );
+        assert!(std::fs::read_dir(&local).unwrap().all(|entry| !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp-")));
+        assert!(
+            copy_software_backup_to_destination(&source, &local, "bad.tar.gz", "wrong").is_err()
+        );
         assert!(!local.join("bad.tar.gz").exists());
         let _ = std::fs::remove_dir_all(root);
     }
@@ -2201,7 +2954,9 @@ mod tests {
         let root = test_root("software-settings");
         std::fs::create_dir_all(&root).unwrap();
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
-        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &root); }
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &root);
+        }
         let settings = SoftwareBackupSettings {
             share_path: Some("/mnt/signage-backups".to_string()),
             share: SoftwareBackupShareConfig::default(),
@@ -2209,26 +2964,61 @@ mod tests {
             last_backup: None,
         };
         save_software_backup_settings(&settings).unwrap();
-        assert_eq!(load_software_backup_settings().unwrap().share_path, settings.share_path);
+        assert_eq!(
+            load_software_backup_settings().unwrap().share_path,
+            settings.share_path
+        );
         #[cfg(unix)]
-        assert_eq!(std::fs::metadata(software_backup_settings_path()).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(
+            std::fs::metadata(software_backup_settings_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
         if let Some(value) = old_data_dir {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
         }
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn configured_service_target_allowlist_is_exact() {
-        assert!(configured_service_target_allowed("screentra-cast-server.service", "system"));
-        assert!(configured_service_target_allowed("signage.service", "system"));
-        assert!(configured_service_target_allowed("screentra-cast-server.service", "user"));
-        assert!(configured_service_target_allowed("signage-server.service", "user"));
-        assert!(!configured_service_target_allowed("../../tmp/evil.service", "system"));
-        assert!(!configured_service_target_allowed("signage.service", "user"));
-        assert!(!configured_service_target_allowed("signage.service", "SYSTEM"));
+        assert!(configured_service_target_allowed(
+            "screentra-cast-server.service",
+            "system"
+        ));
+        assert!(configured_service_target_allowed(
+            "signage.service",
+            "system"
+        ));
+        assert!(configured_service_target_allowed(
+            "screentra-cast-server.service",
+            "user"
+        ));
+        assert!(configured_service_target_allowed(
+            "signage-server.service",
+            "user"
+        ));
+        assert!(!configured_service_target_allowed(
+            "../../tmp/evil.service",
+            "system"
+        ));
+        assert!(!configured_service_target_allowed(
+            "signage.service",
+            "user"
+        ));
+        assert!(!configured_service_target_allowed(
+            "signage.service",
+            "SYSTEM"
+        ));
     }
 
     #[test]
@@ -2256,14 +3046,20 @@ mod tests {
         std::os::unix::fs::symlink(&outside, backup_dir.join("redirect.tar.gz")).unwrap();
 
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
-        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &data_dir); }
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
+        }
         assert_eq!(checked_backup_file(inside.to_str().unwrap()), Ok(true));
         assert!(checked_backup_file(outside.to_str().unwrap()).is_err());
         assert!(checked_backup_file(backup_dir.join("redirect.tar.gz").to_str().unwrap()).is_err());
         if let Some(value) = old_data_dir {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
         }
         std::fs::remove_dir_all(root).unwrap();
     }
@@ -2311,10 +3107,9 @@ mod tests {
             "postgresql:///signage?host=%2Fvar%2Frun%2Fpostgresql",
         )
         .unwrap();
-        assert!(socket_environment.contains(&(
-            "PGHOST".to_string(),
-            "/var/run/postgresql".to_string()
-        )));
+        assert!(
+            socket_environment.contains(&("PGHOST".to_string(), "/var/run/postgresql".to_string()))
+        );
     }
     #[tokio::test]
     async fn bounded_command_status_kills_timed_out_process() {
@@ -2357,9 +3152,6 @@ mod tests {
         }
     }
 
-
-
-
     #[tokio::test]
     async fn create_http_backup_contains_addon_related_data() {
         let _guard = crate::PROCESS_ENV_TEST_LOCK
@@ -2385,13 +3177,20 @@ mod tests {
         let database = BackupDatabase::new().await;
         database
             .store
-            .set_addon_storage("example.weather", "settings", "{\"units\":\"metric\"}", "2026-10-15T00:00:00Z")
+            .set_addon_storage(
+                "example.weather",
+                "settings",
+                "{\"units\":\"metric\"}",
+                "2026-10-15T00:00:00Z",
+            )
             .await
             .unwrap();
         let old_cwd = std::env::current_dir().unwrap();
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
         std::env::set_current_dir(&install_dir).unwrap();
-        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &data_dir); }
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
+        }
         let app = Router::new()
             .route("/api/backups", post(create_backup))
             .with_state(database.repository());
@@ -2410,36 +3209,93 @@ mod tests {
 
         std::env::set_current_dir(old_cwd).unwrap();
         if let Some(value) = old_data_dir {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
         }
 
-        assert_eq!(status, StatusCode::OK, "body={}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "body={}",
+            String::from_utf8_lossy(&body)
+        );
         let backup: crate::models::Backup = serde_json::from_slice(&body).unwrap();
         let archive_path = std::path::Path::new(&backup.file_path);
         assert!(archive_path.is_file());
         #[cfg(unix)]
-        assert_eq!(std::fs::metadata(archive_path).unwrap().permissions().mode() & 0o777, 0o600);
-        assert!(safe_archive::archive_contains_path(archive_path, std::path::Path::new("app/server")).unwrap());
-        assert!(safe_archive::archive_contains_path(archive_path, std::path::Path::new("data/postgresql.sql")).unwrap());
+        assert_eq!(
+            std::fs::metadata(archive_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert!(safe_archive::archive_contains_path(
+            archive_path,
+            std::path::Path::new("app/server")
+        )
+        .unwrap());
+        assert!(safe_archive::archive_contains_path(
+            archive_path,
+            std::path::Path::new("data/postgresql.sql")
+        )
+        .unwrap());
+        assert!(safe_archive::archive_contains_path(
+            archive_path,
+            std::path::Path::new("data/backup-manifest.json")
+        )
+        .unwrap());
         assert!(safe_archive::archive_contains_path(
             archive_path,
             std::path::Path::new("data/uploads/images/logo.png")
         )
         .unwrap());
-        assert!(safe_archive::archive_contains_path(archive_path, std::path::Path::new("data/trash/old.png")).unwrap());
-        assert!(!safe_archive::archive_contains_path(archive_path, std::path::Path::new("data/signage.db")).unwrap());
+        assert!(safe_archive::archive_contains_path(
+            archive_path,
+            std::path::Path::new("data/trash/old.png")
+        )
+        .unwrap());
+        assert!(!safe_archive::archive_contains_path(
+            archive_path,
+            std::path::Path::new("data/signage.db")
+        )
+        .unwrap());
         let extracted = parent.join("extracted");
         safe_archive::extract_tar_gz(archive_path, &extracted, 0).unwrap();
         let dump = std::fs::read_to_string(extracted.join("data/postgresql.sql")).unwrap();
-        assert!(dump.contains("addon_storage") && dump.contains("example.weather"), "dump carries addon storage");
+        assert!(
+            dump.contains("addon_storage") && dump.contains("example.weather"),
+            "dump carries addon storage"
+        );
+        let manifest: crate::backup_manifest::BackupManifest = serde_json::from_slice(
+            &std::fs::read(extracted.join("data/backup-manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.server_version, crate::version::VERSION);
+        assert!(manifest
+            .schema_migrations
+            .iter()
+            .any(|id| id == "0031_server_runtime_state"));
+        assert_eq!(manifest.media_layout, "data_dir");
+        assert_eq!(manifest.consistency_mode, "consistent_read_only");
+        assert!(manifest.consistent_read_only);
+        assert!(!manifest.created_at.is_empty());
+        assert_eq!(backup.consistent_read_only, Some(true));
         assert!(safe_archive::archive_contains_path_prefix(
             archive_path,
             std::path::Path::new("data/trusted-services"),
         )
         .unwrap());
-        assert_eq!(backup.size_bytes, std::fs::metadata(archive_path).unwrap().len());
+        assert_eq!(
+            backup.size_bytes,
+            std::fs::metadata(archive_path).unwrap().len()
+        );
         let _ = std::fs::remove_dir_all(parent);
     }
 
@@ -2466,7 +3322,9 @@ mod tests {
         let database = BackupDatabase::new().await;
         let db = database.store.clone();
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
-        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &data_dir); }
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
+        }
         let app = Router::new()
             .route("/api/backups/upload", put(upload_backup))
             .with_state(database.repository());
@@ -2483,7 +3341,10 @@ mod tests {
                 Request::builder()
                     .method("PUT")
                     .uri("/api/backups/upload")
-                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
                     .body(axum::body::Body::from(body.clone()))
                     .unwrap(),
             )
@@ -2496,7 +3357,10 @@ mod tests {
                 Request::builder()
                     .method("PUT")
                     .uri("/api/backups/upload")
-                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
                     .body(axum::body::Body::from(body))
                     .unwrap(),
             )
@@ -2505,15 +3369,23 @@ mod tests {
         assert_eq!(second_response.status(), StatusCode::CREATED);
 
         if let Some(value) = old_data_dir {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
         }
 
         assert_eq!(status, StatusCode::CREATED);
-        assert_eq!(std::fs::read(data_dir.join("existing.txt")).unwrap(), b"existing data");
         assert_eq!(
-            db.client_for_tests().await
+            std::fs::read(data_dir.join("existing.txt")).unwrap(),
+            b"existing data"
+        );
+        assert_eq!(
+            db.client_for_tests()
+                .await
                 .query_one("SELECT to_regclass('restore_marker') IS NULL", &[])
                 .await
                 .unwrap()
@@ -2527,8 +3399,22 @@ mod tests {
         assert!(std::path::Path::new(&backups[1].file_path).is_file());
         #[cfg(unix)]
         {
-            assert_eq!(std::fs::metadata(&backups[0].file_path).unwrap().permissions().mode() & 0o777, 0o600);
-            assert_eq!(std::fs::metadata(&backups[1].file_path).unwrap().permissions().mode() & 0o777, 0o600);
+            assert_eq!(
+                std::fs::metadata(&backups[0].file_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
+            assert_eq!(
+                std::fs::metadata(&backups[1].file_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o600
+            );
         }
         assert_ne!(backups[0].file_path, backups[1].file_path);
         assert_eq!(backups[0].size_bytes, archive_bytes.len() as u64);
@@ -2549,7 +3435,9 @@ mod tests {
         let database = BackupDatabase::new().await;
         let db = database.store.clone();
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
-        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &data_dir); }
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
+        }
         let app = Router::new()
             .route("/api/backups/upload", put(upload_backup))
             .with_state(database.repository());
@@ -2562,7 +3450,10 @@ mod tests {
                 Request::builder()
                     .method("PUT")
                     .uri("/api/backups/upload")
-                    .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
                     .body(axum::body::Body::from(body))
                     .unwrap(),
             )
@@ -2572,9 +3463,13 @@ mod tests {
         let _ = to_bytes(response.into_body(), 1024).await.unwrap();
 
         if let Some(value) = old_data_dir {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
         }
 
         assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -2612,15 +3507,19 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap();
 
         let database = BackupDatabase::new().await;
-        database.store.insert_backup(&crate::models::Backup {
-            id: "confirmed".to_string(),
-            name: "Confirmed".to_string(),
-            created_at: chrono::Utc::now().to_rfc3339(),
-            file_path: archive_path.to_string_lossy().to_string(),
-            size_bytes: std::fs::metadata(&archive_path).unwrap().len(),
-        })
-        .await
-        .unwrap();
+        database
+            .store
+            .insert_backup(&crate::models::Backup {
+                id: "confirmed".to_string(),
+                name: "Confirmed".to_string(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                file_path: archive_path.to_string_lossy().to_string(),
+                size_bytes: std::fs::metadata(&archive_path).unwrap().len(),
+                consistency_mode: None,
+                consistent_read_only: None,
+            })
+            .await
+            .unwrap();
 
         let old_cwd = std::env::current_dir().unwrap();
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
@@ -2629,7 +3528,10 @@ mod tests {
         std::env::set_current_dir(&install_dir).unwrap();
         unsafe {
             std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
-            std::env::set_var("SIGNAGE_SERVICE_NAME", "screentra-cast-test-no-such.service");
+            std::env::set_var(
+                "SIGNAGE_SERVICE_NAME",
+                "screentra-cast-test-no-such.service",
+            );
             std::env::set_var("SIGNAGE_SERVICE_KIND", "user");
         }
         let app = Router::new()
@@ -2650,29 +3552,53 @@ mod tests {
 
         std::env::set_current_dir(old_cwd).unwrap();
         if let Some(value) = old_data_dir {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
         }
         if let Some(value) = old_service_name {
-            unsafe { std::env::set_var("SIGNAGE_SERVICE_NAME", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_SERVICE_NAME", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_SERVICE_NAME"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_SERVICE_NAME");
+            }
         }
         if let Some(value) = old_service_kind {
-            unsafe { std::env::set_var("SIGNAGE_SERVICE_KIND", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_SERVICE_KIND", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_SERVICE_KIND"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_SERVICE_KIND");
+            }
         }
 
-        assert_eq!(status, StatusCode::OK, "body={}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "body={}",
+            String::from_utf8_lossy(&body)
+        );
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(payload["status"], "restored");
-        assert_eq!(std::fs::read(install_dir.join("restored.txt")).unwrap(), b"restored install");
-        assert_eq!(std::fs::read(data_dir.join("notes.txt")).unwrap(), b"restored data");
+        assert_eq!(
+            std::fs::read(install_dir.join("restored.txt")).unwrap(),
+            b"restored install"
+        );
+        assert_eq!(
+            std::fs::read(data_dir.join("notes.txt")).unwrap(),
+            b"restored data"
+        );
         let restored = database.reopen().await;
         let marker: String = restored
-            .client_for_tests().await
+            .client_for_tests()
+            .await
             .query_one("SELECT value FROM restore_marker", &[])
             .await
             .unwrap()
@@ -2707,22 +3633,30 @@ mod tests {
         let encoder = GzEncoder::new(archive_file, Compression::default());
         let mut builder = Builder::new(encoder);
         append_test_file(&mut builder, "app/restored.txt", b"restored install");
-        append_test_file(&mut builder, "app/uploads/images/legacy.png", b"legacy-media");
+        append_test_file(
+            &mut builder,
+            "app/uploads/images/legacy.png",
+            b"legacy-media",
+        );
         append_test_file(&mut builder, "app/trash/legacy-trash.png", b"legacy-trash");
         append_test_file(&mut builder, "data/notes.txt", b"restored data");
         append_test_file(&mut builder, "data/postgresql.sql", TEST_DUMP);
         builder.into_inner().unwrap().finish().unwrap();
 
         let database = BackupDatabase::new().await;
-        database.store.insert_backup(&crate::models::Backup {
-            id: "legacy-media".to_string(),
-            name: "Legacy media".to_string(),
-            created_at: chrono::Utc::now().to_rfc3339(),
-            file_path: archive_path.to_string_lossy().to_string(),
-            size_bytes: std::fs::metadata(&archive_path).unwrap().len(),
-        })
-        .await
-        .unwrap();
+        database
+            .store
+            .insert_backup(&crate::models::Backup {
+                id: "legacy-media".to_string(),
+                name: "Legacy media".to_string(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                file_path: archive_path.to_string_lossy().to_string(),
+                size_bytes: std::fs::metadata(&archive_path).unwrap().len(),
+                consistency_mode: None,
+                consistent_read_only: None,
+            })
+            .await
+            .unwrap();
 
         let old_cwd = std::env::current_dir().unwrap();
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
@@ -2731,7 +3665,10 @@ mod tests {
         std::env::set_current_dir(&install_dir).unwrap();
         unsafe {
             std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
-            std::env::set_var("SIGNAGE_SERVICE_NAME", "screentra-cast-test-no-such.service");
+            std::env::set_var(
+                "SIGNAGE_SERVICE_NAME",
+                "screentra-cast-test-no-such.service",
+            );
             std::env::set_var("SIGNAGE_SERVICE_KIND", "user");
         }
         let app = Router::new()
@@ -2752,22 +3689,39 @@ mod tests {
 
         std::env::set_current_dir(old_cwd).unwrap();
         if let Some(value) = old_data_dir {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
         }
         if let Some(value) = old_service_name {
-            unsafe { std::env::set_var("SIGNAGE_SERVICE_NAME", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_SERVICE_NAME", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_SERVICE_NAME"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_SERVICE_NAME");
+            }
         }
         if let Some(value) = old_service_kind {
-            unsafe { std::env::set_var("SIGNAGE_SERVICE_KIND", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_SERVICE_KIND", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_SERVICE_KIND"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_SERVICE_KIND");
+            }
         }
 
-        assert_eq!(status, StatusCode::OK, "body={}", String::from_utf8_lossy(&body));
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "body={}",
+            String::from_utf8_lossy(&body)
+        );
         assert_eq!(
             std::fs::read(data_dir.join("uploads/images/legacy.png")).unwrap(),
             b"legacy-media"
@@ -2810,7 +3764,11 @@ mod tests {
         std::fs::create_dir_all(&runtime_dir).unwrap();
         std::fs::write(install_dir.join("server"), b"original server").unwrap();
         std::fs::write(trusted_dir.join("manifest.json"), b"original manifest").unwrap();
-        std::fs::write(trusted_dir.join("manifest.sig"), b"original manifest signature").unwrap();
+        std::fs::write(
+            trusted_dir.join("manifest.sig"),
+            b"original manifest signature",
+        )
+        .unwrap();
         std::fs::write(trusted_dir.join("image.sig"), b"original image signature").unwrap();
         std::fs::write(trusted_dir.join("state.json"), b"{\"state\":\"staged\"}").unwrap();
         let original_runtime_record = serde_json::json!({
@@ -2868,7 +3826,10 @@ mod tests {
         std::env::set_current_dir(&install_dir).unwrap();
         unsafe {
             std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
-            std::env::set_var("SIGNAGE_SERVICE_NAME", "screentra-cast-test-no-such.service");
+            std::env::set_var(
+                "SIGNAGE_SERVICE_NAME",
+                "screentra-cast-test-no-such.service",
+            );
             std::env::set_var("SIGNAGE_SERVICE_KIND", "user");
         }
 
@@ -2886,21 +3847,35 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(create_response.status(), StatusCode::OK);
-        let backup: crate::models::Backup =
-            serde_json::from_slice(&to_bytes(create_response.into_body(), 1024 * 1024).await.unwrap())
-                .unwrap();
+        let backup: crate::models::Backup = serde_json::from_slice(
+            &to_bytes(create_response.into_body(), 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
 
         database
             .store
             .delete_addon_storage_namespace("example.weather")
             .await
             .unwrap();
-        assert_eq!(database.store.get_addon_storage("example.weather", "settings").await.unwrap(), None);
+        assert_eq!(
+            database
+                .store
+                .get_addon_storage("example.weather", "settings")
+                .await
+                .unwrap(),
+            None
+        );
         std::fs::write(trusted_dir.join("manifest.json"), b"mutated manifest").unwrap();
         std::fs::remove_file(trusted_dir.join("manifest.sig")).unwrap();
         std::fs::remove_file(trusted_dir.join("image.sig")).unwrap();
         std::fs::remove_file(trusted_dir.join("state.json")).unwrap();
-        std::fs::write(runtime_dir.join("runtime.json"), b"{\"state\":\"disabled\"}").unwrap();
+        std::fs::write(
+            runtime_dir.join("runtime.json"),
+            b"{\"state\":\"disabled\"}",
+        )
+        .unwrap();
 
         let restore_app = Router::new()
             .route("/api/backups/{id}", put(restore_backup))
@@ -2916,23 +3891,37 @@ mod tests {
             .await
             .unwrap();
         let restore_status = restore_response.status();
-        let restore_body = to_bytes(restore_response.into_body(), 1024 * 1024).await.unwrap();
+        let restore_body = to_bytes(restore_response.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
 
         std::env::set_current_dir(old_cwd).unwrap();
         if let Some(value) = old_data_dir {
-            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
         }
         if let Some(value) = old_service_name {
-            unsafe { std::env::set_var("SIGNAGE_SERVICE_NAME", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_SERVICE_NAME", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_SERVICE_NAME"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_SERVICE_NAME");
+            }
         }
         if let Some(value) = old_service_kind {
-            unsafe { std::env::set_var("SIGNAGE_SERVICE_KIND", value); }
+            unsafe {
+                std::env::set_var("SIGNAGE_SERVICE_KIND", value);
+            }
         } else {
-            unsafe { std::env::remove_var("SIGNAGE_SERVICE_KIND"); }
+            unsafe {
+                std::env::remove_var("SIGNAGE_SERVICE_KIND");
+            }
         }
 
         assert_eq!(
@@ -2977,7 +3966,9 @@ mod tests {
         );
         assert!(!trusted_dir.join("active").exists());
         let restore_payload: serde_json::Value = serde_json::from_slice(&restore_body).unwrap();
-        let pre_restore_dir = restore_payload["result"]["pre_restore_dir"].as_str().unwrap();
+        let pre_restore_dir = restore_payload["result"]["pre_restore_dir"]
+            .as_str()
+            .unwrap();
         let _ = std::fs::remove_dir_all(pre_restore_dir);
         let _ = std::fs::remove_dir_all(parent);
     }
@@ -2998,23 +3989,52 @@ mod tests {
         std::fs::write(data_dir.join("esign/pdfs/sealed.pdf"), b"%PDF-1.7 sealed").unwrap();
         // A hard-linked copy (as rollback snapshots made with `cp -al` leave behind) must not make the backup
         // unrestorable.
-        std::fs::hard_link(data_dir.join("esign/pdfs/sealed.pdf"), install_dir.join("sealed-link.pdf")).unwrap();
-        std::fs::set_permissions(data_dir.join("esign/pdfs"), std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        std::fs::hard_link(
+            data_dir.join("esign/pdfs/sealed.pdf"),
+            install_dir.join("sealed-link.pdf"),
+        )
+        .unwrap();
+        std::fs::set_permissions(
+            data_dir.join("esign/pdfs"),
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .unwrap();
         let key_file = parent.join("backup.key");
         std::fs::write(&key_file, "11".repeat(32)).unwrap();
-        std::fs::set_permissions(&key_file, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(
+            &key_file,
+            std::os::unix::fs::PermissionsExt::from_mode(0o600),
+        )
+        .unwrap();
 
         let database = BackupDatabase::new().await;
-        database.store.set_addon_storage("example.weather", "settings", "{\"units\":\"metric\"}", "2026-10-15T00:00:00Z").await.unwrap();
+        database
+            .store
+            .set_addon_storage(
+                "example.weather",
+                "settings",
+                "{\"units\":\"metric\"}",
+                "2026-10-15T00:00:00Z",
+            )
+            .await
+            .unwrap();
         let old_cwd = std::env::current_dir().unwrap();
-        let saved: Vec<(&str, Option<std::ffi::OsString>)> = ["SIGNAGE_DATA_DIR", "SIGNAGE_SERVICE_NAME", "SIGNAGE_SERVICE_KIND", crate::backup_crypto::KEY_FILE_ENV]
-            .into_iter()
-            .map(|k| (k, std::env::var_os(k)))
-            .collect();
+        let saved: Vec<(&str, Option<std::ffi::OsString>)> = [
+            "SIGNAGE_DATA_DIR",
+            "SIGNAGE_SERVICE_NAME",
+            "SIGNAGE_SERVICE_KIND",
+            crate::backup_crypto::KEY_FILE_ENV,
+        ]
+        .into_iter()
+        .map(|k| (k, std::env::var_os(k)))
+        .collect();
         std::env::set_current_dir(&install_dir).unwrap();
         unsafe {
             std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
-            std::env::set_var("SIGNAGE_SERVICE_NAME", "screentra-cast-test-no-such.service");
+            std::env::set_var(
+                "SIGNAGE_SERVICE_NAME",
+                "screentra-cast-test-no-such.service",
+            );
             std::env::set_var("SIGNAGE_SERVICE_KIND", "user");
             std::env::set_var(crate::backup_crypto::KEY_FILE_ENV, &key_file);
         }
@@ -3024,7 +4044,11 @@ mod tests {
             .with_state(database.repository());
         let call = |method: &str, uri: String| {
             let app = app.clone();
-            let req = Request::builder().method(method).uri(uri).body(axum::body::Body::empty()).unwrap();
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(axum::body::Body::empty())
+                .unwrap();
             async move {
                 let r = app.oneshot(req).await.unwrap();
                 let status = r.status();
@@ -3035,69 +4059,136 @@ mod tests {
         let (status, body) = call("POST", "/api/backups".into()).await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let backup: crate::models::Backup = serde_json::from_slice(&body).unwrap();
-        assert!(backup.file_path.ends_with(".tar.gz.enc"), "{}", backup.file_path);
-        assert!(crate::backup_crypto::is_encrypted(std::path::Path::new(&backup.file_path)).unwrap());
+        assert!(
+            backup.file_path.ends_with(".tar.gz.enc"),
+            "{}",
+            backup.file_path
+        );
+        assert!(
+            crate::backup_crypto::is_encrypted(std::path::Path::new(&backup.file_path)).unwrap()
+        );
         let backup_dir = data_dir.join("backups");
-        let names: Vec<String> = std::fs::read_dir(&backup_dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().to_string()).collect();
-        assert!(names.iter().all(|n| n.ends_with(".enc")), "no plaintext archive is left: {names:?}");
+        let names: Vec<String> = std::fs::read_dir(&backup_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(
+            names
+                .iter()
+                .all(|n| n.ends_with(".enc") || n.ends_with(".enc.meta.json")),
+            "no plaintext archive is left: {names:?}"
+        );
 
         // Without the key the backup cannot be used.
-        unsafe { std::env::remove_var(crate::backup_crypto::KEY_FILE_ENV); }
+        unsafe {
+            std::env::remove_var(crate::backup_crypto::KEY_FILE_ENV);
+        }
         let (status, body) = call("PUT", format!("/api/backups/{}?dry_run=true", backup.id)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(String::from_utf8_lossy(&body).contains("encrypted"));
         // With a different key it is refused too.
         let other = parent.join("other.key");
         std::fs::write(&other, "22".repeat(32)).unwrap();
-        std::fs::set_permissions(&other, std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
-        unsafe { std::env::set_var(crate::backup_crypto::KEY_FILE_ENV, &other); }
+        std::fs::set_permissions(&other, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
+        unsafe {
+            std::env::set_var(crate::backup_crypto::KEY_FILE_ENV, &other);
+        }
         let (status, body) = call("PUT", format!("/api/backups/{}?dry_run=true", backup.id)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST);
         assert!(String::from_utf8_lossy(&body).contains("different key"));
 
         // With the key: dry run sees the payload, and a confirmed restore brings the data back.
-        unsafe { std::env::set_var(crate::backup_crypto::KEY_FILE_ENV, &key_file); }
+        unsafe {
+            std::env::set_var(crate::backup_crypto::KEY_FILE_ENV, &key_file);
+        }
         let (status, body) = call("PUT", format!("/api/backups/{}?dry_run=true", backup.id)).await;
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let dry: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(dry["report"]["contains_postgresql_dump"], serde_json::json!(true), "{dry}");
-        database.store.delete_addon_storage_namespace("example.weather").await.unwrap();
+        assert_eq!(
+            dry["report"]["contains_postgresql_dump"],
+            serde_json::json!(true),
+            "{dry}"
+        );
+        database
+            .store
+            .delete_addon_storage_namespace("example.weather")
+            .await
+            .unwrap();
         std::fs::remove_file(data_dir.join("esign/pdfs/sealed.pdf")).unwrap();
         let (status, body) = call("PUT", format!("/api/backups/{}?confirm=true", backup.id)).await;
 
         std::env::set_current_dir(old_cwd).unwrap();
         for (k, v) in saved {
             unsafe {
-                match v { Some(v) => std::env::set_var(k, v), None => std::env::remove_var(k) }
+                match v {
+                    Some(v) => std::env::set_var(k, v),
+                    None => std::env::remove_var(k),
+                }
             }
         }
         assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
         let restored_db = database.reopen().await;
-        assert_eq!(restored_db.get_addon_storage("example.weather", "settings").await.unwrap().as_deref(), Some("{\"units\":\"metric\"}"));
-        assert_eq!(std::fs::read(data_dir.join("esign/pdfs/sealed.pdf")).unwrap(), b"%PDF-1.7 sealed");
-        assert_eq!(std::fs::read(install_dir.join("sealed-link.pdf")).unwrap(), b"%PDF-1.7 sealed");
         assert_eq!(
-            std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(data_dir.join("esign/pdfs")).unwrap().permissions()) & 0o777,
+            restored_db
+                .get_addon_storage("example.weather", "settings")
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("{\"units\":\"metric\"}")
+        );
+        assert_eq!(
+            std::fs::read(data_dir.join("esign/pdfs/sealed.pdf")).unwrap(),
+            b"%PDF-1.7 sealed"
+        );
+        assert_eq!(
+            std::fs::read(install_dir.join("sealed-link.pdf")).unwrap(),
+            b"%PDF-1.7 sealed"
+        );
+        assert_eq!(
+            std::os::unix::fs::PermissionsExt::mode(
+                &std::fs::metadata(data_dir.join("esign/pdfs"))
+                    .unwrap()
+                    .permissions()
+            ) & 0o777,
             0o700,
             "private directories stay private after a restore"
         );
-        assert!(std::path::Path::new(&backup.file_path).is_file(), "local backups survive the restore");
+        assert!(
+            std::path::Path::new(&backup.file_path).is_file(),
+            "local backups survive the restore"
+        );
         let payload: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        let pre_restore_dir = payload["result"]["pre_restore_dir"].as_str().unwrap().to_string();
+        let pre_restore_dir = payload["result"]["pre_restore_dir"]
+            .as_str()
+            .unwrap()
+            .to_string();
         // No decrypted copy is left anywhere.
-        for dir in [data_dir.join("backups"), std::path::PathBuf::from(format!("{}/backups", data_dir.display()))] {
+        for dir in [
+            data_dir.join("backups"),
+            std::path::PathBuf::from(format!("{}/backups", data_dir.display())),
+        ] {
             if let Ok(entries) = std::fs::read_dir(&dir) {
                 for e in entries {
                     let n = e.unwrap().file_name().to_string_lossy().to_string();
-                    assert!(!n.starts_with(".decrypted-"), "{n} left in {}", dir.display());
+                    assert!(
+                        !n.starts_with(".decrypted-"),
+                        "{n} left in {}",
+                        dir.display()
+                    );
                 }
             }
         }
-        let pre_data = std::path::PathBuf::from(pre_restore_dir.replace("install.pre-restore", "data.pre-restore"));
+        let pre_data = std::path::PathBuf::from(
+            pre_restore_dir.replace("install.pre-restore", "data.pre-restore"),
+        );
         if let Ok(entries) = std::fs::read_dir(pre_data.join("backups")) {
             for e in entries {
                 let n = e.unwrap().file_name().to_string_lossy().to_string();
-                assert!(!n.starts_with(".decrypted-"), "{n} left in the pre-restore data");
+                assert!(
+                    !n.starts_with(".decrypted-"),
+                    "{n} left in the pre-restore data"
+                );
             }
         }
         let _ = std::fs::remove_dir_all(&pre_restore_dir);
@@ -3127,15 +4218,19 @@ mod tests {
         builder.into_inner().unwrap().finish().unwrap();
 
         let database = BackupDatabase::new().await;
-        database.store.insert_backup(&crate::models::Backup {
-            id: "dry-run".to_string(),
-            name: "Dry run".to_string(),
-            created_at: chrono::Utc::now().to_rfc3339(),
-            file_path: archive_path.to_string_lossy().to_string(),
-            size_bytes: std::fs::metadata(&archive_path).unwrap().len(),
-        })
-        .await
-        .unwrap();
+        database
+            .store
+            .insert_backup(&crate::models::Backup {
+                id: "dry-run".to_string(),
+                name: "Dry run".to_string(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                file_path: archive_path.to_string_lossy().to_string(),
+                size_bytes: std::fs::metadata(&archive_path).unwrap().len(),
+                consistency_mode: None,
+                consistent_read_only: None,
+            })
+            .await
+            .unwrap();
 
         let old_cwd = std::env::current_dir().unwrap();
         let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
@@ -3163,7 +4258,14 @@ mod tests {
         assert_eq!(payload["report"]["contains_core_database"], true);
         assert_eq!(payload["report"]["contains_postgresql_dump"], true);
         assert_eq!(payload["report"]["contains_trusted_service_staging"], true);
-        assert_eq!(payload["report"]["warnings"].as_array().unwrap().len(), 0);
+        assert_eq!(payload["report"]["contains_backup_manifest"], false);
+        let warnings = payload["report"]["warnings"].as_array().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|warning| warning.as_str().unwrap_or("").contains("legacy archive")),
+            "dry-run should note a missing manifest: {warnings:?}"
+        );
 
         std::env::set_current_dir(old_cwd).unwrap();
         if let Some(value) = old_data_dir {
@@ -3176,5 +4278,477 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    struct EnvRestore {
+        cwd: std::path::PathBuf,
+        data_dir: Option<std::ffi::OsString>,
+        listen: Option<std::ffi::OsString>,
+        service_name: Option<std::ffi::OsString>,
+        service_kind: Option<std::ffi::OsString>,
+    }
+
+    impl EnvRestore {
+        fn capture() -> Self {
+            Self {
+                cwd: std::env::current_dir().unwrap(),
+                data_dir: std::env::var_os("SIGNAGE_DATA_DIR"),
+                listen: std::env::var_os("SIGNAGE_LISTEN_ADDR"),
+                service_name: std::env::var_os("SIGNAGE_SERVICE_NAME"),
+                service_kind: std::env::var_os("SIGNAGE_SERVICE_KIND"),
+            }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.cwd);
+            match &self.data_dir {
+                Some(value) => unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value) },
+                None => unsafe { std::env::remove_var("SIGNAGE_DATA_DIR") },
+            }
+            match &self.listen {
+                Some(value) => unsafe { std::env::set_var("SIGNAGE_LISTEN_ADDR", value) },
+                None => unsafe { std::env::remove_var("SIGNAGE_LISTEN_ADDR") },
+            }
+            match &self.service_name {
+                Some(value) => unsafe { std::env::set_var("SIGNAGE_SERVICE_NAME", value) },
+                None => unsafe { std::env::remove_var("SIGNAGE_SERVICE_NAME") },
+            }
+            match &self.service_kind {
+                Some(value) => unsafe { std::env::set_var("SIGNAGE_SERVICE_KIND", value) },
+                None => unsafe { std::env::remove_var("SIGNAGE_SERVICE_KIND") },
+            }
+        }
+    }
+
+    fn isolate_backup_env(install_dir: &std::path::Path, data_dir: &std::path::Path) {
+        std::fs::create_dir_all(install_dir).unwrap();
+        std::fs::create_dir_all(data_dir.join("uploads")).unwrap();
+        std::fs::create_dir_all(data_dir.join("trash")).unwrap();
+        std::fs::create_dir_all(data_dir.join("backups")).unwrap();
+        std::env::set_current_dir(install_dir).unwrap();
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", data_dir);
+            std::env::set_var("SIGNAGE_LISTEN_ADDR", "127.0.0.1:1");
+            std::env::set_var(
+                "SIGNAGE_SERVICE_NAME",
+                "screentra-cast-test-no-such.service",
+            );
+            std::env::set_var("SIGNAGE_SERVICE_KIND", "user");
+        }
+    }
+
+    async fn post_create_backup(database: &BackupDatabase) -> (StatusCode, Vec<u8>) {
+        let app = Router::new()
+            .route("/api/backups", post(create_backup))
+            .with_state(database.repository());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backups")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (status, body.to_vec())
+    }
+
+    #[tokio::test]
+    async fn create_backup_enters_and_restores_read_only_when_previously_off() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+        let _restore = EnvRestore::capture();
+        let parent = test_root("ro-off");
+        let install_dir = parent.join("install");
+        let data_dir = parent.join("data");
+        isolate_backup_env(&install_dir, &data_dir);
+        std::fs::write(install_dir.join("server"), b"server").unwrap();
+        let database = BackupDatabase::new().await;
+        assert!(!crate::maintenance::maintenance_read_only());
+
+        let observer = tokio::spawn(async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while std::time::Instant::now() < deadline {
+                if crate::maintenance::backup_quiesce_active() {
+                    return true;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            false
+        });
+        let (status, body) = post_create_backup(&database).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "body={}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            observer.await.unwrap(),
+            "backup should enter read-only quiesce"
+        );
+        assert!(
+            !crate::maintenance::maintenance_read_only(),
+            "admin read-only must stay off after backup"
+        );
+        assert!(!crate::maintenance::backup_quiesce_active());
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[tokio::test]
+    async fn create_backup_preserves_read_only_when_previously_on() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let maint = crate::maintenance::TestGuard::activate();
+        maint.enable(Some("scheduled maintenance"));
+        let _restore = EnvRestore::capture();
+        let parent = test_root("ro-on");
+        let install_dir = parent.join("install");
+        let data_dir = parent.join("data");
+        isolate_backup_env(&install_dir, &data_dir);
+        std::fs::write(install_dir.join("server"), b"server").unwrap();
+        let database = BackupDatabase::new().await;
+        assert!(crate::maintenance::maintenance_read_only());
+
+        let (status, body) = post_create_backup(&database).await;
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "body={}",
+            String::from_utf8_lossy(&body)
+        );
+        assert!(
+            crate::maintenance::maintenance_read_only(),
+            "admin read-only must stay on after backup"
+        );
+        assert!(!crate::maintenance::backup_quiesce_active());
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_unknown_future_schema_migrations() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _restore = EnvRestore::capture();
+        let parent = test_root("future-schema");
+        let install_dir = parent.join("install");
+        let data_dir = parent.join("data");
+        isolate_backup_env(&install_dir, &data_dir);
+        std::fs::write(install_dir.join("old.txt"), b"old").unwrap();
+        let manifest = serde_json::json!({
+            "server_version": "9.9.9",
+            "schema_migrations": ["0001_initial", "9999_future_schema"],
+            "media_layout": "data_dir",
+            "hash_migration_state": {
+                "completed": false,
+                "object_count": 0,
+                "status": "pending"
+            },
+            "media_objects": [],
+            "consistency_mode": "consistent_read_only",
+            "consistent_read_only": true,
+            "created_at": "2026-12-26T00:00:00Z"
+        });
+        let archive_path = data_dir.join("backups/backup.tar.gz");
+        let archive_file = std::fs::File::create(&archive_path).unwrap();
+        let encoder = GzEncoder::new(archive_file, Compression::default());
+        let mut builder = Builder::new(encoder);
+        append_test_file(&mut builder, "app/server", b"server");
+        append_test_file(&mut builder, "data/postgresql.sql", TEST_DUMP);
+        append_test_file(
+            &mut builder,
+            "data/backup-manifest.json",
+            manifest.to_string().as_bytes(),
+        );
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let database = BackupDatabase::new().await;
+        database
+            .store
+            .insert_backup(&crate::models::Backup {
+                id: "future-schema".to_string(),
+                name: "Future".to_string(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                file_path: archive_path.to_string_lossy().to_string(),
+                size_bytes: std::fs::metadata(&archive_path).unwrap().len(),
+                consistency_mode: None,
+                consistent_read_only: None,
+            })
+            .await
+            .unwrap();
+        let app = Router::new()
+            .route("/api/backups/{id}", put(restore_backup))
+            .with_state(database.repository());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/backups/future-schema?confirm=true")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "body={}",
+            String::from_utf8_lossy(&body)
+        );
+        let message = String::from_utf8_lossy(&body);
+        assert!(message.contains("9999_future_schema"), "{message}");
+        assert!(message.contains("newer than this server"), "{message}");
+        assert_eq!(std::fs::read(install_dir.join("old.txt")).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[tokio::test]
+    async fn restore_rejects_media_sha256_mismatch() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _restore = EnvRestore::capture();
+        let parent = test_root("sha-mismatch");
+        let install_dir = parent.join("install");
+        let data_dir = parent.join("data");
+        isolate_backup_env(&install_dir, &data_dir);
+        std::fs::write(install_dir.join("old.txt"), b"old").unwrap();
+        let payload = b"original-bytes";
+        let digest = {
+            use sha2::{Digest, Sha256};
+            let mut hasher = Sha256::new();
+            hasher.update(payload);
+            hasher
+                .finalize()
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        };
+        let stored = format!("{digest}.png");
+        let manifest = serde_json::json!({
+            "server_version": crate::version::VERSION,
+            "schema_migrations": crate::postgres::known_schema_migration_ids(),
+            "media_layout": "data_dir",
+            "hash_migration_state": {
+                "completed": true,
+                "step": "hash-existing-media",
+                "completed_at": "2026-12-26T00:00:00Z",
+                "object_count": 1,
+                "status": "completed"
+            },
+            "media_objects": [{
+                "category": "images",
+                "stored_name": stored,
+                "sha256": digest,
+                "size_bytes": payload.len()
+            }],
+            "consistency_mode": "consistent_read_only",
+            "consistent_read_only": true,
+            "created_at": "2026-12-26T00:00:00Z"
+        });
+        let archive_path = data_dir.join("backups/backup.tar.gz");
+        let archive_file = std::fs::File::create(&archive_path).unwrap();
+        let encoder = GzEncoder::new(archive_file, Compression::default());
+        let mut builder = Builder::new(encoder);
+        append_test_file(&mut builder, "app/server", b"server");
+        append_test_file(&mut builder, "data/postgresql.sql", TEST_DUMP);
+        append_test_file(
+            &mut builder,
+            &format!("data/uploads/images/{stored}"),
+            b"tampered-bytes!",
+        );
+        append_test_file(
+            &mut builder,
+            "data/backup-manifest.json",
+            manifest.to_string().as_bytes(),
+        );
+        builder.into_inner().unwrap().finish().unwrap();
+
+        let database = BackupDatabase::new().await;
+        database
+            .store
+            .insert_backup(&crate::models::Backup {
+                id: "sha-mismatch".to_string(),
+                name: "SHA".to_string(),
+                created_at: chrono::Utc::now().to_rfc3339(),
+                file_path: archive_path.to_string_lossy().to_string(),
+                size_bytes: std::fs::metadata(&archive_path).unwrap().len(),
+                consistency_mode: None,
+                consistent_read_only: None,
+            })
+            .await
+            .unwrap();
+        let app = Router::new()
+            .route("/api/backups/{id}", put(restore_backup))
+            .with_state(database.repository());
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri("/api/backups/sha-mismatch?confirm=true")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "body={}",
+            String::from_utf8_lossy(&body)
+        );
+        let message = String::from_utf8_lossy(&body);
+        assert!(
+            message.contains("SHA-256 mismatch") || message.contains("size mismatch"),
+            "{message}"
+        );
+        assert_eq!(std::fs::read(install_dir.join("old.txt")).unwrap(), b"old");
+        let _ = std::fs::remove_dir_all(parent);
+    }
+
+    #[tokio::test]
+    async fn cli_backup_create_dry_run_and_restore_round_trip() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+        let _restore = EnvRestore::capture();
+        let parent = test_root("cli-round-trip");
+        let install_dir = parent.join("install");
+        let data_dir = parent.join("data");
+        let backup_dir = parent.join("cli-backups");
+        isolate_backup_env(&install_dir, &data_dir);
+        std::fs::write(install_dir.join("server"), b"live-server").unwrap();
+        std::fs::write(data_dir.join("notes.txt"), b"live-notes").unwrap();
+        let payload = b"cli-media";
+        std::fs::create_dir_all(data_dir.join("uploads/images")).unwrap();
+        std::fs::write(data_dir.join("uploads/images/cli.png"), payload).unwrap();
+        let digest =
+            crate::backup_manifest::sha256_file(&data_dir.join("uploads/images/cli.png")).unwrap();
+
+        let database = BackupDatabase::new().await;
+        database
+            .store
+            .upsert_media_object(&crate::media_catalog::MediaObject {
+                category: "images".to_string(),
+                stored_name: "cli.png".to_string(),
+                sha256: digest.clone(),
+                size_bytes: payload.len() as i64,
+                content_type: Some("image/png".to_string()),
+                created_at: "2026-12-26T00:00:00Z".to_string(),
+            })
+            .await
+            .unwrap();
+        database
+            .store
+            .set_addon_storage(
+                "example.weather",
+                "settings",
+                "{\"units\":\"metric\"}",
+                "2026-12-26T00:00:00Z",
+            )
+            .await
+            .unwrap();
+
+        let archive = run_cli_backup_create(&backup_dir)
+            .await
+            .expect("cli backup create");
+        let archive_path = std::path::PathBuf::from(&archive);
+        assert!(archive_path.is_file(), "{archive}");
+        assert!(safe_archive::archive_contains_path(
+            &archive_path,
+            std::path::Path::new("data/backup-manifest.json")
+        )
+        .unwrap());
+        let extracted = parent.join("extracted");
+        safe_archive::extract_tar_gz(&archive_path, &extracted, 0).unwrap();
+        let manifest: crate::backup_manifest::BackupManifest = serde_json::from_slice(
+            &std::fs::read(extracted.join("data/backup-manifest.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(manifest.media_objects.len(), 1);
+        assert_eq!(manifest.media_objects[0].sha256, digest);
+        assert_eq!(manifest.hash_migration_state.object_count, 1);
+
+        let dry = run_cli_backup_restore(&archive_path, true)
+            .await
+            .expect("cli dry-run");
+        assert!(dry.contains("dry-run"), "{dry}");
+        assert!(dry.contains("data/backup-manifest.json"), "{dry}");
+        assert!(
+            dry.contains("no files or database rows were changed"),
+            "{dry}"
+        );
+        assert_eq!(
+            std::fs::read(data_dir.join("notes.txt")).unwrap(),
+            b"live-notes"
+        );
+
+        std::fs::write(install_dir.join("server"), b"changed-server").unwrap();
+        std::fs::write(data_dir.join("notes.txt"), b"changed-notes").unwrap();
+        database
+            .store
+            .set_addon_storage(
+                "example.weather",
+                "settings",
+                "{\"units\":\"imperial\"}",
+                "2026-12-26T01:00:00Z",
+            )
+            .await
+            .unwrap();
+
+        let restored = run_cli_backup_restore(&archive_path, false)
+            .await
+            .expect("cli restore");
+        assert!(restored.contains("restore completed"), "{restored}");
+        assert_eq!(
+            std::fs::read(install_dir.join("server")).unwrap(),
+            b"live-server"
+        );
+        assert_eq!(
+            std::fs::read(data_dir.join("notes.txt")).unwrap(),
+            b"live-notes"
+        );
+        assert_eq!(
+            std::fs::read(data_dir.join("uploads/images/cli.png")).unwrap(),
+            payload
+        );
+        let reopened = database.reopen().await;
+        let stored = reopened
+            .get_addon_storage("example.weather", "settings")
+            .await
+            .unwrap();
+        assert_eq!(stored.as_deref(), Some("{\"units\":\"metric\"}"));
+
+        if let Ok(entries) = std::fs::read_dir(&parent) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().to_string();
+                if name.contains(".pre-restore-") {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(parent);
     }
 }
