@@ -47,12 +47,20 @@ pub struct InstalledFont {
     pub sha256: String,
 }
 
-fn font_file_sha256(path: &std::path::Path) -> String {
+fn font_file_sha256(filename: &str) -> String {
     use sha2::{Digest, Sha256};
-    match std::fs::read(path) {
-        Ok(bytes) if bytes.len() as u64 <= 16 * 1024 * 1024 => format!("{:x}", Sha256::digest(&bytes)),
+    match crate::storage::default_storage().read_bounded("fonts", filename, 16 * 1024 * 1024) {
+        Ok(bytes) => format!("{:x}", Sha256::digest(&bytes)),
         _ => String::new(),
     }
+}
+
+fn media() -> &'static crate::storage::LocalFsStorage {
+    crate::storage::default_storage()
+}
+
+fn cache_filename_from_path(path: &std::path::Path) -> Option<String> {
+    path.file_name().and_then(|name| name.to_str()).map(|name| name.to_string())
 }
 
 #[derive(Debug, Deserialize)]
@@ -228,21 +236,12 @@ pub fn fonts_dir() -> Result<std::path::PathBuf, String> {
     // We re-use the same allowlist convention; only "fonts" is valid
     // for this module.
     let _ = ALLOWED;
-    let root = std::env::current_dir()
-        .map_err(|e| format!("cwd failed: {e}"))?
-        .join("uploads");
-    let dir = root.join("fonts");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return Err(format!("create fonts dir failed: {e}"));
-    }
-    // Canonical containment check: the fonts dir must live under
-    // the uploads root so a symlink or weird cwd can't escape.
-    let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-    let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    if !canonical.starts_with(&canonical_root) {
-        return Err("fonts dir escaped uploads root".to_string());
-    }
-    Ok(dir)
+    media()
+        .ensure_category("fonts")
+        .map_err(|e| format!("create fonts dir failed: {e}"))?;
+    media()
+        .contained_category_dir("fonts")
+        .map_err(|_| "fonts dir escaped uploads root".to_string())
 }
 
 
@@ -374,7 +373,7 @@ pub async fn download_family(family_id: &str, weights: &[u32]) -> Result<Vec<Ins
         };
         let safe = safe_font_basename(family_id, weight);
         let filename = format!("{safe}.woff2");
-        let dest = dir.join(&filename);
+        let _ = dir;
         // Read entry bytes and write atomically (write-to-temp-then-rename)
         // so a half-written file is never visible to the static server.
         if entry.size() > MAX_WOFF2_ENTRY_BYTES as u64 {
@@ -391,10 +390,12 @@ pub async fn download_family(family_id: &str, weights: &[u32]) -> Result<Vec<Ins
             .checked_add(buf.len())
             .ok_or_else(|| "font zip extracted data size overflowed".to_string())?;
         validate_font_archive_limits(archive_entry_count, extracted_bytes)?;
-        let tmp = dir.join(format!("{filename}.tmp"));
-        std::fs::write(&tmp, &buf)
+        let tmp_name = format!("{filename}.tmp");
+        media()
+            .put("fonts", &tmp_name, &buf)
             .map_err(|e| format!("temp write failed: {e}"))?;
-        std::fs::rename(&tmp, &dest)
+        media()
+            .rename_within_category("fonts", &tmp_name, &filename)
             .map_err(|e| format!("rename to final failed: {e}"))?;
         installed.push(InstalledFont {
             family: derive_display_family(family_id),
@@ -439,9 +440,10 @@ fn derive_display_family(family_id: &str) -> String {
 /// produces multiple entries (the player only loads what's
 /// referenced; the editor dedupes by family in the UI).
 pub fn list_installed() -> Result<Vec<InstalledFont>, String> {
-    let dir = fonts_dir()?;
+    let _ = fonts_dir()?;
     let mut out = Vec::new();
-    let entries = std::fs::read_dir(&dir)
+    let entries = media()
+        .scan_category("fonts")
         .map_err(|e| format!("read fonts dir failed: {e}"))?;
     let mut scanned_entries = 0usize;
     for e in entries {
@@ -449,18 +451,10 @@ pub fn list_installed() -> Result<Vec<InstalledFont>, String> {
         if scanned_entries > MAX_INSTALLED_FONT_ENTRIES {
             return Err("too many installed font entries".to_string());
         }
-        let e = match e {
-            Ok(e) => e,
-            Err(_) => continue,
-        };
-        let path = e.path();
-        if !path.is_file() {
+        if !e.is_file {
             continue;
         }
-        let filename = match path.file_name().and_then(|n| n.to_str()) {
-            Some(n) => n.to_string(),
-            None => continue,
-        };
+        let filename = e.name;
         if !filename.ends_with(".woff2") {
             continue;
         }
@@ -475,15 +469,14 @@ pub fn list_installed() -> Result<Vec<InstalledFont>, String> {
             Ok(w) => w,
             Err(_) => continue,
         };
-        let metadata = std::fs::metadata(&path).ok();
-        let size = metadata.map(|m| m.len()).unwrap_or(0);
+        let size = e.size;
         out.push(InstalledFont {
             family: derive_display_family(family_id),
             weight,
             url: format!("/uploads/fonts/{filename}"),
-            filename,
+            filename: filename.clone(),
             size_bytes: size,
-            sha256: font_file_sha256(&path),
+            sha256: font_file_sha256(&filename),
         });
     }
     out.sort_by(|a, b| a.family.cmp(&b.family).then(a.weight.cmp(&b.weight)));
@@ -507,15 +500,12 @@ pub fn delete_font(filename: &str) -> Result<(), String> {
     if !filename.ends_with(".woff2") {
         return Err("only .woff2 files can be deleted via this endpoint".to_string());
     }
-    let dir = fonts_dir()?;
-    let target = dir.join(filename);
-    let canonical_target = std::fs::canonicalize(&target)
-        .map_err(|_| "font file not found".to_string())?;
-    let canonical_dir = std::fs::canonicalize(&dir).unwrap_or(dir);
-    if !canonical_target.starts_with(&canonical_dir) {
-        return Err("path traversal rejected".to_string());
+    let _ = fonts_dir()?;
+    if !media().exists("fonts", filename) {
+        return Err("font file not found".to_string());
     }
-    std::fs::remove_file(&canonical_target)
+    media()
+        .delete("fonts", filename)
         .map_err(|e| format!("delete failed: {e}"))?;
     Ok(())
 }
@@ -545,19 +535,12 @@ pub fn delete_font(filename: &str) -> Result<(), String> {
 /// creating it if it doesn't exist. Canonical containment check
 /// ensures the dir stays under ./uploads/ even if cwd is weird.
 pub fn preview_cache_dir() -> Result<std::path::PathBuf, String> {
-    let root = std::env::current_dir()
-        .map_err(|e| format!("cwd failed: {e}"))?
-        .join("uploads");
-    let dir = root.join("google-fonts-cache");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        return Err(format!("create preview cache dir failed: {e}"));
-    }
-    let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-    let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    if !canonical.starts_with(&canonical_root) {
-        return Err("preview cache dir escaped uploads root".to_string());
-    }
-    Ok(dir)
+    media()
+        .ensure_category("google-fonts-cache")
+        .map_err(|e| format!("create preview cache dir failed: {e}"))?;
+    media()
+        .contained_category_dir("google-fonts-cache")
+        .map_err(|_| "preview cache dir escaped uploads root".to_string())
 }
 
 /// Build the path to a single cached preview file. Uses the same
@@ -600,24 +583,25 @@ pub fn preview_cache_url(family_id: &str, weight: u32) -> String {
 pub fn preview_cached(family_id: &str, weight: u32) -> Option<std::path::PathBuf> {
     // Fast path: legacy latin file (most families have this).
     if let Ok(p) = preview_cache_path(family_id, weight) {
-        if p.exists() {
+        if cache_filename_from_path(&p)
+            .map(|name| media().exists("google-fonts-cache", &name))
+            .unwrap_or(false)
+        {
             return Some(p);
         }
     }
     // Fallback: any subset. Pick the first one we find
     // alphabetically -- stable, no need to sort.
-    if let Ok(dir) = preview_cache_dir() {
+    if preview_cache_dir().is_ok() {
         let prefix = format!("{}-{}", family_id, weight);
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for e in entries.flatten().take(MAX_PREVIEW_CACHE_ENTRIES) {
-                let name = match e.file_name().into_string() {
-                    Ok(s) => s,
-                    Err(_) => continue,
-                };
+        if let Ok(entries) = media().scan_category("google-fonts-cache") {
+            for e in entries.into_iter().take(MAX_PREVIEW_CACHE_ENTRIES) {
+                let name = e.name;
                 if name.starts_with(&prefix)
                     && name.ends_with(".woff2")
+                    && e.is_file
                 {
-                    return Some(e.path());
+                    return preview_cache_dir().ok().map(|dir| dir.join(name));
                 }
             }
         }
@@ -634,10 +618,13 @@ pub fn preview_cached(family_id: &str, weight: u32) -> Option<std::path::PathBuf
 ///
 /// Returns None if no cached file exists for the id.
 pub fn preview_cached_weight(family_id: &str) -> Option<u32> {
-    let dir = preview_cache_dir().ok()?;
-    let entries = std::fs::read_dir(&dir).ok()?;
-    for e in entries.flatten().take(MAX_PREVIEW_CACHE_ENTRIES) {
-        let p = e.path();
+    let _ = preview_cache_dir().ok()?;
+    let entries = media().scan_category("google-fonts-cache").ok()?;
+    for e in entries.into_iter().take(MAX_PREVIEW_CACHE_ENTRIES) {
+        if !e.is_file {
+            continue;
+        }
+        let p = std::path::Path::new(&e.name);
         if p.extension().and_then(|s| s.to_str()) != Some("woff2") {
             continue;
         }
@@ -718,16 +705,18 @@ pub fn list_cached_subsets(
     family_id: &str,
     weight: u32,
 ) -> Vec<String> {
-    let dir = match preview_cache_dir() {
-        Ok(d) => d,
-        Err(_) => return Vec::new(),
-    };
+    if preview_cache_dir().is_err() {
+        return Vec::new();
+    }
     let prefix = format!("{}-{}", family_id, weight);
     let _ = prefix; // prefix not used (we use rsplitn below)
     let mut out: Vec<String> = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for e in entries.flatten().take(MAX_PREVIEW_CACHE_ENTRIES) {
-            let p = e.path();
+    if let Ok(entries) = media().scan_category("google-fonts-cache") {
+        for e in entries.into_iter().take(MAX_PREVIEW_CACHE_ENTRIES) {
+            if !e.is_file {
+                continue;
+            }
+            let p = std::path::Path::new(&e.name);
             if p.extension().and_then(|s| s.to_str()) != Some("woff2") {
                 continue;
             }
@@ -765,7 +754,11 @@ pub fn preview_subset_cached(
 ) -> Option<std::path::PathBuf> {
     preview_subset_path(family_id, weight, subset)
         .ok()
-        .filter(|p| p.exists())
+        .filter(|p| {
+            cache_filename_from_path(p)
+                .map(|name| media().exists("google-fonts-cache", &name))
+                .unwrap_or(false)
+        })
 }
 
 /// Mark a family as "permanently failed" so the cache loop
@@ -773,17 +766,17 @@ pub fn preview_subset_cached(
 /// a tiny `.failed` marker file with a human-readable reason
 /// inside the preview cache directory.
 fn write_failure_marker(family_id: &str, reason: &str) {
-    if let Ok(dir) = preview_cache_dir() {
-        let p = dir.join(format!("{}.failed", family_id));
-        let _ = std::fs::write(&p, reason.as_bytes());
+    if preview_cache_dir().is_ok() {
+        let name = format!("{}.failed", family_id);
+        let _ = media().put("google-fonts-cache", &name, reason.as_bytes());
     }
 }
 
 /// Has this family been marked as permanently failed?
 pub fn preview_cache_failed(family_id: &str) -> bool {
-    if let Ok(dir) = preview_cache_dir() {
-        let p = dir.join(format!("{}.failed", family_id));
-        return p.exists();
+    if preview_cache_dir().is_ok() {
+        let name = format!("{}.failed", family_id);
+        return media().exists("google-fonts-cache", &name);
     }
     false
 }
@@ -865,7 +858,10 @@ pub async fn ensure_full_preview_cached(
     let mut downloaded = 0usize;
     for (subset, woff2_url) in &subsets {
         let path = preview_subset_path(family_id, weight, subset)?;
-        if path.exists() {
+        if cache_filename_from_path(&path)
+            .map(|name| media().exists("google-fonts-cache", &name))
+            .unwrap_or(false)
+        {
             downloaded += 1;
             continue;
         }
@@ -921,15 +917,18 @@ pub async fn ensure_full_preview_cached(
             continue;
         }
         // Write atomically: tmp then rename.
-        let tmp = path.with_extension("woff2.tmp");
-        if let Err(e) = std::fs::write(&tmp, &bytes) {
+        let Some(final_name) = cache_filename_from_path(&path) else {
+            continue;
+        };
+        let tmp_name = format!("{final_name}.tmp");
+        if let Err(e) = media().put("google-fonts-cache", &tmp_name, &bytes) {
             log::debug!(
                 "preview cache: {} {} write failed: {}",
                 family_id, subset, e
             );
             continue;
         }
-        if let Err(e) = std::fs::rename(&tmp, &path) {
+        if let Err(e) = media().rename_within_category("google-fonts-cache", &tmp_name, &final_name) {
             log::debug!(
                 "preview cache: {} {} rename failed: {}",
                 family_id, subset, e
@@ -942,15 +941,27 @@ pub async fn ensure_full_preview_cached(
     // name so the picker's existing preview_status path
     // (which looks for that filename) keeps working.
     if let Ok(latin_path) = preview_subset_path(family_id, weight, "latin") {
-        if latin_path.exists() {
+        let latin_name = cache_filename_from_path(&latin_path);
+        if latin_name
+            .as_deref()
+            .map(|name| media().exists("google-fonts-cache", name))
+            .unwrap_or(false)
+        {
             let legacy = match preview_cache_path(family_id, weight) {
                 Ok(p) => p,
                 Err(_) => return Ok(downloaded),
             };
-            if !legacy.exists() {
+            let legacy_name = cache_filename_from_path(&legacy);
+            if !legacy_name
+                .as_deref()
+                .map(|name| media().exists("google-fonts-cache", name))
+                .unwrap_or(false)
+            {
                 // Best effort -- the hardlink is an optimization
                 // for the picker, not a correctness requirement.
-                let _ = std::fs::hard_link(&latin_path, &legacy);
+                if let (Some(from), Some(to)) = (latin_name, legacy_name) {
+                    let _ = media().hard_link("google-fonts-cache", &from, &to);
+                }
             }
         }
     }
@@ -1434,17 +1445,20 @@ pub fn preview_status(families: &[String]) -> Vec<(String, String)> {
         .collect();
     // The disk filenames map: <id>-400.woff2. Build a map from
     // id (lowercased) -> is_cached.
-    let dir = match preview_cache_dir() {
-        Ok(d) => d,
-        Err(_) => return Vec::new(),
-    };
-    let cached_ids: std::collections::HashSet<String> = std::fs::read_dir(&dir)
+    if preview_cache_dir().is_err() {
+        return Vec::new();
+    }
+    let cached_ids: std::collections::HashSet<String> = media()
+        .scan_category("google-fonts-cache")
         .map(|entries| {
             entries
-                .flatten()
+                .into_iter()
                 .take(MAX_PREVIEW_CACHE_ENTRIES)
                 .filter_map(|e| {
-                    let p = e.path();
+                    if !e.is_file {
+                        return None;
+                    }
+                    let p = std::path::Path::new(&e.name);
                     if p.extension().and_then(|s| s.to_str()) != Some("woff2") {
                         return None;
                     }
@@ -1528,19 +1542,18 @@ pub fn preview_status(families: &[String]) -> Vec<(String, String)> {
 /// Count cached previews vs catalog size for the progress indicator.
 /// Returns (cached, on_disk_bytes).
 pub fn preview_cache_stats() -> (usize, u64) {
-    let dir = match preview_cache_dir() {
-        Ok(d) => d,
-        Err(_) => return (0, 0),
-    };
+    if preview_cache_dir().is_err() {
+        return (0, 0);
+    }
     let mut count = 0usize;
     let mut total_bytes = 0u64;
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten().take(MAX_PREVIEW_CACHE_ENTRIES) {
-            let path = entry.path();
+    if let Ok(entries) = media().scan_category("google-fonts-cache") {
+        for entry in entries.into_iter().take(MAX_PREVIEW_CACHE_ENTRIES) {
+            let path = std::path::Path::new(&entry.name);
             if path.extension().and_then(|s| s.to_str()) == Some("woff2") {
                 count += 1;
-                if let Ok(meta) = entry.metadata() {
-                    total_bytes += meta.len();
+                if entry.is_file {
+                    total_bytes += entry.size;
                 }
             }
         }
