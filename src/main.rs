@@ -41,6 +41,7 @@ mod storage;
 mod state_store;
 mod maintenance;
 mod checkin;
+mod heartbeat_buffer;
 mod response_cache;
 mod system;
 mod version;
@@ -775,6 +776,8 @@ async fn main() {
         runtime_state.postgres_store(),
     ))
     .await;
+    crate::heartbeat_buffer::init(runtime_state.postgres_store());
+    crate::heartbeat_buffer::spawn_flush_loop();
     crate::maintenance::spawn_backup_quiesce_poller();
     {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(14)).to_rfc3339();
@@ -847,6 +850,7 @@ async fn main() {
     });
 
     let state_for_3005 = runtime_state.clone();
+    let shutdown_store = runtime_state.postgres_store();
     let app_router = router(runtime_state);
     let addr_str = std::env::var("SIGNAGE_LISTEN_ADDR").unwrap_or_else(|_| "[::]:3000".to_string());
     let addr = parse_listen_addr(&addr_str).unwrap_or_else(|error| {
@@ -1040,6 +1044,9 @@ async fn main() {
         }
     }
     if shutdown::is_requested() {
+        if let Err(error) = crate::heartbeat_buffer::flush_all(&shutdown_store).await {
+            log::warn!("heartbeat flush during shutdown drain failed: {error}");
+        }
         let code = shutdown::exit_code_requested();
         log::info!("listeners drained; exiting with status {code}");
         std::process::exit(code);
