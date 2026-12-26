@@ -426,6 +426,9 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     if path == "/api/audit" {
         return "view_audit";
     }
+    if path == "/api/system/maintenance" || path == "/api/system/maintenance/read-only" {
+        return "server_admin";
+    }
     if path == "/api/version/update/apply"
         || path == "/api/version/update/rollback"
         || path == "/api/version/update/github/settings"
@@ -1008,6 +1011,8 @@ mod authorization_tests {
         assert_eq!(required_step_up_scope("/api/version/update/github/settings", "POST"), Some("server-update".to_string()));
         assert_eq!(required_capability("/api/version/update/apply", "POST"), "server_update");
         assert_eq!(required_capability("/api/version/update/github", "GET"), "server_admin");
+        assert_eq!(required_capability("/api/system/maintenance", "GET"), "server_admin");
+        assert_eq!(required_capability("/api/system/maintenance/read-only", "POST"), "server_admin");
         assert_eq!(required_step_up_scope("/api/clients/one/displays/0/layout", "POST"), None);
         assert_eq!(required_step_up_scope("/api/layouts/one/publish", "POST"), None);
         assert_eq!(required_step_up_scope("/api/addons/execution/approvals", "GET"), None);

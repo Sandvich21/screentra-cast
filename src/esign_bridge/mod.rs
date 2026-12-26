@@ -564,6 +564,7 @@ pub fn spawn_monitor(repo: ClientRepository) {
         let mut last_sync: Option<Instant> = None;
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
+            if crate::maintenance::writes_paused() { continue; }
             if !mode_active() || load_config(&repo).await.ok().flatten().is_none() { continue; }
             let peer = load_config(&repo).await.ok().flatten().map(|c| c.peer_id).unwrap_or_default();
             let was = health_of(&peer).reachable;

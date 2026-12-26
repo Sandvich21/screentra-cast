@@ -57,6 +57,8 @@ const PAGE_TEMPLATES_MIGRATION: &str = include_str!("../migrations/postgres/0028
 const MEDIA_OBJECTS_MIGRATION: &str = include_str!("../migrations/postgres/0029_media_objects.sql");
 const CLIENT_ADDON_STATUS_MIGRATION: &str =
     include_str!("../migrations/postgres/0030_client_addon_status.sql");
+const SERVER_RUNTIME_STATE_MIGRATION: &str =
+    include_str!("../migrations/postgres/0031_server_runtime_state.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -516,6 +518,77 @@ impl PostgresStore {
                     .collect()
             })
             .map_err(|error| format!("list client addon status: {error}"))
+    }
+
+    fn validate_server_runtime_state_row(
+        key: &str,
+        value_json: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        if key.is_empty()
+            || key.len() > 128
+            || key.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err("Invalid server runtime state key".to_string());
+        }
+        if value_json.is_empty()
+            || value_json.len() > 16 * 1024
+            || serde_json::from_str::<serde_json::Value>(value_json).is_err()
+        {
+            return Err("Invalid server runtime state payload".to_string());
+        }
+        if updated_at.is_empty()
+            || updated_at.len() > 80
+            || updated_at.chars().any(|ch| ch.is_control())
+        {
+            return Err("Invalid server runtime state timestamp".to_string());
+        }
+        Ok(())
+    }
+
+    pub async fn put_server_runtime_state(
+        &self,
+        key: &str,
+        value_json: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        Self::validate_server_runtime_state_row(key, value_json, updated_at)?;
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO server_runtime_state (key, value_json, updated_at)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (key) DO UPDATE SET
+                 value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at",
+                &[&key, &value_json, &updated_at],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("put server runtime state: {error}"))
+    }
+
+    pub async fn get_server_runtime_state(
+        &self,
+        key: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        if key.is_empty()
+            || key.len() > 128
+            || key.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err("Invalid server runtime state key".to_string());
+        }
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT value_json, updated_at FROM server_runtime_state WHERE key = $1",
+                &[&key],
+            )
+            .await
+            .and_then(|row| {
+                row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+                    .transpose()
+            })
+            .map_err(|error| format!("get server runtime state: {error}"))
     }
 
     pub async fn delete_client_addon_status(&self, client_id: &str) -> Result<bool, String> {
@@ -3517,6 +3590,7 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0028_page_templates", PAGE_TEMPLATES_MIGRATION),
         ("0029_media_objects", MEDIA_OBJECTS_MIGRATION),
         ("0030_client_addon_status", CLIENT_ADDON_STATUS_MIGRATION),
+        ("0031_server_runtime_state", SERVER_RUNTIME_STATE_MIGRATION),
     ] {
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])

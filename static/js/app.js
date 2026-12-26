@@ -181,6 +181,7 @@ async function waitForServerRestart(setStatus, opts = {}) {
                     return;
                 }
                 hideOverlay();
+                if (typeof App !== 'undefined' && App.refreshMaintenanceBanner) App.refreshMaintenanceBanner();
                 // Refresh only the page the user is currently viewing. Hidden
                 // pages load lazily when opened instead of competing with the
                 // initial dashboard render.
@@ -574,6 +575,8 @@ const App = {
         let _savedVars = null;
         try { _savedVars = JSON.parse(localStorage.getItem('signage.systemVars') || 'null'); } catch (e) {}
         this.applySystemVars(_savedVars);
+        this.refreshMaintenanceBanner();
+        setInterval(() => this.refreshMaintenanceBanner(), 10000);
         // Only the active page should start data loading. Hidden pages are
         // fetched when opened, so the dashboard can become interactive without
         // waiting on clients, displays, system status, or backups.
@@ -1023,6 +1026,77 @@ const App = {
             };
         });
     },
+    updateMaintenanceBanner(status) {
+        const banner = document.getElementById('maintenance-read-only-banner');
+        const text = document.getElementById('maintenance-read-only-banner-text');
+        if (!banner) return;
+        const on = !!(status && (status.read_only || status.enabled));
+        banner.hidden = !on;
+        if (text && on) {
+            const reason = status.reason ? ' Reason: ' + status.reason + '.' : '';
+            const since = status.since ? ' Since ' + status.since + '.' : '';
+            text.textContent = 'The server is in read-only maintenance. Displays keep playing; admin changes and kiosk submissions are paused.' + reason + since;
+        }
+    },
+    async refreshMaintenanceBanner() {
+        try {
+            const auth = await fetch('/api/auth/status');
+            if (!auth.ok) {
+                this.updateMaintenanceBanner({ read_only: false });
+                return;
+            }
+            const session = await readAppJsonBounded(auth, 64 * 1024);
+            if (!session || !session.authenticated) {
+                this.updateMaintenanceBanner({ read_only: false });
+                return;
+            }
+            const res = await fetch('/api/system/readiness');
+            if (!res.ok) return;
+            const body = await readAppJsonBounded(res, 64 * 1024);
+            this.updateMaintenanceBanner(body);
+        } catch (_) {
+            this.updateMaintenanceBanner({ read_only: false });
+        }
+    },
+    async loadMaintenanceControls() {
+        const toggle = document.getElementById('maintenance-read-only-toggle');
+        const reason = document.getElementById('maintenance-read-only-reason');
+        const save = document.getElementById('btn-maintenance-read-only-save');
+        const statusEl = document.getElementById('maintenance-read-only-status');
+        const card = document.getElementById('maintenance-read-only-card');
+        if (!toggle || !save || !statusEl) return;
+        try {
+            const status = await API.getMaintenanceStatus();
+            toggle.checked = !!status.enabled;
+            if (reason && status.reason && !reason.value) reason.value = status.reason;
+            const since = status.since ? ' since ' + status.since : '';
+            statusEl.textContent = status.enabled
+                ? 'Read-only maintenance is on' + since + '.'
+                : 'Read-only maintenance is off.';
+            this.updateMaintenanceBanner(status);
+            if (card) card.hidden = false;
+        } catch (e) {
+            if (card) card.hidden = true;
+            return;
+        }
+        if (save.dataset.wired === '1') return;
+        save.dataset.wired = '1';
+        save.onclick = async () => {
+            save.disabled = true;
+            try {
+                const status = await API.setMaintenanceReadOnly(toggle.checked, reason ? reason.value : '');
+                const since = status.since ? ' since ' + status.since : '';
+                statusEl.textContent = status.enabled
+                    ? 'Read-only maintenance is on' + since + '.'
+                    : 'Read-only maintenance is off.';
+                this.updateMaintenanceBanner(status);
+            } catch (e) {
+                statusEl.textContent = 'Could not update read-only maintenance: ' + e.message;
+            } finally {
+                save.disabled = false;
+            }
+        };
+    },
     async loadSystemPage() {
         try {
             const status = await API.getSystemStatus();
@@ -1046,6 +1120,7 @@ const App = {
         this.wireAddonManager();
         this.wireSystemTime();
         this.wireExternalMonitoring();
+        this.loadMaintenanceControls();
         // If an import completed just before the service restarted, verify the
         // newly serving process reports the signed build identity.
         this.verifyPendingUpdate();

@@ -320,6 +320,22 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async getMaintenanceStatus() {
+        const res = await fetch('/api/system/maintenance');
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch maintenance status');
+        return _readApiJsonBounded(res);
+    },
+
+    async setMaintenanceReadOnly(enabled, reason) {
+        const res = await fetch('/api/system/maintenance/read-only', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: !!enabled, reason: reason || undefined }),
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to update read-only maintenance');
+        return _readApiJsonBounded(res);
+    },
+
     async listAddons() {
         const res = await fetch('/api/addons');
         if (!res.ok) throw new Error('Failed to fetch addons');
