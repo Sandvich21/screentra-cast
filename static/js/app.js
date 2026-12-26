@@ -5872,9 +5872,28 @@ document.addEventListener('DOMContentLoaded', () => App.init());
 (function extendConnectedClientsPanel(){
   if (typeof App === 'undefined' || typeof API === 'undefined') return;
   API.getConnectedClients = async function(search=false) {
-    const res = await fetch(search ? '/api/clients/search' : '/api/clients');
+    const params = new URLSearchParams();
+    const filters = (typeof App !== 'undefined' && App._clientFilters) ? App._clientFilters : {};
+    const site = String(filters.site || '').trim();
+    const building = String(filters.building || '').trim();
+    if (site) params.set('site', site);
+    if (building) params.set('building', building);
+    const query = params.toString();
+    const path = search ? '/api/clients/search' : '/api/clients';
+    const res = await fetch(query ? `${path}?${query}` : path);
     if (!res.ok) throw new Error('Failed to fetch connected clients');
     return readAppJsonBounded(res);
+  };
+
+  API.setClientSiteTags = async function(clientId, site, building) {
+    const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/site-tags`, {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ site: site ?? '', building: building ?? '' }),
+    });
+    const body = await readAppJsonBounded(res).catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || body || `HTTP ${res.status}`);
+    return body;
   };
 
   App.loadConnectedClientsPage = async function(){
@@ -5888,6 +5907,110 @@ document.addEventListener('DOMContentLoaded', () => App.init());
       btn.dataset.wired = '1';
       btn.onclick = () => this.loadConnectedClients(true);
     }
+    this.wireClientSiteFilters();
+  };
+
+  App.clientSiteTagLabel = function(value){
+    const text = String(value ?? '').trim();
+    return text || 'Untagged';
+  };
+
+  App.clientSiteTagsHtml = function(client){
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const site = String(client && client.site || '').trim();
+    const building = String(client && client.building || '').trim();
+    return `<div class="client-site-tags">
+        <span class="client-site-tag${site ? '' : ' is-empty'}"><span>Site</span>${esc(site || 'Untagged')}</span>
+        <span class="client-site-tag${building ? '' : ' is-empty'}"><span>Building</span>${esc(building || 'Untagged')}</span>
+      </div>
+      <div class="client-site-edit">
+        <label>Site<input type="text" class="client-site-input" maxlength="64" value="${esc(site)}" placeholder="Site"></label>
+        <label>Building<input type="text" class="client-building-input" maxlength="64" value="${esc(building)}" placeholder="Building"></label>
+        <button type="button" class="btn btn-secondary btn-sm client-site-save">Save tags</button>
+      </div>`;
+  };
+
+  App.wireClientSiteTagEditors = function(clients){
+    const list = document.getElementById('connected-clients-list');
+    if (!list) return;
+    list.querySelectorAll('.client-card').forEach(card => {
+      const save = card.querySelector('.client-site-save');
+      if (!save || save.dataset.wired === '1') return;
+      save.dataset.wired = '1';
+      save.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        const clientId = card.dataset.clientId;
+        if (!clientId) return;
+        const site = card.querySelector('.client-site-input')?.value ?? '';
+        const building = card.querySelector('.client-building-input')?.value ?? '';
+        save.disabled = true;
+        try {
+          await API.setClientSiteTags(clientId, site, building);
+          await App.loadConnectedClients(false);
+        } catch (error) {
+          save.disabled = false;
+          if (typeof App.setStatus === 'function') App.setStatus('Saving site tags failed: ' + error.message, true);
+          else alert('Saving site tags failed: ' + error.message);
+        }
+      });
+    });
+    this.refreshClientSiteFilterOptions(clients);
+  };
+
+  App.refreshClientSiteFilterOptions = function(clients){
+    const sites = new Set();
+    const buildings = new Set();
+    (clients || []).forEach(client => {
+      const site = String(client.site || '').trim();
+      const building = String(client.building || '').trim();
+      if (site) sites.add(site);
+      if (building) buildings.add(building);
+    });
+    const fill = (id, values) => {
+      const list = document.getElementById(id);
+      if (!list) return;
+      list.innerHTML = Array.from(values).sort((a,b) => a.localeCompare(b)).map(value => `<option value="${String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}"></option>`).join('');
+    };
+    fill('client-site-options', sites);
+    fill('client-building-options', buildings);
+  };
+
+  App.wireClientSiteFilters = function(){
+    const site = document.getElementById('client-filter-site');
+    const building = document.getElementById('client-filter-building');
+    const clear = document.getElementById('btn-clear-site-filters');
+    if (!App._clientFilters) App._clientFilters = {};
+    if (site && !site.dataset.wired) {
+      site.dataset.wired = '1';
+      site.value = App._clientFilters.site || '';
+      const applySite = () => {
+        App._clientFilters.site = site.value.trim();
+        App.loadConnectedClients(false);
+      };
+      site.addEventListener('change', applySite);
+      site.addEventListener('keydown', (event) => { if (event.key === 'Enter') applySite(); });
+    }
+    if (building && !building.dataset.wired) {
+      building.dataset.wired = '1';
+      building.value = App._clientFilters.building || '';
+      const applyBuilding = () => {
+        App._clientFilters.building = building.value.trim();
+        App.loadConnectedClients(false);
+      };
+      building.addEventListener('change', applyBuilding);
+      building.addEventListener('keydown', (event) => { if (event.key === 'Enter') applyBuilding(); });
+    }
+    if (clear && !clear.dataset.wired) {
+      clear.dataset.wired = '1';
+      clear.onclick = () => {
+        App._clientFilters.site = '';
+        App._clientFilters.building = '';
+        if (site) site.value = '';
+        if (building) building.value = '';
+        App.loadConnectedClients(false);
+      };
+      clear.onmousedown = (event) => { event.preventDefault(); };
+    }
   };
 
   App.loadConnectedClients = async function(search){
@@ -5895,6 +6018,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
     const status = document.getElementById('client-search-status');
     const btn = document.getElementById('btn-client-search');
     if (!list) return;
+    const loadSeq = (App._clientsLoadSeq = (App._clientsLoadSeq || 0) + 1);
     const t0 = Date.now();
     if (search) {
       if (btn) { btn.disabled = true; btn.textContent = 'Searching…'; }
@@ -5906,6 +6030,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
         API.getConnectedClients(search),
         API.getVersion().catch(() => null),
       ]);
+      if (loadSeq !== App._clientsLoadSeq) return;
       this._serverVersion = serverVersion && typeof serverVersion.version === 'string'
         ? serverVersion
         : null;
@@ -5916,6 +6041,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
       App.clientDiagnostics.log(search ? 'clients:search:ok' : 'clients:list:ok', 'info',
         `${Array.isArray(clients) ? clients.length : 0} client(s)`, { durationMs: dur });
     } catch (e) {
+      if (loadSeq !== App._clientsLoadSeq) return;
       const dur = Date.now() - t0;
       list.innerHTML = `<div class="client-empty">Failed to load clients: ${esc(e.message)}</div>`;
       if (status) status.textContent = 'Client detection failed.';
@@ -6014,6 +6140,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
               <div class="client-sub">Virtual Client</div>
             </div></div>
           </div>
+          ${typeof App.clientSiteTagsHtml === 'function' ? App.clientSiteTagsHtml(c) : ''}
           <div class="virtual-client-card-content">
             <label>URL</label>
             <div class="virtual-client-url-row">
@@ -6032,6 +6159,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
             <div class="client-sub">${esc(c.address)} ${c.version ? '· v'+esc(c.version) : ''}</div>
           </div></div>
         </div>
+        ${typeof App.clientSiteTagsHtml === 'function' ? App.clientSiteTagsHtml(c) : ''}
         ${!enrolled ? `<div class="client-pairing-code"><span>PAIRING CODE</span><strong>${esc(c.pairing_code || '—')}</strong><small>Confirm this matches the code shown on the device.</small></div>` : ''}
         <div class="client-last-seen">Last seen: ${esc(c.last_seen)}</div>
         ${enrolled ? '<div class="client-card-footer"><span>DEVICE DETAILS</span><span>Click card to inspect displays and controls →</span></div>' : `<div class="client-action-row"><button type="button" class="btn btn-primary btn-sm client-adopt" data-client-id="${esc(c.id)}">Adopt Client</button><button type="button" class="btn btn-danger btn-sm client-reject" data-client-id="${esc(c.id)}">Reject</button></div><div class="client-action-hint">Confirm the pairing code on the device before adopting it.</div>`}
@@ -6101,6 +6229,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
         }
       });
     });
+    if (typeof App.wireClientSiteTagEditors === 'function') App.wireClientSiteTagEditors(clients);
   };
 })();
 
@@ -6516,6 +6645,14 @@ ${_cmds.oneLiner}`;
           <div class="client-detail-activity-card"><span>Activity</span><b>Uptime: ${esc(fmtUptime(c.uptime_seconds))}</b><b>Last seen: ${esc(c.last_seen||'-')}</b></div>
         </section>
         <section class="client-detail-section">
+          <h4>Site tags</h4>
+          <div class="client-detail-site-tags">
+            <label for="client-detail-site">Site<input id="client-detail-site" class="input" type="text" maxlength="64" value="${esc(c.site || '')}" placeholder="Site"></label>
+            <label for="client-detail-building">Building<input id="client-detail-building" class="input" type="text" maxlength="64" value="${esc(c.building || '')}" placeholder="Building"></label>
+            <button class="btn btn-primary btn-sm client-detail-save-site-tags" type="button">Save tags</button>
+          </div>
+        </section>
+        <section class="client-detail-section">
           <h4>Controls</h4>
           <div class="client-theme-control-row">
             <label for="client-detail-theme-select">Theme</label>
@@ -6642,6 +6779,24 @@ ${_cmds.oneLiner}`;
         try { const r = await API.nudgeClient(client.id); setStatus(`Nudged ${client.id} (assigned: ${r.layout_id || 'none'}).`); }
         catch(e){ setStatus('Nudge failed: '+e.message); }
       };
+      const saveSiteTags = modal.querySelector('.client-detail-save-site-tags');
+      if (saveSiteTags) {
+        saveSiteTags.onclick = async () => {
+          const status = modal.querySelector('.client-detail-status');
+          const site = document.getElementById('client-detail-site')?.value ?? '';
+          const building = document.getElementById('client-detail-building')?.value ?? '';
+          if (status) status.textContent = 'Saving tags...';
+          try {
+            const saved = await API.setClientSiteTags(client.id, site, building);
+            client.site = saved.site || null;
+            client.building = saved.building || null;
+            if (status) status.textContent = 'Site tags saved.';
+            if (typeof App.loadConnectedClients === 'function') await App.loadConnectedClients(false);
+          } catch (e) {
+            if (status) status.textContent = 'Save failed: ' + e.message;
+          }
+        };
+      }
       modal.querySelector('.client-detail-save-theme').onclick = async () => {
         const sel = document.getElementById('client-detail-theme-select');
         const themeVal = sel ? sel.value : (client.theme || 'default');
@@ -6968,6 +7123,8 @@ ${_cmds.oneLiner}`;
     role: 'all',
     enrollment: 'all',
     sort: 'last_seen',
+    site: '',
+    building: '',
   }, JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'));
   function saveFilters(){ localStorage.setItem(STORAGE_KEY, JSON.stringify(App._clientFilters)); }
 
@@ -6982,8 +7139,10 @@ ${_cmds.oneLiner}`;
     if (f.role !== 'all' && (client.role || '').toLowerCase() !== f.role) return false;
     if (f.enrollment === 'enrolled' && !client.enrolled) return false;
     if (f.enrollment === 'candidate' && client.enrolled) return false;
+    if (f.site && String(client.site || '').trim() !== String(f.site).trim()) return false;
+    if (f.building && String(client.building || '').trim() !== String(f.building).trim()) return false;
     if (f.text) {
-      const haystack = [client.name, client.hostname, client.id, client.address, client.role, client.status].join(' ').toLowerCase();
+      const haystack = [client.name, client.hostname, client.id, client.address, client.role, client.status, client.site, client.building].join(' ').toLowerCase();
       if (!haystack.includes(f.text.toLowerCase())) return false;
     }
     return true;
@@ -7052,8 +7211,14 @@ ${_cmds.oneLiner}`;
     bar.querySelector('#client-filter-enrollment').onchange = (e) => { App._clientFilters.enrollment = e.target.value; saveFilters(); rerender(); };
     bar.querySelector('#client-filter-sort').onchange = (e) => { App._clientFilters.sort = e.target.value; saveFilters(); rerender(); };
     bar.querySelector('.client-filter-clear').onclick = () => {
-      App._clientFilters = { text:'', status:'all', role:'all', enrollment:'all', sort:'last_seen' };
-      saveFilters(); rerender();
+      App._clientFilters = { text:'', status:'all', role:'all', enrollment:'all', sort:'last_seen', site:'', building:'' };
+      const sitePage = document.getElementById('client-filter-site');
+      const buildingPage = document.getElementById('client-filter-building');
+      if (sitePage) sitePage.value = '';
+      if (buildingPage) buildingPage.value = '';
+      saveFilters();
+      if (typeof App.loadConnectedClients === 'function') App.loadConnectedClients(false);
+      else rerender();
     };
     return bar;
   }
