@@ -500,6 +500,55 @@ def read_current_server(install_dir=None, fallback=None):
     return None
 
 
+UNADOPTED_WAIT_POLL_SECONDS = 1.0
+
+
+def configured_server_url(cli_server=None, install_dir=None):
+    """Return a usable server URL from CLI, files, or environment, else None."""
+    candidates = []
+    if isinstance(cli_server, str) and cli_server.strip():
+        candidates.append(cli_server.strip())
+    shared = read_current_server(install_dir=install_dir, fallback=None)
+    if shared:
+        candidates.append(shared)
+    for env_name in ('RIPLEY_SERVER_URL', 'SCREENTRA_SERVER_URL'):
+        value = (os.environ.get(env_name) or '').strip()
+        if value:
+            candidates.append(value)
+    candidates.extend(read_servers_list(install_dir))
+    seen = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            return normalize_server_origin(candidate)
+        except Exception:
+            continue
+    return None
+
+
+def wait_for_configured_server(cli_server=None, install_dir=None, poll_seconds=None, sleeper=None):
+    """Block until a server URL appears, then return it.
+
+    Unadopted clients start with no server file. Adoption (or a later manual
+    write) creates the file; this loop notices it without a service restart.
+    """
+    poll = UNADOPTED_WAIT_POLL_SECONDS if poll_seconds is None else max(0.05, float(poll_seconds))
+    sleep = time.sleep if sleeper is None else sleeper
+    announced = False
+    while True:
+        server = configured_server_url(cli_server=cli_server, install_dir=install_dir)
+        if server:
+            if announced:
+                print(f'server URL is now configured: {server}', flush=True)
+            return server
+        if not announced:
+            print('waiting for adoption: no server URL configured yet', flush=True)
+            announced = True
+        sleep(poll)
+
+
 def write_current_server(server, install_dir=None):
     origin = normalize_server_origin(server)
     path = current_server_path(install_dir)
@@ -1835,6 +1884,15 @@ def main():
     ap.add_argument('--display-config-pattern', default=os.environ.get('RIPLEY_DISPLAY_CONFIG_PATTERN', 'assigned-layout-display-{index}.json'))
 
     args = ap.parse_args()
+    cli_server = (args.server or '').strip() or None
+    if cli_server:
+        try:
+            validate_server_url(cli_server)
+        except Exception as error:
+            ap.error(str(error))
+    args.server = configured_server_url(cli_server=cli_server)
+    if not args.server:
+        args.server = wait_for_configured_server(cli_server=cli_server)
     try:
         parsed_server = validate_server_url(args.server)
         if parsed_server.scheme == 'https':

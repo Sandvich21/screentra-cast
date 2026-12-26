@@ -2,8 +2,20 @@
 set -euo pipefail
 
 SERVER_URL="${SCREENTRA_SERVER_URL:-${RIPLEY_SERVER_URL:-}}"
+UNADOPTED_INSTALL=0
 DISCOVERED_CA_B64=""
 DISCOVERED_SERVER_NAME=""
+for installer_arg in "$@"; do
+    case "$installer_arg" in
+        --unadopted) UNADOPTED_INSTALL=1 ;;
+    esac
+done
+if [ "${SCREENTRA_UNADOPTED:-}" = "1" ]; then
+    UNADOPTED_INSTALL=1
+fi
+if [ "$UNADOPTED_INSTALL" = "1" ]; then
+    SERVER_URL=""
+fi
 # online (default): a normal install on a running system. offline: the ISO installs into a chroot, so the installer
 # never talks to a service manager bus, never starts services and skips the first server check-in.
 SCREENTRA_INSTALL_MODE="${SCREENTRA_INSTALL_MODE:-online}"
@@ -109,6 +121,7 @@ validate_runtime_directory "$BIN_DIR"
 validate_runtime_directory "$SYSTEMD_USER_DIR"
 CLIENT_ID_FILE="$INSTALL_DIR/client-id"
 HEARTBEAT="$INSTALL_DIR/screentra-client-heartbeat.py"
+ADOPTION="$INSTALL_DIR/screentra-client-adoption.py"
 RENDERER="$INSTALL_DIR/screentra-client-renderer.py"
 GPU_HEALTH="$INSTALL_DIR/screentra-gpu-health.py"
 KIOSK_LAUNCHER="$INSTALL_DIR/screentra-kiosk.sh"
@@ -125,6 +138,7 @@ STATUS_REPORT_ADMISSION="$INSTALL_DIR/screentra-client-status-report-admission.p
 ACTOR_SERVICE_FILE="$SYSTEMD_USER_DIR/screentra-client-actor.service"
 ACTOR_SERVICE_NAME="screentra-client-actor.service"
 SERVICE="$SYSTEMD_USER_DIR/screentra-client-heartbeat.service"
+ADOPTION_SERVICE="$SYSTEMD_USER_DIR/screentra-client-adoption.service"
 RENDER_SERVICE="$SYSTEMD_USER_DIR/screentra-client-renderer@.service"
 KIOSK_SERVICE="$SYSTEMD_USER_DIR/screentra-kiosk-browser@.service"
 SYSTEMD_KIOSK_UNIT="/etc/systemd/system/screentra-cast-kiosk@.service"
@@ -199,73 +213,45 @@ if printf '%s' "$VERSION" | grep -qE '[^A-Za-z0-9._-]'; then
     VERSION="__SCREENTRA_RELEASE_VERSION__"
 fi
 printf "%s\n" "$VERSION" > "$INSTALL_DIR/VERSION"
-if [ -z "$SERVER_URL" ] && [ -f "$INSTALL_DIR/server" ]; then
+if [ "$UNADOPTED_INSTALL" != "1" ] && [ -z "$SERVER_URL" ] && [ -f "$INSTALL_DIR/server" ]; then
     SERVER_URL="$(read_saved_server_url "$INSTALL_DIR/server" 2>/dev/null || true)"
 fi
-if [ -z "$SERVER_URL" ]; then
+if [ "$UNADOPTED_INSTALL" != "1" ] && [ -z "$SERVER_URL" ]; then
     if discover_server; then
         echo "Using discovered Screentra Cast server: $DISCOVERED_SERVER_NAME ($SERVER_URL)"
     fi
 fi
-if [ -z "$SERVER_URL" ]; then
+if [ "$UNADOPTED_INSTALL" != "1" ] && [ -z "$SERVER_URL" ]; then
     if [ -t 0 ] && [ -t 1 ]; then
         # Interactive terminal (real TTY or 'ssh -t'): prompt the user.
-        echo "Screentra player installer — server URL required."
+        echo "Screentra player installer — server URL optional."
         echo
-        echo "Enter the Screentra Cast server URL (e.g. https://server.example:3000):"
+        echo "Enter the Screentra Cast server URL (e.g. https://server.example:3000),"
+        echo "or leave blank to install unadopted and wait for server adoption:"
         read -r SERVER_URL < /dev/tty || SERVER_URL=""
-        while [ -z "$SERVER_URL" ]; do
-            echo "Server URL cannot be empty. Enter the Screentra Cast server URL:"
-            read -r SERVER_URL < /dev/tty || SERVER_URL=""
-        done
-        # Trim trailing slash, normalize scheme.
-        SERVER_URL="${SERVER_URL%/}"
-        case "$SERVER_URL" in
-            http://*|https://*) ;;
-            *) SERVER_URL="https://$SERVER_URL" ;;
-        esac
-        echo "Using server: $SERVER_URL"
-    elif is_ssh_session; then
-        # Non-interactive SSH session: explain how to pass the URL and how to
-        # bootstrap the seat service so the kiosk can take over the display
-        # once the user is at a real TTY (or after they start the seat service
-        # from this SSH session).
-        cat <<SSH_HINT >&2
-ERROR: SCREENTRA_SERVER_URL is required for player install.
-
-You are running this over SSH, so the installer cannot prompt for the URL.
-Re-run with the URL set, for example:
-
-  SCREENTRA_SERVER_URL=https://<server-host-or-ip>:3000 $0
-
-Or pipe it through ssh:
-
-  ssh user@host "SCREENTRA_SERVER_URL=https://<server-host-or-ip>:3000 $0"
-
-Or use 'ssh -t' to allocate a TTY and let the installer prompt:
-
-  ssh -t user@host $0
-
-After install completes, start the system-level seat service so the kiosk
-takes over a real TTY (you can do this from the same SSH session):
-
-  sudo systemctl enable --now screentra-cast-kiosk@0.service
-
-This will spawn  on the next free TTY and run the kiosk browser.
-SSH_HINT
-        exit 1
-    else
-        echo "ERROR: SCREENTRA_SERVER_URL is required for player install." >&2
-        echo "Example: SCREENTRA_SERVER_URL=https://<server-host-or-ip>:3000 $0" >&2
-        echo "Or run interactively from a terminal so the installer can prompt." >&2
-        exit 1
+        if [ -n "$SERVER_URL" ]; then
+            # Trim trailing slash, normalize scheme.
+            SERVER_URL="${SERVER_URL%/}"
+            case "$SERVER_URL" in
+                http://*|https://*) ;;
+                *) SERVER_URL="https://$SERVER_URL" ;;
+            esac
+            echo "Using server: $SERVER_URL"
+        fi
     fi
 fi
+if [ -z "$SERVER_URL" ]; then
+    UNADOPTED_INSTALL=1
+    echo "No server URL given, discovered, or entered; installing in unadopted mode."
+    echo "The display will show a rotating adoption code until a server adopts this client."
+fi
 
-SERVER_URL="${SERVER_URL%/}"
-if [[ "$SERVER_URL" != https://* && ! "$SERVER_URL" =~ ^http://(127\.0\.0\.1|localhost|::1)(:[0-9]+)?(/.*)?$ ]]; then
-    echo "ERROR: remote player installs require an https:// server URL." >&2
-    exit 1
+if [ "$UNADOPTED_INSTALL" != "1" ]; then
+    SERVER_URL="${SERVER_URL%/}"
+    if [[ "$SERVER_URL" != https://* && ! "$SERVER_URL" =~ ^http://(127\.0\.0\.1|localhost|::1)(:[0-9]+)?(/.*)?$ ]]; then
+        echo "ERROR: remote player installs require an https:// server URL." >&2
+        exit 1
+    fi
 fi
 
 run_privileged() {
@@ -1535,7 +1521,11 @@ chmod +x "$PREFLIGHT"
 ln -sf "$PREFLIGHT" "$BIN_DIR/screentra-client-preflight"
 
 mkdir -p "$INSTALL_DIR"
-echo "$SERVER_URL" > "$INSTALL_DIR/server"
+if [ "$UNADOPTED_INSTALL" = "1" ]; then
+    rm -f "$INSTALL_DIR/server" "$INSTALL_DIR/servers.json"
+else
+    echo "$SERVER_URL" > "$INSTALL_DIR/server"
+fi
 
 if [ ! -f "$CLIENT_ID_FILE" ]; then
   if [ -r /etc/machine-id ]; then
@@ -2199,6 +2189,11 @@ if __name__ == '__main__':
 PY
 chmod +x "$HEARTBEAT"
 ln -sf "$HEARTBEAT" "$BIN_DIR/screentra-client-heartbeat"
+
+cat > "$ADOPTION" <<'PY_ADOPTION'
+PY_ADOPTION
+chmod +x "$ADOPTION"
+ln -sf "$ADOPTION" "$BIN_DIR/screentra-client-adoption"
 
 cat > "$INSTALL_DIR/no-layout.html" <<'PY_NOLAYOUT'
 <!doctype html>
@@ -7394,6 +7389,23 @@ Environment=PYTHONUNBUFFERED=1
 WantedBy=default.target
 EOF
 
+cat > "$ADOPTION_SERVICE" <<EOF
+[Unit]
+Description=Screentra Cast Client Adoption Code Manager
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart="$ADOPTION"
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=RIPLEY_CLIENT_DIR=$INSTALL_DIR
+
+[Install]
+WantedBy=default.target
+EOF
+
 cat > "$RENDER_SERVICE" <<EOF
 [Unit]
 Description=Screentra Cast Cached Player Renderer (display %i)
@@ -7535,6 +7547,42 @@ player_systemctl daemon-reload
 player_systemctl enable screentra-client-heartbeat.service
 player_systemctl restart screentra-client-heartbeat.service
 
+SYSTEM_ADOPTION_UNIT="/etc/systemd/system/screentra-client-adoption.service"
+run_privileged tee "$SYSTEM_ADOPTION_UNIT" >/dev/null <<EOF_SYSTEM_ADOPTION
+[Unit]
+Description=Screentra Cast Client Adoption Code Manager
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$BOARD_USER
+Group=$BOARD_USER
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX
+WorkingDirectory=$INSTALL_DIR
+Environment=HOME=$BOARD_HOME
+Environment=RIPLEY_CLIENT_DIR=$INSTALL_DIR
+Environment=PYTHONUNBUFFERED=1
+ExecStart=$ADOPTION
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF_SYSTEM_ADOPTION
+player_systemctl daemon-reload
+player_systemctl enable screentra-client-adoption.service
+player_systemctl restart screentra-client-adoption.service
+
 SYSTEM_ACTOR_UNIT="/etc/systemd/system/screentra-client-actor.service"
 run_privileged tee "$SYSTEM_ACTOR_UNIT" >/dev/null <<EOF_SYSTEM_ACTOR
 [Unit]
@@ -7673,6 +7721,8 @@ if command -v systemctl >/dev/null 2>&1; then
 
   systemctl --user daemon-reload || true
   systemctl --user enable screentra-client-heartbeat.service || true
+  systemctl --user enable screentra-client-adoption.service || true
+  systemctl --user restart screentra-client-adoption.service || true
   systemctl --user enable screentra-client-actor.service || true
   # Start renderer/browser services for the governed active count. The
   # display-governance config defaults to the detected enabled connectors, but
@@ -7721,20 +7771,31 @@ fi
 run_privileged chown -R "${SCREENTRA_BOARD_USER:-board}:${SCREENTRA_BOARD_USER:-board}" "$INSTALL_DIR"
 
 if [ "$SCREENTRA_INSTALL_MODE" = offline ]; then
-    echo "Offline install: skipping the first check-in; the heartbeat service registers with $SERVER_URL on first boot."
+    if [ "$UNADOPTED_INSTALL" = "1" ]; then
+        echo "Offline unadopted install: skipping the first check-in; the heartbeat waits for a server URL on first boot."
+    else
+        echo "Offline install: skipping the first check-in; the heartbeat service registers with $SERVER_URL on first boot."
+    fi
+elif [ "$UNADOPTED_INSTALL" = "1" ]; then
+    echo "Unadopted install: skipping the first check-in until a server adopts this client."
+    python3 "$ADOPTION" --once --install-dir "$INSTALL_DIR" || true
 else
     "$HEARTBEAT" --once --server "$SERVER_URL" --client-id "$CLIENT_ID" --name "$CLIENT_NAME" --role "$ROLE" --version "$VERSION"
 fi
 
 echo "Screentra player client installed."
-echo "Server: $SERVER_URL"
+if [ "$UNADOPTED_INSTALL" = "1" ]; then
+    echo "Server: waiting for adoption"
+else
+    echo "Server: $SERVER_URL"
+fi
 echo "Client ID: $CLIENT_ID"
 echo "Service: screentra-client-heartbeat.service"
 
 echo "Renderer: http://127.0.0.1:3900/"
 echo "Kiosk browser service: screentra-kiosk-browser@0.service"
 echo "Preferred display service: screentra-cast-kiosk@.service"
-echo "Helpers: screentra-client-preflight, screentra-client-status, screentra-client-heartbeat, screentra-client-renderer, screentra-client-actor, screentra-kiosk-launcher"
+echo "Helpers: screentra-client-preflight, screentra-client-status, screentra-client-heartbeat, screentra-client-adoption, screentra-client-renderer, screentra-client-actor, screentra-kiosk-launcher"
 
 # ----------------------------------------------------------------------
 # Final verification: run a small probe script that confirms the
