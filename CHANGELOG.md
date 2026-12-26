@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Read-only maintenance mode.** Admins can put the server in read-only maintenance (`GET /api/system/maintenance`, `POST /api/system/maintenance/read-only`). The desired state is stored in `server_runtime_state` (migration `0031_server_runtime_state`) and restored on restart. While it is on, displays keep playing: `GET`/`HEAD`/`OPTIONS`, player check-in POSTs, and auth login/logout stay available. Admin writes and kiosk submissions (`POST /api/data/submit`, `POST /api/interactive/submit`, `POST /api/data/display/player/update`) return `503` with `Retry-After: 30` and `{"error":"maintenance_read_only","maintenance":true,"read_only":true}`. Background writers pause until the mode is turned off. `GET /api/system/readiness` includes `"read_only"` and still returns `200`. The dashboard shows a banner and a System-page toggle.
+
 ### Changed
 
 - **Media storage abstraction.** Uploads, trash, fonts, the Google Fonts preview cache, and print-job rasters now go through a `MediaStorage` interface with a local filesystem backend. Paths, filenames, HTTP routes, and security checks are unchanged; later releases can move the media root or add other backends without rewriting handlers.

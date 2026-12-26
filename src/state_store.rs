@@ -10,7 +10,8 @@
 //! Covered by `pg_dump` (and therefore by the existing full backup):
 //! - core layout, client, schedule, session, and add-on tables
 //! - `addon_storage`
-//! - `client_addon_status` (this change)
+//! - `client_addon_status`
+//! - `server_runtime_state` (read-only maintenance and later host flags)
 //!
 //! Kept on disk by design and covered by the existing full backup archive
 //! (`pg_dump` plus the install dir plus the data dir). These are **not** moved
@@ -28,8 +29,9 @@
 //! heartbeat. Add-on gateway caches, the channel bus, and similar TTL caches
 //! likewise refill from live traffic.
 //!
-//! Future host-wide runtime flags (for example read-only maintenance) belong in
-//! Postgres through this API, not in new files on disk.
+//! Host-wide runtime flags, including read-only maintenance, live in
+//! `server_runtime_state` (migration `0031_server_runtime_state`) and are
+//! reached through this API rather than files on disk.
 
 use crate::addons::{
     parse_legacy_client_status_file, validate_addon_storage_key, validate_addon_storage_namespace,
@@ -135,6 +137,23 @@ impl StateStore {
 
     pub async fn delete_client_addon_status(&self, client_id: &str) -> Result<bool, String> {
         self.db.delete_client_addon_status(client_id).await
+    }
+
+    /// Host-wide key/value write (`server_runtime_state`).
+    pub async fn put_runtime_state(
+        &self,
+        key: &str,
+        value_json: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        self.db
+            .put_server_runtime_state(key, value_json, updated_at)
+            .await
+    }
+
+    /// Host-wide key/value read (`server_runtime_state`).
+    pub async fn get_runtime_state(&self, key: &str) -> Result<Option<(String, String)>, String> {
+        self.db.get_server_runtime_state(key).await
     }
 
     /// Import leftover `addon-client-status/*.json` files into Postgres.

@@ -297,6 +297,9 @@ pub async fn run_repository_scheduler(repository: crate::api::ClientRepository) 
     let mut interval = tokio::time::interval(std::time::Duration::from_secs(30));
     loop {
         interval.tick().await;
+        if crate::maintenance::writes_paused() {
+            continue;
+        }
         if let Err(e) = apply_repository_schedules_at(
             &repository,
             Local::now(),

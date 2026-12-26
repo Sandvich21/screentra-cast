@@ -12,10 +12,14 @@ Covered by `pg_dump`:
   the schema)
 - `addon_storage` (namespaced add-on key/value documents)
 - `client_addon_status` (latest add-on status report per client)
+- `server_runtime_state` (host-wide flags, including read-only maintenance)
 
 `src/state_store.rs` is the shared API for this key/value and document state.
 New features should use it instead of writing JSON files under the data
 directory.
+
+Read-only maintenance (`enabled`, `reason`, `since`, `updated_by`) is stored
+under the `read_only_maintenance` key and reloaded at startup.
 
 On first start after this change, leftover
 `$SIGNAGE_DATA_DIR/addon-client-status/*.json` files (and a legacy

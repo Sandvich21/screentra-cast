@@ -449,6 +449,9 @@ pub fn spawn(repo: ClientRepository) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
+            if crate::maintenance::writes_paused() {
+                continue;
+            }
             match maybe_sync(&repo).await {
                 Ok(Some(n)) => log::info!("google directory sync: {n} people"),
                 Ok(None) => {}

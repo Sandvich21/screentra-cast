@@ -1577,6 +1577,9 @@ pub async fn run_preview_cache_loop() {
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         interval.tick().await;
+        if crate::maintenance::writes_paused() {
+            continue;
+        }
         // Fetch the catalog. Cached internally for 24h so this is
         // a single map lookup after the first call.
         let catalog = match get_cached_catalog().await {

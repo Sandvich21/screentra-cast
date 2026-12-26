@@ -582,6 +582,9 @@ pub fn spawn_worker(repo: ClientRepository) {
         let mut errors = 0u32;
         loop {
             tokio::time::sleep(Duration::from_secs(worker_delay_secs(errors))).await;
+            if crate::maintenance::writes_paused() {
+                continue;
+            }
             match try_run_due(&repo, 25).await {
                 Ok(_) => errors = 0,
                 Err(error) => {

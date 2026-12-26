@@ -1791,6 +1791,26 @@ html[data-theme="classic"] {
 
 
 
+.maintenance-read-only-banner {
+  padding: .7rem 1rem;
+  margin: 0 0 .85rem 0;
+  border-radius: 8px;
+  border: 1px solid rgba(251, 191, 36, .45);
+  background: rgba(245, 158, 11, .14);
+  color: #fde68a;
+  font-size: .88rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: .35rem .75rem;
+  align-items: baseline;
+}
+.maintenance-read-only-banner[hidden] {
+  display: none;
+}
+.maintenance-read-only-banner strong {
+  color: #fbbf24;
+}
+
 .version-update-failure-banner {
   padding: .8rem 1rem;
   margin-bottom: .75rem;

@@ -68,6 +68,9 @@ impl Runtime {
             loop {
                 tokio::time::sleep(super::scheduler::TICK).await;
                 let Some(rt) = weak.upgrade() else { return };
+                if crate::maintenance::writes_paused() {
+                    continue;
+                }
                 if rt.killed() {
                     rt.stop_all().await;
                     continue;

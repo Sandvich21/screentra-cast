@@ -1641,6 +1641,11 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/api/system/health", get(get_system_health))
         .route("/api/system/liveness", get(get_system_liveness))
         .route("/api/system/readiness", get(get_system_readiness))
+        .route("/api/system/maintenance", get(get_maintenance_status))
+        .route(
+            "/api/system/maintenance/read-only",
+            post(set_maintenance_read_only).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/metrics", get(get_metrics))
         .route("/api/schedule-runs", get(list_schedule_runs))
         // User manager (admin-only handlers; still covered by global auth middleware)
@@ -1747,6 +1752,9 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             auth.clone(),
             crate::middleware::require_auth,
         ))
+        .layer(axum::middleware::from_fn(
+            crate::maintenance::maintenance_guard,
+        ))
         .layer(axum::Extension(auth.clone()))
         // Live player boot: GET is the static page; POST carries the player capability in the form body so it
         // never appears in the page URL (see player_boot.rs).  Open like the static page.
@@ -1764,6 +1772,10 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             get(crate::addon_runtime::http::asset_handler),
         )
         .fallback_service(static_files_service())
+        // Cover the open player boot, upload, and static routes that are registered after require_auth.
+        .layer(axum::middleware::from_fn(
+            crate::maintenance::maintenance_guard,
+        ))
         .layer(axum::middleware::from_fn(crate::api::csp_layer))
         .layer(axum::middleware::from_fn_with_state(
             metrics,
@@ -6155,6 +6167,67 @@ async fn purge_sessions(
     Ok(AxumJson(serde_json::json!({"deleted": rows})))
 }
 
+#[derive(Debug, Deserialize)]
+struct MaintenanceReadOnlyRequest {
+    enabled: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// GET /api/system/maintenance
+async fn get_maintenance_status() -> AxumJson<crate::maintenance::MaintenanceStatus> {
+    AxumJson(crate::maintenance::status())
+}
+
+/// POST /api/system/maintenance/read-only
+async fn set_maintenance_read_only(
+    State(state): State<RuntimeState>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
+    Json(payload): Json<MaintenanceReadOnlyRequest>,
+) -> Result<AxumJson<crate::maintenance::MaintenanceStatus>, (StatusCode, String)> {
+    let store = crate::state_store::StateStore::new(state.postgres_store());
+    let actor = principal
+        .as_ref()
+        .map(|Extension(principal)| principal.username.as_str());
+    let role = principal
+        .as_ref()
+        .map(|Extension(principal)| principal.role.as_str());
+    let status = crate::maintenance::set_read_only(
+        &store,
+        payload.enabled,
+        payload.reason.as_deref(),
+        actor,
+    )
+    .await
+    .map_err(|error| {
+        log::error!("failed to persist read-only maintenance state: {error}");
+        internal_server_error()
+    })?;
+    let detail = serde_json::json!({
+        "enabled": status.enabled,
+        "reason": status.reason,
+        "since": status.since,
+    });
+    let _ = state
+        .client_repository()
+        .record_audit_event(
+            actor,
+            role,
+            "maintenance_read_only",
+            Some("server"),
+            "success",
+            Some(&detail.to_string()),
+            &Utc::now().to_rfc3339(),
+        )
+        .await;
+    log::info!(
+        "read-only maintenance {} by {}",
+        if status.enabled { "enabled" } else { "disabled" },
+        actor.unwrap_or("unknown")
+    );
+    Ok(AxumJson(status))
+}
+
 /// GET /api/system/health
 ///
 /// Lightweight health probe for monitoring (Uptime Kuma, Prometheus
@@ -6200,6 +6273,7 @@ async fn get_system_readiness(
             Ok(AxumJson(serde_json::json!({
                 "status": "ready",
                 "db_ok": true,
+                "read_only": crate::maintenance::is_read_only(),
                 "server_time": chrono::Utc::now().to_rfc3339(),
                 "version": crate::version::VERSION,
             })))
@@ -6211,6 +6285,7 @@ async fn get_system_readiness(
                 AxumJson(serde_json::json!({
                     "status": "not_ready",
                     "db_ok": false,
+                    "read_only": crate::maintenance::is_read_only(),
                     "server_time": chrono::Utc::now().to_rfc3339(),
                 })),
             ))

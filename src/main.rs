@@ -38,6 +38,7 @@ mod media_hash_migrate;
 mod media_migrate;
 mod storage;
 mod state_store;
+mod maintenance;
 mod system;
 mod version;
 #[cfg(test)]
@@ -727,6 +728,14 @@ async fn main() {
         eprintln!("FATAL: client addon status import failed: {error}");
         std::process::exit(1);
     }
+    if let Err(error) = crate::maintenance::load_from_store(
+        &crate::state_store::StateStore::new(runtime_state.postgres_store()),
+    )
+    .await
+    {
+        eprintln!("FATAL: failed to load read-only maintenance state: {error}");
+        std::process::exit(1);
+    }
     {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(14)).to_rfc3339();
         let _ = crate::media_catalog::purge_catalog_trash_older_than(
@@ -1121,6 +1130,10 @@ pub(crate) async fn run_maintenance_loop(
 
     loop {
         interval.tick().await;
+        if crate::maintenance::writes_paused() {
+            log::debug!("Maintenance: skipping write tick while read-only maintenance is on");
+            continue;
+        }
         match auth_repository.purge_expired_sessions().await {
             Ok(n) if n > 0 => log::info!("Maintenance: purged {n} expired sessions"),
             Ok(_) => {}

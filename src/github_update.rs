@@ -511,6 +511,10 @@ pub fn mark_error(error: impl Into<String>) -> Result<(), String> {
 pub async fn run_auto_update_loop(repository: ClientRepository) {
     tokio::time::sleep(Duration::from_secs(60)).await;
     loop {
+        if crate::maintenance::writes_paused() {
+            tokio::time::sleep(CHECK_INTERVAL).await;
+            continue;
+        }
         if read_settings().auto_update {
             let check = check_latest().await;
             let blocked = matches!(

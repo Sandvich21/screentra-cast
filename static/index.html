@@ -3,7 +3,7 @@
 <head><meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Digital Signage — Layout Editor</title>
-    <link rel="stylesheet" href="/css/main.css?v=20261226-gdir-system">
+    <link rel="stylesheet" href="/css/main.css?v=20261226-read-only">
     <link rel="stylesheet" href="/css/editor.css?v=20261222-widget-data-scope">
     <link rel="stylesheet" href="/css/interactive-widgets.css?v=20261223-required-fields">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261222-data-pill-all">
@@ -126,6 +126,10 @@
 
         <!-- Main Content -->
         <main id="content">
+            <div id="maintenance-read-only-banner" class="maintenance-read-only-banner" hidden role="status">
+                <strong>Read-only maintenance</strong>
+                <span id="maintenance-read-only-banner-text">The server is in read-only maintenance. Displays keep playing; admin changes and kiosk submissions are paused.</span>
+            </div>
             <!-- ── Layout Editor Page ── -->
             <div id="page-editor" class="page active">
                 <div class="toolbar">
@@ -569,6 +573,22 @@
                 </div>
                 <div id="system-info" class="system-grid system-status-grid">
                     <p>Loading system info...</p>
+                </div>
+
+                <div class="sys-card" id="maintenance-read-only-card" style="padding:1rem 1.25rem; margin-top:1rem;">
+                    <h3 style="margin:0 0 0.5rem 0; font-size:1rem;">Read-only maintenance</h3>
+                    <p style="margin:0 0 0.75rem 0; font-size:0.85rem; color:var(--text-dim,#888);">
+                        Pause admin writes and kiosk submissions while displays keep playing. Use this before a consistent backup or a live media migration.
+                    </p>
+                    <div style="display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap;">
+                        <label style="display:flex; align-items:center; gap:0.45rem; cursor:pointer;">
+                            <input type="checkbox" id="maintenance-read-only-toggle">
+                            <span>Enable read-only maintenance</span>
+                        </label>
+                        <input type="text" id="maintenance-read-only-reason" class="select" maxlength="512" placeholder="Reason (optional)" style="min-width:220px; flex:1;">
+                        <button type="button" id="btn-maintenance-read-only-save" class="btn btn-secondary">Save</button>
+                    </div>
+                    <div id="maintenance-read-only-status" style="margin-top:0.6rem; font-size:0.8rem; color:var(--text-dim,#888);">Loading…</div>
                 </div>
 
                 <!-- ── Collapsible: System Variables ── -->
@@ -1172,7 +1192,7 @@
 
     <script defer src="/js/auth.js?v=20261105130000-stepup-http-fix"></script>
     <script defer src="/js/traffic-runtime.js?v=20261011140500-manual-traffic-closure-classification"></script>
-    <script defer src="/js/api.js?v=20261207-eb1"></script>
+    <script defer src="/js/api.js?v=20261226-read-only"></script>
     <script src="/js/filebrowser.js?v=1789404930"></script>
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
@@ -1207,7 +1227,7 @@
 <script defer src="/js/printers-admin.js?v=20261226-label-sizes"></script>
 <script defer src="/js/label-editor.js?v=20261223-templates"></script>
 <script defer src="/js/templates-page.js?v=20261223-templates3"></script>
-<script defer src="/js/app.js?v=20261226-gdir-system"></script>
+<script defer src="/js/app.js?v=20261226-read-only"></script>
 <script defer src="/js/data-tables.js?v=20261226-gdir-system"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>
