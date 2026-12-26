@@ -1788,8 +1788,7 @@ html[data-theme="classic"] {
   .interactive-data-stats-row {
     grid-template-columns: repeat(2, 1fr);
   }
-
-
+}
 
 .maintenance-read-only-banner {
   padding: .7rem 1rem;

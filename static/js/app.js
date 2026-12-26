@@ -181,6 +181,7 @@ async function waitForServerRestart(setStatus, opts = {}) {
                     return;
                 }
                 hideOverlay();
+                if (typeof App !== 'undefined' && App.refreshMaintenanceBanner) App.refreshMaintenanceBanner();
                 // Refresh only the page the user is currently viewing. Hidden
                 // pages load lazily when opened instead of competing with the
                 // initial dashboard render.
@@ -1039,11 +1040,23 @@ const App = {
     },
     async refreshMaintenanceBanner() {
         try {
+            const auth = await fetch('/api/auth/status');
+            if (!auth.ok) {
+                this.updateMaintenanceBanner({ read_only: false });
+                return;
+            }
+            const session = await auth.json();
+            if (!session || !session.authenticated) {
+                this.updateMaintenanceBanner({ read_only: false });
+                return;
+            }
             const res = await fetch('/api/system/readiness');
             if (!res.ok) return;
             const body = await res.json();
             this.updateMaintenanceBanner(body);
-        } catch (_) {}
+        } catch (_) {
+            this.updateMaintenanceBanner({ read_only: false });
+        }
     },
     async loadMaintenanceControls() {
         const toggle = document.getElementById('maintenance-read-only-toggle');

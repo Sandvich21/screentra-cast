@@ -217,6 +217,8 @@ pub fn request_allowed(method: &Method, path: &str) -> bool {
             | "/api/auth/logout"
             | "/api/auth/step-up"
             | "/api/auth/step-up/clear"
+            | "/api/setup"
+            | "/api/setup/"
             | "/api/system/maintenance/read-only"
     ) || is_client_path(path, &["addons", "status"])
         || is_client_path(path, &["command", "ack"])
@@ -448,6 +450,7 @@ mod tests {
         assert!(request_allowed(&Method::POST, "/player.html"));
         assert!(request_allowed(&Method::POST, "/api/auth/login"));
         assert!(request_allowed(&Method::POST, "/api/auth/logout"));
+        assert!(request_allowed(&Method::POST, "/api/setup"));
         assert!(request_allowed(
             &Method::POST,
             "/api/system/maintenance/read-only"
