@@ -6243,7 +6243,7 @@ async fn get_system_health(
     State(repository): State<ClientRepository>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     let stale = repository
-        .count_stale_clients(5 * 60)
+        .count_stale_clients(crate::checkin::stale_threshold_secs())
         .await
         .map_err(|_| internal_server_error())?;
     Ok(AxumJson(serde_json::json!({
@@ -6267,7 +6267,11 @@ async fn get_system_liveness() -> AxumJson<serde_json::Value> {
 async fn get_system_readiness(
     State(state): State<RuntimeState>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, AxumJson<serde_json::Value>)> {
-    match state.client_repository.count_stale_clients(5 * 60).await {
+    match state
+        .client_repository
+        .count_stale_clients(crate::checkin::stale_threshold_secs())
+        .await
+    {
         Ok(_) => {
             state.metrics.record_readiness(true);
             Ok(AxumJson(serde_json::json!({
@@ -6869,6 +6873,16 @@ struct ConnectedClientInfo {
     touch_binding: Option<serde_json::Value>,
     theme: Option<String>,
     is_virtual: bool,
+    next_checkin_seconds: u64,
+}
+
+async fn refresh_checkin_policy(repository: &ClientRepository) -> crate::checkin::CheckinPolicy {
+    let store = crate::state_store::StateStore::new(repository.postgres_store());
+    crate::checkin::refresh_from_store(&store).await
+}
+
+fn advertised_checkin_seconds() -> u64 {
+    crate::checkin::effective_interval_seconds_cached()
 }
 
 /// Short physical-confirmation code shared by the server card and the client
@@ -7005,6 +7019,7 @@ async fn adopt_client(
 }
 
 async fn connected_clients(State(repository): State<ClientRepository>) -> AxumJson<Vec<ConnectedClientInfo>> {
+    let _ = refresh_checkin_policy(&repository).await;
     let rows = repository.list_registered_clients().await.unwrap_or_default();
     AxumJson(collect_connected_clients_from_rows(rows, false))
 }
@@ -7012,6 +7027,7 @@ async fn connected_clients(State(repository): State<ClientRepository>) -> AxumJs
 async fn search_connected_clients(
     State(repository): State<ClientRepository>,
 ) -> AxumJson<Vec<ConnectedClientInfo>> {
+    let _ = refresh_checkin_policy(&repository).await;
     let rows = repository.list_registered_clients().await.unwrap_or_default();
     AxumJson(collect_connected_clients_from_rows(rows, true))
 }
@@ -7341,12 +7357,14 @@ async fn get_client_config(
     } else {
         None
     };
+    let policy = refresh_checkin_policy(&repository).await;
     Ok(AxumJson(serde_json::json!({
         "client_id": id,
         "assigned_layout_id": layout_id,
         "theme": theme,
         "layout": layout,
         "sync_interval_seconds": 30,
+        "next_checkin_seconds": policy.next_checkin_seconds(),
         "server_time": Utc::now().to_rfc3339(),
     })))
 }
@@ -8535,18 +8553,7 @@ struct ClientDisplayInfo {
 }
 
 fn client_display_status(last_seen: &str) -> String {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(last_seen) {
-        let dt = dt.with_timezone(&Utc);
-        let age = (Utc::now() - dt).num_seconds();
-        if age <= 90 {
-            return "online".to_string();
-        }
-        if age <= 300 {
-            return "stale".to_string();
-        }
-        return "offline".to_string();
-    }
-    "unknown".to_string()
+    client_status_from_last_seen(last_seen)
 }
 
 /// Virtual clients are server-rendered preview targets. They do not emit a
@@ -8580,6 +8587,7 @@ async fn layout_propagation_status(
     State(repository): State<ClientRepository>,
     Path(layout_id): Path<String>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    let _ = refresh_checkin_policy(&repository).await;
     let target_revision = repository
         .list_layout_revisions(&layout_id)
         .await
@@ -8707,6 +8715,7 @@ async fn list_client_displays(
     Path(id): Path<String>,
 ) -> Result<AxumJson<Vec<ClientDisplayInfo>>, (StatusCode, String)> {
     require_client_or_admin_or_player(&repository, &auth, &id, None, &headers).await?;
+    let _ = refresh_checkin_policy(&repository).await;
     let player_display_index = headers
         .get("X-SCREENTRA-PLAYER-CAPABILITY")
         .and_then(|value| value.to_str().ok())
@@ -8860,6 +8869,7 @@ async fn get_client_display_config(
     } else {
         None
     };
+    let policy = refresh_checkin_policy(&repository).await;
     Ok(AxumJson(serde_json::json!({
         "client_id": id,
         "display_index": index,
@@ -8869,6 +8879,7 @@ async fn get_client_display_config(
         "port": 3900 + index,
         "server_time": Utc::now().to_rfc3339(),
         "sync_interval_seconds": 30,
+        "next_checkin_seconds": policy.next_checkin_seconds(),
         "orientation": orientation,
     })))
 }
@@ -8917,7 +8928,7 @@ async fn set_client_display_command(
                             let age_secs = Utc::now()
                                 .signed_duration_since(last_dt.with_timezone(&Utc))
                                 .num_seconds();
-                            age_secs <= 90
+                            age_secs <= crate::checkin::online_threshold_secs()
                         } else {
                             false
                         }
@@ -9776,6 +9787,7 @@ async fn register_client(
         }
     }
 
+    let policy = refresh_checkin_policy(&repository).await;
     let row = repository
         .get_registered_client(&id)
         .await
@@ -9783,7 +9795,10 @@ async fn register_client(
     load_registered_clients_from_rows(row.into_iter().collect())
         .into_iter()
         .next()
-        .map(AxumJson)
+        .map(|mut info| {
+            info.next_checkin_seconds = policy.next_checkin_seconds();
+            AxumJson(info)
+        })
         .ok_or((
             StatusCode::INTERNAL_SERVER_ERROR,
             "registered client not found".to_string(),
@@ -9822,6 +9837,7 @@ fn collect_connected_clients_from_rows(rows: Vec<RegisteredClientRow>, run_searc
             assigned_layout_id: None,
             last_seen: now.clone(),
             is_virtual: false,
+            next_checkin_seconds: advertised_checkin_seconds(),
         }]
     } else {
         Vec::new()
@@ -9908,6 +9924,7 @@ fn load_registered_clients_from_rows(rows: Vec<RegisteredClientRow>) -> Vec<Conn
             touch_binding: touch_binding.and_then(|s| serde_json::from_str(&s).ok()),
             theme,
             is_virtual: is_virtual != 0,
+            next_checkin_seconds: advertised_checkin_seconds(),
         })
         .collect()
 }
@@ -9916,9 +9933,11 @@ fn client_status_from_last_seen(last_seen: &str) -> String {
     let parsed = chrono::DateTime::parse_from_rfc3339(last_seen).map(|dt| dt.with_timezone(&Utc));
     if let Ok(seen) = parsed {
         let age = Utc::now().signed_duration_since(seen).num_seconds();
-        if age <= 90 {
+        let online = crate::checkin::online_threshold_secs();
+        let stale = crate::checkin::stale_threshold_secs();
+        if age <= online {
             "online".to_string()
-        } else if age <= 300 {
+        } else if age <= stale {
             "stale".to_string()
         } else {
             "offline".to_string()
@@ -10039,6 +10058,7 @@ fn discover_ripley_client_candidates() -> Vec<ConnectedClientInfo> {
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| now.clone()),
                     is_virtual: false,
+                    next_checkin_seconds: advertised_checkin_seconds(),
                 });
                 break;
             }
@@ -11608,6 +11628,308 @@ mod tests {
         assert!(validate_interactive_submission_ids(&[1, 2]).is_ok());
         assert!(validate_interactive_submission_ids(&[0]).is_err());
         assert!(validate_interactive_submission_ids(&[-1]).is_err());
+    }
+
+    struct CheckinEnvGuard {
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl CheckinEnvGuard {
+        fn clear() -> Self {
+            let names = [
+                crate::checkin::ENV_BASE_SECONDS,
+                crate::checkin::ENV_MIN_SECONDS,
+                crate::checkin::ENV_MAX_SECONDS,
+                crate::checkin::ENV_BACKOFF_MULTIPLIER,
+                crate::checkin::ENV_BACKOFF,
+                "SIGNAGE_ALLOW_DEFAULT_PASSWORD",
+            ];
+            let previous = names
+                .iter()
+                .copied()
+                .map(|name| (name, std::env::var_os(name)))
+                .collect::<Vec<_>>();
+            for name in names {
+                unsafe {
+                    std::env::remove_var(name);
+                }
+            }
+            unsafe {
+                std::env::set_var("SIGNAGE_ALLOW_DEFAULT_PASSWORD", "1");
+            }
+            crate::checkin::replace_cached_policy_for_test(
+                crate::checkin::CheckinPolicy::from_env(),
+            );
+            Self { previous }
+        }
+    }
+
+    impl Drop for CheckinEnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.previous {
+                unsafe {
+                    match value {
+                        Some(old) => std::env::set_var(name, old),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+            crate::checkin::replace_cached_policy_for_test(
+                crate::checkin::CheckinPolicy::from_env(),
+            );
+        }
+    }
+
+    fn assert_next_checkin_in_bounds(value: &serde_json::Value, base: u64, min: u64, max: u64) {
+        let seconds = value
+            .as_u64()
+            .unwrap_or_else(|| panic!("next_checkin_seconds missing or not u64: {value}"));
+        let (low, high) = crate::checkin::jitter_bounds(base, min, max);
+        assert!(
+            (low..=high).contains(&seconds),
+            "next_checkin_seconds {seconds} outside [{low}, {high}] for base {base}"
+        );
+    }
+
+    async fn register_checkin_client(
+        repository: &ClientRepository,
+        client_id: &str,
+        token: &str,
+    ) -> ConnectedClientInfo {
+        let payload: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+        }))
+        .expect("register payload");
+        register_client(State(repository.clone()), Json(payload))
+            .await
+            .expect("register")
+            .0
+    }
+
+    #[tokio::test]
+    async fn next_checkin_seconds_is_present_and_jittered_on_register_and_config() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+
+        let repository = crate::test_db::repo().await;
+        let token = "c".repeat(32);
+        let client_id = "checkin-jitter-client";
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..24 {
+            let info = register_checkin_client(&repository, client_id, &token).await;
+            let encoded = serde_json::to_value(&info).expect("serialize register");
+            assert_eq!(encoded["sync_interval_seconds"], serde_json::Value::Null);
+            assert_next_checkin_in_bounds(&encoded["next_checkin_seconds"], 30, 5, 3600);
+            seen.insert(info.next_checkin_seconds);
+        }
+        assert!(
+            seen.len() > 1,
+            "register next_checkin_seconds should jitter across responses, got {seen:?}"
+        );
+
+        let auth = crate::auth::AuthState::from_env();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-SCREENTRA-CLIENT-TOKEN",
+            token.parse().expect("client token header"),
+        );
+        for _ in 0..12 {
+            let config = get_client_config(
+                State(repository.clone()),
+                Extension(auth.clone()),
+                headers.clone(),
+                Path(client_id.to_string()),
+            )
+            .await
+            .expect("client config");
+            assert_eq!(config.0["sync_interval_seconds"], 30);
+            assert_next_checkin_in_bounds(&config.0["next_checkin_seconds"], 30, 5, 3600);
+
+            let display = get_client_display_config(
+                State(repository.clone()),
+                Extension(auth.clone()),
+                headers.clone(),
+                Path((client_id.to_string(), 0)),
+            )
+            .await
+            .expect("display config");
+            assert_eq!(display.0["sync_interval_seconds"], 30);
+            assert_next_checkin_in_bounds(&display.0["next_checkin_seconds"], 30, 5, 3600);
+        }
+    }
+
+    #[tokio::test]
+    async fn checkin_policy_honors_env_and_runtime_state_overrides() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+
+        unsafe {
+            std::env::set_var(crate::checkin::ENV_BASE_SECONDS, "50");
+            std::env::set_var(crate::checkin::ENV_MIN_SECONDS, "10");
+            std::env::set_var(crate::checkin::ENV_MAX_SECONDS, "80");
+        }
+        let repository = crate::test_db::repo().await;
+        let token = "d".repeat(32);
+        let info = register_checkin_client(&repository, "checkin-env-client", &token).await;
+        assert_next_checkin_in_bounds(&serde_json::json!(info.next_checkin_seconds), 50, 10, 80);
+
+        let store = crate::state_store::StateStore::new(repository.postgres_store());
+        store
+            .put_runtime_state(
+                crate::checkin::RUNTIME_STATE_KEY,
+                r#"{"base_seconds":70,"min_seconds":20,"max_seconds":90}"#,
+                &Utc::now().to_rfc3339(),
+            )
+            .await
+            .expect("store checkin policy");
+        let overridden = register_checkin_client(&repository, "checkin-env-client", &token).await;
+        assert_next_checkin_in_bounds(
+            &serde_json::json!(overridden.next_checkin_seconds),
+            70,
+            20,
+            90,
+        );
+
+        let auth = crate::auth::AuthState::from_env();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-SCREENTRA-CLIENT-TOKEN",
+            token.parse().expect("client token header"),
+        );
+        let config = get_client_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path("checkin-env-client".to_string()),
+        )
+        .await
+        .expect("config after runtime override");
+        assert_eq!(config.0["sync_interval_seconds"], 30);
+        assert_next_checkin_in_bounds(&config.0["next_checkin_seconds"], 70, 20, 90);
+        let display = get_client_display_config(
+            State(repository),
+            Extension(auth),
+            headers,
+            Path(("checkin-env-client".to_string(), 0)),
+        )
+        .await
+        .expect("display config after runtime override");
+        assert_next_checkin_in_bounds(&display.0["next_checkin_seconds"], 70, 20, 90);
+    }
+
+    #[tokio::test]
+    async fn read_only_maintenance_applies_checkin_backoff_multiplier() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let maint = crate::maintenance::TestGuard::activate();
+
+        let repository = crate::test_db::repo().await;
+        let token = "e".repeat(32);
+        let normal = register_checkin_client(&repository, "checkin-maint-client", &token).await;
+        assert_next_checkin_in_bounds(&serde_json::json!(normal.next_checkin_seconds), 30, 5, 3600);
+
+        maint.enable(Some("check-in backoff"));
+        let backed_off = register_checkin_client(&repository, "checkin-maint-client", &token).await;
+        assert_next_checkin_in_bounds(
+            &serde_json::json!(backed_off.next_checkin_seconds),
+            60,
+            5,
+            3600,
+        );
+
+        unsafe {
+            std::env::set_var(crate::checkin::ENV_BACKOFF_MULTIPLIER, "3");
+        }
+        let custom = register_checkin_client(&repository, "checkin-maint-client", &token).await;
+        assert_next_checkin_in_bounds(&serde_json::json!(custom.next_checkin_seconds), 90, 5, 3600);
+    }
+
+    #[tokio::test]
+    async fn online_and_stale_thresholds_scale_when_checkin_interval_exceeds_45s() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+
+        let repository = crate::test_db::repo().await;
+        let seen_100 = (Utc::now() - chrono::Duration::seconds(100)).to_rfc3339();
+        repository
+            .register_client(
+                &ClientRegistration {
+                    id: "checkin-threshold-client".into(),
+                    name: "Threshold".into(),
+                    address: "127.0.0.1".into(),
+                    role: "player".into(),
+                    version: None,
+                    uptime_seconds: None,
+                    cpu_usage: None,
+                    cpu_temp: None,
+                    memory_used: None,
+                    memory_total: None,
+                    disk_used: None,
+                    disk_total: None,
+                    active_layout_id: None,
+                    last_seen: seen_100.clone(),
+                    last_command_result: None,
+                    last_command_at: None,
+                    installer_detected_max_displays: None,
+                    touch_binding: None,
+                    theme: None,
+                    max_displays: None,
+                    client_auth_token_hash: None,
+                },
+                &[],
+            )
+            .await
+            .expect("seed client");
+
+        crate::checkin::replace_cached_policy_for_test(crate::checkin::CheckinPolicy::from_env());
+        assert_eq!(client_status_from_last_seen(&seen_100), "stale");
+
+        unsafe {
+            std::env::set_var(crate::checkin::ENV_BASE_SECONDS, "60");
+        }
+        let listed = connected_clients(State(repository.clone())).await;
+        let client = listed
+            .0
+            .iter()
+            .find(|row| row.id == "checkin-threshold-client")
+            .expect("listed client");
+        assert_eq!(
+            client.status, "online",
+            "100s-old heartbeat must stay online when the 60s interval scales the 90s floor"
+        );
+        assert_eq!(crate::checkin::online_threshold_secs(), 180);
+        assert_eq!(crate::checkin::stale_threshold_secs(), 600);
+
+        let seen_200 = (Utc::now() - chrono::Duration::seconds(200)).to_rfc3339();
+        assert_eq!(client_status_from_last_seen(&seen_200), "stale");
+        let seen_700 = (Utc::now() - chrono::Duration::seconds(700)).to_rfc3339();
+        assert_eq!(client_status_from_last_seen(&seen_700), "offline");
+        assert_eq!(
+            effective_client_display_status(false, true, &seen_200),
+            "stale"
+        );
     }
 }
 

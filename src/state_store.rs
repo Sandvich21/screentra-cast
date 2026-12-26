@@ -11,7 +11,7 @@
 //! - core layout, client, schedule, session, and add-on tables
 //! - `addon_storage`
 //! - `client_addon_status`
-//! - `server_runtime_state` (read-only maintenance and later host flags)
+//! - `server_runtime_state` (read-only maintenance, check-in policy, and later host flags)
 //!
 //! Kept on disk by design and covered by the existing full backup archive
 //! (`pg_dump` plus the install dir plus the data dir). These are **not** moved
@@ -29,9 +29,10 @@
 //! heartbeat. Add-on gateway caches, the channel bus, and similar TTL caches
 //! likewise refill from live traffic.
 //!
-//! Host-wide runtime flags, including read-only maintenance, live in
-//! `server_runtime_state` (migration `0031_server_runtime_state`) and are
-//! reached through this API rather than files on disk.
+//! Host-wide runtime flags, including read-only maintenance and the player
+//! check-in policy (`checkin_policy`), live in `server_runtime_state`
+//! (migration `0031_server_runtime_state`) and are reached through this API
+//! rather than files on disk.
 
 use crate::addons::{
     parse_legacy_client_status_file, validate_addon_storage_key, validate_addon_storage_namespace,

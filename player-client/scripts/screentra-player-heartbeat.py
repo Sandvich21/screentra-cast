@@ -9,8 +9,10 @@ import ctypes
 import hashlib
 import io
 import json
+import math
 import os
 import posixpath
+import random
 import re
 import shutil
 import selectors
@@ -1424,6 +1426,103 @@ def post(server, data):
         return r.status, _read_bounded_response(r, MAX_TEXT_RESPONSE_BYTES)
 
 
+CHECKIN_SLEEP_MIN_SECONDS = 5
+CHECKIN_SLEEP_MAX_SECONDS = 3600
+LOCAL_CHECKIN_JITTER_FRACTION = 0.15
+FAILURE_BACKOFF_JITTER_FRACTION = 0.20
+FAILURE_BACKOFF_MAX_SHIFT = 10
+
+
+def clamp_checkin_seconds(value, minimum=CHECKIN_SLEEP_MIN_SECONDS, maximum=CHECKIN_SLEEP_MAX_SECONDS):
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return None
+    if seconds < minimum:
+        return minimum
+    if seconds > maximum:
+        return maximum
+    return seconds
+
+
+def parse_next_checkin_seconds(payload):
+    """Return a clamped server interval, or None when the field is missing/invalid."""
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get('next_checkin_seconds')
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        number = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return clamp_checkin_seconds(int(round(number)))
+
+
+def jittered_seconds(base, fraction, rng=None, minimum=1, maximum=CHECKIN_SLEEP_MAX_SECONDS):
+    rng = rng or random
+    try:
+        interval = float(base)
+    except (TypeError, ValueError):
+        interval = 30.0
+    if not math.isfinite(interval) or interval <= 0:
+        interval = 30.0
+    span = interval * float(fraction)
+    jittered = interval + rng.uniform(-span, span)
+    seconds = int(round(jittered))
+    if seconds < minimum:
+        seconds = minimum
+    if seconds > maximum:
+        seconds = maximum
+    return seconds
+
+
+def failure_backoff_seconds(base_interval, consecutive_failures, rng=None):
+    failures = max(1, int(consecutive_failures or 1))
+    try:
+        base = max(1, int(base_interval))
+    except (TypeError, ValueError):
+        base = 30
+    shift = min(failures - 1, FAILURE_BACKOFF_MAX_SHIFT)
+    raw = min(CHECKIN_SLEEP_MAX_SECONDS, base * (2 ** shift))
+    return jittered_seconds(
+        raw,
+        FAILURE_BACKOFF_JITTER_FRACTION,
+        rng=rng,
+        minimum=1,
+        maximum=CHECKIN_SLEEP_MAX_SECONDS,
+    )
+
+
+def next_heartbeat_sleep_seconds(
+    register_payload,
+    local_interval,
+    consecutive_failures,
+    checkin_ok,
+    rng=None,
+):
+    """Choose the sleep until the next check-in.
+
+    Successful check-ins honor a valid server ``next_checkin_seconds``. Older
+    servers fall back to the local ``--interval`` with mild jitter. Repeated
+    failures use capped exponential backoff and reset on the next success.
+    """
+    if checkin_ok:
+        server_interval = parse_next_checkin_seconds(register_payload)
+        if server_interval is not None:
+            return server_interval
+        return jittered_seconds(
+            local_interval,
+            LOCAL_CHECKIN_JITTER_FRACTION,
+            rng=rng,
+            minimum=1,
+            maximum=CHECKIN_SLEEP_MAX_SECONDS,
+        )
+    return failure_backoff_seconds(local_interval, consecutive_failures, rng=rng)
+
+
 def main():
     def _default_server():
         env_url = os.environ.get('RIPLEY_SERVER_URL')
@@ -1462,6 +1561,7 @@ def main():
     except Exception as error:
         ap.error(str(error))
 
+    consecutive_failures = 0
     while True:
         previous_orientation = 'normal'
         try:
@@ -1469,10 +1569,12 @@ def main():
         except Exception:
             pass
         data = payload(args)
+        register_response = None
         try:
             status, body = post(args.server, data)
             try:
                 response = _parse_server_json(body)
+                register_response = response
                 server_theme = response.get('theme')
                 if server_theme in ('midnight', 'light', 'classic'):
                     theme_path = Path(args.cache_dir) / 'client-config.json'
@@ -1599,7 +1701,17 @@ def main():
         if args.once:
             print(body)
             return 0
-        time.sleep(args.interval)
+        checkin_ok = status == 200
+        if checkin_ok:
+            consecutive_failures = 0
+        else:
+            consecutive_failures += 1
+        time.sleep(next_heartbeat_sleep_seconds(
+            register_response,
+            args.interval,
+            consecutive_failures,
+            checkin_ok,
+        ))
 
 
 if __name__ == '__main__':
