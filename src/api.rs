@@ -428,6 +428,36 @@ impl ClientRepository {
         }
     }
 
+    pub(crate) async fn get_client_site_tags(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_site_tags(client_id).await,
+        }
+    }
+
+    pub(crate) async fn set_client_site_tags(
+        &self,
+        client_id: &str,
+        site: Option<&str>,
+        building: Option<&str>,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.set_client_site_tags(client_id, site, building).await,
+        }
+    }
+
+    pub(crate) async fn apply_client_site_hint(
+        &self,
+        client_id: &str,
+        site: &str,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.apply_client_site_hint(client_id, site).await,
+        }
+    }
+
     async fn list_client_admin_users(
         &self,
         client_id: &str,
@@ -1429,6 +1459,10 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route(
             "/api/clients/{id}/theme",
             patch(set_client_theme).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/clients/{id}/site-tags",
+            patch(set_client_site_tags).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/api/clients/{id}/display-count",
@@ -6997,6 +7031,10 @@ pub(crate) struct ConnectedClientInfo {
     theme: Option<String>,
     is_virtual: bool,
     next_checkin_seconds: u64,
+    #[serde(default)]
+    site: Option<String>,
+    #[serde(default)]
+    building: Option<String>,
 }
 
 async fn refresh_checkin_policy(repository: &ClientRepository) -> crate::checkin::CheckinPolicy {
@@ -7086,6 +7124,10 @@ pub(crate) struct ClientRegisterRequest {
     /// the field; empty or missing values are ignored.
     #[serde(default)]
     pub(crate) failed_servers: Vec<String>,
+    /// Optional site hint from the player. Applied only when `clients.site`
+    /// is still NULL, so an admin-assigned tag is never overwritten.
+    #[serde(default)]
+    site: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -7145,18 +7187,32 @@ async fn adopt_client(
     Ok(AxumJson(serde_json::json!({"id": id, "enrolled": true})))
 }
 
-pub(crate) async fn connected_clients(State(repository): State<ClientRepository>) -> AxumJson<Vec<ConnectedClientInfo>> {
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ClientListQuery {
+    #[serde(default)]
+    site: Option<String>,
+    #[serde(default)]
+    building: Option<String>,
+}
+
+pub(crate) async fn connected_clients(
+    State(repository): State<ClientRepository>,
+    Query(query): Query<ClientListQuery>,
+) -> Result<AxumJson<Vec<ConnectedClientInfo>>, (StatusCode, String)> {
     let _ = refresh_checkin_policy(&repository).await;
     let rows = repository.list_registered_clients().await.unwrap_or_default();
-    AxumJson(collect_connected_clients_from_rows(rows, false))
+    let clients = collect_connected_clients_from_rows(rows, false);
+    Ok(AxumJson(filter_connected_clients(clients, &query)?))
 }
 
 async fn search_connected_clients(
     State(repository): State<ClientRepository>,
-) -> AxumJson<Vec<ConnectedClientInfo>> {
+    Query(query): Query<ClientListQuery>,
+) -> Result<AxumJson<Vec<ConnectedClientInfo>>, (StatusCode, String)> {
     let _ = refresh_checkin_policy(&repository).await;
     let rows = repository.list_registered_clients().await.unwrap_or_default();
-    AxumJson(collect_connected_clients_from_rows(rows, true))
+    let clients = collect_connected_clients_from_rows(rows, true);
+    Ok(AxumJson(filter_connected_clients(clients, &query)?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -7347,6 +7403,167 @@ fn validate_client_theme(theme: &str) -> Result<(), (StatusCode, String)> {
     } else {
         Err((StatusCode::BAD_REQUEST, "invalid client theme".to_string()))
     }
+}
+
+/// Maximum length of a client `site` or `building` tag after trimming.
+pub(crate) const MAX_CLIENT_SITE_TAG_CHARS: usize = 64;
+
+/// Trim a tag, treat blank as unset, and reject control characters or overlong values.
+pub(crate) fn normalize_client_site_tag(
+    value: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(|ch| ch.is_control()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{field} cannot contain control characters"),
+        ));
+    }
+    if trimmed.chars().count() > MAX_CLIENT_SITE_TAG_CHARS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{field} must be at most {MAX_CLIENT_SITE_TAG_CHARS} characters"),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Heartbeat site hints that fail validation are ignored so check-in stays up.
+fn normalize_optional_client_site_hint(value: Option<&str>) -> Option<String> {
+    normalize_client_site_tag(value, "site").ok().flatten()
+}
+
+fn query_site_filter(
+    value: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, (StatusCode, String)> {
+    match value {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => Ok(None),
+        Some(raw) => normalize_client_site_tag(Some(raw), field),
+    }
+}
+
+fn filter_connected_clients(
+    clients: Vec<ConnectedClientInfo>,
+    query: &ClientListQuery,
+) -> Result<Vec<ConnectedClientInfo>, (StatusCode, String)> {
+    let site = query_site_filter(query.site.as_deref(), "site")?;
+    let building = query_site_filter(query.building.as_deref(), "building")?;
+    if site.is_none() && building.is_none() {
+        return Ok(clients);
+    }
+    Ok(clients
+        .into_iter()
+        .filter(|client| {
+            site.as_ref()
+                .map(|wanted| client.site.as_deref() == Some(wanted.as_str()))
+                .unwrap_or(true)
+                && building
+                    .as_ref()
+                    .map(|wanted| client.building.as_deref() == Some(wanted.as_str()))
+                    .unwrap_or(true)
+        })
+        .collect())
+}
+
+fn deserialize_present_json_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+struct ClientSiteTagsRequest {
+    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    site: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    building: Option<serde_json::Value>,
+}
+
+fn site_tag_from_json(
+    value: Option<&serde_json::Value>,
+    field: &str,
+) -> Result<Option<Option<String>>, (StatusCode, String)> {
+    match value {
+        None => Ok(None),
+        Some(serde_json::Value::Null) => Ok(Some(None)),
+        Some(serde_json::Value::String(text)) => {
+            Ok(Some(normalize_client_site_tag(Some(text), field)?))
+        }
+        Some(_) => Err((
+            StatusCode::BAD_REQUEST,
+            format!("{field} must be a string or null"),
+        )),
+    }
+}
+
+async fn set_client_site_tags(
+    State(repository): State<ClientRepository>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+    Path(id): Path<String>,
+    Json(payload): Json<ClientSiteTagsRequest>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_client_identifier(&id)?;
+    if payload.site.is_none() && payload.building.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "site or building is required".to_string(),
+        ));
+    }
+    let current = repository
+        .get_client_site_tags(&id)
+        .await
+        .map_err(|_| internal_server_error())?
+        .ok_or((StatusCode::NOT_FOUND, "client not found".to_string()))?;
+    let site = match site_tag_from_json(payload.site.as_ref(), "site")? {
+        Some(value) => value,
+        None => current.0,
+    };
+    let building = match site_tag_from_json(payload.building.as_ref(), "building")? {
+        Some(value) => value,
+        None => current.1,
+    };
+    let updated = repository
+        .set_client_site_tags(&id, site.as_deref(), building.as_deref())
+        .await
+        .map_err(|_| internal_server_error())?;
+    if !updated {
+        return Err((StatusCode::NOT_FOUND, "client not found".to_string()));
+    }
+    let now = Utc::now().to_rfc3339();
+    let detail = format!(
+        "site={} building={}",
+        site.as_deref().unwrap_or(""),
+        building.as_deref().unwrap_or("")
+    );
+    let _ = repository
+        .record_audit_event(
+            Some(&principal.username),
+            Some(&principal.role),
+            "client_site_tags",
+            Some(&id),
+            "success",
+            Some(&detail),
+            &now,
+        )
+        .await;
+    crate::pg_notify::invalidate_client(&id).await;
+    Ok(AxumJson(serde_json::json!({
+        "client_id": id,
+        "site": site,
+        "building": building,
+    })))
 }
 
 async fn set_client_theme(
@@ -10134,6 +10351,17 @@ pub(crate) async fn register_client(
     }
 
     let policy = refresh_checkin_policy(&repository).await;
+    if let Some(site_hint) = normalize_optional_client_site_hint(payload.site.as_deref()) {
+        match repository.apply_client_site_hint(&id, &site_hint).await {
+            Ok(true) => {
+                crate::pg_notify::invalidate_client(&id).await;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                log::error!("failed to apply client site hint for {id}: {error}");
+            }
+        }
+    }
     let row = repository
         .get_registered_client(&id)
         .await
@@ -10158,6 +10386,8 @@ pub(crate) async fn register_client(
             client_id: id,
             enrolled: was_enrolled,
             client_agent,
+            site: info.site.clone(),
+            building: info.building.clone(),
         },
         &mut response,
     );
@@ -10197,6 +10427,8 @@ fn collect_connected_clients_from_rows(rows: Vec<RegisteredClientRow>, run_searc
             last_seen: now.clone(),
             is_virtual: false,
             next_checkin_seconds: advertised_checkin_seconds(),
+            site: None,
+            building: None,
         }]
     } else {
         Vec::new()
@@ -10253,6 +10485,8 @@ fn load_registered_clients_from_rows(rows: Vec<RegisteredClientRow>) -> Vec<Conn
             touch_binding,
             theme,
             is_virtual,
+            site,
+            building,
         )| ConnectedClientInfo {
             status: if is_virtual != 0 {
                 "online".to_string()
@@ -10284,6 +10518,8 @@ fn load_registered_clients_from_rows(rows: Vec<RegisteredClientRow>) -> Vec<Conn
             theme,
             is_virtual: is_virtual != 0,
             next_checkin_seconds: advertised_checkin_seconds(),
+            site,
+            building,
         })
         .collect()
 }
@@ -10418,6 +10654,8 @@ fn discover_ripley_client_candidates() -> Vec<ConnectedClientInfo> {
                         .unwrap_or_else(|| now.clone()),
                     is_virtual: false,
                     next_checkin_seconds: advertised_checkin_seconds(),
+                    site: None,
+                    building: None,
                 });
                 break;
             }
@@ -10488,6 +10726,18 @@ mod characterization;
 mod tests {
     use super::*;
     use crate::models::{Widget, WidgetType};
+
+    #[test]
+    fn client_site_tags_trim_blank_and_reject_overlong_values() {
+        assert_eq!(
+            normalize_client_site_tag(Some("  HQ  "), "site").unwrap(),
+            Some("HQ".into())
+        );
+        assert_eq!(normalize_client_site_tag(Some("   "), "site").unwrap(), None);
+        assert_eq!(normalize_client_site_tag(None, "building").unwrap(), None);
+        assert!(normalize_client_site_tag(Some(&"x".repeat(65)), "site").is_err());
+        assert!(normalize_client_site_tag(Some("HQ\nWest"), "site").is_err());
+    }
 
     #[test]
     fn client_update_check_compares_full_semver_and_never_downgrades() {
@@ -12289,7 +12539,12 @@ mod tests {
         unsafe {
             std::env::set_var(crate::checkin::ENV_BASE_SECONDS, "60");
         }
-        let listed = connected_clients(State(repository.clone())).await;
+        let listed = connected_clients(
+            State(repository.clone()),
+            Query(ClientListQuery::default()),
+        )
+        .await
+        .expect("list clients");
         let client = listed
             .0
             .iter()

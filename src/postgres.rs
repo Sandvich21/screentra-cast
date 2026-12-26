@@ -59,6 +59,8 @@ const CLIENT_ADDON_STATUS_MIGRATION: &str =
     include_str!("../migrations/postgres/0030_client_addon_status.sql");
 const SERVER_RUNTIME_STATE_MIGRATION: &str =
     include_str!("../migrations/postgres/0031_server_runtime_state.sql");
+const CLIENT_SITE_TAGS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0032_client_site_tags.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -937,6 +939,59 @@ impl PostgresStore {
             .await
             .map(|rows| rows > 0)
             .map_err(|error| format!("set client theme: {error}"))
+    }
+
+    pub async fn get_client_site_tags(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT site, building FROM clients WHERE id=$1",
+                &[&client_id],
+            )
+            .await
+            .and_then(|row| {
+                row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+                    .transpose()
+            })
+            .map_err(|error| format!("get client site tags: {error}"))
+    }
+
+    pub async fn set_client_site_tags(
+        &self,
+        client_id: &str,
+        site: Option<&str>,
+        building: Option<&str>,
+    ) -> Result<bool, String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE clients SET site=$1, building=$2 WHERE id=$3",
+                &[&site, &building, &client_id],
+            )
+            .await
+            .map(|rows| rows > 0)
+            .map_err(|error| format!("set client site tags: {error}"))
+    }
+
+    /// Fill `clients.site` from a heartbeat hint only when the column is still
+    /// NULL. Admin-assigned tags are never overwritten.
+    pub async fn apply_client_site_hint(
+        &self,
+        client_id: &str,
+        site: &str,
+    ) -> Result<bool, String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE clients SET site=$1 WHERE id=$2 AND site IS NULL",
+                &[&site, &client_id],
+            )
+            .await
+            .map(|rows| rows > 0)
+            .map_err(|error| format!("apply client site hint: {error}"))
     }
 
     pub async fn set_client_enrolled(&self, client_id: &str) -> Result<bool, String> {
@@ -2831,7 +2886,7 @@ impl PostgresStore {
     pub async fn list_registered_clients(&self) -> Result<Vec<RegisteredClientTuple>, String> {
         self.db().await?
             .query(
-                "SELECT id, name, address, role, version, uptime_seconds, cpu_usage, memory_used, memory_total, disk_used, disk_total, active_layout_id, assigned_layout_id, last_seen, enrolled, last_command_result, last_command_at, max_displays, installer_detected_max_displays, touch_binding, theme, is_virtual FROM clients ORDER BY last_seen DESC LIMIT 10000",
+                "SELECT id, name, address, role, version, uptime_seconds, cpu_usage, memory_used, memory_total, disk_used, disk_total, active_layout_id, assigned_layout_id, last_seen, enrolled, last_command_result, last_command_at, max_displays, installer_detected_max_displays, touch_binding, theme, is_virtual, site, building FROM clients ORDER BY last_seen DESC LIMIT 10000",
                 &[],
             )
             .await
@@ -2843,7 +2898,7 @@ impl PostgresStore {
     pub async fn get_registered_client(&self, id: &str) -> Result<Option<RegisteredClientTuple>, String> {
         self.db().await?
             .query_opt(
-                "SELECT id, name, address, role, version, uptime_seconds, cpu_usage, memory_used, memory_total, disk_used, disk_total, active_layout_id, assigned_layout_id, last_seen, enrolled, last_command_result, last_command_at, max_displays, installer_detected_max_displays, touch_binding, theme, is_virtual FROM clients WHERE id = $1",
+                "SELECT id, name, address, role, version, uptime_seconds, cpu_usage, memory_used, memory_total, disk_used, disk_total, active_layout_id, assigned_layout_id, last_seen, enrolled, last_command_result, last_command_at, max_displays, installer_detected_max_displays, touch_binding, theme, is_virtual, site, building FROM clients WHERE id = $1",
                 &[&id],
             )
             .await
@@ -3638,6 +3693,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0029_media_objects", MEDIA_OBJECTS_MIGRATION),
         ("0030_client_addon_status", CLIENT_ADDON_STATUS_MIGRATION),
         ("0031_server_runtime_state", SERVER_RUNTIME_STATE_MIGRATION),
+        ("0032_client_site_tags", CLIENT_SITE_TAGS_MIGRATION),
     ]
 }
 
@@ -3760,7 +3816,7 @@ mod repository_tests;
 pub type RegisteredClientTuple = (
     String, String, String, String, Option<String>, Option<i64>, Option<f32>, Option<i64>, Option<i64>,
     Option<i64>, Option<i64>, Option<String>, Option<String>, String, i64, Option<String>, Option<String>,
-    Option<i64>, Option<i64>, Option<String>, Option<String>, i64,
+    Option<i64>, Option<i64>, Option<String>, Option<String>, i64, Option<String>, Option<String>,
 );
 
 fn registered_client_tuple(row: &tokio_postgres::Row) -> PgResult<RegisteredClientTuple> {
@@ -3787,5 +3843,7 @@ fn registered_client_tuple(row: &tokio_postgres::Row) -> PgResult<RegisteredClie
         row.try_get(19)?,
         row.try_get(20)?,
         if row.try_get::<_, bool>(21)? { 1 } else { 0 },
+        row.try_get(22)?,
+        row.try_get(23)?,
     ))
 }

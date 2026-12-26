@@ -3,7 +3,7 @@
 <head><meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Digital Signage — Layout Editor</title>
-    <link rel="stylesheet" href="/css/main.css?v=20261226-read-only">
+    <link rel="stylesheet" href="/css/main.css?v=20261226-site-tags">
     <link rel="stylesheet" href="/css/editor.css?v=20261222-widget-data-scope">
     <link rel="stylesheet" href="/css/interactive-widgets.css?v=20261223-required-fields">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261222-data-pill-all">
@@ -290,6 +290,17 @@
                 <div style="display:flex;align-items:center;gap:.75rem;margin:0 0 1rem 0;padding:.75rem 1rem;border:1px solid var(--border,#30363d);border-radius:8px;background:var(--bg-card,#161b22);">
                     <button id="btn-create-virtual" class="btn btn-primary" type="button">＋ Create Virtual Client</button>
                     <span style="color:var(--text-muted,#9ca3af);font-size:.9rem;">Create a browser-based virtual player for testing layouts and displays.</span>
+                </div>
+                <div id="client-site-filters" class="client-site-filters">
+                    <label>Site
+                        <input type="search" id="client-filter-site" class="client-filter-input" list="client-site-options" placeholder="All sites" autocomplete="off">
+                    </label>
+                    <label>Building
+                        <input type="search" id="client-filter-building" class="client-filter-input" list="client-building-options" placeholder="All buildings" autocomplete="off">
+                    </label>
+                    <datalist id="client-site-options"></datalist>
+                    <datalist id="client-building-options"></datalist>
+                    <button type="button" id="btn-clear-site-filters" class="btn btn-ghost btn-sm">Clear site filters</button>
                 </div>
                 <div id="client-search-status" class="client-search-status" style="margin-bottom:1rem;">Showing known connected/seen clients.</div>
                 <div id="connected-clients-page-body" class="connected-clients-page-body">
@@ -1227,7 +1238,7 @@
 <script defer src="/js/printers-admin.js?v=20261226-label-sizes"></script>
 <script defer src="/js/label-editor.js?v=20261223-templates"></script>
 <script defer src="/js/templates-page.js?v=20261223-templates3"></script>
-<script defer src="/js/app.js?v=20261226-read-only"></script>
+<script defer src="/js/app.js?v=20261226-site-tags"></script>
 <script defer src="/js/data-tables.js?v=20261226-gdir-system"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>

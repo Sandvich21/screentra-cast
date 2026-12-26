@@ -34,6 +34,8 @@ pub struct CheckinClientContext {
     pub client_id: String,
     pub enrolled: bool,
     pub client_agent: bool,
+    pub site: Option<String>,
+    pub building: Option<String>,
 }
 
 /// Heartbeat payload observed by [`ClusterHooks::on_heartbeat`].
@@ -161,12 +163,17 @@ mod tests {
     struct RecordingHooks {
         heartbeats: Mutex<Vec<(String, HeartbeatReport)>>,
         unreachable: Mutex<Vec<(String, Vec<String>)>>,
+        checkins: Mutex<Vec<CheckinClientContext>>,
         inject_servers: bool,
         override_checkin_seconds: Option<u64>,
     }
 
     impl ClusterHooks for RecordingHooks {
-        fn on_checkin_response(&self, _client: &CheckinClientContext, response: &mut Value) {
+        fn on_checkin_response(&self, client: &CheckinClientContext, response: &mut Value) {
+            self.checkins
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .push(client.clone());
             if self.inject_servers {
                 response["servers"] = json!(["https://primary.example", "https://standby.example"]);
             }
@@ -283,6 +290,8 @@ mod tests {
             client_id: "kiosk-1".into(),
             enrolled: true,
             client_agent: true,
+            site: None,
+            building: None,
         };
         let mut response = json!({
             "id": "kiosk-1",
@@ -327,6 +336,8 @@ mod tests {
             client_id: "kiosk-2".into(),
             enrolled: false,
             client_agent: true,
+            site: None,
+            building: None,
         };
         let mut response = json!({"next_checkin_seconds": 24});
         hooks.on_checkin_response(&client, &mut response);
@@ -792,5 +803,275 @@ mod tests {
             json!(["https://primary.example", "https://standby.example"]),
             "hooks run after standalone servers are populated and may replace the list: {body}"
         );
+    }
+
+    async fn admin_session(repo: &crate::api::ClientRepository, username: &str) -> String {
+        let auth = crate::auth::AuthState::from_env();
+        let token = auth.issue_for(username, "admin");
+        let now = chrono::Utc::now().to_rfc3339();
+        crate::interactive_data::x(
+            repo,
+            "INSERT INTO users (id, username, display_name, role, password_hash, active, created_at, updated_at) VALUES (?1, ?2, ?2, 'admin', 'x', true, ?3, ?3)",
+            &[
+                crate::interactive_data::DVal::t(username),
+                crate::interactive_data::DVal::t(username),
+                crate::interactive_data::DVal::t(&now),
+            ],
+        )
+        .await
+        .unwrap();
+        crate::interactive_data::x(
+            repo,
+            "INSERT INTO sessions (token, username, expires_at, revoked) VALUES (?1, ?2, ?3, false)",
+            &[
+                crate::interactive_data::DVal::t(&token),
+                crate::interactive_data::DVal::t(username),
+                crate::interactive_data::DVal::i(chrono::Utc::now().timestamp() + 3600),
+            ],
+        )
+        .await
+        .unwrap();
+        token
+    }
+
+    async fn admin_http(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        token: &str,
+        body: Option<&str>,
+    ) -> (StatusCode, Value) {
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"));
+        if body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        let response = app
+            .clone()
+            .oneshot(req.body(Body::from(body.unwrap_or("").to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    #[tokio::test]
+    async fn admin_can_set_clear_and_filter_client_site_tags() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let repo = state.client_repository();
+        let admin = admin_session(&repo, "site-admin").await;
+        let app = crate::api::router(state);
+        let token_a = "a".repeat(32);
+        let token_b = "b".repeat(32);
+        let client_a = format!("site-a-{}", uuid::Uuid::new_v4().simple());
+        let client_b = format!("site-b-{}", uuid::Uuid::new_v4().simple());
+        let (status, _) = register_http(&app, &client_a, &token_a, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = register_http(&app, &client_b, &token_b, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let (status, listed) = admin_http(&app, "GET", "/api/clients", &admin, None).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let listed = listed.as_array().expect("default list is an array");
+        let untagged = listed.iter().find(|row| row["id"] == json!(client_a)).unwrap();
+        assert!(untagged.get("site").is_some(), "{untagged}");
+        assert!(untagged.get("building").is_some(), "{untagged}");
+        assert_eq!(untagged["site"], Value::Null);
+        assert_eq!(untagged["building"], Value::Null);
+
+        let (status, saved) = admin_http(
+            &app,
+            "PATCH",
+            &format!("/api/clients/{client_a}/site-tags"),
+            &admin,
+            Some(r#"{"site":"  HQ  ","building":"West"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+        assert_eq!(saved["site"], json!("HQ"));
+        assert_eq!(saved["building"], json!("West"));
+
+        let (status, filtered) =
+            admin_http(&app, "GET", "/api/clients?site=HQ", &admin, None).await;
+        assert_eq!(status, StatusCode::OK, "{filtered}");
+        let ids: Vec<_> = filtered
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["id"].as_str().unwrap().to_string())
+            .collect();
+        assert!(ids.contains(&client_a), "{ids:?}");
+        assert!(!ids.contains(&client_b), "{ids:?}");
+
+        let (status, both) = admin_http(
+            &app,
+            "GET",
+            "/api/clients?site=HQ&building=West",
+            &admin,
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{both}");
+        assert_eq!(both.as_array().unwrap().len(), 1);
+        assert_eq!(both[0]["id"], json!(client_a));
+
+        let (status, cleared) = admin_http(
+            &app,
+            "PATCH",
+            &format!("/api/clients/{client_a}/site-tags"),
+            &admin,
+            Some(r#"{"site":"","building":null}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{cleared}");
+        assert_eq!(cleared["site"], Value::Null);
+        assert_eq!(cleared["building"], Value::Null);
+
+        let events = repo.list_audit_events(20).await.unwrap();
+        assert!(
+            events.iter().any(|event| event.event_type == "client_site_tags"
+                && event.target.as_deref() == Some(client_a.as_str())),
+            "{events:?}"
+        );
+
+        let too_long = "x".repeat(65);
+        let (status, _) = admin_http(
+            &app,
+            "PATCH",
+            &format!("/api/clients/{client_a}/site-tags"),
+            &admin,
+            Some(&format!(r#"{{"site":"{too_long}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn heartbeat_site_hint_fills_null_site_and_never_overwrites_admin_tag() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let repo = state.client_repository();
+        let admin = admin_session(&repo, "hint-admin").await;
+        let app = crate::api::router(state);
+        let token = "h".repeat(32);
+        let client_id = format!("site-hint-{}", uuid::Uuid::new_v4().simple());
+
+        let (status, first) =
+            register_http(&app, &client_id, &token, json!({"site": "  Campus  "})).await;
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(first["site"], json!("Campus"));
+
+        let (status, saved) = admin_http(
+            &app,
+            "PATCH",
+            &format!("/api/clients/{client_id}/site-tags"),
+            &admin,
+            Some(r#"{"site":"HQ","building":"A"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{saved}");
+
+        let (status, second) =
+            register_http(&app, &client_id, &token, json!({"site": "Other"})).await;
+        assert_eq!(status, StatusCode::OK, "{second}");
+        assert_eq!(second["site"], json!("HQ"));
+        assert_eq!(second["building"], json!("A"));
+
+        let (status, omitted) = register_http(&app, &client_id, &token, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{omitted}");
+        assert_eq!(omitted["site"], json!("HQ"));
+    }
+
+    #[tokio::test]
+    async fn cluster_hooks_see_client_site_and_building() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let recorder = Arc::new(RecordingHooks::default());
+        let state = crate::test_db::runtime_state()
+            .await
+            .with_cluster_hooks(recorder.clone());
+        let repo = state.client_repository();
+        let admin = admin_session(&repo, "hook-admin").await;
+        let app = crate::api::router(state);
+        let token = "c".repeat(32);
+        let client_id = format!("site-hook-{}", uuid::Uuid::new_v4().simple());
+        let (status, _) = register_http(&app, &client_id, &token, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = admin_http(
+            &app,
+            "PATCH",
+            &format!("/api/clients/{client_id}/site-tags"),
+            &admin,
+            Some(r#"{"site":"HQ","building":"West"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, body) = register_http(&app, &client_id, &token, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let seen = recorder
+            .checkins
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let last = seen.last().expect("check-in context");
+        assert_eq!(last.client_id, client_id);
+        assert_eq!(last.site.as_deref(), Some("HQ"));
+        assert_eq!(last.building.as_deref(), Some("West"));
+    }
+
+    #[tokio::test]
+    async fn read_only_maintenance_blocks_site_tag_writes() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+        let state = crate::test_db::runtime_state().await;
+        let repo = state.client_repository();
+        let admin = admin_session(&repo, "maint-site-admin").await;
+        let app = crate::api::router(state);
+        let token = "m".repeat(32);
+        let client_id = format!("site-maint-{}", uuid::Uuid::new_v4().simple());
+        let (status, _) = register_http(&app, &client_id, &token, json!({})).await;
+        assert_eq!(status, StatusCode::OK);
+
+        _maint.enable(Some("site tags"));
+        let (status, body) = admin_http(
+            &app,
+            "PATCH",
+            &format!("/api/clients/{client_id}/site-tags"),
+            &admin,
+            Some(r#"{"site":"HQ"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"], json!("maintenance_read_only"));
+
+        let (status, listed) = admin_http(&app, "GET", "/api/clients", &admin, None).await;
+        assert_eq!(status, StatusCode::OK, "{listed}");
+        let row = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == json!(client_id))
+            .unwrap();
+        assert_eq!(row["site"], Value::Null);
     }
 }

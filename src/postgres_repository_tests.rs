@@ -766,7 +766,91 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         let from_list = listed.iter().find(|row| row.0 == "two").expect("listed");
         assert_eq!((&two.0, &two.1, &two.2, &two.13), (&from_list.0, &from_list.1, &from_list.2, &from_list.13));
         assert_eq!(two.1, "Two");
+        assert!(two.22.is_none() && two.23.is_none(), "untagged clients stay NULL");
         assert!(db.get_registered_client("missing").await.expect("get").is_none());
+    }
+
+    #[tokio::test]
+    async fn migration_0032_adds_client_site_and_building_tags() {
+        let db = crate::test_db::store().await;
+        let columns: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'clients' AND column_name IN ('site', 'building') ORDER BY column_name",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(columns, vec!["building".to_string(), "site".to_string()]);
+        let index: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_clients_site'",
+                &[],
+            )
+            .await
+            .expect("site index")
+            .get(0);
+        assert!(index.contains("site"), "{index}");
+        let versions: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(versions.iter().any(|version| version == "0032_client_site_tags"));
+    }
+
+    #[tokio::test]
+    async fn client_site_tags_can_be_set_cleared_and_hinted_without_overwrite() {
+        let db = crate::test_db::store().await;
+        sql(&db, "INSERT INTO clients (id, name, address, last_seen) VALUES ('kiosk-a', 'Lobby', '10.0.0.1', '2026-10-01T00:00:00Z'), ('kiosk-b', 'Hall', '10.0.0.2', '2026-10-01T00:00:00Z')").await;
+
+        assert!(db.set_client_site_tags("kiosk-a", Some("HQ"), Some("West")).await.unwrap());
+        assert_eq!(
+            db.get_client_site_tags("kiosk-a").await.unwrap(),
+            Some((Some("HQ".into()), Some("West".into())))
+        );
+        let listed = db.list_registered_clients().await.unwrap();
+        let row = listed.iter().find(|row| row.0 == "kiosk-a").unwrap();
+        assert_eq!(row.22.as_deref(), Some("HQ"));
+        assert_eq!(row.23.as_deref(), Some("West"));
+
+        assert!(db.apply_client_site_hint("kiosk-a", "Campus").await.unwrap() == false);
+        assert_eq!(
+            db.get_client_site_tags("kiosk-a").await.unwrap().unwrap().0.as_deref(),
+            Some("HQ"),
+            "heartbeat hint must not overwrite an admin-assigned site"
+        );
+
+        assert!(db.apply_client_site_hint("kiosk-b", "Campus").await.unwrap());
+        assert_eq!(
+            db.get_client_site_tags("kiosk-b").await.unwrap(),
+            Some((Some("Campus".into()), None))
+        );
+        assert!(!db.apply_client_site_hint("kiosk-b", "Other").await.unwrap());
+        assert_eq!(
+            db.get_client_site_tags("kiosk-b").await.unwrap().unwrap().0.as_deref(),
+            Some("Campus")
+        );
+
+        assert!(db.set_client_site_tags("kiosk-a", None, None).await.unwrap());
+        assert_eq!(
+            db.get_client_site_tags("kiosk-a").await.unwrap(),
+            Some((None, None))
+        );
+        assert!(!db.set_client_site_tags("missing", Some("HQ"), None).await.unwrap());
     }
 
     #[tokio::test]

@@ -945,6 +945,7 @@ mod authorization_tests {
         assert!(!role_has_capability("viewer", "data_view"));
         assert!(role_has_capability("admin", "data_pii_view"));
         assert_eq!(required_capability("/api/clients/one/nudge", "POST"), "control_clients");
+        assert_eq!(required_capability("/api/clients/one/site-tags", "PATCH"), "control_clients");
         assert_eq!(required_capability("/api/clients/one/assignment", "PUT"), "assign_clients");
         assert_eq!(required_capability("/api/backups", "GET"), "manage_backups");
         assert_eq!(required_capability("/api/version/update/apply", "POST"), "server_update");

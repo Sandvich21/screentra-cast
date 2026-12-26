@@ -744,7 +744,12 @@ mod tests {
         );
         assert_eq!(pending_flush_count(), 1);
 
-        let listed = crate::api::connected_clients(axum::extract::State(repository.clone())).await;
+        let listed = crate::api::connected_clients(
+            axum::extract::State(repository.clone()),
+            axum::extract::Query(crate::api::ClientListQuery::default()),
+        )
+        .await
+        .expect("dashboard list");
         let overlay = listed
             .0
             .iter()
