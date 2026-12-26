@@ -373,6 +373,7 @@ pub(crate) async fn create_backup_archive(
     if wait_for_remote_ack {
         wait_for_running_server_quiesce().await?;
     }
+    crate::heartbeat_buffer::flush_before_backup(store).await?;
 
     let id = Uuid::new_v4().to_string();
     let now = Utc::now().to_rfc3339();

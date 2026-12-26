@@ -186,16 +186,33 @@ impl ClientRepository {
         }
     }
 
-    async fn list_registered_clients(&self) -> Result<Vec<RegisteredClientRow>, String> {
+    pub(crate) async fn list_registered_clients_from_db(&self) -> Result<Vec<RegisteredClientRow>, String> {
         match self {
             Self::Postgres(db) => db.list_registered_clients().await,
         }
     }
 
-    async fn get_registered_client(&self, id: &str) -> Result<Option<RegisteredClientRow>, String> {
+    async fn list_registered_clients(&self) -> Result<Vec<RegisteredClientRow>, String> {
+        let mut rows = self.list_registered_clients_from_db().await?;
+        crate::heartbeat_buffer::overlay_registered_rows(&mut rows);
+        Ok(rows)
+    }
+
+    pub(crate) async fn get_registered_client_from_db(
+        &self,
+        id: &str,
+    ) -> Result<Option<RegisteredClientRow>, String> {
         match self {
             Self::Postgres(db) => db.get_registered_client(id).await,
         }
+    }
+
+    async fn get_registered_client(&self, id: &str) -> Result<Option<RegisteredClientRow>, String> {
+        let mut row = self.get_registered_client_from_db(id).await?;
+        if let Some(row) = row.as_mut() {
+            crate::heartbeat_buffer::overlay_registered_row(row);
+        }
+        Ok(row)
     }
 
     async fn register_client(
@@ -205,13 +222,22 @@ impl ClientRepository {
     ) -> Result<(), String> {
         match self {
             Self::Postgres(db) => db.register_client(client, displays).await,
+        }?;
+        crate::heartbeat_buffer::invalidate_auth(&client.id);
+        Ok(())
+    }
+
+    pub(crate) async fn get_client_auth_token_hash_from_db(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<String>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_auth_token_hash(client_id).await,
         }
     }
 
     async fn get_client_auth_token_hash(&self, client_id: &str) -> Result<Option<String>, String> {
-        match self {
-            Self::Postgres(db) => db.get_client_auth_token_hash(client_id).await,
-        }
+        crate::heartbeat_buffer::cached_token_hash(self, client_id).await
     }
 
     pub(crate) async fn get_display_assignment_and_last_seen(
@@ -219,12 +245,16 @@ impl ClientRepository {
         client_id: &str,
         display_index: i64,
     ) -> Result<Option<(Option<String>, String)>, String> {
-        match self {
+        let mut row = match self {
             Self::Postgres(db) => db
                 .get_display_assignment_and_last_seen(client_id, display_index)
                 .await
                 .map(Some),
+        }?;
+        if let Some((_, last_seen)) = row.as_mut() {
+            crate::heartbeat_buffer::overlay_display_last_seen_value(client_id, last_seen);
         }
+        Ok(row)
     }
 
     async fn get_display_state(&self) -> Result<DisplayState, String> {
@@ -291,14 +321,34 @@ impl ClientRepository {
     }
 
     pub(crate) async fn count_stale_clients(&self, threshold_secs: i64) -> Result<i64, String> {
-        match self {
-            Self::Postgres(db) => db.count_stale_clients(threshold_secs).await,
+        let rows = self.list_registered_clients().await?;
+        let threshold = chrono::Duration::seconds(threshold_secs.max(0));
+        let cutoff = Utc::now() - threshold;
+        let mut stale = 0i64;
+        for row in rows {
+            if row.21 != 0 {
+                continue;
+            }
+            let last_seen = row.13.trim();
+            if last_seen.is_empty() {
+                continue;
+            }
+            if let Ok(seen) = chrono::DateTime::parse_from_rfc3339(last_seen) {
+                if seen.with_timezone(&Utc) < cutoff {
+                    stale += 1;
+                }
+            }
         }
+        Ok(stale)
     }
-    async fn set_client_enrolled(&self, client_id: &str) -> Result<bool, String> {
-        match self {
+    pub(crate) async fn set_client_enrolled(&self, client_id: &str) -> Result<bool, String> {
+        let changed = match self {
             Self::Postgres(db) => db.set_client_enrolled(client_id).await,
+        }?;
+        if changed {
+            crate::heartbeat_buffer::invalidate_client(client_id);
         }
+        Ok(changed)
     }
 
     async fn get_client_virtual_flag(&self, client_id: &str) -> Result<Option<bool>, String> {
@@ -839,13 +889,22 @@ impl ClientRepository {
             }
         }
 
-    pub(crate) async fn list_client_displays(
+    pub(crate) async fn list_client_displays_from_db(
         &self,
         client_id: &str,
     ) -> Result<(bool, Option<String>, Vec<crate::records::ClientDisplayRecord>), String> {
         match self {
             Self::Postgres(db) => db.list_client_displays(client_id).await,
         }
+    }
+
+    pub(crate) async fn list_client_displays(
+        &self,
+        client_id: &str,
+    ) -> Result<(bool, Option<String>, Vec<crate::records::ClientDisplayRecord>), String> {
+        let (is_virtual, layout, mut displays) = self.list_client_displays_from_db(client_id).await?;
+        crate::heartbeat_buffer::overlay_display_last_seen(client_id, &mut displays);
+        Ok((is_virtual, layout, displays))
     }
 
     pub(crate) async fn get_layout_sets_for_layouts(
@@ -910,15 +969,23 @@ impl ClientRepository {
     }
 
     async fn delete_virtual_client(&self, id: &str) -> Result<bool, String> {
-        match self {
+        let deleted = match self {
             Self::Postgres(db) => db.delete_virtual_client(id).await,
+        }?;
+        if deleted {
+            crate::heartbeat_buffer::invalidate_client(id);
         }
+        Ok(deleted)
     }
 
-    async fn delete_client(&self, id: &str) -> Result<bool, String> {
-        match self {
+    pub(crate) async fn delete_client(&self, id: &str) -> Result<bool, String> {
+        let deleted = match self {
             Self::Postgres(db) => db.delete_client(id).await,
+        }?;
+        if deleted {
+            crate::heartbeat_buffer::invalidate_client(id);
         }
+        Ok(deleted)
     }
 
     pub(crate) async fn queue_client_command(
@@ -6862,24 +6929,24 @@ async fn delete_user(
 }
 
 #[derive(Debug, Serialize)]
-struct ConnectedClientInfo {
-    id: String,
+pub(crate) struct ConnectedClientInfo {
+    pub(crate) id: String,
     pairing_code: String,
     name: String,
     address: String,
     role: String,
-    status: String,
+    pub(crate) status: String,
     enrolled: bool,
     version: Option<String>,
     uptime_seconds: Option<u64>,
-    cpu_usage: Option<f32>,
+    pub(crate) cpu_usage: Option<f32>,
     memory_used: Option<u64>,
     memory_total: Option<u64>,
     disk_used: Option<u64>,
     disk_total: Option<u64>,
     active_layout_id: Option<String>,
     assigned_layout_id: Option<String>,
-    last_seen: String,
+    pub(crate) last_seen: String,
     last_command_result: Option<serde_json::Value>,
     last_command_at: Option<String>,
     max_displays: Option<i64>,
@@ -6924,7 +6991,7 @@ struct VirtualClientResponse {
 #[derive(Debug, Deserialize)]struct SetVirtualClientLayoutRequest {    layout_id: Option<String>,}
 
 #[derive(Debug, Deserialize)]
-struct ClientRegisterRequest {
+pub(crate) struct ClientRegisterRequest {
     client_id: Option<String>,
     hostname: Option<String>,
     address: Option<String>,
@@ -7032,7 +7099,7 @@ async fn adopt_client(
     Ok(AxumJson(serde_json::json!({"id": id, "enrolled": true})))
 }
 
-async fn connected_clients(State(repository): State<ClientRepository>) -> AxumJson<Vec<ConnectedClientInfo>> {
+pub(crate) async fn connected_clients(State(repository): State<ClientRepository>) -> AxumJson<Vec<ConnectedClientInfo>> {
     let _ = refresh_checkin_policy(&repository).await;
     let rows = repository.list_registered_clients().await.unwrap_or_default();
     AxumJson(collect_connected_clients_from_rows(rows, false))
@@ -7990,9 +8057,7 @@ fn command_queue_http_error(error: String) -> (StatusCode, String) {
 }
 
 fn hash_client_auth_token(token: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(token.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::heartbeat_buffer::hash_client_auth_token(token)
 }
 
 fn client_auth_token_matches(expected_hash: &str, supplied: &str) -> bool {
@@ -8578,7 +8643,7 @@ async fn publish_scene_to_client(
 }
 
 #[derive(Debug, Serialize, Clone)]
-struct ClientDisplayInfo {
+pub(crate) struct ClientDisplayInfo {
     client_id: String,
     display_index: i64,
     connector: Option<String>,
@@ -8589,9 +8654,9 @@ struct ClientDisplayInfo {
     enabled: bool,
     assigned_layout_id: Option<String>,
     active_layout_id: Option<String>,
-    last_seen: String,
+    pub(crate) last_seen: String,
     last_error: Option<String>,
-    status: String,
+    pub(crate) status: String,
     port: i64,
     orientation: String,
     control_method: String,
@@ -8761,7 +8826,7 @@ async fn layout_propagation_status(
     })))
 }
 
-async fn list_client_displays(
+pub(crate) async fn list_client_displays(
     State(repository): State<ClientRepository>,
     Extension(auth): Extension<crate::auth::AuthState>,
     headers: HeaderMap,
@@ -9651,7 +9716,7 @@ fn validate_client_registration_payload(
     Ok(())
 }
 
-async fn register_client(
+pub(crate) async fn register_client(
     State(repository): State<ClientRepository>,
     Json(payload): Json<ClientRegisterRequest>,
 ) -> Result<AxumJson<ConnectedClientInfo>, (StatusCode, String)> {
@@ -9679,19 +9744,14 @@ async fn register_client(
         .client_id
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| format!("player-{}", address.replace('.', "-")));
-    let stored_hash = repository
-        .get_client_auth_token_hash(&id)
+    let cached_auth = crate::heartbeat_buffer::lookup_client_auth(&repository, &id)
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "client authentication lookup failed".to_string()))?;
-    let existing_client = repository
-        .list_registered_clients()
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "client registration lookup failed".to_string()))?
-        .into_iter()
-        .find(|row| row.0 == id);
-    let was_enrolled = existing_client.as_ref().map(|row| row.14 != 0).unwrap_or(false);
+    let stored_hash = cached_auth.token_hash.clone();
+    let existing_client = cached_auth.exists;
+    let was_enrolled = cached_auth.enrolled;
     let client_auth_token_hash = client_auth_token.map(hash_client_auth_token);
-    if existing_client.is_some() && stored_hash.is_none() {
+    if existing_client && stored_hash.is_none() {
         // Existing legacy rows without a token must be claimed through the
         // authenticated admin enrollment flow. Otherwise anyone who learns a
         // client ID can win the first-registration race and set its token.
@@ -9774,35 +9834,50 @@ async fn register_client(
                 gpu_driver: disp.gpu_driver.clone(),
                 drm_device: disp.drm_device.clone(),
             }).collect::<Vec<_>>();
-    if let Err(_error) = repository
-        .register_client(&client_record, &display_records)
-        .await
-    {
-        if let Some((action, _ok)) = command_result.as_ref() {
-            let _ = repository
-                .record_audit_event(
-                    Some(&id),
-                    Some("client"),
-                    "client_command_result",
-                    Some(&id),
-                    "failure",
-                    Some("heartbeat result persistence failed"),
-                    &now,
-                )
-                .await;
-            let _ = repository
-                .record_audit_event(
-                    Some(&id),
-                    Some("client"),
-                    "client_command_ack",
-                    Some(&id),
-                    "failure",
-                    Some(&format!("action={action}")),
-                    &now,
-                )
-                .await;
+    let write_through = crate::heartbeat_buffer::requires_write_through(
+        &cached_auth,
+        &client_record,
+        &display_records,
+        payload.last_command_result.is_some(),
+    );
+    crate::heartbeat_buffer::record_heartbeat(&client_record, &display_records, write_through);
+    if write_through {
+        if let Err(_error) = repository
+            .register_client(&client_record, &display_records)
+            .await
+        {
+            if let Some((action, _ok)) = command_result.as_ref() {
+                let _ = repository
+                    .record_audit_event(
+                        Some(&id),
+                        Some("client"),
+                        "client_command_result",
+                        Some(&id),
+                        "failure",
+                        Some("heartbeat result persistence failed"),
+                        &now,
+                    )
+                    .await;
+                let _ = repository
+                    .record_audit_event(
+                        Some(&id),
+                        Some("client"),
+                        "client_command_ack",
+                        Some(&id),
+                        "failure",
+                        Some(&format!("action={action}")),
+                        &now,
+                    )
+                    .await;
+            }
+            crate::heartbeat_buffer::invalidate_client(&id);
+            return Err(internal_server_error());
         }
-        return Err(internal_server_error());
+        crate::heartbeat_buffer::remember_auth_after_write(
+            &client_record,
+            &display_records,
+            was_enrolled,
+        );
     }
     if let Some((action, ok)) = command_result.as_ref() {
         let outcome = if *ok { "success" } else { "failure" };
@@ -13686,7 +13761,8 @@ struct RateLimitLayerState {
 /// Returns 429 with `Retry-After: <secs>` when the bucket is exhausted.
 /// Buckets:
 /// - /api/files/*: 60 requests / 60 seconds / IP
-/// - client registration/polling traffic: 120 requests / 60 seconds / IP
+/// - client registration/polling traffic: 120 requests / 60 seconds / authenticated client id
+///   (source IP when the caller is unauthenticated)
 /// - authenticated client-control mutations: 30 requests / 60 seconds / IP
 /// - /api/interactive/submit, /api/data/submit: 60 requests / 60 seconds / IP each
 /// - /api/ics-proxy: 30 requests / 300 seconds / IP
@@ -13720,10 +13796,12 @@ async fn rate_limit_files_layer(
         return next.run(req).await;
     };
     let ip = crate::auth::client_ip(req.headers(), crate::auth::peer_addr(req.extensions()));
-    match layer_state
-        .limiter
-        .check(&format!("{}:{}", bucket, ip), policy)
-    {
+    let (req, key) = if bucket == "clients" {
+        clients_rate_limit_key(req, &layer_state, &ip).await
+    } else {
+        (req, format!("{}:{}", bucket, ip))
+    };
+    match layer_state.limiter.check(&key, policy) {
         crate::rate_limit::Decision::Allow => next.run(req).await,
         crate::rate_limit::Decision::Deny { retry_after_secs } => {
             if bucket == "client_control" {
@@ -13755,6 +13833,87 @@ async fn rate_limit_files_layer(
                 .into_response()
         }
     }
+}
+
+fn client_id_from_clients_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/clients/")?;
+    let id = rest.split('/').next().unwrap_or("");
+    if id.is_empty()
+        || matches!(
+            id,
+            "register" | "search" | "assign-bulk" | "command-bulk" | "diagnostics" | "virtual"
+        )
+    {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn client_token_from_request(headers: &HeaderMap, body: Option<&[u8]>) -> Option<String> {
+    if let Some(token) = headers
+        .get("X-SCREENTRA-CLIENT-TOKEN")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| (32..=256).contains(&value.len()) && value.is_ascii())
+    {
+        return Some(token.to_string());
+    }
+    let body = body?;
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    value
+        .get("client_auth_token")
+        .and_then(|token| token.as_str())
+        .filter(|token| (32..=256).contains(&token.len()) && token.is_ascii())
+        .map(str::to_string)
+}
+
+async fn clients_rate_limit_key(
+    req: axum::extract::Request,
+    layer_state: &RateLimitLayerState,
+    ip: &str,
+) -> (axum::extract::Request, String) {
+    let path = req.uri().path().to_string();
+    let mut client_id = client_id_from_clients_path(&path);
+    let mut body_bytes = None;
+    let req = if path == "/api/clients/register" {
+        let (parts, body) = req.into_parts();
+        match axum::body::to_bytes(body, 256 * 1024).await {
+            Ok(bytes) => {
+                if client_id.is_none() {
+                    client_id = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("client_id")
+                                .and_then(|id| id.as_str())
+                                .map(str::trim)
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_string)
+                        });
+                }
+                body_bytes = Some(bytes.clone());
+                axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))
+            }
+            Err(_) => axum::extract::Request::from_parts(parts, axum::body::Body::empty()),
+        }
+    } else {
+        req
+    };
+    if let (Some(client_id), Some(token)) = (
+        client_id,
+        client_token_from_request(req.headers(), body_bytes.as_deref()),
+    ) {
+        if crate::heartbeat_buffer::authenticated_client_id(
+            &layer_state.runtime_state.client_repository(),
+            &client_id,
+            &token,
+        )
+        .await
+        {
+            return (req, format!("clients:id:{client_id}"));
+        }
+    }
+    (req, format!("clients:{ip}"))
 }
 
 /// Tower layer that sets a Content-Security-Policy header on every response.

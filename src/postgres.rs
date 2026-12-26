@@ -3338,16 +3338,11 @@ impl PostgresStore {
         Ok(())
     }
 
-    pub async fn register_client(
-        &self,
+    async fn persist_client_registration(
+        transaction: &tokio_postgres::Transaction<'_>,
         client: &ClientRegistration,
         displays: &[ClientDisplayRegistration],
     ) -> Result<(), String> {
-        let mut transaction_client = self.db().await?;
-        let transaction = transaction_client
-            .transaction()
-            .await
-            .map_err(|error| format!("begin client registration: {error}"))?;
         let version = client.version.as_deref();
         let active_layout_id = client.active_layout_id.as_deref();
         let last_command_result = client.last_command_result.as_deref();
@@ -3453,6 +3448,20 @@ impl PostgresStore {
                 .await
                 .map_err(|error| format!("register client display: {error}"))?;
         }
+        Ok(())
+    }
+
+    pub async fn register_client(
+        &self,
+        client: &ClientRegistration,
+        displays: &[ClientDisplayRegistration],
+    ) -> Result<(), String> {
+        let mut transaction_client = self.db().await?;
+        let transaction = transaction_client
+            .transaction()
+            .await
+            .map_err(|error| format!("begin client registration: {error}"))?;
+        Self::persist_client_registration(&transaction, client, displays).await?;
         // Commit through the Transaction handle: a raw "COMMIT" leaves the handle thinking it is
         // still open, so its Drop sent a ROLLBACK and PostgreSQL logged "there is no transaction in
         // progress" on every heartbeat.
@@ -3460,6 +3469,29 @@ impl PostgresStore {
             .commit()
             .await
             .map_err(|error| format!("commit client registration: {error}"))
+    }
+
+    /// Persist many buffered heartbeats in one transaction: clients last_seen/metrics,
+    /// display upserts, and client_heartbeats history rows.
+    pub async fn flush_buffered_heartbeats(
+        &self,
+        entries: &[(ClientRegistration, Vec<ClientDisplayRegistration>)],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut transaction_client = self.db().await?;
+        let transaction = transaction_client
+            .transaction()
+            .await
+            .map_err(|error| format!("begin heartbeat flush: {error}"))?;
+        for (client, displays) in entries {
+            Self::persist_client_registration(&transaction, client, displays).await?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| format!("commit heartbeat flush: {error}"))
     }
 
     pub async fn client_registration_round_trip_probe(&self) -> Result<(), String> {

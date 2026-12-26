@@ -44,6 +44,8 @@ pub const POLICY_AUTH_LOGIN: Policy = Policy::new(5, Duration::from_secs(300));
 /// All admin login attempts per source address, across accounts.
 pub const POLICY_AUTH_LOGIN_IP: Policy = Policy::new(30, Duration::from_secs(300));
 pub const POLICY_FILES: Policy = Policy::new(60, Duration::from_secs(60));
+/// Client registration and `/api/clients/*` polling. Keyed by authenticated
+/// client id when the caller presents a matching token, otherwise by source IP.
 pub const POLICY_REGISTER: Policy = Policy::new(120, Duration::from_secs(60));
 /// Per-IP cap for authenticated client-control mutations. This is deliberately
 /// tighter than the general client bucket because each accepted request can

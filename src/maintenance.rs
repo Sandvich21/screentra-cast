@@ -180,8 +180,25 @@ pub fn backup_ack_present() -> bool {
 /// Poll the lock file so a CLI `--backup-create` can pause a running server.
 pub fn spawn_backup_quiesce_poller() {
     tokio::spawn(async move {
+        let mut flushed_for_lock = false;
         loop {
-            acknowledge_backup_lock_from_server();
+            let locked = backup_lock_present();
+            REMOTE_BACKUP_QUIESCE.store(locked, Ordering::SeqCst);
+            if locked {
+                if !flushed_for_lock {
+                    if let Err(error) = crate::heartbeat_buffer::flush_on_shutdown().await {
+                        log::warn!("heartbeat flush before backup snapshot failed: {error}");
+                    } else {
+                        flushed_for_lock = true;
+                        acknowledge_backup_lock_from_server();
+                    }
+                } else {
+                    acknowledge_backup_lock_from_server();
+                }
+            } else {
+                flushed_for_lock = false;
+                acknowledge_backup_lock_from_server();
+            }
             tokio::time::sleep(std::time::Duration::from_millis(BACKUP_POLL_MS)).await;
         }
     });
