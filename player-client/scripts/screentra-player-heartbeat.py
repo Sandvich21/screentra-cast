@@ -24,6 +24,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from urllib.parse import quote, urlparse
 import importlib.util
@@ -1318,12 +1319,76 @@ def _preserve_cached_layout_on_empty_config(cache_dir, config_path, data):
     return False
 
 
+def _config_cache_path(cache_dir, display_index):
+    return Path(cache_dir, 'client-config.json' if display_index == 0 else f'display-config-{display_index}.json')
+
+
+def _config_etag_path(cache_dir, display_index):
+    return Path(cache_dir, 'client-config.etag' if display_index == 0 else f'display-config-{display_index}.etag')
+
+
+def _read_cached_etag(cache_dir, display_index):
+    path = _config_etag_path(cache_dir, display_index)
+    try:
+        value = path.read_text(encoding='utf-8').strip()
+    except (OSError, UnicodeError):
+        return ''
+    return value if value and len(value) <= 128 and '\n' not in value else ''
+
+
+def _write_cached_etag(cache_dir, display_index, etag):
+    if not etag:
+        return
+    _ensure_real_directory(Path(cache_dir), create=True)
+    _atomic_write_text(_config_etag_path(cache_dir, display_index), etag.strip() + '\n')
+
+
+def _response_etag(response):
+    headers = getattr(response, 'headers', None)
+    if headers is None:
+        return ''
+    getter = getattr(headers, 'get', None)
+    if not callable(getter):
+        return ''
+    value = getter('ETag') or getter('Etag') or getter('etag') or ''
+    return str(value).strip()
+
+
+def _cached_config_body(cache_dir, display_index):
+    try:
+        cached = _read_cache_json(_config_cache_path(cache_dir, display_index), None)
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+        return None
+    return cached if isinstance(cached, dict) else None
+
+
 def fetch_config(server, client_id, cache_dir, display_index=0, config_pattern='assigned-layout-display-{index}.json'):
     url = server.rstrip('/') + '/api/clients/' + quote(client_id, safe='') + '/displays/' + str(display_index) + '/config'
     try:
-        req = urllib.request.Request(url, headers=client_auth_headers())
-        with urlopen_ripley(req, timeout=10) as r:
-            data = _parse_server_json(_read_bounded_response(r, MAX_JSON_FILE_BYTES))
+        headers = dict(client_auth_headers())
+        cached_etag = _read_cached_etag(cache_dir, display_index)
+        cached_body = _cached_config_body(cache_dir, display_index)
+        if cached_etag and cached_body is not None:
+            headers['If-None-Match'] = cached_etag
+        req = urllib.request.Request(url, headers=headers)
+        data = None
+        response_etag = ''
+        try:
+            with urlopen_ripley(req, timeout=10) as r:
+                status = getattr(r, 'status', None) or getattr(r, 'code', 200)
+                response_etag = _response_etag(r)
+                if status == 304:
+                    data = cached_body
+                else:
+                    data = _parse_server_json(_read_bounded_response(r, MAX_JSON_FILE_BYTES))
+        except urllib.error.HTTPError as error:
+            if error.code == 304:
+                data = cached_body
+                response_etag = _response_etag(error)
+            else:
+                raise
+        if data is None:
+            raise ValueError('config cache is empty after 304')
         # Preserve theme (set by heartbeat from local config, sent to server)
         # so it survives across config sync cycles.
         prev_path = Path(cache_dir, 'client-config.json')
@@ -1351,6 +1416,10 @@ def fetch_config(server, client_id, cache_dir, display_index=0, config_pattern='
             pass
         if config_text is not None:
             _atomic_write_text_if_changed(config_path, config_text)
+        if response_etag:
+            _write_cached_etag(cache_dir, display_index, response_etag)
+        elif cached_etag:
+            _write_cached_etag(cache_dir, display_index, cached_etag)
         target = config_pattern.format(index=display_index)
         if data.get('layout') is not None:
             # backwards-compat: also write the canonical index=0 name

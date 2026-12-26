@@ -2172,6 +2172,7 @@ async fn update_layout(
         .save_layout(&layout)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::response_cache::invalidate_layout(&layout.id);
     if let Err(error) = crate::interactive_data::sync_layout_bindings(&repository, &layout).await {
         log::warn!("could not index data field bindings for layout {}: {error}", layout.id);
     }
@@ -2338,6 +2339,7 @@ async fn publish_snapshot(
             reload_queued += 1;
         }
     }
+    crate::response_cache::invalidate_layout(id);
     log::info!("layout published layout_id={} revision={} refresh_epoch={} reload_queued={} restored_from={:?}", id, revision.revision, epoch, reload_queued, restored_from);
     Ok(serde_json::json!({
         "layout_id": id,
@@ -2359,6 +2361,7 @@ async fn delete_layout(
         .delete_layout(&id)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::response_cache::invalidate_layout(&id);
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2461,6 +2464,7 @@ async fn set_display_state(
             .await
             .map_err(|_| internal_server_error())?;
     }
+    crate::response_cache::invalidate_all();
     Ok(AxumJson(state))
 }
 
@@ -2480,6 +2484,7 @@ async fn delete_display_state(
         .delete_display_assignment(&display)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::response_cache::invalidate_all();
     Ok(AxumJson(
         serde_json::json!({"deleted": rows, "display": display}),
     ))
@@ -2559,10 +2564,11 @@ async fn audit_addon_event(
 async fn get_addon_data_channel(
     Path((addon_id, channel)): Path<(String, String)>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    headers: HeaderMap,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     // Add-on widget runtime (Phase 2a); `None` unless SCREENTRA_CAST_ADDON_WIDGETS is set.
     if let Some(response) =
-        crate::addon_runtime::http::data_response(&addon_id, &channel, raw_query.as_deref()).await
+        crate::addon_runtime::http::data_response(&addon_id, &channel, raw_query.as_deref(), &headers).await
     {
         return Ok(response);
     }
@@ -2622,6 +2628,7 @@ async fn set_addon_storage(
             log::error!("addon storage write failed: {error}");
             internal_server_error()
         })?;
+    crate::response_cache::invalidate_addon(&addon_id);
     Ok(AxumJson(value))
 }
 
@@ -2638,6 +2645,7 @@ async fn delete_addon_storage(
         log::error!("addon storage delete failed: {error}");
         internal_server_error()
     })?;
+    crate::response_cache::invalidate_addon(&addon_id);
     Ok(AxumJson(serde_json::json!({ "deleted": deleted })))
 }
 
@@ -3152,6 +3160,7 @@ async fn set_addon_enabled_audited(
     let event_type = if enabled { "addon.enable" } else { "addon.disable" };
     match crate::addons::set_enabled(id, enabled) {
         Ok(record) => {
+            crate::response_cache::invalidate_addon(id);
             audit_addon_event(state, principal, event_type, id, "success", &format!("version={}", record.manifest.version)).await;
             Ok(AxumJson(record))
         }
@@ -3196,6 +3205,7 @@ async fn delete_addon(
         audit_addon_event(&state, &principal, "addon.remove", &id, "failure", "rejected").await;
         return Err(addon_error_response(error));
     }
+    crate::response_cache::invalidate_addon(&id);
     log::info!("removed addon id={} storage_rows={deleted_storage}", id);
     audit_addon_event(&state, &principal, "addon.remove", &id, "success", &format!("storage_rows={deleted_storage}")).await;
     Ok(StatusCode::NO_CONTENT)
@@ -3224,6 +3234,7 @@ async fn bump_refresh(
         .bump_refresh_epoch()
         .await
         .map_err(|_| internal_server_error())?;
+    crate::response_cache::invalidate_all();
     Ok(AxumJson(serde_json::json!({"epoch": epoch})))
 }
 
@@ -5062,6 +5073,7 @@ async fn update_layout_set(
             eprintln!("update_layout_set error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    crate::response_cache::invalidate_all();
     match repository.get_layout_set(&id).await {
         Ok(Some(s)) => Ok(Json(s)),
         Ok(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -5080,6 +5092,7 @@ async fn delete_layout_set(
         return StatusCode::BAD_REQUEST;
     }
     if repository.delete_layout_set(&id).await.is_ok() {
+        crate::response_cache::invalidate_all();
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
@@ -5119,6 +5132,7 @@ async fn replace_layout_set_entries(
             eprintln!("replace_layout_set_entries error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    crate::response_cache::invalidate_all();
     match repository.get_layout_set(&layout_set_id).await {
         Ok(Some(s)) => Ok(Json(s)),
         Ok(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -7062,6 +7076,7 @@ async fn set_client_assignment(
         .set_client_assignment(&id, payload.layout_id.as_deref())
         .await
         .map_err(|_| internal_server_error())?;
+    crate::response_cache::invalidate_client(&id);
     let layout_id = repository
         .get_client_assignment(&id)
         .await
@@ -7235,6 +7250,7 @@ async fn set_client_theme(
     if !updated {
         return Err((StatusCode::NOT_FOUND, "client not found".to_string()));
     }
+    crate::response_cache::invalidate_client(&id);
     Ok(AxumJson(serde_json::json!({
         "client_id": id,
         "theme": payload.theme,
@@ -7331,13 +7347,36 @@ async fn get_client_addon_package(
     Ok(response)
 }
 
+fn cached_config_http_response(
+    headers: &HeaderMap,
+    entry: &crate::response_cache::CachedResponse,
+    policy: &crate::checkin::CheckinPolicy,
+) -> Result<Response, (StatusCode, String)> {
+    if crate::response_cache::request_matches(headers, &entry.etag) {
+        return Ok(crate::response_cache::not_modified(&entry.etag));
+    }
+    let body = crate::response_cache::config_body_from_canonical(
+        &entry.canonical_bytes,
+        &Utc::now().to_rfc3339(),
+        policy.next_checkin_seconds(),
+    )
+    .map_err(|_| internal_server_error())?;
+    Ok(crate::response_cache::json_bytes_response(body, &entry.etag))
+}
+
 async fn get_client_config(
     State(repository): State<ClientRepository>,
     Extension(auth): Extension<crate::auth::AuthState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     require_client_or_admin(&repository, &auth, &id, &headers).await?;
+    let cache_key = crate::response_cache::CacheKey::ClientConfig {
+        client_id: id.clone(),
+    };
+    if let Some(entry) = crate::response_cache::lookup(&cache_key) {
+        return cached_config_http_response(&headers, &entry, &crate::checkin::cached_policy());
+    }
     let layout_id = repository
         .get_client_assignment(&id)
         .await
@@ -7358,7 +7397,7 @@ async fn get_client_config(
         None
     };
     let policy = refresh_checkin_policy(&repository).await;
-    Ok(AxumJson(serde_json::json!({
+    let payload = serde_json::json!({
         "client_id": id,
         "assigned_layout_id": layout_id,
         "theme": theme,
@@ -7366,7 +7405,17 @@ async fn get_client_config(
         "sync_interval_seconds": 30,
         "next_checkin_seconds": policy.next_checkin_seconds(),
         "server_time": Utc::now().to_rfc3339(),
-    })))
+    });
+    let canonical = crate::response_cache::canonical_config_bytes(&payload)
+        .map_err(|_| internal_server_error())?;
+    let entry = crate::response_cache::store_canonical(
+        cache_key,
+        canonical,
+        Some(id.clone()),
+        layout_id.clone(),
+        None,
+    );
+    cached_config_http_response(&headers, &entry, &policy)
 }
 
 async fn get_client_update_check(
@@ -7474,6 +7523,9 @@ async fn bulk_assign_clients(
         .bulk_set_client_assignment(&payload.client_ids, payload.layout_id.as_deref())
         .await
         .map_err(|_| internal_server_error())?;
+    for client_id in &payload.client_ids {
+        crate::response_cache::invalidate_client(client_id);
+    }
     Ok(AxumJson(BulkAssignResult {
         updated,
         client_ids: payload.client_ids,
@@ -8499,6 +8551,7 @@ async fn publish_scene_to_client(
         .publish_scene_assignments(&client_id, &assignment_rows)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::response_cache::invalidate_client(&client_id);
     let indexes: Vec<i64> = scene.assignments.iter().map(|a| a.display_index).collect();
     let command_payload = serde_json::json!({
         "scene_id": id,
@@ -8825,6 +8878,7 @@ async fn bulk_assign_displays(
         .bulk_set_display_layout(&id, payload.layout_id.as_deref())
         .await
         .map_err(|_| internal_server_error())?;
+    crate::response_cache::invalidate_client(&id);
     Ok(AxumJson(BulkAssignDisplaysResult {
         updated,
         client_id: id,
@@ -8836,9 +8890,16 @@ async fn get_client_display_config(
     Extension(auth): Extension<crate::auth::AuthState>,
     headers: HeaderMap,
     Path((id, index)): Path<(String, i64)>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     validate_client_display_index(index)?;
     require_client_or_admin_or_player(&repository, &auth, &id, Some(index), &headers).await?;
+    let cache_key = crate::response_cache::CacheKey::DisplayConfig {
+        client_id: id.clone(),
+        display_index: index,
+    };
+    if let Some(entry) = crate::response_cache::lookup(&cache_key) {
+        return cached_config_http_response(&headers, &entry, &crate::checkin::cached_policy());
+    }
     let (layout_id, orientation) = repository
         .get_display_config(&id, index)
         .await
@@ -8870,7 +8931,7 @@ async fn get_client_display_config(
         None
     };
     let policy = refresh_checkin_policy(&repository).await;
-    Ok(AxumJson(serde_json::json!({
+    let payload = serde_json::json!({
         "client_id": id,
         "display_index": index,
         "assigned_layout_id": layout_id,
@@ -8881,7 +8942,17 @@ async fn get_client_display_config(
         "sync_interval_seconds": 30,
         "next_checkin_seconds": policy.next_checkin_seconds(),
         "orientation": orientation,
-    })))
+    });
+    let canonical = crate::response_cache::canonical_config_bytes(&payload)
+        .map_err(|_| internal_server_error())?;
+    let entry = crate::response_cache::store_canonical(
+        cache_key,
+        canonical,
+        Some(id.clone()),
+        layout_id.clone(),
+        None,
+    );
+    cached_config_http_response(&headers, &entry, &policy)
 }
 
 #[derive(Debug, Deserialize)]
@@ -8967,6 +9038,7 @@ async fn set_client_display_layout(
         .set_display_layout(&id, index, payload.layout_id.as_deref())
         .await
         .map_err(|_| internal_server_error())?;
+    crate::response_cache::invalidate_client(&id);
     let command_payload = serde_json::json!({
         "display_index": index,
         "assigned_layout_id": payload.layout_id,
@@ -9081,6 +9153,7 @@ async fn set_client_display_orientation(
     if updated == 0 {
         return Err((StatusCode::NOT_FOUND, "Display not found".to_string()));
     }
+    crate::response_cache::invalidate_client(&id);
     let command_payload = serde_json::json!({
         "display_index": index,
         "orientation": orientation,
@@ -9189,6 +9262,7 @@ async fn delete_client(
         .map_err(|_| internal_server_error())?;
     nudge_registry().last_nudge.lock().unwrap().remove(&id);
     nudge_registry().observed_layouts.lock().unwrap().retain(|key, _| key != &id && !key.starts_with(&format!("{}:", id)));
+    crate::response_cache::invalidate_client(&id);
     Ok(AxumJson(DeleteClientResponse {
         deleted,
         client_id: id,
@@ -9328,9 +9402,20 @@ fn preserve_calendar_sources(existing: &Layout, incoming: &mut Layout) {
 
 async fn get_player_layout(
     State(repository): State<ClientRepository>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<AxumJson<Layout>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
+    let cache_key = crate::response_cache::CacheKey::LayoutPlayer {
+        layout_id: id.clone(),
+    };
+    if let Some(entry) = crate::response_cache::lookup(&cache_key) {
+        return Ok(crate::response_cache::conditional_json_response(
+            &headers,
+            entry.canonical_bytes,
+            &entry.etag,
+        ));
+    }
     let mut layout = repository
         .get_layout(&id)
         .await
@@ -9357,7 +9442,19 @@ async fn get_player_layout(
         Ok(None) => {}
         Err(error) => log::warn!("could not read published data pin for layout {id}: {error}"),
     }
-    Ok(AxumJson(layout))
+    let bytes = serde_json::to_vec(&layout).map_err(|_| internal_server_error())?;
+    let entry = crate::response_cache::store_canonical(
+        cache_key,
+        bytes,
+        None,
+        Some(id),
+        None,
+    );
+    Ok(crate::response_cache::conditional_json_response(
+        &headers,
+        entry.canonical_bytes,
+        &entry.etag,
+    ))
 }
 
 /// Phase 6 (0.1.12): converts legacy camera widgets once, before the server listens.  Public layout reads no longer
@@ -11680,6 +11777,13 @@ mod tests {
         }
     }
 
+    async fn json_from_handler_response(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read handler body");
+        serde_json::from_slice(&bytes).expect("handler JSON")
+    }
+
     fn assert_next_checkin_in_bounds(value: &serde_json::Value, base: u64, min: u64, max: u64) {
         let seconds = value
             .as_u64()
@@ -11742,27 +11846,33 @@ mod tests {
             token.parse().expect("client token header"),
         );
         for _ in 0..12 {
-            let config = get_client_config(
-                State(repository.clone()),
-                Extension(auth.clone()),
-                headers.clone(),
-                Path(client_id.to_string()),
+            let config = json_from_handler_response(
+                get_client_config(
+                    State(repository.clone()),
+                    Extension(auth.clone()),
+                    headers.clone(),
+                    Path(client_id.to_string()),
+                )
+                .await
+                .expect("client config"),
             )
-            .await
-            .expect("client config");
-            assert_eq!(config.0["sync_interval_seconds"], 30);
-            assert_next_checkin_in_bounds(&config.0["next_checkin_seconds"], 30, 5, 3600);
+            .await;
+            assert_eq!(config["sync_interval_seconds"], 30);
+            assert_next_checkin_in_bounds(&config["next_checkin_seconds"], 30, 5, 3600);
 
-            let display = get_client_display_config(
-                State(repository.clone()),
-                Extension(auth.clone()),
-                headers.clone(),
-                Path((client_id.to_string(), 0)),
+            let display = json_from_handler_response(
+                get_client_display_config(
+                    State(repository.clone()),
+                    Extension(auth.clone()),
+                    headers.clone(),
+                    Path((client_id.to_string(), 0)),
+                )
+                .await
+                .expect("display config"),
             )
-            .await
-            .expect("display config");
-            assert_eq!(display.0["sync_interval_seconds"], 30);
-            assert_next_checkin_in_bounds(&display.0["next_checkin_seconds"], 30, 5, 3600);
+            .await;
+            assert_eq!(display["sync_interval_seconds"], 30);
+            assert_next_checkin_in_bounds(&display["next_checkin_seconds"], 30, 5, 3600);
         }
     }
 
@@ -11809,25 +11919,31 @@ mod tests {
             "X-SCREENTRA-CLIENT-TOKEN",
             token.parse().expect("client token header"),
         );
-        let config = get_client_config(
-            State(repository.clone()),
-            Extension(auth.clone()),
-            headers.clone(),
-            Path("checkin-env-client".to_string()),
+        let config = json_from_handler_response(
+            get_client_config(
+                State(repository.clone()),
+                Extension(auth.clone()),
+                headers.clone(),
+                Path("checkin-env-client".to_string()),
+            )
+            .await
+            .expect("config after runtime override"),
         )
-        .await
-        .expect("config after runtime override");
-        assert_eq!(config.0["sync_interval_seconds"], 30);
-        assert_next_checkin_in_bounds(&config.0["next_checkin_seconds"], 70, 20, 90);
-        let display = get_client_display_config(
-            State(repository),
-            Extension(auth),
-            headers,
-            Path(("checkin-env-client".to_string(), 0)),
+        .await;
+        assert_eq!(config["sync_interval_seconds"], 30);
+        assert_next_checkin_in_bounds(&config["next_checkin_seconds"], 70, 20, 90);
+        let display = json_from_handler_response(
+            get_client_display_config(
+                State(repository),
+                Extension(auth),
+                headers,
+                Path(("checkin-env-client".to_string(), 0)),
+            )
+            .await
+            .expect("display config after runtime override"),
         )
-        .await
-        .expect("display config after runtime override");
-        assert_next_checkin_in_bounds(&display.0["next_checkin_seconds"], 70, 20, 90);
+        .await;
+        assert_next_checkin_in_bounds(&display["next_checkin_seconds"], 70, 20, 90);
     }
 
     #[tokio::test]
@@ -11930,6 +12046,358 @@ mod tests {
             effective_client_display_status(false, true, &seen_200),
             "stale"
         );
+    }
+
+    fn sample_layout(id: &str, name: &str) -> Layout {
+        Layout {
+            id: id.to_string(),
+            name: name.to_string(),
+            widgets: vec![],
+            interactive: false,
+            canvas_orientation: "landscape".to_string(),
+            folder_id: None,
+            page_type: "single".to_string(),
+            timing_mode: "global".to_string(),
+            duration: 15,
+            shuffle: false,
+            items: vec![],
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+            data_capture: None,
+            interactive_theme: None,
+            kind: "signage".to_string(),
+        }
+    }
+
+    async fn handler_json_and_etag(
+        response: Response,
+    ) -> (StatusCode, Option<String>, serde_json::Value) {
+        let status = response.status();
+        let etag = response
+            .headers()
+            .get(axum::http::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read handler body");
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("handler JSON")
+        };
+        (status, etag, json)
+    }
+
+    fn client_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-SCREENTRA-CLIENT-TOKEN",
+            token.parse().expect("client token header"),
+        );
+        headers
+    }
+
+    fn inm_headers(token: Option<&str>, etag: &str) -> HeaderMap {
+        let mut headers = token.map(client_headers).unwrap_or_default();
+        headers.insert(
+            axum::http::header::IF_NONE_MATCH,
+            etag.parse().expect("etag header"),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn config_and_layout_player_etag_304_even_when_server_time_advances() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _cache_lock = crate::response_cache::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::response_cache::reset_for_test();
+
+        let repository = crate::test_db::repo().await;
+        let token = "f".repeat(32);
+        let client_id = "etag-config-client";
+        register_checkin_client(&repository, client_id, &token).await;
+        let layout = sample_layout("etag-layout-1", "ETag Layout");
+        repository.save_layout(&layout).await.expect("save layout");
+        repository
+            .set_client_assignment(client_id, Some(&layout.id))
+            .await
+            .expect("assign layout");
+
+        let auth = crate::auth::AuthState::from_env();
+        let headers = client_headers(&token);
+
+        let first_config = get_client_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("client config");
+        let (status, etag, body) = handler_json_and_etag(first_config).await;
+        assert_eq!(status, StatusCode::OK);
+        let etag = etag.expect("config ETag");
+        assert!(etag.starts_with('"') && etag.len() == 66);
+        let first_server_time = body["server_time"].as_str().unwrap().to_string();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let matched = get_client_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            inm_headers(Some(&token), &etag),
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("conditional client config");
+        let (status, matched_etag, matched_body) = handler_json_and_etag(matched).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert_eq!(matched_etag.as_deref(), Some(etag.as_str()));
+        assert!(matched_body.is_null());
+
+        let refreshed = get_client_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("uncached-header client config");
+        let (status, refreshed_etag, refreshed_body) = handler_json_and_etag(refreshed).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(refreshed_etag.as_deref(), Some(etag.as_str()));
+        assert_ne!(
+            refreshed_body["server_time"].as_str().unwrap(),
+            first_server_time,
+            "200 responses still carry a fresh server_time"
+        );
+
+        let first_display = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("display config");
+        let (status, display_etag, _) = handler_json_and_etag(first_display).await;
+        assert_eq!(status, StatusCode::OK);
+        let display_etag = display_etag.expect("display ETag");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let display_304 = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            inm_headers(Some(&token), &format!("W/{display_etag}")),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("conditional display config");
+        let (status, _, body) = handler_json_and_etag(display_304).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_null());
+
+        let first_layout = get_player_layout(
+            State(repository.clone()),
+            HeaderMap::new(),
+            Path(layout.id.clone()),
+        )
+        .await
+        .expect("player layout");
+        let (status, layout_etag, layout_body) = handler_json_and_etag(first_layout).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(layout_body["id"], layout.id);
+        let layout_etag = layout_etag.expect("layout ETag");
+        let layout_304 = get_player_layout(
+            State(repository.clone()),
+            inm_headers(None, &format!("\"other\", {layout_etag}")),
+            Path(layout.id.clone()),
+        )
+        .await
+        .expect("conditional player layout");
+        let (status, _, body) = handler_json_and_etag(layout_304).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_null());
+
+        let star = get_player_layout(State(repository), inm_headers(None, "*"), Path(layout.id))
+            .await
+            .expect("star player layout");
+        assert_eq!(star.status(), StatusCode::NOT_MODIFIED);
+        crate::response_cache::reset_for_test();
+    }
+
+    #[tokio::test]
+    async fn response_cache_invalidation_and_ttl_refresh_layout_and_assignment() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _cache_lock = crate::response_cache::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::response_cache::reset_for_test();
+
+        let repository = crate::test_db::repo().await;
+        let token = "g".repeat(32);
+        let client_id = "etag-invalidate-client";
+        register_checkin_client(&repository, client_id, &token).await;
+        let layout = sample_layout("etag-layout-2", "Original");
+        repository.save_layout(&layout).await.expect("save layout");
+        repository
+            .set_client_assignment(client_id, Some(&layout.id))
+            .await
+            .expect("assign layout");
+
+        let auth = crate::auth::AuthState::from_env();
+        let headers = client_headers(&token);
+        let first = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("display config");
+        let (_, etag, body) = handler_json_and_etag(first).await;
+        let etag = etag.expect("etag");
+        assert_eq!(body["layout"]["name"], "Original");
+
+        repository
+            .set_client_assignment(client_id, None)
+            .await
+            .expect("unassign in database");
+        let stale = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("cached display config");
+        let (_, _, stale_body) = handler_json_and_etag(stale).await;
+        assert_eq!(
+            stale_body["assigned_layout_id"], layout.id,
+            "cache hit must serve the cached assignment without rebuilding from Postgres"
+        );
+
+        crate::response_cache::invalidate_client(client_id);
+        let after_assignment = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            inm_headers(Some(&token), &etag),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("display config after assignment invalidation");
+        let (status, new_etag, body) = handler_json_and_etag(after_assignment).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(new_etag.as_deref(), Some(etag.as_str()));
+        assert!(body["assigned_layout_id"].is_null());
+
+        repository
+            .set_client_assignment(client_id, Some(&layout.id))
+            .await
+            .expect("reassign");
+        crate::response_cache::invalidate_client(client_id);
+        let assigned = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("reassigned display config");
+        let (_, assigned_etag, _) = handler_json_and_etag(assigned).await;
+        let assigned_etag = assigned_etag.expect("assigned etag");
+
+        let mut published = layout.clone();
+        published.name = "Published".to_string();
+        repository
+            .save_layout(&published)
+            .await
+            .expect("save published layout");
+        publish_snapshot(
+            &repository,
+            &published.id,
+            &published,
+            Some("tester"),
+            None,
+            None,
+        )
+        .await
+        .expect("publish");
+        let after_publish = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            inm_headers(Some(&token), &assigned_etag),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("display config after publish");
+        let (status, _, body) = handler_json_and_etag(after_publish).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["layout"]["name"], "Published");
+
+        let player = get_player_layout(
+            State(repository.clone()),
+            HeaderMap::new(),
+            Path(published.id.clone()),
+        )
+        .await
+        .expect("player layout after publish");
+        let (_, player_etag, player_body) = handler_json_and_etag(player).await;
+        assert_eq!(player_body["name"], "Published");
+        let player_etag = player_etag.expect("player etag");
+
+        let mut renamed = published.clone();
+        renamed.name = "Edited".to_string();
+        repository.save_layout(&renamed).await.expect("edit layout");
+        crate::response_cache::invalidate_layout(&renamed.id);
+        let after_edit = get_player_layout(
+            State(repository.clone()),
+            inm_headers(None, &player_etag),
+            Path(renamed.id.clone()),
+        )
+        .await
+        .expect("player layout after edit");
+        let (status, _, body) = handler_json_and_etag(after_edit).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["name"], "Edited");
+
+        crate::response_cache::set_ttl_for_test(Duration::from_millis(40));
+        let primed = get_player_layout(
+            State(repository.clone()),
+            HeaderMap::new(),
+            Path(renamed.id.clone()),
+        )
+        .await
+        .expect("prime layout cache");
+        let (_, ttl_etag, _) = handler_json_and_etag(primed).await;
+        let ttl_etag = ttl_etag.expect("ttl etag");
+        let mut expired_edit = renamed.clone();
+        expired_edit.name = "After TTL".to_string();
+        repository
+            .save_layout(&expired_edit)
+            .await
+            .expect("edit without invalidation");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let after_ttl = get_player_layout(
+            State(repository),
+            inm_headers(None, &ttl_etag),
+            Path(expired_edit.id),
+        )
+        .await
+        .expect("player layout after ttl");
+        let (status, _, body) = handler_json_and_etag(after_ttl).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["name"], "After TTL");
+        crate::response_cache::reset_for_test();
     }
 }
 
@@ -14551,6 +15019,7 @@ async fn set_virtual_client_layout(
     if updated == 0 {
         return Err((StatusCode::NOT_FOUND, "Virtual client not found".to_string()));
     }
+    crate::response_cache::invalidate_client(&id);
     Ok(AxumJson(serde_json::json!({
         "client_id": id,
         "assigned_layout_id": req.layout_id,

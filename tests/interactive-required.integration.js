@@ -19,7 +19,7 @@ const previewHtml = read('static/preview.html');
 const indexHtml = read('static/index.html');
 
 assert.match(playerHtml, /interactive-widgets\.js\?v=20261223-required-fields/);
-assert.match(playerHtml, /player\.js\?v=20261223-label-print/);
+assert.match(playerHtml, /player\.js\?v=20261226-etag-304/);
 assert.match(previewHtml, /preview\.js\?v=20261223-label-print/);
 assert.match(indexHtml, /inspector-schema\.js\?v=20261223-rc21/);
 assert.match(indexHtml, /editor\.js\?v=20261223-templates/);

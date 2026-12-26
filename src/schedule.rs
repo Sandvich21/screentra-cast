@@ -385,6 +385,7 @@ async fn apply_repository_schedules_at(
                 };
                 if changed {
                     let _ = repository.bump_refresh_epoch().await;
+                    crate::response_cache::invalidate_all();
                     let _ = repository
                         .log_schedule_run(
                             &schedule.id,

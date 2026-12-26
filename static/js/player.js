@@ -391,6 +391,31 @@ async function readPlayerTextBounded(response, maximumBytes = MAX_PLAYER_RESPONS
 async function readPlayerJsonBounded(response, maximumBytes = MAX_PLAYER_RESPONSE_BYTES) {
   return JSON.parse(await readPlayerTextBounded(response, maximumBytes));
 }
+var playerConditionalCache = Object.create(null);
+function playerConditionalHeaders(url, headers) {
+  var next = new Headers(headers || {});
+  var cached = playerConditionalCache[url];
+  if (cached && cached.etag) next.set('If-None-Match', cached.etag);
+  return next;
+}
+function playerRememberConditional(url, response, json) {
+  var etag = response && response.headers && response.headers.get ? response.headers.get('ETag') : '';
+  if (etag && json !== undefined) playerConditionalCache[url] = { etag: etag, json: json };
+}
+async function playerFetchJsonConditional(url, options, maximumBytes) {
+  options = options || {};
+  options.headers = playerConditionalHeaders(url, options.headers);
+  var response = await playerFetch(url, options);
+  var cached = playerConditionalCache[url];
+  if (response.status === 304) {
+    if (!cached) throw new Error('304 without cached body');
+    return { response: response, json: cached.json, notModified: true };
+  }
+  if (!response.ok) return { response: response, json: null, notModified: false };
+  var json = await readPlayerJsonBounded(response, maximumBytes);
+  playerRememberConditional(url, response, json);
+  return { response: response, json: json, notModified: false };
+}
 
 function ripleyEmbedFrame(src, ratio, allow) {
   var safe = ripleyTplEsc(ripleySafeUrl(src));
@@ -1248,11 +1273,15 @@ var ripleyAddonSlots = (function() {
     return '<div class="ripley-addon-slot" data-addon-slot="' + key + '" data-addon-id="' + ripleyTplEsc(addonId) + '" data-addon-component="' + ripleyTplEsc(componentId) + '" style="position:relative;width:100%;height:100%;"></div>';
   }
   function fetchJson(url) {
-    return window.fetch(url, { cache: 'no-store', credentials: 'omit' }).then(function(r) {
+    var headers = playerConditionalHeaders(url);
+    return window.fetch(url, { cache: 'no-store', credentials: 'omit', headers: headers }).then(function(r) {
+      var cached = playerConditionalCache[url];
+      if (r.status === 304 && cached) return { status: 200, json: cached.json };
       // Bounded like every other player read (descriptors and channel payloads are capped server-side too).
       return readPlayerTextBounded(r, 1536 * 1024).then(function(text) {
         var j = null;
         try { j = JSON.parse(text); } catch (_) {}
+        if (r.status >= 200 && r.status < 300) playerRememberConditional(url, r, j);
         return { status: r.status, json: j };
       }, function() { return { status: r.status, json: null }; });
     });
@@ -3761,9 +3790,10 @@ async function init() {
       if (selected.display_index != null && selected.display_index !== '' && Number.isInteger(index)) playerDisplayIndex = index;
       if (Number.isFinite(index)) {
         try {
-          var cr = await playerFetch('/api/clients/' + encodeURIComponent(clientId) + '/displays/' + index + '/config', {cache:'no-store'});
-          if (cr.ok) {
-            var config = await readPlayerJsonBounded(cr);
+          var configUrl = '/api/clients/' + encodeURIComponent(clientId) + '/displays/' + index + '/config';
+          var cr = await playerFetchJsonConditional(configUrl, {cache:'no-store'});
+          if (cr.response.ok || cr.notModified) {
+            var config = cr.json;
             selected = Object.assign({}, selected, {active_layout_revision: config.active_layout_revision});
           }
         } catch (_configError) { /* keep the assignment usable during a transient config failure */ }
@@ -3783,10 +3813,10 @@ async function init() {
   async function fetchAndCacheLayout(layoutId, forceFetch) {
     if (!forceFetch && layoutCache[layoutId]) return layoutCache[layoutId];
     try {
-      var ly = await playerFetch('/api/layouts/' + encodeURIComponent(layoutId) + '/player', {cache:'no-store'}).then(function(r){
-        if (!r.ok) throw new Error('layout HTTP ' + r.status);
-        return readPlayerJsonBounded(r);
-      });
+      var layoutUrl = '/api/layouts/' + encodeURIComponent(layoutId) + '/player';
+      var lyResult = await playerFetchJsonConditional(layoutUrl, {cache:'no-store'});
+      if (!(lyResult.response.ok || lyResult.notModified) || !lyResult.json) throw new Error('layout HTTP ' + lyResult.response.status);
+      var ly = lyResult.json;
       cacheLayout(ly);
       return ly;
     } catch (e) {

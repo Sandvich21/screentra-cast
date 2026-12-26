@@ -41,6 +41,7 @@ mod storage;
 mod state_store;
 mod maintenance;
 mod checkin;
+mod response_cache;
 mod system;
 mod version;
 #[cfg(test)]
