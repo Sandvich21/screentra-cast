@@ -70,6 +70,33 @@ class OfflineLiveDataCacheTests(unittest.TestCase):
             with mock.patch.object(renderer.time, 'time', return_value=renderer.time.time() + renderer.LIVE_DATA_CACHE_MAX_AGE_SECONDS + 10):
                 self.assertIsNone(renderer._cached_live_data(cache, '/api/traffic/events', 'q'))
 
+    def test_cacheable_offline_fallback_has_no_live_only_stale_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            good = (200, 'application/json', json.dumps({'events': [{'id': '1'}]}).encode())
+            with mock.patch.object(renderer, '_proxy_live_data_request', return_value=good), \
+                    mock.patch.object(renderer, '_refresh_player_cache_policy'):
+                renderer._proxy_live_data_request_cached('/api/traffic/events', 'lat=1&lon=2', cache)
+            with mock.patch.object(renderer, '_proxy_live_data_request', side_effect=OSError('server down')):
+                status, _, body = renderer._proxy_live_data_request_cached('/api/traffic/events', 'lat=1&lon=2', cache)
+            data = json.loads(body)
+            self.assertEqual(status, 200)
+            self.assertTrue(data['offline_cache']['cached'])
+            self.assertNotIn('stale_marker', data)
+            self.assertFalse(data['offline_cache'].get('stale_marker'))
+
+    def test_live_only_does_not_silently_serve_stale_cache(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = Path(tmp)
+            renderer._store_live_data(cache, '/api/traffic/events', 'lat=1&lon=2', 'application/json', b'{"events": [{"id": "old"}]}')
+            renderer._write_player_cache_policy(cache, '/api/traffic/events', 'live-only')
+            with mock.patch.object(renderer, '_proxy_live_data_request', side_effect=OSError('server down')):
+                status, _, body = renderer._proxy_live_data_request_cached('/api/traffic/events', 'lat=1&lon=2', cache)
+            data = json.loads(body)
+            self.assertEqual(status, 200)
+            self.assertTrue(data['offline_cache']['stale_marker'])
+            self.assertIn('Live data unavailable', data['stale_marker'])
+
 
 class SyncedFontTests(unittest.TestCase):
     def test_only_valid_synced_fonts_become_font_faces(self):
