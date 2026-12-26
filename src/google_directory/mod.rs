@@ -452,7 +452,16 @@ pub fn spawn(repo: ClientRepository) {
             if crate::maintenance::writes_paused() {
                 continue;
             }
-            match maybe_sync(&repo).await {
+            let Some(result) = crate::advisory_lock::try_with_job_lock_for_repo(
+                &repo,
+                crate::advisory_lock::JOB_DIRECTORY_SYNC,
+                || maybe_sync(&repo),
+            )
+            .await
+            else {
+                continue;
+            };
+            match result {
                 Ok(Some(n)) => log::info!("google directory sync: {n} people"),
                 Ok(None) => {}
                 Err(error) => log::warn!("google directory sync: {error}"),

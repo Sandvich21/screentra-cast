@@ -183,6 +183,8 @@ pub struct PostgresStore {
     /// recycle and replaced, so the server recovers without being restarted; transactions take
     /// a pooled connection instead of opening a new one.
     pool: deadpool_postgres::Pool,
+    /// Connection string used to open dedicated sessions (advisory locks) outside the pool.
+    url: String,
 }
 
 const DEFAULT_POOL_SIZE: usize = 16;
@@ -265,6 +267,11 @@ impl PostgresStore {
         self.db().await.expect("pooled test connection")
     }
 
+    /// Connection string for dedicated sessions that must not come from the pool.
+    pub(crate) fn database_url(&self) -> &str {
+        &self.url
+    }
+
     /// Take a connection from the pool (creating or replacing one as needed).
     pub(crate) async fn db(&self) -> Result<deadpool_postgres::Object, String> {
         self.pool
@@ -309,7 +316,10 @@ impl PostgresStore {
 
     /// Connect to an explicit database (tests use one database per test).
     pub async fn connect_url(url: &str) -> Result<Self, String> {
-        let store = Self { pool: build_pool(url)? };
+        let store = Self {
+            pool: build_pool(url)?,
+            url: url.to_string(),
+        };
         store
             .db()
             .await?
