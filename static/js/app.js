@@ -187,6 +187,9 @@ async function waitForServerRestart(setStatus, opts = {}) {
                 const activePage = document.querySelector('.page.active')?.id;
                 if (activePage === 'page-displays' && typeof App !== 'undefined' && App.loadConnectedClientsPage) await App.loadConnectedClientsPage();
                 if (activePage === 'page-system' && typeof App !== 'undefined' && App.loadSystemPage) await App.loadSystemPage();
+                // Deep links such as #google-directory may have opened System
+                // before sign-in finished; apply them again now that APIs work.
+                if (typeof App !== 'undefined' && typeof App.applyLegacyDashboardRoutes === 'function') App.applyLegacyDashboardRoutes();
                 if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.resetZoomToFit === 'function') Editor.resetZoomToFit();
                 if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.refresh === 'function') await Editor.refresh();
                 if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') Editor.onEditorShown();
@@ -641,6 +644,43 @@ const App = {
     },
 
 
+    isGoogleWorkspaceRoute(hash, page) {
+        const keys = ['google-directory', 'google-workspace', 'google_directory', 'google_workspace'];
+        return keys.includes(hash) || keys.includes(page);
+    },
+
+    openGoogleWorkspaceSettings() {
+        this._pendingGoogleWorkspace = true;
+        const link = document.querySelector('.nav-link[data-page="system"]');
+        if (link) link.click();
+        else this.revealGoogleWorkspaceSection();
+    },
+
+    revealGoogleWorkspaceSection() {
+        const section = document.getElementById('vars-google-workspace');
+        if (!section) return;
+        section.open = true;
+        if (window.GoogleDirectoryAdmin) window.GoogleDirectoryAdmin.load();
+        const scroll = () => {
+            if (typeof section.scrollIntoView === 'function') section.scrollIntoView({ block: 'start' });
+        };
+        scroll();
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(scroll);
+        setTimeout(scroll, 80);
+    },
+
+    wireGoogleWorkspaceSection() {
+        const section = document.getElementById('vars-google-workspace');
+        if (!section) return;
+        if (!section.dataset.googleWorkspaceWired) {
+            section.dataset.googleWorkspaceWired = '1';
+            section.addEventListener('toggle', () => {
+                if (section.open && window.GoogleDirectoryAdmin) window.GoogleDirectoryAdmin.load();
+            });
+        }
+        if (section.open && window.GoogleDirectoryAdmin) window.GoogleDirectoryAdmin.load();
+    },
+
     bindLegacyTemplateRoutes() {
         const go = () => {
             const hash = String(location.hash || '').replace(/^#/, '').toLowerCase();
@@ -651,7 +691,9 @@ const App = {
                 const link = document.querySelector('.nav-link[data-page="widget-templates"]');
                 if (link) link.click();
             }
+            if (this.isGoogleWorkspaceRoute(hash, page)) this.openGoogleWorkspaceSettings();
         };
+        this.applyLegacyDashboardRoutes = go;
         window.addEventListener('hashchange', go);
         go();
     },
@@ -664,8 +706,16 @@ const App = {
                     page = 'widget-templates';
                     if (window.TemplatesPage) TemplatesPage._pendingTab = 'label';
                 }
+                if (page === 'google-directory' || page === 'google-workspace') {
+                    page = 'system';
+                    this._pendingGoogleWorkspace = true;
+                }
                 document.querySelectorAll('.nav-link').forEach(l => l.classList.remove('active'));
-                const active = page === 'widget-templates' ? document.querySelector('.nav-link[data-page="widget-templates"]') : link;
+                const active = page === 'widget-templates'
+                    ? document.querySelector('.nav-link[data-page="widget-templates"]')
+                    : page === 'system'
+                        ? document.querySelector('.nav-link[data-page="system"]')
+                        : link;
                 if (active) active.classList.add('active');
                 document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
                 const pane = document.getElementById(`page-${page}`);
@@ -683,9 +733,14 @@ const App = {
                     if (window.TemplatesPage) { TemplatesPage._pendingTab = null; TemplatesPage.load(tab); }
                     else this.loadWidgetTemplatesPage();
                 }
-                if (page === 'system') this.loadSystemPage();
+                if (page === 'system') {
+                    this.loadSystemPage();
+                    if (this._pendingGoogleWorkspace) {
+                        this._pendingGoogleWorkspace = false;
+                        this.revealGoogleWorkspaceSection();
+                    }
+                }
                 if (page === 'interactive-data' && window.DataTables) window.DataTables.load();
-                if (page === 'google-directory' && window.GoogleDirectoryAdmin) window.GoogleDirectoryAdmin.load();
                 if (page === 'printers' && window.PrintersAdmin) window.PrintersAdmin.load();
                 if (page === 'labels' && window.TemplatesPage) TemplatesPage.openLabelTab();
                 
@@ -985,6 +1040,7 @@ const App = {
         this.wireSoundSettings();
         this.wireSystemVars();
         this.wireUserManager();
+        this.wireGoogleWorkspaceSection();
         this.wireSystemGoogleOAuth();
         this.wireVersionManager();
         this.wireAddonManager();
@@ -3835,7 +3891,7 @@ ${targetSection}
         openG.dataset.wired = '1';
         openG.onclick = (e) => {
           e.preventDefault();
-          document.querySelector('.nav-link[data-page="system"]')?.click();
+          this.openGoogleWorkspaceSettings();
         };
       }
     },

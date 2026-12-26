@@ -2,6 +2,9 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Google Workspace moved into System.** Directory sync, the service-account key, saved Google sign-in details, and connection status now live in a **Google Workspace** section on the System page. The standalone Google Workspace sidebar item is gone. `#google-directory`, `#google-workspace`, `page=google-directory`, and `page=google-workspace` still open System on that section.
 - **Printers label sizes.** The Label sizes list on the Printers page is a collapsible menu, closed by default, so the full size table stays off the page until it is opened.
 
 ## [v0.1.22-rc.23] — 2026-12-23 (pre-release)

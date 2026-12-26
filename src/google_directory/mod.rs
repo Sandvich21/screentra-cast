@@ -4,7 +4,7 @@
 //! the player through an authenticated route and stored in Postgres next to
 //! interactive form submissions. A first-party package would only gate that
 //! code, and it cannot be installed on an existing server until a release signs
-//! it. Settings live on the Google Workspace page.
+//! it. Settings live on System → Google Workspace.
 //!
 //! The service-account JSON is encrypted with AES-256-GCM. The wrapping key is
 //! a 0600 file created the same way as the token-signing key (`google-directory.key`

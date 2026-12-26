@@ -4,7 +4,7 @@ Kiosk sign-out forms can offer a name from the organization's Google Workspace
 user list instead of asking the visitor to type it. The list is synced by the
 Screentra Cast server. Players never call Google.
 
-This is a core setting (sidebar → **Google Workspace**), not a signed add-on.
+This is a core setting (**System → Google Workspace**), not a signed add-on.
 Weather, traffic and the e-sign bridge are packages because they are optional
 client widgets or a bridge to another product. Directory lookup is a field type
 on the existing interactive forms, and the player route has to live on the
@@ -13,7 +13,7 @@ could not be installed until a release signed it with the add-on key.
 
 ## What an administrator configures
 
-1. Open **Google Workspace** in the sidebar.
+1. Open **System**, then expand **Google Workspace**.
 2. Enter the Workspace admin email the server will impersonate (domain-wide delegation).
 3. Optionally enter a domain (`example.com`) or a customer id. Leave it blank to use the impersonated admin's own customer (`my_customer`).
 4. Choose a sync interval. The default is 15 minutes.
@@ -32,7 +32,7 @@ Keep `google-directory.key` with the database. A restored database without that
 file cannot decrypt the key; upload the JSON again. The file is not an
 environment variable and does not belong in a unit file.
 
-**Sign in with Google** on the same page is not implemented. The client id,
+**Sign in with Google** in the same System section is not implemented. The client id,
 secret and redirect hostname can be saved for later. Google will not accept a
 bare IP as an OAuth redirect: the hostname must be a DNS name served over HTTPS.
 
@@ -77,6 +77,6 @@ No release tag and no add-on package are required. There is nothing to sign with
 1. Build this branch (`cargo build --release --locked --bin screentra-cast`).
 2. Install the new `screentra-cast` binary **and** the `static/` tree (the admin page, editor and `player.js` are served from disk, not embedded in the binary).
 3. Restart the service. On startup the server applies migration `0017_google_directory` if it is not already recorded. The migration only creates `google_directory_settings` and `google_directory_users`. It does not alter existing tables, so a database that has been migrated can still be opened by 0.1.21-rc.1 (that older binary ignores the new tables).
-4. Sign in as an administrator, open **Google Workspace**, and run **Test connection**.
+4. Sign in as an administrator, open **System → Google Workspace**, and run **Test connection**.
 
 Players pick up the new `player.js` from the server (the file is served with `Cache-Control: no-cache`). You do not need to rebuild the player image for the typeahead itself. Do not overwrite uncommitted device-local patches for the "Waiting for display" retry or the client actor wake path; this change does not touch those files.

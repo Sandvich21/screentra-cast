@@ -1043,6 +1043,7 @@ html[data-theme="classic"] {
 .system-page .sys-collapsible-body { background: rgba(2,6,23,.18); }
 .system-page #vars-system .sys-collapsible-body > .sys-card,
 .system-page #vars-version .sys-collapsible-body > .sys-card,
+.system-page #vars-google-workspace .sys-collapsible-body .sys-card,
 .system-page #backup-section .sys-card {
     border: 1px solid rgba(148, 163, 184, .14);
     background: rgba(15, 23, 42, .56);

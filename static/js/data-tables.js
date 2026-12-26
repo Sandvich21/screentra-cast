@@ -624,7 +624,7 @@
         <div id="dtf-convert"></div>
         <label class="dt-label dtf-options" style="${['select', 'multiselect'].includes(f ? f.type : 'text') ? '' : 'display:none;'}">Choices (one per line)<textarea class="dt-input" id="dtf-options" rows="5">${esc(this.optionsText(f))}</textarea></label>
         <div class="dtf-directory" style="${(f ? f.type : 'text') === 'directory_person' ? '' : 'display:none;'}">
-          <p class="dt-sub">On the kiosk, suggestions appear only after a few characters. The full staff list is never shown. Set this up under Google Workspace.</p>
+          <p class="dt-sub">On the kiosk, suggestions appear only after a few characters. The full staff list is never shown. Set this up under System → Google Workspace.</p>
           <label class="dt-check-label"><input type="checkbox" id="dtf-dir-email" ${f && f.config && f.config.include_email ? 'checked' : ''}> Store email on this name</label>
           <label class="dt-label">Suggestions from<select class="dt-input" id="dtf-dir-sources"><option value="directory" ${(f && f.config && f.config.sources) === 'directory' || !(f && f.config && f.config.sources) ? 'selected' : ''}>Google directory</option><option value="open" ${f && f.config && f.config.sources === 'open' ? 'selected' : ''}>Today's open entries</option><option value="both" ${f && f.config && f.config.sources === 'both' ? 'selected' : ''}>Directory and open entries</option></select></label>
           <label class="dt-label">Sign-in table id (blank = this table)<input class="dt-input" id="dtf-dir-table" value="${esc(f && f.config && f.config.open_table_id || '')}"></label>
