@@ -33,6 +33,8 @@ mod shutdown;
 mod signing_key;
 mod safe_archive;
 mod screenshot;
+mod media_catalog;
+mod media_hash_migrate;
 mod media_migrate;
 mod storage;
 mod system;
@@ -131,6 +133,24 @@ async fn main() {
             Ok(report) => {
                 print!("{report}");
                 if report.has_conflicts() {
+                    std::process::exit(1);
+                }
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args.iter().any(|arg| arg == "--migrate-media-hashes") {
+        let dry_run = args.iter().any(|arg| arg == "--dry-run");
+        let reverse = args.iter().any(|arg| arg == "--reverse");
+        match crate::media_hash_migrate::run_cli(dry_run, reverse).await {
+            Ok(report) => {
+                print!("{report}");
+                if report.has_dangling() {
                     std::process::exit(1);
                 }
             }
@@ -695,6 +715,18 @@ async fn main() {
         eprintln!("FATAL: failed to initialize repository backend: {error}");
         std::process::exit(1);
     });
+    crate::media_hash_migrate::note_startup_hash_state(
+        &runtime_state.postgres_store(),
+    )
+    .await;
+    {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(14)).to_rfc3339();
+        let _ = crate::media_catalog::purge_catalog_trash_older_than(
+            &runtime_state.postgres_store(),
+            &cutoff,
+        )
+        .await;
+    }
     crate::screenshot::init(256 * 1024 * 1024);
 
     match crate::addons::ensure_bundled_standard_addons() {

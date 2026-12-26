@@ -151,6 +151,12 @@ impl RuntimeState {
     pub(crate) fn auth_repository(&self) -> crate::auth::AuthRepository {
         self.auth_repository.clone()
     }
+
+    pub(crate) fn postgres_store(&self) -> Arc<crate::postgres::PostgresStore> {
+        match &self.client_repository {
+            ClientRepository::Postgres(store) => store.clone(),
+        }
+    }
 }
 
 impl FromRef<RuntimeState> for ClientRepository {
@@ -3755,10 +3761,12 @@ fn is_active_upload_name(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn serve_upload(request: axum::extract::Request) -> Response {
-    let active = request
-        .uri()
-        .path()
+async fn serve_upload(
+    State(state): State<RuntimeState>,
+    request: axum::extract::Request,
+) -> Response {
+    let original_path = request.uri().path().to_string();
+    let active = original_path
         .rsplit('/')
         .next()
         .map(is_active_upload_name)
@@ -3768,9 +3776,53 @@ async fn serve_upload(request: axum::extract::Request) -> Response {
         .uri()
         .path_and_query()
         .map(|value| value.as_str())
-        .unwrap_or("/");
-    let stripped = path_and_query.strip_prefix("/uploads").unwrap_or("/");
-    *request.uri_mut() = stripped.parse().unwrap_or_else(|_| axum::http::Uri::from_static("/"));
+        .unwrap_or("/")
+        .to_string();
+    let query = request.uri().query().map(str::to_string);
+    let mut hashed_url = false;
+    if let Some((category, name)) = parse_upload_category_and_name(&original_path) {
+        if crate::media_catalog::is_hashed_category(&category) {
+            match crate::media_catalog::resolve_upload_name(
+                &state.postgres_store(),
+                &category,
+                &name,
+            )
+            .await
+            {
+                Ok(Some(resolved)) => {
+                    hashed_url = resolved.hashed_url;
+                    if resolved.stored_name != name {
+                        let mut rewritten = format!("/{category}/{}", resolved.stored_name);
+                        if let Some(query) = &query {
+                            rewritten.push('?');
+                            rewritten.push_str(query);
+                        }
+                        *request.uri_mut() = rewritten
+                            .parse()
+                            .unwrap_or_else(|_| axum::http::Uri::from_static("/"));
+                    } else {
+                        let stripped = path_and_query.strip_prefix("/uploads").unwrap_or("/");
+                        *request.uri_mut() = stripped
+                            .parse()
+                            .unwrap_or_else(|_| axum::http::Uri::from_static("/"));
+                    }
+                }
+                Ok(None) => {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                Err(_) => {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
+        } else {
+            let stripped = path_and_query.strip_prefix("/uploads").unwrap_or("/");
+            *request.uri_mut() =
+                stripped.parse().unwrap_or_else(|_| axum::http::Uri::from_static("/"));
+        }
+    } else {
+        let stripped = path_and_query.strip_prefix("/uploads").unwrap_or("/");
+        *request.uri_mut() = stripped.parse().unwrap_or_else(|_| axum::http::Uri::from_static("/"));
+    }
     let mut response = crate::storage::default_storage().serve_uploads(request).await;
     // User uploads are public player assets. Prevent content sniffing for all
     // of them, and force potentially active formats to download instead of
@@ -3779,6 +3831,12 @@ async fn serve_upload(request: axum::extract::Request) -> Response {
         "x-content-type-options",
         axum::http::HeaderValue::from_static("nosniff"),
     );
+    if hashed_url {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
     if active {
         response.headers_mut().insert(
             "content-type",
@@ -3790,6 +3848,15 @@ async fn serve_upload(request: axum::extract::Request) -> Response {
         );
     }
     response
+}
+
+fn parse_upload_category_and_name(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("/uploads/")?;
+    let (category, name) = rest.split_once('/')?;
+    if category.is_empty() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some((category.to_string(), name.to_string()))
 }
 
 fn uploads_dir(category: &str) -> Result<PathBuf, (StatusCode, String)> {
@@ -3997,26 +4064,76 @@ fn image_extension_from_upload(
 }
 
 async fn list_files(
+    State(state): State<RuntimeState>,
     Path(category): Path<String>,
 ) -> Result<AxumJson<Vec<FileEntry>>, (StatusCode, String)> {
     const MAX_FILE_LIST_ENTRIES: usize = 10_000;
     let _ = uploads_dir(&category)?;
     let storage = crate::storage::default_storage();
-    if !storage.category_exists(&category) {
-        return Ok(AxumJson(vec![]));
-    }
+    let store = state.postgres_store();
     let mut entries = Vec::new();
-    let mut scanned_entries = 0usize;
-    if let Ok(dirents) = storage.scan_category(&category) {
-        for entry in dirents {
-            scanned_entries = scanned_entries.saturating_add(1);
-            if scanned_entries > MAX_FILE_LIST_ENTRIES || entries.len() >= MAX_FILE_LIST_ENTRIES {
+    let mut seen = std::collections::HashSet::new();
+
+    if crate::media_catalog::is_hashed_category(&category) {
+        let aliases = store
+            .list_media_aliases(&category)
+            .await
+            .map_err(|_| internal_server_error())?;
+        let friendly_stored: std::collections::HashSet<String> = aliases
+            .iter()
+            .filter(|alias| alias.alias_name != alias.stored_name)
+            .map(|alias| alias.stored_name.clone())
+            .collect();
+        for alias in aliases {
+            if alias.alias_name == alias.stored_name && friendly_stored.contains(&alias.stored_name)
+            {
+                // Identity aliases exist so hashed URLs resolve; listings keep the familiar alias.
+                continue;
+            }
+            if entries.len() >= MAX_FILE_LIST_ENTRIES {
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "Too many uploaded files".to_string(),
                 ));
             }
-            if entry.is_file {
+            let size = storage
+                .stat(&category, &alias.stored_name)
+                .map(|stat| stat.size)
+                .unwrap_or(0);
+            seen.insert(alias.alias_name.clone());
+            seen.insert(alias.stored_name.clone());
+            let url = format!("/uploads/{}/{}", category, alias.alias_name);
+            entries.push(FileEntry {
+                name: alias.alias_name,
+                url,
+                size,
+            });
+        }
+    }
+
+    if storage.category_exists(&category) {
+        let mut scanned_entries = 0usize;
+        if let Ok(dirents) = storage.scan_category(&category) {
+            for entry in dirents {
+                scanned_entries = scanned_entries.saturating_add(1);
+                if scanned_entries > MAX_FILE_LIST_ENTRIES || entries.len() >= MAX_FILE_LIST_ENTRIES
+                {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Too many uploaded files".to_string(),
+                    ));
+                }
+                if !entry.is_file || entry.name.starts_with('.') {
+                    continue;
+                }
+                if seen.contains(&entry.name) {
+                    continue;
+                }
+                if crate::media_catalog::is_hashed_category(&category)
+                    && crate::media_catalog::is_hashed_stored_name(&entry.name)
+                {
+                    continue;
+                }
                 let url = format!("/uploads/{}/{}", category, entry.name);
                 entries.push(FileEntry {
                     name: entry.name,
@@ -4031,6 +4148,7 @@ async fn list_files(
 }
 
 async fn upload_file(
+    State(state): State<RuntimeState>,
     Path(category): Path<String>,
     mut multipart: Multipart,
 ) -> Result<AxumJson<FileEntry>, (StatusCode, String)> {
@@ -4087,8 +4205,8 @@ async fn upload_file(
             return Err(internal_server_error());
         }
 
-        let mut image_data: Option<Vec<u8>> = None;
-        let safe_name = if category == "images" || category == "icons" {
+        let store = state.postgres_store();
+        let alias_name = if category == "images" || category == "icons" {
             const MAX_IMAGE_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
             if total > MAX_IMAGE_UPLOAD_BYTES as u64 {
                 let _ = storage.delete(&category, &tmp_name);
@@ -4114,27 +4232,36 @@ async fn upload_file(
             if storage.delete(&category, &tmp_name).is_err() {
                 return Err(internal_server_error());
             }
-            image_data = Some(data);
-            format!("{}-{}.{}", Utc::now().timestamp(), Uuid::new_v4(), ext)
+            let alias_name = format!("{}-{}.{}", Utc::now().timestamp(), Uuid::new_v4(), ext);
+            crate::media_catalog::store_hashed_bytes(
+                &store,
+                &category,
+                &alias_name,
+                Some(&original_name),
+                ext,
+                &data,
+            )
+            .await
+            .map_err(|_| internal_server_error())?;
+            alias_name
         } else {
+            let ext = crate::media_catalog::extension_of(&original_name).to_string();
+            crate::media_catalog::store_hashed_temp_file(
+                &store,
+                &category,
+                &tmp_name,
+                &original_name,
+                Some(&original_name),
+                &ext,
+            )
+            .await
+            .map_err(|_| internal_server_error())?;
             original_name
         };
 
-        if category == "images" || category == "icons" {
-            storage
-                .put(&category, &safe_name, image_data.as_deref().unwrap_or_default())
-                .map_err(|_| internal_server_error())?;
-        } else if storage
-            .rename_within_category(&category, &tmp_name, &safe_name)
-            .is_err()
-        {
-            let _ = storage.delete(&category, &tmp_name);
-            return Err(internal_server_error());
-        }
-
-        let url = format!("/uploads/{}/{}", category, safe_name);
+        let url = format!("/uploads/{}/{}", category, alias_name);
         return Ok(AxumJson(FileEntry {
-            name: safe_name,
+            name: alias_name,
             url,
             size: total,
         }));
@@ -4144,12 +4271,18 @@ async fn upload_file(
 }
 
 async fn delete_file(
+    State(state): State<RuntimeState>,
     Path((category, name)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let safe_name = safe_filename(&name)?;
     let _ = uploads_dir(&category)?;
     let storage = crate::storage::default_storage();
-    if !storage.exists(&category, &safe_name) {
+    let store = state.postgres_store();
+    let alias = store
+        .media_alias(&category, &safe_name)
+        .await
+        .map_err(|_| internal_server_error())?;
+    if alias.is_none() && !storage.exists(&category, &safe_name) {
         return Err((StatusCode::NOT_FOUND, "File not found".to_string()));
     }
     // Move to trash instead of deleting
@@ -4164,9 +4297,15 @@ async fn delete_file(
         let stem = &name[..name.len() - ext.len() - 1];
         format!("{}_{}.{}", ts, stem, ext)
     };
-    storage
-        .move_to_trash(&category, &safe_name, &trash_name)
-        .map_err(|_| internal_server_error())?;
+    crate::media_catalog::trash_alias_or_legacy_file(&store, &category, &safe_name, &trash_name)
+        .await
+        .map_err(|error| {
+            if error == "not found" {
+                (StatusCode::NOT_FOUND, "File not found".to_string())
+            } else {
+                internal_server_error()
+            }
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4182,68 +4321,109 @@ struct TrashEntry {
     original_path: String,
 }
 
-async fn list_trash() -> Result<Json<Vec<TrashEntry>>, (StatusCode, String)> {
+async fn list_trash(
+    State(state): State<RuntimeState>,
+) -> Result<Json<Vec<TrashEntry>>, (StatusCode, String)> {
     const MAX_TRASH_ENTRIES: usize = 10_000;
     let storage = crate::storage::default_storage();
-    if !storage.trash_exists() {
-        return Ok(Json(vec![]));
-    }
+    let store = state.postgres_store();
     let mut entries = Vec::new();
-    let mut scanned_entries = 0usize;
-    for entry in storage.scan_trash_dirents().map_err(|_| internal_server_error())? {
-        scanned_entries = scanned_entries.saturating_add(1);
-        if scanned_entries > MAX_TRASH_ENTRIES {
+    let mut seen = std::collections::HashSet::new();
+    let catalog = store
+        .list_media_trash()
+        .await
+        .map_err(|_| internal_server_error())?;
+    for item in catalog {
+        if entries.len() >= MAX_TRASH_ENTRIES {
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "Too many trash entries".to_string(),
             ));
         }
-        if !entry.is_file { continue; }
-        let name = entry.name;
-        let deleted_at;
-        let original_name;
-        if name.len() > 15 && name.chars().nth(8) == Some('_') {
-            let name_clone = name.clone();
-            let ts_str = &name_clone[..15];
-            deleted_at = chrono::NaiveDateTime::parse_from_str(ts_str, "%Y%m%d_%H%M%S")
-                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-                .unwrap_or_else(|_| ts_str.to_string());
-            original_name = if name_clone.len() > 16 { name_clone[16..].to_string() } else { name_clone.clone() };
-        } else {
-            deleted_at = "unknown".to_string();
-            original_name = name.clone();
-        }
-        let size = entry.size;
-        let category: &'static str = if original_name.ends_with(".mp4") || original_name.ends_with(".webm") || original_name.ends_with(".mov") {
-            "videos"
-        } else if original_name.ends_with(".png") || original_name.ends_with(".jpg") || original_name.ends_with(".jpeg") || original_name.ends_with(".gif") || original_name.ends_with(".webp") {
-            "images"
-        } else if original_name.ends_with(".ttf") || original_name.ends_with(".otf") || original_name.ends_with(".woff") || original_name.ends_with(".woff2") {
-            "fonts"
-        } else {
-            "other"
-        };
-        let cat_owned = category.to_string();
+        let size = storage
+            .stat(&item.category, &item.stored_name)
+            .map(|stat| stat.size)
+            .unwrap_or(0);
+        seen.insert(item.trash_id.clone());
         entries.push(TrashEntry {
-            id: name.clone(),
-            name: original_name.clone(),
-            category: cat_owned.clone(),
-            deleted_at,
+            id: item.trash_id,
+            name: item.original_name.clone(),
+            category: item.category.clone(),
+            deleted_at: item.deleted_at,
             size_bytes: size,
-            original_path: format!("/uploads/{}/{}", cat_owned, original_name.clone()),
+            original_path: format!("/uploads/{}/{}", item.category, item.original_name),
         });
+    }
+    if storage.trash_exists() {
+        let mut scanned_entries = 0usize;
+        for entry in storage.scan_trash_dirents().map_err(|_| internal_server_error())? {
+            scanned_entries = scanned_entries.saturating_add(1);
+            if scanned_entries > MAX_TRASH_ENTRIES {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Too many trash entries".to_string(),
+                ));
+            }
+            if !entry.is_file || seen.contains(&entry.name) {
+                continue;
+            }
+            let name = entry.name;
+            let deleted_at;
+            let original_name;
+            if name.len() > 15 && name.chars().nth(8) == Some('_') {
+                let name_clone = name.clone();
+                let ts_str = &name_clone[..15];
+                deleted_at = chrono::NaiveDateTime::parse_from_str(ts_str, "%Y%m%d_%H%M%S")
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .unwrap_or_else(|_| ts_str.to_string());
+                original_name = if name_clone.len() > 16 { name_clone[16..].to_string() } else { name_clone.clone() };
+            } else {
+                deleted_at = "unknown".to_string();
+                original_name = name.clone();
+            }
+            let size = entry.size;
+            let category: &'static str = if original_name.ends_with(".mp4") || original_name.ends_with(".webm") || original_name.ends_with(".mov") {
+                "videos"
+            } else if original_name.ends_with(".png") || original_name.ends_with(".jpg") || original_name.ends_with(".jpeg") || original_name.ends_with(".gif") || original_name.ends_with(".webp") {
+                "images"
+            } else if original_name.ends_with(".ttf") || original_name.ends_with(".otf") || original_name.ends_with(".woff") || original_name.ends_with(".woff2") {
+                "fonts"
+            } else {
+                "other"
+            };
+            let cat_owned = category.to_string();
+            entries.push(TrashEntry {
+                id: name.clone(),
+                name: original_name.clone(),
+                category: cat_owned.clone(),
+                deleted_at,
+                size_bytes: size,
+                original_path: format!("/uploads/{}/{}", cat_owned, original_name.clone()),
+            });
+        }
     }
     entries.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
     Ok(Json(entries))
 }
 
-async fn restore_trash(Path(id): Path<String>) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+async fn restore_trash(
+    State(state): State<RuntimeState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     if id.is_empty()
         || id.len() > MAX_UPLOAD_FILENAME_BYTES
         || id.contains("..")
         || StdPath::new(&id).file_name().and_then(|name| name.to_str()) != Some(id.as_str())
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid trash entry".to_string()));
+    }
+    let store = state.postgres_store();
+    if let Some((category, original_name)) = crate::media_catalog::restore_catalog_trash(&store, &id)
+        .await
+        .map_err(|_| internal_server_error())?
+    {
+        let restored_json = serde_json::json!({"restored": true, "name": original_name, "category": category});
+        return Ok(Json(restored_json));
     }
     let storage = crate::storage::default_storage();
     if !storage.trash_entry_exists(&id) {
@@ -10931,6 +11111,88 @@ mod tests {
             let d = uploads_dir(c).expect("should accept");
             assert!(d.ends_with(c), "category {} should yield {:?}", c, d);
         }
+    }
+
+    #[tokio::test]
+    async fn hashed_upload_urls_are_immutable_and_aliases_keep_current_caching() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        let data_root = std::env::temp_dir().join(format!("screentra-serve-hash-{}", Uuid::new_v4()));
+        let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_root);
+        }
+        std::fs::create_dir_all(data_root.join("uploads/images")).unwrap();
+        std::fs::create_dir_all(data_root.join("trash")).unwrap();
+        let state = crate::test_db::runtime_state().await;
+        crate::media_catalog::store_hashed_bytes(
+            &state.postgres_store(),
+            "images",
+            "alias.png",
+            Some("photo.png"),
+            "png",
+            b"serve-bytes",
+        )
+        .await
+        .unwrap();
+        let stored = format!(
+            "{}.png",
+            crate::media_catalog::sha256_bytes(b"serve-bytes")
+        );
+
+        let hashed_request = axum::http::Request::builder()
+            .uri(format!("/uploads/images/{stored}"))
+            .body(Body::empty())
+            .unwrap();
+        let hashed = serve_upload(State(state.clone()), hashed_request).await;
+        assert_eq!(hashed.status(), StatusCode::OK);
+        assert_eq!(
+            hashed
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        let alias_request = axum::http::Request::builder()
+            .uri("/uploads/images/alias.png")
+            .body(Body::empty())
+            .unwrap();
+        let alias = serve_upload(State(state.clone()), alias_request).await;
+        assert_eq!(alias.status(), StatusCode::OK);
+        assert_ne!(
+            alias
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        let alias_bytes = axum::body::to_bytes(alias.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&alias_bytes[..], b"serve-bytes");
+
+        std::fs::create_dir_all(data_root.join("uploads/fonts")).unwrap();
+        std::fs::write(data_root.join("uploads/fonts/roboto-400.woff2"), b"font").unwrap();
+        let font_request = axum::http::Request::builder()
+            .uri("/uploads/fonts/roboto-400.woff2")
+            .body(Body::empty())
+            .unwrap();
+        let font = serve_upload(State(state), font_request).await;
+        assert_eq!(font.status(), StatusCode::OK);
+
+        if let Some(value) = old_data_dir {
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
+        } else {
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
+        }
+        let _ = std::fs::remove_dir_all(data_root);
     }
 
     #[test]
