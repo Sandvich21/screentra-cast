@@ -326,6 +326,16 @@ fn parse_query(raw_query: Option<&str>) -> Result<BTreeMap<String, String>, Runt
 }
 
 pub async fn serve_public_data(rt: &Runtime, id: &str, channel: &str, raw_query: Option<&str>) -> Response {
+    serve_public_data_with_headers(rt, id, channel, raw_query, &HeaderMap::new()).await
+}
+
+pub async fn serve_public_data_with_headers(
+    rt: &Runtime,
+    id: &str,
+    channel: &str,
+    raw_query: Option<&str>,
+    headers: &HeaderMap,
+) -> Response {
     if rt.killed() {
         return plain(503, "execution_off");
     }
@@ -333,10 +343,27 @@ pub async fn serve_public_data(rt: &Runtime, id: &str, channel: &str, raw_query:
         Ok(p) => p,
         Err(e) => return error_response(&e),
     };
-    data_json(rt.gateway.request_public(id, channel, &params, Utc::now(), Instant::now()).await)
+    cached_channel_json(
+        id,
+        channel,
+        true,
+        raw_query.unwrap_or(""),
+        headers,
+        rt.gateway.request_public(id, channel, &params, Utc::now(), Instant::now()).await,
+    )
 }
 
 pub async fn serve_data(rt: &Runtime, id: &str, channel: &str, raw_query: Option<&str>) -> Response {
+    serve_data_with_headers(rt, id, channel, raw_query, &HeaderMap::new()).await
+}
+
+pub async fn serve_data_with_headers(
+    rt: &Runtime,
+    id: &str,
+    channel: &str,
+    raw_query: Option<&str>,
+    headers: &HeaderMap,
+) -> Response {
     if rt.killed() {
         return plain(503, "execution_off");
     }
@@ -344,7 +371,14 @@ pub async fn serve_data(rt: &Runtime, id: &str, channel: &str, raw_query: Option
         Ok(p) => p,
         Err(e) => return error_response(&e),
     };
-    data_json(rt.gateway.request(id, channel, &params, Utc::now(), Instant::now()).await)
+    cached_channel_json(
+        id,
+        channel,
+        false,
+        raw_query.unwrap_or(""),
+        headers,
+        rt.gateway.request(id, channel, &params, Utc::now(), Instant::now()).await,
+    )
 }
 
 /// Largest image a public `image` channel answer may carry (decoded).
@@ -398,15 +432,108 @@ pub fn image_response(result: Result<super::gateway::ChannelResponse, RuntimeErr
 
 fn data_json(result: Result<super::gateway::ChannelResponse, RuntimeError>) -> Response {
     match result {
-        Ok(response) => {
-            let mut out = axum::Json(serde_json::json!({
-                "payload": response.payload, "stale": response.stale, "at": response.at,
-            }))
-            .into_response();
-            out.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-            out
-        }
+        Ok(response) => channel_json_response(&response, &HeaderMap::new()),
         Err(e) => error_response(&e),
+    }
+}
+
+fn addon_cache_key(addon_id: &str, channel: &str, public: bool, query: &str) -> crate::response_cache::CacheKey {
+    crate::response_cache::CacheKey::AddonChannel {
+        addon_id: addon_id.to_string(),
+        channel: channel.to_string(),
+        public,
+        query: query.to_string(),
+    }
+}
+
+fn cached_channel_json(
+    addon_id: &str,
+    channel: &str,
+    public: bool,
+    query: &str,
+    headers: &HeaderMap,
+    result: Result<super::gateway::ChannelResponse, RuntimeError>,
+) -> Response {
+    let cache_key = addon_cache_key(addon_id, channel, public, query);
+    match result {
+        Ok(response) => {
+            let body = serde_json::json!({
+                "payload": response.payload, "stale": response.stale, "at": response.at,
+            });
+            let bytes = match serde_json::to_vec(&body) {
+                Ok(bytes) => bytes,
+                Err(_) => return error_response(&RuntimeError::new(500, "internal", "could not serialize channel payload")),
+            };
+            if let Some(entry) = crate::response_cache::lookup(&cache_key) {
+                if entry.canonical_bytes == bytes {
+                    return crate::response_cache::conditional_json_response_with_cache_control(
+                        headers,
+                        entry.canonical_bytes,
+                        &entry.etag,
+                        "no-store",
+                    );
+                }
+            }
+            let entry = crate::response_cache::store_canonical(
+                cache_key,
+                bytes,
+                None,
+                None,
+                Some(addon_id.to_string()),
+            );
+            crate::response_cache::conditional_json_response_with_cache_control(
+                headers,
+                entry.canonical_bytes,
+                &entry.etag,
+                "no-store",
+            )
+        }
+        Err(e) => {
+            crate::response_cache::invalidate_addon(addon_id);
+            error_response(&e)
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn channel_response_for_test(
+    addon_id: &str,
+    channel: &str,
+    public: bool,
+    query: &str,
+    headers: &HeaderMap,
+    payload: serde_json::Value,
+    at: &str,
+) -> Response {
+    cached_channel_json(
+        addon_id,
+        channel,
+        public,
+        query,
+        headers,
+        Ok(super::gateway::ChannelResponse {
+            payload,
+            stale: false,
+            at: at.to_string(),
+        }),
+    )
+}
+
+fn channel_json_response(response: &super::gateway::ChannelResponse, headers: &HeaderMap) -> Response {
+    let body = serde_json::json!({
+        "payload": response.payload, "stale": response.stale, "at": response.at,
+    });
+    match serde_json::to_vec(&body) {
+        Ok(bytes) => {
+            let etag = crate::response_cache::strong_etag(&bytes);
+            crate::response_cache::conditional_json_response_with_cache_control(
+                headers,
+                bytes,
+                &etag,
+                "no-store",
+            )
+        }
+        Err(_) => error_response(&RuntimeError::new(500, "internal", "could not serialize channel payload")),
     }
 }
 
@@ -439,9 +566,10 @@ pub async fn public_descriptor_handler(axum::extract::Path(id): axum::extract::P
 pub async fn public_data_handler(
     axum::extract::Path((id, channel)): axum::extract::Path<(String, String)>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    headers: HeaderMap,
 ) -> Response {
     match global() {
-        Some(rt) => serve_public_data(rt, &id, &channel, raw_query.as_deref()).await,
+        Some(rt) => serve_public_data_with_headers(rt, &id, &channel, raw_query.as_deref(), &headers).await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
 }
@@ -457,9 +585,14 @@ pub async fn public_image_handler(
 }
 
 /// `None` when the runtime is disabled so the caller can keep its old behavior.
-pub async fn data_response(id: &str, channel: &str, raw_query: Option<&str>) -> Option<Response> {
+pub async fn data_response(
+    id: &str,
+    channel: &str,
+    raw_query: Option<&str>,
+    headers: &HeaderMap,
+) -> Option<Response> {
     let rt = global()?;
-    Some(serve_data(rt, id, channel, raw_query).await)
+    Some(serve_data_with_headers(rt, id, channel, raw_query, headers).await)
 }
 
 /// Hook for the admin handlers: stop what runs for `id` (no-op while the runtime is off).
