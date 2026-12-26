@@ -15,9 +15,9 @@ assert(index.includes('data-page="system"'), 'System nav remains');
 assert(index.includes('id="vars-google-workspace"'), 'System page has a Google Workspace section');
 assert(index.includes('id="google-directory-root"'), 'Google Workspace controls still mount on a root node');
 assert(index.includes('google-directory-admin.js?v=20261226-gdir-system'), 'google directory cache bust');
-assert(index.includes('app.js?v=20261226-gdir-system'), 'app.js cache bust');
+assert(index.includes('app.js?v=20261226-read-only'), 'app.js cache bust');
 assert(index.includes('data-tables.js?v=20261226-gdir-system'), 'data tables cache bust');
-assert(index.includes('main.css?v=20261226-gdir-system'), 'main.css cache bust');
+assert(index.includes('main.css?v=20261226-read-only'), 'main.css cache bust');
 
 const admin = read('static/js/google-directory-admin.js');
 assert(admin.includes("document.getElementById('google-directory-root')"), 'admin UI still targets google-directory-root');

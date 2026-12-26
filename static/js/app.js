@@ -1045,14 +1045,14 @@ const App = {
                 this.updateMaintenanceBanner({ read_only: false });
                 return;
             }
-            const session = await auth.json();
+            const session = await readAppJsonBounded(auth, 64 * 1024);
             if (!session || !session.authenticated) {
                 this.updateMaintenanceBanner({ read_only: false });
                 return;
             }
             const res = await fetch('/api/system/readiness');
             if (!res.ok) return;
-            const body = await res.json();
+            const body = await readAppJsonBounded(res, 64 * 1024);
             this.updateMaintenanceBanner(body);
         } catch (_) {
             this.updateMaintenanceBanner({ read_only: false });
