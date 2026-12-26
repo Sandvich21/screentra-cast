@@ -12,6 +12,7 @@ SECTIONS = {
     "PY_PREFLIGHT":           PLAYER_ROOT / "scripts/screentra-player-preflight.py",
     "PY_DISCOVERY":           PLAYER_ROOT / "scripts/screentra-discover.py",
     "PY":                     PLAYER_ROOT / "scripts/screentra-player-heartbeat.py",
+    "PY_ADOPTION":            PLAYER_ROOT / "scripts/screentra-client-adoption.py",
     "PY_RENDERER":            PLAYER_ROOT / "scripts/screentra-player-renderer.py",
     "PY_GPU_HEALTH":          PLAYER_ROOT / "scripts/screentra-gpu-health.py",
     "PY_DETECT_FILE":         PLAYER_ROOT / "scripts/screentra-display-detect.py",

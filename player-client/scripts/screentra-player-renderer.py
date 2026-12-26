@@ -5,9 +5,11 @@ Serves a local browser renderer from cached heartbeat config/layout files.
 This lets a player continue displaying its assigned layout when the server or LAN is unavailable.
 """
 import argparse
+import html
 import json
 import mimetypes
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -376,7 +378,7 @@ def _lan_ip_for_admin(server_url: str | None) -> str | None:
     return None
 
 def _nl_status():
-    cid_path = Path.home() / '.local/share/screentra-client/client-id'
+    cid_path = _client_install_dir() / 'client-id'
     try:
         client_id = _read_real_file(cid_path, 4096).decode('utf-8').strip() if cid_path.exists() else None
     except Exception:
@@ -452,6 +454,8 @@ def _nl_status():
         'touch_device': touch_dev,
         'touch_path': selected,
         'build': os.environ.get('RIPLEY_BUILD', 'dev'),
+        'pairing_code': _status_pairing_code(client_id),
+        'unadopted': _is_unadopted(),
     }
 
 
@@ -1371,10 +1375,17 @@ LOCAL_ADMIN_ENABLED = False
 SHOW_NO_LAYOUT_SCREEN = False
 
 
+def _client_install_dir() -> Path:
+    env = os.environ.get('RIPLEY_CLIENT_DIR', '').strip()
+    if env:
+        return Path(env)
+    return Path.home() / '.local/share/screentra-client'
+
+
 def _shared_current_server_url() -> str | None:
     """Read the shared current-server file written by the heartbeat agent."""
     try:
-        server_path = Path.home() / '.local/share/screentra-client/server'
+        server_path = _client_install_dir() / 'server'
         if server_path.exists():
             server = _read_real_file(server_path, 4096).decode('utf-8').strip().rstrip('/')
             if server:
@@ -1382,6 +1393,150 @@ def _shared_current_server_url() -> str | None:
     except Exception:
         pass
     return None
+
+
+def _servers_json_has_url() -> bool:
+    try:
+        path = _client_install_dir() / 'servers.json'
+        if not path.exists():
+            return False
+        payload = json.loads(_read_real_file(path, MAX_JSON_FILE_BYTES).decode('utf-8'))
+    except Exception:
+        return False
+    raw = payload.get('servers') if isinstance(payload, dict) else payload
+    if not isinstance(raw, list):
+        return False
+    return any(isinstance(item, str) and item.strip() for item in raw)
+
+
+def _is_unadopted() -> bool:
+    """True when this player has no configured server URL yet."""
+    return _shared_current_server_url() is None and not _servers_json_has_url()
+
+
+def _adoption_state_code() -> str | None:
+    try:
+        path = _client_install_dir() / 'adoption-state.json'
+        if not path.exists():
+            return None
+        payload = json.loads(_read_real_file(path, 4096).decode('utf-8'))
+    except Exception:
+        return None
+    code = payload.get('code') if isinstance(payload, dict) else None
+    if isinstance(code, str) and re.fullmatch(r'\d{6}', code):
+        return code
+    return None
+
+
+def _legacy_or_heartbeat_pairing_code(client_id: str | None) -> str | None:
+    last_path = Handler.cache_dir / 'last-heartbeat.json' if getattr(Handler, 'cache_dir', None) else None
+    if last_path is not None and last_path.exists():
+        try:
+            last = _read_json_file(last_path, {})
+            code = last.get('pairing_code')
+            if isinstance(code, str) and code.strip():
+                return code.strip()
+        except Exception:
+            pass
+    if client_id:
+        try:
+            return client_pairing_code(client_id)
+        except Exception:
+            return None
+    return None
+
+
+def _status_pairing_code(client_id: str | None) -> str | None:
+    if _is_unadopted():
+        return _adoption_state_code()
+    return _legacy_or_heartbeat_pairing_code(client_id)
+
+
+def _waiting_for_adoption_html() -> str:
+    status = {}
+    try:
+        status = _nl_status()
+    except Exception:
+        status = {}
+    hostname = html.escape(str(status.get('hostname') or socket.gethostname() or 'unknown'))
+    client_id = html.escape(str(status.get('client_id') or _client_id_from_env() or _client_id_from_cache() or 'unknown'))
+    code = status.get('pairing_code') or _adoption_state_code() or '------'
+    code = html.escape(str(code))
+    display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
+    return f'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta http-equiv="refresh" content="2" />
+<title>Waiting for adoption · display {display_index}</title>
+<style>
+  html, body {{
+    margin: 0; height: 100%;
+    background: #0b1220; color: #e2e8f0;
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif;
+  }}
+  main {{
+    min-height: 100%;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    text-align: center; padding: 4vh 4vw; box-sizing: border-box;
+  }}
+  h1 {{
+    margin: 0 0 1.2rem; font-size: clamp(2rem, 5vw, 3.4rem); font-weight: 700;
+    letter-spacing: .02em;
+  }}
+  .label {{
+    margin-top: 1.4rem; color: #94a3b8; font-size: clamp(1rem, 2vw, 1.3rem);
+    text-transform: uppercase; letter-spacing: .16em;
+  }}
+  .value {{
+    margin-top: .35rem; font-size: clamp(1.4rem, 3.4vw, 2.2rem); font-weight: 600;
+    word-break: break-all;
+  }}
+  .code {{
+    margin-top: .4rem;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: clamp(3.4rem, 12vw, 7.5rem);
+    font-weight: 700; letter-spacing: .28em;
+    color: #38bdf8;
+  }}
+  .hint {{
+    margin-top: 2rem; color: #94a3b8; font-size: clamp(1rem, 2vw, 1.25rem);
+    max-width: 42rem; line-height: 1.45;
+  }}
+</style>
+</head>
+<body>
+<main>
+  <h1>Waiting for adoption</h1>
+  <div class="label">Hostname</div>
+  <div class="value" id="hostname">{hostname}</div>
+  <div class="label">Client ID</div>
+  <div class="value" id="clientId">{client_id}</div>
+  <div class="label">Adoption code</div>
+  <div class="code" id="adoptionCode">{code}</div>
+  <p class="hint">Confirm this code on the Screentra Cast server to adopt this display. The code rotates automatically.</p>
+</main>
+<script>
+  async function refreshAdoption() {{
+    try {{
+      const response = await fetch('/api/status.json', {{ cache: 'no-store' }});
+      if (!response.ok) return;
+      const status = await response.json();
+      if (!status.unadopted) {{
+        window.location.reload();
+        return;
+      }}
+      if (status.hostname) document.getElementById('hostname').textContent = status.hostname;
+      if (status.client_id) document.getElementById('clientId').textContent = status.client_id;
+      if (status.pairing_code) document.getElementById('adoptionCode').textContent = status.pairing_code;
+    }} catch (error) {{}}
+  }}
+  setInterval(refreshAdoption, 2000);
+</script>
+</body>
+</html>'''
 
 
 def _live_player_url() -> str | None:
@@ -2937,6 +3092,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/cached':
             return self.send_text(200, self._cached_player_html(), 'text/html; charset=utf-8')
         if path in ('/', '/player.html'):
+            if _is_unadopted():
+                return self.send_text(200, _waiting_for_adoption_html(), 'text/html; charset=utf-8')
             display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
             layout_target = Handler.cache_dir / f'assigned-layout-display-{display_index}.json'
             # Legacy fallback belongs to display 0 only. Other displays must not render

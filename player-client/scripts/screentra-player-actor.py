@@ -2416,7 +2416,18 @@ def main() -> int:
     try:
         args.server = _shared_current_server_url(args.server)
     except ValueError as exc:
-        ap.error(str(exc))
+        if args.watch:
+            print('actor waiting for adoption: no server URL configured yet', flush=True)
+            while True:
+                time.sleep(1.0)
+                try:
+                    args.server = _shared_current_server_url(args.server)
+                    print(f'actor server URL is now configured: {args.server}', flush=True)
+                    break
+                except ValueError:
+                    continue
+        else:
+            ap.error(str(exc))
 
     if args.preview_loop:
         if not args.client_id or not args.cache_dir or args.display_index is None:
