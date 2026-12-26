@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+## [v0.1.22-rc.24] — 2026-12-25 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-25-0.1.22-rc.24.md`](docs/release-notes/2026-12-25-0.1.22-rc.24.md). Not the latest stable release; `v0.1.20` is.
+
 ### Changed
 
 - **Google Workspace moved into System.** Directory sync, the service-account key, saved Google sign-in details, and connection status now live in a **Google Workspace** section on the System page. The standalone Google Workspace sidebar item is gone. `#google-directory`, `#google-workspace`, `page=google-directory`, and `page=google-workspace` still open System on that section.

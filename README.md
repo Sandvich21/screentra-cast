@@ -13,9 +13,9 @@ updates.
 
 - **Latest stable release:** [`v0.1.20`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.20)
   (supersedes `v0.1.19`, whose GitHub release build failed and has no files). Notes: [`docs/release-notes/2026-12-07-0.1.20.md`](docs/release-notes/2026-12-07-0.1.20.md).
-- **Latest release candidate:** [`v0.1.22-rc.23`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.22-rc.23)
-  (pre-release; unified Templates page, shared editing canvas, and label fixes). Servers on the default `stable`
-  update channel are not offered it; set the release channel to `rc` to opt in. Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.23.md`](docs/release-notes/2026-12-23-0.1.22-rc.23.md).
+- **Latest release candidate:** [`v0.1.22-rc.24`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.22-rc.24)
+  (pre-release; Printers label sizes collapsible menu, and Google Workspace moved into System). Servers on the default `stable`
+  update channel are not offered it; set the release channel to `rc` to opt in. Notes: [`docs/release-notes/2026-12-25-0.1.22-rc.24.md`](docs/release-notes/2026-12-25-0.1.22-rc.24.md).
 - **Nightly:** [`nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly),
   rebuilt from `main`; untested, not for production
 - **Validated server platform:** Debian 13 amd64. Ubuntu Server amd64 with `apt`
