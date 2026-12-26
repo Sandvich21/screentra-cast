@@ -40,6 +40,7 @@ mod media_migrate;
 mod storage;
 mod state_store;
 mod maintenance;
+mod checkin;
 mod system;
 mod version;
 #[cfg(test)]
@@ -769,6 +770,10 @@ async fn main() {
         eprintln!("FATAL: failed to load read-only maintenance state: {error}");
         std::process::exit(1);
     }
+    let _ = crate::checkin::refresh_from_store(&crate::state_store::StateStore::new(
+        runtime_state.postgres_store(),
+    ))
+    .await;
     crate::maintenance::spawn_backup_quiesce_poller();
     {
         let cutoff = (chrono::Utc::now() - chrono::Duration::days(14)).to_rfc3339();
@@ -1175,7 +1180,10 @@ pub(crate) async fn run_maintenance_loop(
         }
         // Count stale clients (no heartbeat in the last 5 minutes).
         // We don't write anything here - the API just reads the count.
-        match repository.count_stale_clients(5 * 60).await {
+        match repository
+            .count_stale_clients(crate::checkin::stale_threshold_secs())
+            .await
+        {
             Ok(n) => log::debug!("Maintenance: {n} clients have last_seen > 5m ago"),
             Err(e) => log::warn!("Maintenance: count_stale_clients failed: {e}"),
         }

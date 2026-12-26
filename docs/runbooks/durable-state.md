@@ -21,6 +21,11 @@ directory.
 Read-only maintenance (`enabled`, `reason`, `since`, `updated_by`) is stored
 under the `read_only_maintenance` key and reloaded at startup.
 
+Player check-in policy (`base_seconds`, `min_seconds`, `max_seconds`,
+`backoff_multiplier`, `backoff`) may be stored under the `checkin_policy` key.
+Environment variables `SIGNAGE_CHECKIN_*` supply defaults; a runtime-state row
+overrides those values.
+
 On first start after this change, leftover
 `$SIGNAGE_DATA_DIR/addon-client-status/*.json` files (and a legacy
 `./addon-client-status` directory if one is present) are imported when Postgres
