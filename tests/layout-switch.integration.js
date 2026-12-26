@@ -12,9 +12,9 @@ const playerHtml = read('static/player.html');
 const previewHtml = read('static/preview.html');
 const indexHtml = read('static/index.html');
 assert.match(playerHtml, /interactive-widgets\.js\?v=20261223-required-fields/);
-assert.match(playerHtml, /player\.js\?v=20261223-label-print/);
+assert.match(playerHtml, /player\.js\?v=20261226-etag-304/);
 assert.match(previewHtml, /interactive-widgets\.js\?v=20261223-required-fields/);
-assert.match(previewHtml, /player\.js\?v=20261223-label-print/);
+assert.match(previewHtml, /player\.js\?v=20261226-etag-304/);
 assert.match(indexHtml, /interactive-widgets\.js\?v=20261223-required-fields/);
 
 const playerSrc = read('static/js/player.js');
