@@ -7401,6 +7401,8 @@ Restart=always
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1
 Environment=RIPLEY_CLIENT_DIR=$INSTALL_DIR
+Environment=RIPLEY_CLIENT_ID=$CLIENT_ID
+Environment=RIPLEY_CLIENT_VERSION=$VERSION
 
 [Install]
 WantedBy=default.target
@@ -7550,7 +7552,7 @@ player_systemctl restart screentra-client-heartbeat.service
 SYSTEM_ADOPTION_UNIT="/etc/systemd/system/screentra-client-adoption.service"
 run_privileged tee "$SYSTEM_ADOPTION_UNIT" >/dev/null <<EOF_SYSTEM_ADOPTION
 [Unit]
-Description=Screentra Cast Client Adoption Code Manager
+Description=Screentra Cast Client Adoption Announcer and PAKE Listener
 After=network-online.target
 Wants=network-online.target
 
@@ -7567,10 +7569,12 @@ ProtectControlGroups=yes
 ProtectKernelLogs=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-RestrictAddressFamilies=AF_UNIX
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 WorkingDirectory=$INSTALL_DIR
 Environment=HOME=$BOARD_HOME
 Environment=RIPLEY_CLIENT_DIR=$INSTALL_DIR
+Environment=RIPLEY_CLIENT_ID=$CLIENT_ID
+Environment=RIPLEY_CLIENT_VERSION=$VERSION
 Environment=PYTHONUNBUFFERED=1
 ExecStart=$ADOPTION
 Restart=always

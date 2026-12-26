@@ -224,7 +224,9 @@ class InstallerUnadoptedBuildTests(unittest.TestCase):
         self.assertIn(source.strip().splitlines()[1], rendered)
         self.assertIn('def generate_adoption_code()', rendered)
         self.assertIn('screentra-client-adoption.service', rendered)
-        self.assertNotIn('3912', source)
+        self.assertIn('SCREENTRA_CLIENT_ANNOUNCE_V1', source)
+        self.assertIn('3912', rendered)
+        self.assertIn('RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6', rendered)
 
     def test_no_server_unadopted_mode_does_not_error_out(self):
         installer = (ROOT / 'player-client/install/player-client.sh').read_text(encoding='utf-8')
