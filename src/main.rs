@@ -29,6 +29,7 @@ mod oidc;
 mod player_boot;
 mod postgres;
 mod advisory_lock;
+mod pg_notify;
 mod rate_limit;
 mod schedule;
 mod shutdown;
@@ -811,6 +812,8 @@ async fn main() {
     crate::api::migrate_legacy_layouts(&runtime_state.client_repository()).await;
     // Starts the add-on runtime (on by default since Phase 3), its scheduler and, when opted in, the service supervisor.
     crate::advisory_lock::remember_database_url(runtime_state.postgres_store().database_url());
+    crate::pg_notify::remember_database_url(runtime_state.postgres_store().database_url());
+    crate::pg_notify::spawn(runtime_state.postgres_store().database_url());
     crate::addon_runtime::http::init_background();
 
     let scheduler_repository = runtime_state.client_repository();
