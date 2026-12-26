@@ -378,7 +378,7 @@ mod tests {
         assert!(body["next_checkin_seconds"].as_u64().is_some());
         assert!(
             body.get("servers").is_none(),
-            "no-op hooks must not inject a servers list: {body}"
+            "standalone register omits servers when neither SIGNAGE_PUBLIC_URL nor a request origin is available: {body}"
         );
         assert!(!crate::maintenance::maintenance_read_only());
 
@@ -557,5 +557,240 @@ mod tests {
         let loaded = crate::maintenance::load_from_store(&store).await.unwrap();
         assert!(!loaded.enabled);
         crate::maintenance::reset_memory_for_test();
+    }
+
+    struct EnvRestore {
+        key: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvRestore {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var_os(key);
+            unsafe {
+                match value {
+                    Some(value) => std::env::set_var(key, value),
+                    None => std::env::remove_var(key),
+                }
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match self.previous.take() {
+                    Some(value) => std::env::set_var(self.key, value),
+                    None => std::env::remove_var(self.key),
+                }
+            }
+        }
+    }
+
+    async fn register_http_with_headers(
+        app: &axum::Router,
+        client_id: &str,
+        token: &str,
+        extra: Value,
+        headers: &[(&str, &str)],
+    ) -> (StatusCode, Value) {
+        let mut payload = json!({
+            "client_id": client_id,
+            "hostname": format!("Player {client_id}"),
+            "address": "10.0.0.8",
+            "client_agent": true,
+            "client_auth_token": token,
+            "version": "0.1.22",
+            "displays": [{
+                "display_index": 0,
+                "connector": "HDMI-A-1",
+                "label": "Main",
+                "width": 1920,
+                "height": 1080,
+                "refresh_rate": 60.0,
+                "enabled": true
+            }]
+        });
+        if let Some(object) = extra.as_object() {
+            for (key, value) in object {
+                payload[key] = value.clone();
+            }
+        }
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri("/api/clients/register")
+            .header("content-type", "application/json");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::from(payload.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value)
+    }
+
+    #[test]
+    fn advertised_server_urls_require_https_except_loopback() {
+        assert_eq!(
+            crate::api::normalize_advertised_server_url("https://Signage.Example:3000/"),
+            Some("https://signage.example:3000".into())
+        );
+        assert_eq!(
+            crate::api::normalize_advertised_server_url("http://127.0.0.1:3000"),
+            Some("http://127.0.0.1:3000".into())
+        );
+        assert_eq!(
+            crate::api::normalize_advertised_server_url("http://localhost"),
+            Some("http://localhost".into())
+        );
+        assert_eq!(
+            crate::api::normalize_advertised_server_url("https://[::1]:3000"),
+            Some("https://[::1]:3000".into())
+        );
+        assert!(crate::api::normalize_advertised_server_url("http://signage.example").is_none());
+        assert!(crate::api::normalize_advertised_server_url("https://user:pass@signage.example").is_none());
+        assert!(crate::api::normalize_advertised_server_url("https://signage.example/path").is_none());
+        assert!(crate::api::normalize_advertised_server_url("ftp://signage.example").is_none());
+        assert!(crate::api::normalize_advertised_server_url("not a url").is_none());
+    }
+
+    #[tokio::test]
+    async fn standalone_register_uses_signage_public_url_for_servers() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let _public = EnvRestore::set("SIGNAGE_PUBLIC_URL", Some("https://public.example:3443/"));
+        let _tls = EnvRestore::set("SIGNAGE_TLS", None);
+
+        let state = crate::test_db::runtime_state().await;
+        let app = crate::api::router(state);
+        let token = "p".repeat(32);
+        let client_id = format!("servers-public-{}", uuid::Uuid::new_v4().simple());
+
+        let (status, body) = register_http_with_headers(
+            &app,
+            &client_id,
+            &token,
+            json!({}),
+            &[("host", "ignored.example:3000")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["servers"], json!(["https://public.example:3443"]));
+    }
+
+    #[tokio::test]
+    async fn standalone_register_falls_back_to_request_origin() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let _public = EnvRestore::set("SIGNAGE_PUBLIC_URL", None);
+        let _tls = EnvRestore::set("SIGNAGE_TLS", None);
+
+        let state = crate::test_db::runtime_state().await;
+        let app = crate::api::router(state);
+        let token = "o".repeat(32);
+        let client_id = format!("servers-origin-{}", uuid::Uuid::new_v4().simple());
+
+        let (status, body) = register_http_with_headers(
+            &app,
+            &client_id,
+            &token,
+            json!({}),
+            &[("host", "players.example:3000")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["servers"], json!(["https://players.example:3000"]));
+
+        let (status, forwarded) = register_http_with_headers(
+            &app,
+            &client_id,
+            &token,
+            json!({}),
+            &[
+                ("host", "players.example:3000"),
+                ("x-forwarded-proto", "https"),
+            ],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{forwarded}");
+        assert_eq!(forwarded["servers"], json!(["https://players.example:3000"]));
+    }
+
+    #[tokio::test]
+    async fn standalone_register_omits_servers_when_no_valid_url_is_known() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let _public = EnvRestore::set("SIGNAGE_PUBLIC_URL", Some("http://insecure.example"));
+        let _tls = EnvRestore::set("SIGNAGE_TLS", Some("0"));
+
+        let state = crate::test_db::runtime_state().await;
+        let app = crate::api::router(state);
+        let token = "m".repeat(32);
+        let client_id = format!("servers-omit-{}", uuid::Uuid::new_v4().simple());
+
+        let (status, body) = register_http(&app, &client_id, &token, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert!(
+            body.get("servers").is_none(),
+            "invalid public URL and missing origin must omit servers: {body}"
+        );
+
+        let (status, lan_http) = register_http_with_headers(
+            &app,
+            &client_id,
+            &token,
+            json!({}),
+            &[("host", "10.0.0.8:3000")],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{lan_http}");
+        assert!(
+            lan_http.get("servers").is_none(),
+            "non-loopback HTTP origin must be omitted: {lan_http}"
+        );
+    }
+
+    #[tokio::test]
+    async fn cluster_hooks_can_replace_standalone_servers_list() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let _public = EnvRestore::set("SIGNAGE_PUBLIC_URL", Some("https://standalone.example"));
+
+        let recorder = Arc::new(RecordingHooks {
+            inject_servers: true,
+            ..RecordingHooks::default()
+        });
+        let state = crate::test_db::runtime_state()
+            .await
+            .with_cluster_hooks(recorder);
+        let app = crate::api::router(state);
+        let token = "h".repeat(32);
+        let client_id = format!("servers-hook-{}", uuid::Uuid::new_v4().simple());
+
+        let (status, body) = register_http(&app, &client_id, &token, json!({})).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(
+            body["servers"],
+            json!(["https://primary.example", "https://standby.example"]),
+            "hooks run after standalone servers are populated and may replace the list: {body}"
+        );
     }
 }

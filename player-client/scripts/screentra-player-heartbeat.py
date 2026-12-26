@@ -440,6 +440,225 @@ def validate_server_url(server):
         raise ValueError('non-loopback server URLs must use HTTPS')
     return parsed
 
+
+CLIENT_INSTALL_DIRNAME = '.local/share/screentra-client'
+SERVERS_JSON_NAME = 'servers.json'
+CURRENT_SERVER_NAME = 'server'
+DEFAULT_FAILOVER_THRESHOLD = 3
+MAX_FAILOVER_THRESHOLD = 100
+MAX_SERVERS_LIST = 16
+
+
+def client_install_dir():
+    return Path.home() / CLIENT_INSTALL_DIRNAME
+
+
+def current_server_path(install_dir=None):
+    return Path(install_dir or client_install_dir()) / CURRENT_SERVER_NAME
+
+
+def servers_json_path(install_dir=None):
+    return Path(install_dir or client_install_dir()) / SERVERS_JSON_NAME
+
+
+def normalize_server_origin(server):
+    """Return a canonical origin after the existing URL/TLS policy check."""
+    parsed = validate_server_url(server)
+    host = parsed.hostname
+    if ':' in host and not host.startswith('['):
+        host = f'[{host}]'
+    origin = f'{parsed.scheme}://{host}'
+    if parsed.port:
+        origin = f'{origin}:{parsed.port}'
+    return origin
+
+
+def failover_threshold():
+    raw = os.environ.get('SCREENTRA_FAILOVER_THRESHOLD', str(DEFAULT_FAILOVER_THRESHOLD))
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_FAILOVER_THRESHOLD
+    if value < 1:
+        return DEFAULT_FAILOVER_THRESHOLD
+    return min(value, MAX_FAILOVER_THRESHOLD)
+
+
+def read_current_server(install_dir=None, fallback=None):
+    path = current_server_path(install_dir)
+    try:
+        value = _read_real_file(path, max_bytes=4096).decode('utf-8').strip()
+        if value:
+            return normalize_server_origin(value)
+    except Exception:
+        pass
+    if fallback:
+        try:
+            return normalize_server_origin(fallback)
+        except Exception:
+            return str(fallback).strip().rstrip('/')
+    return None
+
+
+def write_current_server(server, install_dir=None):
+    origin = normalize_server_origin(server)
+    path = current_server_path(install_dir)
+    _ensure_real_directory(path.parent, create=True)
+    _atomic_write_text_if_changed(path, origin + '\n', mode=0o600)
+    return origin
+
+
+def validated_servers_list(raw):
+    """Validate every advertised server URL. Reject the whole list on any bad entry."""
+    if not isinstance(raw, list) or not raw or len(raw) > MAX_SERVERS_LIST:
+        return None
+    servers = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str):
+            return None
+        try:
+            origin = normalize_server_origin(item)
+        except Exception:
+            return None
+        if origin not in seen:
+            seen.add(origin)
+            servers.append(origin)
+    return servers or None
+
+
+def read_servers_list(install_dir=None):
+    path = servers_json_path(install_dir)
+    try:
+        payload = _parse_server_json(_read_real_file(path, max_bytes=MAX_JSON_FILE_BYTES).decode('utf-8'))
+    except Exception:
+        return []
+    if isinstance(payload, dict):
+        raw = payload.get('servers')
+    else:
+        raw = payload
+    return validated_servers_list(raw) or []
+
+
+def persist_servers_list(servers, install_dir=None):
+    validated = validated_servers_list(servers)
+    if not validated:
+        return []
+    path = servers_json_path(install_dir)
+    _ensure_real_directory(path.parent, create=True)
+    _atomic_write_text(path, json.dumps({'servers': validated}, indent=2) + '\n', mode=0o600)
+    return validated
+
+
+def apply_register_servers(response, current_server, install_dir=None):
+    """Persist a register response servers list and keep the working server valid."""
+    if not isinstance(response, dict) or 'servers' not in response:
+        return current_server, read_servers_list(install_dir)
+    servers = validated_servers_list(response.get('servers'))
+    if not servers:
+        return current_server, read_servers_list(install_dir)
+    persist_servers_list(servers, install_dir)
+    try:
+        current = normalize_server_origin(current_server) if current_server else None
+    except Exception:
+        current = None
+    if current not in servers:
+        current = servers[0]
+    write_current_server(current, install_dir)
+    return current, servers
+
+
+def next_failover_server(servers, current_server):
+    if not isinstance(servers, list) or len(servers) < 2:
+        return None
+    try:
+        current = normalize_server_origin(current_server) if current_server else None
+    except Exception:
+        current = None
+    try:
+        index = servers.index(current)
+    except ValueError:
+        return servers[0]
+    return servers[(index + 1) % len(servers)]
+
+
+def record_failed_server(failed_servers, server):
+    pending = list(failed_servers or [])
+    try:
+        origin = normalize_server_origin(server)
+    except Exception:
+        origin = str(server or '').strip().rstrip('/')
+    if origin and origin not in pending:
+        pending.append(origin)
+    return pending[:MAX_SERVERS_LIST]
+
+
+class CheckinFailoverState:
+    """In-memory failover bookkeeping for one heartbeat process."""
+
+    def __init__(self, current_server, install_dir=None):
+        self.install_dir = Path(install_dir) if install_dir is not None else client_install_dir()
+        self.current_server = read_current_server(self.install_dir, fallback=current_server) or current_server
+        self.servers = read_servers_list(self.install_dir)
+        self.consecutive_failures = 0
+        self.pending_failed_servers = []
+        self.reported_failed_servers = []
+
+    def refresh_current_server(self, fallback=None):
+        resolved = read_current_server(self.install_dir, fallback=fallback or self.current_server)
+        if resolved:
+            self.current_server = resolved
+        stored = read_servers_list(self.install_dir)
+        if stored:
+            self.servers = stored
+        return self.current_server
+
+    def attach_failed_servers(self, data):
+        payload = dict(data)
+        if self.pending_failed_servers:
+            payload['failed_servers'] = list(self.pending_failed_servers)
+            self.reported_failed_servers = list(self.pending_failed_servers)
+        else:
+            self.reported_failed_servers = []
+        return payload
+
+    def on_success(self, response):
+        self.consecutive_failures = 0
+        if self.reported_failed_servers:
+            self.pending_failed_servers = [
+                item for item in self.pending_failed_servers
+                if item not in self.reported_failed_servers
+            ]
+            self.reported_failed_servers = []
+        if isinstance(response, dict) and 'servers' in response:
+            current, servers = apply_register_servers(
+                response, self.current_server, self.install_dir
+            )
+            if current:
+                self.current_server = current
+            if servers:
+                self.servers = servers
+        return self.current_server
+
+    def on_failure(self):
+        self.consecutive_failures += 1
+        if self.consecutive_failures < failover_threshold():
+            return self.current_server
+        nxt = next_failover_server(self.servers, self.current_server)
+        if not nxt or nxt == self.current_server:
+            return self.current_server
+        self.pending_failed_servers = record_failed_server(
+            self.pending_failed_servers, self.current_server
+        )
+        self.current_server = write_current_server(nxt, self.install_dir)
+        self.consecutive_failures = 0
+        print(
+            f'heartbeat failover: switching to {self.current_server} after '
+            f'{failover_threshold()} consecutive check-in failures',
+            flush=True,
+        )
+        return self.current_server
+
 def urlopen_ripley(req, timeout=10):
     kw = {'timeout': timeout}
     parsed = validate_server_url(req.full_url)
@@ -1594,18 +1813,11 @@ def next_heartbeat_sleep_seconds(
 
 def main():
     def _default_server():
-        env_url = os.environ.get('RIPLEY_SERVER_URL')
-        if env_url:
-            return env_url
-        # Fallback: read the persisted server URL the installer writes.
-        srv = Path.home() / '.local/share/screentra-client/server'
-        if srv.exists():
-            try:
-                v = _read_real_file(srv, max_bytes=4096).decode('utf-8').strip()
-                if v:
-                    return v
-            except Exception:
-                pass
+        # Prefer the shared current-server file so a failover survives restart
+        # even when systemd still has the original RIPLEY_SERVER_URL.
+        shared = read_current_server(fallback=os.environ.get('RIPLEY_SERVER_URL'))
+        if shared:
+            return shared
         return None
 
     ap = argparse.ArgumentParser()
@@ -1631,13 +1843,17 @@ def main():
         ap.error(str(error))
 
     consecutive_failures = 0
+    failover = CheckinFailoverState(args.server)
+    args.server = failover.refresh_current_server(args.server)
     while True:
         previous_orientation = 'normal'
         try:
             previous_orientation = _read_json_file(Path(args.cache_dir) / 'client-config.json', {}).get('orientation', 'normal')
         except Exception:
             pass
+        args.server = failover.refresh_current_server(args.server)
         data = payload(args)
+        data = failover.attach_failed_servers(data)
         register_response = None
         try:
             status, body = post(args.server, data)
@@ -1670,6 +1886,10 @@ def main():
             # A temporary server outage must not kill the heartbeat service.
             status, body = 0, ''
             print(f'heartbeat post failed: {e}', flush=True)
+        if status == 200:
+            args.server = failover.on_success(register_response)
+        else:
+            args.server = failover.on_failure()
         if status == 200 and data.get('last_command_result') is not None:
             rp = Path(args.cache_dir) / 'command-result.json'
             try:

@@ -281,6 +281,20 @@ def _server_origin(server: str) -> str:
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip('/'), '', ''))
 
 
+def _shared_current_server_url(fallback: str | None = None) -> str:
+    """Prefer the shared current-server file so failover is visible without restart."""
+    path = Path.home() / '.local/share/screentra-client/server'
+    try:
+        value = _read_bounded_text(path, 4096).strip()
+        if value:
+            return _server_origin(value)
+    except Exception:
+        pass
+    if fallback:
+        return _server_origin(fallback)
+    raise ValueError('configured server URL must be an HTTP(S) origin without credentials or query parameters')
+
+
 def _ensure_real_directory(path: Path, create: bool = False) -> bool:
     current = Path(os.path.abspath(os.fspath(path)).split(os.sep)[0] + os.sep)
     absolute = Path(os.path.abspath(os.fspath(path)))
@@ -1777,7 +1791,9 @@ def run_preview_loop(server: str, client_id: str, cache_dir: Path, display_index
                 _write_preview_state(cache_dir, display_index, {'status': 'unavailable', 'connector': connector, 'message': 'grim could not capture the display'})
                 time.sleep(interval)
                 continue
-            ok, message = _upload_preview_frame(server, client_id, display_index, frame, cache_dir)
+            ok, message = _upload_preview_frame(
+                _shared_current_server_url(server), client_id, display_index, frame, cache_dir
+            )
             if ok:
                 _write_preview_state(cache_dir, display_index, {
                     'status': 'streaming', 'connector': connector, 'started_at': started,
@@ -1846,7 +1862,7 @@ def start_display_preview(ctx: dict, display_index: int, payload: dict) -> tuple
         return False, 'preview interval and duration must be numeric', {}
     command = [
         sys.executable, str(Path(__file__).resolve()), '--preview-loop',
-        '--server', ctx['server'], '--client-id', ctx['client_id'],
+        '--server', _shared_current_server_url(ctx['server']), '--client-id', ctx['client_id'],
         '--cache-dir', str(cache_dir), '--display-index', str(display_index),
         '--preview-interval', str(interval), '--preview-duration', str(duration),
     ]
@@ -2398,7 +2414,7 @@ def main() -> int:
     args = ap.parse_args()
 
     try:
-        args.server = _server_origin(args.server)
+        args.server = _shared_current_server_url(args.server)
     except ValueError as exc:
         ap.error(str(exc))
 
@@ -2424,6 +2440,10 @@ def main() -> int:
     }
 
     def process_one():
+        try:
+            ctx['server'] = _shared_current_server_url(ctx['server'])
+        except ValueError:
+            pass
         if not pending_path.exists():
             return False
         try:

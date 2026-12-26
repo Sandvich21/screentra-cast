@@ -12,7 +12,7 @@ use crate::system::get_system_status;
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Extension, FromRef, Multipart, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Json as AxumJson, Response},
     routing::{get, post, patch, delete, put},
     Json, Router,
@@ -9742,8 +9742,110 @@ fn validate_client_registration_payload(
     Ok(())
 }
 
+/// Normalize a candidate player-facing server URL to `scheme://host[:port]`.
+/// HTTPS is required except for loopback HTTP, matching the player client's
+/// `validate_server_url` check.
+pub(crate) fn normalize_advertised_server_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    if parsed.path() != "/" && !parsed.path().is_empty() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    let scheme = parsed.scheme();
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    if scheme == "http" {
+        if !loopback {
+            return None;
+        }
+    } else if scheme != "https" {
+        return None;
+    }
+    let host_for_origin = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let mut origin = format!("{scheme}://{host_for_origin}");
+    if let Some(port) = parsed.port() {
+        origin.push(':');
+        origin.push_str(&port.to_string());
+    }
+    Some(origin)
+}
+
+fn request_origin_scheme(headers: &HeaderMap, uri: &Uri) -> &'static str {
+    if let Some(scheme) = uri.scheme_str() {
+        if scheme.eq_ignore_ascii_case("https") {
+            return "https";
+        }
+        if scheme.eq_ignore_ascii_case("http") {
+            return "http";
+        }
+    }
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(',').next().unwrap_or(value).trim())
+    {
+        if proto.eq_ignore_ascii_case("https") {
+            return "https";
+        }
+        if proto.eq_ignore_ascii_case("http") {
+            return "http";
+        }
+    }
+    if std::env::var("SIGNAGE_TLS").as_deref() == Ok("0") {
+        "http"
+    } else {
+        "https"
+    }
+}
+
+fn request_origin_server_url(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    if host.contains('/') || host.contains('@') || host.contains(' ') {
+        return None;
+    }
+    let scheme = request_origin_scheme(headers, uri);
+    normalize_advertised_server_url(&format!("{scheme}://{host}"))
+}
+
+/// Standalone check-in advertisement: `SIGNAGE_PUBLIC_URL` when valid, otherwise
+/// the request origin. Returns `None` when neither source yields a usable URL.
+pub(crate) fn standalone_checkin_servers(headers: &HeaderMap, uri: &Uri) -> Option<Vec<String>> {
+    if let Ok(raw) = std::env::var("SIGNAGE_PUBLIC_URL") {
+        if let Some(url) = normalize_advertised_server_url(&raw) {
+            return Some(vec![url]);
+        }
+    }
+    request_origin_server_url(headers, uri).map(|url| vec![url])
+}
+
 pub(crate) async fn register_client(
     State(state): State<RuntimeState>,
+    headers: HeaderMap,
+    uri: Uri,
     Json(payload): Json<ClientRegisterRequest>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     let repository = state.client_repository();
@@ -10028,6 +10130,9 @@ pub(crate) async fn register_client(
             "registered client not found".to_string(),
         ))?;
     let mut response = serde_json::to_value(&info).map_err(|_| internal_server_error())?;
+    if let Some(servers) = standalone_checkin_servers(&headers, &uri) {
+        response["servers"] = serde_json::json!(servers);
+    }
     hooks.on_checkin_response(
         &crate::cluster_hooks::CheckinClientContext {
             client_id: id,
@@ -11945,7 +12050,7 @@ mod tests {
         }))
         .expect("register payload");
         let state = RuntimeState::postgres(repository.postgres_store());
-        let value = register_client(State(state), Json(payload))
+        let value = register_client(State(state), HeaderMap::new(), Uri::from_static("/api/clients/register"), Json(payload))
             .await
             .expect("register")
             .0;

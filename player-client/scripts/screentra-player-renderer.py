@@ -377,15 +377,11 @@ def _lan_ip_for_admin(server_url: str | None) -> str | None:
 
 def _nl_status():
     cid_path = Path.home() / '.local/share/screentra-client/client-id'
-    srv_path = Path.home() / '.local/share/screentra-client/server'
     try:
         client_id = _read_real_file(cid_path, 4096).decode('utf-8').strip() if cid_path.exists() else None
     except Exception:
         client_id = None
-    try:
-        server_url = _read_real_file(srv_path, 4096).decode('utf-8').strip() if srv_path.exists() else 'unknown'
-    except Exception:
-        server_url = 'unknown'
+    server_url = _shared_current_server_url() or 'unknown'
     last_path = Handler.cache_dir / 'last-heartbeat.json'
     last_seen = connection = last_layout = None
     if last_path.exists():
@@ -775,11 +771,7 @@ def _sha256_file(path: Path) -> str | None:
         return None
 
 def _cert_info() -> dict:
-    srv_path = Path.home() / '.local/share/screentra-client/server'
-    try:
-        server_url = _read_real_file(srv_path, 4096).decode('utf-8').strip().rstrip('/')
-    except Exception:
-        server_url = ''
+    server_url = _shared_current_server_url() or ''
     ca = _ca_file()
     try:
         ca_data = _read_real_file(ca, maximum=256 * 1024)
@@ -804,12 +796,8 @@ def _cert_info() -> dict:
     return {'server_url': server_url, 'ca_path': str(ca), 'ca_exists': ca_exists, 'ca_size': len(ca_data), 'ca_sha256': _sha256_file(ca), 'verify': verify, 'published_ca_url': (server_url + '/install/screentra-cast-signage-ca.crt') if server_url else ''}
 
 def _refresh_ca_from_server() -> dict:
-    srv_path = Path.home() / '.local/share/screentra-client/server'
-    try:
-        server_url = _read_real_file(srv_path, 4096).decode('utf-8').strip().rstrip('/')
-    except Exception:
-        return {'ok': False, 'error': 'server file missing'}
-    if not server_url: return {'ok': False, 'error': 'server URL empty'}
+    server_url = _shared_current_server_url() or ''
+    if not server_url: return {'ok': False, 'error': 'server file missing'}
     url = server_url + '/install/screentra-cast-signage-ca.crt'; out = _ca_file()
     try:
         ca_path = _ca_file()
@@ -1383,17 +1371,23 @@ LOCAL_ADMIN_ENABLED = False
 SHOW_NO_LAYOUT_SCREEN = False
 
 
+def _shared_current_server_url() -> str | None:
+    """Read the shared current-server file written by the heartbeat agent."""
+    try:
+        server_path = Path.home() / '.local/share/screentra-client/server'
+        if server_path.exists():
+            server = _read_real_file(server_path, 4096).decode('utf-8').strip().rstrip('/')
+            if server:
+                return server
+    except Exception:
+        pass
+    return None
+
+
 def _live_player_url() -> str | None:
     """Return the server URL the kiosk should redirect to, or None if offline."""
-    server = os.environ.get('RIPLEY_SERVER_URL', '').strip()
-    if not server:
-        try:
-            server_path = Path.home() / '.local/share/screentra-client/server'
-            if server_path.exists():
-                server = _read_real_file(server_path, 4096).decode('utf-8').strip()
-        except Exception:
-            pass
-    server = server.rstrip('/')
+    server = _shared_current_server_url() or os.environ.get('RIPLEY_SERVER_URL', '').strip()
+    server = (server or '').rstrip('/')
     if not server or not (server.startswith('http://') or server.startswith('https://')):
         return None
     return server
