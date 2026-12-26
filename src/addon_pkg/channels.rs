@@ -21,7 +21,7 @@
 //! This module is pure (std + serde_json) so manifest validation and the
 //! `screentra-addon validate` command apply exactly the rules the host enforces.
 
-use super::manifest::{validate_id, Capability};
+use super::manifest::{validate_id, Capability, PackageManifest, PlayerCachePolicy};
 use super::{PkgError, PkgResult};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -135,6 +135,8 @@ pub struct HttpChannel {
     /// Phase 4: `deliver: "raw"` — the body is handed to the package's own providers as base64 bytes (never
     /// parsed by the host, any content type when `content_types` is `["*/*"]`); widgets cannot read it.
     pub raw: bool,
+    /// Declared player cache policy, if the channel set one.  `None` means inherit.
+    pub player_cache: Option<PlayerCachePolicy>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,6 +144,8 @@ pub struct InternalChannel {
     pub name: String,
     pub provider: String,
     pub channel: String,
+    /// Declared player cache policy, if the channel set one.  `None` means inherit.
+    pub player_cache: Option<PlayerCachePolicy>,
 }
 
 /// A channel answered by one of the package's own WASM provider components.
@@ -160,6 +164,8 @@ pub struct ProviderChannel {
     /// open `/api/weather/*` routes were).  Honoured only for add-ons signed by a first-party key; validated
     /// here, enforced by the gateway at request time.
     pub public: bool,
+    /// Declared player cache policy, if the channel set one.  `None` means inherit.
+    pub player_cache: Option<PlayerCachePolicy>,
 }
 
 /// A channel the add-on may publish to; `allow` names the add-ons that may read it.
@@ -194,6 +200,79 @@ impl ChannelDecl {
             ChannelDecl::Internal(_) => INTERNAL_CHANNEL_CAPABILITY,
             ChannelDecl::Provider(_) => PROVIDER_CHANNEL_CAPABILITY,
         }
+    }
+
+    /// Channel-level `player_cache` as declared, if any.
+    pub fn declared_player_cache(&self) -> Option<PlayerCachePolicy> {
+        match self {
+            ChannelDecl::Http(c) => c.player_cache,
+            ChannelDecl::Internal(c) => c.player_cache,
+            ChannelDecl::Provider(c) => c.player_cache,
+        }
+    }
+
+    /// HTTP and provider channels always carry a `cache_s` TTL after parse.
+    pub fn has_cache_s(&self) -> bool {
+        matches!(self, ChannelDecl::Http(_) | ChannelDecl::Provider(_))
+    }
+}
+
+/// True for camera / live-media add-ons: `camera_capture`, or a service-tier
+/// widget with no data channels (the bundled camera package).
+pub fn addon_is_live_media(manifest: &PackageManifest, channels: &[ChannelDecl]) -> bool {
+    if manifest.capabilities.iter().any(|c| c.kind == "camera_capture") {
+        return true;
+    }
+    let has_service = manifest.components.iter().any(|c| c.kind == "service");
+    let has_widget = manifest.components.iter().any(|c| c.kind == "widget");
+    has_service && has_widget && channels.is_empty()
+}
+
+/// Resolve the player cache policy for one channel.
+/// Precedence: channel override, then add-on override, then inferred defaults.
+pub fn resolve_player_cache(
+    addon: Option<PlayerCachePolicy>,
+    channel: Option<PlayerCachePolicy>,
+    live_media: bool,
+    has_cache_s: bool,
+) -> PlayerCachePolicy {
+    if let Some(policy) = channel {
+        return policy;
+    }
+    if let Some(policy) = addon {
+        return policy;
+    }
+    if live_media {
+        return PlayerCachePolicy::LiveOnly;
+    }
+    if has_cache_s {
+        PlayerCachePolicy::Cacheable
+    } else {
+        PlayerCachePolicy::LiveOnly
+    }
+}
+
+/// Add-on-level policy advertised on descriptors when the manifest omits it.
+pub fn resolve_addon_player_cache(manifest: &PackageManifest, channels: &[ChannelDecl]) -> PlayerCachePolicy {
+    if let Some(policy) = manifest.player_cache {
+        return policy;
+    }
+    if addon_is_live_media(manifest, channels) {
+        return PlayerCachePolicy::LiveOnly;
+    }
+    if channels.iter().any(ChannelDecl::has_cache_s) {
+        PlayerCachePolicy::Cacheable
+    } else {
+        PlayerCachePolicy::LiveOnly
+    }
+}
+
+fn parse_player_cache(raw: Option<&str>) -> Result<Option<PlayerCachePolicy>, String> {
+    match raw {
+        None => Ok(None),
+        Some("cacheable") => Ok(Some(PlayerCachePolicy::Cacheable)),
+        Some("live-only") => Ok(Some(PlayerCachePolicy::LiveOnly)),
+        Some(_) => Err("player_cache must be 'cacheable' or 'live-only'".into()),
     }
 }
 
@@ -266,6 +345,8 @@ struct RawChannel {
     body: Option<serde_json::Value>,
     #[serde(default)]
     deliver: Option<String>,
+    #[serde(default)]
+    player_cache: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -611,6 +692,7 @@ fn parse_http_channel(raw: RawChannel) -> Result<HttpChannel, String> {
     if method == HttpMethod::Post && redirects != Redirects::None {
         return Err("POST channels cannot follow redirects".into());
     }
+    let player_cache = parse_player_cache(raw.player_cache.as_deref())?;
     Ok(HttpChannel {
         name: raw.name,
         url_template: url,
@@ -626,6 +708,7 @@ fn parse_http_channel(raw: RawChannel) -> Result<HttpChannel, String> {
         method,
         body,
         raw: deliver_raw,
+        player_cache,
     })
 }
 
@@ -653,7 +736,8 @@ fn parse_internal_channel(raw: RawChannel) -> Result<InternalChannel, String> {
     if !is_channel_name(&channel) {
         return Err("provider channel name is invalid".into());
     }
-    Ok(InternalChannel { name: raw.name, provider, channel })
+    let player_cache = parse_player_cache(raw.player_cache.as_deref())?;
+    Ok(InternalChannel { name: raw.name, provider, channel, player_cache })
 }
 
 fn parse_provider_channel(raw: RawChannel) -> Result<ProviderChannel, String> {
@@ -697,7 +781,17 @@ fn parse_provider_channel(raw: RawChannel) -> Result<ProviderChannel, String> {
             Some(s)
         }
     };
-    Ok(ProviderChannel { name: raw.name, component, params, cache_s, min_interval_s, schedule_s, public: raw.public.unwrap_or(false) })
+    let player_cache = parse_player_cache(raw.player_cache.as_deref())?;
+    Ok(ProviderChannel {
+        name: raw.name,
+        component,
+        params,
+        cache_s,
+        min_interval_s,
+        schedule_s,
+        public: raw.public.unwrap_or(false),
+        player_cache,
+    })
 }
 
 /// Parse the channels an add-on may publish to (`events_publish`).  Pure; called from manifest validation.
@@ -1084,5 +1178,69 @@ mod tests {
         }
         // An http channel cannot name a provider.
         assert!(http(json!({ "name": "c", "url": "https://a.example.com/", "provider": "x.y" })).is_err());
+    }
+
+    #[test]
+    fn parses_player_cache_on_channels_and_rejects_invalid_values() {
+        let decls = http(json!({ "name": "forecast", "url": "https://api.weather.gov/x", "cache_s": 60, "player_cache": "cacheable" })).unwrap();
+        assert_eq!(decls[0].declared_player_cache(), Some(PlayerCachePolicy::Cacheable));
+        let decls = http(json!({ "name": "forecast", "url": "https://api.weather.gov/x", "cache_s": 60, "player_cache": "live-only" })).unwrap();
+        assert_eq!(decls[0].declared_player_cache(), Some(PlayerCachePolicy::LiveOnly));
+        assert!(http(json!({ "name": "forecast", "url": "https://api.weather.gov/x", "player_cache": "forever" })).is_err());
+        assert!(http(json!({ "name": "forecast", "url": "https://api.weather.gov/x", "player_cache": "Cacheable" })).is_err());
+        let omitted = http(ok_channel()).unwrap();
+        assert_eq!(omitted[0].declared_player_cache(), None);
+
+        let provider = parse_channels(&caps(json!([{ "kind": "widget_provide", "channels": [{ "name": "forecast", "component": "nws", "cache_s": 300, "player_cache": "live-only" }] }]))).unwrap();
+        assert_eq!(provider[0].declared_player_cache(), Some(PlayerCachePolicy::LiveOnly));
+        let internal = parse_channels(&caps(json!([{ "kind": "host_api_read", "channels": [{ "name": "calendar", "provider": "screentra.calendar", "channel": "events", "player_cache": "cacheable" }] }]))).unwrap();
+        assert_eq!(internal[0].declared_player_cache(), Some(PlayerCachePolicy::Cacheable));
+    }
+
+    #[test]
+    fn player_cache_channel_override_beats_addon_default() {
+        assert_eq!(
+            resolve_player_cache(Some(PlayerCachePolicy::LiveOnly), Some(PlayerCachePolicy::Cacheable), false, true),
+            PlayerCachePolicy::Cacheable
+        );
+        assert_eq!(
+            resolve_player_cache(Some(PlayerCachePolicy::Cacheable), Some(PlayerCachePolicy::LiveOnly), false, true),
+            PlayerCachePolicy::LiveOnly
+        );
+        assert_eq!(
+            resolve_player_cache(Some(PlayerCachePolicy::LiveOnly), None, false, true),
+            PlayerCachePolicy::LiveOnly
+        );
+    }
+
+    #[test]
+    fn player_cache_defaults_follow_cache_s_and_live_media() {
+        assert_eq!(resolve_player_cache(None, None, false, true), PlayerCachePolicy::Cacheable);
+        assert_eq!(resolve_player_cache(None, None, false, false), PlayerCachePolicy::LiveOnly);
+        assert_eq!(resolve_player_cache(None, None, true, true), PlayerCachePolicy::LiveOnly);
+
+        let weather: PackageManifest = serde_json::from_value(json!({
+            "schema_version": 2, "id": "screentra.weather", "name": "Weather", "version": "1.0.0",
+            "components": [{ "type": "widget", "id": "forecast", "entry": "web/index.html" }],
+            "capabilities": [{ "kind": "widget_provide", "channels": [{ "name": "forecast", "component": "nws", "cache_s": 300 }] }]
+        })).unwrap();
+        let weather_channels = parse_channels(&weather.capabilities).unwrap();
+        assert_eq!(resolve_addon_player_cache(&weather, &weather_channels), PlayerCachePolicy::Cacheable);
+        assert_eq!(
+            resolve_player_cache(weather.player_cache, weather_channels[0].declared_player_cache(), addon_is_live_media(&weather, &weather_channels), weather_channels[0].has_cache_s()),
+            PlayerCachePolicy::Cacheable
+        );
+
+        let camera: PackageManifest = serde_json::from_value(json!({
+            "schema_version": 2, "id": "screentra.camera", "name": "Cameras", "version": "1.0.0",
+            "components": [
+                { "type": "service", "id": "relay", "exec": ["bin/relay"] },
+                { "type": "widget", "id": "view", "entry": "web/index.html" }
+            ],
+            "capabilities": [{ "kind": "service_runtime", "services": [{ "component": "relay" }] }]
+        })).unwrap();
+        let camera_channels = parse_channels(&camera.capabilities).unwrap();
+        assert!(addon_is_live_media(&camera, &camera_channels));
+        assert_eq!(resolve_addon_player_cache(&camera, &camera_channels), PlayerCachePolicy::LiveOnly);
     }
 }

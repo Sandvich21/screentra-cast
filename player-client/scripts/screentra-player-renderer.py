@@ -2242,6 +2242,105 @@ def _unwrap_channel_answer(channel: str, body: bytes) -> bytes:
 
 LIVE_DATA_CACHE_DIRNAME = 'live-data-cache'
 LIVE_DATA_CACHE_MAX_AGE_SECONDS = 14 * 24 * 3600
+# Bundled weather/traffic channels declare cache_s, so players may reuse the last answer.
+_DEFAULT_PLAYER_CACHE = {
+    '/api/weather/forecast': 'cacheable',
+    '/api/traffic/events': 'cacheable',
+}
+_ADDON_PUBLIC_DESCRIPTORS = {
+    '/api/weather/forecast': ('screentra.weather', 'forecast'),
+    '/api/traffic/events': ('screentra.traffic', 'events'),
+}
+
+
+def _player_cache_policy_path(cache_dir: Path) -> Path:
+    return Path(cache_dir) / LIVE_DATA_CACHE_DIRNAME / 'player-cache-policy.json'
+
+
+def _read_player_cache_policies(cache_dir: Path) -> dict:
+    try:
+        data = json.loads(_read_real_file(_player_cache_policy_path(cache_dir), 16 * 1024))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_player_cache_policy(cache_dir: Path, path: str, policy: str) -> None:
+    if policy not in ('cacheable', 'live-only'):
+        return
+    try:
+        target = _player_cache_policy_path(cache_dir)
+        if not _ensure_real_directory(target.parent, create=True):
+            return
+        policies = _read_player_cache_policies(cache_dir)
+        policies[path] = policy
+        _atomic_write_text(target, json.dumps(policies))
+    except Exception:
+        pass
+
+
+def _player_cache_from_descriptor(descriptor: dict, channel: str) -> str:
+    if not isinstance(descriptor, dict):
+        return ''
+    channels = descriptor.get('channels') if isinstance(descriptor.get('channels'), list) else []
+    for item in channels:
+        if isinstance(item, dict) and item.get('name') == channel:
+            value = item.get('player_cache') or descriptor.get('player_cache') or ''
+            return value if value in ('cacheable', 'live-only') else ''
+    value = descriptor.get('player_cache') or ''
+    return value if value in ('cacheable', 'live-only') else ''
+
+
+def _refresh_player_cache_policy(path: str, cache_dir: Path) -> None:
+    """Best-effort: remember the add-on's player_cache from its public descriptor."""
+    mapping = _ADDON_PUBLIC_DESCRIPTORS.get(path)
+    if mapping is None:
+        return
+    addon_id, channel = mapping
+    server = _live_player_url()
+    if not server:
+        return
+    parsed = urllib.parse.urlparse(server)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        return
+    endpoint = server.rstrip('/') + '/api/addons/' + urllib.parse.quote(addon_id) + '/public'
+    headers = {'Cache-Control': 'no-cache'}
+    token = _client_auth_token(cache_dir)
+    if token:
+        headers['X-SCREENTRA-CLIENT-TOKEN'] = token
+    request = urllib.request.Request(endpoint, headers=headers, method='GET')
+    context = None
+    if parsed.scheme == 'https':
+        for cafile in (
+            os.environ.get('RIPLEY_CA_CERT', ''),
+            str(Path.home() / '.local/share/screentra-client/screentra-cast-signage-ca.crt'),
+        ):
+            if cafile and Path(cafile).exists():
+                try:
+                    context = ssl.create_default_context(cafile=cafile)
+                    break
+                except Exception:
+                    context = None
+        if context is None:
+            return
+    try:
+        with urllib.request.urlopen(request, timeout=10, context=context) as response:
+            body = response.read(64 * 1024 + 1)
+            if len(body) > 64 * 1024:
+                return
+            descriptor = json.loads(body.decode('utf-8'))
+    except Exception:
+        return
+    policy = _player_cache_from_descriptor(descriptor, channel)
+    if policy:
+        _write_player_cache_policy(cache_dir, path, policy)
+
+
+def _player_cache_policy(path: str, cache_dir: Path) -> str:
+    remembered = _read_player_cache_policies(cache_dir).get(path)
+    if remembered in ('cacheable', 'live-only'):
+        return remembered
+    return _DEFAULT_PLAYER_CACHE.get(path, '')
 
 
 def _live_data_cache_key(path: str, query: str) -> str:
@@ -2272,7 +2371,7 @@ def _store_live_data(cache_dir: Path, path: str, query: str, content_type: str, 
         pass
 
 
-def _mark_offline_payload(path: str, body: bytes, saved_at: float) -> bytes:
+def _mark_offline_payload(path: str, body: bytes, saved_at: float, live_only: bool = False) -> bytes:
     """Tag a cached answer so widgets can show a subtle "last updated" note instead of an error."""
     try:
         data = json.loads(body)
@@ -2281,6 +2380,10 @@ def _mark_offline_payload(path: str, body: bytes, saved_at: float) -> bytes:
     stamp = _dt.fromtimestamp(saved_at, _tz.utc).isoformat()
     if isinstance(data, dict):
         data['offline_cache'] = {'cached': True, 'saved_at': stamp}
+        if live_only:
+            data['offline_cache']['stale_marker'] = True
+            data['stale'] = True
+            data['stale_marker'] = 'Live data unavailable; showing last update'
         if path == '/api/weather/forecast':
             meta = data.get('weather_meta') if isinstance(data.get('weather_meta'), dict) else {}
             meta = dict(meta, stale=True, stale_reason='Server unreachable; showing last update', last_updated=stamp)
@@ -2288,7 +2391,7 @@ def _mark_offline_payload(path: str, body: bytes, saved_at: float) -> bytes:
     return json.dumps(data).encode()
 
 
-def _cached_live_data(cache_dir: Path, path: str, query: str):
+def _cached_live_data(cache_dir: Path, path: str, query: str, live_only: bool = False):
     try:
         target = _live_data_cache_file(cache_dir, path, query)
         record = json.loads(_read_real_file(target, MAX_DATA_PROXY_BYTES * 2))
@@ -2296,21 +2399,37 @@ def _cached_live_data(cache_dir: Path, path: str, query: str):
         if time.time() - saved_at > LIVE_DATA_CACHE_MAX_AGE_SECONDS:
             return None
         body = str(record.get('body') or '').encode('utf-8')
-        return 200, record.get('content_type') or 'application/json', _mark_offline_payload(path, body, saved_at)
+        return 200, record.get('content_type') or 'application/json', _mark_offline_payload(path, body, saved_at, live_only=live_only)
     except Exception:
         return None
 
 
 def _proxy_live_data_request_cached(path: str, query: str, cache_dir: Path):
-    """Live answer when the server answers; otherwise the last good answer from disk (offline-first)."""
+    """Live answer when the server answers; otherwise the last good answer from disk (offline-first).
+
+    cacheable (weather/traffic default): reuse the last good answer while the server is down.
+    live-only: never silently serve that cache; a reused answer carries a visible stale marker.
+    An older server that omits player_cache keeps the previous cacheable weather/traffic fallback.
+    """
     try:
         live = _proxy_live_data_request(path, query, cache_dir)
     except Exception:
         live = None
+    policy = _player_cache_policy(path, cache_dir)
     if live is not None and live[0] == 200:
-        _store_live_data(cache_dir, path, query, live[1], live[2])
+        if policy != 'live-only':
+            _store_live_data(cache_dir, path, query, live[1], live[2])
+        try:
+            _refresh_player_cache_policy(path, cache_dir)
+        except Exception:
+            pass
         return live
     if live is not None and live[0] == 400:
+        return live
+    if policy == 'live-only':
+        cached = _cached_live_data(cache_dir, path, query, live_only=True)
+        if cached is not None:
+            return cached
         return live
     cached = _cached_live_data(cache_dir, path, query)
     return cached if cached is not None else live

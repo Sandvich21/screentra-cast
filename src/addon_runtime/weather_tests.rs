@@ -246,6 +246,8 @@ async fn public_channels_are_first_party_only_and_list_nothing_else() {
     let d = addon.public_descriptor().expect("first-party add-on with public channels");
     let names: Vec<&str> = d["channels"].as_array().unwrap().iter().map(|c| c["name"].as_str().unwrap()).collect();
     assert_eq!(names, vec!["forecast", "lookup"]);
+    assert_eq!(d["player_cache"], "cacheable");
+    assert!(d["channels"].as_array().unwrap().iter().all(|c| c["player_cache"] == "cacheable"));
     let text = d.to_string();
     assert!(!text.contains(NWS) && !text.contains(OSM) && !text.contains("providers_approved"), "{text}");
     // A non-public channel through the public path looks unknown, even for first-party.

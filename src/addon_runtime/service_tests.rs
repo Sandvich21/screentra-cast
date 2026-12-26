@@ -696,6 +696,7 @@ mod camera_relay {
         assert_eq!(d["components"][0]["id"], "view");
         assert_eq!(d["channels"].as_array().unwrap().len(), 0);
         assert_eq!(d["public"], true);
+        assert_eq!(d["player_cache"], "live-only");
         assert!(check(Tier::Local, "acme.camera", false).is_none(), "local-key copy is never public");
         assert!(check(Tier::FirstParty, "screentra.other", true).is_none(), "private channels only: still hidden");
     }

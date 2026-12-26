@@ -488,6 +488,50 @@ fn descriptor_lists_components_and_channel_names_but_no_hosts_or_secret_slots() 
         assert!(!text.contains(leak), "descriptor must not contain {leak:?}");
     }
     assert_eq!(json["limits"]["max_message_bytes"], 16384);
+    assert_eq!(json["player_cache"], "cacheable");
+    let weather = json["channels"].as_array().unwrap().iter().find(|c| c["name"] == "weather").unwrap();
+    assert_eq!(weather["player_cache"], "cacheable");
+    let calendar = json["channels"].as_array().unwrap().iter().find(|c| c["name"] == "calendar").unwrap();
+    assert_eq!(calendar["player_cache"], "live-only", "internal channels have no cache_s");
+}
+
+#[test]
+fn descriptor_player_cache_channel_override_beats_addon_default() {
+    let caps = serde_json::json!([
+        {
+            "kind": "network_egress",
+            "channels": [
+                { "name": "weather", "url": format!("https://{HOST}/v1/forecast?city={{city}}"),
+                  "params": { "city": { "type": "string", "max_len": 40 } }, "cache_s": 30, "min_interval_s": 1,
+                  "player_cache": "live-only" }
+            ]
+        }
+    ]);
+    let w = world_with(caps, GatewayConfig::default());
+    let r = serve_descriptor(&w.rt, ID);
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = futures_block(axum::body::to_bytes(r.into_body(), 1 << 20)).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["player_cache"], "cacheable", "add-on default still follows cache_s");
+    assert_eq!(json["channels"][0]["player_cache"], "live-only");
+}
+
+#[test]
+fn descriptor_player_cache_addon_override_applies_when_channel_omits_it() {
+    let key = key();
+    let trust = Arc::new(store_with(vec![trust_key(&key, Tier::Local, &["acme"])]));
+    let store = TestStore::new("rt-pcache");
+    let mut manifest = widget_manifest(ID, "1.0.0", channels_json());
+    manifest.player_cache = Some(crate::addon_pkg::manifest::PlayerCachePolicy::LiveOnly);
+    let bytes = build_signed_package(manifest, &widget_files(), &key, signed_at()).unwrap();
+    let opts = InstallOptions { server_version: SERVER, now: now(), allowed_tiers: &Tier::ALL, allow_downgrade: false, source: "upload", seed: false };
+    store.install(&raw(&bytes), &trust, &opts).map_err(|f| f.error).unwrap();
+    store.set_enabled(ID, true, now()).map_err(|f| f.error).unwrap();
+    let loader = AddonLoader::new(PackageStore::new(store.root().to_path_buf()), Arc::new(StaticTrust(trust)));
+    let addon = loader.load_active(ID, now()).unwrap();
+    let d = addon.descriptor();
+    assert_eq!(d["player_cache"], "live-only");
+    assert!(d["channels"].as_array().unwrap().iter().all(|c| c["player_cache"] == "live-only"));
 }
 
 #[test]
