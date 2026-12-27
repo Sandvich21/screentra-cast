@@ -3,7 +3,7 @@
 <head><meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Digital Signage — Layout Editor</title>
-    <link rel="stylesheet" href="/css/main.css?v=20261226-site-tags">
+    <link rel="stylesheet" href="/css/main.css?v=20261227-adopt-site">
     <link rel="stylesheet" href="/css/editor.css?v=20261222-widget-data-scope">
     <link rel="stylesheet" href="/css/interactive-widgets.css?v=20261223-required-fields">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261222-data-pill-all">
@@ -312,6 +312,14 @@
                         <label class="discovered-adopt-code-label" for="discovered-adopt-code">Pairing code
                             <input id="discovered-adopt-code" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="123456">
                         </label>
+                        <div class="discovered-adopt-tags">
+                            <label for="discovered-adopt-site">Site
+                                <input id="discovered-adopt-site" type="text" maxlength="64" placeholder="Site" autocomplete="off">
+                            </label>
+                            <label for="discovered-adopt-building">Building
+                                <input id="discovered-adopt-building" type="text" maxlength="64" placeholder="Building" autocomplete="off">
+                            </label>
+                        </div>
                         <div id="discovered-adopt-status" class="discovered-adopt-status" hidden></div>
                         <div class="discovered-adopt-actions">
                             <button type="button" id="discovered-adopt-cancel" class="btn btn-secondary">Cancel</button>
@@ -1270,7 +1278,7 @@
 <script defer src="/js/printers-admin.js?v=20261226-label-sizes"></script>
 <script defer src="/js/label-editor.js?v=20261223-templates"></script>
 <script defer src="/js/templates-page.js?v=20261223-templates3"></script>
-<script defer src="/js/app.js?v=20261226-site-tags"></script>
+<script defer src="/js/app.js?v=20261227-adopt-site"></script>
 <script defer src="/js/data-tables.js?v=20261226-gdir-system"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>

@@ -6026,6 +6026,10 @@ document.addEventListener('DOMContentLoaded', () => App.init());
     setText('discovered-adopt-ca', this._discoveredCaSha256 || 'Not available');
     const input = document.getElementById('discovered-adopt-code');
     if (input) input.value = '';
+    const siteInput = document.getElementById('discovered-adopt-site');
+    const buildingInput = document.getElementById('discovered-adopt-building');
+    if (siteInput) siteInput.value = '';
+    if (buildingInput) buildingInput.value = '';
     this.setDiscoveredAdoptStatus('', '');
     modal.hidden = false;
     if (input) input.focus();
@@ -6044,6 +6048,15 @@ document.addEventListener('DOMContentLoaded', () => App.init());
     }
   };
 
+  App.discoveredAdoptTagError = function(value, field){
+    const text = String(value || '');
+    if ([...text].some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)) {
+      return `${field} cannot contain control characters.`;
+    }
+    if ([...text].length > 64) return `${field} must be at most 64 characters.`;
+    return '';
+  };
+
   App.discoveredAdoptErrorMessage = function(error){
     const status = error && error.status;
     const text = String((error && error.message) || error || '');
@@ -6054,6 +6067,9 @@ document.addEventListener('DOMContentLoaded', () => App.init());
     if (status === 502 || /unreachable/i.test(text)) return 'Could not reach the player. Confirm it is still announcing on the LAN.';
     if (status === 503 || /maintenance_read_only/i.test(text)) return 'The server is in read-only maintenance. Adoption is paused.';
     if (/6 digits/i.test(text)) return 'Enter the 6-digit pairing code shown on the player.';
+    if (/site cannot contain|building cannot contain|site must be at most|building must be at most/i.test(text)) {
+      return text;
+    }
     return text || 'Adoption failed.';
   };
 
@@ -6067,10 +6083,17 @@ document.addEventListener('DOMContentLoaded', () => App.init());
       this.setDiscoveredAdoptStatus('Enter the 6-digit pairing code shown on the player.', 'err');
       return;
     }
+    const site = String(document.getElementById('discovered-adopt-site')?.value || '').trim();
+    const building = String(document.getElementById('discovered-adopt-building')?.value || '').trim();
+    const tagError = this.discoveredAdoptTagError(site, 'Site') || this.discoveredAdoptTagError(building, 'Building');
+    if (tagError) {
+      this.setDiscoveredAdoptStatus(tagError, 'err');
+      return;
+    }
     if (submit) submit.disabled = true;
     this.setDiscoveredAdoptStatus('Adopting…', 'ok');
     try {
-      await API.adoptDiscoveredClient(client.client_id, code);
+      await API.adoptDiscoveredClient(client.client_id, code, { site, building });
       this.setDiscoveredAdoptStatus('Adoption succeeded. Waiting for the player to check in.', 'ok');
       await this.refreshDiscoveredClients();
     } catch (error) {

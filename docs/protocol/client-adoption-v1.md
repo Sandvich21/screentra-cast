@@ -347,7 +347,26 @@ The first adopter-to-player AEAD message is a JSON object:
 }
 ```
 
-`servers`, `site`, and `building` are optional.
+A current adopter always sends `servers`. `site` and `building` are
+optional. Older adopters may omit all three; the player then treats
+`servers` as `[server_url]`. Unknown fields MUST be ignored.
+
+The adopter builds `servers` from the SAN-aware primary `server_url`
+plus any cluster or failover origins. A compiled-in `ClusterHooks`
+implementation may replace that ordered list for the
+`(client_id, site, building)` context. When no extra servers are
+configured the list is `[server_url]`.
+
+`POST /api/clients/discovered/{client_id}/adopt` accepts optional
+`site` and `building` with the same normalization as
+`PATCH /api/clients/{id}/site-tags`: trim, treat blank as unset, reject
+control characters, and reject values longer than 64 characters. Those
+tags are stored on the pending adoption record. The player's first
+authenticated `POST /api/clients/register` writes `clients.site` and
+`clients.building` and auto-enrolls the client. Later check-ins keep
+refreshing `servers[]` through `ClusterHooks::on_checkin_response`.
+A register `site` hint still fills `clients.site` only when that column
+is NULL, so the admin-assigned adoption tag is never overwritten.
 
 Validation rules:
 
@@ -362,15 +381,19 @@ Validation rules:
 4. If `servers` is present it MUST be a non-empty list of at most 16
    valid origins. If `server_url` is missing from the list, the player
    prepends it.
+5. `site` and `building`, when present, MUST be strings of at most 64
+   characters after trimming, with no control characters.
 
 On success the player atomically writes:
 
 - `$INSTALL_DIR/screentra-cast-signage-ca.crt` (mode `0644`)
-- `$INSTALL_DIR/servers.json` as `{"servers":[...]}` when `servers` was
-  provided (mode `0600`)
+- `$INSTALL_DIR/servers.json` as `{"servers":[...]}` (mode `0600`),
+  matching the schema `screentra-player-heartbeat.py` reads after
+  check-in
 - `$INSTALL_DIR/site` and `$INSTALL_DIR/building` when those optional
   labels are present
-- `$INSTALL_DIR/server` containing `server_url` and a trailing newline
+- `$INSTALL_DIR/server` containing `server_url` (the first `servers[]`
+  entry when the adopter puts the primary first) and a trailing newline
   (mode `0600`), written last so the heartbeat cannot start before the
   CA is in place
 

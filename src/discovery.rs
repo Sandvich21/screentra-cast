@@ -1437,13 +1437,42 @@ mod tests {
             "POST",
             &format!("/api/clients/discovered/{client_id}/adopt"),
             Some(&admin),
-            Some(&format!(r#"{{"pairing_code":"{code}"}}"#)),
+            Some(&format!(
+                r#"{{"pairing_code":"{code}","site":"  HQ  ","building":"West"}}"#
+            )),
         )
         .await;
         assert_eq!(status, axum::http::StatusCode::OK, "{body}");
         assert_eq!(body["ok"], true);
         assert_eq!(body["status"], "waiting_for_checkin");
+        assert_eq!(body["site"], "HQ");
+        assert_eq!(body["building"], "West");
+        assert_eq!(body["servers"][0], body["server_url"]);
         assert!(state.adoption().pending.contains(&client_id));
+        let pending = state
+            .adoption()
+            .pending
+            .peek_tags(&client_id)
+            .expect("pending tags");
+        assert_eq!(pending.site.as_deref(), Some("HQ"));
+        assert_eq!(pending.building.as_deref(), Some("West"));
+        let stored: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(player.install.join("servers.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(stored["servers"][0], body["server_url"]);
+        assert_eq!(
+            std::fs::read_to_string(player.install.join("server"))
+                .unwrap()
+                .trim(),
+            body["server_url"].as_str().unwrap()
+        );
+        assert_eq!(
+            std::fs::read_to_string(player.install.join("site"))
+                .unwrap()
+                .trim(),
+            "HQ"
+        );
 
         let (status, listed) =
             http_json(&app, "GET", "/api/clients/discovered", Some(&admin)).await;
@@ -1455,6 +1484,227 @@ mod tests {
             .map(|row| row["client_id"].as_str().unwrap())
             .collect();
         assert!(!ids.contains(&client_id.as_str()), "{listed}");
+
+        use axum::body::{to_bytes, Body};
+        use tower::ServiceExt;
+        let payload = serde_json::json!({
+            "client_id": client_id,
+            "hostname": "adopt-display",
+            "address": "127.0.0.1",
+            "client_agent": true,
+            "client_auth_token": "t".repeat(32),
+            "site": "Campus",
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/clients/register")
+                    .header("content-type", "application/json")
+                    .header("host", "players.example:3000")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let registered: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(registered["enrolled"], true, "{registered}");
+        assert_eq!(registered["site"], "HQ", "{registered}");
+        assert_eq!(registered["building"], "West", "{registered}");
+        assert!(!state.adoption().pending.contains(&client_id));
+
+        let second = serde_json::json!({
+            "client_id": client_id,
+            "hostname": "adopt-display",
+            "address": "127.0.0.1",
+            "client_agent": true,
+            "client_auth_token": "t".repeat(32),
+            "site": "Other",
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/clients/register")
+                    .header("content-type", "application/json")
+                    .header("host", "players.example:3000")
+                    .body(Body::from(second.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let checked_in: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(checked_in["site"], "HQ", "{checked_in}");
+        assert_eq!(checked_in["building"], "West", "{checked_in}");
+        assert_eq!(
+            checked_in["servers"],
+            serde_json::json!(["https://players.example:3000"]),
+            "{checked_in}"
+        );
+
+        let events = repo.list_audit_events(50).await.unwrap();
+        assert!(
+            events.iter().any(|event| event.event_type == "discovered_client_adopt"
+                && event.outcome == "success"
+                && event.target.as_deref() == Some(client_id.as_str())),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.event_type == "discovered_client_adopt"
+                && event.detail.as_deref() == Some("confirm_failed")),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.event_type == "discovered_client_adopt"
+                && event.outcome == "success"
+                && event
+                    .detail
+                    .as_deref()
+                    .is_some_and(|detail| detail.contains("site=HQ") && detail.contains("building=West"))),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovered_adopt_rejects_invalid_site_and_building_tags() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let ca_pem = test_ca_pem();
+        configure_loopback_adoption(&state, &ca_pem);
+        record_sample(
+            state.discovered_clients().as_ref(),
+            "ripley-adopt-tags",
+            "tag-display",
+        );
+        let repo = state.client_repository();
+        let admin = session_for(&repo, "disc-admin-adopt-tags", "admin").await;
+        let app = crate::api::router(state);
+
+        let too_long = "x".repeat(65);
+        let (status, body) = http_json_body(
+            &app,
+            "POST",
+            "/api/clients/discovered/ripley-adopt-tags/adopt",
+            Some(&admin),
+            Some(&format!(
+                r#"{{"pairing_code":"123456","site":"{too_long}"}}"#
+            )),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+
+        let (status, body) = http_json_body(
+            &app,
+            "POST",
+            "/api/clients/discovered/ripley-adopt-tags/adopt",
+            Some(&admin),
+            Some("{\"pairing_code\":\"123456\",\"building\":\"West\\nWing\"}"),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+
+        let events = repo.list_audit_events(20).await.unwrap();
+        assert!(
+            events.iter().any(|event| event.event_type == "discovered_client_adopt"
+                && event.detail.as_deref() == Some("invalid_site")),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.event_type == "discovered_client_adopt"
+                && event.detail.as_deref() == Some("invalid_building")),
+            "{events:?}"
+        );
+    }
+
+    struct AdoptionServersHook;
+
+    impl crate::cluster_hooks::ClusterHooks for AdoptionServersHook {
+        fn adoption_servers(
+            &self,
+            _client_id: &str,
+            site: Option<&str>,
+            building: Option<&str>,
+            _servers: &[String],
+        ) -> Option<Vec<String>> {
+            if site == Some("HQ") && building == Some("West") {
+                Some(vec![
+                    "https://hq-primary.example:3000".into(),
+                    "https://hq-standby.example:3000".into(),
+                ])
+            } else {
+                None
+            }
+        }
+
+        fn on_checkin_response(
+            &self,
+            client: &crate::cluster_hooks::CheckinClientContext,
+            response: &mut serde_json::Value,
+        ) {
+            if client.site.as_deref() == Some("HQ") {
+                response["servers"] =
+                    serde_json::json!(["https://hq-primary.example:3000", "https://hq-standby.example:3000"]);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn discovered_adopt_uses_cluster_hook_servers_and_refreshes_on_checkin() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let state = crate::test_db::runtime_state()
+            .await
+            .with_cluster_hooks(std::sync::Arc::new(AdoptionServersHook));
+        let ca_pem = test_ca_pem();
+        configure_loopback_adoption(&state, &ca_pem);
+        let client_id = format!("ripley-adopt-hook-{}", uuid::Uuid::new_v4().simple());
+        let player = start_live_player(&client_id);
+        record_live_player(state.discovered_clients().as_ref(), &player);
+        let repo = state.client_repository();
+        let admin = session_for(&repo, "disc-admin-adopt-hook", "admin").await;
+        let app = crate::api::router(state.clone());
+        let code = live_player_code(&player);
+        let (status, body) = http_json_body(
+            &app,
+            "POST",
+            &format!("/api/clients/discovered/{client_id}/adopt"),
+            Some(&admin),
+            Some(&format!(
+                r#"{{"pairing_code":"{code}","site":"HQ","building":"West"}}"#
+            )),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        let stored: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(player.install.join("servers.json")).unwrap(),
+        )
+        .unwrap();
+        let servers = stored["servers"].as_array().expect("servers list");
+        assert!(
+            servers
+                .iter()
+                .any(|item| item.as_str() == Some("https://hq-primary.example:3000")),
+            "{stored}"
+        );
+        assert!(
+            servers
+                .iter()
+                .any(|item| item.as_str() == Some("https://hq-standby.example:3000")),
+            "{stored}"
+        );
 
         use axum::body::{to_bytes, Body};
         use tower::ServiceExt;
@@ -1480,20 +1730,12 @@ mod tests {
         assert_eq!(response.status(), axum::http::StatusCode::OK);
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         let registered: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(registered["enrolled"], true, "{registered}");
-        assert!(!state.adoption().pending.contains(&client_id));
-
-        let events = repo.list_audit_events(50).await.unwrap();
-        assert!(
-            events.iter().any(|event| event.event_type == "discovered_client_adopt"
-                && event.outcome == "success"
-                && event.target.as_deref() == Some(client_id.as_str())),
-            "{events:?}"
-        );
-        assert!(
-            events.iter().any(|event| event.event_type == "discovered_client_adopt"
-                && event.detail.as_deref() == Some("confirm_failed")),
-            "{events:?}"
+        assert_eq!(registered["site"], "HQ", "{registered}");
+        assert_eq!(registered["building"], "West", "{registered}");
+        assert_eq!(
+            registered["servers"],
+            serde_json::json!(["https://hq-primary.example:3000", "https://hq-standby.example:3000"]),
+            "{registered}"
         );
     }
 }
