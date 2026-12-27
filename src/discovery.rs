@@ -164,6 +164,22 @@ impl DiscoveredClients {
         }
     }
 
+    /// Look up one discovered player, including dismissed rows that have not expired.
+    pub fn get(&self, client_id: &str) -> Option<DiscoveredClientInfo> {
+        self.get_at(client_id, Instant::now(), Utc::now())
+    }
+
+    pub fn get_at(
+        &self,
+        client_id: &str,
+        now: Instant,
+        now_utc: DateTime<Utc>,
+    ) -> Option<DiscoveredClientInfo> {
+        let mut table = self.lock_table();
+        evict_expired_locked(&mut table, now);
+        table.get(client_id).map(|entry| entry.to_info(now_utc))
+    }
+
     /// Active, non-dismissed discovered clients, newest `last_seen` first.
     pub fn list_visible(&self) -> Vec<DiscoveredClientInfo> {
         self.list_visible_at(Instant::now(), Utc::now())
@@ -1027,7 +1043,7 @@ mod tests {
         let (status, listed) =
             http_json(&app, "GET", "/api/clients/discovered", Some(&admin)).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{listed}");
-        let rows = listed.as_array().expect("discovered list");
+        let rows = listed["clients"].as_array().expect("discovered list");
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0]["client_id"], "ripley-http-1");
         assert_eq!(rows[0]["hostname"], "lobby-display");
@@ -1049,7 +1065,7 @@ mod tests {
         let (status, listed) =
             http_json(&app, "GET", "/api/clients/discovered", Some(&admin)).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{listed}");
-        assert_eq!(listed.as_array().unwrap().len(), 0);
+        assert_eq!(listed["clients"].as_array().unwrap().len(), 0);
 
         let (status, _) = http_json(
             &app,
@@ -1111,7 +1127,7 @@ mod tests {
         let (status, listed) =
             http_json(&app, "GET", "/api/clients/discovered", Some(&admin)).await;
         assert_eq!(status, axum::http::StatusCode::OK, "{listed}");
-        let ids: Vec<&str> = listed
+        let ids: Vec<&str> = listed["clients"]
             .as_array()
             .unwrap()
             .iter()
@@ -1119,5 +1135,365 @@ mod tests {
             .collect();
         assert!(!ids.contains(&enrolled_id.as_str()), "{listed}");
         assert!(ids.contains(&"ripley-unadopted"), "{listed}");
+    }
+
+    async fn http_json_body(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use axum::body::{to_bytes, Body};
+        use tower::ServiceExt;
+        let mut builder = axum::http::Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        if body.is_some() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let response = app
+            .clone()
+            .oneshot(
+                builder
+                    .body(Body::from(body.unwrap_or("").to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    fn test_ca_pem() -> String {
+        let dir = std::env::temp_dir().join(format!("screentra-adopt-http-ca-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let cert = dir.join("ca.crt");
+        let key = dir.join("ca.key");
+        let status = std::process::Command::new("openssl")
+            .args([
+                "req", "-x509", "-newkey", "rsa:2048", "-keyout", key.to_str().unwrap(),
+                "-out", cert.to_str().unwrap(), "-days", "1", "-nodes", "-subj", "/CN=Adopt Test CA",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let pem = std::fs::read_to_string(&cert).unwrap();
+        let _ = std::fs::remove_dir_all(dir);
+        pem
+    }
+
+    fn configure_loopback_adoption(state: &crate::api::RuntimeState, ca_pem: &str) {
+        state.configure_adoption(crate::adoption::AdoptionServerConfig {
+            tls_enabled: false,
+            web_port: 3000,
+            hostname: "localhost".into(),
+            cert_pem: None,
+            ca_pem: Some(ca_pem.to_string()),
+            public_url: None,
+        });
+    }
+
+    struct LivePlayer {
+        install: std::path::PathBuf,
+        port: u16,
+        child: std::process::Child,
+        fingerprint: String,
+        client_id: String,
+    }
+
+    impl Drop for LivePlayer {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::fs::remove_dir_all(&self.install);
+        }
+    }
+
+    fn start_live_player(client_id: &str) -> LivePlayer {
+        let install = std::env::temp_dir().join(format!(
+            "screentra-adopt-http-player-{}",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::create_dir_all(&install).unwrap();
+        std::fs::write(install.join("client-id"), format!("{client_id}\n")).unwrap();
+        std::fs::write(install.join("client-auth-token"), format!("{}\n", "t".repeat(32))).unwrap();
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("player-client/scripts/screentra-client-adoption.py");
+        let child = std::process::Command::new("python3")
+            .arg(&script)
+            .arg("--install-dir")
+            .arg(&install)
+            .env("RIPLEY_CLIENT_DIR", &install)
+            .env("RIPLEY_CLIENT_ID", client_id)
+            .env("SCREENTRA_ADOPTION_PORT", port.to_string())
+            .env("SCREENTRA_ADOPTION_BIND", "127.0.0.1")
+            .env("SCREENTRA_DISCOVERY_PORT", &{
+                let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+                probe.local_addr().unwrap().port().to_string()
+            })
+            .env("SCREENTRA_ANNOUNCE_INTERVAL", "60")
+            .env("SCREENTRA_ANNOUNCE_TARGET", "127.0.0.1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        let output = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(
+                "import importlib.util,sys; spec=importlib.util.spec_from_file_location('a', sys.argv[1]); \
+                 m=importlib.util.module_from_spec(spec); spec.loader.exec_module(m); \
+                 print(m.ensure_identity_key(sys.argv[2])[1])",
+            )
+            .arg(&script)
+            .arg(&install)
+            .output()
+            .unwrap();
+        let fingerprint = String::from_utf8(output.stdout).unwrap().trim().to_string();
+        LivePlayer {
+            install,
+            port,
+            child,
+            fingerprint,
+            client_id: client_id.to_string(),
+        }
+    }
+
+    fn live_player_code(player: &LivePlayer) -> String {
+        let raw = std::fs::read_to_string(player.install.join("adoption-state.json")).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        value["code"].as_str().unwrap().to_string()
+    }
+
+    fn record_live_player(store: &DiscoveredClients, player: &LivePlayer) {
+        store.record(
+            ClientAnnounce {
+                client_id: player.client_id.clone(),
+                hostname: "adopt-display".into(),
+                adoption_port: player.port,
+                client_version: "0.1.22-test".into(),
+                pubkey_fingerprint: player.fingerprint.clone(),
+                nonce: "d".repeat(32),
+            },
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+        );
+    }
+
+    #[tokio::test]
+    async fn discovered_list_includes_local_ca_fingerprint() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let ca_pem = test_ca_pem();
+        configure_loopback_adoption(&state, &ca_pem);
+        let repo = state.client_repository();
+        let admin = session_for(&repo, "disc-admin-ca", "admin").await;
+        let app = crate::api::router(state);
+        let (status, listed) =
+            http_json(&app, "GET", "/api/clients/discovered", Some(&admin)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{listed}");
+        let digest = Sha256::digest(ca_pem.as_bytes());
+        assert_eq!(listed["ca_sha256"], hex_digest(&digest));
+    }
+
+    #[tokio::test]
+    async fn discovered_adopt_rejects_bad_code_rate_limit_and_read_only() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let maint = crate::maintenance::TestGuard::activate();
+        let state = crate::test_db::runtime_state().await;
+        let ca_pem = test_ca_pem();
+        configure_loopback_adoption(&state, &ca_pem);
+        record_sample(
+            state.discovered_clients().as_ref(),
+            "ripley-adopt-guard",
+            "guard-display",
+        );
+        let repo = state.client_repository();
+        let admin = session_for(&repo, "disc-admin-adopt", "admin").await;
+        let operator = session_for(&repo, "disc-operator-adopt", "operator").await;
+        let app = crate::api::router(state.clone());
+
+        let (status, _) = http_json_body(
+            &app,
+            "POST",
+            "/api/clients/discovered/ripley-adopt-guard/adopt",
+            Some(&operator),
+            Some(r#"{"pairing_code":"123456"}"#),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+
+        let (status, body) = http_json_body(
+            &app,
+            "POST",
+            "/api/clients/discovered/ripley-adopt-guard/adopt",
+            Some(&admin),
+            Some(r#"{"pairing_code":"12"}"#),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+
+        maint.enable(Some("adopt"));
+        let (status, body) = http_json_body(
+            &app,
+            "POST",
+            "/api/clients/discovered/ripley-adopt-guard/adopt",
+            Some(&admin),
+            Some(r#"{"pairing_code":"123456"}"#),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE, "{body}");
+        assert_eq!(body["error"], "maintenance_read_only");
+        maint.disable();
+
+        for _ in 0..crate::adoption::ADOPT_RATE_LIMIT {
+            let _ = http_json_body(
+                &app,
+                "POST",
+                "/api/clients/discovered/ripley-adopt-guard/adopt",
+                Some(&admin),
+                Some(r#"{"pairing_code":"123456"}"#),
+            )
+            .await;
+        }
+        let (status, body) = http_json_body(
+            &app,
+            "POST",
+            "/api/clients/discovered/ripley-adopt-guard/adopt",
+            Some(&admin),
+            Some(r#"{"pairing_code":"123456"}"#),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::TOO_MANY_REQUESTS, "{body}");
+
+        let events = repo.list_audit_events(50).await.unwrap();
+        assert!(
+            events.iter().any(|event| event.event_type == "discovered_client_adopt"
+                && event.detail.as_deref() == Some("rate_limited")),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.event_type == "discovered_client_adopt"
+                && event.detail.as_deref() == Some("invalid_code")),
+            "{events:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn discovered_adopt_interops_with_python_and_auto_enrolls_on_register() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let ca_pem = test_ca_pem();
+        configure_loopback_adoption(&state, &ca_pem);
+        let client_id = format!("ripley-adopt-{}", uuid::Uuid::new_v4().simple());
+        let player = start_live_player(&client_id);
+        record_live_player(state.discovered_clients().as_ref(), &player);
+        let repo = state.client_repository();
+        let admin = session_for(&repo, "disc-admin-live-adopt", "admin").await;
+        let app = crate::api::router(state.clone());
+
+        let real = live_player_code(&player);
+        let wrong = if real == "000000" { "000001" } else { "000000" };
+        let (status, body) = http_json_body(
+            &app,
+            "POST",
+            &format!("/api/clients/discovered/{client_id}/adopt"),
+            Some(&admin),
+            Some(&format!(r#"{{"pairing_code":"{wrong}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::BAD_REQUEST, "{body}");
+
+        let code = live_player_code(&player);
+        let (status, body) = http_json_body(
+            &app,
+            "POST",
+            &format!("/api/clients/discovered/{client_id}/adopt"),
+            Some(&admin),
+            Some(&format!(r#"{{"pairing_code":"{code}"}}"#)),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{body}");
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["status"], "waiting_for_checkin");
+        assert!(state.adoption().pending.contains(&client_id));
+
+        let (status, listed) =
+            http_json(&app, "GET", "/api/clients/discovered", Some(&admin)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{listed}");
+        let ids: Vec<&str> = listed["clients"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["client_id"].as_str().unwrap())
+            .collect();
+        assert!(!ids.contains(&client_id.as_str()), "{listed}");
+
+        use axum::body::{to_bytes, Body};
+        use tower::ServiceExt;
+        let payload = serde_json::json!({
+            "client_id": client_id,
+            "hostname": "adopt-display",
+            "address": "127.0.0.1",
+            "client_agent": true,
+            "client_auth_token": "t".repeat(32),
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/clients/register")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let registered: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(registered["enrolled"], true, "{registered}");
+        assert!(!state.adoption().pending.contains(&client_id));
+
+        let events = repo.list_audit_events(50).await.unwrap();
+        assert!(
+            events.iter().any(|event| event.event_type == "discovered_client_adopt"
+                && event.outcome == "success"
+                && event.target.as_deref() == Some(client_id.as_str())),
+            "{events:?}"
+        );
+        assert!(
+            events.iter().any(|event| event.event_type == "discovered_client_adopt"
+                && event.detail.as_deref() == Some("confirm_failed")),
+            "{events:?}"
+        );
     }
 }

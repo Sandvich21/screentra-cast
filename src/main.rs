@@ -13,6 +13,7 @@ mod db_tls;
 mod destinations;
 mod display;
 mod esign_bridge;
+mod adoption;
 mod discovery;
 mod fonts;
 mod layout_normalize;
@@ -923,6 +924,7 @@ async fn main() {
     let discovery_ca = crate::discovery::load_published_ca(tls_cert_path.as_deref());
     let discovery_port = addr.port();
     let discovery_tls = !tls_disabled;
+    let adoption_ca = discovery_ca.clone();
     tokio::spawn(async move {
         if let Err(error) = crate::discovery::run_server(
             discovery_port,
@@ -940,6 +942,9 @@ async fn main() {
     // Use provided cert files if both are set, otherwise generate a
     // self-signed cert at startup. Connections are still encrypted; only
     // the browser trust flow changes (one-time "Not Secure" warning).
+    let mut adoption_cert_pem = tls_cert_path
+        .as_deref()
+        .and_then(|path| std::fs::read_to_string(path).ok());
     let rustls_config = if let (Some(cert_path), Some(key_path)) = (&tls_cert_path, &tls_key_path) {
         log::info!(
             "Loading TLS cert from {} and key from {}",
@@ -966,7 +971,9 @@ async fn main() {
                 return;
             }
         };
-        let cert_pem = cert.cert.pem().into_bytes();
+        let cert_pem = cert.cert.pem();
+        adoption_cert_pem = Some(cert_pem.clone());
+        let cert_pem = cert_pem.into_bytes();
         let key_pem = cert.key_pair.serialize_pem().into_bytes();
         match axum_server::tls_rustls::RustlsConfig::from_pem(cert_pem, key_pem).await {
             Ok(config) => config,
@@ -976,6 +983,17 @@ async fn main() {
             }
         }
     };
+    state_for_3005.configure_adoption(crate::adoption::AdoptionServerConfig {
+        tls_enabled: !tls_disabled,
+        web_port: addr.port(),
+        hostname: read_bounded_hostname().unwrap_or_else(|_| "localhost".to_string()),
+        cert_pem: adoption_cert_pem,
+        ca_pem: adoption_ca,
+        public_url: std::env::var("SIGNAGE_PUBLIC_URL")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
+    });
 
     // Also serve on port 3005 (TLS terminator for direct browser access
     // and embedded webviews on player clients) - start in background

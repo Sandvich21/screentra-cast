@@ -5958,7 +5958,10 @@ document.addEventListener('DOMContentLoaded', () => App.init());
           <div class="discovered-client-meta">${esc(client.ip || '—')}</div>
           <div class="discovered-client-age">Last seen: ${esc(this.formatDiscoveredAge(age))}</div>
         </div>
-        <button type="button" class="btn btn-secondary btn-sm discovered-client-dismiss" data-client-id="${esc(client.client_id)}">Dismiss</button>
+        <div class="discovered-client-actions">
+          <button type="button" class="btn btn-primary btn-sm discovered-client-adopt" data-client-id="${esc(client.client_id)}" data-hostname="${esc(client.hostname || '')}" data-ip="${esc(client.ip || '')}">Adopt</button>
+          <button type="button" class="btn btn-secondary btn-sm discovered-client-dismiss" data-client-id="${esc(client.client_id)}">Dismiss</button>
+        </div>
       </div>`;
     }).join('');
     list.querySelectorAll('.discovered-client-dismiss').forEach(btn => {
@@ -5976,6 +5979,105 @@ document.addEventListener('DOMContentLoaded', () => App.init());
         }
       });
     });
+    list.querySelectorAll('.discovered-client-adopt').forEach(btn => {
+      btn.addEventListener('click', (event) => {
+        event.preventDefault();
+        this.openDiscoveredAdoptDialog({
+          client_id: btn.getAttribute('data-client-id'),
+          hostname: btn.getAttribute('data-hostname'),
+          ip: btn.getAttribute('data-ip'),
+        });
+      });
+    });
+  };
+
+  App.setDiscoveredAdoptStatus = function(message, kind){
+    const status = document.getElementById('discovered-adopt-status');
+    if (!status) return;
+    if (!message) {
+      status.hidden = true;
+      status.textContent = '';
+      status.className = 'discovered-adopt-status';
+      return;
+    }
+    status.hidden = false;
+    status.textContent = message;
+    status.className = `discovered-adopt-status ${kind === 'ok' ? 'ok' : 'err'}`;
+  };
+
+  App.closeDiscoveredAdoptDialog = function(){
+    const modal = document.getElementById('discovered-adopt-modal');
+    if (modal) modal.hidden = true;
+    this._discoveredAdoptClient = null;
+    this.setDiscoveredAdoptStatus('', '');
+  };
+
+  App.openDiscoveredAdoptDialog = function(client){
+    const modal = document.getElementById('discovered-adopt-modal');
+    if (!modal || !client || !client.client_id) return;
+    this._discoveredAdoptClient = client;
+    const setText = (id, value) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = value || '—';
+    };
+    setText('discovered-adopt-hostname', client.hostname);
+    setText('discovered-adopt-ip', client.ip);
+    setText('discovered-adopt-client-id', client.client_id);
+    setText('discovered-adopt-ca', this._discoveredCaSha256 || 'Not available');
+    const input = document.getElementById('discovered-adopt-code');
+    if (input) input.value = '';
+    this.setDiscoveredAdoptStatus('', '');
+    modal.hidden = false;
+    if (input) input.focus();
+    if (!modal.dataset.wired) {
+      modal.dataset.wired = '1';
+      const close = () => this.closeDiscoveredAdoptDialog();
+      document.getElementById('discovered-adopt-close')?.addEventListener('click', close);
+      document.getElementById('discovered-adopt-cancel')?.addEventListener('click', close);
+      document.getElementById('discovered-adopt-submit')?.addEventListener('click', () => this.submitDiscoveredAdopt());
+      input?.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          this.submitDiscoveredAdopt();
+        }
+      });
+    }
+  };
+
+  App.discoveredAdoptErrorMessage = function(error){
+    const status = error && error.status;
+    const text = String((error && error.message) || error || '');
+    if (status === 429 || /rate limit/i.test(text)) return 'Too many adoption attempts. Wait and try again.';
+    if (status === 423 || /locked out/i.test(text)) return 'The player is locked out after repeated wrong codes. Wait for the on-screen code to rotate.';
+    if (status === 409 || /busy/i.test(text)) return 'The player is busy with another adoption session.';
+    if (/wrong pairing code|confirm_failed|key confirmation/i.test(text)) return 'Wrong pairing code. Check the 6-digit code on the player screen.';
+    if (status === 502 || /unreachable/i.test(text)) return 'Could not reach the player. Confirm it is still announcing on the LAN.';
+    if (status === 503 || /maintenance_read_only/i.test(text)) return 'The server is in read-only maintenance. Adoption is paused.';
+    if (/6 digits/i.test(text)) return 'Enter the 6-digit pairing code shown on the player.';
+    return text || 'Adoption failed.';
+  };
+
+  App.submitDiscoveredAdopt = async function(){
+    const client = this._discoveredAdoptClient;
+    const input = document.getElementById('discovered-adopt-code');
+    const submit = document.getElementById('discovered-adopt-submit');
+    if (!client || !client.client_id) return;
+    const code = String(input && input.value ? input.value : '').trim();
+    if (!/^\d{6}$/.test(code)) {
+      this.setDiscoveredAdoptStatus('Enter the 6-digit pairing code shown on the player.', 'err');
+      return;
+    }
+    if (submit) submit.disabled = true;
+    this.setDiscoveredAdoptStatus('Adopting…', 'ok');
+    try {
+      await API.adoptDiscoveredClient(client.client_id, code);
+      this.setDiscoveredAdoptStatus('Adoption succeeded. Waiting for the player to check in.', 'ok');
+      await this.refreshDiscoveredClients();
+    } catch (error) {
+      this.setDiscoveredAdoptStatus(this.discoveredAdoptErrorMessage(error), 'err');
+    } finally {
+      if (submit) submit.disabled = false;
+    }
   };
 
   App.refreshDiscoveredClients = async function(){
@@ -5995,9 +6097,11 @@ document.addEventListener('DOMContentLoaded', () => App.init());
         return;
       }
       panel.hidden = false;
-      const clients = await API.getDiscoveredClients();
+      const payload = await API.getDiscoveredClients();
       if (!this.discoveredClientsPanelVisible()) return;
-      this.renderDiscoveredClients(Array.isArray(clients) ? clients : []);
+      const clients = Array.isArray(payload) ? payload : (payload && Array.isArray(payload.clients) ? payload.clients : []);
+      this._discoveredCaSha256 = payload && !Array.isArray(payload) ? (payload.ca_sha256 || '') : '';
+      this.renderDiscoveredClients(clients);
     } catch (error) {
       if (error && error.status === 403) {
         panel.hidden = true;

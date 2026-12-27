@@ -125,6 +125,7 @@ pub struct RuntimeState {
     pub(crate) metrics: crate::observability::Metrics,
     cluster_hooks: std::sync::Arc<dyn crate::cluster_hooks::ClusterHooks>,
     discovered_clients: std::sync::Arc<crate::discovery::DiscoveredClients>,
+    adoption: crate::adoption::SharedAdoptionRuntime,
 }
 
 impl RuntimeState {
@@ -145,6 +146,7 @@ impl RuntimeState {
             metrics: crate::observability::Metrics::new(),
             cluster_hooks: crate::cluster_hooks::cluster_hooks(),
             discovered_clients: std::sync::Arc::new(crate::discovery::DiscoveredClients::new()),
+            adoption: std::sync::Arc::new(crate::adoption::AdoptionRuntime::new()),
         }
     }
 
@@ -178,6 +180,14 @@ impl RuntimeState {
 
     pub(crate) fn discovered_clients(&self) -> std::sync::Arc<crate::discovery::DiscoveredClients> {
         self.discovered_clients.clone()
+    }
+
+    pub(crate) fn adoption(&self) -> crate::adoption::SharedAdoptionRuntime {
+        self.adoption.clone()
+    }
+
+    pub fn configure_adoption(&self, config: crate::adoption::AdoptionServerConfig) {
+        self.adoption.configure(config);
     }
 }
 
@@ -1450,6 +1460,10 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route(
             "/api/clients/discovered/{client_id}/dismiss",
             post(dismiss_discovered_client),
+        )
+        .route(
+            "/api/clients/discovered/{client_id}/adopt",
+            post(adopt_discovered_client).layer(DefaultBodyLimit::max(4 * 1024)),
         )
         .route("/api/clients/{id}/adopt", post(adopt_client))
         .route(
@@ -7224,10 +7238,17 @@ fn validate_discovered_client_id(client_id: &str) -> Result<(), (StatusCode, Str
     Ok(())
 }
 
+#[derive(Debug, Serialize)]
+pub(crate) struct DiscoveredClientsResponse {
+    clients: Vec<crate::discovery::DiscoveredClientInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ca_sha256: Option<String>,
+}
+
 /// Active unadopted players heard on UDP 3911. Requires `manage_clients`.
 pub(crate) async fn list_discovered_clients(
     State(state): State<RuntimeState>,
-) -> Result<AxumJson<Vec<crate::discovery::DiscoveredClientInfo>>, (StatusCode, String)> {
+) -> Result<AxumJson<DiscoveredClientsResponse>, (StatusCode, String)> {
     let repository = state.client_repository();
     let mut visible = Vec::new();
     for client in state.discovered_clients().list_visible() {
@@ -7237,7 +7258,10 @@ pub(crate) async fn list_discovered_clients(
             Err(_) => return Err(internal_server_error()),
         }
     }
-    Ok(AxumJson(visible))
+    Ok(AxumJson(DiscoveredClientsResponse {
+        clients: visible,
+        ca_sha256: state.adoption().ca_sha256(),
+    }))
 }
 
 /// Hide a discovered player until its announcement entry expires.
@@ -7254,6 +7278,191 @@ pub(crate) async fn dismiss_discovered_client(
         "client_id": client_id,
         "dismissed": true
     })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DiscoveredAdoptRequest {
+    pairing_code: String,
+}
+
+fn adopt_error_status(error: &crate::adoption::AdoptionError) -> StatusCode {
+    match error {
+        crate::adoption::AdoptionError::InvalidCode
+        | crate::adoption::AdoptionError::ConfirmFailed
+        | crate::adoption::AdoptionError::InvalidPayload(_)
+        | crate::adoption::AdoptionError::BadShare
+        | crate::adoption::AdoptionError::Protocol(_)
+        | crate::adoption::AdoptionError::ClientIdMismatch
+        | crate::adoption::AdoptionError::FingerprintMismatch
+        | crate::adoption::AdoptionError::NoServerUrl
+        | crate::adoption::AdoptionError::MissingCa => StatusCode::BAD_REQUEST,
+        crate::adoption::AdoptionError::Busy | crate::adoption::AdoptionError::AlreadyAdopted => {
+            StatusCode::CONFLICT
+        }
+        crate::adoption::AdoptionError::Paused => StatusCode::LOCKED,
+        crate::adoption::AdoptionError::Unreachable(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+async fn record_adopt_audit(
+    repository: &ClientRepository,
+    principal: &crate::middleware::AuthenticatedPrincipal,
+    client_id: &str,
+    outcome: &str,
+    detail: &str,
+) {
+    let _ = repository
+        .record_audit_event(
+            Some(&principal.username),
+            Some(&principal.role),
+            "discovered_client_adopt",
+            Some(client_id),
+            outcome,
+            Some(detail),
+            &Utc::now().to_rfc3339(),
+        )
+        .await;
+}
+
+/// Server-initiated PAKE adoption of a discovered player. Requires `manage_clients`.
+pub(crate) async fn adopt_discovered_client(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+    Path(client_id): Path<String>,
+    Json(payload): Json<DiscoveredAdoptRequest>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_discovered_client_id(&client_id)?;
+    if crate::maintenance::is_read_only() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance_read_only".to_string(),
+        ));
+    }
+    let repository = state.client_repository();
+    if !crate::adoption::valid_pairing_code(&payload.pairing_code) {
+        record_adopt_audit(
+            &repository,
+            &principal,
+            &client_id,
+            "failure",
+            "invalid_code",
+        )
+        .await;
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "pairing code must be 6 digits".to_string(),
+        ));
+    }
+    if let Err(retry_after) = state
+        .adoption()
+        .limiter
+        .check(&principal.username, &client_id)
+    {
+        record_adopt_audit(
+            &repository,
+            &principal,
+            &client_id,
+            "failure",
+            "rate_limited",
+        )
+        .await;
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("adoption rate limit exceeded; retry after {retry_after}s"),
+        ));
+    }
+    match repository.client_exists(&client_id).await {
+        Ok(true) => {
+            record_adopt_audit(
+                &repository,
+                &principal,
+                &client_id,
+                "failure",
+                "already_registered",
+            )
+            .await;
+            return Err((
+                StatusCode::CONFLICT,
+                "client is already registered".to_string(),
+            ));
+        }
+        Ok(false) => {}
+        Err(_) => return Err(internal_server_error()),
+    }
+    let Some(discovered) = state.discovered_clients().get(&client_id) else {
+        record_adopt_audit(
+            &repository,
+            &principal,
+            &client_id,
+            "failure",
+            "not_found",
+        )
+        .await;
+        return Err((
+            StatusCode::NOT_FOUND,
+            "discovered client not found".to_string(),
+        ));
+    };
+    let player_ip: std::net::IpAddr = discovered.ip.parse().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "discovered client address is invalid".to_string(),
+        )
+    })?;
+    let adoption_payload = match crate::adoption::build_adoption_payload(
+        &state.adoption().config(),
+        player_ip,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            record_adopt_audit(
+                &repository,
+                &principal,
+                &client_id,
+                "failure",
+                error.code(),
+            )
+            .await;
+            return Err((adopt_error_status(&error), error.message()));
+        }
+    };
+    let target = crate::adoption::AdoptionTarget {
+        client_id: discovered.client_id.clone(),
+        ip: player_ip,
+        adoption_port: discovered.adoption_port,
+        pubkey_fingerprint: discovered.pubkey_fingerprint.clone(),
+    };
+    match crate::adoption::adopt_player(&target, &payload.pairing_code, &adoption_payload).await {
+        Ok(success) => {
+            state.adoption().pending.record(&success.client_id);
+            let _ = state.discovered_clients().dismiss(&success.client_id);
+            record_adopt_audit(
+                &repository,
+                &principal,
+                &success.client_id,
+                "success",
+                "adopted",
+            )
+            .await;
+            Ok(AxumJson(serde_json::json!({
+                "ok": true,
+                "client_id": success.client_id,
+                "status": "waiting_for_checkin",
+                "server_url": adoption_payload.server_url,
+            })))
+        }
+        Err(error) => {
+            record_adopt_audit(
+                &repository,
+                &principal,
+                &client_id,
+                "failure",
+                error.code(),
+            )
+            .await;
+            Err((adopt_error_status(&error), error.message()))
+        }
+    }
 }
 
 async fn search_connected_clients(
@@ -10402,6 +10611,17 @@ pub(crate) async fn register_client(
     }
 
     let policy = refresh_checkin_policy(&repository).await;
+    if state.adoption().pending.consume(&id) {
+        match repository.set_client_enrolled(&id).await {
+            Ok(_) => {
+                crate::heartbeat_buffer::invalidate_client(&id);
+                crate::pg_notify::invalidate_client_auth(&id).await;
+            }
+            Err(error) => {
+                log::error!("failed to auto-enroll adopted client {id}: {error}");
+            }
+        }
+    }
     if let Some(site_hint) = normalize_optional_client_site_hint(payload.site.as_deref()) {
         match repository.apply_client_site_hint(&id, &site_hint).await {
             Ok(true) => {

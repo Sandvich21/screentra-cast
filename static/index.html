@@ -296,6 +296,29 @@
                         <div class="client-empty">Listening for unadopted players…</div>
                     </div>
                 </section>
+                <div id="discovered-adopt-modal" class="discovered-adopt-modal" hidden>
+                    <div class="discovered-adopt-dialog" role="dialog" aria-modal="true" aria-labelledby="discovered-adopt-title">
+                        <div class="discovered-adopt-header">
+                            <h3 id="discovered-adopt-title">Adopt discovered player</h3>
+                            <button type="button" id="discovered-adopt-close" class="btn btn-secondary btn-sm">×</button>
+                        </div>
+                        <p class="discovered-adopt-help">Enter the 6-digit code shown on the player. Compare the Local CA fingerprint with the value printed by the installer.</p>
+                        <dl class="discovered-adopt-meta">
+                            <div><dt>Hostname</dt><dd id="discovered-adopt-hostname">—</dd></div>
+                            <div><dt>IP</dt><dd id="discovered-adopt-ip">—</dd></div>
+                            <div><dt>Client ID</dt><dd id="discovered-adopt-client-id">—</dd></div>
+                            <div><dt>Local CA SHA-256</dt><dd id="discovered-adopt-ca">—</dd></div>
+                        </dl>
+                        <label class="discovered-adopt-code-label" for="discovered-adopt-code">Pairing code
+                            <input id="discovered-adopt-code" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="123456">
+                        </label>
+                        <div id="discovered-adopt-status" class="discovered-adopt-status" hidden></div>
+                        <div class="discovered-adopt-actions">
+                            <button type="button" id="discovered-adopt-cancel" class="btn btn-secondary">Cancel</button>
+                            <button type="button" id="discovered-adopt-submit" class="btn btn-primary">Adopt</button>
+                        </div>
+                    </div>
+                </div>
                 <div style="display:flex;align-items:center;gap:.75rem;margin:0 0 1rem 0;padding:.75rem 1rem;border:1px solid var(--border,#30363d);border-radius:8px;background:var(--bg-card,#161b22);">
                     <button id="btn-create-virtual" class="btn btn-primary" type="button">＋ Create Virtual Client</button>
                     <span style="color:var(--text-muted,#9ca3af);font-size:.9rem;">Create a browser-based virtual player for testing layouts and displays.</span>
