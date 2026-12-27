@@ -332,6 +332,7 @@ pub fn request_allowed(method: &Method, path: &str) -> bool {
             | "/api/backups"
     ) || is_client_path(path, &["addons", "status"])
         || is_client_path(path, &["command", "ack"])
+        || is_client_path(path, &["diagnostics-bundle"])
         || is_screenshot_post(path)
 }
 

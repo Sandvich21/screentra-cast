@@ -93,6 +93,21 @@ def _load_watchdog():
 
 _WATCHDOG = _load_watchdog()
 
+
+def _load_diagnostics():
+    module_path = Path(__file__).with_name('screentra-player-diagnostics.py')
+    if not module_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('screentra_player_diagnostics', module_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_DIAGNOSTICS = _load_diagnostics()
+
 MAX_PENDING_BYTES = 1 << 20
 MAX_JSON_FILE_BYTES = 1 << 20
 MAX_SERVER_RESPONSE_BYTES = 1 << 20
@@ -107,7 +122,7 @@ CLIENT_SERVICE_REASON_MAX_BYTES = 256
 
 ALLOWED_CLIENT_COMMAND_ACTIONS = (
     'restart_renderer', 'restart_kiosk', 'restart_kiosk_display',
-    'reload_layout', 'refresh_cache', 'update_client',
+    'reload_layout', 'refresh_cache', 'pull_logs', 'clear_cache', 'update_client',
     'set_display_count', 'set_touch_binding', 'bluetooth_scan',
     'bluetooth_connect', 'audio_list', 'audio_set_default',
     'audio_set_volume', 'restart_client', 'start_display_preview',
@@ -2295,6 +2310,56 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
         ok = fetch_config(ctx['server'], ctx['client_id'], Path(ctx['cache_dir']), display_index=display_index)
         return {'action': action, 'display_index': display_index, 'ok': ok, 'message': 'cache refreshed' if ok else 'cache refresh failed', 'started_at': started}
 
+    if action == 'pull_logs':
+        if _DIAGNOSTICS is None:
+            return {'action': action, 'ok': False, 'message': 'diagnostics helper is unavailable', 'started_at': started}
+        try:
+            details = _DIAGNOSTICS.pull_logs(ctx, command_id=ctx.get('command_id'))
+            return {
+                'action': action,
+                'ok': True,
+                'message': details.get('message') or 'diagnostics bundle uploaded',
+                'bundle_id': details.get('bundle_id'),
+                'size_bytes': details.get('size_bytes'),
+                'included_sources': details.get('included_sources') or [],
+                'redaction_count': details.get('redaction_count') or 0,
+                'warnings': details.get('warnings') or [],
+                'sha256': details.get('sha256'),
+                'started_at': started,
+            }
+        except Exception as exc:
+            return {'action': action, 'ok': False, 'message': f'pull_logs failed: {exc}', 'started_at': started}
+
+    if action == 'clear_cache':
+        if _DIAGNOSTICS is None:
+            return {'action': action, 'ok': False, 'message': 'diagnostics helper is unavailable', 'started_at': started}
+
+        def _reload_after_clear():
+            ok = fetch_all_display_configs(ctx['server'], ctx['client_id'], Path(ctx['cache_dir']))
+            restarted = True
+            for index in range(0, 8):
+                rc, _out, _err = _restart_kiosk(index)
+                if rc != 0 and index == 0:
+                    restarted = False
+            if has_systemctl_user():
+                sys_ok, _msg = systemctl_user('restart', 'screentra-client-renderer@0.service')
+                restarted = restarted and sys_ok
+            return ok and restarted
+
+        try:
+            details = _DIAGNOSTICS.clear_cache(ctx, reload_fn=_reload_after_clear)
+            return {
+                'action': action,
+                'ok': bool(details.get('ok')),
+                'message': details.get('message') or 'cache cleared',
+                'files_removed': details.get('files_removed') or 0,
+                'bytes_removed': details.get('bytes_removed') or 0,
+                'warnings': details.get('warnings') or [],
+                'started_at': started,
+            }
+        except Exception as exc:
+            return {'action': action, 'ok': False, 'message': f'clear_cache failed: {exc}', 'started_at': started}
+
     if action == 'update_client':
         ok, msg, details = update_client(ctx['server'], ctx['client_id'], Path(ctx['cache_dir']), payload)
         return {'action': action, 'display_index': display_index, 'ok': ok, 'message': msg, 'details': details, 'started_at': started}
@@ -2596,6 +2661,7 @@ def main() -> int:
             except Exception: pass
             return True
         action = spec.get('action', 'unknown')
+        ctx['command_id'] = spec.get('command_id')
         result = execute(action, spec.get('payload'), ctx)
         result['finished_at'] = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat() + 'Z'
         result['client_id'] = ctx['client_id'] or None

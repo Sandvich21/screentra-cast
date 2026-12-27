@@ -254,6 +254,11 @@ fn is_open_path(path: &str, method: &str) -> bool {
     if method == "POST" && is_client_resource_path(path, &["addons", "status"]) {
         return true;
     }
+    // Players upload pull_logs bundles with the enrolled client token; the
+    // handler authenticates and never accepts another client's credential.
+    if method == "POST" && is_client_resource_path(path, &["diagnostics-bundle"]) {
+        return true;
+    }
     // Player config fetches (read-only) are open so enrolled players still work
     // without a session. Player writes (assign layout, set command) stay gated.
     if method == "GET" && (path == "/uploads" || path.starts_with("/uploads/")) {
@@ -858,6 +863,10 @@ mod authorization_tests {
         assert!(!is_open_path("/api/clients/example/command", "DELETE"));
         assert!(!is_open_path("/api/clients/example/displays/0/command", "DELETE"));
         assert!(is_open_path("/api/clients/example/command/ack", "POST"));
+        assert!(is_open_path("/api/clients/example/diagnostics-bundle", "POST"));
+        assert!(!is_open_path("/api/clients/example/diagnostics-bundle", "GET"));
+        assert!(!is_open_path("/api/clients/example/diagnostics-bundles", "GET"));
+        assert!(!is_open_path("/api/clients/example/nested/diagnostics-bundle", "POST"));
         assert!(is_open_path("/api/clients/example/enroll", "POST"));
         assert!(!is_open_path("/api/clients/example/nested/enroll", "POST"));
         assert!(is_open_path("/clients/example/screenshot", "POST"));

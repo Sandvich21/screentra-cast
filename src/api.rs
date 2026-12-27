@@ -529,6 +529,105 @@ impl ClientRepository {
         }
     }
 
+    pub(crate) async fn insert_diagnostics_bundle(
+        &self,
+        bundle_id: &str,
+        client_id: &str,
+        command_id: Option<&str>,
+        filename: &str,
+        size_bytes: i64,
+        sha256: &str,
+        created_at: &str,
+        expires_at: &str,
+        requested_by: Option<&str>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(db) => {
+                db.insert_diagnostics_bundle(
+                    bundle_id,
+                    client_id,
+                    command_id,
+                    filename,
+                    size_bytes,
+                    sha256,
+                    created_at,
+                    expires_at,
+                    requested_by,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(crate) async fn list_diagnostics_bundles(
+        &self,
+        client_id: &str,
+        limit: i64,
+    ) -> Result<Vec<crate::postgres::ClientDiagnosticsBundleRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_diagnostics_bundles(client_id, limit).await,
+        }
+    }
+
+    pub(crate) async fn get_diagnostics_bundle(
+        &self,
+        client_id: &str,
+        bundle_id: &str,
+    ) -> Result<Option<crate::postgres::ClientDiagnosticsBundleRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_diagnostics_bundle(client_id, bundle_id).await,
+        }
+    }
+
+    pub(crate) async fn delete_diagnostics_bundle(
+        &self,
+        client_id: &str,
+        bundle_id: &str,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.delete_diagnostics_bundle(client_id, bundle_id).await,
+        }
+    }
+
+    pub(crate) async fn list_expired_diagnostics_bundles(
+        &self,
+        client_id: &str,
+        now: &str,
+    ) -> Result<Vec<crate::postgres::ClientDiagnosticsBundleRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_expired_diagnostics_bundles(client_id, now).await,
+        }
+    }
+
+    pub(crate) async fn list_all_expired_diagnostics_bundles(
+        &self,
+        now: &str,
+    ) -> Result<Vec<crate::postgres::ClientDiagnosticsBundleRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_all_expired_diagnostics_bundles(now).await,
+        }
+    }
+
+    pub(crate) async fn list_overflow_diagnostics_bundles(
+        &self,
+        client_id: &str,
+        keep: i64,
+    ) -> Result<Vec<crate::postgres::ClientDiagnosticsBundleRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_overflow_diagnostics_bundles(client_id, keep).await,
+        }
+    }
+
+    pub(crate) async fn diagnostics_command_requester(
+        &self,
+        client_id: &str,
+        command_id: &str,
+    ) -> Result<Option<String>, String> {
+        match self {
+            Self::Postgres(db) => db.diagnostics_command_requester(client_id, command_id).await,
+        }
+    }
+
     async fn set_client_touch_binding(&self, client_id: &str, binding_json: &str) -> Result<bool, String> {
         match self {
             Self::Postgres(db) => db.set_client_touch_binding(client_id, binding_json).await,
@@ -1057,6 +1156,7 @@ impl ClientRepository {
     }
 
     pub(crate) async fn delete_client(&self, id: &str) -> Result<bool, String> {
+        crate::client_diagnostics::delete_client_bundle_files(self, id).await;
         let deleted = match self {
             Self::Postgres(db) => db.delete_client(id).await,
         }?;
@@ -1641,6 +1741,23 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route(
             "/api/clients/diagnostics/{filename}",
             get(download_client_diagnostics),
+        )
+        .route(
+            "/api/clients/{id}/diagnostics-bundle",
+            post(crate::client_diagnostics::upload_diagnostics_bundle)
+                .layer(DefaultBodyLimit::max(crate::client_diagnostics::MAX_BUNDLE_BYTES)),
+        )
+        .route(
+            "/api/clients/{id}/diagnostics-bundles",
+            get(crate::client_diagnostics::list_diagnostics_bundles),
+        )
+        .route(
+            "/api/clients/{id}/diagnostics-bundles/{bundle_id}",
+            get(crate::client_diagnostics::download_diagnostics_bundle),
+        )
+        .route(
+            "/api/clients/{id}/diagnostics-bundles/{bundle_id}/download",
+            get(crate::client_diagnostics::download_diagnostics_bundle_alias),
         )
         .route("/api/clients/{id}/nudge", post(nudge_client))
         .route(
@@ -8652,6 +8769,8 @@ const ALLOWED_CLIENT_COMMAND_ACTIONS: &[&str] = &[
     "restart_kiosk_display",
     "reload_layout",
     "refresh_cache",
+    "pull_logs",
+    "clear_cache",
     "update_client",
     "set_display_count",
     "set_touch_binding",
@@ -9081,6 +9200,25 @@ async fn queue_repository_command_with_ttl(
             &now,
         )
         .await;
+    if matches!(action, "pull_logs" | "clear_cache" | "restart_renderer" | "restart_client") {
+        let event_type = match action {
+            "pull_logs" => "client_pull_logs",
+            "clear_cache" => "client_clear_cache",
+            "restart_renderer" => "client_restart_renderer",
+            _ => "client_restart_client",
+        };
+        let _ = repository
+            .record_audit_event(
+                requested_by,
+                None,
+                event_type,
+                Some(client_id),
+                "success",
+                Some(&detail),
+                &now,
+            )
+            .await;
+    }
     let expires_at = chrono::DateTime::parse_from_rfc3339(&now)
         .map(|ts| (ts.with_timezone(&Utc) + chrono::Duration::seconds(ttl_seconds)).to_rfc3339())
         .ok();
@@ -10946,6 +11084,39 @@ fn sanitized_command_result(value: &serde_json::Value) -> serde_json::Value {
             serde_json::Value::String(message.chars().take(256).collect()),
         );
     }
+    for key in ["bundle_id", "sha256"] {
+        if let Some(text) = value.get(key).and_then(serde_json::Value::as_str) {
+            result.insert(
+                key.to_string(),
+                serde_json::Value::String(text.chars().take(128).collect()),
+            );
+        }
+    }
+    for key in ["size_bytes", "redaction_count", "files_removed", "bytes_removed"] {
+        if let Some(number) = value.get(key).and_then(serde_json::Value::as_u64) {
+            result.insert(key.to_string(), serde_json::Value::Number(number.into()));
+        } else if let Some(number) = value.get(key).and_then(serde_json::Value::as_i64) {
+            result.insert(key.to_string(), serde_json::json!(number));
+        }
+    }
+    if let Some(sources) = value.get("included_sources").and_then(serde_json::Value::as_array) {
+        let bounded = sources
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .take(32)
+            .map(|item| serde_json::Value::String(item.chars().take(64).collect()))
+            .collect::<Vec<_>>();
+        result.insert("included_sources".to_string(), serde_json::Value::Array(bounded));
+    }
+    if let Some(warnings) = value.get("warnings").and_then(serde_json::Value::as_array) {
+        let bounded = warnings
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .take(16)
+            .map(|item| serde_json::Value::String(item.chars().take(128).collect()))
+            .collect::<Vec<_>>();
+        result.insert("warnings".to_string(), serde_json::Value::Array(bounded));
+    }
     serde_json::Value::Object(result)
 }
 
@@ -12646,6 +12817,8 @@ mod tests {
     fn client_command_policy_rejects_unknown_actions_and_oversized_payloads() {
         assert!(validate_client_command("reload_layout", None).is_ok());
         assert!(validate_client_command("restart_client", None).is_ok());
+        assert!(validate_client_command("pull_logs", None).is_ok());
+        assert!(validate_client_command("clear_cache", None).is_ok());
         assert!(validate_client_command("start_display_preview", Some(&serde_json::json!({"display_index": 0, "duration_seconds": 30}))).is_ok());
         assert!(validate_client_command("stop_display_preview", Some(&serde_json::json!({"display_index": 0}))).is_ok());
         assert!(validate_client_command("run_shell", None).is_err());
@@ -14888,6 +15061,234 @@ mod tests {
         assert_ne!(new_etag.as_deref(), Some(etag.as_str()));
         assert_eq!(body["watchdog_static"], true);
         crate::response_cache::reset_for_test();
+    }
+
+    fn gzip_diagnostics_bytes(payload: &[u8]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn sanitized_command_result_keeps_diagnostics_bundle_fields() {
+        let sanitized = sanitized_command_result(&serde_json::json!({
+            "action": "pull_logs",
+            "ok": true,
+            "message": "uploaded",
+            "bundle_id": "bundle-1",
+            "size_bytes": 1234,
+            "redaction_count": 4,
+            "included_sources": ["heartbeat-journal", "actor-journal"],
+            "warnings": ["kiosk-log unavailable"],
+            "secret": "should-drop"
+        }));
+        assert_eq!(sanitized["bundle_id"], "bundle-1");
+        assert_eq!(sanitized["size_bytes"], 1234);
+        assert_eq!(sanitized["redaction_count"], 4);
+        assert_eq!(sanitized["included_sources"][0], "heartbeat-journal");
+        assert!(sanitized.get("secret").is_none());
+    }
+
+    #[tokio::test]
+    async fn pull_logs_and_clear_cache_commands_are_queued_and_audited() {
+        let repository = crate::test_db::repo().await;
+        let token = "d".repeat(32);
+        let client_id = "diagnostics-command-client";
+        register_command_client(&repository, client_id, &token).await;
+
+        let pulled = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "pull_logs".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue pull_logs")
+        .0;
+        assert_eq!(pulled.action, "pull_logs");
+
+        let cleared = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "clear_cache".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue clear_cache")
+        .0;
+        assert_eq!(cleared.action, "clear_cache");
+
+        let events = repository.list_audit_events(50).await.expect("audit");
+        assert!(events.iter().any(|event| event.event_type == "client_pull_logs" && event.outcome == "success"));
+        assert!(events.iter().any(|event| event.event_type == "client_clear_cache" && event.outcome == "success"));
+        assert!(events.iter().any(|event| event.event_type == "client_command_create"));
+    }
+
+    #[tokio::test]
+    async fn diagnostics_bundle_upload_list_download_retention_and_auth() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        let data_root = std::env::temp_dir().join(format!("screentra-diag-bundles-{}", Uuid::new_v4()));
+        let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
+        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &data_root); }
+
+        let repository = crate::test_db::repo().await;
+        let token = "e".repeat(32);
+        let other = "f".repeat(32);
+        let client_id = "diagnostics-bundle-client";
+        register_command_client(&repository, client_id, &token).await;
+        register_command_client(&repository, "diagnostics-bundle-other", &other).await;
+
+        let queued = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "pull_logs".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue pull_logs")
+        .0;
+
+        let unauthorized = crate::client_diagnostics::upload_diagnostics_bundle(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(crate::client_diagnostics::DiagnosticsBundleQuery { command_id: queued.command_id.clone() }),
+            HeaderMap::new(),
+            axum::body::Bytes::from(gzip_diagnostics_bytes(b"hello")),
+        )
+        .await
+        .expect_err("missing token");
+        assert_eq!(unauthorized.0, StatusCode::UNAUTHORIZED);
+
+        let wrong = crate::client_diagnostics::upload_diagnostics_bundle(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(crate::client_diagnostics::DiagnosticsBundleQuery { command_id: queued.command_id.clone() }),
+            command_token_headers(&other),
+            axum::body::Bytes::from(gzip_diagnostics_bytes(b"hello")),
+        )
+        .await
+        .expect_err("other client token");
+        assert_eq!(wrong.0, StatusCode::UNAUTHORIZED);
+
+        let plain = crate::client_diagnostics::upload_diagnostics_bundle(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(crate::client_diagnostics::DiagnosticsBundleQuery { command_id: None }),
+            command_token_headers(&token),
+            axum::body::Bytes::from_static(b"not-gzip"),
+        )
+        .await
+        .expect_err("plain body");
+        assert_eq!(plain.0, StatusCode::BAD_REQUEST);
+
+        let oversized = vec![0x1f, 0x8b];
+        let mut huge = oversized;
+        huge.extend(std::iter::repeat(0u8).take(crate::client_diagnostics::MAX_BUNDLE_BYTES));
+        let too_big = crate::client_diagnostics::upload_diagnostics_bundle(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(crate::client_diagnostics::DiagnosticsBundleQuery { command_id: None }),
+            command_token_headers(&token),
+            axum::body::Bytes::from(huge),
+        )
+        .await
+        .expect_err("oversized");
+        assert_eq!(too_big.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let uploaded = crate::client_diagnostics::upload_diagnostics_bundle(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(crate::client_diagnostics::DiagnosticsBundleQuery { command_id: queued.command_id.clone() }),
+            command_token_headers(&token),
+            axum::body::Bytes::from(gzip_diagnostics_bytes(b"redacted logs")),
+        )
+        .await
+        .expect("upload")
+        .0;
+        let bundle_id = uploaded["bundle_id"].as_str().unwrap().to_string();
+        assert_eq!(uploaded["command_id"], queued.command_id.clone().unwrap());
+        assert!(uploaded["size_bytes"].as_u64().unwrap() > 0);
+
+        let listed = crate::client_diagnostics::list_diagnostics_bundles(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("list")
+        .0;
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["bundles"][0]["bundle_id"], bundle_id);
+        assert_eq!(listed["bundles"][0]["requested_by"], "fleet-admin");
+
+        let download = crate::client_diagnostics::download_diagnostics_bundle(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path((client_id.to_string(), bundle_id.clone())),
+        )
+        .await
+        .expect("download");
+        assert_eq!(
+            download.headers().get(axum::http::header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).unwrap_or(""),
+            format!("attachment; filename=\"{bundle_id}.tar.gz\"")
+        );
+
+        let events = repository.list_audit_events(50).await.expect("audit");
+        assert!(events.iter().any(|event| event.event_type == "client_diagnostics_download" && event.outcome == "success"));
+
+        repository
+            .insert_diagnostics_bundle(
+                "expired-bundle",
+                client_id,
+                None,
+                "expired-bundle.tar.gz",
+                12,
+                "abc",
+                "2020-01-01T00:00:00Z",
+                "2020-01-02T00:00:00Z",
+                Some("fleet-admin"),
+            )
+            .await
+            .expect("insert expired");
+        let expired_path = data_root.join("client-diagnostics").join(client_id).join("expired-bundle.tar.gz");
+        std::fs::create_dir_all(expired_path.parent().unwrap()).unwrap();
+        std::fs::write(&expired_path, gzip_diagnostics_bytes(b"old")).unwrap();
+        let listed_after = crate::client_diagnostics::list_diagnostics_bundles(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("list after prune")
+        .0;
+        assert_eq!(listed_after["count"], 1);
+        assert!(!expired_path.exists());
+
+        if let Some(value) = old_data_dir {
+            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
+        } else {
+            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+        }
+        let _ = std::fs::remove_dir_all(&data_root);
     }
 }
 

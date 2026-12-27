@@ -62,6 +62,24 @@ MAX_PROC_METRICS_BYTES = 64 * 1024
 # assignment still replaces the cached layout normally; restore an explicit
 # unassignment policy here when operators want that behavior again.
 PRESERVE_CACHED_LAYOUT_ON_UNASSIGNED = True
+# Fleet remote actions delivered to the actor, including diagnostics.
+SUPPORTED_REMOTE_ACTIONS = (
+    'restart_renderer', 'restart_kiosk', 'restart_kiosk_display',
+    'reload_layout', 'refresh_cache', 'pull_logs', 'clear_cache', 'update_client',
+    'set_display_count', 'set_touch_binding', 'bluetooth_scan',
+    'bluetooth_connect', 'audio_list', 'audio_set_default',
+    'audio_set_volume', 'restart_client', 'start_display_preview',
+    'stop_display_preview', 'ddc_set', 'display_settings', 'display_power', 'cec_send',
+    'ir_send', 'client_service_status', 'client_service_rollback_request',
+    'client_service_transcribe_request',
+)
+_diagnostics_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-diagnostics.py')
+_diagnostics = None
+if os.path.isfile(_diagnostics_path):
+    _diagnostics_spec = importlib.util.spec_from_file_location('screentra_player_diagnostics', _diagnostics_path)
+    _diagnostics = importlib.util.module_from_spec(_diagnostics_spec)
+    _sys.modules['screentra_player_diagnostics'] = _diagnostics
+    _diagnostics_spec.loader.exec_module(_diagnostics)
 # Retained for compatibility with diagnostics/tests that report the old
 # confirmation interval; the temporary preserve policy above takes precedence.
 LAYOUT_UNASSIGNED_GRACE_SECONDS = 120
@@ -1625,6 +1643,9 @@ def write_pending_command(command, cache_dir):
     pending = dict(command) if isinstance(command, dict) else command
     if isinstance(pending, dict):
         pending = preserve_command_id(pending, command)
+        action = pending.get('action')
+        if action in ('pull_logs', 'clear_cache') and action not in SUPPORTED_REMOTE_ACTIONS:
+            raise ValueError(f'unsupported remote action: {action}')
     _atomic_write_text(pending_path, json.dumps(pending, indent=2))
     print(f'pending command written: {command.get("action")}', flush=True)
     try:

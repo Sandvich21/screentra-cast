@@ -460,6 +460,23 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async getClientDiagnosticsBundles(clientId) {
+        const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/diagnostics-bundles`, {
+            credentials: 'same-origin',
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch diagnostics bundles');
+        return _readApiJsonBounded(res);
+    },
+
+    async downloadClientDiagnosticsBundle(clientId, bundleId) {
+        const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/diagnostics-bundles/${encodeURIComponent(bundleId)}/download`, {
+            credentials: 'same-origin',
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to download diagnostics bundle');
+        const blob = await res.blob();
+        return { blob, filename: `${bundleId}.tar.gz` };
+    },
+
     async cancelClientCommand(clientId, commandId) {
         const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/commands/${encodeURIComponent(commandId)}`, {
             method: 'DELETE',

@@ -6712,11 +6712,13 @@ const btn = document.createElement('button');
       head?.insertAdjacentElement('afterbegin', toggle);
       const actions = document.createElement('div');
       actions.className = 'client-actions';
-      actions.innerHTML = `<button class="btn btn-secondary btn-sm client-nudge">Nudge</button><button class="btn btn-ghost btn-sm client-preview">Preview</button><button class="btn btn-accent btn-sm client-live-preview">Open Live Preview</button><button class="btn btn-danger btn-sm client-restart" title="Restart the client device">Restart Client</button>`;
+      actions.innerHTML = `<button class="btn btn-secondary btn-sm client-nudge">Nudge</button><button class="btn btn-ghost btn-sm client-preview">Preview</button><button class="btn btn-accent btn-sm client-live-preview">Open Live Preview</button><button class="btn btn-ghost btn-sm client-pull-logs">Pull Logs</button><button class="btn btn-ghost btn-sm client-clear-cache">Clear Cache</button><button class="btn btn-danger btn-sm client-restart" title="Restart the client device">Restart Client</button>`;
       const actionAnchor = card.querySelector('.client-card-footer') || card.querySelector('.client-last-seen');
       if (actionAnchor) actionAnchor.insertAdjacentElement('beforebegin', actions); else card.appendChild(actions);
       const nudgeBtn = actions.querySelector('.client-nudge');
       const restartBtn = actions.querySelector('.client-restart');
+      const pullLogsBtn = actions.querySelector('.client-pull-logs');
+      const clearCacheBtn = actions.querySelector('.client-clear-cache');
       const previewBtn = actions.querySelector('.client-preview');
       const livePreviewBtn = actions.querySelector('.client-live-preview');
       const status = card.querySelector('.client-assignment-status');
@@ -6728,6 +6730,39 @@ const btn = document.createElement('button');
           try { const r = await API.nudgeClient(clientObj.id); nudgeBtn.textContent = 'Nudged ✓'; if (status) status.textContent = `Nudged client ${clientObj.id} (assigned: ${r.layout_id || 'none'}). It will pull on next heartbeat.`; }
           catch(e) { nudgeBtn.textContent = 'Nudge failed'; if (status) status.textContent = 'Nudge failed: '+e.message; }
           finally { setTimeout(() => { nudgeBtn.textContent = prev; nudgeBtn.disabled = false; }, 3000); }
+        };
+        if (pullLogsBtn) pullLogsBtn.onclick = async (event) => {
+          event.stopPropagation();
+          pullLogsBtn.disabled = true;
+          const prev = pullLogsBtn.textContent;
+          pullLogsBtn.textContent = 'Pulling…';
+          try {
+            const r = await API.sendClientCommand(clientObj.id, 'pull_logs');
+            pullLogsBtn.textContent = 'Pull queued ✓';
+            if (status) status.textContent = r.message || `Log pull queued for ${clientObj.id}.`;
+          } catch (e) {
+            pullLogsBtn.textContent = 'Pull failed';
+            if (status) status.textContent = 'Pull Logs failed: ' + e.message;
+          } finally {
+            setTimeout(() => { pullLogsBtn.textContent = prev; pullLogsBtn.disabled = false; }, 4000);
+          }
+        };
+        if (clearCacheBtn) clearCacheBtn.onclick = async (event) => {
+          event.stopPropagation();
+          if (!await App.confirm(`Clear cache on "${clientObj.name || clientObj.id}"?`, 'This removes cached media and browser caches, then reloads the player. Client identity, tokens, and server configuration are kept.')) return;
+          clearCacheBtn.disabled = true;
+          const prev = clearCacheBtn.textContent;
+          clearCacheBtn.textContent = 'Clearing…';
+          try {
+            const r = await API.sendClientCommand(clientObj.id, 'clear_cache');
+            clearCacheBtn.textContent = 'Clear queued ✓';
+            if (status) status.textContent = r.message || `Cache clear queued for ${clientObj.id}.`;
+          } catch (e) {
+            clearCacheBtn.textContent = 'Clear failed';
+            if (status) status.textContent = 'Clear Cache failed: ' + e.message;
+            clearCacheBtn.disabled = false;
+          }
+          setTimeout(() => { clearCacheBtn.textContent = prev; clearCacheBtn.disabled = false; }, 5000);
         };
         restartBtn.onclick = async (event) => {
           event.stopPropagation();
@@ -7780,6 +7815,8 @@ ${_cmds.oneLiner}`;
     {key:'reload_layout',    label:'Reload Layout'},
     {key:'restart_kiosk',    label:'Restart Kiosk Browser'},
     {key:'refresh_cache',    label:'Refresh Cache'},
+    {key:'pull_logs',        label:'Pull Logs'},
+    {key:'clear_cache',      label:'Clear Cache'},
     {key:'update_client',    label:'Update/Reinstall Client'},
   ];
 
@@ -8067,6 +8104,126 @@ ${_cmds.oneLiner}`;
     else modal.appendChild(section);
     section.querySelector('.client-cmdhist-refresh').onclick = () => loadHistory(section, client);
     loadHistory(section, client);
+  };
+})();
+// Connected Clients diagnostics bundle UI
+(function extendClientDiagnosticsBundlesUi(){
+  if (typeof App === 'undefined' || typeof API === 'undefined') return;
+  if (App._diagnosticsBundlesMounted) return;
+  App._diagnosticsBundlesMounted = true;
+
+  function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+  function formatBytes(value){
+    const size = Number(value || 0);
+    if (!Number.isFinite(size) || size < 0) return '0 B';
+    if (size < 1024) return `${size} B`;
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KiB`;
+    return `${(size / (1024 * 1024)).toFixed(2)} MiB`;
+  }
+
+  function renderBundles(bundles){
+    if (!bundles.length) {
+      return '<p class="client-diagbundle-empty">No diagnostics bundles have been uploaded for this client yet.</p>';
+    }
+    return `<div class="client-diagbundle-list">${bundles.map(row => `
+      <article class="client-diagbundle-row" data-bundle-id="${esc(row.bundle_id || '')}">
+        <div class="client-diagbundle-main">
+          <strong>${esc(row.created_at || 'unknown time')}</strong>
+          <span>${esc(formatBytes(row.size_bytes))}</span>
+        </div>
+        <div class="client-diagbundle-meta">
+          <span>Bundle ${esc(row.bundle_id || '—')}</span>
+          <span>Requested by ${esc(row.requested_by || 'unknown')}</span>
+          <span>Expires ${esc(row.expires_at || '—')}</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm client-diagbundle-download" data-bundle-id="${esc(row.bundle_id || '')}">Download</button>
+      </article>`).join('')}</div>`;
+  }
+
+  async function loadBundles(section, client){
+    const body = section.querySelector('.client-diagbundle-body');
+    const status = section.querySelector('.client-diagbundle-status');
+    if (!body) return;
+    body.innerHTML = '<p class="client-diagbundle-empty">Loading diagnostics bundles…</p>';
+    try {
+      const data = await API.getClientDiagnosticsBundles(client.id);
+      const bundles = Array.isArray(data && data.bundles) ? data.bundles : [];
+      body.innerHTML = renderBundles(bundles);
+      if (status) status.textContent = bundles.length ? `${bundles.length} bundle(s) available.` : '';
+      body.querySelectorAll('.client-diagbundle-download').forEach(button => {
+        button.onclick = async () => {
+          const bundleId = button.getAttribute('data-bundle-id') || '';
+          if (!bundleId) return;
+          button.disabled = true;
+          try {
+            const file = await API.downloadClientDiagnosticsBundle(client.id, bundleId);
+            const url = URL.createObjectURL(file.blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = file.filename || `${bundleId}.tar.gz`;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            URL.revokeObjectURL(url);
+            if (status) status.textContent = `Downloaded ${bundleId}.`;
+          } catch (error) {
+            if (status) {
+              status.textContent = 'Download failed: ' + (error && error.message ? error.message : 'unknown error');
+              status.style.color = '#fca5a5';
+            }
+          } finally {
+            button.disabled = false;
+          }
+        };
+      });
+    } catch (error) {
+      body.innerHTML = `<p class="client-diagbundle-empty">${esc(error && error.message ? error.message : 'Failed to load diagnostics bundles')}</p>`;
+    }
+  }
+
+  const previousOpen = App.openClientDetail;
+  App.openClientDetail = function(client){
+    if (client && client.is_virtual) return previousOpen.call(this, client);
+    previousOpen.call(this, client);
+    const modal = document.querySelector('.client-detail-modal');
+    if (!modal || !client) return;
+    if (modal.querySelector('.client-diagnostics-bundles-panel')) return;
+    const section = document.createElement('section');
+    section.className = 'client-detail-section client-diagnostics-bundles-panel';
+    section.innerHTML = `
+      <h4>Diagnostics Bundles</h4>
+      <div class="client-command-row">
+        <button type="button" class="btn btn-secondary btn-sm client-detail-pull-logs">Pull Logs</button>
+        <button type="button" class="btn btn-ghost btn-sm client-detail-clear-cache">Clear Cache</button>
+        <button type="button" class="btn btn-ghost btn-sm client-diagbundle-refresh">Refresh</button>
+      </div>
+      <p class="client-command-status client-diagbundle-status"></p>
+      <div class="client-diagbundle-body"></div>
+    `;
+    const historyPanel = modal.querySelector('.client-command-history-panel');
+    if (historyPanel && historyPanel.nextSibling) modal.insertBefore(section, historyPanel.nextSibling);
+    else modal.appendChild(section);
+    const status = section.querySelector('.client-diagbundle-status');
+    section.querySelector('.client-diagbundle-refresh').onclick = () => loadBundles(section, client);
+    section.querySelector('.client-detail-pull-logs').onclick = async () => {
+      try {
+        await API.sendClientCommand(client.id, 'pull_logs');
+        if (status) { status.style.color = '#86efac'; status.textContent = 'Pull Logs queued. Refresh after the player uploads the bundle.'; }
+      } catch (error) {
+        if (status) { status.style.color = '#fca5a5'; status.textContent = 'Pull Logs failed: ' + (error && error.message ? error.message : 'unknown error'); }
+      }
+    };
+    section.querySelector('.client-detail-clear-cache').onclick = async () => {
+      if (!await App.confirm(`Clear cache on "${client.name || client.id}"?`, 'This removes cached media and browser caches, then reloads the player. Client identity, tokens, and server configuration are kept.')) return;
+      try {
+        await API.sendClientCommand(client.id, 'clear_cache');
+        if (status) { status.style.color = '#86efac'; status.textContent = 'Clear Cache queued.'; }
+      } catch (error) {
+        if (status) { status.style.color = '#fca5a5'; status.textContent = 'Clear Cache failed: ' + (error && error.message ? error.message : 'unknown error'); }
+      }
+    };
+    loadBundles(section, client);
   };
 })();
 // Connected Clients last command result UI v10
