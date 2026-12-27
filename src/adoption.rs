@@ -34,6 +34,7 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 pub const PENDING_ADOPTION_TTL: Duration = Duration::from_secs(15 * 60);
 pub const ADOPT_RATE_LIMIT: u32 = 10;
 pub const ADOPT_RATE_WINDOW: Duration = Duration::from_secs(10 * 60);
+pub const MAX_ADOPTION_SERVERS: usize = 16;
 
 const W_HASH_PREFIX: &[u8] = b"screentra-cast-adoption-w-v1\0";
 const AEAD_INFO: &[u8] = b"screentra-adoption-keys-v1";
@@ -125,6 +126,16 @@ pub struct AdoptionPayload {
     pub server_url: String,
     pub ca_pem: String,
     pub ca_sha256: String,
+    pub servers: Vec<String>,
+    pub site: Option<String>,
+    pub building: Option<String>,
+}
+
+/// Tags chosen in the Adopt dialog and held until the player's first check-in.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PendingAdoption {
+    pub site: Option<String>,
+    pub building: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -148,10 +159,16 @@ pub struct CertificateSans {
     pub ip_addrs: Vec<IpAddr>,
 }
 
+#[derive(Debug, Clone)]
+struct PendingAdoptionRecord {
+    recorded: Instant,
+    tags: PendingAdoption,
+}
+
 /// In-memory pending server-initiated adoptions, keyed by client_id.
 #[derive(Debug, Default)]
 pub struct PendingAdoptions {
-    inner: Mutex<HashMap<String, Instant>>,
+    inner: Mutex<HashMap<String, PendingAdoptionRecord>>,
 }
 
 impl PendingAdoptions {
@@ -159,24 +176,35 @@ impl PendingAdoptions {
         Self::default()
     }
 
-    pub fn record(&self, client_id: &str) {
-        self.record_at(client_id, Instant::now());
+    pub fn record_with_tags(&self, client_id: &str, tags: PendingAdoption) {
+        self.record_at_with_tags(client_id, Instant::now(), tags);
     }
 
+    #[cfg(test)]
     pub fn record_at(&self, client_id: &str, now: Instant) {
+        self.record_at_with_tags(client_id, now, PendingAdoption::default());
+    }
+
+    pub fn record_at_with_tags(&self, client_id: &str, now: Instant, tags: PendingAdoption) {
         let mut table = self.lock();
         evict_pending_locked(&mut table, now);
-        table.insert(client_id.to_string(), now);
+        table.insert(
+            client_id.to_string(),
+            PendingAdoptionRecord {
+                recorded: now,
+                tags,
+            },
+        );
     }
 
-    pub fn consume(&self, client_id: &str) -> bool {
+    pub fn consume(&self, client_id: &str) -> Option<PendingAdoption> {
         self.consume_at(client_id, Instant::now())
     }
 
-    pub fn consume_at(&self, client_id: &str, now: Instant) -> bool {
+    pub fn consume_at(&self, client_id: &str, now: Instant) -> Option<PendingAdoption> {
         let mut table = self.lock();
         evict_pending_locked(&mut table, now);
-        table.remove(client_id).is_some()
+        table.remove(client_id).map(|record| record.tags)
     }
 
     #[cfg(test)]
@@ -191,15 +219,22 @@ impl PendingAdoptions {
         table.contains_key(client_id)
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, Instant>> {
+    #[cfg(test)]
+    pub fn peek_tags(&self, client_id: &str) -> Option<PendingAdoption> {
+        let mut table = self.lock();
+        evict_pending_locked(&mut table, Instant::now());
+        table.get(client_id).map(|record| record.tags.clone())
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, PendingAdoptionRecord>> {
         self.inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 
-fn evict_pending_locked(table: &mut HashMap<String, Instant>, now: Instant) {
-    table.retain(|_, recorded| now.saturating_duration_since(*recorded) < PENDING_ADOPTION_TTL);
+fn evict_pending_locked(table: &mut HashMap<String, PendingAdoptionRecord>, now: Instant) {
+    table.retain(|_, record| now.saturating_duration_since(record.recorded) < PENDING_ADOPTION_TTL);
 }
 
 /// Per-admin and per-client adoption attempt limiter.
@@ -874,11 +909,27 @@ pub async fn adopt_player(
     }
     let (key_ab, key_ba) = party.session_keys()?;
     let mut channel = AeadChannel::new(key_ab, key_ba);
-    let body = serde_json::json!({
+    let servers = if payload.servers.is_empty() {
+        vec![payload.server_url.clone()]
+    } else {
+        payload.servers.clone()
+    };
+    let mut body = serde_json::json!({
         "server_url": payload.server_url,
         "ca_pem": payload.ca_pem,
         "ca_sha256": payload.ca_sha256,
+        "servers": servers,
     });
+    if let Some(site) = payload.site.as_deref().filter(|value| !value.is_empty()) {
+        body["site"] = Value::String(site.to_string());
+    }
+    if let Some(building) = payload
+        .building
+        .as_deref()
+        .filter(|value| !value.is_empty())
+    {
+        body["building"] = Value::String(building.to_string());
+    }
     let plaintext =
         serde_json::to_vec(&body).map_err(|error| AdoptionError::Protocol(error.to_string()))?;
     let ciphertext = channel.encrypt(&plaintext)?;
@@ -1083,8 +1134,114 @@ pub fn build_adoption_payload(
     Ok(AdoptionPayload {
         ca_sha256: ca_sha256_hex(&ca_pem),
         ca_pem,
+        servers: vec![server_url.clone()],
         server_url,
+        site: None,
+        building: None,
     })
+}
+
+/// Normalize a player-facing origin the same way check-in `servers[]` does.
+pub fn normalize_adoption_server_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    if parsed.path() != "/" && !parsed.path().is_empty() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    let scheme = parsed.scheme();
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    if scheme == "http" {
+        if !loopback {
+            return None;
+        }
+    } else if scheme != "https" {
+        return None;
+    }
+    let host_for_origin = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let mut origin = format!("{scheme}://{host_for_origin}");
+    if let Some(port) = parsed.port() {
+        origin.push(':');
+        origin.push_str(&port.to_string());
+    }
+    Some(origin)
+}
+
+/// Ordered adoption `servers[]`: SAN-aware primary first, then extra URLs.
+/// Cluster hooks may replace the list for `(client_id, site, building)`.
+pub fn derive_adoption_servers(
+    primary: &str,
+    extra: &[String],
+    hook_servers: Option<Vec<String>>,
+) -> Vec<String> {
+    if let Some(supplied) = hook_servers {
+        let mut normalized = Vec::new();
+        for item in &supplied {
+            if normalized.len() >= MAX_ADOPTION_SERVERS {
+                break;
+            }
+            let Some(origin) = normalize_adoption_server_url(item) else {
+                continue;
+            };
+            if !normalized.iter().any(|existing| existing == &origin) {
+                normalized.push(origin);
+            }
+        }
+        if !normalized.is_empty() {
+            if let Some(primary_origin) = normalize_adoption_server_url(primary) {
+                if !normalized.iter().any(|existing| existing == &primary_origin) {
+                    normalized.insert(0, primary_origin);
+                    normalized.truncate(MAX_ADOPTION_SERVERS);
+                }
+            }
+            return normalized;
+        }
+    }
+    normalize_adoption_servers_list(primary, extra)
+}
+
+fn normalize_adoption_servers_list(primary: &str, extra: &[String]) -> Vec<String> {
+    let mut servers = Vec::new();
+    let primary_origin = normalize_adoption_server_url(primary)
+        .unwrap_or_else(|| primary.trim().trim_end_matches('/').to_string());
+    if !primary_origin.is_empty() {
+        servers.push(primary_origin.clone());
+    }
+    for item in extra {
+        if servers.len() >= MAX_ADOPTION_SERVERS {
+            break;
+        }
+        let Some(origin) = normalize_adoption_server_url(item) else {
+            continue;
+        };
+        if !servers.iter().any(|existing| existing == &origin) {
+            servers.push(origin);
+        }
+    }
+    if servers.is_empty() && !primary_origin.is_empty() {
+        servers.push(primary_origin);
+    }
+    servers
 }
 
 fn listen_port_from_env() -> u16 {
@@ -1204,8 +1361,71 @@ print(w.to_bytes(32, 'big').hex())
             t0 + PENDING_ADOPTION_TTL + Duration::from_secs(1)
         ));
         pending.record_at("ripley-2", t0);
-        assert!(pending.consume_at("ripley-2", t0));
-        assert!(!pending.consume_at("ripley-2", t0));
+        assert!(pending.consume_at("ripley-2", t0).is_some());
+        assert!(pending.consume_at("ripley-2", t0).is_none());
+        pending.record_at_with_tags(
+            "ripley-3",
+            t0,
+            PendingAdoption {
+                site: Some("HQ".into()),
+                building: Some("West".into()),
+            },
+        );
+        let tags = pending.consume_at("ripley-3", t0).expect("pending tags");
+        assert_eq!(tags.site.as_deref(), Some("HQ"));
+        assert_eq!(tags.building.as_deref(), Some("West"));
+    }
+
+    #[test]
+    fn adoption_servers_keep_primary_first_and_accept_hook_override() {
+        let derived = derive_adoption_servers(
+            "https://signage.example:3000",
+            &[
+                "https://standby.example:3000".into(),
+                "http://evil.example".into(),
+            ],
+            None,
+        );
+        assert_eq!(
+            derived,
+            vec![
+                "https://signage.example:3000".to_string(),
+                "https://standby.example:3000".to_string()
+            ]
+        );
+        let hooked = derive_adoption_servers(
+            "https://signage.example:3000",
+            &[],
+            Some(vec![
+                "https://site-primary.example".into(),
+                "https://site-standby.example".into(),
+            ]),
+        );
+        assert_eq!(
+            hooked,
+            vec![
+                "https://signage.example:3000".to_string(),
+                "https://site-primary.example".to_string(),
+                "https://site-standby.example".to_string()
+            ]
+        );
+        let hooked_keeps_order = derive_adoption_servers(
+            "https://signage.example:3000",
+            &[],
+            Some(vec![
+                "https://site-primary.example".into(),
+                "https://signage.example:3000".into(),
+            ]),
+        );
+        assert_eq!(
+            hooked_keeps_order,
+            vec![
+                "https://site-primary.example".to_string(),
+                "https://signage.example:3000".to_string()
+            ]
+        );
+        let fallback = derive_adoption_servers("https://localhost:3000", &[], Some(vec![]));
+        assert_eq!(fallback, vec!["https://localhost:3000".to_string()]);
     }
 
     #[test]
@@ -1432,6 +1652,12 @@ print(w.to_bytes(32, 'big').hex())
             server_url: "https://localhost:3000".into(),
             ca_sha256: ca_sha256_hex(&ca_pem),
             ca_pem,
+            servers: vec![
+                "https://localhost:3000".into(),
+                "https://standby.example:3000".into(),
+            ],
+            site: Some("HQ".into()),
+            building: Some("West".into()),
         };
         let target = AdoptionTarget {
             client_id: "ripley-rust-adopt".into(),
@@ -1443,6 +1669,37 @@ print(w.to_bytes(32, 'big').hex())
         assert_eq!(result.client_id, "ripley-rust-adopt");
         let server = std::fs::read_to_string(player.install.join("server")).unwrap();
         assert_eq!(server.trim(), "https://localhost:3000");
+        let stored: Value = serde_json::from_str(
+            &std::fs::read_to_string(player.install.join("servers.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            stored["servers"],
+            serde_json::json!(["https://localhost:3000", "https://standby.example:3000"])
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(&player.install)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| {
+                entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".servers.json.")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "servers.json must be written atomically");
+        assert_eq!(
+            std::fs::read_to_string(player.install.join("site"))
+                .unwrap()
+                .trim(),
+            "HQ"
+        );
+        assert_eq!(
+            std::fs::read_to_string(player.install.join("building"))
+                .unwrap()
+                .trim(),
+            "West"
+        );
         assert!(player
             .install
             .join("screentra-cast-signage-ca.crt")
@@ -1461,6 +1718,9 @@ print(w.to_bytes(32, 'big').hex())
             server_url: "https://localhost:3000".into(),
             ca_sha256: ca_sha256_hex(&ca_pem),
             ca_pem,
+            servers: vec!["https://localhost:3000".into()],
+            site: None,
+            building: None,
         };
         let target = AdoptionTarget {
             client_id: "ripley-rust-adopt".into(),

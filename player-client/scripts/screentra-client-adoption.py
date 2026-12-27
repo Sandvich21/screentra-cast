@@ -47,6 +47,7 @@ MAX_CA_PEM_BYTES = 64 * 1024
 MAX_IDENTITY_BYTES = 64
 MAX_CLIENT_ID_BYTES = 256
 MAX_SERVERS_LIST = 16
+MAX_SITE_TAG_CHARS = 64
 DEFAULT_POLL_SECONDS = 2.0
 ADOPTED_IDLE_POLL_SECONDS = 15.0
 DEFAULT_ANNOUNCE_PORT = 3911
@@ -1704,7 +1705,7 @@ def _optional_label(value, name: str) -> str | None:
     text = value.strip()
     if not text:
         return None
-    if len(text) > 128 or any(ord(char) < 32 or ord(char) == 127 for char in text):
+    if len(text) > MAX_SITE_TAG_CHARS or any(ord(char) < 32 or ord(char) == 127 for char in text):
         raise ValueError(f'{name} is invalid')
     return text
 
@@ -1723,6 +1724,8 @@ def validate_adoption_payload(payload: dict) -> dict:
             raise ValueError('servers list is invalid')
         if server_url not in servers:
             servers = [server_url] + [item for item in servers if item != server_url]
+    if not servers:
+        servers = [server_url]
     return {
         'server_url': server_url,
         'ca_pem': pem,
@@ -1737,16 +1740,19 @@ def apply_adoption_payload(install_dir, payload: dict) -> str:
     validated = validate_adoption_payload(payload)
     install_dir = client_install_dir(install_dir)
     _atomic_write_bytes(ca_file_path(install_dir), validated['ca_pem'], CA_MODE)
-    if validated['servers'] is not None:
-        body = json.dumps({'servers': validated['servers']}, indent=2) + '\n'
-        _atomic_write_bytes(servers_json_path(install_dir), body.encode('utf-8'), STATE_MODE)
+    servers = validated['servers'] or [validated['server_url']]
+    body = json.dumps({'servers': servers}, indent=2) + '\n'
+    _atomic_write_bytes(servers_json_path(install_dir), body.encode('utf-8'), STATE_MODE)
     if validated['site']:
         _atomic_write_bytes(install_dir / 'site', (validated['site'] + '\n').encode('utf-8'), STATE_MODE)
     if validated['building']:
         _atomic_write_bytes(install_dir / 'building', (validated['building'] + '\n').encode('utf-8'), STATE_MODE)
+    current = validated['server_url']
+    if current not in servers:
+        current = servers[0]
     _atomic_write_bytes(
         server_file_path(install_dir),
-        (validated['server_url'] + '\n').encode('utf-8'),
+        (current + '\n').encode('utf-8'),
         STATE_MODE,
     )
     mark_adopted(install_dir)

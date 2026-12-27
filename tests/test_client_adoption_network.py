@@ -286,6 +286,9 @@ class ClientAdoptionNetworkTests(unittest.TestCase):
             stored['servers'],
             ['https://signage.example:3000', 'https://backup.example:3000'],
         )
+        self.assertEqual(list(self.install.glob('.servers.json.*.tmp')), [])
+        self.assertEqual((self.install / 'site').read_text(encoding='utf-8').strip(), 'HQ')
+        self.assertEqual((self.install / 'building').read_text(encoding='utf-8').strip(), 'A')
         self.assertFalse((self.install / 'adoption-state.json').exists())
         self.assertTrue(adoption.is_adopted(self.install))
         deadline = time.time() + 2
@@ -310,6 +313,23 @@ class ClientAdoptionNetworkTests(unittest.TestCase):
         with self.assertRaises(socket.timeout):
             sock.recvfrom(4096)
         sock.close()
+
+    def test_omitted_servers_still_writes_servers_json_and_ignores_unknown_fields(self):
+        self._start_service()
+        code = adoption.load_adoption_state(self.install)['code']
+        adopter = _Adopter('127.0.0.1', self.adoption_port, code)
+        self.addCleanup(adopter.close)
+        result = adopter.run(self._payload(extra_future_field='ignored', site='  HQ  '))
+        self.assertEqual(result, {'ok': True, 'client_id': 'ripley-adoption-test'})
+        stored = json.loads((self.install / 'servers.json').read_text(encoding='utf-8'))
+        self.assertEqual(stored, {'servers': ['https://signage.example:3000']})
+        self.assertEqual(
+            (self.install / 'server').read_text(encoding='utf-8').strip(),
+            'https://signage.example:3000',
+        )
+        self.assertEqual((self.install / 'site').read_text(encoding='utf-8').strip(), 'HQ')
+        self.assertFalse((self.install / 'building').exists())
+        self.assertEqual(list(self.install.glob('.servers.json.*.tmp')), [])
 
     def test_wrong_code_fails_confirmation_and_rotates_on_fifth_failure(self):
         self._start_service()

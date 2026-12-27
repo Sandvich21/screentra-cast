@@ -7283,6 +7283,10 @@ pub(crate) async fn dismiss_discovered_client(
 #[derive(Debug, Deserialize)]
 pub(crate) struct DiscoveredAdoptRequest {
     pairing_code: String,
+    #[serde(default)]
+    site: Option<String>,
+    #[serde(default)]
+    building: Option<String>,
 }
 
 fn adopt_error_status(error: &crate::adoption::AdoptionError) -> StatusCode {
@@ -7304,6 +7308,21 @@ fn adopt_error_status(error: &crate::adoption::AdoptionError) -> StatusCode {
     }
 }
 
+fn adopt_audit_detail(
+    detail: &str,
+    site: Option<&str>,
+    building: Option<&str>,
+) -> String {
+    let mut parts = vec![detail.to_string()];
+    if let Some(site) = site.filter(|value| !value.is_empty()) {
+        parts.push(format!("site={site}"));
+    }
+    if let Some(building) = building.filter(|value| !value.is_empty()) {
+        parts.push(format!("building={building}"));
+    }
+    parts.join(" ")
+}
+
 async fn record_adopt_audit(
     repository: &ClientRepository,
     principal: &crate::middleware::AuthenticatedPrincipal,
@@ -7311,6 +7330,20 @@ async fn record_adopt_audit(
     outcome: &str,
     detail: &str,
 ) {
+    record_adopt_audit_with_tags(repository, principal, client_id, outcome, detail, None, None)
+        .await;
+}
+
+async fn record_adopt_audit_with_tags(
+    repository: &ClientRepository,
+    principal: &crate::middleware::AuthenticatedPrincipal,
+    client_id: &str,
+    outcome: &str,
+    detail: &str,
+    site: Option<&str>,
+    building: Option<&str>,
+) {
+    let detail = adopt_audit_detail(detail, site, building);
     let _ = repository
         .record_audit_event(
             Some(&principal.username),
@@ -7318,7 +7351,7 @@ async fn record_adopt_audit(
             "discovered_client_adopt",
             Some(client_id),
             outcome,
-            Some(detail),
+            Some(&detail),
             &Utc::now().to_rfc3339(),
         )
         .await;
@@ -7353,6 +7386,34 @@ pub(crate) async fn adopt_discovered_client(
             "pairing code must be 6 digits".to_string(),
         ));
     }
+    let site = match normalize_client_site_tag(payload.site.as_deref(), "site") {
+        Ok(value) => value,
+        Err(error) => {
+            record_adopt_audit(
+                &repository,
+                &principal,
+                &client_id,
+                "failure",
+                "invalid_site",
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    let building = match normalize_client_site_tag(payload.building.as_deref(), "building") {
+        Ok(value) => value,
+        Err(error) => {
+            record_adopt_audit(
+                &repository,
+                &principal,
+                &client_id,
+                "failure",
+                "invalid_building",
+            )
+            .await;
+            return Err(error);
+        }
+    };
     if let Err(retry_after) = state
         .adoption()
         .limiter
@@ -7409,7 +7470,7 @@ pub(crate) async fn adopt_discovered_client(
             "discovered client address is invalid".to_string(),
         )
     })?;
-    let adoption_payload = match crate::adoption::build_adoption_payload(
+    let mut adoption_payload = match crate::adoption::build_adoption_payload(
         &state.adoption().config(),
         player_ip,
     ) {
@@ -7426,6 +7487,19 @@ pub(crate) async fn adopt_discovered_client(
             return Err((adopt_error_status(&error), error.message()));
         }
     };
+    let hook_servers = state.cluster_hooks().adoption_servers(
+        &client_id,
+        site.as_deref(),
+        building.as_deref(),
+        &adoption_payload.servers,
+    );
+    adoption_payload.servers = crate::adoption::derive_adoption_servers(
+        &adoption_payload.server_url,
+        &[],
+        hook_servers,
+    );
+    adoption_payload.site = site.clone();
+    adoption_payload.building = building.clone();
     let target = crate::adoption::AdoptionTarget {
         client_id: discovered.client_id.clone(),
         ip: player_ip,
@@ -7434,14 +7508,22 @@ pub(crate) async fn adopt_discovered_client(
     };
     match crate::adoption::adopt_player(&target, &payload.pairing_code, &adoption_payload).await {
         Ok(success) => {
-            state.adoption().pending.record(&success.client_id);
+            state.adoption().pending.record_with_tags(
+                &success.client_id,
+                crate::adoption::PendingAdoption {
+                    site: site.clone(),
+                    building: building.clone(),
+                },
+            );
             let _ = state.discovered_clients().dismiss(&success.client_id);
-            record_adopt_audit(
+            record_adopt_audit_with_tags(
                 &repository,
                 &principal,
                 &success.client_id,
                 "success",
                 "adopted",
+                site.as_deref(),
+                building.as_deref(),
             )
             .await;
             Ok(AxumJson(serde_json::json!({
@@ -7449,6 +7531,9 @@ pub(crate) async fn adopt_discovered_client(
                 "client_id": success.client_id,
                 "status": "waiting_for_checkin",
                 "server_url": adoption_payload.server_url,
+                "servers": adoption_payload.servers,
+                "site": site,
+                "building": building,
             })))
         }
         Err(error) => {
@@ -10611,7 +10696,7 @@ pub(crate) async fn register_client(
     }
 
     let policy = refresh_checkin_policy(&repository).await;
-    if state.adoption().pending.consume(&id) {
+    if let Some(pending) = state.adoption().pending.consume(&id) {
         match repository.set_client_enrolled(&id).await {
             Ok(_) => {
                 crate::heartbeat_buffer::invalidate_client(&id);
@@ -10619,6 +10704,19 @@ pub(crate) async fn register_client(
             }
             Err(error) => {
                 log::error!("failed to auto-enroll adopted client {id}: {error}");
+            }
+        }
+        if pending.site.is_some() || pending.building.is_some() {
+            match repository
+                .set_client_site_tags(&id, pending.site.as_deref(), pending.building.as_deref())
+                .await
+            {
+                Ok(_) => {
+                    crate::pg_notify::invalidate_client(&id).await;
+                }
+                Err(error) => {
+                    log::error!("failed to persist adopted client site tags for {id}: {error}");
+                }
             }
         }
     }

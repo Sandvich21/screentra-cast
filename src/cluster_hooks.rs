@@ -70,6 +70,22 @@ pub trait ClusterHooks: Send + Sync {
         let _ = (client, response);
     }
 
+    /// Ordered player HTTPS origins for a PAKE adoption payload.
+    ///
+    /// `None` keeps the standalone list (`[primary]` plus any extra URLs the
+    /// adopter already collected). A cluster add-on may return a site-aware
+    /// ordered list for `(client_id, site, building)`.
+    fn adoption_servers(
+        &self,
+        client_id: &str,
+        site: Option<&str>,
+        building: Option<&str>,
+        servers: &[String],
+    ) -> Option<Vec<String>> {
+        let _ = (client_id, site, building, servers);
+        None
+    }
+
     /// Observe an accepted client check-in and its health/metrics report.
     fn on_heartbeat(&self, client_id: &str, received_at: DateTime<Utc>, report: &HeartbeatReport) {
         let _ = (client_id, received_at, report);
