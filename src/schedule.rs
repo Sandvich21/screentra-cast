@@ -552,7 +552,7 @@ async fn resolve_repository_layout(
         .unwrap_or_default())
 }
 
-fn schedule_targets_client_display(schedule: &ScheduleEntry, client_id: &str, display_index: i64) -> bool {
+pub(crate) fn schedule_targets_client_display(schedule: &ScheduleEntry, client_id: &str, display_index: i64) -> bool {
     let action = if schedule.action.is_empty() {
         "switch_layout"
     } else {

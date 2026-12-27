@@ -44,6 +44,7 @@ mod storage;
 mod state_store;
 mod maintenance;
 mod content_expiry;
+mod prefetch;
 mod display_watchdog;
 mod client_diagnostics;
 mod client_updates;

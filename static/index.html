@@ -3,7 +3,7 @@
 <head><meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Digital Signage — Layout Editor</title>
-    <link rel="stylesheet" href="/css/main.css?v=20261227-update-rollback">
+    <link rel="stylesheet" href="/css/main.css?v=20261227-prefetch-manifest">
     <link rel="stylesheet" href="/css/editor.css?v=20261222-widget-data-scope">
     <link rel="stylesheet" href="/css/interactive-widgets.css?v=20261223-required-fields">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261222-data-pill-all">
@@ -682,6 +682,34 @@
                     <div id="maintenance-read-only-status" style="margin-top:0.6rem; font-size:0.8rem; color:var(--text-dim,#888);">Loading…</div>
                 </div>
 
+                <div class="sys-card" id="prefetch-settings-card" style="padding:1rem 1.25rem; margin-top:1rem;">
+                    <h3 style="margin:0 0 0.5rem 0; font-size:1rem;">Media prefetch</h3>
+                    <p style="margin:0 0 0.75rem 0; font-size:0.85rem; color:var(--text-dim,#888);">
+                        Players receive a lookahead manifest of upcoming images and videos. Quiet-window times are local to the server. Bandwidth caps are advertised for the player cache; per-site windows come later.
+                    </p>
+                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:0.75rem;">
+                        <label>Lookahead (hours)
+                            <input id="prefetch-lookahead-hours" class="select" type="number" min="1" max="72" value="24" style="width:100%; margin-top:0.25rem;">
+                        </label>
+                        <label>Quiet start
+                            <input id="prefetch-quiet-start" class="select" type="time" style="width:100%; margin-top:0.25rem;">
+                        </label>
+                        <label>Quiet end
+                            <input id="prefetch-quiet-end" class="select" type="time" style="width:100%; margin-top:0.25rem;">
+                        </label>
+                        <label>Quiet cap (Mbps)
+                            <input id="prefetch-quiet-mbps" class="select" type="number" min="0.1" max="1000" step="0.1" value="8" style="width:100%; margin-top:0.25rem;">
+                        </label>
+                        <label>Normal cap (Mbps)
+                            <input id="prefetch-normal-mbps" class="select" type="number" min="0.1" max="1000" step="0.1" value="2" style="width:100%; margin-top:0.25rem;">
+                        </label>
+                    </div>
+                    <div style="margin-top:0.75rem; display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap;">
+                        <button type="button" id="btn-prefetch-settings-save" class="btn btn-secondary">Save prefetch settings</button>
+                        <span id="prefetch-settings-status" style="font-size:0.8rem; color:var(--text-dim,#888);">Loading…</span>
+                    </div>
+                </div>
+
                 <!-- ── Collapsible: System Variables ── -->
                 <details class="sys-collapsible" id="vars-system" style="margin-top:1rem;">
                     <summary>
@@ -1283,7 +1311,7 @@
 
     <script defer src="/js/auth.js?v=20261105130000-stepup-http-fix"></script>
     <script defer src="/js/traffic-runtime.js?v=20261011140500-manual-traffic-closure-classification"></script>
-    <script defer src="/js/api.js?v=20261227-update-rollback"></script>
+    <script defer src="/js/api.js?v=20261227-prefetch-manifest"></script>
     <script src="/js/filebrowser.js?v=1789404930"></script>
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
@@ -1318,7 +1346,7 @@
 <script defer src="/js/printers-admin.js?v=20261226-label-sizes"></script>
 <script defer src="/js/label-editor.js?v=20261223-templates"></script>
 <script defer src="/js/templates-page.js?v=20261223-templates3"></script>
-<script defer src="/js/app.js?v=20261227-update-rollback"></script>
+<script defer src="/js/app.js?v=20261227-prefetch-manifest"></script>
 <script defer src="/js/data-tables.js?v=20261226-gdir-system"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>

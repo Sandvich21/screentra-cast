@@ -404,7 +404,7 @@ impl ClientRepository {
         }
     }
 
-    async fn get_client_assignment(&self, client_id: &str) -> Result<Option<String>, String> {
+    pub(crate) async fn get_client_assignment(&self, client_id: &str) -> Result<Option<String>, String> {
         match self {
             Self::Postgres(db) => db.get_client_assignment(client_id).await,
         }
@@ -1888,6 +1888,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
                 .layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/clients/{id}/config", get(get_client_config))
+        .route("/api/clients/{id}/prefetch", get(get_client_prefetch_summary))
         .route("/api/clients/{id}/addons", get(get_client_addons))
         .route(
             "/api/clients/{id}/addons/status",
@@ -2264,6 +2265,12 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/system/maintenance/read-only",
             post(set_maintenance_read_only).layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/api/system/prefetch-settings",
+            get(get_prefetch_settings)
+                .put(put_prefetch_settings)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/metrics", get(get_metrics))
         .route("/api/schedule-runs", get(list_schedule_runs))
         // User manager (admin-only handlers; still covered by global auth middleware)
@@ -2387,6 +2394,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/install/releases/{id}/player-client.sh.sig", get(crate::client_updates::serve_release_signature))
         .route("/uploads", get(serve_upload))
         .route("/uploads/{*path}", get(serve_upload))
+        .route("/media/by-hash/{sha256}", get(serve_media_by_hash))
         // Content-addressed, verified widget files (Phase 2a).  Open like static assets
         // (a null-origin iframe carries no credentials); 404 unless the runtime is enabled.
         .route(
@@ -4716,6 +4724,163 @@ fn parse_upload_category_and_name(path: &str) -> Option<(String, String)> {
     Some((category.to_string(), name.to_string()))
 }
 
+async fn serve_media_by_hash(
+    State(state): State<RuntimeState>,
+    headers: HeaderMap,
+    Path(sha256): Path<String>,
+) -> Response {
+    let Some(digest) = crate::prefetch::parse_sha256(&sha256) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let object =
+        match crate::prefetch::lookup_media_by_hash(&state.client_repository(), &digest).await {
+            Ok(Some(object)) => object,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    let size = object.size_bytes.max(0) as u64;
+    let range_header = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    let range = match crate::prefetch::parse_byte_range(range_header, size) {
+        Ok(range) => range,
+        Err(crate::prefetch::RangeError::Unsatisfiable) => {
+            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(value) = axum::http::HeaderValue::from_str(&format!("bytes */{size}")) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::CONTENT_RANGE, value);
+            }
+            return response;
+        }
+    };
+    let opened = match crate::prefetch::open_hashed_media(&object, range) {
+        Ok(opened) => opened,
+        Err(crate::storage::StorageError::NotFound)
+        | Err(crate::storage::StorageError::NotAFile)
+        | Err(crate::storage::StorageError::SymlinkRejected)
+        | Err(crate::storage::StorageError::InvalidPath(_)) => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let mime = object
+        .content_type
+        .clone()
+        .or_else(|| {
+            crate::media_catalog::content_type_for_ext(crate::media_catalog::extension_of(
+                &object.stored_name,
+            ))
+            .map(str::to_string)
+        })
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let partial = range.is_some();
+    let body_len = opened.bytes.len();
+    let mut response = if partial {
+        (StatusCode::PARTIAL_CONTENT, opened.bytes).into_response()
+    } else {
+        (StatusCode::OK, opened.bytes).into_response()
+    };
+    let headers_mut = response.headers_mut();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&mime) {
+        headers_mut.insert(axum::http::header::CONTENT_TYPE, value);
+    }
+    headers_mut.insert(
+        axum::http::header::ACCEPT_RANGES,
+        axum::http::HeaderValue::from_static("bytes"),
+    );
+    headers_mut.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&format!("\"{}\"", object.sha256)) {
+        headers_mut.insert(axum::http::header::ETAG, value);
+    }
+    headers_mut.insert(
+        "x-content-type-options",
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&body_len.to_string()) {
+        headers_mut.insert(axum::http::header::CONTENT_LENGTH, value);
+    }
+    if let Some(range) = range {
+        let end = range.end_inclusive.unwrap_or(size.saturating_sub(1));
+        if let Ok(value) =
+            axum::http::HeaderValue::from_str(&format!("bytes {}-{}/{}", range.start, end, size))
+        {
+            headers_mut.insert(axum::http::header::CONTENT_RANGE, value);
+        }
+    }
+    response
+}
+
+async fn get_prefetch_settings(
+    State(repository): State<ClientRepository>,
+) -> AxumJson<crate::prefetch::PrefetchSettings> {
+    AxumJson(crate::prefetch::load_settings(&repository).await)
+}
+
+async fn put_prefetch_settings(
+    State(repository): State<ClientRepository>,
+    Json(payload): Json<crate::prefetch::PrefetchSettings>,
+) -> Result<AxumJson<crate::prefetch::PrefetchSettings>, (StatusCode, String)> {
+    let saved = crate::prefetch::save_settings(&repository, payload)
+        .await
+        .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_all().await;
+    Ok(AxumJson(saved))
+}
+
+async fn get_client_prefetch_summary(
+    State(repository): State<ClientRepository>,
+    Path(id): Path<String>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_client_identifier(&id)?;
+    let (_virtual, _layout, displays) = repository
+        .list_client_displays(&id)
+        .await
+        .map_err(|_| internal_server_error())?;
+    let mut summaries = Vec::new();
+    let mut total_assets = 0usize;
+    let mut total_bytes = 0u64;
+    let mut next_needed: Option<String> = None;
+    if displays.is_empty() {
+        let manifest = crate::prefetch::build_display_manifest(&repository, &id, 0)
+            .await
+            .map_err(|_| internal_server_error())?;
+        let summary = crate::prefetch::summarize_manifest(0, &manifest);
+        total_assets += summary.asset_count;
+        total_bytes += summary.total_bytes;
+        next_needed = summary.next_needed_at.clone();
+        summaries.push(summary);
+    } else {
+        for display in displays {
+            let manifest =
+                crate::prefetch::build_display_manifest(&repository, &id, display.display_index)
+                    .await
+                    .map_err(|_| internal_server_error())?;
+            let summary = crate::prefetch::summarize_manifest(display.display_index, &manifest);
+            total_assets += summary.asset_count;
+            total_bytes += summary.total_bytes;
+            if let Some(needed) = summary.next_needed_at.clone() {
+                next_needed = Some(match next_needed {
+                    Some(current) if current <= needed => current,
+                    _ => needed,
+                });
+            }
+            summaries.push(summary);
+        }
+    }
+    Ok(AxumJson(serde_json::json!({
+        "client_id": id,
+        "asset_count": total_assets,
+        "total_bytes": total_bytes,
+        "next_needed_at": next_needed,
+        "staged_status": "not reported yet",
+        "displays": summaries,
+    })))
+}
+
 fn uploads_dir(category: &str) -> Result<PathBuf, (StatusCode, String)> {
     // Allowlist categories and reject anything that could escape the uploads root.
     // Categories are part of the URL path and attacker-controlled without auth.
@@ -5117,6 +5282,7 @@ async fn upload_file(
         };
 
         let url = format!("/uploads/{}/{}", category, alias_name);
+        crate::pg_notify::invalidate_all().await;
         return Ok(AxumJson(FileEntry {
             name: alias_name,
             url,
@@ -5163,6 +5329,7 @@ async fn delete_file(
                 internal_server_error()
             }
         })?;
+    crate::pg_notify::invalidate_all().await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -5304,6 +5471,7 @@ async fn restore_trash(
     storage
         .restore_from_trash(&id, category, &original_name)
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_all().await;
     let restored_json = serde_json::json!({"restored": true, "name": original_name.clone(), "category": category});
     Ok(Json(restored_json))
 }
@@ -8772,6 +8940,10 @@ async fn get_client_config(
     insert_watchdog_config_hints(&repository, &id, 0, &resolved, false, &mut payload)
         .await
         .map_err(|_| internal_server_error())?;
+    if let Err(error) = crate::prefetch::insert_prefetch_fields(&repository, &id, 0, &mut payload).await
+    {
+        log::warn!("prefetch manifest for client {id} display 0 failed: {error}");
+    }
     let layout = resolved
         .layout
         .map(serde_json::to_value)
@@ -10548,6 +10720,11 @@ async fn get_client_display_config(
     insert_watchdog_config_hints(&repository, &id, index, &resolved, true, &mut payload)
         .await
         .map_err(|_| internal_server_error())?;
+    if let Err(error) =
+        crate::prefetch::insert_prefetch_fields(&repository, &id, index, &mut payload).await
+    {
+        log::warn!("prefetch manifest for client {id} display {index} failed: {error}");
+    }
     let layout = resolved
         .layout
         .map(serde_json::to_value)
@@ -15506,6 +15683,209 @@ mod tests {
             unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
         } else {
             unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+        }
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
+
+    #[tokio::test]
+    async fn prefetch_manifest_is_optional_on_config_and_by_hash_supports_range() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let data_root = std::env::temp_dir().join(format!("screentra-prefetch-{}", Uuid::new_v4()));
+        let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_root);
+        }
+        std::fs::create_dir_all(data_root.join("uploads/images")).unwrap();
+        std::fs::create_dir_all(data_root.join("trash")).unwrap();
+
+        let state = crate::test_db::runtime_state().await;
+        let repository = state.client_repository();
+        let token = "p".repeat(32);
+        let client_id = "prefetch-client";
+        register_checkin_client(&repository, client_id, &token).await;
+        let payload: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+            "displays": [{
+                "display_index": 0,
+                "connector": "HDMI-A-1",
+                "label": "Main",
+                "width": 1920,
+                "height": 1080,
+                "enabled": true
+            }]
+        }))
+        .unwrap();
+        let _ = register_client(
+            State(state.clone()),
+            HeaderMap::new(),
+            Uri::from_static("/api/clients/register"),
+            Json(payload),
+        )
+        .await;
+
+        crate::media_catalog::store_hashed_bytes(
+            &state.postgres_store(),
+            "images",
+            "prefetch.png",
+            Some("prefetch.png"),
+            "png",
+            b"prefetch-bytes",
+        )
+        .await
+        .unwrap();
+        let digest = crate::media_catalog::sha256_bytes(b"prefetch-bytes");
+        let mut layout = sample_layout("prefetch-layout", "Prefetch Layout");
+        layout.widgets = vec![Widget {
+            id: "img-1".to_string(),
+            widget_type: WidgetType::Image,
+            x: 0.0,
+            y: 0.0,
+            w: 50.0,
+            h: 50.0,
+            z: 1,
+            props: serde_json::json!({"url": "/uploads/images/prefetch.png"}),
+        }];
+        repository.save_layout(&layout).await.unwrap();
+        repository
+            .set_display_layout(client_id, 0, Some(&layout.id))
+            .await
+            .unwrap();
+        repository
+            .set_client_assignment(client_id, Some(&layout.id))
+            .await
+            .unwrap();
+
+        crate::response_cache::reset_for_test();
+        let auth = crate::auth::AuthState::from_env();
+        let headers = client_headers(&token);
+        let config = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("display config");
+        let (status, _, body) = handler_json_and_etag(config).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["client_id"], client_id);
+        assert!(body.get("layout").is_some());
+        assert!(body.get("next_checkin_seconds").is_some());
+        let assets = body["prefetch_assets"].as_array().expect("prefetch_assets");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0]["sha256"], digest);
+        assert_eq!(assets[0]["url"], format!("/media/by-hash/{digest}"));
+        assert!(body["prefetch_manifest_version"].as_str().unwrap().len() == 64);
+        assert_eq!(body["prefetch_lookahead_hours"], 24);
+        assert_eq!(body["prefetch_quiet_window"]["quiet_mbps"], 8.0);
+        assert_eq!(body["prefetch_quiet_window"]["normal_mbps"], 2.0);
+
+        let client_config = get_client_config(
+            State(repository.clone()),
+            Extension(auth),
+            headers,
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("client config");
+        let (_, _, client_body) = handler_json_and_etag(client_config).await;
+        assert!(client_body.get("prefetch_assets").is_some());
+        assert!(client_body.get("assigned_layout_id").is_some());
+
+        let full =
+            serve_media_by_hash(State(state.clone()), HeaderMap::new(), Path(digest.clone())).await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(
+            full.headers()
+                .get(axum::http::header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("\"{digest}\"").as_str())
+        );
+        assert_eq!(
+            full.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        let full_len = full
+            .headers()
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let full_bytes = axum::body::to_bytes(full.into_body(), 1024).await.unwrap();
+        assert_eq!(&full_bytes[..], b"prefetch-bytes");
+        assert_eq!(full_len.as_deref(), Some("14"));
+
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert(axum::http::header::RANGE, "bytes=0-3".parse().unwrap());
+        let partial =
+            serve_media_by_hash(State(state.clone()), range_headers, Path(digest.clone())).await;
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial
+                .headers()
+                .get(axum::http::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 0-3/14")
+        );
+        let partial_bytes = axum::body::to_bytes(partial.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&partial_bytes[..], b"pref");
+
+        let missing = serve_media_by_hash(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("ab".repeat(32)),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let traversal = serve_media_by_hash(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("../etc/passwd".to_string()),
+        )
+        .await;
+        assert_eq!(traversal.status(), StatusCode::NOT_FOUND);
+
+        let settings = get_prefetch_settings(State(repository.clone())).await;
+        assert_eq!(settings.0.lookahead_hours, 24);
+        let saved = put_prefetch_settings(
+            State(repository.clone()),
+            Json(crate::prefetch::PrefetchSettings {
+                lookahead_hours: 12,
+                quiet_start: Some("22:00".into()),
+                quiet_end: Some("06:00".into()),
+                quiet_mbps: 8.0,
+                normal_mbps: 2.0,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.0.lookahead_hours, 12);
+
+        let summary = get_client_prefetch_summary(State(repository), Path(client_id.to_string()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(summary["asset_count"], 1);
+        assert_eq!(summary["staged_status"], "not reported yet");
+
+        if let Some(value) = old_data_dir {
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
+        } else {
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
         }
         let _ = std::fs::remove_dir_all(&data_root);
     }
