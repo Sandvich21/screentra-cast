@@ -6291,6 +6291,19 @@ document.addEventListener('DOMContentLoaded', () => App.init());
     status.style.color = isError ? 'var(--danger,#f85149)' : 'var(--text-muted,#9ca3af)';
   };
 
+  App.clientUpdateResultSummary = function(client){
+    const result = client && client.last_update_result;
+    if (!result || typeof result !== 'object') return '';
+    const when = result.finished_at || result.verified_at || result.rolled_back_at || result.started_at || '';
+    const versions = [result.from_version, result.attempted_version].filter(Boolean).join(' → ');
+    let status = 'failed';
+    if (result.rolled_back) status = 'rolled back';
+    else if (result.verified) status = 'verified';
+    else if (result.pending) status = 'pending';
+    else if (result.ok && result.updated === false) status = 'checked';
+    return [status, versions, when].filter(Boolean).join(' · ');
+  };
+
   App.renderClientReleasesPanel = function(releasesPayload, rolloutsPayload){
     const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
     const releases = (releasesPayload && releasesPayload.releases) || [];
@@ -6316,11 +6329,12 @@ document.addEventListener('DOMContentLoaded', () => App.init());
         const progress = rollout.progress || {};
         const ringLine = ['canary','stable','pinned'].map(ring => {
           const row = progress[ring] || {};
-          return `${ring}: ${row.updated||0} updated / ${row.pending||0} pending / ${row.unhealthy||0} unhealthy`;
+          return `${ring}: ${row.updated||0} updated / ${row.pending||0} pending / ${row.unhealthy||0} unhealthy / ${row.rolled_back||0} rolled back`;
         }).join(' · ');
         return `<div class="client-rollout-row" data-rollout-id="${esc(rollout.id)}">
           <div class="client-rollout-row-title">${esc(rollout.state)} · batch ${esc(rollout.batch_percent)}%</div>
           <div class="client-rollout-row-meta">Bake remaining: ${esc(remaining)}${rollout.paused_reason ? ' · ' + esc(rollout.paused_reason) : ''}</div>
+          ${rollout.state === 'paused' && rollout.paused_reason ? `<div class="client-rollout-pause-reason">Paused: ${esc(rollout.paused_reason)}</div>` : ''}
           <div class="client-rollout-row-meta">${esc(ringLine)}</div>
           <div class="client-rollout-actions">
             <button type="button" class="btn btn-secondary btn-sm client-rollout-pause">Pause</button>
@@ -6630,7 +6644,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
         <div class="client-main">
           <div class="client-identity"><div>
             <div class="client-name">${esc(c.name)}</div>
-            <div class="client-sub">${esc(c.address)} ${c.version ? '· v'+esc(c.version) : ''}${c.update_ring ? ' · '+esc(c.update_ring) : ''}</div>
+            <div class="client-sub">${esc(c.address)} ${c.version ? '· v'+esc(c.version) : ''}${c.update_ring ? ' · '+esc(c.update_ring) : ''}${typeof App.clientUpdateResultSummary === 'function' && App.clientUpdateResultSummary(c) ? ' · '+esc(App.clientUpdateResultSummary(c)) : ''}</div>
           </div></div>
         </div>
         ${typeof App.clientSiteTagsHtml === 'function' ? App.clientSiteTagsHtml(c) : ''}
@@ -7154,6 +7168,7 @@ ${_cmds.oneLiner}`;
         <section class="client-detail-grid">
           <div><span>Version</span><b>${esc(c.version||'-')}</b></div>
           <div><span>Update ring</span><b>${esc(c.update_ring||'stable')}</b></div>
+          <div><span>Last update</span><b>${esc((typeof App.clientUpdateResultSummary === 'function' && App.clientUpdateResultSummary(c)) || '—')}</b></div>
           <div class="client-detail-activity-card"><span>Activity</span><b>Uptime: ${esc(fmtUptime(c.uptime_seconds))}</b><b>Last seen: ${esc(c.last_seen||'-')}</b></div>
         </section>
         <section class="client-detail-section">

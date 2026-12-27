@@ -553,6 +553,8 @@ html[data-theme="classic"] {
 .client-release-row-title, .client-rollout-row-title { font-weight:700; }
 .client-release-row-meta, .client-rollout-row-meta, .client-releases-status { color:var(--text-dim,#94a3b8); font-size:.78rem; }
 .client-rollout-actions { display:flex; flex-wrap:wrap; gap:.4rem; }
+.client-rollout-pause-reason { color:var(--danger,#f85149); font-size:.78rem; font-weight:700; }
+.client-update-result { color:var(--text-dim,#94a3b8); font-size:.78rem; }
 .client-update-ring-pill { display:inline-flex; align-items:center; padding:.12rem .45rem; border-radius:999px; border:1px solid rgba(148,163,184,.28); font-size:.7rem; font-weight:800; letter-spacing:.04em; text-transform:uppercase; }
 .client-detail-site-tags label { display:flex; flex-direction:column; gap:.25rem; color:var(--text,#e6edf3); font-size:.8rem; font-weight:500; }
 .client-detail-site-tags input { width:100%; padding:.42rem .6rem; border-radius:6px; background:rgba(2,6,23,.6); border:1px solid var(--status-seen-border,#30363d); color:var(--btn-ghost-text,#e6edf3); font-size:.82rem; }

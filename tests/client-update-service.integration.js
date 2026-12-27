@@ -49,14 +49,14 @@ try {
   assert.match(installer, /PathExists=\$UPDATE_REQUEST_FILE/);
   const updater = extract("run_privileged tee \"$UPDATER_SCRIPT\" >/dev/null <<'PY_UPDATER'", 'PY_UPDATER');
   assert.match(updater, /X-SCREENTRA-CLIENT-TOKEN/);
-  assert.match(updater, /ssl\.create_default_context\(cafile=str\(ca_file\)\)/);
-  assert.match(updater, /openssl\", \"pkeyutl\", \"-verify/);
-  assert.match(updater, /expected_path: str/);
+  assert.match(updater, /ssl\.create_default_context\(cafile=str\(layout\.ca_file\)\)/);
+  assert.match(updater, /'openssl', 'pkeyutl', '-verify'/);
+  assert.match(updater, /EXPECTED_ARTIFACT_PATH/);
   // 0.1.13: the artifact URL is joined onto the server first (the server answers with root-relative
   // paths) and the joined URL must stay on the server's origin and on the expected path.
-  assert.match(updater, /artifact_url = urllib\.parse\.urljoin\(server \+ '\/', str\(manifest\.get\('artifact_url'/);
-  assert.match(updater, /if not same_origin\(server, artifact_url\) or urllib\.parse\.urlparse\(artifact_url\)\.path != expected_path:/);
-  assert.match(updater, /if not same_origin\(server, signature_url\)/);
+  assert.match(updater, /artifact_url = urllib\.parse\.urljoin\(layout\.server \+ '\/', str\(manifest\.get\('artifact_url'/);
+  assert.match(updater, /if not same_origin\(layout\.server, artifact_url\) or not allowed_artifact_path\(artifact_path\):/);
+  assert.match(updater, /if not same_origin\(layout\.server, signature_url\)/);
   assert.match(updater, /DIGEST_FILE/);
 
   const api = fs.readFileSync(path.join(root, 'src/api.rs'), 'utf8');

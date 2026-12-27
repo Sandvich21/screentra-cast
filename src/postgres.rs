@@ -125,6 +125,7 @@ pub struct ClientUpdateTargetRow {
     pub is_virtual: bool,
     pub site: Option<String>,
     pub building: Option<String>,
+    pub last_update_result: Option<String>,
 }
 
 fn client_release_from_row(row: &tokio_postgres::Row) -> Result<ClientReleaseRow, String> {
@@ -248,6 +249,8 @@ const CLIENT_DIAGNOSTICS_BUNDLES_MIGRATION: &str =
     include_str!("../migrations/postgres/0036_client_diagnostics_bundles.sql");
 const CLIENT_UPDATE_RINGS_MIGRATION: &str =
     include_str!("../migrations/postgres/0037_client_update_rings.sql");
+const CLIENT_UPDATE_RESULTS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0038_client_update_results.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -1199,7 +1202,7 @@ impl PostgresStore {
         self.db()
             .await?
             .query(
-                "SELECT id, update_ring, version, last_seen, enrolled, is_virtual, site, building
+                "SELECT id, update_ring, version, last_seen, enrolled, is_virtual, site, building, last_update_result
                  FROM clients
                  ORDER BY id
                  LIMIT 10000",
@@ -1218,9 +1221,88 @@ impl PostgresStore {
                     is_virtual: row.col(5)?,
                     site: row.col(6)?,
                     building: row.col(7)?,
+                    last_update_result: row.col(8)?,
                 })
             })
             .collect()
+    }
+
+    pub async fn list_client_last_update_results(
+        &self,
+    ) -> Result<Vec<(String, Option<String>)>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT id, last_update_result FROM clients LIMIT 10000",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list client update results: {error}"))?
+            .into_iter()
+            .map(|row| Ok((row.col(0)?, row.col(1)?)))
+            .collect()
+    }
+
+    pub async fn persist_client_update_result(
+        &self,
+        client_id: &str,
+        result_json: &str,
+        reported_at: &str,
+        attempt_id: &str,
+        rollout_id: Option<&str>,
+        release_id: Option<&str>,
+        command_id: Option<&str>,
+        ok: Option<bool>,
+        verified: Option<bool>,
+        rolled_back: bool,
+        from_version: Option<&str>,
+        attempted_version: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<bool, String> {
+        let db = self.db().await?;
+        let previous: Option<String> = db
+            .query_opt(
+                "SELECT last_update_result FROM clients WHERE id=$1",
+                &[&client_id],
+            )
+            .await
+            .map_err(|error| format!("read client update result: {error}"))?
+            .and_then(|row| row.try_get(0).ok())
+            .flatten();
+        if previous.as_deref() == Some(result_json) {
+            return Ok(false);
+        }
+        db.execute(
+            "UPDATE clients SET last_update_result=$1, last_update_result_at=$2 WHERE id=$3",
+            &[&result_json, &reported_at, &client_id],
+        )
+        .await
+        .map_err(|error| format!("persist client update result: {error}"))?;
+        db.execute(
+            "INSERT INTO client_update_attempts
+                (id, client_id, rollout_id, release_id, command_id, ok, verified, rolled_back,
+                 from_version, attempted_version, reason, reported_at, result_json)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+             ON CONFLICT (id) DO NOTHING",
+            &[
+                &attempt_id,
+                &client_id,
+                &rollout_id,
+                &release_id,
+                &command_id,
+                &ok,
+                &verified,
+                &rolled_back,
+                &from_version,
+                &attempted_version,
+                &reason,
+                &reported_at,
+                &result_json,
+            ],
+        )
+        .await
+        .map_err(|error| format!("insert client update attempt: {error}"))?;
+        Ok(true)
     }
 
     pub async fn find_client_id_by_auth_token_hash(
@@ -4852,6 +4934,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0035_client_display_health", CLIENT_DISPLAY_HEALTH_MIGRATION),
         ("0036_client_diagnostics_bundles", CLIENT_DIAGNOSTICS_BUNDLES_MIGRATION),
         ("0037_client_update_rings", CLIENT_UPDATE_RINGS_MIGRATION),
+        ("0038_client_update_results", CLIENT_UPDATE_RESULTS_MIGRATION),
     ]
 }
 

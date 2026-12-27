@@ -350,11 +350,12 @@ async fn client_should_receive_rollout(
     ring: &str,
     rollout: &ClientRolloutRow,
 ) -> Result<bool, (StatusCode, String)> {
-    if !rollout_is_active(&rollout.state) || rollout.state == "paused" && rollout.ring == "canary" {
-        // Paused rollouts keep already-targeted rings on the release so in-flight
-        // updates can finish, but they do not expand to new batches.
-    }
     if ring == "pinned" {
+        return Ok(false);
+    }
+    if rollout.state == "paused" {
+        // Paused rollouts stop offering the release to clients that have not
+        // updated yet. Resume restores the previous targeting rules.
         return Ok(false);
     }
     let tags = repository
@@ -383,15 +384,7 @@ async fn client_should_receive_rollout(
                 Ok(false)
             }
         }
-        "paused" => {
-            if ring == "canary" {
-                Ok(true)
-            } else if ring == "stable" && rollout.batch_percent > 0 {
-                Ok(client_in_batch(client_id, rollout.batch_percent))
-            } else {
-                Ok(false)
-            }
-        }
+        "paused" => Ok(false),
         _ => Ok(false),
     }
 }
@@ -686,7 +679,7 @@ async fn rollout_progress(
     for ring_name in ["canary", "stable", "pinned"] {
         rings.insert(
             ring_name.to_string(),
-            serde_json::json!({"updated": 0, "pending": 0, "unhealthy": 0, "total": 0}),
+            serde_json::json!({"updated": 0, "pending": 0, "unhealthy": 0, "rolled_back": 0, "total": 0}),
         );
     }
     for client in clients {
@@ -721,15 +714,18 @@ async fn rollout_progress(
         let updated = release
             .map(|release| versions_match(client.version.as_deref(), release))
             .unwrap_or(false);
+        let rolled_back = client_rolled_back(client.last_update_result.as_deref());
         if let Some(entry) = rings.get_mut(&client.update_ring) {
             let updated_count = entry["updated"].as_i64().unwrap_or(0) + i64::from(updated);
             let pending_count = entry["pending"].as_i64().unwrap_or(0) + i64::from(!updated);
             let unhealthy_count = entry["unhealthy"].as_i64().unwrap_or(0) + i64::from(unhealthy);
+            let rolled_back_count = entry["rolled_back"].as_i64().unwrap_or(0) + i64::from(rolled_back);
             let total = entry["total"].as_i64().unwrap_or(0) + 1;
             *entry = serde_json::json!({
                 "updated": updated_count,
                 "pending": pending_count,
                 "unhealthy": unhealthy_count,
+                "rolled_back": rolled_back_count,
                 "total": total,
             });
         }
@@ -1286,7 +1282,7 @@ async fn load_rollout(
         .ok_or((StatusCode::NOT_FOUND, "client rollout not found".to_string()))
 }
 
-/// Pause an active rollout. PR F7 can call this when update health fails.
+/// Pause an active rollout. PR F7 calls this when update health fails.
 pub async fn pause_rollout(
     repository: &ClientRepository,
     rollout_id: &str,
@@ -1298,7 +1294,10 @@ pub async fn pause_rollout(
         .get_client_rollout(rollout_id)
         .await?
         .ok_or_else(|| "client rollout not found".to_string())?;
-    if !rollout_is_active(&row.state) || row.state == "paused" {
+    if row.state == "paused" {
+        return Ok(row);
+    }
+    if !rollout_is_active(&row.state) {
         return Err("client rollout cannot be paused from its current state".to_string());
     }
     row.state = "paused".to_string();
@@ -1489,6 +1488,10 @@ pub async fn canary_health_gate(
             });
         if !healthy {
             failures.push(format!("{} health", client.id));
+            continue;
+        }
+        if client_update_failed(client.last_update_result.as_deref(), Some(&release.version)) {
+            failures.push(format!("{} rolled back", client.id));
         }
     }
     Ok((
@@ -1681,6 +1684,192 @@ pub async fn run_rollout_loop(repository: ClientRepository) {
 
 pub fn upload_body_limit() -> DefaultBodyLimit {
     DefaultBodyLimit::max(MAX_INSTALLER_BYTES + MAX_SIGNATURE_BYTES + 64 * 1024)
+}
+
+fn parse_update_result(raw: Option<&str>) -> Option<serde_json::Value> {
+    raw.and_then(|text| serde_json::from_str(text).ok())
+}
+
+fn client_rolled_back(raw: Option<&str>) -> bool {
+    parse_update_result(raw)
+        .and_then(|value| value.get("rolled_back").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
+fn client_update_failed(raw: Option<&str>, attempted_version: Option<&str>) -> bool {
+    let Some(value) = parse_update_result(raw) else {
+        return false;
+    };
+    if value.get("pending").and_then(serde_json::Value::as_bool) == Some(true) {
+        return false;
+    }
+    let rolled_back = value
+        .get("rolled_back")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let ok = value.get("ok").and_then(serde_json::Value::as_bool);
+    let verified = value.get("verified").and_then(serde_json::Value::as_bool);
+    let failed = rolled_back || ok == Some(false) || verified == Some(false) && ok != Some(true);
+    if !failed {
+        return false;
+    }
+    if let (Some(expected), Some(attempted)) = (
+        attempted_version,
+        value.get("attempted_version").and_then(serde_json::Value::as_str),
+    ) {
+        return attempted == expected || attempted.trim_start_matches('v') == expected.trim_start_matches('v');
+    }
+    true
+}
+
+pub fn sanitize_update_result(value: &serde_json::Value) -> Option<serde_json::Value> {
+    let object = value.as_object()?;
+    let mut result = serde_json::Map::new();
+    for key in [
+        "ok",
+        "updated",
+        "verified",
+        "rolled_back",
+        "pending",
+        "loop_guard",
+        "restored_healthy",
+    ] {
+        if let Some(flag) = object.get(key).and_then(serde_json::Value::as_bool) {
+            result.insert(key.to_string(), serde_json::Value::Bool(flag));
+        }
+    }
+    for key in [
+        "from_version",
+        "attempted_version",
+        "reason",
+        "error",
+        "sha256",
+        "command_id",
+        "started_at",
+        "finished_at",
+        "verified_at",
+        "rolled_back_at",
+    ] {
+        if let Some(text) = object.get(key).and_then(serde_json::Value::as_str) {
+            result.insert(
+                key.to_string(),
+                serde_json::Value::String(text.chars().take(400).collect()),
+            );
+        }
+    }
+    if result.is_empty() {
+        None
+    } else {
+        Some(serde_json::Value::Object(result))
+    }
+}
+
+pub async fn ingest_client_update_result(
+    repository: &ClientRepository,
+    client_id: &str,
+    result: &serde_json::Value,
+    now: &str,
+) -> Result<(), String> {
+    let Some(sanitized) = sanitize_update_result(result) else {
+        return Ok(());
+    };
+    let result_json = serde_json::to_string(&sanitized).map_err(|error| error.to_string())?;
+    let active = repository.get_active_client_rollout().await?;
+    let rollout_id = active.as_ref().map(|row| row.id.as_str());
+    let release_id = active.as_ref().map(|row| row.release_id.as_str());
+    let command_id = sanitized
+        .get("command_id")
+        .and_then(serde_json::Value::as_str);
+    let attempt_id = format!(
+        "{}:{}",
+        client_id,
+        sanitized
+            .get("finished_at")
+            .or_else(|| sanitized.get("started_at"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or(now)
+    );
+    let changed = repository
+        .persist_client_update_result(
+            client_id,
+            &result_json,
+            now,
+            &attempt_id,
+            rollout_id,
+            release_id,
+            command_id,
+            sanitized.get("ok").and_then(serde_json::Value::as_bool),
+            sanitized.get("verified").and_then(serde_json::Value::as_bool),
+            sanitized
+                .get("rolled_back")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            sanitized.get("from_version").and_then(serde_json::Value::as_str),
+            sanitized
+                .get("attempted_version")
+                .and_then(serde_json::Value::as_str),
+            sanitized
+                .get("reason")
+                .or_else(|| sanitized.get("error"))
+                .and_then(serde_json::Value::as_str),
+        )
+        .await?;
+    if !changed {
+        return Ok(());
+    }
+    let failed = client_update_failed(Some(&result_json), None);
+    if failed {
+        if let Some(rollout) = active {
+            if rollout.state != "paused" {
+                let attempted = sanitized
+                    .get("attempted_version")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                let reason_detail = sanitized
+                    .get("reason")
+                    .or_else(|| sanitized.get("error"))
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("update failed");
+                let reason = format!(
+                    "auto-paused after client {} reported {} for {}: {}",
+                    client_id,
+                    if sanitized.get("rolled_back").and_then(serde_json::Value::as_bool) == Some(true)
+                    {
+                        "rollback"
+                    } else {
+                        "update failure"
+                    },
+                    attempted,
+                    reason_detail
+                );
+                let _ = pause_rollout(
+                    repository,
+                    &rollout.id,
+                    &reason,
+                    Some("system"),
+                    Some("system"),
+                )
+                .await;
+            }
+        }
+        crate::pg_notify::invalidate_all().await;
+    }
+    Ok(())
+}
+
+pub async fn attach_last_update_results(
+    repository: &ClientRepository,
+    clients: &mut [crate::api::ConnectedClientInfo],
+) {
+    let Ok(rows) = repository.list_client_last_update_results().await else {
+        return;
+    };
+    let map: std::collections::HashMap<_, _> = rows.into_iter().collect();
+    for client in clients {
+        if let Some(raw) = map.get(&client.id).and_then(|value| value.as_deref()) {
+            client.last_update_result = parse_update_result(Some(raw));
+        }
+    }
 }
 
 pub async fn attach_update_rings(
@@ -2056,5 +2245,191 @@ mod tests {
             }
         }
         let _ = fs::remove_dir_all(&data_root);
+    }
+
+    #[tokio::test]
+    async fn client_update_rollback_pauses_rollout_and_hides_paused_release() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        let data_root = std::env::temp_dir().join(format!("screentra-rollback-{}", Uuid::new_v4()));
+        let static_root = data_root.join("static");
+        fs::create_dir_all(static_root.join("install")).unwrap();
+        let old_data = std::env::var("SIGNAGE_DATA_DIR").ok();
+        let old_static = std::env::var("SIGNAGE_STATIC_DIR").ok();
+        let old_pub = std::env::var("SIGNAGE_CLIENT_UPDATE_PUBLIC_KEY").ok();
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_root);
+            std::env::set_var("SIGNAGE_STATIC_DIR", &static_root);
+        }
+
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let pub_path = data_root.join("client-update.pub");
+        fs::write(&pub_path, public_pem(pkcs8.as_ref())).unwrap();
+        unsafe {
+            std::env::set_var("SIGNAGE_CLIENT_UPDATE_PUBLIC_KEY", &pub_path);
+        }
+
+        let legacy = installer_bytes("0.1.21");
+        let legacy_sig = sign_bytes(pkcs8.as_ref(), &legacy);
+        fs::write(static_root.join("install/player-client.sh"), &legacy).unwrap();
+        fs::write(static_root.join("install/player-client.sh.sig"), &legacy_sig).unwrap();
+
+        let repository = crate::test_db::repo().await;
+        let versions = repository
+            .postgres_store()
+            .list_schema_migrations()
+            .await
+            .unwrap();
+        assert!(versions.iter().any(|version| version == "0038_client_update_results"));
+
+        seed_served_client_release(&repository).await.expect("seed");
+        register_enrolled(&repository, "rollback-canary", &"r".repeat(32), "0.1.21", "canary").await;
+        register_enrolled(&repository, "rollback-stable", &"s".repeat(32), "0.1.21", "stable").await;
+
+        let next = installer_bytes("0.1.22");
+        let next_sig = sign_bytes(pkcs8.as_ref(), &next);
+        let release = store_uploaded_release(
+            &repository,
+            &next,
+            &next_sig,
+            Some("0.1.22"),
+            Some("v0.1.22"),
+            Some("rollback test"),
+            Some("fleet-admin"),
+        )
+        .await
+        .expect("upload");
+        let started = start_rollout(
+            State(repository.clone()),
+            axum::extract::Extension(admin()),
+            Json(StartRolloutRequest {
+                release_id: release.id.clone(),
+                bake_hours: Some(24),
+                site: None,
+                building: None,
+            }),
+        )
+        .await
+        .expect("start")
+        .1
+        .0;
+        let rollout_id = started["id"].as_str().unwrap().to_string();
+
+        let offered = update_check_payload(&repository, "rollback-canary", &sha256_hex(&legacy), Some("0.1.21"))
+            .await
+            .unwrap();
+        assert_eq!(offered["sha256"], release.sha256);
+
+        ingest_client_update_result(
+            &repository,
+            "rollback-canary",
+            &serde_json::json!({
+                "ok": false,
+                "verified": false,
+                "rolled_back": true,
+                "from_version": "0.1.21",
+                "attempted_version": "0.1.22",
+                "reason": "post-update heartbeat verification timed out",
+                "command_id": "cmd-rollback",
+                "finished_at": "2026-12-27T00:00:00Z",
+                "secret": "drop-me"
+            }),
+            "2026-12-27T00:00:01Z",
+        )
+        .await
+        .expect("ingest");
+
+        let paused = repository.get_client_rollout(&rollout_id).await.unwrap().unwrap();
+        assert_eq!(paused.state, "paused");
+        assert!(paused
+            .paused_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("rollback-canary"));
+        assert!(paused
+            .paused_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("0.1.22"));
+
+        ingest_client_update_result(
+            &repository,
+            "rollback-canary",
+            &serde_json::json!({
+                "ok": false,
+                "rolled_back": true,
+                "from_version": "0.1.21",
+                "attempted_version": "0.1.22",
+                "reason": "second report",
+                "finished_at": "2026-12-27T00:00:02Z"
+            }),
+            "2026-12-27T00:00:03Z",
+        )
+        .await
+        .expect("idempotent ingest");
+        let still_paused = repository.get_client_rollout(&rollout_id).await.unwrap().unwrap();
+        assert_eq!(still_paused.state, "paused");
+
+        let hidden = update_check_payload(&repository, "rollback-canary", &sha256_hex(&legacy), Some("0.1.21"))
+            .await
+            .unwrap();
+        assert_eq!(hidden["sha256"], sha256_hex(&legacy));
+        assert_eq!(hidden["update_required"], false);
+
+        let stored = repository
+            .list_client_last_update_results()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(id, _)| id == "rollback-canary")
+            .and_then(|(_, raw)| raw)
+            .expect("stored result");
+        assert!(stored.contains("rolled_back"));
+        assert!(!stored.contains("drop-me"));
+
+        let old_client = update_check_payload(&repository, "rollback-stable", &sha256_hex(&legacy), Some("0.1.21"))
+            .await
+            .unwrap();
+        assert_eq!(old_client["sha256"], sha256_hex(&legacy));
+
+        let events = repository.list_audit_events(50).await.unwrap();
+        assert!(events.iter().any(|event| event.event_type == "client_rollout_pause"));
+
+        let (gate_ok, gate) = canary_health_gate(&repository, &still_paused).await.unwrap();
+        assert!(!gate_ok);
+        assert!(gate["failures"].as_array().unwrap().iter().any(|item| {
+            item.as_str().unwrap_or("").contains("rollback-canary")
+        }));
+
+        unsafe {
+            match old_data {
+                Some(value) => std::env::set_var("SIGNAGE_DATA_DIR", value),
+                None => std::env::remove_var("SIGNAGE_DATA_DIR"),
+            }
+            match old_static {
+                Some(value) => std::env::set_var("SIGNAGE_STATIC_DIR", value),
+                None => std::env::remove_var("SIGNAGE_STATIC_DIR"),
+            }
+            match old_pub {
+                Some(value) => std::env::set_var("SIGNAGE_CLIENT_UPDATE_PUBLIC_KEY", value),
+                None => std::env::remove_var("SIGNAGE_CLIENT_UPDATE_PUBLIC_KEY"),
+            }
+        }
+        let _ = fs::remove_dir_all(&data_root);
+    }
+
+    #[test]
+    fn old_register_payload_without_update_result_still_parses() {
+        let parsed: crate::api::ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": "legacy-client",
+            "hostname": "legacy",
+            "client_agent": true
+        }))
+        .expect("legacy register");
+        let _ = parsed;
+        assert!(sanitize_update_result(&serde_json::json!({"secret": "x"})).is_none());
     }
 }

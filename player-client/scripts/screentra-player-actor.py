@@ -2139,6 +2139,9 @@ def update_client(server: str, client_id: str, cache_dir: Path, payload: dict | 
         'client_id': client_id or '',
         'reason': 'server-command',
     }
+    command_id = payload.get('command_id') if isinstance(payload, dict) else None
+    if isinstance(command_id, str) and command_id and len(command_id) <= 128:
+        marker['command_id'] = command_id
     try:
         _write_update_request_marker(request_path, marker)
         return True, 'verified root client updater requested', details
@@ -2361,7 +2364,10 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
             return {'action': action, 'ok': False, 'message': f'clear_cache failed: {exc}', 'started_at': started}
 
     if action == 'update_client':
-        ok, msg, details = update_client(ctx['server'], ctx['client_id'], Path(ctx['cache_dir']), payload)
+        update_payload = dict(payload or {})
+        if ctx.get('command_id') and 'command_id' not in update_payload:
+            update_payload['command_id'] = ctx.get('command_id')
+        ok, msg, details = update_client(ctx['server'], ctx['client_id'], Path(ctx['cache_dir']), update_payload)
         return {'action': action, 'display_index': display_index, 'ok': ok, 'message': msg, 'details': details, 'started_at': started}
 
     if action == 'set_display_count':
