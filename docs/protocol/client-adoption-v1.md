@@ -19,6 +19,9 @@ same bytes.
 | Adopter | Screentra Cast server | A | TCP client that connects to the player |
 
 - UDP announcements go to `255.255.255.255:3911` by default.
+- The same announcement datagram is also sent as unicast UDP to
+  discovered candidate server addresses on port `3911` (or the
+  configured discovery port). See §11.
 - The adoption handshake uses TCP port `3912` by default.
 - Both ports are configurable (`SCREENTRA_DISCOVERY_PORT`,
   `SCREENTRA_ADOPTION_PORT`).
@@ -35,8 +38,9 @@ UDP announcements or in the adoption success response.
 
 While unadopted, the player broadcasts one UTF-8 JSON datagram every
 `SCREENTRA_ANNOUNCE_INTERVAL` seconds (default `5`, allowed range
-`0.2`–`60`). The datagram is a single JSON object with **exactly** these
-fields:
+`0.2`–`60`) and sends that same datagram as unicast to each current
+candidate server address. The datagram is a single JSON object with
+**exactly** these fields:
 
 ```json
 {
@@ -413,3 +417,100 @@ closes TCP port 3912.
   channel.
 - Re-adoption requires a local reset (removing the `server` file). An
   already adopted player ignores announcements and adoption sessions.
+- Unicast discovery hints (DNS, DHCP, preseeded files, predictable
+  hostnames) are announce destinations only. The player MUST NOT write
+  a `server` file or pin a CA from those hints. Trust begins only after
+  a successful PAKE adoption.
+
+## 11. Cross-VLAN and VPN unicast discovery
+
+Same-LAN UDP broadcast to `255.255.255.255:3911` remains the default
+discovery path and is unchanged. Manual URL entry (`SCREENTRA_SERVER_URL`
+or the installer prompt) is also unchanged. Adoption itself stays
+**server-initiated**: the adopter connects to the player on TCP `3912`.
+The player never offers a client-initiated HTTPS adoption endpoint.
+
+Broadcast does not cross most VLAN or VPN boundaries. While unadopted,
+the player therefore also sends `SCREENTRA_CLIENT_ANNOUNCE_V1` as
+unicast UDP to candidate server addresses. Those addresses are hints
+used only as datagram destinations.
+
+The player refreshes candidate targets about every 60 seconds
+(`SCREENTRA_TARGET_REFRESH_SECONDS`), deduplicates resolved
+`(ip, port)` pairs, and sends to at most 16 unicast destinations per
+cycle. Resolution uses the CPython standard library only.
+
+### 11.1 Preseeded announce targets
+
+The player reads, in order:
+
+1. `SCREENTRA_ANNOUNCE_TARGETS` (optional override; comma or newline
+   separated)
+2. `/etc/screentra-cast/announce-targets`
+3. `$INSTALL_DIR/announce-targets`
+
+Each file has one target per line. Blank lines and `#` comments are
+ignored. A target may be:
+
+- an IPv4 or IPv6 address
+- a hostname
+- `host:port` or `[ipv6]:port`
+- an `http://` or `https://` URL, from which only the host is used
+
+The UDP destination port defaults to `3911` (or
+`SCREENTRA_DISCOVERY_PORT`). A URL port is the server's HTTPS port and
+is **not** used as the announce port.
+
+### 11.2 DNS-SD through unicast DNS
+
+The player reads `search`, `domain`, and `nameserver` directives from
+`/etc/resolv.conf` and queries `_screentra._tcp.<domain>` with
+stdlib UDP DNS:
+
+1. PTR lookup for service instances, then SRV for each instance
+2. Direct SRV lookup for `_screentra._tcp.<domain>`
+
+SRV target hostnames are resolved to candidate IPs. The SRV port is
+ignored for announcements; datagrams still go to UDP `3911` (or the
+configured discovery port). Queries use tight timeouts and add no
+extra targets when DNS is unavailable.
+
+Site operators who want this path SHOULD publish:
+
+```
+_screentra._tcp.<domain>.  PTR  Screentra Cast._screentra._tcp.<domain>.
+Screentra Cast._screentra._tcp.<domain>.  SRV  0 0 3000 screentra.<domain>.
+screentra.<domain>.  A/AAAA  <server-address>
+```
+
+### 11.3 Predictable hostnames
+
+For each resolv.conf search domain, and for `home.arpa`, the player
+resolves `screentra.<domain>` and `screentra-cast.<domain>` with
+`socket.getaddrinfo`. Resolved addresses become unicast UDP `3911`
+announce targets.
+
+### 11.4 Optional DHCP lease hint
+
+If a readable Linux DHCP lease file contains a site-local Screentra
+server hint, the player uses that host as an additional announce
+target. Checked locations include systemd-networkd, dhclient,
+NetworkManager, and dhcpcd lease paths. Missing or unreadable files
+are ignored.
+
+Recognized hint keys include `screentra-server`,
+`screentra-cast-server`, and `screentra-server-url`. The value may be
+an IP address, hostname, `host:port`, or HTTP(S) URL.
+
+### 11.5 Routed firewall rules
+
+Cross-VLAN and VPN adoption needs both directions forwarded:
+
+| Direction | Protocol | Port | Purpose |
+| --- | --- | --- | --- |
+| Player → server | UDP | 3911 | `SCREENTRA_CLIENT_ANNOUNCE_V1` unicast announcements |
+| Server → player | TCP | 3912 | Server-initiated PAKE adoption handshake |
+
+Same-LAN deployments still need the existing broadcast path
+(UDP `3911`) on the local segment. After adoption, the player talks to
+the server over HTTPS as before.

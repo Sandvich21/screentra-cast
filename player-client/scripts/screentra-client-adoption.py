@@ -3,15 +3,19 @@
 
 While the player has no server URL, this helper keeps a rotating 6-digit
 adoption code on disk, broadcasts SCREENTRA_CLIENT_ANNOUNCE_V1 over UDP,
-and serves a SPAKE2 adoption handshake on TCP port 3912. The 6-digit code
+sends the same datagram as unicast to discovered candidate servers, and
+serves a SPAKE2 adoption handshake on TCP port 3912. The 6-digit code
 and the client auth token are never sent in announcements or in the
-adoption response.
+adoption response. Candidate addresses are announce targets only; the
+player never trusts them until PAKE adoption succeeds.
 """
 from __future__ import annotations
 
 import argparse
+import glob
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import secrets
@@ -49,6 +53,47 @@ DEFAULT_ANNOUNCE_PORT = 3911
 DEFAULT_ADOPTION_PORT = 3912
 DEFAULT_ANNOUNCE_INTERVAL = 5.0
 DEFAULT_ANNOUNCE_TARGET = '255.255.255.255'
+DEFAULT_TARGET_REFRESH_SECONDS = 60.0
+MAX_UNICAST_TARGETS = 16
+MAX_ANNOUNCE_TARGET_LINES = 64
+MAX_ANNOUNCE_TARGETS_BYTES = 8192
+MAX_RESOLV_CONF_BYTES = 8192
+MAX_DHCP_LEASE_BYTES = 16384
+MAX_SEARCH_DOMAINS = 8
+MAX_NAMESERVERS = 3
+DNS_QUERY_TIMEOUT_SECONDS = 0.3
+GETADDRINFO_TIMEOUT_SECONDS = 0.4
+DISCOVERY_BUDGET_SECONDS = 1.5
+DNS_SD_SERVICE = '_screentra._tcp'
+PREDICTABLE_HOST_PREFIXES = ('screentra', 'screentra-cast')
+HOME_ARPA_DOMAIN = 'home.arpa'
+ETC_ANNOUNCE_TARGETS = '/etc/screentra-cast/announce-targets'
+ANNOUNCE_TARGETS_FILENAME = 'announce-targets'
+DNS_TYPE_A = 1
+DNS_TYPE_PTR = 12
+DNS_TYPE_AAAA = 28
+DNS_TYPE_SRV = 33
+DNS_CLASS_IN = 1
+DHCP_LEASE_GLOBS = (
+    '/var/lib/dhcp/dhclient*.leases',
+    '/var/lib/dhcp/dhclient.leases',
+    '/var/lib/dhclient/dhclient*.leases',
+    '/var/lib/NetworkManager/*.lease',
+    '/var/lib/NetworkManager/internal-*.lease',
+    '/run/NetworkManager/*.lease',
+    '/var/lib/dhcpcd/*.lease',
+    '/var/lib/dhcpcd5/*.lease',
+    '/run/systemd/netif/leases/*',
+    '/var/lib/systemd/network/*lease*',
+)
+DHCP_HINT_KEYS = (
+    'screentra-server',
+    'screentra_server',
+    'screentra-cast-server',
+    'screentra_cast_server',
+    'screentra-server-url',
+    'screentra_server_url',
+)
 PAUSE_INITIAL_SECONDS = 60
 PAUSE_MAX_SECONDS = 900
 FRAME_MAX_BYTES = 65536
@@ -766,6 +811,696 @@ def adoption_bind_host() -> str:
     return os.environ.get('SCREENTRA_ADOPTION_BIND', '0.0.0.0').strip() or '0.0.0.0'
 
 
+def target_refresh_seconds() -> float:
+    raw = os.environ.get('SCREENTRA_TARGET_REFRESH_SECONDS', str(DEFAULT_TARGET_REFRESH_SECONDS))
+    try:
+        value = float(raw)
+    except ValueError as exc:
+        raise ValueError('invalid target refresh interval') from exc
+    if value < 1.0 or value > 3600:
+        raise ValueError('invalid target refresh interval')
+    return value
+
+
+def dns_query_port() -> int:
+    raw = os.environ.get('SCREENTRA_DNS_PORT', '53')
+    port = int(raw)
+    if not 1 <= port <= 65535:
+        raise ValueError('invalid DNS port')
+    return port
+
+
+# --- cross-VLAN / VPN unicast announce targets ------------------------------
+
+_UNICAST_CACHE_LOCK = threading.Lock()
+_UNICAST_CACHE = {'targets': [], 'expires_at': 0.0, 'refreshing': False}
+
+
+def _bounded_read_text(path: Path, maximum: int, follow_symlinks=False) -> str | None:
+    try:
+        if follow_symlinks:
+            with open(path, 'rb') as handle:
+                raw = handle.read(maximum + 1)
+        else:
+            raw = _read_bounded_bytes(path, maximum)
+    except (OSError, UnicodeError, ValueError):
+        return None
+    if len(raw) > maximum:
+        return None
+    try:
+        return raw.decode('utf-8')
+    except UnicodeError:
+        return None
+
+
+def _valid_dns_hostname(value: str) -> bool:
+    host = (value or '').strip().rstrip('.')
+    if not host or len(host) > 253:
+        return False
+    if host.startswith('.') or '..' in host:
+        return False
+    labels = host.split('.')
+    for label in labels:
+        if not label or len(label) > 63:
+            return False
+        if label[0] == '-' or label[-1] == '-':
+            return False
+        if not all(char.isalnum() or char == '-' for char in label):
+            return False
+    return True
+
+
+def _parse_ip(value: str):
+    try:
+        return ipaddress.ip_address(value)
+    except ValueError:
+        return None
+
+
+def _canonical_ip(value: str) -> str | None:
+    parsed = _parse_ip(value)
+    if parsed is None:
+        return None
+    return str(parsed)
+
+
+def _is_announce_unicast_ip(value: str) -> bool:
+    parsed = _parse_ip(value)
+    if parsed is None:
+        return False
+    if parsed.is_loopback:
+        return True
+    if parsed.is_unspecified or parsed.is_multicast or parsed.is_reserved:
+        return False
+    if isinstance(parsed, ipaddress.IPv4Address) and int(parsed) == 0xFFFFFFFF:
+        return False
+    return True
+
+
+def _split_host_port(value: str, default_port: int) -> tuple[str, int] | None:
+    text = (value or '').strip()
+    if not text:
+        return None
+    host = text
+    port = default_port
+    if text.startswith('['):
+        end = text.find(']')
+        if end <= 1:
+            return None
+        host = text[1:end]
+        rest = text[end + 1:]
+        if rest:
+            if not rest.startswith(':') or not rest[1:].isdigit():
+                return None
+            port = int(rest[1:])
+    elif text.count(':') == 1:
+        maybe_host, maybe_port = text.rsplit(':', 1)
+        if maybe_port.isdigit() and _parse_ip(text) is None:
+            host = maybe_host
+            port = int(maybe_port)
+    if not 1 <= port <= 65535:
+        return None
+    host = host.strip()
+    if not host:
+        return None
+    return host, port
+
+
+def parse_announce_target_line(line: str, default_port=None) -> tuple[str, int] | None:
+    """Parse one announce-targets entry into (host, udp_port)."""
+    default_port = announce_port() if default_port is None else int(default_port)
+    text = (line or '').strip()
+    if not text or text.startswith('#'):
+        return None
+    if '#' in text:
+        text = text.split('#', 1)[0].strip()
+        if not text:
+            return None
+    lowered = text.lower()
+    if lowered.startswith('http://') or lowered.startswith('https://'):
+        parsed = urlparse(text)
+        if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+            return None
+        if parsed.username or parsed.password or parsed.query or parsed.fragment:
+            return None
+        host = parsed.hostname
+        return host, default_port
+    split = _split_host_port(text, default_port)
+    if split is None:
+        return None
+    host, port = split
+    if _parse_ip(host) is not None:
+        return host, port
+    if _valid_dns_hostname(host):
+        return host.rstrip('.'), port
+    return None
+
+
+def parse_announce_targets_text(text: str, default_port=None) -> list[tuple[str, int]]:
+    default_port = announce_port() if default_port is None else int(default_port)
+    entries = []
+    seen = set()
+    if not isinstance(text, str):
+        return entries
+    for raw_line in text.splitlines():
+        if len(entries) >= MAX_ANNOUNCE_TARGET_LINES:
+            break
+        parsed = parse_announce_target_line(raw_line, default_port=default_port)
+        if parsed is None:
+            continue
+        if parsed in seen:
+            continue
+        seen.add(parsed)
+        entries.append(parsed)
+    return entries
+
+
+def _announce_target_sources(install_dir=None) -> list[str]:
+    texts = []
+    env_targets = os.environ.get('SCREENTRA_ANNOUNCE_TARGETS', '')
+    if env_targets.strip():
+        texts.append(env_targets.replace(',', '\n'))
+    etc_path = Path(os.environ.get('SCREENTRA_ETC_ANNOUNCE_TARGETS', ETC_ANNOUNCE_TARGETS))
+    etc_text = _bounded_read_text(etc_path, MAX_ANNOUNCE_TARGETS_BYTES, follow_symlinks=False)
+    if etc_text:
+        texts.append(etc_text)
+    install_text = _bounded_read_text(
+        client_install_dir(install_dir) / ANNOUNCE_TARGETS_FILENAME,
+        MAX_ANNOUNCE_TARGETS_BYTES,
+        follow_symlinks=False,
+    )
+    if install_text:
+        texts.append(install_text)
+    return texts
+
+
+def load_preseeded_announce_targets(install_dir=None, default_port=None) -> list[tuple[str, int]]:
+    default_port = announce_port() if default_port is None else int(default_port)
+    entries = []
+    seen = set()
+    for text in _announce_target_sources(install_dir):
+        for item in parse_announce_targets_text(text, default_port=default_port):
+            if item in seen:
+                continue
+            seen.add(item)
+            entries.append(item)
+            if len(entries) >= MAX_ANNOUNCE_TARGET_LINES:
+                return entries
+    return entries
+
+
+def parse_resolv_conf(text: str) -> dict:
+    nameservers = []
+    search = []
+    domain = None
+    if not isinstance(text, str):
+        return {'nameservers': nameservers, 'search': search}
+    for raw_line in text.splitlines():
+        line = raw_line.split('#', 1)[0].split(';', 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if not parts:
+            continue
+        key = parts[0].lower()
+        values = parts[1:]
+        if key == 'nameserver' and values:
+            address = _canonical_ip(values[0])
+            if address and address not in nameservers and len(nameservers) < MAX_NAMESERVERS:
+                nameservers.append(address)
+        elif key == 'search' and values:
+            search = []
+            for item in values:
+                host = item.rstrip('.').lower()
+                if _valid_dns_hostname(host) and host not in search and len(search) < MAX_SEARCH_DOMAINS:
+                    search.append(host)
+        elif key == 'domain' and values:
+            host = values[0].rstrip('.').lower()
+            if _valid_dns_hostname(host):
+                domain = host
+    if not search and domain:
+        search = [domain]
+    return {'nameservers': nameservers, 'search': search}
+
+
+def load_resolv_conf(path=None) -> dict:
+    resolv_path = Path(path or os.environ.get('SCREENTRA_RESOLV_CONF', '/etc/resolv.conf'))
+    text = _bounded_read_text(resolv_path, MAX_RESOLV_CONF_BYTES, follow_symlinks=True)
+    if text is None:
+        return {'nameservers': [], 'search': []}
+    return parse_resolv_conf(text)
+
+
+def encode_dns_name(name: str) -> bytes:
+    host = (name or '').strip().rstrip('.')
+    if not host:
+        return b'\x00'
+    output = bytearray()
+    for label in host.split('.'):
+        encoded = label.encode('idna')
+        if not encoded or len(encoded) > 63:
+            raise ValueError('invalid DNS label')
+        output.append(len(encoded))
+        output.extend(encoded)
+    output.append(0)
+    if len(output) > 255:
+        raise ValueError('DNS name is too long')
+    return bytes(output)
+
+
+def decode_dns_name(message: bytes, offset: int) -> tuple[str, int]:
+    labels = []
+    jumped = False
+    cursor = offset
+    seen = set()
+    end = offset
+    while True:
+        if cursor >= len(message):
+            raise ValueError('truncated DNS name')
+        length = message[cursor]
+        if length == 0:
+            cursor += 1
+            if not jumped:
+                end = cursor
+            break
+        if length & 0xC0 == 0xC0:
+            if cursor + 1 >= len(message):
+                raise ValueError('truncated DNS pointer')
+            pointer = ((length & 0x3F) << 8) | message[cursor + 1]
+            if pointer in seen or pointer >= len(message):
+                raise ValueError('invalid DNS pointer')
+            seen.add(pointer)
+            if not jumped:
+                end = cursor + 2
+            cursor = pointer
+            jumped = True
+            continue
+        if length & 0xC0:
+            raise ValueError('invalid DNS label')
+        cursor += 1
+        if cursor + length > len(message):
+            raise ValueError('truncated DNS label')
+        labels.append(message[cursor:cursor + length].decode('ascii'))
+        cursor += length
+        if not jumped:
+            end = cursor
+        if len(labels) > 127:
+            raise ValueError('DNS name is too long')
+    return '.'.join(labels).lower(), end
+
+
+def build_dns_query(name: str, qtype: int, query_id=None) -> bytes:
+    ident = secrets.randbelow(65536) if query_id is None else int(query_id) & 0xFFFF
+    header = struct.pack('!HHHHHH', ident, 0x0100, 1, 0, 0, 0)
+    question = encode_dns_name(name) + struct.pack('!HH', int(qtype), DNS_CLASS_IN)
+    return header + question
+
+
+def parse_dns_message(message: bytes) -> dict:
+    if not isinstance(message, (bytes, bytearray)) or len(message) < 12:
+        raise ValueError('truncated DNS message')
+    ident, flags, qdcount, ancount, nscount, arcount = struct.unpack('!HHHHHH', message[:12])
+    offset = 12
+    questions = []
+    for _ in range(qdcount):
+        qname, offset = decode_dns_name(message, offset)
+        if offset + 4 > len(message):
+            raise ValueError('truncated DNS question')
+        qtype, qclass = struct.unpack('!HH', message[offset:offset + 4])
+        offset += 4
+        questions.append({'name': qname, 'type': qtype, 'class': qclass})
+    records = []
+    total = ancount + nscount + arcount
+    for _ in range(total):
+        name, offset = decode_dns_name(message, offset)
+        if offset + 10 > len(message):
+            raise ValueError('truncated DNS record')
+        rtype, rclass, ttl, rdlength = struct.unpack('!HHIH', message[offset:offset + 10])
+        offset += 10
+        if offset + rdlength > len(message):
+            raise ValueError('truncated DNS rdata')
+        rdata = message[offset:offset + rdlength]
+        parsed = {'name': name, 'type': rtype, 'class': rclass, 'ttl': ttl, 'rdata': rdata}
+        if rtype == DNS_TYPE_A and rdlength == 4:
+            parsed['address'] = str(ipaddress.IPv4Address(rdata))
+        elif rtype == DNS_TYPE_AAAA and rdlength == 16:
+            parsed['address'] = str(ipaddress.IPv6Address(rdata))
+        elif rtype == DNS_TYPE_PTR:
+            target, consumed = decode_dns_name(message, offset)
+            if consumed > offset + rdlength:
+                raise ValueError('PTR rdata overruns record')
+            parsed['target'] = target
+        elif rtype == DNS_TYPE_SRV:
+            if rdlength < 7:
+                raise ValueError('truncated SRV rdata')
+            priority, weight, port = struct.unpack('!HHH', rdata[:6])
+            target, consumed = decode_dns_name(message, offset + 6)
+            if consumed > offset + rdlength:
+                raise ValueError('SRV rdata overruns record')
+            parsed.update({
+                'priority': priority,
+                'weight': weight,
+                'port': port,
+                'target': target,
+            })
+        records.append(parsed)
+        offset += rdlength
+    return {
+        'id': ident,
+        'flags': flags,
+        'questions': questions,
+        'records': records,
+        'rcode': flags & 0x000F,
+        'truncated': bool(flags & 0x0200),
+    }
+
+
+def dns_query(nameserver: str, name: str, qtype: int, timeout=None, port=None) -> dict | None:
+    timeout = DNS_QUERY_TIMEOUT_SECONDS if timeout is None else float(timeout)
+    port = dns_query_port() if port is None else int(port)
+    try:
+        packet = build_dns_query(name, qtype)
+    except ValueError:
+        return None
+    family = socket.AF_INET6 if ':' in nameserver else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_DGRAM)
+    try:
+        sock.settimeout(max(0.05, timeout))
+        sock.sendto(packet, (nameserver, port))
+        data, _addr = sock.recvfrom(4096)
+    except OSError:
+        return None
+    finally:
+        sock.close()
+    try:
+        parsed = parse_dns_message(data)
+    except ValueError:
+        return None
+    if parsed['id'] != struct.unpack('!H', packet[:2])[0]:
+        return None
+    if parsed['rcode'] != 0 or parsed['truncated']:
+        return None
+    return parsed
+
+
+def _dns_records_of_type(parsed: dict | None, rtype: int) -> list[dict]:
+    if not parsed:
+        return []
+    return [record for record in parsed.get('records', []) if record.get('type') == rtype]
+
+
+def _query_any_nameserver(nameservers, name, qtype, deadline) -> dict | None:
+    for nameserver in nameservers:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        parsed = dns_query(nameserver, name, qtype, timeout=min(DNS_QUERY_TIMEOUT_SECONDS, remaining))
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def resolve_dns_sd_hosts(domain: str, nameservers, deadline=None) -> list[str]:
+    """Return SRV target hostnames for `_screentra._tcp.<domain>`."""
+    deadline = time.monotonic() + DISCOVERY_BUDGET_SECONDS if deadline is None else deadline
+    service = f'{DNS_SD_SERVICE}.{domain.rstrip(".")}'
+    hosts = []
+    seen = set()
+    instances = []
+    ptr = _query_any_nameserver(nameservers, service, DNS_TYPE_PTR, deadline)
+    for record in _dns_records_of_type(ptr, DNS_TYPE_PTR):
+        target = (record.get('target') or '').rstrip('.')
+        if target and target not in instances:
+            instances.append(target)
+    srv_names = list(instances)
+    if service not in srv_names:
+        srv_names.append(service)
+    for srv_name in srv_names:
+        srv = _query_any_nameserver(nameservers, srv_name, DNS_TYPE_SRV, deadline)
+        for record in _dns_records_of_type(srv, DNS_TYPE_SRV):
+            target = (record.get('target') or '').rstrip('.')
+            if not target or target == '.' or target in seen:
+                continue
+            seen.add(target)
+            hosts.append(target)
+        for record in _dns_records_of_type(srv, DNS_TYPE_A) + _dns_records_of_type(srv, DNS_TYPE_AAAA):
+            address = record.get('address')
+            if address and address not in seen:
+                seen.add(address)
+                hosts.append(address)
+    return hosts
+
+
+def _getaddrinfo_ips(host: str, timeout=None) -> list[str]:
+    timeout = GETADDRINFO_TIMEOUT_SECONDS if timeout is None else float(timeout)
+    parsed_ip = _canonical_ip(host)
+    if parsed_ip:
+        return [parsed_ip] if _is_announce_unicast_ip(parsed_ip) else []
+    result = []
+    error = []
+
+    def worker():
+        try:
+            infos = socket.getaddrinfo(host, None, type=socket.SOCK_DGRAM)
+        except OSError as exc:
+            error.append(exc)
+            return
+        for family, _type, _proto, _canon, sockaddr in infos:
+            if family not in (socket.AF_INET, socket.AF_INET6) or not sockaddr:
+                continue
+            address = _canonical_ip(sockaddr[0])
+            if address and _is_announce_unicast_ip(address) and address not in result:
+                result.append(address)
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+    thread.join(max(0.05, timeout))
+    if thread.is_alive():
+        return []
+    return result
+
+
+def resolve_host_to_targets(host: str, port: int, deadline=None) -> list[tuple[str, int]]:
+    deadline = time.monotonic() + GETADDRINFO_TIMEOUT_SECONDS if deadline is None else deadline
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        return []
+    addresses = _getaddrinfo_ips(host, timeout=min(GETADDRINFO_TIMEOUT_SECONDS, remaining))
+    return [(address, port) for address in addresses]
+
+
+def predictable_hostnames(search_domains) -> list[str]:
+    domains = []
+    for domain in list(search_domains or []) + [HOME_ARPA_DOMAIN]:
+        host = (domain or '').strip().rstrip('.').lower()
+        if host and _valid_dns_hostname(host) and host not in domains:
+            domains.append(host)
+        if len(domains) >= MAX_SEARCH_DOMAINS + 1:
+            break
+    names = []
+    for domain in domains:
+        for prefix in PREDICTABLE_HOST_PREFIXES:
+            names.append(f'{prefix}.{domain}')
+    return names
+
+
+def _dhcp_lease_paths() -> list[Path]:
+    override = os.environ.get('SCREENTRA_DHCP_LEASE_PATHS', '').strip()
+    paths = []
+    if override:
+        for item in override.split(os.pathsep):
+            if item.strip():
+                paths.append(Path(item.strip()))
+        return paths
+    for pattern in DHCP_LEASE_GLOBS:
+        for match in glob.glob(pattern):
+            paths.append(Path(match))
+    return paths
+
+
+def _extract_dhcp_hint_value(text: str) -> str | None:
+    if not isinstance(text, str) or 'screentra' not in text.lower():
+        return None
+    for raw_line in text.splitlines():
+        line = raw_line.strip().strip(';')
+        if not line or line.startswith('#') or line.startswith('//'):
+            continue
+        lowered = line.lower()
+        if lowered.startswith('option '):
+            parts = line.split(None, 2)
+            if len(parts) < 3:
+                continue
+            key = parts[1].strip().lower().replace('_', '-')
+            value = parts[2].strip().strip('"').strip("'")
+        elif '=' in line:
+            key, value = line.split('=', 1)
+            key = key.strip().lower().replace('_', '-')
+            value = value.strip().strip('"').strip("'")
+        else:
+            continue
+        if key in DHCP_HINT_KEYS or key.replace('-', '_') in {item.replace('-', '_') for item in DHCP_HINT_KEYS}:
+            if value:
+                return value
+        if 'screentra' in key and value:
+            return value
+    return None
+
+
+def parse_dhcp_lease_hint(text: str, default_port=None) -> tuple[str, int] | None:
+    value = _extract_dhcp_hint_value(text)
+    if not value:
+        return None
+    return parse_announce_target_line(value, default_port=default_port)
+
+
+def load_dhcp_announce_hint(default_port=None) -> tuple[str, int] | None:
+    default_port = announce_port() if default_port is None else int(default_port)
+    for path in _dhcp_lease_paths():
+        text = _bounded_read_text(path, MAX_DHCP_LEASE_BYTES, follow_symlinks=True)
+        if not text:
+            continue
+        parsed = parse_dhcp_lease_hint(text, default_port=default_port)
+        if parsed is not None:
+            return parsed
+    return None
+
+
+def _append_resolved_targets(collected, seen, host, port, deadline) -> None:
+    if len(collected) >= MAX_UNICAST_TARGETS:
+        return
+    for item in resolve_host_to_targets(host, port, deadline=deadline):
+        if item in seen:
+            continue
+        seen.add(item)
+        collected.append(item)
+        if len(collected) >= MAX_UNICAST_TARGETS:
+            return
+
+
+def discover_unicast_announce_targets(install_dir=None, default_port=None, now=None) -> list[tuple[str, int]]:
+    """Resolve candidate unicast announce destinations. Hints only; never trusted."""
+    default_port = announce_port() if default_port is None else int(default_port)
+    deadline = time.monotonic() + DISCOVERY_BUDGET_SECONDS
+    collected = []
+    seen = set()
+
+    for host, port in load_preseeded_announce_targets(install_dir, default_port=default_port):
+        _append_resolved_targets(collected, seen, host, port, deadline)
+        if len(collected) >= MAX_UNICAST_TARGETS:
+            return collected
+
+    dhcp_hint = load_dhcp_announce_hint(default_port=default_port)
+    if dhcp_hint is not None:
+        _append_resolved_targets(collected, seen, dhcp_hint[0], dhcp_hint[1], deadline)
+        if len(collected) >= MAX_UNICAST_TARGETS:
+            return collected
+
+    resolv = load_resolv_conf()
+    nameservers = resolv.get('nameservers') or []
+    search = list(resolv.get('search') or [])
+    dns_sd_domains = list(search)
+    if HOME_ARPA_DOMAIN not in dns_sd_domains:
+        dns_sd_domains.append(HOME_ARPA_DOMAIN)
+    if nameservers:
+        for domain in dns_sd_domains[:MAX_SEARCH_DOMAINS + 1]:
+            if time.monotonic() >= deadline or len(collected) >= MAX_UNICAST_TARGETS:
+                break
+            for host in resolve_dns_sd_hosts(domain, nameservers, deadline=deadline):
+                _append_resolved_targets(collected, seen, host, default_port, deadline)
+                if len(collected) >= MAX_UNICAST_TARGETS:
+                    return collected
+
+    for hostname in predictable_hostnames(search):
+        if time.monotonic() >= deadline or len(collected) >= MAX_UNICAST_TARGETS:
+            break
+        _append_resolved_targets(collected, seen, hostname, default_port, deadline)
+    return collected[:MAX_UNICAST_TARGETS]
+
+
+def cached_unicast_announce_targets() -> list[tuple[str, int]]:
+    with _UNICAST_CACHE_LOCK:
+        return list(_UNICAST_CACHE['targets'])
+
+
+def refresh_unicast_announce_targets(install_dir=None, now=None, force=False) -> list[tuple[str, int]]:
+    now = time.monotonic() if now is None else float(now)
+    with _UNICAST_CACHE_LOCK:
+        if not force and now < float(_UNICAST_CACHE['expires_at']):
+            return list(_UNICAST_CACHE['targets'])
+        if _UNICAST_CACHE['refreshing'] and not force:
+            return list(_UNICAST_CACHE['targets'])
+        _UNICAST_CACHE['refreshing'] = True
+    try:
+        targets = discover_unicast_announce_targets(install_dir)
+    except Exception:
+        targets = cached_unicast_announce_targets()
+    expires_at = now + target_refresh_seconds()
+    with _UNICAST_CACHE_LOCK:
+        _UNICAST_CACHE['targets'] = list(targets)
+        _UNICAST_CACHE['expires_at'] = expires_at
+        _UNICAST_CACHE['refreshing'] = False
+        return list(_UNICAST_CACHE['targets'])
+
+
+def reset_unicast_announce_cache() -> None:
+    with _UNICAST_CACHE_LOCK:
+        _UNICAST_CACHE['targets'] = []
+        _UNICAST_CACHE['expires_at'] = 0.0
+        _UNICAST_CACHE['refreshing'] = False
+
+
+def _ensure_unicast_refresh(install_dir=None) -> None:
+    now = time.monotonic()
+    with _UNICAST_CACHE_LOCK:
+        stale = now >= float(_UNICAST_CACHE['expires_at'])
+        refreshing = bool(_UNICAST_CACHE['refreshing'])
+        if not stale or refreshing:
+            return
+        _UNICAST_CACHE['refreshing'] = True
+
+    def worker():
+        try:
+            targets = discover_unicast_announce_targets(install_dir)
+        except Exception:
+            targets = cached_unicast_announce_targets()
+        with _UNICAST_CACHE_LOCK:
+            _UNICAST_CACHE['targets'] = list(targets)
+            _UNICAST_CACHE['expires_at'] = time.monotonic() + target_refresh_seconds()
+            _UNICAST_CACHE['refreshing'] = False
+
+    thread = threading.Thread(target=worker, daemon=True)
+    thread.start()
+
+
+def _primary_announce_destination() -> tuple[str, int]:
+    return announce_target(), announce_port()
+
+
+def _destination_family(host: str) -> int | None:
+    parsed = _parse_ip(host)
+    if parsed is None:
+        return socket.AF_INET
+    if isinstance(parsed, ipaddress.IPv6Address):
+        return socket.AF_INET6
+    return socket.AF_INET
+
+
+def _send_udp_datagram(data: bytes, host: str, port: int, sock=None) -> None:
+    family = _destination_family(host)
+    owns_socket = sock is None or (family == socket.AF_INET6 and sock.family != socket.AF_INET6)
+    send_sock = sock
+    if owns_socket:
+        send_sock = socket.socket(family or socket.AF_INET, socket.SOCK_DGRAM)
+        if family == socket.AF_INET:
+            send_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    try:
+        send_sock.sendto(data, (host, port))
+    finally:
+        if owns_socket and send_sock is not None:
+            send_sock.close()
+
+
+
 def build_announce_payload(install_dir=None, nonce=None) -> dict:
     install_dir = client_install_dir(install_dir)
     _public, fingerprint = ensure_identity_key(install_dir)
@@ -791,8 +1526,26 @@ def send_announcement(install_dir=None, sock=None) -> dict:
     if owns_socket:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+    sent = set()
     try:
-        sock.sendto(data, (announce_target(), announce_port()))
+        primary_host, primary_port = _primary_announce_destination()
+        sock.sendto(data, (primary_host, primary_port))
+        primary_ip = _canonical_ip(primary_host)
+        if primary_ip:
+            sent.add((primary_ip, primary_port))
+        _ensure_unicast_refresh(install_dir)
+        for host, port in cached_unicast_announce_targets():
+            destination = (host, port)
+            if destination in sent:
+                continue
+            sent.add(destination)
+            try:
+                if _destination_family(host) == socket.AF_INET:
+                    sock.sendto(data, destination)
+                else:
+                    _send_udp_datagram(data, host, port)
+            except OSError:
+                continue
     finally:
         if owns_socket:
             sock.close()
