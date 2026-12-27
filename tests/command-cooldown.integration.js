@@ -18,7 +18,7 @@ function expect(condition, message) {
 expect(/pub const CLIENT_COMMAND_BURST_COOLDOWN_SECS: i64 = \d+;/.test(rateLimit), 'missing burst cooldown constant');
 expect(postgres.includes('crate::rate_limit::CLIENT_COMMAND_BURST_COOLDOWN_SECS'), 'PostgreSQL queue must apply the burst cooldown');
 expect(postgresSchema.includes('CREATE TABLE IF NOT EXISTS client_command_cooldowns'), 'missing PostgreSQL cooldown table');
-expect(postgres.includes('WITH eligible AS'), 'PostgreSQL queue must reserve cooldown atomically');
+expect(postgres.includes('INSERT INTO client_command_cooldowns'), 'PostgreSQL queue must reserve cooldown atomically');
 expect(postgres.includes('client_command_cooldowns.burst_started_at::timestamptz'), 'PostgreSQL cooldown must compare persisted timestamps');
 expect(api.includes('"client_command_cooldown"'), 'cooldown rejection must be audited separately');
 expect(api.includes('"command cooldown active"'), 'cooldown audit detail must be fixed and bounded');

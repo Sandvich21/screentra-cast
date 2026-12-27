@@ -7938,6 +7938,108 @@ ${_cmds.oneLiner}`;
     };
   };
 })();
+// Connected Clients command history UI
+(function extendClientCommandHistoryUi(){
+  if (typeof App === 'undefined' || typeof API === 'undefined') return;
+  if (App._commandHistoryMounted) return;
+  App._commandHistoryMounted = true;
+
+  function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+  function statusBadge(status){
+    const value = String(status || 'queued');
+    return `<span class="client-cmdhist-badge client-cmdhist-${esc(value)}">${esc(value)}</span>`;
+  }
+
+  function resultDetail(row){
+    const result = row && row.result;
+    if (!result) return row && row.status === 'queued' ? 'Waiting for the player to pick this up.' : '';
+    const message = result.message || result.action || '';
+    if (result.ok === true) return message ? `Succeeded: ${message}` : 'Succeeded';
+    if (result.ok === false) return message ? `Failed: ${message}` : 'Failed';
+    return message;
+  }
+
+  function renderRows(commands){
+    if (!commands.length) {
+      return '<p class="client-cmdhist-empty">No commands have been issued for this client yet.</p>';
+    }
+    return `<div class="client-cmdhist-list">${commands.map(row => {
+      const canCancel = row.status === 'queued';
+      return `<article class="client-cmdhist-row" data-command-id="${esc(row.id || '')}">
+        <div class="client-cmdhist-main">
+          <strong class="client-cmdhist-action">${esc(row.action || 'command')}</strong>
+          ${statusBadge(row.status)}
+        </div>
+        <div class="client-cmdhist-meta">
+          <span>Requested by ${esc(row.requested_by || 'unknown')}</span>
+          <span>Requested ${esc(row.requested_at || '—')}</span>
+          <span>Delivered ${esc(row.delivered_at || '—')}</span>
+          <span>Finished ${esc(row.finished_at || '—')}</span>
+          <span>Expires ${esc(row.expires_at || '—')}</span>
+        </div>
+        <div class="client-cmdhist-result">${esc(resultDetail(row))}</div>
+        ${canCancel ? `<button type="button" class="btn btn-ghost btn-sm client-cmdhist-cancel" data-command-id="${esc(row.id || '')}">Cancel</button>` : ''}
+      </article>`;
+    }).join('')}</div>`;
+  }
+
+  async function loadHistory(section, client){
+    const body = section.querySelector('.client-cmdhist-body');
+    const status = section.querySelector('.client-cmdhist-status');
+    if (!body) return;
+    body.innerHTML = '<p class="client-cmdhist-empty">Loading command history…</p>';
+    try {
+      const data = await API.getClientCommandHistory(client.id, 50);
+      const commands = Array.isArray(data && data.commands) ? data.commands : [];
+      body.innerHTML = renderRows(commands);
+      if (status) status.textContent = commands.length ? `${commands.length} recent command(s).` : '';
+      body.querySelectorAll('.client-cmdhist-cancel').forEach(button => {
+        button.onclick = async () => {
+          const commandId = button.getAttribute('data-command-id') || '';
+          if (!commandId) return;
+          button.disabled = true;
+          try {
+            await API.cancelClientCommand(client.id, commandId);
+            await loadHistory(section, client);
+          } catch (error) {
+            if (status) {
+              status.textContent = 'Cancel failed: ' + (error && error.message ? error.message : 'unknown error');
+              status.style.color = '#fca5a5';
+            }
+            button.disabled = false;
+          }
+        };
+      });
+    } catch (error) {
+      body.innerHTML = `<p class="client-cmdhist-empty">${esc(error && error.message ? error.message : 'Failed to load command history')}</p>`;
+    }
+  }
+
+  const previousOpen = App.openClientDetail;
+  App.openClientDetail = function(client){
+    if (client && client.is_virtual) return previousOpen.call(this, client);
+    previousOpen.call(this, client);
+    const modal = document.querySelector('.client-detail-modal');
+    if (!modal || !client) return;
+    if (modal.querySelector('.client-command-history-panel')) return;
+    const section = document.createElement('section');
+    section.className = 'client-detail-section client-command-history-panel';
+    section.innerHTML = `
+      <h4>Command History</h4>
+      <div class="client-command-row">
+        <button type="button" class="btn btn-ghost btn-sm client-cmdhist-refresh">Refresh</button>
+      </div>
+      <p class="client-command-status client-cmdhist-status"></p>
+      <div class="client-cmdhist-body"></div>
+    `;
+    const cmdPanel = modal.querySelector('.client-command-panel');
+    if (cmdPanel && cmdPanel.nextSibling) modal.insertBefore(section, cmdPanel.nextSibling);
+    else modal.appendChild(section);
+    section.querySelector('.client-cmdhist-refresh').onclick = () => loadHistory(section, client);
+    loadHistory(section, client);
+  };
+})();
 // Connected Clients last command result UI v10
 (function extendLastCommandResultUi(){
   if (typeof App === 'undefined') return;
@@ -8759,6 +8861,7 @@ ${_cmds.oneLiner}`;
             ['audio', 'Audio', sectionWithHeading(modal, 'audio')],
             ['theme', 'Theme', themeSection],
             ['command', 'Send Command', modal.querySelector('.client-command-panel')],
+            ['command-history', 'Command History', modal.querySelector('.client-command-history-panel')],
             ['active-displays', 'Active Displays', modal.querySelector('.client-display-count-panel')],
             ['touch', 'Touchscreen Binding', modal.querySelector('.client-touch-binding-panel')],
         ].filter(([, , section]) => section);

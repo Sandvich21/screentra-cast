@@ -1080,6 +1080,83 @@ impl ClientRepository {
         }
     }
 
+    pub(crate) async fn queue_client_command_with_ttl(
+        &self,
+        client_id: &str,
+        action: &str,
+        payload: Option<&str>,
+        requested_at: &str,
+        requested_by: Option<&str>,
+        ttl_seconds: i64,
+    ) -> Result<String, String> {
+        match self {
+            Self::Postgres(db) => {
+                db.queue_client_command_with_ttl(
+                    client_id,
+                    action,
+                    payload,
+                    requested_at,
+                    requested_by,
+                    ttl_seconds,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(crate) async fn claim_next_client_command(
+        &self,
+        client_id: &str,
+        now: &str,
+    ) -> Result<Option<crate::postgres::ClientCommandLogRow>, String> {
+        match self {
+            Self::Postgres(db) => db.claim_next_client_command(client_id, now).await,
+        }
+    }
+
+    pub(crate) async fn finish_client_command_result(
+        &self,
+        client_id: &str,
+        command_id: Option<&str>,
+        ok: bool,
+        result_json: &str,
+        finished_at: &str,
+    ) -> Result<Option<String>, String> {
+        match self {
+            Self::Postgres(db) => {
+                db.finish_client_command_result(client_id, command_id, ok, result_json, finished_at)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn list_client_command_history(
+        &self,
+        client_id: &str,
+        limit: i64,
+    ) -> Result<Vec<crate::postgres::ClientCommandLogRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_command_history(client_id, limit).await,
+        }
+    }
+
+    pub(crate) async fn cancel_queued_client_command(
+        &self,
+        client_id: &str,
+        command_id: &str,
+        now: &str,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.cancel_queued_client_command(client_id, command_id, now).await,
+        }
+    }
+
+    async fn ack_client_command(&self, client_id: &str) -> Result<usize, String> {
+        match self {
+            Self::Postgres(db) => db.ack_client_command(client_id).await,
+        }
+    }
+
     pub(crate) async fn get_client_command(
         &self,
         client_id: &str,
@@ -1099,6 +1176,7 @@ impl ClientRepository {
         }
     }
 
+    #[allow(dead_code)]
     async fn delete_client_command_if_requested_at(
         &self,
         client_id: &str,
@@ -1544,6 +1622,14 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route(
             "/api/clients/{id}/command/ack",
             post(acknowledge_client_command),
+        )
+        .route(
+            "/api/clients/{id}/commands",
+            get(list_client_commands),
+        )
+        .route(
+            "/api/clients/{id}/commands/{command_id}",
+            delete(cancel_client_command),
         )
         .route("/api/clients/{id}/displays", get(list_client_displays))
         .route(
@@ -8236,6 +8322,9 @@ struct CommandRequest {
     action: String,
     #[serde(default)]
     payload: Option<serde_json::Value>,
+    /// Optional lifetime in seconds. Immediate actions default to 180s; `update_client` defaults to 7 days.
+    #[serde(default)]
+    ttl_seconds: Option<i64>,
     /// Accepted for compatibility with older UIs and ignored: the server records the authenticated user.
     #[serde(default, rename = "requested_by")]
     _requested_by: Option<String>,
@@ -8248,6 +8337,10 @@ pub(crate) struct CommandRecord {
     payload: Option<serde_json::Value>,
     requested_at: String,
     requested_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -8271,7 +8364,10 @@ fn client_update_required(current_sha256: &str, served_sha256: &str, client_vers
 }
 
 const CLIENT_COMMAND_TTL_SECS: i64 = 180;
+const UPDATE_CLIENT_COMMAND_TTL_SECS: i64 = 7 * 24 * 3600;
+const MAX_CLIENT_COMMAND_TTL_SECS: i64 = 7 * 24 * 3600;
 const MAX_CLIENT_COMMAND_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_CLIENT_COMMAND_HISTORY: i64 = 50;
 
 const ALLOWED_CLIENT_COMMAND_ACTIONS: &[&str] = &[
     "restart_renderer",
@@ -8540,6 +8636,7 @@ fn validate_client_command(
     validate_client_service_payload(action, payload)
 }
 
+#[allow(dead_code)]
 fn command_is_stale(requested_at: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(requested_at)
         .map(|ts| {
@@ -8551,12 +8648,57 @@ fn command_is_stale(requested_at: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn default_client_command_ttl_seconds(action: &str) -> i64 {
+    if action == "update_client" {
+        UPDATE_CLIENT_COMMAND_TTL_SECS
+    } else {
+        CLIENT_COMMAND_TTL_SECS
+    }
+}
+
+fn resolve_client_command_ttl(action: &str, ttl_seconds: Option<i64>) -> Result<i64, String> {
+    match ttl_seconds {
+        Some(value) if (1..=MAX_CLIENT_COMMAND_TTL_SECS).contains(&value) => Ok(value),
+        Some(_) => Err(format!(
+            "ttl_seconds must be between 1 and {MAX_CLIENT_COMMAND_TTL_SECS}"
+        )),
+        None => Ok(default_client_command_ttl_seconds(action)),
+    }
+}
+
+fn command_history_status(row: &crate::postgres::ClientCommandLogRow, now: &chrono::DateTime<Utc>) -> &'static str {
+    if row.finished_at.is_some() {
+        return if row.ok == Some(true) { "succeeded" } else { "failed" };
+    }
+    let expired = chrono::DateTime::parse_from_rfc3339(&row.expires_at)
+        .map(|ts| ts.with_timezone(&Utc) <= *now)
+        .unwrap_or(false);
+    if expired {
+        "expired"
+    } else if row.delivered_at.is_some() {
+        "delivered"
+    } else {
+        "queued"
+    }
+}
+
 async fn queue_repository_command(
     repository: &ClientRepository,
     client_id: &str,
     action: &str,
     payload: Option<&serde_json::Value>,
     requested_by: Option<&str>,
+) -> Result<CommandRecord, String> {
+    queue_repository_command_with_ttl(repository, client_id, action, payload, requested_by, None).await
+}
+
+async fn queue_repository_command_with_ttl(
+    repository: &ClientRepository,
+    client_id: &str,
+    action: &str,
+    payload: Option<&serde_json::Value>,
+    requested_by: Option<&str>,
+    ttl_seconds: Option<i64>,
 ) -> Result<CommandRecord, String> {
     let now = Utc::now().to_rfc3339();
     if let Err(error) = validate_client_command_for_client(client_id, action, payload) {
@@ -8573,17 +8715,37 @@ async fn queue_repository_command(
             .await;
         return Err(error);
     }
+    let ttl_seconds = match resolve_client_command_ttl(action, ttl_seconds) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = repository
+                .record_audit_event(
+                    requested_by,
+                    None,
+                    "client_command_create",
+                    Some(client_id),
+                    "failure",
+                    Some("command rejected by server policy"),
+                    &now,
+                )
+                .await;
+            return Err(error);
+        }
+    };
     let payload_str = payload.and_then(|v| serde_json::to_string(v).ok());
-    if let Err(error) = repository
-        .queue_client_command(
+    let command_id = match repository
+        .queue_client_command_with_ttl(
             client_id,
             action,
             payload_str.as_deref(),
             &now,
             requested_by,
+            ttl_seconds,
         )
         .await
     {
+        Ok(command_id) => command_id,
+        Err(error) => {
         if error.strip_prefix("cooldown:").is_some() {
             let _ = repository
                 .record_audit_event(
@@ -8609,8 +8771,9 @@ async fn queue_repository_command(
                 )
                 .await;
         }
-        return Err(error);
-    }
+            return Err(error);
+        }
+    };
     if action == "start_display_preview" {
         let display = payload
             .and_then(|value| value.get("display_index"))
@@ -8641,18 +8804,32 @@ async fn queue_repository_command(
             &now,
         )
         .await;
+    let expires_at = chrono::DateTime::parse_from_rfc3339(&now)
+        .map(|ts| (ts.with_timezone(&Utc) + chrono::Duration::seconds(ttl_seconds)).to_rfc3339())
+        .ok();
     Ok(CommandRecord {
         client_id: client_id.to_string(),
         action: action.to_string(),
         payload: payload.cloned(),
         requested_at: now,
         requested_by: requested_by.map(|s| s.to_string()),
+        command_id: Some(command_id),
+        expires_at,
     })
 }
 
 fn command_queue_http_error(error: String) -> (StatusCode, String) {
     if error == "command_pending" {
         return (StatusCode::CONFLICT, "A client command is already pending".to_string());
+    }
+    if error == "command_queue_full" {
+        return (
+            StatusCode::CONFLICT,
+            "A client already has too many unfinished commands".to_string(),
+        );
+    }
+    if error.starts_with("ttl_seconds must be between") {
+        return (StatusCode::BAD_REQUEST, error);
     }
     if let Some(raw) = error.strip_prefix("cooldown:") {
         let retry_after = raw.parse::<u64>().unwrap_or(1).clamp(1, 86_400);
@@ -8780,12 +8957,13 @@ async fn set_client_command(
     Path(id): Path<String>,
     Json(payload): Json<CommandRequest>,
 ) -> Result<AxumJson<CommandRecord>, (StatusCode, String)> {
-    let rec = queue_repository_command(
+    let rec = queue_repository_command_with_ttl(
         &repository,
         &id,
         &payload.action,
         payload.payload.as_ref(),
         Some(&principal.username),
+        payload.ttl_seconds,
     )
     .await
     .map_err(command_queue_http_error)?;
@@ -8803,24 +8981,39 @@ async fn get_client_command(
         &headers,
     )
     .await?;
-    let row = repository
-        .get_client_command(&id)
-        .await
-        .map_err(|_| internal_server_error())?;
-
-    let record = row.map(|(client_id, action, payload_str, requested_at, requested_by)| {
-        let payload = payload_str
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        CommandRecord {
-            client_id,
-            action,
-            payload,
-            requested_at,
-            requested_by,
+    let now = Utc::now().to_rfc3339();
+    let claimed = match repository.claim_next_client_command(&id, &now).await {
+        Ok(claimed) => claimed,
+        Err(_error) => {
+            let _ = repository
+                .record_audit_event(
+                    Some(&id),
+                    Some("client"),
+                    "client_command_expire",
+                    Some(&id),
+                    "failure",
+                    Some("expired command could not be cleared"),
+                    &now,
+                )
+                .await;
+            return Err(internal_server_error());
         }
-    });
+    };
 
-    if let Some(record) = record {
+    if let Some(command) = claimed {
+        let payload = command
+            .payload
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        let record = CommandRecord {
+            client_id: command.client_id,
+            action: command.action,
+            payload,
+            requested_at: command.requested_at,
+            requested_by: command.requested_by,
+            command_id: Some(command.id),
+            expires_at: Some(command.expires_at),
+        };
         let poll_detail = format!("action={}", record.action);
         let _ = repository
             .record_audit_event(
@@ -8830,40 +9023,9 @@ async fn get_client_command(
                 Some(&record.client_id),
                 "success",
                 Some(&poll_detail),
-                &Utc::now().to_rfc3339(),
+                &now,
             )
             .await;
-        if command_is_stale(&record.requested_at) {
-            if let Err(_error) = repository
-                .delete_client_command_if_requested_at(&record.client_id, &record.requested_at)
-                .await
-            {
-                let _ = repository
-                    .record_audit_event(
-                        Some(&record.client_id),
-                        Some("client"),
-                        "client_command_expire",
-                        Some(&record.client_id),
-                        "failure",
-                        Some("expired command could not be cleared"),
-                        &Utc::now().to_rfc3339(),
-                    )
-                    .await;
-                return Err(internal_server_error());
-            }
-            let _ = repository
-                .record_audit_event(
-                    Some(&record.client_id),
-                    Some("client"),
-                    "client_command_expire",
-                    Some(&record.client_id),
-                    "success",
-                    Some(&format!("action={}", record.action)),
-                    &Utc::now().to_rfc3339(),
-                )
-                .await;
-            return Ok(AxumJson(None));
-        }
         let _ = repository
             .record_audit_event(
                 Some(&record.client_id),
@@ -8872,7 +9034,7 @@ async fn get_client_command(
                 Some(&record.client_id),
                 "success",
                 Some(&poll_detail),
-                &Utc::now().to_rfc3339(),
+                &now,
             )
             .await;
         Ok(AxumJson(Some(record)))
@@ -8927,7 +9089,7 @@ async fn acknowledge_client_command(
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     require_client_command_token(&repository, &id, &headers).await?;
     let now = Utc::now().to_rfc3339();
-    let rows = match repository.clear_client_command(&id).await {
+    let rows = match repository.ack_client_command(&id).await {
         Ok(rows) => rows,
         Err(_error) => {
             let _ = repository
@@ -8958,6 +9120,141 @@ async fn acknowledge_client_command(
     Ok(AxumJson(
         serde_json::json!({"cleared": rows, "client_id": id}),
     ))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ClientCommandHistoryQuery {
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+async fn list_client_commands(
+    State(repository): State<ClientRepository>,
+    Path(id): Path<String>,
+    Query(query): Query<ClientCommandHistoryQuery>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_client_identifier(&id)?;
+    if !repository
+        .client_exists(&id)
+        .await
+        .map_err(|_| internal_server_error())?
+    {
+        return Err((StatusCode::NOT_FOUND, "client not found".to_string()));
+    }
+    let limit = query.limit.unwrap_or(MAX_CLIENT_COMMAND_HISTORY).clamp(1, 200);
+    let rows = repository
+        .list_client_command_history(&id, limit)
+        .await
+        .map_err(|_| internal_server_error())?;
+    let now = Utc::now();
+    let commands = rows
+        .into_iter()
+        .map(|row| {
+            let status = command_history_status(&row, &now);
+            let payload = row
+                .payload
+                .as_deref()
+                .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok());
+            let result = row
+                .result_json
+                .as_deref()
+                .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok());
+            serde_json::json!({
+                "id": row.id,
+                "client_id": row.client_id,
+                "action": row.action,
+                "payload": payload,
+                "requested_by": row.requested_by,
+                "requested_at": row.requested_at,
+                "expires_at": row.expires_at,
+                "delivered_at": row.delivered_at,
+                "finished_at": row.finished_at,
+                "ok": row.ok,
+                "status": status,
+                "result": result,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(AxumJson(serde_json::json!({
+        "client_id": id,
+        "count": commands.len(),
+        "commands": commands,
+    })))
+}
+
+async fn cancel_client_command(
+    State(repository): State<ClientRepository>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+    Path((id, command_id)): Path<(String, String)>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_client_identifier(&id)?;
+    if command_id.trim().is_empty() || command_id.len() > 128 {
+        return Err((StatusCode::BAD_REQUEST, "invalid command identifier".to_string()));
+    }
+    if crate::maintenance::is_read_only() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance_read_only".to_string(),
+        ));
+    }
+    if !crate::middleware::role_has_capability(&principal.role, "manage_clients") {
+        return Err((StatusCode::FORBIDDEN, "manage_clients required".to_string()));
+    }
+    let now = Utc::now().to_rfc3339();
+    match repository
+        .cancel_queued_client_command(&id, &command_id, &now)
+        .await
+    {
+        Ok(true) => {
+            let _ = repository
+                .record_audit_event(
+                    Some(&principal.username),
+                    Some(&principal.role),
+                    "client_command_cancel",
+                    Some(&id),
+                    "success",
+                    Some("queued command cancelled"),
+                    &now,
+                )
+                .await;
+            Ok(AxumJson(serde_json::json!({
+                "cancelled": true,
+                "client_id": id,
+                "command_id": command_id,
+            })))
+        }
+        Ok(false) => {
+            let _ = repository
+                .record_audit_event(
+                    Some(&principal.username),
+                    Some(&principal.role),
+                    "client_command_cancel",
+                    Some(&id),
+                    "failure",
+                    Some("queued command was not cancellable"),
+                    &now,
+                )
+                .await;
+            Err((
+                StatusCode::CONFLICT,
+                "command is not a cancellable queued command".to_string(),
+            ))
+        }
+        Err(_error) => {
+            let _ = repository
+                .record_audit_event(
+                    Some(&principal.username),
+                    Some(&principal.role),
+                    "client_command_cancel",
+                    Some(&id),
+                    "failure",
+                    Some("command cancel failed"),
+                    &now,
+                )
+                .await;
+            Err(internal_server_error())
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -10240,7 +10537,7 @@ fn command_result_metadata(value: &serde_json::Value) -> (String, bool) {
 
 fn sanitized_command_result(value: &serde_json::Value) -> serde_json::Value {
     let mut result = serde_json::Map::new();
-    for key in ["action", "display_index", "ok", "started_at", "finished_at", "requested_at"] {
+    for key in ["action", "display_index", "ok", "started_at", "finished_at", "requested_at", "command_id"] {
         if let Some(field) = value.get(key) {
             match field {
                 serde_json::Value::String(text) => {
@@ -10646,6 +10943,29 @@ pub(crate) async fn register_client(
                 &now,
             )
             .await;
+        if let Some(result) = payload.last_command_result.as_ref() {
+            let command_id = result
+                .get("command_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && value.len() <= 128);
+            let finished_at = result
+                .get("finished_at")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(now.as_str());
+            let sanitized = sanitized_command_result(result);
+            if let Ok(result_json) = serde_json::to_string(&sanitized) {
+                let _ = repository
+                    .finish_client_command_result(
+                        &id,
+                        command_id,
+                        *ok,
+                        &result_json,
+                        finished_at,
+                    )
+                    .await;
+            }
+        }
     }
     if was_enrolled {
         let mut observations = nudge_registry().observed_layouts.lock().unwrap();
@@ -13286,6 +13606,332 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(body["name"], "After TTL");
         crate::response_cache::reset_for_test();
+    }
+
+    fn command_admin() -> crate::middleware::AuthenticatedPrincipal {
+        crate::middleware::AuthenticatedPrincipal {
+            username: "fleet-admin".to_string(),
+            role: "admin".to_string(),
+        }
+    }
+
+    fn command_operator() -> crate::middleware::AuthenticatedPrincipal {
+        crate::middleware::AuthenticatedPrincipal {
+            username: "fleet-operator".to_string(),
+            role: "operator".to_string(),
+        }
+    }
+
+    async fn register_command_client(repository: &ClientRepository, client_id: &str, token: &str) {
+        register_checkin_client(repository, client_id, token).await;
+    }
+
+    fn command_token_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-SCREENTRA-CLIENT-TOKEN",
+            token.parse().expect("client token header"),
+        );
+        headers
+    }
+
+    #[test]
+    fn client_command_ttl_defaults_and_bounds() {
+        assert_eq!(resolve_client_command_ttl("reload_layout", None).unwrap(), 180);
+        assert_eq!(
+            resolve_client_command_ttl("update_client", None).unwrap(),
+            7 * 24 * 3600
+        );
+        assert_eq!(resolve_client_command_ttl("reload_layout", Some(3600)).unwrap(), 3600);
+        assert!(resolve_client_command_ttl("reload_layout", Some(0)).is_err());
+        assert!(resolve_client_command_ttl("reload_layout", Some(7 * 24 * 3600 + 1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn client_command_history_queues_fifo_correlates_results_and_cancels() {
+        let repository = crate::test_db::repo().await;
+        let token = "e".repeat(32);
+        let client_id = "command-history-client";
+        register_command_client(&repository, client_id, &token).await;
+
+        let first = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "reload_layout".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue first")
+        .0;
+        let second = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "refresh_cache".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue second")
+        .0;
+        assert!(first.command_id.is_some());
+        assert_ne!(first.command_id, second.command_id);
+
+        let history = list_client_commands(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(ClientCommandHistoryQuery { limit: Some(10) }),
+        )
+        .await
+        .expect("history")
+        .0;
+        assert_eq!(history["count"], 2);
+        assert_eq!(history["commands"][0]["action"], "refresh_cache");
+        assert_eq!(history["commands"][1]["action"], "reload_layout");
+        assert_eq!(history["commands"][1]["status"], "queued");
+        assert_eq!(history["commands"][1]["requested_by"], "fleet-admin");
+
+        let delivered = get_client_command(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("poll")
+        .0
+        .expect("first command");
+        assert_eq!(delivered.action, "reload_layout");
+        assert_eq!(delivered.command_id, first.command_id);
+
+        let _ = acknowledge_client_command(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("ack first");
+
+        let payload: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+            "last_command_result": {
+                "action": "reload_layout",
+                "ok": true,
+                "command_id": first.command_id,
+                "finished_at": Utc::now().to_rfc3339(),
+                "message": "reloaded"
+            }
+        }))
+        .expect("result payload");
+        let state = RuntimeState::postgres(repository.postgres_store());
+        let _ = register_client(
+            State(state),
+            HeaderMap::new(),
+            Uri::from_static("/api/clients/register"),
+            Json(payload),
+        )
+        .await
+        .expect("report result");
+
+        let after_result = list_client_commands(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(ClientCommandHistoryQuery { limit: Some(10) }),
+        )
+        .await
+        .expect("history after result")
+        .0;
+        let first_row = after_result["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == first.command_id.clone().unwrap())
+            .expect("first history row");
+        assert_eq!(first_row["status"], "succeeded");
+        assert_eq!(first_row["result"]["ok"], true);
+
+        let delivered_second = get_client_command(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("poll second")
+        .0
+        .expect("second command");
+        assert_eq!(delivered_second.action, "refresh_cache");
+        let _ = acknowledge_client_command(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("ack second");
+
+        let legacy_payload: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+            "last_command_result": {
+                "action": "refresh_cache",
+                "ok": false,
+                "finished_at": Utc::now().to_rfc3339(),
+                "message": "legacy client omitted command_id"
+            }
+        }))
+        .expect("legacy result payload");
+        let state = RuntimeState::postgres(repository.postgres_store());
+        let _ = register_client(
+            State(state),
+            HeaderMap::new(),
+            Uri::from_static("/api/clients/register"),
+            Json(legacy_payload),
+        )
+        .await
+        .expect("legacy result");
+        let after_legacy = list_client_commands(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(ClientCommandHistoryQuery { limit: Some(10) }),
+        )
+        .await
+        .expect("history after legacy")
+        .0;
+        let second_row = after_legacy["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == second.command_id.clone().unwrap())
+            .expect("second history row");
+        assert_eq!(second_row["status"], "failed");
+
+        let queued = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "restart_renderer".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue cancel target")
+        .0;
+        let cancelled = cancel_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path((client_id.to_string(), queued.command_id.clone().unwrap())),
+        )
+        .await
+        .expect("cancel queued")
+        .0;
+        assert_eq!(cancelled["cancelled"], true);
+
+        let forbidden = cancel_client_command(
+            State(repository.clone()),
+            Extension(command_operator()),
+            Path((client_id.to_string(), queued.command_id.clone().unwrap())),
+        )
+        .await
+        .expect_err("operator cannot cancel");
+        assert_eq!(forbidden.0, StatusCode::FORBIDDEN);
+
+        let queued_ro = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "restart_kiosk".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue read-only cancel target")
+        .0;
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let maint = crate::maintenance::TestGuard::activate();
+        maint.enable(Some("command cancel"));
+        let blocked = cancel_client_command(
+            State(repository),
+            Extension(command_admin()),
+            Path((client_id.to_string(), queued_ro.command_id.unwrap())),
+        )
+        .await
+        .expect_err("read-only blocks cancel");
+        assert_eq!(blocked.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn longer_lived_update_client_survives_legacy_ttl_and_expires_after_deadline() {
+        let repository = crate::test_db::repo().await;
+        let token = "f".repeat(32);
+        let client_id = "command-ttl-client";
+        register_command_client(&repository, client_id, &token).await;
+        let queued = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "update_client".into(),
+                payload: None,
+                ttl_seconds: None,
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue update")
+        .0;
+        let expires = chrono::DateTime::parse_from_rfc3339(queued.expires_at.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        let requested = chrono::DateTime::parse_from_rfc3339(&queued.requested_at)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(expires.signed_duration_since(requested).num_seconds() > 180);
+
+        repository
+            .postgres_store()
+            .client_for_tests()
+            .await
+            .execute(
+                "UPDATE client_command_log SET expires_at=$2 WHERE id=$1",
+                &[&queued.command_id.clone().unwrap(), &"2020-01-01T00:00:00Z"],
+            )
+            .await
+            .expect("force expiry");
+        let delivered = get_client_command(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("poll expired")
+        .0;
+        assert!(delivered.is_none());
+        let history = list_client_commands(
+            State(repository),
+            Path(client_id.to_string()),
+            Query(ClientCommandHistoryQuery { limit: Some(5) }),
+        )
+        .await
+        .expect("expired history")
+        .0;
+        assert_eq!(history["commands"][0]["status"], "expired");
     }
 }
 

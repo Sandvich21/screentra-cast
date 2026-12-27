@@ -100,10 +100,12 @@ ALLOWED_CLIENT_COMMAND_ACTIONS = (
     'client_service_transcribe_request',
 )
 _ALLOWED_PENDING_COMMAND_FIELDS = frozenset({
-    'client_id', 'action', 'payload', 'requested_at', 'requested_by',
+    'client_id', 'action', 'payload', 'requested_at', 'requested_by', 'command_id',
+    'expires_at',
 })
 MAX_REQUESTED_AT_BYTES = 64
 MAX_REQUESTED_BY_BYTES = 128
+MAX_COMMAND_ID_BYTES = 128
 
 
 def _validate_client_service_identifier(value, field):
@@ -171,6 +173,20 @@ def validate_pending_command(spec, expected_client_id):
                 len(requested_by.encode('utf-8')) > MAX_REQUESTED_BY_BYTES or
                 any(ord(char) < 32 or ord(char) == 127 for char in requested_by)):
             raise ValueError('pending command requested_by is invalid')
+    if 'command_id' in spec:
+        command_id = spec['command_id']
+        if command_id is not None and (
+                not isinstance(command_id, str) or not command_id or
+                len(command_id.encode('utf-8')) > MAX_COMMAND_ID_BYTES or
+                any(ord(char) < 32 or ord(char) == 127 for char in command_id)):
+            raise ValueError('pending command command_id is invalid')
+    if 'expires_at' in spec:
+        expires_at = spec['expires_at']
+        if expires_at is not None and (
+                not isinstance(expires_at, str) or not expires_at or
+                len(expires_at.encode('utf-8')) > MAX_REQUESTED_AT_BYTES or
+                any(ord(char) < 32 or ord(char) == 127 for char in expires_at)):
+            raise ValueError('pending command expires_at is invalid')
     action = spec.get('action')
     if action not in ALLOWED_CLIENT_COMMAND_ACTIONS:
         raise ValueError(f'unsupported client command action: {action}')
@@ -2478,6 +2494,8 @@ def main() -> int:
                 'client_id': ctx['client_id'] or None,
                 'requested_at': spec.get('requested_at') if isinstance(spec, dict) else None,
             }
+            if isinstance(spec, dict) and spec.get('command_id'):
+                result['command_id'] = spec.get('command_id')
             _atomic_write_text(result_path, json.dumps(result, indent=2))
             try: pending_path.unlink()
             except Exception: pass
@@ -2487,6 +2505,8 @@ def main() -> int:
         result['finished_at'] = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat() + 'Z'
         result['client_id'] = ctx['client_id'] or None
         result['requested_at'] = spec.get('requested_at')
+        if spec.get('command_id'):
+            result['command_id'] = spec.get('command_id')
         _atomic_write_text(result_path, json.dumps(result, indent=2))
         try: pending_path.unlink()
         except Exception: pass

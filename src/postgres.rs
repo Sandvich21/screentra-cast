@@ -26,6 +26,71 @@ use tokio_postgres::Client;
 use uuid::Uuid;
 
 const MAX_TABLE_ROWS: u32 = 10_000;
+const CLIENT_COMMAND_TTL_SECS: i64 = 180;
+const UPDATE_CLIENT_COMMAND_TTL_SECS: i64 = 7 * 24 * 3600;
+const MAX_CLIENT_COMMAND_TTL_SECS: i64 = 7 * 24 * 3600;
+const MAX_QUEUED_CLIENT_COMMANDS: i64 = 32;
+const MAX_CLIENT_COMMAND_HISTORY: i64 = 200;
+
+fn default_client_command_ttl_seconds(action: &str) -> i64 {
+    if action == "update_client" {
+        UPDATE_CLIENT_COMMAND_TTL_SECS
+    } else {
+        CLIENT_COMMAND_TTL_SECS
+    }
+}
+
+fn command_timestamp_expired(expires_at: &str, now: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(expires_at),
+        chrono::DateTime::parse_from_rfc3339(now),
+    ) {
+        (Ok(expires), Ok(now)) => expires <= now,
+        _ => expires_at <= now,
+    }
+}
+
+fn command_expires_at(requested_at: &str, ttl_seconds: i64) -> String {
+    chrono::DateTime::parse_from_rfc3339(requested_at)
+        .map(|ts| {
+            (ts.with_timezone(&chrono::Utc) + chrono::Duration::seconds(ttl_seconds)).to_rfc3339()
+        })
+        .unwrap_or_else(|_| {
+            (chrono::Utc::now() + chrono::Duration::seconds(ttl_seconds)).to_rfc3339()
+        })
+}
+
+/// One row from `client_command_log`.
+#[derive(Debug, Clone)]
+pub struct ClientCommandLogRow {
+    pub id: String,
+    pub client_id: String,
+    pub action: String,
+    pub payload: Option<String>,
+    pub requested_by: Option<String>,
+    pub requested_at: String,
+    pub expires_at: String,
+    pub delivered_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub ok: Option<bool>,
+    pub result_json: Option<String>,
+}
+
+fn client_command_log_from_row(row: &tokio_postgres::Row) -> Result<ClientCommandLogRow, String> {
+    Ok(ClientCommandLogRow {
+        id: row.col(0)?,
+        client_id: row.col(1)?,
+        action: row.col(2)?,
+        payload: row.col(3)?,
+        requested_by: row.col(4)?,
+        requested_at: row.col(5)?,
+        expires_at: row.col(6)?,
+        delivered_at: row.col(7)?,
+        finished_at: row.col(8)?,
+        ok: row.col(9)?,
+        result_json: row.col(10)?,
+    })
+}
 
 const DATABASE_URL_ENV: &str = "SIGNAGE_DATABASE_URL";
 const INITIAL_SCHEMA: &str = include_str!("../migrations/postgres/0001_initial.sql");
@@ -61,6 +126,8 @@ const SERVER_RUNTIME_STATE_MIGRATION: &str =
     include_str!("../migrations/postgres/0031_server_runtime_state.sql");
 const CLIENT_SITE_TAGS_MIGRATION: &str =
     include_str!("../migrations/postgres/0032_client_site_tags.sql");
+const CLIENT_COMMAND_HISTORY_MIGRATION: &str =
+    include_str!("../migrations/postgres/0033_client_command_history.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -1125,13 +1192,19 @@ impl PostgresStore {
             .await
             .map_err(|error| format!("clear targeted display command: {error}"))?;
         if targeted > 0 {
+            let now = chrono::Utc::now().to_rfc3339();
+            let _ = self
+                .db()
+                .await?
+                .execute(
+                    "UPDATE client_command_log SET expires_at=$2 WHERE client_id=$1 AND finished_at IS NULL AND delivered_at IS NULL AND payload IS NOT NULL AND (payload::jsonb ->> 'display_index')=$3",
+                    &[&client_id, &now, &index],
+                )
+                .await;
+            let _ = self.promote_next_client_command(&client_id).await;
             return Ok(targeted as usize);
         }
-        self.db().await?
-            .execute("DELETE FROM client_commands WHERE client_id=$1", &[&client_id])
-            .await
-            .map(|rows| rows as usize)
-            .map_err(|error| format!("clear client display command: {error}"))
+        self.clear_client_command(&client_id).await
     }
 
     pub async fn virtual_client_round_trip_probe(&self) -> Result<(), String> {
@@ -1158,7 +1231,7 @@ impl PostgresStore {
         if self.bulk_set_display_layout(&id, None).await? != 1 || self.get_display_config(&id, 0).await?.0.as_deref() != Some("virtual-layout") {
             return Err("bulk display layout fallback mismatch".into());
         }
-        self.queue_client_command(&id, "reload_layout", Some(r#"{"display_index":0}"#), "2026-01-01T00:00:00Z", Some("probe")).await?;
+        self.queue_client_command(&id, "reload_layout", Some(r#"{"display_index":0}"#), &chrono::Utc::now().to_rfc3339(), Some("probe")).await?;
         if self.clear_client_display_command(&id, 0).await? != 1 || self.get_client_command(&id).await?.is_some() {
             return Err("targeted display command cleanup mismatch".into());
         }
@@ -1547,68 +1620,88 @@ impl PostgresStore {
         requested_at: &str,
         requested_by: Option<&str>,
     ) -> Result<(), String> {
+        self.queue_client_command_with_ttl(
+            client_id,
+            action,
+            payload,
+            requested_at,
+            requested_by,
+            default_client_command_ttl_seconds(action),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn queue_client_command_with_ttl(
+        &self,
+        client_id: &str,
+        action: &str,
+        payload: Option<&str>,
+        requested_at: &str,
+        requested_by: Option<&str>,
+        ttl_seconds: i64,
+    ) -> Result<String, String> {
         let burst_limit = crate::rate_limit::CLIENT_COMMAND_BURST_LIMIT;
-        // `$7` is used in PostgreSQL as a double-precision interval multiplier.
+        // `$6` is used in PostgreSQL as a double-precision interval multiplier.
         // Keep the policy constant integral for cooldown messages, but
         // bind the PostgreSQL parameter as f64 so tokio-postgres accepts float8.
         let cooldown_secs = crate::rate_limit::CLIENT_COMMAND_BURST_COOLDOWN_SECS as f64;
         let payload_param = payload.map(str::to_owned);
         let requested_by_param = requested_by.map(str::to_owned);
-        if self
-            .db().await?
-            .query_opt("SELECT 1 FROM client_commands WHERE client_id=$1", &[&client_id])
+        let ttl_seconds = ttl_seconds.clamp(1, MAX_CLIENT_COMMAND_TTL_SECS);
+        let expires_at = command_expires_at(requested_at, ttl_seconds);
+        self.expire_stale_client_commands(client_id, requested_at).await?;
+        let unfinished: i64 = self
+            .db()
+            .await?
+            .query_one(
+                "SELECT count(*) FROM client_command_log WHERE client_id=$1 AND finished_at IS NULL AND expires_at::timestamptz > $2::text::timestamptz",
+                &[&client_id, &requested_at],
+            )
             .await
-            .map_err(|error| format!("check pending client command: {error}"))?
-            .is_some()
-        {
-            return Err("command_pending".to_string());
+            .map_err(|error| format!("count pending client commands: {error}"))?
+            .col(0)?;
+        if unfinished >= MAX_QUEUED_CLIENT_COMMANDS {
+            return Err("command_queue_full".to_string());
         }
-        let rows = self
-            .db().await?
+        let cooldown_rows = self
+            .db()
+            .await?
             .execute(
-                r#"WITH eligible AS (
-                    INSERT INTO client_command_cooldowns
+                r#"INSERT INTO client_command_cooldowns
                         (client_id, action, last_requested_at, burst_started_at, burst_count, cooldown_until)
-                    VALUES ($1, $2, $4, NOW()::text, 1, NULL)
+                    VALUES ($1, $2, $3, NOW()::text, 1, NULL)
                     ON CONFLICT (client_id, action) DO UPDATE
                     SET last_requested_at = EXCLUDED.last_requested_at,
                         burst_started_at = CASE
                             WHEN client_command_cooldowns.burst_started_at IS NULL
-                                 OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($7::double precision * interval '1 second')
+                                 OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($5::double precision * interval '1 second')
                             THEN NOW()::text
                             ELSE client_command_cooldowns.burst_started_at
                         END,
                         burst_count = CASE
                             WHEN client_command_cooldowns.burst_started_at IS NULL
-                                 OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($7::double precision * interval '1 second')
+                                 OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($5::double precision * interval '1 second')
                             THEN 1
                             ELSE client_command_cooldowns.burst_count + 1
                         END,
                         cooldown_until = CASE
                             WHEN client_command_cooldowns.burst_started_at IS NULL
-                                 OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($7::double precision * interval '1 second')
+                                 OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($5::double precision * interval '1 second')
                             THEN NULL
-                            WHEN client_command_cooldowns.burst_count + 1 >= $6::bigint
-                            THEN (NOW() + ($7::double precision * interval '1 second'))::text
+                            WHEN client_command_cooldowns.burst_count + 1 >= $4::bigint
+                            THEN (NOW() + ($5::double precision * interval '1 second'))::text
                             ELSE NULL
                         END
                     WHERE (client_command_cooldowns.cooldown_until IS NULL
                            OR client_command_cooldowns.cooldown_until::timestamptz <= NOW())
                       AND (client_command_cooldowns.burst_started_at IS NULL
-                           OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($7::double precision * interval '1 second')
-                           OR client_command_cooldowns.burst_count < $6::bigint)
-                    RETURNING 1
-                )
-                INSERT INTO client_commands (client_id, action, payload, requested_at, requested_by)
-                SELECT $1, $2, $3, $4, $5 FROM eligible
-                WHERE NOT EXISTS (SELECT 1 FROM client_commands WHERE client_id=$1)
-                ON CONFLICT (client_id) DO NOTHING"#,
+                           OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($5::double precision * interval '1 second')
+                           OR client_command_cooldowns.burst_count < $4::bigint)"#,
                 &[
                     &client_id,
                     &action,
-                    &payload_param,
                     &requested_at,
-                    &requested_by_param,
                     &burst_limit,
                     &cooldown_secs,
                 ],
@@ -1633,19 +1726,28 @@ impl PostgresStore {
                 }
                 format!("queue client command: {error}")
             })?;
-        if rows == 0 {
-            if self
-                .db().await?
-                .query_opt("SELECT 1 FROM client_commands WHERE client_id=$1", &[&client_id])
-                .await
-                .map_err(|error| format!("check queued client command: {error}"))?
-                .is_some()
-            {
-                return Err("command_pending".to_string());
-            }
+        if cooldown_rows == 0 {
             return Err(format!("cooldown:{cooldown_secs}"));
         }
-        Ok(())
+        let command_id = Uuid::new_v4().to_string();
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_command_log (id, client_id, action, payload, requested_by, requested_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                &[
+                    &command_id,
+                    &client_id,
+                    &action,
+                    &payload_param,
+                    &requested_by_param,
+                    &requested_at,
+                    &expires_at,
+                ],
+            )
+            .await
+            .map_err(|error| format!("record client command history: {error}"))?;
+        self.promote_next_client_command(client_id).await?;
+        Ok(command_id)
     }
 
     pub async fn get_client_command(
@@ -1673,27 +1775,357 @@ impl PostgresStore {
             .map_err(|error| format!("get client command: {error}"))
     }
 
+    pub async fn expire_stale_client_commands(
+        &self,
+        client_id: &str,
+        now: &str,
+    ) -> Result<usize, String> {
+        let expired = self
+            .db()
+            .await?
+            .execute(
+                "UPDATE client_command_log SET expires_at=$2 WHERE client_id=$1 AND finished_at IS NULL AND expires_at::timestamptz <= $3::text::timestamptz",
+                &[&client_id, &now, &now],
+            )
+            .await
+            .map_err(|error| format!("expire client commands: {error}"))? as usize;
+        if expired > 0 {
+            self.db()
+                .await?
+                .execute(
+                    "DELETE FROM client_commands WHERE client_id=$1 AND requested_at IN (SELECT requested_at FROM client_command_log WHERE client_id=$1 AND finished_at IS NULL AND expires_at::timestamptz <= $2::text::timestamptz)",
+                    &[&client_id, &now],
+                )
+                .await
+                .map_err(|error| format!("clear expired client command slot: {error}"))?;
+            self.promote_next_client_command(client_id).await?;
+        }
+        Ok(expired)
+    }
+
+    pub async fn promote_next_client_command(&self, client_id: &str) -> Result<(), String> {
+        if self.get_client_command(client_id).await?.is_some() {
+            return Ok(());
+        }
+        let next = self
+            .db()
+            .await?
+            .query_opt(
+                "SELECT id, client_id, action, payload, requested_by, requested_at, expires_at, delivered_at, finished_at, ok, result_json
+                 FROM client_command_log
+                 WHERE client_id=$1 AND finished_at IS NULL AND delivered_at IS NULL AND expires_at::timestamptz > NOW()
+                 ORDER BY requested_at ASC, id ASC
+                 LIMIT 1",
+                &[&client_id],
+            )
+            .await
+            .map_err(|error| format!("select next client command: {error}"))?;
+        let Some(row) = next else {
+            return Ok(());
+        };
+        let command = client_command_log_from_row(&row)?;
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_commands (client_id, action, payload, requested_at, requested_by) VALUES ($1,$2,$3,$4,$5)
+                 ON CONFLICT (client_id) DO NOTHING",
+                &[
+                    &command.client_id,
+                    &command.action,
+                    &command.payload,
+                    &command.requested_at,
+                    &command.requested_by,
+                ],
+            )
+            .await
+            .map_err(|error| format!("promote client command: {error}"))?;
+        Ok(())
+    }
+
+    pub async fn claim_next_client_command(
+        &self,
+        client_id: &str,
+        now: &str,
+    ) -> Result<Option<ClientCommandLogRow>, String> {
+        self.expire_stale_client_commands(client_id, now).await?;
+        self.ensure_legacy_slot_logged(client_id).await?;
+        self.promote_next_client_command(client_id).await?;
+        let Some((_, action, payload, requested_at, requested_by)) =
+            self.get_client_command(client_id).await?
+        else {
+            return Ok(None);
+        };
+        let existing = self
+            .db()
+            .await?
+            .query_opt(
+                "SELECT id, client_id, action, payload, requested_by, requested_at, expires_at, delivered_at, finished_at, ok, result_json
+                 FROM client_command_log
+                 WHERE client_id=$1 AND action=$2 AND requested_at=$3 AND finished_at IS NULL
+                 ORDER BY requested_at ASC, id ASC
+                 LIMIT 1",
+                &[&client_id, &action, &requested_at],
+            )
+            .await
+            .map_err(|error| format!("load claimed client command: {error}"))?;
+        let mut command = if let Some(row) = existing {
+            client_command_log_from_row(&row)?
+        } else {
+            let id = Uuid::new_v4().to_string();
+            let expires_at = command_expires_at(&requested_at, default_client_command_ttl_seconds(&action));
+            self.db()
+                .await?
+                .execute(
+                    "INSERT INTO client_command_log (id, client_id, action, payload, requested_by, requested_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                    &[&id, &client_id, &action, &payload, &requested_by, &requested_at, &expires_at],
+                )
+                .await
+                .map_err(|error| format!("backfill client command history: {error}"))?;
+            ClientCommandLogRow {
+                id,
+                client_id: client_id.to_string(),
+                action,
+                payload,
+                requested_by,
+                requested_at,
+                expires_at,
+                delivered_at: None,
+                finished_at: None,
+                ok: None,
+                result_json: None,
+            }
+        };
+        if command_timestamp_expired(&command.expires_at, now) {
+            self.expire_stale_client_commands(client_id, now).await?;
+            let _ = self
+                .db()
+                .await?
+                .execute(
+                    "DELETE FROM client_commands WHERE client_id=$1 AND requested_at=$2",
+                    &[&client_id, &command.requested_at],
+                )
+                .await;
+            self.promote_next_client_command(client_id).await?;
+            return Ok(None);
+        }
+        if command.delivered_at.is_none() {
+            self.db()
+                .await?
+                .execute(
+                    "UPDATE client_command_log SET delivered_at=$2 WHERE id=$1 AND delivered_at IS NULL",
+                    &[&command.id, &now],
+                )
+                .await
+                .map_err(|error| format!("mark client command delivered: {error}"))?;
+            command.delivered_at = Some(now.to_string());
+        }
+        Ok(Some(command))
+    }
+
+    async fn ensure_legacy_slot_logged(&self, client_id: &str) -> Result<(), String> {
+        let Some((_, action, payload, requested_at, requested_by)) =
+            self.get_client_command(client_id).await?
+        else {
+            return Ok(());
+        };
+        let exists = self
+            .db()
+            .await?
+            .query_opt(
+                "SELECT 1 FROM client_command_log WHERE client_id=$1 AND action=$2 AND requested_at=$3",
+                &[&client_id, &action, &requested_at],
+            )
+            .await
+            .map_err(|error| format!("check legacy client command history: {error}"))?
+            .is_some();
+        if exists {
+            return Ok(());
+        }
+        let id = Uuid::new_v4().to_string();
+        let expires_at = command_expires_at(&requested_at, default_client_command_ttl_seconds(&action));
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_command_log (id, client_id, action, payload, requested_by, requested_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                &[&id, &client_id, &action, &payload, &requested_by, &requested_at, &expires_at],
+            )
+            .await
+            .map_err(|error| format!("backfill legacy client command: {error}"))?;
+        Ok(())
+    }
+
+    pub async fn finish_client_command_result(
+        &self,
+        client_id: &str,
+        command_id: Option<&str>,
+        ok: bool,
+        result_json: &str,
+        finished_at: &str,
+    ) -> Result<Option<String>, String> {
+        let target_id = if let Some(command_id) = command_id.filter(|value| !value.is_empty()) {
+            self.db()
+                .await?
+                .query_opt(
+                    "SELECT id FROM client_command_log WHERE client_id=$1 AND id=$2",
+                    &[&client_id, &command_id],
+                )
+                .await
+                .map_err(|error| format!("lookup client command result: {error}"))?
+                .map(|row| row.col::<String>(0))
+                .transpose()?
+        } else {
+            None
+        };
+        let target_id = if target_id.is_some() {
+            target_id
+        } else {
+            self.db()
+                .await?
+                .query_opt(
+                    "SELECT id FROM client_command_log
+                     WHERE client_id=$1 AND finished_at IS NULL AND delivered_at IS NOT NULL
+                     ORDER BY delivered_at DESC, requested_at DESC, id DESC
+                     LIMIT 1",
+                    &[&client_id],
+                )
+                .await
+                .map_err(|error| format!("fallback client command result: {error}"))?
+                .map(|row| row.col::<String>(0))
+                .transpose()?
+        };
+        let Some(target_id) = target_id else {
+            return Ok(None);
+        };
+        self.db()
+            .await?
+            .execute(
+                "UPDATE client_command_log SET finished_at=$2, ok=$3, result_json=$4 WHERE id=$1 AND client_id=$5 AND finished_at IS NULL",
+                &[&target_id, &finished_at, &ok, &result_json, &client_id],
+            )
+            .await
+            .map_err(|error| format!("store client command result: {error}"))?;
+        Ok(Some(target_id))
+    }
+
+    pub async fn list_client_command_history(
+        &self,
+        client_id: &str,
+        limit: i64,
+    ) -> Result<Vec<ClientCommandLogRow>, String> {
+        let limit = limit.clamp(1, MAX_CLIENT_COMMAND_HISTORY);
+        let now = chrono::Utc::now().to_rfc3339();
+        self.expire_stale_client_commands(client_id, &now).await?;
+        self.db()
+            .await?
+            .query(
+                "SELECT id, client_id, action, payload, requested_by, requested_at, expires_at, delivered_at, finished_at, ok, result_json
+                 FROM client_command_log
+                 WHERE client_id=$1
+                 ORDER BY requested_at DESC, id DESC
+                 LIMIT $2",
+                &[&client_id, &limit],
+            )
+            .await
+            .map_err(|error| format!("list client command history: {error}"))?
+            .into_iter()
+            .map(|row| client_command_log_from_row(&row))
+            .collect()
+    }
+
+    pub async fn cancel_queued_client_command(
+        &self,
+        client_id: &str,
+        command_id: &str,
+        now: &str,
+    ) -> Result<bool, String> {
+        let updated = self
+            .db()
+            .await?
+            .execute(
+                "UPDATE client_command_log SET expires_at=$3 WHERE client_id=$1 AND id=$2 AND finished_at IS NULL AND delivered_at IS NULL AND expires_at::timestamptz > $4::text::timestamptz",
+                &[&client_id, &command_id, &now, &now],
+            )
+            .await
+            .map_err(|error| format!("cancel client command: {error}"))?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        self.db()
+            .await?
+            .execute(
+                "DELETE FROM client_commands WHERE client_id=$1 AND requested_at = (SELECT requested_at FROM client_command_log WHERE id=$2)",
+                &[&client_id, &command_id],
+            )
+            .await
+            .map_err(|error| format!("clear cancelled client command slot: {error}"))?;
+        self.promote_next_client_command(client_id).await?;
+        Ok(true)
+    }
+
     pub async fn delete_client_command_if_requested_at(
         &self,
         client_id: &str,
         requested_at: &str,
     ) -> Result<usize, String> {
-        self.db().await?
+        let rows = self
+            .db()
+            .await?
             .execute(
                 "DELETE FROM client_commands WHERE client_id=$1 AND requested_at=$2",
                 &[&client_id, &requested_at],
             )
             .await
             .map(|rows| rows as usize)
-            .map_err(|error| format!("delete client command: {error}"))
+            .map_err(|error| format!("delete client command: {error}"))?;
+        if rows > 0 {
+            let now = chrono::Utc::now().to_rfc3339();
+            let _ = self
+                .db()
+                .await?
+                .execute(
+                    "UPDATE client_command_log SET expires_at=$3 WHERE client_id=$1 AND requested_at=$2 AND finished_at IS NULL",
+                    &[&client_id, &requested_at, &now],
+                )
+                .await;
+            self.promote_next_client_command(client_id).await?;
+        }
+        Ok(rows)
     }
 
-    pub async fn clear_client_command(&self, client_id: &str) -> Result<usize, String> {
-        self.db().await?
+    pub async fn ack_client_command(&self, client_id: &str) -> Result<usize, String> {
+        let rows = self
+            .db()
+            .await?
             .execute("DELETE FROM client_commands WHERE client_id=$1", &[&client_id])
             .await
             .map(|rows| rows as usize)
-            .map_err(|error| format!("clear client command: {error}"))
+            .map_err(|error| format!("ack client command: {error}"))?;
+        self.promote_next_client_command(client_id).await?;
+        Ok(rows)
+    }
+
+    pub async fn clear_client_command(&self, client_id: &str) -> Result<usize, String> {
+        let slot = self.get_client_command(client_id).await?;
+        let rows = self
+            .db()
+            .await?
+            .execute("DELETE FROM client_commands WHERE client_id=$1", &[&client_id])
+            .await
+            .map(|rows| rows as usize)
+            .map_err(|error| format!("clear client command: {error}"))?;
+        if let Some((_, _, _, requested_at, _)) = slot {
+            let now = chrono::Utc::now().to_rfc3339();
+            let _ = self
+                .db()
+                .await?
+                .execute(
+                    "UPDATE client_command_log SET expires_at=$3 WHERE client_id=$1 AND requested_at=$2 AND finished_at IS NULL AND delivered_at IS NULL",
+                    &[&client_id, &requested_at, &now],
+                )
+                .await;
+        }
+        self.promote_next_client_command(client_id).await?;
+        Ok(rows)
     }
 
     pub async fn client_command_round_trip_probe(&self) -> Result<(), String> {
@@ -1722,16 +2154,17 @@ impl PostgresStore {
             client_auth_token_hash: None,
         };
         self.register_client(&client, &[]).await?;
-        self.queue_client_command(&id, "restart", Some("{\"scope\":\"kiosk\"}"), "2026-01-01T00:00:00Z", Some("probe"))
+        let first_at = chrono::Utc::now().to_rfc3339();
+        let second_at = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        let third_at = (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+        let fourth_at = (chrono::Utc::now() + chrono::Duration::seconds(3)).to_rfc3339();
+        self.queue_client_command(&id, "restart", Some("{\"scope\":\"kiosk\"}"), &first_at, Some("probe"))
             .await?;
         let command = self.get_client_command(&id).await?.ok_or("queued command missing")?;
         if command.1 != "restart" || command.2.as_deref() != Some("{\"scope\":\"kiosk\"}") || command.4.as_deref() != Some("probe") {
             return Err("client command round-trip mismatch".into());
         }
-        let pending = self.queue_client_command(&id, "audio_set_volume", None, "2026-01-01T00:01:00Z", None).await;
-        if !matches!(pending, Err(ref error) if error == "command_pending") {
-            return Err("pending client command was not preserved".into());
-        }
+        self.queue_client_command(&id, "audio_set_volume", None, &second_at, None).await?;
         let retained = self.get_client_command(&id).await?.ok_or("retained command missing")?;
         if retained.1 != "restart" || retained.2.as_deref() != Some("{\"scope\":\"kiosk\"}") {
             return Err("pending client command changed unexpectedly".into());
@@ -1739,14 +2172,21 @@ impl PostgresStore {
         if self.delete_client_command_if_requested_at(&id, "wrong-time").await? != 0 {
             return Err("conditional command delete removed the wrong row".into());
         }
-        if self.delete_client_command_if_requested_at(&id, "2026-01-01T00:00:00Z").await? != 1 {
+        if self.delete_client_command_if_requested_at(&id, &first_at).await? != 1 {
             return Err("conditional command delete affected the wrong number of rows".into());
         }
-        self.queue_client_command(&id, "restart", None, "2026-01-01T00:02:00Z", None).await?;
+        let promoted = self.get_client_command(&id).await?.ok_or("queued follow-up command missing")?;
+        if promoted.1 != "audio_set_volume" {
+            return Err("follow-up client command was not promoted".into());
+        }
+        if self.clear_client_command(&id).await? != 1 {
+            return Err("client command clear round-trip mismatch".into());
+        }
+        self.queue_client_command(&id, "restart", None, &third_at, None).await?;
         if self.clear_client_command(&id).await? != 1 || self.get_client_command(&id).await?.is_some() {
             return Err("client command clear round-trip mismatch".into());
         }
-        self.queue_client_command(&id, "restart", None, "2026-01-01T00:03:00Z", None).await?;
+        self.queue_client_command(&id, "restart", None, &fourth_at, None).await?;
         if self.get_client_command(&id).await?.is_none() {
             return Err("client command missing before client deletion".into());
         }
@@ -1756,11 +2196,14 @@ impl PostgresStore {
         let remaining_commands: i64 = self.db().await?.query_one(
             "SELECT count(*) FROM client_commands WHERE client_id=$1", &[&id]
         ).await.map_err(|error| format!("check command cleanup: {error}"))?.col(0)?;
+        let remaining_history: i64 = self.db().await?.query_one(
+            "SELECT count(*) FROM client_command_log WHERE client_id=$1", &[&id]
+        ).await.map_err(|error| format!("check command history cleanup: {error}"))?.col(0)?;
         let remaining_cooldowns: i64 = self.db().await?.query_one(
             "SELECT count(*) FROM client_command_cooldowns WHERE client_id=$1", &[&id]
         ).await.map_err(|error| format!("check cooldown cleanup: {error}"))?.col(0)?;
-        if remaining_commands != 0 || remaining_cooldowns != 0 {
-            return Err(format!("client command cleanup left {remaining_commands} commands and {remaining_cooldowns} cooldowns"));
+        if remaining_commands != 0 || remaining_history != 0 || remaining_cooldowns != 0 {
+            return Err(format!("client command cleanup left {remaining_commands} commands, {remaining_history} history rows, and {remaining_cooldowns} cooldowns"));
         }
         Ok(())
     }
@@ -3694,6 +4137,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0030_client_addon_status", CLIENT_ADDON_STATUS_MIGRATION),
         ("0031_server_runtime_state", SERVER_RUNTIME_STATE_MIGRATION),
         ("0032_client_site_tags", CLIENT_SITE_TAGS_MIGRATION),
+        ("0033_client_command_history", CLIENT_COMMAND_HISTORY_MIGRATION),
     ]
 }
 

@@ -778,6 +778,22 @@ html[data-theme="classic"] {
 .client-lastcmd-meta { display:flex; flex-wrap:wrap; gap:.45rem; color:var(--accent-muted); font-size:.72rem; }
 .client-lastcmd-meta span { background:rgba(2,6,23,.55); padding:.18rem .5rem; border-radius:6px; border:1px solid rgba(148,163,184,.18); }
 
+/* Connected Clients command history */
+.client-command-history-panel { margin-top:.65rem; }
+.client-cmdhist-empty { color:var(--accent-muted); font-size:.82rem; margin:.25rem 0 .5rem; }
+.client-cmdhist-list { display:flex; flex-direction:column; gap:.5rem; }
+.client-cmdhist-row { border-radius:10px; padding:.55rem .75rem; border:1px solid rgba(148,163,184,.18); background:var(--card-bg); }
+.client-cmdhist-main { display:flex; justify-content:space-between; align-items:baseline; gap:.5rem; }
+.client-cmdhist-action { font-weight:600; color:var(--btn-ghost-text); font-size:.92rem; }
+.client-cmdhist-badge { font-size:.72rem; padding:.18rem .5rem; border-radius:999px; letter-spacing:.06em; text-transform:uppercase; }
+.client-cmdhist-queued { background:rgba(125,211,252,.18); color:#7dd3fc; }
+.client-cmdhist-delivered { background:rgba(251,191,36,.18); color:#fbbf24; }
+.client-cmdhist-succeeded { background:rgba(74,222,128,.25); color:var(--accent-green); }
+.client-cmdhist-failed, .client-cmdhist-expired { background:rgba(248,113,113,.25); color:var(--accent-red); }
+.client-cmdhist-meta { display:flex; flex-wrap:wrap; gap:.45rem; color:var(--accent-muted); font-size:.72rem; margin-top:.35rem; }
+.client-cmdhist-meta span { background:rgba(2,6,23,.55); padding:.18rem .5rem; border-radius:6px; border:1px solid rgba(148,163,184,.18); }
+.client-cmdhist-result { color:var(--status-not-enrolled-text); font-size:.85rem; margin:.35rem 0; word-break:break-word; }
+
 /* Connected Clients multi-display UI v11 */
 .client-displays-section { margin-top:.65rem; }
 .client-displays-loading, .client-displays-empty { color:var(--accent-muted); font-size:.82rem; margin:.25rem 0 .5rem; }

@@ -65,6 +65,10 @@ class ClientServiceContractTests(unittest.TestCase):
             'requested_at': '2026-10-18T18:00:00Z',
         }
         self.assertEqual(actor.validate_pending_command(valid, 'client-a'), valid)
+        self.assertEqual(
+            actor.validate_pending_command({**valid, 'command_id': 'cmd-1'}, 'client-a')['command_id'],
+            'cmd-1',
+        )
         with self.assertRaises(ValueError):
             actor.validate_pending_command({**valid, 'client_id': 'client-b'}, 'client-a')
         with self.assertRaises(ValueError):
