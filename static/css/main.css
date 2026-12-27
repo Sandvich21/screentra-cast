@@ -543,6 +543,17 @@ html[data-theme="classic"] {
 .client-site-edit label { display:flex; flex-direction:column; gap:.2rem; color:var(--text-dim,#94a3b8); font-size:.68rem; font-weight:800; letter-spacing:.06em; text-transform:uppercase; }
 .client-site-edit input { width:100%; padding:.35rem .5rem; border-radius:6px; background:rgba(2,6,23,.6); border:1px solid var(--status-seen-border,#30363d); color:var(--btn-ghost-text,#e6edf3); font-size:.8rem; }
 .client-detail-site-tags { display:grid; grid-template-columns:1fr 1fr auto; gap:.5rem; align-items:end; }
+.client-releases-panel { margin:0 0 1rem 0; padding:.85rem 1rem; border:1px solid var(--border,#30363d); border-radius:8px; background:var(--bg-card,#161b22); }
+.client-releases-header h3 { margin:0 0 .25rem; font-size:1rem; }
+.client-releases-header p { margin:0 0 .75rem; color:var(--text-muted,#9ca3af); font-size:.85rem; }
+.client-release-upload-form, .client-rollout-start, .client-ring-bulk, .client-update-ring, .client-detail-update-ring { display:flex; flex-wrap:wrap; gap:.6rem; align-items:end; margin:0 0 .75rem; }
+.client-release-upload-form label, .client-rollout-start label, .client-ring-bulk label, .client-update-ring label, .client-detail-update-ring label { display:flex; flex-direction:column; gap:.25rem; color:var(--text-muted,#9ca3af); font-size:.75rem; font-weight:700; }
+.client-releases-list, .client-rollouts-list { display:grid; gap:.55rem; margin:0 0 .75rem; }
+.client-release-row, .client-rollout-row { display:grid; gap:.35rem; padding:.65rem .75rem; border:1px solid var(--border,#30363d); border-radius:8px; background:rgba(2,6,23,.28); }
+.client-release-row-title, .client-rollout-row-title { font-weight:700; }
+.client-release-row-meta, .client-rollout-row-meta, .client-releases-status { color:var(--text-dim,#94a3b8); font-size:.78rem; }
+.client-rollout-actions { display:flex; flex-wrap:wrap; gap:.4rem; }
+.client-update-ring-pill { display:inline-flex; align-items:center; padding:.12rem .45rem; border-radius:999px; border:1px solid rgba(148,163,184,.28); font-size:.7rem; font-weight:800; letter-spacing:.04em; text-transform:uppercase; }
 .client-detail-site-tags label { display:flex; flex-direction:column; gap:.25rem; color:var(--text,#e6edf3); font-size:.8rem; font-weight:500; }
 .client-detail-site-tags input { width:100%; padding:.42rem .6rem; border-radius:6px; background:rgba(2,6,23,.6); border:1px solid var(--status-seen-border,#30363d); color:var(--btn-ghost-text,#e6edf3); font-size:.82rem; }
 .discovered-clients-panel { margin:0 0 1rem 0; padding:.85rem 1rem; border:1px solid var(--border,#30363d); border-radius:8px; background:var(--bg-card,#161b22); }

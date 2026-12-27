@@ -83,6 +83,81 @@ pub struct ClientCommandLogRow {
     pub result_json: Option<String>,
 }
 
+/// One stored signed player-client release.
+#[derive(Debug, Clone)]
+pub struct ClientReleaseRow {
+    pub id: String,
+    pub version: String,
+    pub release_tag: String,
+    pub sha256: String,
+    pub artifact_path: String,
+    pub signature_path: String,
+    pub uploaded_at: String,
+    pub uploaded_by: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// One client update rollout.
+#[derive(Debug, Clone)]
+pub struct ClientRolloutRow {
+    pub id: String,
+    pub release_id: String,
+    pub ring: String,
+    pub state: String,
+    pub started_at: Option<String>,
+    pub bake_until: Option<String>,
+    pub batch_percent: i32,
+    pub site_filter: Option<String>,
+    pub building_filter: Option<String>,
+    pub paused_reason: Option<String>,
+    pub created_by: Option<String>,
+    pub updated_at: String,
+}
+
+/// Fleet client row used by ring targeting and rollout health checks.
+#[derive(Debug, Clone)]
+pub struct ClientUpdateTargetRow {
+    pub id: String,
+    pub update_ring: String,
+    pub version: Option<String>,
+    pub last_seen: String,
+    pub enrolled: bool,
+    pub is_virtual: bool,
+    pub site: Option<String>,
+    pub building: Option<String>,
+}
+
+fn client_release_from_row(row: &tokio_postgres::Row) -> Result<ClientReleaseRow, String> {
+    Ok(ClientReleaseRow {
+        id: row.col(0)?,
+        version: row.col(1)?,
+        release_tag: row.col(2)?,
+        sha256: row.col(3)?,
+        artifact_path: row.col(4)?,
+        signature_path: row.col(5)?,
+        uploaded_at: row.col(6)?,
+        uploaded_by: row.col(7)?,
+        notes: row.col(8)?,
+    })
+}
+
+fn client_rollout_from_row(row: &tokio_postgres::Row) -> Result<ClientRolloutRow, String> {
+    Ok(ClientRolloutRow {
+        id: row.col(0)?,
+        release_id: row.col(1)?,
+        ring: row.col(2)?,
+        state: row.col(3)?,
+        started_at: row.col(4)?,
+        bake_until: row.col(5)?,
+        batch_percent: row.col(6)?,
+        site_filter: row.col(7)?,
+        building_filter: row.col(8)?,
+        paused_reason: row.col(9)?,
+        created_by: row.col(10)?,
+        updated_at: row.col(11)?,
+    })
+}
+
 /// One uploaded player diagnostics bundle.
 #[derive(Debug, Clone)]
 pub struct ClientDiagnosticsBundleRow {
@@ -171,6 +246,8 @@ const CLIENT_DISPLAY_HEALTH_MIGRATION: &str =
     include_str!("../migrations/postgres/0035_client_display_health.sql");
 const CLIENT_DIAGNOSTICS_BUNDLES_MIGRATION: &str =
     include_str!("../migrations/postgres/0036_client_diagnostics_bundles.sql");
+const CLIENT_UPDATE_RINGS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0037_client_update_rings.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -1084,6 +1161,303 @@ impl PostgresStore {
             .await
             .map(|rows| rows > 0)
             .map_err(|error| format!("set client site tags: {error}"))
+    }
+
+    pub async fn get_client_update_ring(&self, client_id: &str) -> Result<Option<String>, String> {
+        self.db()
+            .await?
+            .query_opt("SELECT update_ring FROM clients WHERE id=$1", &[&client_id])
+            .await
+            .and_then(|row| row.map(|row| row.try_get(0)).transpose())
+            .map_err(|error| format!("get client update ring: {error}"))
+    }
+
+    pub async fn set_client_update_ring(&self, client_id: &str, ring: &str) -> Result<bool, String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE clients SET update_ring=$1 WHERE id=$2",
+                &[&ring, &client_id],
+            )
+            .await
+            .map(|rows| rows > 0)
+            .map_err(|error| format!("set client update ring: {error}"))
+    }
+
+    pub async fn list_client_update_rings(&self) -> Result<Vec<(String, String)>, String> {
+        self.db()
+            .await?
+            .query("SELECT id, update_ring FROM clients LIMIT 10000", &[])
+            .await
+            .map_err(|error| format!("list client update rings: {error}"))?
+            .into_iter()
+            .map(|row| Ok((row.col(0)?, row.col(1)?)))
+            .collect()
+    }
+
+    pub async fn list_client_update_targets(&self) -> Result<Vec<ClientUpdateTargetRow>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT id, update_ring, version, last_seen, enrolled, is_virtual, site, building
+                 FROM clients
+                 ORDER BY id
+                 LIMIT 10000",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list client update targets: {error}"))?
+            .into_iter()
+            .map(|row| {
+                Ok(ClientUpdateTargetRow {
+                    id: row.col(0)?,
+                    update_ring: row.col(1)?,
+                    version: row.col(2)?,
+                    last_seen: row.col(3)?,
+                    enrolled: row.col(4)?,
+                    is_virtual: row.col(5)?,
+                    site: row.col(6)?,
+                    building: row.col(7)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn find_client_id_by_auth_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<String>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id FROM clients WHERE client_auth_token_hash=$1 LIMIT 1",
+                &[&token_hash],
+            )
+            .await
+            .and_then(|row| row.map(|row| row.try_get(0)).transpose())
+            .map_err(|error| format!("find client by token hash: {error}"))
+    }
+
+    pub async fn insert_client_release(&self, row: &ClientReleaseRow) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_releases
+                 (id, version, release_tag, sha256, artifact_path, signature_path, uploaded_at, uploaded_by, notes)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                &[
+                    &row.id,
+                    &row.version,
+                    &row.release_tag,
+                    &row.sha256,
+                    &row.artifact_path,
+                    &row.signature_path,
+                    &row.uploaded_at,
+                    &row.uploaded_by,
+                    &row.notes,
+                ],
+            )
+            .await
+            .map_err(|error| format!("insert client release: {error}"))?;
+        Ok(())
+    }
+
+    pub async fn list_client_releases(&self) -> Result<Vec<ClientReleaseRow>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT id, version, release_tag, sha256, artifact_path, signature_path, uploaded_at, uploaded_by, notes
+                 FROM client_releases
+                 ORDER BY uploaded_at DESC, id DESC
+                 LIMIT 500",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list client releases: {error}"))?
+            .into_iter()
+            .map(|row| client_release_from_row(&row))
+            .collect()
+    }
+
+    pub async fn get_client_release(&self, id: &str) -> Result<Option<ClientReleaseRow>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id, version, release_tag, sha256, artifact_path, signature_path, uploaded_at, uploaded_by, notes
+                 FROM client_releases WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(|error| format!("get client release: {error}"))?
+            .map(|row| client_release_from_row(&row))
+            .transpose()
+    }
+
+    pub async fn get_client_release_by_sha256(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<ClientReleaseRow>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id, version, release_tag, sha256, artifact_path, signature_path, uploaded_at, uploaded_by, notes
+                 FROM client_releases WHERE sha256=$1",
+                &[&sha256],
+            )
+            .await
+            .map_err(|error| format!("get client release by sha256: {error}"))?
+            .map(|row| client_release_from_row(&row))
+            .transpose()
+    }
+
+    pub async fn delete_client_release(&self, id: &str) -> Result<bool, String> {
+        self.db()
+            .await?
+            .execute("DELETE FROM client_releases WHERE id=$1", &[&id])
+            .await
+            .map(|rows| rows > 0)
+            .map_err(|error| format!("delete client release: {error}"))
+    }
+
+    pub async fn release_referenced_by_active_rollout(&self, release_id: &str) -> Result<bool, String> {
+        self.db()
+            .await?
+            .query_one(
+                "SELECT EXISTS(
+                    SELECT 1 FROM client_rollouts
+                    WHERE release_id=$1
+                      AND state NOT IN ('completed', 'cancelled')
+                 )",
+                &[&release_id],
+            )
+            .await
+            .and_then(|row| row.try_get(0))
+            .map_err(|error| format!("check release rollout references: {error}"))
+    }
+
+    pub async fn insert_client_rollout(&self, row: &ClientRolloutRow) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_rollouts
+                 (id, release_id, ring, state, started_at, bake_until, batch_percent,
+                  site_filter, building_filter, paused_reason, created_by, updated_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                &[
+                    &row.id,
+                    &row.release_id,
+                    &row.ring,
+                    &row.state,
+                    &row.started_at,
+                    &row.bake_until,
+                    &row.batch_percent,
+                    &row.site_filter,
+                    &row.building_filter,
+                    &row.paused_reason,
+                    &row.created_by,
+                    &row.updated_at,
+                ],
+            )
+            .await
+            .map_err(|error| format!("insert client rollout: {error}"))?;
+        Ok(())
+    }
+
+    pub async fn update_client_rollout(&self, row: &ClientRolloutRow) -> Result<bool, String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE client_rollouts SET
+                    release_id=$2, ring=$3, state=$4, started_at=$5, bake_until=$6, batch_percent=$7,
+                    site_filter=$8, building_filter=$9, paused_reason=$10, created_by=$11, updated_at=$12
+                 WHERE id=$1",
+                &[
+                    &row.id,
+                    &row.release_id,
+                    &row.ring,
+                    &row.state,
+                    &row.started_at,
+                    &row.bake_until,
+                    &row.batch_percent,
+                    &row.site_filter,
+                    &row.building_filter,
+                    &row.paused_reason,
+                    &row.created_by,
+                    &row.updated_at,
+                ],
+            )
+            .await
+            .map(|rows| rows > 0)
+            .map_err(|error| format!("update client rollout: {error}"))
+    }
+
+    pub async fn list_client_rollouts(&self) -> Result<Vec<ClientRolloutRow>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT id, release_id, ring, state, started_at, bake_until, batch_percent,
+                        site_filter, building_filter, paused_reason, created_by, updated_at
+                 FROM client_rollouts
+                 ORDER BY updated_at DESC, id DESC
+                 LIMIT 200",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list client rollouts: {error}"))?
+            .into_iter()
+            .map(|row| client_rollout_from_row(&row))
+            .collect()
+    }
+
+    pub async fn get_client_rollout(&self, id: &str) -> Result<Option<ClientRolloutRow>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id, release_id, ring, state, started_at, bake_until, batch_percent,
+                        site_filter, building_filter, paused_reason, created_by, updated_at
+                 FROM client_rollouts WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(|error| format!("get client rollout: {error}"))?
+            .map(|row| client_rollout_from_row(&row))
+            .transpose()
+    }
+
+    pub async fn get_active_client_rollout(&self) -> Result<Option<ClientRolloutRow>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id, release_id, ring, state, started_at, bake_until, batch_percent,
+                        site_filter, building_filter, paused_reason, created_by, updated_at
+                 FROM client_rollouts
+                 WHERE state NOT IN ('completed', 'cancelled', 'draft')
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("get active client rollout: {error}"))?
+            .map(|row| client_rollout_from_row(&row))
+            .transpose()
+    }
+
+    pub async fn get_latest_completed_client_rollout(&self) -> Result<Option<ClientRolloutRow>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id, release_id, ring, state, started_at, bake_until, batch_percent,
+                        site_filter, building_filter, paused_reason, created_by, updated_at
+                 FROM client_rollouts
+                 WHERE state='completed'
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("get completed client rollout: {error}"))?
+            .map(|row| client_rollout_from_row(&row))
+            .transpose()
     }
 
     /// Fill `clients.site` from a heartbeat hint only when the column is still
@@ -4477,6 +4851,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0034_content_expiry", CONTENT_EXPIRY_MIGRATION),
         ("0035_client_display_health", CLIENT_DISPLAY_HEALTH_MIGRATION),
         ("0036_client_diagnostics_bundles", CLIENT_DIAGNOSTICS_BUNDLES_MIGRATION),
+        ("0037_client_update_rings", CLIENT_UPDATE_RINGS_MIGRATION),
     ]
 }
 

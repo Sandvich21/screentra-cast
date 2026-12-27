@@ -474,6 +474,149 @@ impl ClientRepository {
         }
     }
 
+    pub(crate) async fn get_client_update_ring(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<String>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_update_ring(client_id).await,
+        }
+    }
+
+    pub(crate) async fn set_client_update_ring(
+        &self,
+        client_id: &str,
+        ring: &str,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.set_client_update_ring(client_id, ring).await,
+        }
+    }
+
+    pub(crate) async fn list_client_update_rings(&self) -> Result<Vec<(String, String)>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_update_rings().await,
+        }
+    }
+
+    pub(crate) async fn list_client_update_targets(
+        &self,
+    ) -> Result<Vec<crate::postgres::ClientUpdateTargetRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_update_targets().await,
+        }
+    }
+
+    pub(crate) async fn find_client_id_by_auth_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<String>, String> {
+        match self {
+            Self::Postgres(db) => db.find_client_id_by_auth_token_hash(token_hash).await,
+        }
+    }
+
+    pub(crate) async fn insert_client_release(
+        &self,
+        row: &crate::postgres::ClientReleaseRow,
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(db) => db.insert_client_release(row).await,
+        }
+    }
+
+    pub(crate) async fn list_client_releases(
+        &self,
+    ) -> Result<Vec<crate::postgres::ClientReleaseRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_releases().await,
+        }
+    }
+
+    pub(crate) async fn get_client_release(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::postgres::ClientReleaseRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_release(id).await,
+        }
+    }
+
+    pub(crate) async fn get_client_release_by_sha256(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<crate::postgres::ClientReleaseRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_release_by_sha256(sha256).await,
+        }
+    }
+
+    pub(crate) async fn delete_client_release(&self, id: &str) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.delete_client_release(id).await,
+        }
+    }
+
+    pub(crate) async fn release_referenced_by_active_rollout(
+        &self,
+        release_id: &str,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.release_referenced_by_active_rollout(release_id).await,
+        }
+    }
+
+    pub(crate) async fn insert_client_rollout(
+        &self,
+        row: &crate::postgres::ClientRolloutRow,
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(db) => db.insert_client_rollout(row).await,
+        }
+    }
+
+    pub(crate) async fn update_client_rollout(
+        &self,
+        row: &crate::postgres::ClientRolloutRow,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.update_client_rollout(row).await,
+        }
+    }
+
+    pub(crate) async fn list_client_rollouts(
+        &self,
+    ) -> Result<Vec<crate::postgres::ClientRolloutRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_rollouts().await,
+        }
+    }
+
+    pub(crate) async fn get_client_rollout(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::postgres::ClientRolloutRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_rollout(id).await,
+        }
+    }
+
+    pub(crate) async fn get_active_client_rollout(
+        &self,
+    ) -> Result<Option<crate::postgres::ClientRolloutRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_active_client_rollout().await,
+        }
+    }
+
+    pub(crate) async fn get_latest_completed_client_rollout(
+        &self,
+    ) -> Result<Option<crate::postgres::ClientRolloutRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_latest_completed_client_rollout().await,
+        }
+    }
+
     async fn list_client_admin_users(
         &self,
         client_id: &str,
@@ -1716,6 +1859,21 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             patch(set_client_site_tags).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
+            "/api/clients/{id}/update-ring",
+            patch(crate::client_updates::set_client_ring).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/clients/update-ring-bulk",
+            post(crate::client_updates::set_client_ring_bulk).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route("/api/client-releases", get(crate::client_updates::list_releases).post(crate::client_updates::upload_release).layer(crate::client_updates::upload_body_limit()))
+        .route("/api/client-releases/{id}", delete(crate::client_updates::delete_release))
+        .route("/api/client-rollouts", get(crate::client_updates::list_rollouts).post(crate::client_updates::start_rollout).layer(DefaultBodyLimit::max(16 * 1024)))
+        .route("/api/client-rollouts/{id}/pause", post(crate::client_updates::pause_rollout_handler).layer(DefaultBodyLimit::max(16 * 1024)))
+        .route("/api/client-rollouts/{id}/resume", post(crate::client_updates::resume_rollout))
+        .route("/api/client-rollouts/{id}/promote", post(crate::client_updates::promote_rollout).layer(DefaultBodyLimit::max(16 * 1024)))
+        .route("/api/client-rollouts/{id}/cancel", post(crate::client_updates::cancel_rollout).layer(DefaultBodyLimit::max(16 * 1024)))
+        .route(
             "/api/clients/{id}/display-count",
             post(set_client_display_count).layer(DefaultBodyLimit::max(16 * 1024)),
         )
@@ -2177,6 +2335,10 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             axum::routing::post(crate::player_boot::player_boot_handler)
                 .fallback_service(tower_http::services::ServeFile::new(crate::player_boot::PLAYER_HTML_PATH)),
         )
+        .route("/install/player-client.sh", get(crate::client_updates::serve_player_client))
+        .route("/install/player-client.sh.sig", get(crate::client_updates::serve_player_client_sig))
+        .route("/install/releases/{id}/player-client.sh", get(crate::client_updates::serve_release_artifact))
+        .route("/install/releases/{id}/player-client.sh.sig", get(crate::client_updates::serve_release_signature))
         .route("/uploads", get(serve_upload))
         .route("/uploads/{*path}", get(serve_upload))
         // Content-addressed, verified widget files (Phase 2a).  Open like static assets
@@ -7534,6 +7696,8 @@ pub(crate) struct ConnectedClientInfo {
     site: Option<String>,
     #[serde(default)]
     building: Option<String>,
+    #[serde(default)]
+    pub(crate) update_ring: Option<String>,
 }
 
 async fn refresh_checkin_policy(repository: &ClientRepository) -> crate::checkin::CheckinPolicy {
@@ -7705,7 +7869,8 @@ pub(crate) async fn connected_clients(
 ) -> Result<AxumJson<Vec<ConnectedClientInfo>>, (StatusCode, String)> {
     let _ = refresh_checkin_policy(&repository).await;
     let rows = repository.list_registered_clients().await.unwrap_or_default();
-    let clients = collect_connected_clients_from_rows(rows, false);
+    let mut clients = collect_connected_clients_from_rows(rows, false);
+    crate::client_updates::attach_update_rings(&repository, &mut clients).await;
     Ok(AxumJson(filter_connected_clients(clients, &query)?))
 }
 
@@ -8035,7 +8200,8 @@ async fn search_connected_clients(
 ) -> Result<AxumJson<Vec<ConnectedClientInfo>>, (StatusCode, String)> {
     let _ = refresh_checkin_policy(&repository).await;
     let rows = repository.list_registered_clients().await.unwrap_or_default();
-    let clients = collect_connected_clients_from_rows(rows, true);
+    let mut clients = collect_connected_clients_from_rows(rows, true);
+    crate::client_updates::attach_update_rings(&repository, &mut clients).await;
     Ok(AxumJson(filter_connected_clients(clients, &query)?))
 }
 
@@ -8593,40 +8759,14 @@ async fn get_client_update_check(
         return Err((StatusCode::BAD_REQUEST, "current_sha256 must be a 64-character hexadecimal digest".to_string()));
     }
 
-    let static_dir = crate::version::static_dir_path();
-    let installer = static_dir.join("install/player-client.sh");
-    let installer_size = tokio::fs::metadata(&installer).await.map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "client update artifact is unavailable".to_string(),
-        )
-    })?.len();
-    if installer_size > MAX_STATE_BUNDLE_BYTES {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "client update artifact is too large".to_string(),
-        ));
-    }
-    let bytes = read_bounded_async_file(&installer, MAX_STATE_BUNDLE_BYTES)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "client update artifact is unavailable".to_string(),
-            )
-        })?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let digest = format!("{:x}", hasher.finalize());
-    Ok(AxumJson(serde_json::json!({
-        "client_id": id,
-        "update_required": client_update_required(current, &digest, client_version, crate::version::release_tag()),
-        "version": crate::version::VERSION,
-        "release_tag": crate::version::release_tag(),
-        "sha256": digest,
-        "artifact_url": "/install/player-client.sh",
-        "signature_url": "/install/player-client.sh.sig",
-    })))
+    let payload = crate::client_updates::update_check_payload(
+        &repository,
+        &id,
+        current,
+        client_version,
+    )
+    .await?;
+    Ok(AxumJson(payload))
 }
 
 #[derive(Debug, Deserialize)]
@@ -8747,7 +8887,7 @@ struct ClientUpdateCheckQuery {
 /// Does a client need the installer this server serves?  The digest is the exact test (any difference means a
 /// different build), but a client that already runs a *newer* release than the server's must not be walked back
 /// by a server that is behind it; the comparison is full SemVer, so `0.1.13-rc.2 < 0.1.13-rc.3 < 0.1.13`.
-fn client_update_required(current_sha256: &str, served_sha256: &str, client_version: Option<&str>, server_release: &str) -> bool {
+pub(crate) fn client_update_required(current_sha256: &str, served_sha256: &str, client_version: Option<&str>, server_release: &str) -> bool {
     if current_sha256 == served_sha256 {
         return false;
     }
@@ -11627,6 +11767,8 @@ pub(crate) async fn register_client(
             StatusCode::INTERNAL_SERVER_ERROR,
             "registered client not found".to_string(),
         ))?;
+    let mut info = info;
+    crate::client_updates::attach_update_rings(&repository, std::slice::from_mut(&mut info)).await;
     let mut response = serde_json::to_value(&info).map_err(|_| internal_server_error())?;
     if let Some(servers) = standalone_checkin_servers(&headers, &uri) {
         response["servers"] = serde_json::json!(servers);
@@ -11679,6 +11821,7 @@ fn collect_connected_clients_from_rows(rows: Vec<RegisteredClientRow>, run_searc
             next_checkin_seconds: advertised_checkin_seconds(),
             site: None,
             building: None,
+            update_ring: None,
         }]
     } else {
         Vec::new()
@@ -11770,6 +11913,7 @@ fn load_registered_clients_from_rows(rows: Vec<RegisteredClientRow>) -> Vec<Conn
             next_checkin_seconds: advertised_checkin_seconds(),
             site,
             building,
+            update_ring: Some("stable".to_string()),
         })
         .collect()
 }
@@ -11906,6 +12050,7 @@ fn discover_ripley_client_candidates() -> Vec<ConnectedClientInfo> {
                     next_checkin_seconds: advertised_checkin_seconds(),
                     site: None,
                     building: None,
+                    update_ring: None,
                 });
                 break;
             }

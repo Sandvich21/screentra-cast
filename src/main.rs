@@ -46,6 +46,7 @@ mod maintenance;
 mod content_expiry;
 mod display_watchdog;
 mod client_diagnostics;
+mod client_updates;
 mod checkin;
 mod heartbeat_buffer;
 mod cluster_hooks;
@@ -785,6 +786,9 @@ async fn main() {
     .await;
     crate::heartbeat_buffer::init(runtime_state.postgres_store());
     crate::heartbeat_buffer::spawn_flush_loop();
+    if let Err(error) = crate::client_updates::seed_served_client_release(&runtime_state.client_repository()).await {
+        log::warn!("served client release seed skipped: {error}");
+    }
     // No paid cluster add-on ships in this release. Register the no-op
     // implementation so check-in and maintenance stay on the default path.
     // A future compiled-in add-on (esign-bridge pattern) replaces this.
@@ -844,6 +848,11 @@ async fn main() {
     let maintenance_auth = runtime_state.auth_repository();
     tokio::spawn(async move {
         crate::run_maintenance_loop(maintenance_repository, maintenance_auth).await;
+    });
+
+    let rollout_repository = runtime_state.client_repository();
+    tokio::spawn(async move {
+        crate::client_updates::run_rollout_loop(rollout_repository).await;
     });
 
     // Background task: opt-in GitHub release updater. It is disabled by

@@ -5928,7 +5928,9 @@ document.addEventListener('DOMContentLoaded', () => App.init());
 
   App.loadConnectedClientsPage = async function(){
     this.wireConnectedClientsPanel();
+    if (typeof this.wireClientReleasesPanel === 'function') this.wireClientReleasesPanel();
     await this.loadConnectedClients(false);
+    if (typeof this.loadClientReleasesPanel === 'function') await this.loadClientReleasesPanel();
     this.startDiscoveredClientsRefresh();
   };
 
@@ -6240,6 +6242,213 @@ document.addEventListener('DOMContentLoaded', () => App.init());
     fill('client-building-options', buildings);
   };
 
+  App.clientUpdateRingHtml = function(client){
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const ring = String(client && client.update_ring || 'stable');
+    return `<div class="client-update-ring">
+        <span class="client-update-ring-pill">${esc(ring)}</span>
+        <label>Update ring
+          <select class="client-ring-select">
+            <option value="canary" ${ring==='canary'?'selected':''}>Canary</option>
+            <option value="stable" ${ring==='stable'?'selected':''}>Stable</option>
+            <option value="pinned" ${ring==='pinned'?'selected':''}>Pinned</option>
+          </select>
+        </label>
+        <button type="button" class="btn btn-secondary btn-sm client-ring-save">Save ring</button>
+      </div>`;
+  };
+
+  App.wireClientUpdateRingEditors = function(){
+    const list = document.getElementById('connected-clients-list');
+    if (!list) return;
+    list.querySelectorAll('.client-card').forEach(card => {
+      const save = card.querySelector('.client-ring-save');
+      if (!save || save.dataset.wired === '1') return;
+      save.dataset.wired = '1';
+      save.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        const clientId = card.dataset.clientId;
+        const ring = card.querySelector('.client-ring-select')?.value || 'stable';
+        if (!clientId) return;
+        save.disabled = true;
+        try {
+          await API.setClientUpdateRing(clientId, ring);
+          await App.loadConnectedClients(false);
+        } catch (error) {
+          save.disabled = false;
+          if (typeof App.setStatus === 'function') App.setStatus('Saving update ring failed: ' + error.message, true);
+          else alert('Saving update ring failed: ' + error.message);
+        }
+      });
+    });
+  };
+
+  App.setClientReleasesStatus = function(message, isError){
+    const status = document.getElementById('client-releases-status');
+    if (!status) return;
+    status.hidden = !message;
+    status.textContent = message || '';
+    status.style.color = isError ? 'var(--danger,#f85149)' : 'var(--text-muted,#9ca3af)';
+  };
+
+  App.renderClientReleasesPanel = function(releasesPayload, rolloutsPayload){
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const releases = (releasesPayload && releasesPayload.releases) || [];
+    const rollouts = (rolloutsPayload && rolloutsPayload.rollouts) || [];
+    const list = document.getElementById('client-releases-list');
+    const rolloutList = document.getElementById('client-rollouts-list');
+    const select = document.getElementById('client-rollout-release');
+    if (list) {
+      list.innerHTML = releases.length ? releases.map(release => `<div class="client-release-row" data-release-id="${esc(release.id)}">
+          <div class="client-release-row-title">${esc(release.version)} · ${esc(release.release_tag)}</div>
+          <div class="client-release-row-meta">${esc(release.sha256)} · ${esc(release.uploaded_at || '')}</div>
+          <div class="client-rollout-actions">
+            <button type="button" class="btn btn-ghost btn-sm client-release-delete">Delete</button>
+          </div>
+        </div>`).join('') : '<div class="client-empty">No stored client releases yet.</div>';
+    }
+    if (select) {
+      select.innerHTML = releases.map(release => `<option value="${esc(release.id)}">${esc(release.version)} (${esc(release.release_tag)})</option>`).join('');
+    }
+    if (rolloutList) {
+      rolloutList.innerHTML = rollouts.length ? rollouts.map(rollout => {
+        const remaining = rollout.bake_remaining_seconds == null ? '—' : `${Math.max(0, Math.floor(rollout.bake_remaining_seconds / 60))} min`;
+        const progress = rollout.progress || {};
+        const ringLine = ['canary','stable','pinned'].map(ring => {
+          const row = progress[ring] || {};
+          return `${ring}: ${row.updated||0} updated / ${row.pending||0} pending / ${row.unhealthy||0} unhealthy`;
+        }).join(' · ');
+        return `<div class="client-rollout-row" data-rollout-id="${esc(rollout.id)}">
+          <div class="client-rollout-row-title">${esc(rollout.state)} · batch ${esc(rollout.batch_percent)}%</div>
+          <div class="client-rollout-row-meta">Bake remaining: ${esc(remaining)}${rollout.paused_reason ? ' · ' + esc(rollout.paused_reason) : ''}</div>
+          <div class="client-rollout-row-meta">${esc(ringLine)}</div>
+          <div class="client-rollout-actions">
+            <button type="button" class="btn btn-secondary btn-sm client-rollout-pause">Pause</button>
+            <button type="button" class="btn btn-secondary btn-sm client-rollout-resume">Resume</button>
+            <button type="button" class="btn btn-primary btn-sm client-rollout-promote">Promote</button>
+            <button type="button" class="btn btn-danger btn-sm client-rollout-cancel">Cancel</button>
+          </div>
+        </div>`;
+      }).join('') : '<div class="client-empty">No rollouts yet.</div>';
+    }
+    App.wireClientReleasesPanel();
+  };
+
+  App.loadClientReleasesPanel = async function(){
+    try {
+      const [releases, rollouts] = await Promise.all([API.listClientReleases(), API.listClientRollouts()]);
+      App.renderClientReleasesPanel(releases, rollouts);
+    } catch (error) {
+      App.setClientReleasesStatus('Failed to load releases: ' + error.message, true);
+    }
+  };
+
+  App.wireClientReleasesPanel = function(){
+    const form = document.getElementById('client-release-upload-form');
+    if (form && !form.dataset.wired) {
+      form.dataset.wired = '1';
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const installer = document.getElementById('client-release-installer')?.files?.[0];
+        const signature = document.getElementById('client-release-signature')?.files?.[0];
+        if (!installer || !signature) {
+          App.setClientReleasesStatus('Installer and signature files are required.', true);
+          return;
+        }
+        const data = new FormData();
+        data.append('installer', installer);
+        data.append('signature', signature);
+        const notes = document.getElementById('client-release-notes')?.value || '';
+        if (notes) data.append('notes', notes);
+        try {
+          await API.uploadClientRelease(data);
+          App.setClientReleasesStatus('Release uploaded.', false);
+          await App.loadClientReleasesPanel();
+        } catch (error) {
+          App.setClientReleasesStatus('Upload failed: ' + error.message, true);
+        }
+      });
+    }
+    const start = document.getElementById('btn-start-client-rollout');
+    if (start && !start.dataset.wired) {
+      start.dataset.wired = '1';
+      start.addEventListener('click', async () => {
+        const releaseId = document.getElementById('client-rollout-release')?.value;
+        if (!releaseId) {
+          App.setClientReleasesStatus('Upload a release before starting a rollout.', true);
+          return;
+        }
+        try {
+          await API.startClientRollout({
+            release_id: releaseId,
+            bake_hours: Number(document.getElementById('client-rollout-bake-hours')?.value || 24),
+            site: document.getElementById('client-rollout-site')?.value || '',
+            building: document.getElementById('client-rollout-building')?.value || '',
+          });
+          App.setClientReleasesStatus('Canary rollout started.', false);
+          await App.loadClientReleasesPanel();
+        } catch (error) {
+          App.setClientReleasesStatus('Start rollout failed: ' + error.message, true);
+        }
+      });
+    }
+    document.querySelectorAll('.client-release-delete').forEach(btn => {
+      if (btn.dataset.wired === '1') return;
+      btn.dataset.wired = '1';
+      btn.addEventListener('click', async () => {
+        const id = btn.closest('.client-release-row')?.dataset.releaseId;
+        if (!id) return;
+        try {
+          await API.deleteClientRelease(id);
+          await App.loadClientReleasesPanel();
+        } catch (error) {
+          App.setClientReleasesStatus('Delete failed: ' + error.message, true);
+        }
+      });
+    });
+    document.querySelectorAll('.client-rollout-row').forEach(row => {
+      const id = row.dataset.rolloutId;
+      const bind = (selector, action) => {
+        const btn = row.querySelector(selector);
+        if (!btn || btn.dataset.wired === '1') return;
+        btn.dataset.wired = '1';
+        btn.addEventListener('click', async () => {
+          try {
+            const payload = action === 'pause' || action === 'cancel'
+              ? { reason: window.prompt('Reason', action === 'pause' ? 'paused by admin' : 'cancelled by admin') || '' }
+              : {};
+            await API.clientRolloutAction(id, action, payload);
+            await App.loadClientReleasesPanel();
+          } catch (error) {
+            App.setClientReleasesStatus(action + ' failed: ' + error.message, true);
+          }
+        });
+      };
+      bind('.client-rollout-pause', 'pause');
+      bind('.client-rollout-resume', 'resume');
+      bind('.client-rollout-promote', 'promote');
+      bind('.client-rollout-cancel', 'cancel');
+    });
+    const bulk = document.getElementById('btn-apply-bulk-ring');
+    if (bulk && !bulk.dataset.wired) {
+      bulk.dataset.wired = '1';
+      bulk.addEventListener('click', async () => {
+        const ids = Array.from(document.querySelectorAll('.client-bulk-check:checked')).map(input => input.closest('.client-card')?.dataset.clientId).filter(Boolean);
+        const ring = document.getElementById('client-bulk-ring')?.value || 'stable';
+        if (!ids.length) {
+          App.setClientReleasesStatus('Select one or more clients first.', true);
+          return;
+        }
+        try {
+          await API.setClientUpdateRingBulk(ids, ring);
+          await App.loadConnectedClients(false);
+        } catch (error) {
+          App.setClientReleasesStatus('Bulk ring update failed: ' + error.message, true);
+        }
+      });
+    }
+  };
+
   App.wireClientSiteFilters = function(){
     const site = document.getElementById('client-filter-site');
     const building = document.getElementById('client-filter-building');
@@ -6421,10 +6630,11 @@ document.addEventListener('DOMContentLoaded', () => App.init());
         <div class="client-main">
           <div class="client-identity"><div>
             <div class="client-name">${esc(c.name)}</div>
-            <div class="client-sub">${esc(c.address)} ${c.version ? '· v'+esc(c.version) : ''}</div>
+            <div class="client-sub">${esc(c.address)} ${c.version ? '· v'+esc(c.version) : ''}${c.update_ring ? ' · '+esc(c.update_ring) : ''}</div>
           </div></div>
         </div>
         ${typeof App.clientSiteTagsHtml === 'function' ? App.clientSiteTagsHtml(c) : ''}
+        ${enrolled && typeof App.clientUpdateRingHtml === 'function' ? App.clientUpdateRingHtml(c) : ''}
         ${!enrolled ? `<div class="client-pairing-code"><span>PAIRING CODE</span><strong>${esc(c.pairing_code || '—')}</strong><small>Confirm this matches the code shown on the device.</small></div>` : ''}
         <div class="client-last-seen">Last seen: ${esc(c.last_seen)}</div>
         ${enrolled ? '<div class="client-card-footer"><span>DEVICE DETAILS</span><span>Click card to inspect displays and controls →</span></div>' : `<div class="client-action-row"><button type="button" class="btn btn-primary btn-sm client-adopt" data-client-id="${esc(c.id)}">Adopt Client</button><button type="button" class="btn btn-danger btn-sm client-reject" data-client-id="${esc(c.id)}">Reject</button></div><div class="client-action-hint">Confirm the pairing code on the device before adopting it.</div>`}
@@ -6495,6 +6705,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
       });
     });
     if (typeof App.wireClientSiteTagEditors === 'function') App.wireClientSiteTagEditors(clients);
+    if (typeof App.wireClientUpdateRingEditors === 'function') App.wireClientUpdateRingEditors();
   };
 })();
 
@@ -6942,7 +7153,21 @@ ${_cmds.oneLiner}`;
         </header>
         <section class="client-detail-grid">
           <div><span>Version</span><b>${esc(c.version||'-')}</b></div>
+          <div><span>Update ring</span><b>${esc(c.update_ring||'stable')}</b></div>
           <div class="client-detail-activity-card"><span>Activity</span><b>Uptime: ${esc(fmtUptime(c.uptime_seconds))}</b><b>Last seen: ${esc(c.last_seen||'-')}</b></div>
+        </section>
+        <section class="client-detail-section">
+          <h4>Update ring</h4>
+          <div class="client-detail-update-ring">
+            <label for="client-detail-update-ring">Ring
+              <select id="client-detail-update-ring" class="select">
+                <option value="canary" ${c.update_ring==='canary'?'selected':''}>Canary</option>
+                <option value="stable" ${!c.update_ring||c.update_ring==='stable'?'selected':''}>Stable</option>
+                <option value="pinned" ${c.update_ring==='pinned'?'selected':''}>Pinned</option>
+              </select>
+            </label>
+            <button class="btn btn-primary btn-sm client-detail-save-update-ring" type="button">Save ring</button>
+          </div>
         </section>
         <section class="client-detail-section">
           <h4>Site tags</h4>
@@ -7079,6 +7304,22 @@ ${_cmds.oneLiner}`;
         try { const r = await API.nudgeClient(client.id); setStatus(`Nudged ${client.id} (assigned: ${r.layout_id || 'none'}).`); }
         catch(e){ setStatus('Nudge failed: '+e.message); }
       };
+      const saveRing = modal.querySelector('.client-detail-save-update-ring');
+      if (saveRing) {
+        saveRing.onclick = async () => {
+          const status = modal.querySelector('.client-detail-status');
+          const ring = document.getElementById('client-detail-update-ring')?.value || 'stable';
+          if (status) status.textContent = 'Saving ring...';
+          try {
+            const saved = await API.setClientUpdateRing(client.id, ring);
+            client.update_ring = saved.update_ring || ring;
+            if (status) status.textContent = 'Update ring saved.';
+            if (typeof App.loadConnectedClients === 'function') await App.loadConnectedClients(false);
+          } catch (e) {
+            if (status) status.textContent = 'Save failed: ' + e.message;
+          }
+        };
+      }
       const saveSiteTags = modal.querySelector('.client-detail-save-site-tags');
       if (saveSiteTags) {
         saveSiteTags.onclick = async () => {
