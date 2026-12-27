@@ -394,6 +394,30 @@ fn collect_upload_refs_from_value(value: &Value, refs: &mut Vec<(String, String)
 }
 
 impl PostgresStore {
+    pub async fn media_object_by_sha256(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<MediaObject>, String> {
+        let row = self
+            .db()
+            .await?
+            .query_opt(
+                "SELECT category, stored_name, sha256, size_bytes, content_type, created_at
+                 FROM media_objects
+                 WHERE sha256=$1
+                 ORDER BY CASE category
+                    WHEN 'images' THEN 0
+                    WHEN 'videos' THEN 1
+                    ELSE 2
+                 END, category, stored_name
+                 LIMIT 1",
+                &[&sha256],
+            )
+            .await
+            .map_err(|error| format!("read media object by hash: {error}"))?;
+        Ok(row.map(|row| media_object_from_row(&row)))
+    }
+
     pub async fn media_object(
         &self,
         category: &str,

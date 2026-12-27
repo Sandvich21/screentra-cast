@@ -203,6 +203,7 @@ fn is_open_path(path: &str, method: &str) -> bool {
         && !path.starts_with("/api/")
         && !path.starts_with("/clients/")
         && !path.starts_with("/uploads/")
+        && !path.starts_with("/media/")
         && !path.starts_with("/install/")
         && path != "/metrics"
     {
@@ -278,6 +279,10 @@ fn is_open_path(path: &str, method: &str) -> bool {
     // Player config fetches (read-only) are open so enrolled players still work
     // without a session. Player writes (assign layout, set command) stay gated.
     if method == "GET" && (path == "/uploads" || path.starts_with("/uploads/")) {
+        return true;
+    }
+    // Content-addressed media is fetched by players the same way as /uploads/.
+    if method == "GET" && crate::prefetch::is_by_hash_path(path) {
         return true;
     }
     if method == "GET" {
@@ -1037,6 +1042,13 @@ mod authorization_tests {
         assert!(!role_has_capability("layout-manager", "manage_clients"));
         assert!(!is_open_path("/api/system/time", "POST"));
         assert!(is_open_path("/api/system/time", "GET"));
+        assert!(is_open_path("/uploads/images/photo.png", "GET"));
+        assert!(is_open_path(
+            "/media/by-hash/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "GET"
+        ));
+        assert!(!is_open_path("/media/by-hash/../secret", "GET"));
+        assert!(is_open_path("/media/by-hash/abcd", "GET"));
         assert!(is_open_path("/api/display-state/display-1", "GET"));
         assert!(!is_open_path("/api/display-state/display-1/extra", "GET"));
         assert!(!is_open_path("/api/clients/example/virtual", "GET"));

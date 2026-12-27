@@ -325,6 +325,25 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async getPrefetchSettings() {
+        const res = await fetch('/api/system/prefetch-settings');
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch prefetch settings');
+        return _readApiJsonBounded(res);
+    },
+    async setPrefetchSettings(payload) {
+        const res = await fetch('/api/system/prefetch-settings', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload || {}),
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to save prefetch settings');
+        return _readApiJsonBounded(res);
+    },
+    async getClientPrefetch(id) {
+        const res = await fetch('/api/clients/' + encodeURIComponent(id) + '/prefetch');
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch prefetch manifest');
+        return _readApiJsonBounded(res);
+    },
     async getMaintenanceStatus() {
         const res = await fetch('/api/system/maintenance');
         if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch maintenance status');

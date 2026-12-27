@@ -1088,6 +1088,49 @@ const App = {
             this.updateMaintenanceBanner({ read_only: false });
         }
     },
+    async loadPrefetchSettings() {
+        const card = document.getElementById('prefetch-settings-card');
+        const statusEl = document.getElementById('prefetch-settings-status');
+        const save = document.getElementById('btn-prefetch-settings-save');
+        if (!card || !statusEl || !save) return;
+        try {
+            const settings = await API.getPrefetchSettings();
+            const lookahead = document.getElementById('prefetch-lookahead-hours');
+            const quietStart = document.getElementById('prefetch-quiet-start');
+            const quietEnd = document.getElementById('prefetch-quiet-end');
+            const quietMbps = document.getElementById('prefetch-quiet-mbps');
+            const normalMbps = document.getElementById('prefetch-normal-mbps');
+            if (lookahead) lookahead.value = settings.lookahead_hours ?? 24;
+            if (quietStart) quietStart.value = settings.quiet_start || '';
+            if (quietEnd) quietEnd.value = settings.quiet_end || '';
+            if (quietMbps) quietMbps.value = settings.quiet_mbps ?? 8;
+            if (normalMbps) normalMbps.value = settings.normal_mbps ?? 2;
+            statusEl.textContent = 'Lookahead ' + (settings.lookahead_hours ?? 24) + 'h.';
+            card.hidden = false;
+        } catch (e) {
+            statusEl.textContent = 'Prefetch settings unavailable.';
+            return;
+        }
+        if (save.dataset.wired === '1') return;
+        save.dataset.wired = '1';
+        save.onclick = async () => {
+            save.disabled = true;
+            try {
+                const saved = await API.setPrefetchSettings({
+                    lookahead_hours: Number(document.getElementById('prefetch-lookahead-hours')?.value || 24),
+                    quiet_start: document.getElementById('prefetch-quiet-start')?.value || null,
+                    quiet_end: document.getElementById('prefetch-quiet-end')?.value || null,
+                    quiet_mbps: Number(document.getElementById('prefetch-quiet-mbps')?.value || 8),
+                    normal_mbps: Number(document.getElementById('prefetch-normal-mbps')?.value || 2),
+                });
+                statusEl.textContent = 'Saved lookahead ' + saved.lookahead_hours + 'h.';
+            } catch (e) {
+                statusEl.textContent = 'Save failed: ' + e.message;
+            } finally {
+                save.disabled = false;
+            }
+        };
+    },
     async loadMaintenanceControls() {
         const toggle = document.getElementById('maintenance-read-only-toggle');
         const reason = document.getElementById('maintenance-read-only-reason');
@@ -1151,6 +1194,7 @@ const App = {
         this.wireSystemTime();
         this.wireExternalMonitoring();
         this.loadMaintenanceControls();
+        this.loadPrefetchSettings();
         // If an import completed just before the service restarted, verify the
         // newly serving process reports the signed build identity.
         this.verifyPendingUpdate();
@@ -9647,5 +9691,37 @@ ${_cmds.oneLiner}`;
         previousOpen.call(this, client);
         mount(document.querySelector('.client-detail-modal'), client);
     };
+})();
+// Prefetch manifest summary on client details (F8). Staging counts come from the player in F9.
+(function extendPrefetchClientDetail(){
+  if (typeof App === 'undefined' || typeof API === 'undefined') return;
+  if (App._prefetchDetailMounted) return;
+  App._prefetchDetailMounted = true;
+  const previousOpen = App.openClientDetail;
+  App.openClientDetail = function(client){
+    previousOpen.call(this, client);
+    if (!client || client.is_virtual) return;
+    const modal = document.querySelector('.client-detail-modal');
+    if (!modal || modal.querySelector('.client-prefetch-summary')) return;
+    const details = modal.querySelector('.client-detail-grid') || modal;
+    const card = document.createElement('div');
+    card.className = 'client-prefetch-summary';
+    card.style.cssText = 'margin-top:0.75rem;padding:0.75rem;border:1px solid var(--border,#30363d);border-radius:8px;grid-column:1 / -1;width:100%;box-sizing:border-box;';
+    card.innerHTML = '<h4 style="margin:0 0 0.35rem 0;">Prefetch manifest</h4><div class="client-prefetch-summary-text" style="font-size:0.85rem;color:var(--text-dim,#888);">Loading…</div>';
+    details.appendChild(card);
+    const text = card.querySelector('.client-prefetch-summary-text');
+    API.getClientPrefetch(client.id).then((summary) => {
+      const count = Number(summary.asset_count || 0);
+      const bytes = Number(summary.total_bytes || 0);
+      const sizeLabel = bytes >= 1024 * 1024
+        ? (bytes / (1024 * 1024)).toFixed(2) + ' MB'
+        : (bytes / 1024).toFixed(1) + ' KB';
+      const next = summary.next_needed_at ? new Date(summary.next_needed_at).toLocaleString() : 'none';
+      const staged = summary.staged_status || 'not reported yet';
+      text.textContent = 'Prefetch manifest: ' + count + ' assets, ' + sizeLabel + ', next needed at ' + next + '. Staging: ' + staged + '.';
+    }).catch((error) => {
+      text.textContent = 'Prefetch manifest unavailable: ' + error.message;
+    });
+  };
 })();
 
