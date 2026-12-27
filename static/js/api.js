@@ -547,6 +547,26 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async adoptDiscoveredClient(clientId, pairingCode) {
+        const res = await fetch(`/api/clients/discovered/${encodeURIComponent(clientId)}/adopt`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ pairing_code: pairingCode }),
+        });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            let message = text;
+            try {
+                const parsed = JSON.parse(text);
+                message = parsed.error || parsed.message || text;
+            } catch (_) {}
+            const error = new Error(message || `HTTP ${res.status}`);
+            error.status = res.status;
+            throw error;
+        }
+        return _readApiJsonBounded(res);
+    },
+
     async dismissDiscoveredClient(clientId) {
         const res = await fetch(`/api/clients/discovered/${encodeURIComponent(clientId)}/dismiss`, {
             method: 'POST',

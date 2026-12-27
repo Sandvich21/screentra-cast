@@ -552,7 +552,7 @@ fn required_capability(path: &str, method: &str) -> &'static str {
             return "manage_clients";
         }
         if path.starts_with("/api/clients/discovered/")
-            && path.ends_with("/dismiss")
+            && (path.ends_with("/dismiss") || path.ends_with("/adopt"))
             && method == "POST"
         {
             return "manage_clients";
@@ -966,6 +966,10 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/clients/discovered", "GET"), "manage_clients");
         assert_eq!(
             required_capability("/api/clients/discovered/ripley-1/dismiss", "POST"),
+            "manage_clients"
+        );
+        assert_eq!(
+            required_capability("/api/clients/discovered/ripley-1/adopt", "POST"),
             "manage_clients"
         );
         assert_eq!(required_capability("/api/clients", "GET"), "viewer");
