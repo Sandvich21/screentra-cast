@@ -569,6 +569,16 @@ fn required_capability(path: &str, method: &str) -> &'static str {
         if path.ends_with("/history") && method == "DELETE" {
             return "manage_clients";
         }
+        if method == "DELETE" {
+            let client_parts: Vec<&str> = path
+                .strip_prefix("/api/clients/")
+                .unwrap_or("")
+                .split('/')
+                .collect();
+            if client_parts.len() == 3 && client_parts[1] == "commands" {
+                return "manage_clients";
+            }
+        }
         let client_parts: Vec<&str> = path
             .strip_prefix("/api/clients/")
             .unwrap_or("")
@@ -962,6 +972,11 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/audit", "GET"), "view_audit");
         assert_eq!(required_capability("/api/layouts/one", "GET"), "viewer");
         assert_eq!(required_capability("/api/clients/one", "DELETE"), "manage_clients");
+        assert_eq!(
+            required_capability("/api/clients/one/commands/cmd-1", "DELETE"),
+            "manage_clients"
+        );
+        assert_eq!(required_capability("/api/clients/one/commands", "GET"), "viewer");
         assert_eq!(required_capability("/api/clients/virtual", "POST"), "manage_clients");
         assert_eq!(required_capability("/api/clients/discovered", "GET"), "manage_clients");
         assert_eq!(

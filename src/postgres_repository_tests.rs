@@ -623,11 +623,8 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
                 Some("test"),
             ).await
             .unwrap_or_else(|error| panic!("command {index} should queue: {error}"));
-            // A client can have only one pending command. Remove the probe
-            // command before queuing the next burst member so this test
-            // exercises the cooldown counter rather than overwrite handling.
-            db.clear_client_command("client-1").await
-                .expect("clear probe command");
+            // Commands now queue in history; the burst counter is independent of
+            // how many unfinished commands a client already holds.
         }
         let blocked = db.queue_client_command("client-1", "restart_client", None, &now, Some("test")).await;
         assert!(blocked.is_err());
@@ -810,6 +807,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             .map(|row| row.get(0))
             .collect();
         assert!(versions.iter().any(|version| version == "0032_client_site_tags"));
+        assert!(versions.iter().any(|version| version == "0033_client_command_history"));
     }
 
     #[tokio::test]
@@ -1104,6 +1102,124 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         }
         assert!(recovered, "store did not recover after its connections were terminated");
         assert_eq!(count(&db, "SELECT count(*) FROM users").await, 1);
+    }
+
+    #[tokio::test]
+    async fn client_command_history_migration_creates_indexes_and_keeps_legacy_slot() {
+        let db = crate::test_db::store().await;
+        let tables: i64 = db
+            .db()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'client_command_log'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(tables, 1);
+        let history_index: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_client_command_log_client_requested'",
+                &[],
+            )
+            .await
+            .expect("history index")
+            .get(0);
+        assert!(history_index.contains("client_id"), "{history_index}");
+        let pending_index: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_client_command_log_pending'",
+                &[],
+            )
+            .await
+            .expect("pending index")
+            .get(0);
+        assert!(pending_index.contains("finished_at"), "{pending_index}");
+        sql(
+            &db,
+            "INSERT INTO clients (id, name, address, last_seen) VALUES ('cmd-mig', 'Cmd', '127.0.0.1', '2026-10-01T00:00:00Z')",
+        )
+        .await;
+        db.queue_client_command("cmd-mig", "reload_layout", None, &chrono::Utc::now().to_rfc3339(), Some("test"))
+            .await
+            .expect("queue");
+        assert!(db.get_client_command("cmd-mig").await.unwrap().is_some());
+        let history = db.list_client_command_history("cmd-mig", 10).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].action, "reload_layout");
+    }
+
+    #[tokio::test]
+    async fn client_command_history_fifo_delivery_and_result_correlation() {
+        let db = crate::test_db::store().await;
+        sql(
+            &db,
+            "INSERT INTO clients (id, name, address, last_seen) VALUES ('cmd-fifo', 'Cmd', '127.0.0.1', '2026-10-01T00:00:00Z')",
+        )
+        .await;
+        let first_at = chrono::Utc::now().to_rfc3339();
+        let second_at = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        let claim_at = (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+        let first_id = db
+            .queue_client_command_with_ttl("cmd-fifo", "reload_layout", None, &first_at, Some("admin"), 600)
+            .await
+            .unwrap();
+        let second_id = db
+            .queue_client_command_with_ttl("cmd-fifo", "refresh_cache", None, &second_at, Some("admin"), 600)
+            .await
+            .unwrap();
+        let slot = db.get_client_command("cmd-fifo").await.unwrap().unwrap();
+        assert_eq!(slot.1, "reload_layout");
+        let claimed = db
+            .claim_next_client_command("cmd-fifo", &claim_at)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, first_id);
+        assert!(claimed.delivered_at.is_some());
+        db.ack_client_command("cmd-fifo").await.unwrap();
+        db.finish_client_command_result(
+            "cmd-fifo",
+            Some(&first_id),
+            true,
+            r#"{"action":"reload_layout","ok":true}"#,
+            &claim_at,
+        )
+        .await
+        .unwrap();
+        let claimed_second = db
+            .claim_next_client_command("cmd-fifo", &claim_at)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed_second.id, second_id);
+        db.ack_client_command("cmd-fifo").await.unwrap();
+        db.finish_client_command_result(
+            "cmd-fifo",
+            None,
+            false,
+            r#"{"action":"refresh_cache","ok":false}"#,
+            &claim_at,
+        )
+        .await
+        .unwrap();
+        let history = db.list_client_command_history("cmd-fifo", 10).await.unwrap();
+        assert_eq!(history[0].id, second_id);
+        assert_eq!(history[0].ok, Some(false));
+        assert_eq!(history[1].id, first_id);
+        assert_eq!(history[1].ok, Some(true));
+        assert!(!db
+            .cancel_queued_client_command("cmd-fifo", &first_id, &claim_at)
+            .await
+            .unwrap());
     }
 
     #[test]

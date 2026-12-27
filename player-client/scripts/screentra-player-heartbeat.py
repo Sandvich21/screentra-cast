@@ -359,7 +359,7 @@ def payload(args):
     last_command_result = None
     last_command_at = None
     if result:
-        last_command_result = result
+        last_command_result = preserve_command_id(result)
         last_command_at = result.get('finished_at') or result.get('started_at')
     displays = detect_displays(max_displays=getattr(args, 'max_displays', 4))
     active_layout_id = args.active_layout_id
@@ -1522,10 +1522,33 @@ def ack_command(server, client_id):
         return None
 
 
+def preserve_command_id(result, command=None):
+    """Keep an optional command_id on the result so the server can correlate it."""
+    if not isinstance(result, dict):
+        return result
+    preserved = dict(result)
+    command_id = preserved.get('command_id')
+    if not command_id and isinstance(command, dict):
+        command_id = command.get('command_id')
+    if isinstance(command_id, str):
+        command_id = command_id.strip()
+        if command_id and len(command_id.encode('utf-8')) <= 128 and not any(
+                ord(char) < 32 or ord(char) == 127 for char in command_id):
+            preserved['command_id'] = command_id
+        else:
+            preserved.pop('command_id', None)
+    elif 'command_id' in preserved and command_id is not None:
+        preserved.pop('command_id', None)
+    return preserved
+
+
 def write_pending_command(command, cache_dir):
     pending_path = Path(cache_dir) / 'pending-command.json'
     _ensure_real_directory(pending_path.parent, create=True)
-    _atomic_write_text(pending_path, json.dumps(command, indent=2))
+    pending = dict(command) if isinstance(command, dict) else command
+    if isinstance(pending, dict):
+        pending = preserve_command_id(pending, command)
+    _atomic_write_text(pending_path, json.dumps(pending, indent=2))
     print(f'pending command written: {command.get("action")}', flush=True)
     try:
         import subprocess, shutil

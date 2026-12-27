@@ -446,6 +446,24 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async getClientCommandHistory(clientId, limit = 50) {
+        const params = new URLSearchParams({ limit: String(limit) });
+        const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/commands?${params}`, {
+            credentials: 'same-origin',
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch client command history');
+        return _readApiJsonBounded(res);
+    },
+
+    async cancelClientCommand(clientId, commandId) {
+        const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/commands/${encodeURIComponent(commandId)}`, {
+            method: 'DELETE',
+            credentials: 'same-origin',
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to cancel client command');
+        return _readApiJsonBounded(res);
+    },
+
     async installAddon(manifest) {
         const res = await fetch('/api/addons', {
             method: 'POST',
