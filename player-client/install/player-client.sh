@@ -135,6 +135,7 @@ TRANSCRIPTION_ADMISSION="$INSTALL_DIR/screentra-stt-transcription-request-admiss
 ROLLBACK_ADMISSION="$INSTALL_DIR/screentra-client-service-rollback-request-admission.py"
 STATUS_ADMISSION="$INSTALL_DIR/screentra-client-service-status-request-admission.py"
 STATUS_REPORT_ADMISSION="$INSTALL_DIR/screentra-client-status-report-admission.py"
+WATCHDOG="$INSTALL_DIR/screentra-player-watchdog.py"
 ACTOR_SERVICE_FILE="$SYSTEMD_USER_DIR/screentra-client-actor.service"
 ACTOR_SERVICE_NAME="screentra-client-actor.service"
 SERVICE="$SYSTEMD_USER_DIR/screentra-client-heartbeat.service"
@@ -5964,6 +5965,10 @@ chmod +x "$STATUS_ADMISSION"
 cat > "$STATUS_REPORT_ADMISSION" <<'PY_STATUS_REPORT_ADMISSION'
 PY_STATUS_REPORT_ADMISSION
 chmod +x "$STATUS_REPORT_ADMISSION"
+
+cat > "$WATCHDOG" <<'PY_WATCHDOG'
+PY_WATCHDOG
+chmod +x "$WATCHDOG"
 
 cat > "$ACTOR" <<'PY_ACTOR'
 #!/usr/bin/env python3
