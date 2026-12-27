@@ -287,6 +287,15 @@
                         <button id="btn-refresh-displays" class="btn btn-secondary">↻ Refresh List</button>
                     </div>
                 </div>
+                <section id="discovered-clients-panel" class="discovered-clients-panel" hidden>
+                    <div class="discovered-clients-header">
+                        <h3>Discovered clients</h3>
+                        <p>Unadopted players announcing on the LAN. Dismiss hides a row until that player stops announcing and the discovery entry expires.</p>
+                    </div>
+                    <div id="discovered-clients-list" class="discovered-clients-list">
+                        <div class="client-empty">Listening for unadopted players…</div>
+                    </div>
+                </section>
                 <div style="display:flex;align-items:center;gap:.75rem;margin:0 0 1rem 0;padding:.75rem 1rem;border:1px solid var(--border,#30363d);border-radius:8px;background:var(--bg-card,#161b22);">
                     <button id="btn-create-virtual" class="btn btn-primary" type="button">＋ Create Virtual Client</button>
                     <span style="color:var(--text-muted,#9ca3af);font-size:.9rem;">Create a browser-based virtual player for testing layouts and displays.</span>

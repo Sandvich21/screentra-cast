@@ -124,6 +124,7 @@ pub struct RuntimeState {
     backup_repository: backup_api::BackupMetadataRepository,
     pub(crate) metrics: crate::observability::Metrics,
     cluster_hooks: std::sync::Arc<dyn crate::cluster_hooks::ClusterHooks>,
+    discovered_clients: std::sync::Arc<crate::discovery::DiscoveredClients>,
 }
 
 impl RuntimeState {
@@ -143,6 +144,7 @@ impl RuntimeState {
             backup_repository: backup_api::BackupMetadataRepository::Postgres(store),
             metrics: crate::observability::Metrics::new(),
             cluster_hooks: crate::cluster_hooks::cluster_hooks(),
+            discovered_clients: std::sync::Arc::new(crate::discovery::DiscoveredClients::new()),
         }
     }
 
@@ -172,6 +174,10 @@ impl RuntimeState {
         match &self.client_repository {
             ClientRepository::Postgres(store) => store.clone(),
         }
+    }
+
+    pub(crate) fn discovered_clients(&self) -> std::sync::Arc<crate::discovery::DiscoveredClients> {
+        self.discovered_clients.clone()
     }
 }
 
@@ -507,7 +513,7 @@ impl ClientRepository {
         }
     }
 
-    async fn client_exists(&self, client_id: &str) -> Result<bool, String> {
+    pub(crate) async fn client_exists(&self, client_id: &str) -> Result<bool, String> {
         match self {
             Self::Postgres(db) => db.client_exists(client_id).await,
         }
@@ -1439,6 +1445,11 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route(
             "/api/clients/register",
             post(register_client).layer(DefaultBodyLimit::max(256 * 1024)),
+        )
+        .route("/api/clients/discovered", get(list_discovered_clients))
+        .route(
+            "/api/clients/discovered/{client_id}/dismiss",
+            post(dismiss_discovered_client),
         )
         .route("/api/clients/{id}/adopt", post(adopt_client))
         .route(
@@ -7203,6 +7214,46 @@ pub(crate) async fn connected_clients(
     let rows = repository.list_registered_clients().await.unwrap_or_default();
     let clients = collect_connected_clients_from_rows(rows, false);
     Ok(AxumJson(filter_connected_clients(clients, &query)?))
+}
+
+fn validate_discovered_client_id(client_id: &str) -> Result<(), (StatusCode, String)> {
+    let chars = client_id.chars().count();
+    if chars == 0 || chars > 256 || client_id.chars().any(|ch| ch.is_control()) {
+        return Err((StatusCode::BAD_REQUEST, "invalid client identifier".to_string()));
+    }
+    Ok(())
+}
+
+/// Active unadopted players heard on UDP 3911. Requires `manage_clients`.
+pub(crate) async fn list_discovered_clients(
+    State(state): State<RuntimeState>,
+) -> Result<AxumJson<Vec<crate::discovery::DiscoveredClientInfo>>, (StatusCode, String)> {
+    let repository = state.client_repository();
+    let mut visible = Vec::new();
+    for client in state.discovered_clients().list_visible() {
+        match repository.client_exists(&client.client_id).await {
+            Ok(true) => continue,
+            Ok(false) => visible.push(client),
+            Err(_) => return Err(internal_server_error()),
+        }
+    }
+    Ok(AxumJson(visible))
+}
+
+/// Hide a discovered player until its announcement entry expires.
+pub(crate) async fn dismiss_discovered_client(
+    State(state): State<RuntimeState>,
+    Path(client_id): Path<String>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_discovered_client_id(&client_id)?;
+    if !state.discovered_clients().dismiss(&client_id) {
+        return Err((StatusCode::NOT_FOUND, "discovered client not found".to_string()));
+    }
+    Ok(AxumJson(serde_json::json!({
+        "ok": true,
+        "client_id": client_id,
+        "dismissed": true
+    })))
 }
 
 async fn search_connected_clients(

@@ -863,6 +863,7 @@ async fn main() {
 
     let state_for_3005 = runtime_state.clone();
     let shutdown_store = runtime_state.postgres_store();
+    let discovered_clients = runtime_state.discovered_clients();
     let app_router = router(runtime_state);
     let addr_str = std::env::var("SIGNAGE_LISTEN_ADDR").unwrap_or_else(|_| "[::]:3000".to_string());
     let addr = parse_listen_addr(&addr_str).unwrap_or_else(|error| {
@@ -928,6 +929,7 @@ async fn main() {
             discovery_tls,
             discovery_name,
             discovery_ca,
+            discovered_clients,
         )
         .await
         {
