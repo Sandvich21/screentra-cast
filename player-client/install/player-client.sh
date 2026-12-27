@@ -136,6 +136,7 @@ ROLLBACK_ADMISSION="$INSTALL_DIR/screentra-client-service-rollback-request-admis
 STATUS_ADMISSION="$INSTALL_DIR/screentra-client-service-status-request-admission.py"
 STATUS_REPORT_ADMISSION="$INSTALL_DIR/screentra-client-status-report-admission.py"
 WATCHDOG="$INSTALL_DIR/screentra-player-watchdog.py"
+PREFETCH="$INSTALL_DIR/screentra-player-prefetch.py"
 DIAGNOSTICS="$INSTALL_DIR/screentra-player-diagnostics.py"
 ACTOR_SERVICE_FILE="$SYSTEMD_USER_DIR/screentra-client-actor.service"
 ACTOR_SERVICE_NAME="screentra-client-actor.service"
@@ -205,7 +206,7 @@ SOURCE_TARBALL_DIR="${RIPLEY_CLIENT_SOURCE_DIR:-/home/ripley/screentra-client-cl
 # Short git hash or "dev" if .git is missing. Used in no-layout.html footer.
 BUILD="$(git -C "$SOURCE_TARBALL_DIR" rev-parse --short HEAD 2>/dev/null || echo dev)"
 
-mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$SYSTEMD_USER_DIR"
+mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/cache" "$INSTALL_DIR/media-cache" "$BIN_DIR" "$SYSTEMD_USER_DIR"
 # Sanitize VERSION: must be a single shell-safe token. Anything with
 # whitespace, parens, or shell metacharacters is replaced with the
 # default. This prevents '13 (trixie)' or '0.1.0; rm -rf /' from
@@ -617,7 +618,8 @@ create_board_user() {
     # the browser on Ubuntu 26.04).
     run_privileged install -d -o "$board_user" -g "$board_user" -m 0755 "$board_home/.config" "$board_home/.local" "$board_home/.local/share" "$board_home/.local/state"
     run_privileged chown "$board_user:$board_user" "$board_home/.config" "$board_home/.local"
-    run_privileged chown -R "$board_user:$board_user" "$INSTALL_DIR"
+    run_privileged mkdir -p "$INSTALL_DIR/media-cache"
+    run_privileged chown -R "$board_user:$board_user" "$INSTALL_DIR" "$INSTALL_DIR/media-cache"
     echo "[board] board user ready at $board_home"
 }
 
@@ -1410,7 +1412,7 @@ PY_PREFLIGHT
 chmod +x "$PREFLIGHT"
 ln -sf "$PREFLIGHT" "$BIN_DIR/screentra-client-preflight"
 
-mkdir -p "$INSTALL_DIR"
+mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/cache" "$INSTALL_DIR/media-cache"
 if [ "$UNADOPTED_INSTALL" = "1" ]; then
     rm -f "$INSTALL_DIR/server" "$INSTALL_DIR/servers.json"
 else
@@ -5858,6 +5860,10 @@ chmod +x "$STATUS_REPORT_ADMISSION"
 cat > "$WATCHDOG" <<'PY_WATCHDOG'
 PY_WATCHDOG
 chmod +x "$WATCHDOG"
+
+cat > "$PREFETCH" <<'PY_PREFETCH'
+PY_PREFETCH
+chmod +x "$PREFETCH"
 
 cat > "$DIAGNOSTICS" <<'PY_DIAGNOSTICS'
 PY_DIAGNOSTICS

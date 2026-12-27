@@ -34,6 +34,7 @@ PROTECTED_NAMES = {
     'config.json',
     'admin-auth',
     'cache',
+    'media-cache',
     'backups',
 }
 PROTECTED_SUFFIXES = ('.crt', '.key', '.pem', '.p12', '.pfx')
@@ -218,6 +219,15 @@ def copy_file(src: pathlib.Path, dest: pathlib.Path) -> int:
     dest.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy2(src, dest, follow_symlinks=False)
     return dest.stat().st_size
+
+
+def ensure_media_cache(layout: Layout) -> None:
+    cache = layout.install_dir / 'media-cache'
+    cache.mkdir(parents=True, exist_ok=True)
+    try:
+        os.chmod(cache, 0o755)
+    except OSError:
+        pass
 
 
 def snapshot_previous(layout: Layout) -> dict:
@@ -606,6 +616,7 @@ def apply_verified_installer(
         return verify_pending(layout) or read_json(layout.result_file) or pending_existing
     from_version = current_version(layout.install_dir)
     snapshot_previous(layout)
+    ensure_media_cache(layout)
     now = layout.now()
     pending = {
         'phase': 'verify',

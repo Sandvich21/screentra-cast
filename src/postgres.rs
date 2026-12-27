@@ -251,6 +251,8 @@ const CLIENT_UPDATE_RINGS_MIGRATION: &str =
     include_str!("../migrations/postgres/0037_client_update_rings.sql");
 const CLIENT_UPDATE_RESULTS_MIGRATION: &str =
     include_str!("../migrations/postgres/0038_client_update_results.sql");
+const CLIENT_PREFETCH_STATUS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0039_client_prefetch_status.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -1225,6 +1227,39 @@ impl PostgresStore {
                 })
             })
             .collect()
+    }
+
+    pub async fn list_client_prefetch_status(
+        &self,
+    ) -> Result<Vec<(String, Option<String>)>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT id, prefetch_status FROM clients LIMIT 10000",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list client prefetch status: {error}"))?
+            .into_iter()
+            .map(|row| Ok((row.col(0)?, row.col(1)?)))
+            .collect()
+    }
+
+    pub async fn persist_client_prefetch_status(
+        &self,
+        client_id: &str,
+        status_json: &str,
+        reported_at: &str,
+    ) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE clients SET prefetch_status=$1, prefetch_status_at=$2 WHERE id=$3",
+                &[&status_json, &reported_at, &client_id],
+            )
+            .await
+            .map_err(|error| format!("persist client prefetch status: {error}"))?;
+        Ok(())
     }
 
     pub async fn list_client_last_update_results(
@@ -4935,6 +4970,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0036_client_diagnostics_bundles", CLIENT_DIAGNOSTICS_BUNDLES_MIGRATION),
         ("0037_client_update_rings", CLIENT_UPDATE_RINGS_MIGRATION),
         ("0038_client_update_results", CLIENT_UPDATE_RESULTS_MIGRATION),
+        ("0039_client_prefetch_status", CLIENT_PREFETCH_STATUS_MIGRATION),
     ]
 }
 

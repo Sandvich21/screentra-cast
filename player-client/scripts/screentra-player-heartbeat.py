@@ -49,6 +49,13 @@ if os.path.isfile(_watchdog_path):
     _watchdog = importlib.util.module_from_spec(_watchdog_spec)
     _sys.modules['screentra_player_watchdog'] = _watchdog
     _watchdog_spec.loader.exec_module(_watchdog)
+_prefetch_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-prefetch.py')
+_prefetch = None
+if os.path.isfile(_prefetch_path):
+    _prefetch_spec = importlib.util.spec_from_file_location('screentra_player_prefetch', _prefetch_path)
+    _prefetch = importlib.util.module_from_spec(_prefetch_spec)
+    _sys.modules['screentra_player_prefetch'] = _prefetch
+    _prefetch_spec.loader.exec_module(_prefetch)
 
 from pathlib import Path
 
@@ -447,7 +454,19 @@ def payload(args):
     update_result = _last_update_result()
     if update_result is not None:
         data['last_update_result'] = update_result
+    prefetch_status = _prefetch_status(args.cache_dir)
+    if prefetch_status is not None:
+        data['prefetch'] = prefetch_status
     return data
+
+
+def _prefetch_status(cache_dir):
+    if _prefetch is None:
+        return None
+    try:
+        return _prefetch.read_status(cache_dir)
+    except Exception:
+        return None
 
 
 def _update_result_path():
@@ -2130,6 +2149,16 @@ def main():
     consecutive_failures = 0
     failover = CheckinFailoverState(args.server)
     args.server = failover.refresh_current_server(args.server)
+    if _prefetch is not None:
+        try:
+            _prefetch.start_prefetch_worker(
+                args.server,
+                args.cache_dir,
+                opener=urlopen_ripley,
+                headers_fn=client_auth_headers,
+            )
+        except Exception as error:
+            print(f'prefetch worker failed to start: {error}', flush=True)
     while True:
         previous_orientation = 'normal'
         try:
@@ -2221,6 +2250,17 @@ def main():
             except Exception as e:
                 print(f'orientation restart failed: {e}', flush=True)
         fetch_all_displays(args.server, data['client_id'], args.cache_dir, len(data.get('displays') or []), args.display_config_pattern, start_index=1)
+        if _prefetch is not None:
+            try:
+                _prefetch.start_prefetch_worker(
+                    args.server,
+                    args.cache_dir,
+                    opener=urlopen_ripley,
+                    headers_fn=client_auth_headers,
+                )
+                _prefetch.notify_prefetch_worker()
+            except Exception as error:
+                print(f'prefetch worker notify failed: {error}', flush=True)
         fetch_admin_users(args.server, data['client_id'], args.cache_dir)
         addon_status = sync_client_addons(args.server, data['client_id'], args.cache_dir)
         try:

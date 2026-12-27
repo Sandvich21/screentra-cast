@@ -6688,7 +6688,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
         <div class="client-main">
           <div class="client-identity"><div>
             <div class="client-name">${esc(c.name)}</div>
-            <div class="client-sub">${esc(c.address)} ${c.version ? '· v'+esc(c.version) : ''}${c.update_ring ? ' · '+esc(c.update_ring) : ''}${typeof App.clientUpdateResultSummary === 'function' && App.clientUpdateResultSummary(c) ? ' · '+esc(App.clientUpdateResultSummary(c)) : ''}</div>
+            <div class="client-sub">${esc(c.address)} ${c.version ? '· v'+esc(c.version) : ''}${c.update_ring ? ' · '+esc(c.update_ring) : ''}${typeof App.clientUpdateResultSummary === 'function' && App.clientUpdateResultSummary(c) ? ' · '+esc(App.clientUpdateResultSummary(c)) : ''}${c.prefetch && c.prefetch.total != null ? ' · '+esc(String(c.prefetch.ready||0)+'/'+String(c.prefetch.total)+' staged') : ''}</div>
           </div></div>
         </div>
         ${typeof App.clientSiteTagsHtml === 'function' ? App.clientSiteTagsHtml(c) : ''}
@@ -9718,7 +9718,17 @@ ${_cmds.oneLiner}`;
         : (bytes / 1024).toFixed(1) + ' KB';
       const next = summary.next_needed_at ? new Date(summary.next_needed_at).toLocaleString() : 'none';
       const staged = summary.staged_status || 'not reported yet';
-      text.textContent = 'Prefetch manifest: ' + count + ' assets, ' + sizeLabel + ', next needed at ' + next + '. Staging: ' + staged + '.';
+      const cache = summary.prefetch || {};
+      const cacheBytes = Number(cache.cache_bytes || 0);
+      const quotaBytes = Number(cache.quota_bytes || 0);
+      const cacheLabel = cacheBytes >= 1024 * 1024
+        ? (cacheBytes / (1024 * 1024)).toFixed(2) + ' MB'
+        : (cacheBytes / 1024).toFixed(1) + ' KB';
+      const quotaLabel = quotaBytes >= 1024 * 1024
+        ? (quotaBytes / (1024 * 1024)).toFixed(0) + ' MB'
+        : (quotaBytes ? (quotaBytes / 1024).toFixed(1) + ' KB' : '—');
+      const usage = cache.cache_bytes == null ? '' : ' Cache: ' + cacheLabel + ' of ' + quotaLabel + '.';
+      text.textContent = 'Prefetch manifest: ' + count + ' assets, ' + sizeLabel + ', next needed at ' + next + '. Staging: ' + staged + '.' + usage;
     }).catch((error) => {
       text.textContent = 'Prefetch manifest unavailable: ' + error.message;
     });
