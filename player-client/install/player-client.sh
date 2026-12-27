@@ -512,156 +512,16 @@ PUBLIC_KEY_FILE=/etc/screentra-cast/client-update-signing.pub
 DIGEST_FILE=$digest_file
 REQUEST_FILE=$request_file
 RESULT_FILE=$result_file
+UPDATE_DIR=$update_dir
+VERIFY_SECONDS=${SCREENTRA_UPDATE_VERIFY_SECONDS:-600}
+SYSTEMD_USER_DIR=$SYSTEMD_USER_DIR
+BIN_DIR=$BIN_DIR
+USR_BIN_DIR=/usr/local/bin
+LIBEXEC_DIR=/usr/local/libexec
+SYSTEMD_DIR=/etc/systemd/system
 EOF_UPDATE_ENV
     run_privileged chmod 0600 "$updater_env"
     run_privileged tee "$UPDATER_SCRIPT" >/dev/null <<'PY_UPDATER'
-#!/usr/bin/env python3
-import hashlib
-import json
-import os
-import pathlib
-import re
-import ssl
-import subprocess
-import tempfile
-import time
-import urllib.parse
-import urllib.request
-
-MAX_MANIFEST = 64 * 1024
-MAX_INSTALLER = 16 * 1024 * 1024
-MAX_SIGNATURE = 16 * 1024
-EXPECTED_ARTIFACT_PATH = '/install/player-client.sh'
-EXPECTED_SIGNATURE_PATH = '/install/player-client.sh.sig'
-
-
-def same_origin(server: str, candidate: str) -> bool:
-    base = urllib.parse.urlparse(server)
-    parsed = urllib.parse.urlparse(candidate)
-    return (parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80)) == (
-        base.scheme, base.hostname, base.port or (443 if base.scheme == 'https' else 80)
-    )
-
-
-def bounded_read(response, limit: int) -> bytes:
-    data = response.read(limit + 1)
-    if len(data) > limit:
-        raise RuntimeError('update response exceeded its size limit')
-    return data
-
-
-def bounded_read_text(path: pathlib.Path, limit: int, encoding: str = 'utf-8') -> str:
-    with path.open('rb') as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise RuntimeError('local update file exceeded its size limit')
-    return data.decode(encoding)
-
-
-def bounded_read_file(path: pathlib.Path, limit: int) -> bytes:
-    with path.open('rb') as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise RuntimeError('local update file exceeded its size limit')
-    return data
-
-
-def write_result(result_file: pathlib.Path, result: dict) -> None:
-    temporary = result_file.with_name('.result.tmp')
-    temporary.write_text(json.dumps(result, separators=(',', ':'))[:8192] + '\n', encoding='utf-8')
-    temporary.chmod(0o660)
-    os.replace(temporary, result_file)
-
-
-def main() -> int:
-    server = os.environ['SERVER_URL'].rstrip('/')
-    client_id = os.environ['CLIENT_ID']
-    install_dir = pathlib.Path(os.environ['INSTALL_DIR'])
-    ca_file = pathlib.Path(os.environ['CA_FILE'])
-    auth_token_file = pathlib.Path(os.environ['AUTH_TOKEN_FILE'])
-    public_key_file = pathlib.Path(os.environ['PUBLIC_KEY_FILE'])
-    digest_file = pathlib.Path(os.environ['DIGEST_FILE'])
-    request_file = pathlib.Path(os.environ['REQUEST_FILE'])
-    result_file = pathlib.Path(os.environ['RESULT_FILE'])
-    if not server.startswith('https://'):
-        raise RuntimeError('remote update requires HTTPS')
-    if not ca_file.is_file() or not public_key_file.is_file() or not auth_token_file.is_file():
-        raise RuntimeError('trusted update material is missing')
-    if not request_file.is_file():
-        raise RuntimeError('update request marker is missing')
-    marker = json.loads(bounded_read_text(request_file, 4096))
-    if not isinstance(marker, dict) or set(marker) - {'requested_at', 'client_id', 'reason'}:
-        raise RuntimeError('update request marker is invalid')
-    token = bounded_read_text(auth_token_file, 512).strip()
-    if not token or len(token) > 512:
-        raise RuntimeError('client token is invalid')
-    current = bounded_read_text(digest_file, 128, 'ascii').strip() if digest_file.is_file() else ''
-    if current and (len(current) != 64 or any(c not in '0123456789abcdef' for c in current.lower())):
-        current = ''
-    # The installed release (0.1.13-rc.3, from the VERSION file this installer stamped) lets the server compare full
-    # SemVer and refuse to walk a newer client back to an older installer.
-    version_file = install_dir / 'VERSION'
-    current_version = bounded_read_text(version_file, 128, 'ascii').strip() if version_file.is_file() else ''
-    if not re.fullmatch(r'[A-Za-z0-9._+-]{1,64}', current_version):
-        current_version = ''
-    check_url = server + '/api/clients/' + urllib.parse.quote(client_id, safe='') + '/update-check?current_sha256=' + urllib.parse.quote(current, safe='') + (('&current_version=' + urllib.parse.quote(current_version, safe='')) if current_version else '')
-    context = ssl.create_default_context(cafile=str(ca_file))
-    headers = {'X-SCREENTRA-CLIENT-TOKEN': token, 'Accept': 'application/json'}
-    request = urllib.request.Request(check_url, headers=headers)
-    with urllib.request.urlopen(request, context=context, timeout=30) as response:
-        manifest = json.loads(bounded_read(response, MAX_MANIFEST).decode('utf-8'))
-    if not isinstance(manifest, dict) or not manifest.get('update_required'):
-        request_file.unlink(missing_ok=True)
-        write_result(result_file, {'ok': True, 'updated': False, 'checked_at': time.time()})
-        return 0
-    artifact_url = urllib.parse.urljoin(server + '/', str(manifest.get('artifact_url', '')))
-    signature_url = urllib.parse.urljoin(server + '/', str(manifest.get('signature_url', '')))
-    expected_path: str = '/install/player-client.sh'
-    # The server answers with root-relative paths ("/install/player-client.sh"); check the joined URL, which stays
-    # foreign when the answer names another host (urljoin keeps an absolute URL as is). Checking the raw value rejected
-    # every legitimate answer, so the normal client update path never worked (0.1.13).
-    if not same_origin(server, artifact_url) or urllib.parse.urlparse(artifact_url).path != expected_path:
-        raise RuntimeError('update artifact origin or path is invalid')
-    if not same_origin(server, signature_url) or urllib.parse.urlparse(signature_url).path != EXPECTED_SIGNATURE_PATH:
-        raise RuntimeError('update signature origin or path is invalid')
-    expected_sha = str(manifest.get('sha256', '')).lower()
-    if len(expected_sha) != 64 or any(c not in '0123456789abcdef' for c in expected_sha):
-        raise RuntimeError('update digest is invalid')
-    with tempfile.TemporaryDirectory(prefix='screentra-client-update-', dir='/var/lib/screentra-cast/update') as temp:
-        installer = pathlib.Path(temp) / 'player-client.sh'
-        signature = pathlib.Path(temp) / 'player-client.sh.sig'
-        with urllib.request.urlopen(urllib.request.Request(artifact_url, headers=headers), context=context, timeout=30) as response:
-            installer.write_bytes(bounded_read(response, MAX_INSTALLER))
-        with urllib.request.urlopen(urllib.request.Request(signature_url, headers=headers), context=context, timeout=30) as response:
-            signature.write_bytes(bounded_read(response, MAX_SIGNATURE))
-        actual_sha = hashlib.sha256(bounded_read_file(installer, MAX_INSTALLER)).hexdigest()
-        if actual_sha != expected_sha:
-            raise RuntimeError('update digest verification failed')
-        verify = subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(public_key_file), "-sigfile", str(signature), "-in", str(installer)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-        if verify.returncode != 0:
-            raise RuntimeError('update signature verification failed')
-        installer.chmod(0o700)
-        environment = os.environ.copy()
-        environment.update({'SCREENTRA_SERVER_URL': server, 'RIPLEY_CLIENT_ID': client_id, 'SCREENTRA_CLIENT_DIR': str(install_dir)})
-        completed = subprocess.run(['/bin/bash', str(installer)], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
-        if completed.returncode != 0:
-            raise RuntimeError('verified installer failed')
-        digest_file.parent.mkdir(parents=True, exist_ok=True)
-        digest_file.write_text(actual_sha + '\n', encoding='ascii')
-        digest_file.chmod(0o644)
-    request_file.unlink(missing_ok=True)
-    write_result(result_file, {'ok': True, 'updated': True, 'sha256': expected_sha, 'updated_at': time.time()})
-    return 0
-
-
-if __name__ == '__main__':
-    try:
-        raise SystemExit(main())
-    except Exception as exc:
-        try:
-            write_result(pathlib.Path(os.environ['RESULT_FILE']), {'ok': False, 'error': str(exc)[:400]})
-        finally:
-            raise SystemExit(1)
 PY_UPDATER
     run_privileged chmod 0750 "$UPDATER_SCRIPT"
     run_privileged chown root:root "$UPDATER_SCRIPT"
@@ -688,9 +548,37 @@ Unit=screentra-client-updater.service
 [Install]
 WantedBy=multi-user.target
 EOF_UPDATER_PATH
-    run_privileged chmod 0644 "$updater_unit" "$updater_path"
+    local verify_unit="/etc/systemd/system/screentra-client-update-verify.service"
+    local verify_timer="/etc/systemd/system/screentra-client-update-verify.timer"
+    run_privileged tee "$verify_unit" >/dev/null <<EOF_VERIFY_UNIT
+[Unit]
+Description=Verify a Screentra Cast client update or roll it back
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=$updater_env
+ExecStart=$UPDATER_SCRIPT --verify
+EOF_VERIFY_UNIT
+    run_privileged tee "$verify_timer" >/dev/null <<EOF_VERIFY_TIMER
+[Unit]
+Description=Poll pending Screentra Cast client update verification
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+Persistent=true
+Unit=screentra-client-update-verify.service
+
+[Install]
+WantedBy=timers.target
+EOF_VERIFY_TIMER
+    run_privileged chmod 0644 "$updater_unit" "$updater_path" "$verify_unit" "$verify_timer"
     player_systemctl daemon-reload
     player_systemctl enable --now screentra-client-updater.path
+    player_systemctl enable --now screentra-client-update-verify.timer
 }
 # ── Create the appliance board user ───────────────────────────────────────────
 # The board user runs the display compositor (sway) and renderer.

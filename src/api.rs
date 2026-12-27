@@ -507,6 +507,52 @@ impl ClientRepository {
         }
     }
 
+    pub(crate) async fn list_client_last_update_results(
+        &self,
+    ) -> Result<Vec<(String, Option<String>)>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_last_update_results().await,
+        }
+    }
+
+    pub(crate) async fn persist_client_update_result(
+        &self,
+        client_id: &str,
+        result_json: &str,
+        reported_at: &str,
+        attempt_id: &str,
+        rollout_id: Option<&str>,
+        release_id: Option<&str>,
+        command_id: Option<&str>,
+        ok: Option<bool>,
+        verified: Option<bool>,
+        rolled_back: bool,
+        from_version: Option<&str>,
+        attempted_version: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => {
+                db.persist_client_update_result(
+                    client_id,
+                    result_json,
+                    reported_at,
+                    attempt_id,
+                    rollout_id,
+                    release_id,
+                    command_id,
+                    ok,
+                    verified,
+                    rolled_back,
+                    from_version,
+                    attempted_version,
+                    reason,
+                )
+                .await
+            }
+        }
+    }
+
     pub(crate) async fn find_client_id_by_auth_token_hash(
         &self,
         token_hash: &str,
@@ -7698,6 +7744,8 @@ pub(crate) struct ConnectedClientInfo {
     building: Option<String>,
     #[serde(default)]
     pub(crate) update_ring: Option<String>,
+    #[serde(default)]
+    pub(crate) last_update_result: Option<serde_json::Value>,
 }
 
 async fn refresh_checkin_policy(repository: &ClientRepository) -> crate::checkin::CheckinPolicy {
@@ -7796,6 +7844,9 @@ pub(crate) struct ClientRegisterRequest {
     /// heartbeat.
     #[serde(default)]
     watchdog: Option<serde_json::Value>,
+    /// Optional latest player update/rollback result. Older clients omit it.
+    #[serde(default)]
+    last_update_result: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -7871,6 +7922,7 @@ pub(crate) async fn connected_clients(
     let rows = repository.list_registered_clients().await.unwrap_or_default();
     let mut clients = collect_connected_clients_from_rows(rows, false);
     crate::client_updates::attach_update_rings(&repository, &mut clients).await;
+    crate::client_updates::attach_last_update_results(&repository, &mut clients).await;
     Ok(AxumJson(filter_connected_clients(clients, &query)?))
 }
 
@@ -8202,6 +8254,7 @@ async fn search_connected_clients(
     let rows = repository.list_registered_clients().await.unwrap_or_default();
     let mut clients = collect_connected_clients_from_rows(rows, true);
     crate::client_updates::attach_update_rings(&repository, &mut clients).await;
+    crate::client_updates::attach_last_update_results(&repository, &mut clients).await;
     Ok(AxumJson(filter_connected_clients(clients, &query)?))
 }
 
@@ -10694,6 +10747,22 @@ async fn set_client_display_control_method(
     })))
 }
 
+async fn persist_register_update_result(
+    repository: &ClientRepository,
+    client_id: &str,
+    result: Option<&serde_json::Value>,
+    now: &str,
+) {
+    let Some(result) = result else {
+        return;
+    };
+    if let Err(error) =
+        crate::client_updates::ingest_client_update_result(repository, client_id, result, now).await
+    {
+        log::warn!("failed to persist client update result for {client_id}: {error}");
+    }
+}
+
 async fn persist_register_watchdog(
     repository: &ClientRepository,
     client_id: &str,
@@ -11608,6 +11677,7 @@ pub(crate) async fn register_client(
         );
     }
     persist_register_watchdog(&repository, &id, payload.watchdog.as_ref()).await;
+    persist_register_update_result(&repository, &id, payload.last_update_result.as_ref(), &now).await;
     if let Some((action, ok)) = command_result.as_ref() {
         let outcome = if *ok { "success" } else { "failure" };
         let detail = format!("action={action}");
@@ -11769,6 +11839,7 @@ pub(crate) async fn register_client(
         ))?;
     let mut info = info;
     crate::client_updates::attach_update_rings(&repository, std::slice::from_mut(&mut info)).await;
+    crate::client_updates::attach_last_update_results(&repository, std::slice::from_mut(&mut info)).await;
     let mut response = serde_json::to_value(&info).map_err(|_| internal_server_error())?;
     if let Some(servers) = standalone_checkin_servers(&headers, &uri) {
         response["servers"] = serde_json::json!(servers);
@@ -11822,6 +11893,7 @@ fn collect_connected_clients_from_rows(rows: Vec<RegisteredClientRow>, run_searc
             site: None,
             building: None,
             update_ring: None,
+            last_update_result: None,
         }]
     } else {
         Vec::new()
@@ -11914,6 +11986,7 @@ fn load_registered_clients_from_rows(rows: Vec<RegisteredClientRow>) -> Vec<Conn
             site,
             building,
             update_ring: Some("stable".to_string()),
+            last_update_result: None,
         })
         .collect()
 }
@@ -12051,6 +12124,7 @@ fn discover_ripley_client_candidates() -> Vec<ConnectedClientInfo> {
                     site: None,
                     building: None,
                     update_ring: None,
+                    last_update_result: None,
                 });
                 break;
             }

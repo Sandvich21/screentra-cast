@@ -37,10 +37,12 @@ class ReleaseTagTests(unittest.TestCase):
         self.assertLess(workflow.index('release-tag.txt'), workflow.index('cargo build --release'))
 
     def test_client_updater_reports_its_release_to_the_server(self):
+        updater = (ROOT / 'player-client/scripts/screentra-cast-client-updater.py').read_text(encoding='utf-8')
         installer = (ROOT / 'player-client/install/player-client.sh').read_text(encoding='utf-8')
-        self.assertIn("&current_version=", installer)
-        self.assertIn("install_dir / 'VERSION'", installer)
-        self.assertRegex(installer, r'(?m)^import re$')
+        self.assertIn("&current_version=", updater)
+        self.assertIn("install_dir / 'VERSION'", updater)
+        self.assertRegex(updater, r'(?m)^import re$')
+        self.assertIn("<<'PY_UPDATER'", installer)
 
 
 if __name__ == '__main__':

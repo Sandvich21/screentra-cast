@@ -444,7 +444,62 @@ def payload(args):
     watchdog_report = _watchdog_payload(args.cache_dir)
     if watchdog_report is not None:
         data['watchdog'] = watchdog_report
+    update_result = _last_update_result()
+    if update_result is not None:
+        data['last_update_result'] = update_result
     return data
+
+
+def _update_result_path():
+    override = os.environ.get('SCREENTRA_UPDATE_RESULT_FILE', '').strip()
+    if override:
+        return Path(override)
+    root = os.environ.get('SCREENTRA_UPDATE_ROOT', '').rstrip('/')
+    if root:
+        return Path(root + '/var/lib/screentra-cast/update/result.json')
+    return Path('/var/lib/screentra-cast/update/result.json')
+
+
+def _last_update_result():
+    path = _update_result_path()
+    if not path.is_file():
+        return None
+    try:
+        data = _read_json_file(path, None)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    allowed = (
+        'ok', 'updated', 'verified', 'rolled_back', 'pending', 'from_version',
+        'attempted_version', 'reason', 'error', 'sha256', 'command_id',
+        'started_at', 'finished_at', 'verified_at', 'rolled_back_at',
+        'checked_at', 'updated_at', 'loop_guard', 'restored_healthy',
+    )
+    bounded = {}
+    for key in allowed:
+        if key not in data:
+            continue
+        value = data[key]
+        if isinstance(value, str):
+            bounded[key] = value[:400]
+        elif isinstance(value, (bool, int, float)):
+            bounded[key] = value
+    return bounded or None
+
+
+def mark_update_heartbeat_ok(cache_dir, version):
+    """Record a successful register so the root updater can finish verification."""
+    try:
+        marker = Path(cache_dir) / 'update-heartbeat-ok.json'
+        _ensure_real_directory(marker.parent, create=True)
+        payload = {
+            'version': str(version or '')[:64],
+            'registered_at': time.time(),
+        }
+        _atomic_write_text(marker, json.dumps(payload, separators=(',', ':')))
+    except Exception as exc:
+        print(f'update heartbeat marker skipped: {exc}', flush=True)
 
 
 def _watchdog_payload(cache_dir):
@@ -2119,6 +2174,7 @@ def main():
             print(f'heartbeat post failed: {e}', flush=True)
         if status == 200:
             args.server = failover.on_success(register_response)
+            mark_update_heartbeat_ok(args.cache_dir, data.get('version'))
         else:
             args.server = failover.on_failure()
         if status == 200 and data.get('last_command_result') is not None:
