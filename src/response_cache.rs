@@ -9,6 +9,7 @@
 use axum::body::Body;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
+use chrono::{DateTime, Utc};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
@@ -46,6 +47,8 @@ pub struct CachedResponse {
     pub client_id: Option<String>,
     pub layout_id: Option<String>,
     pub addon_id: Option<String>,
+    /// Wall-clock instant after which this cached body must be rebuilt.
+    pub next_change_at: Option<DateTime<Utc>>,
 }
 
 struct CacheInner {
@@ -123,10 +126,53 @@ pub fn canonical_config_bytes(payload: &serde_json::Value) -> Result<Vec<u8>, se
     serde_json::to_vec(&canonical)
 }
 
+fn cache_deadline_from_bytes(bytes: &[u8]) -> Option<DateTime<Utc>> {
+    let value: serde_json::Value = serde_json::from_slice(bytes).ok()?;
+    let object = value.as_object()?;
+    let now = Utc::now();
+    let mut deadline: Option<DateTime<Utc>> = None;
+    let mut consider = |parsed: DateTime<Utc>| {
+        deadline = Some(match deadline {
+            Some(current) if current <= parsed => current,
+            _ => parsed,
+        });
+    };
+    if let Some(raw) = object.get("next_change_at").and_then(|item| item.as_str()) {
+        if let Ok(parsed) = crate::content_expiry::parse_timestamp_utc(raw) {
+            consider(parsed);
+        }
+    }
+    // Layout bodies carry publish/expiry windows. Only future bounds are
+    // deadlines; a publish_at already in the past must not bust the cache.
+    for field in ["expires_at", "publish_at"] {
+        if let Some(raw) = object.get(field).and_then(|item| item.as_str()) {
+            if let Ok(parsed) = crate::content_expiry::parse_timestamp_utc(raw) {
+                if parsed > now {
+                    consider(parsed);
+                }
+            }
+        }
+    }
+    deadline
+}
+
+fn entry_is_past_deadline(entry: &CachedResponse, now: DateTime<Utc>) -> bool {
+    entry.next_change_at.is_some_and(|deadline| now >= deadline)
+}
+
 pub fn lookup(key: &CacheKey) -> Option<CachedResponse> {
     let mut inner = lock_cache();
     let now = Instant::now();
     inner.expire_stale(now);
+    let wall_now = Utc::now();
+    if inner
+        .entries
+        .get(key)
+        .is_some_and(|entry| entry_is_past_deadline(entry, wall_now))
+    {
+        inner.entries.remove(key);
+        return None;
+    }
     inner.entries.get(key).cloned()
 }
 
@@ -149,6 +195,7 @@ pub fn store_canonical(
 ) -> CachedResponse {
     let entry = CachedResponse {
         etag: strong_etag(&canonical_bytes),
+        next_change_at: cache_deadline_from_bytes(&canonical_bytes),
         canonical_bytes,
         built_at: Instant::now(),
         client_id,
@@ -421,6 +468,37 @@ mod tests {
         ));
         assert!(!if_none_match_matches("\"deadbeef\"", &etag));
         assert!(!if_none_match_matches("", &etag));
+    }
+
+    #[test]
+    fn cache_does_not_serve_past_next_change_at() {
+        let _guard = test_guard();
+        reset_for_test();
+        set_ttl_for_test(Duration::from_secs(30));
+        let key = CacheKey::DisplayConfig {
+            client_id: "client-expiry".into(),
+            display_index: 0,
+        };
+        let past = (Utc::now() - chrono::Duration::seconds(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        store_canonical(
+            key.clone(),
+            format!(r#"{{"assigned_layout_id":"layout-a","next_change_at":"{past}"}}"#).into_bytes(),
+            Some("client-expiry".into()),
+            Some("layout-a".into()),
+            None,
+        );
+        assert!(lookup(&key).is_none(), "cached config must expire at next_change_at");
+
+        let future = (Utc::now() + chrono::Duration::hours(2)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        store_canonical(
+            key.clone(),
+            format!(r#"{{"assigned_layout_id":"layout-a","next_change_at":"{future}"}}"#).into_bytes(),
+            Some("client-expiry".into()),
+            Some("layout-a".into()),
+            None,
+        );
+        assert!(lookup(&key).is_some(), "future next_change_at stays cached within TTL");
+        reset_for_test();
     }
 
     #[test]

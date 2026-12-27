@@ -89,6 +89,48 @@ class HeartbeatCheckinIntervalTests(unittest.TestCase):
         fallback_after_recovery = heartbeat.next_heartbeat_sleep_seconds({}, 30, 0, True, rng=rng)
         self.assertEqual(fallback_after_recovery, 30)
 
+    def test_next_change_at_wakes_sooner_than_checkin_interval(self):
+        now = heartbeat.datetime(2026, 12, 27, 12, 0, 0, tzinfo=heartbeat.timezone.utc)
+        sleep_for = heartbeat.next_heartbeat_sleep_seconds(
+            {'next_checkin_seconds': 30},
+            30,
+            0,
+            True,
+            config_payload={'next_change_at': '2026-12-27T12:00:12Z'},
+            now=now,
+        )
+        self.assertEqual(sleep_for, 13)
+
+    def test_next_change_at_uses_floor_when_already_due_or_clock_skewed(self):
+        now = heartbeat.datetime(2026, 12, 27, 12, 0, 0, tzinfo=heartbeat.timezone.utc)
+        due = heartbeat.next_heartbeat_sleep_seconds(
+            {'next_checkin_seconds': 30},
+            30,
+            0,
+            True,
+            config_payload={'next_change_at': '2026-12-27T11:59:50Z'},
+            now=now,
+        )
+        self.assertEqual(due, heartbeat.NEXT_CHANGE_WAKE_FLOOR_SECONDS)
+        later = heartbeat.next_heartbeat_sleep_seconds(
+            {'next_checkin_seconds': 30},
+            30,
+            0,
+            True,
+            config_payload={'next_change_at': '2026-12-27T13:00:00Z'},
+            now=now,
+        )
+        self.assertEqual(later, 30)
+        ignored = heartbeat.next_heartbeat_sleep_seconds(
+            {'next_checkin_seconds': 30},
+            30,
+            0,
+            True,
+            config_payload={'next_change_at': 'not-a-time'},
+            now=now,
+        )
+        self.assertEqual(ignored, 30)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -5,6 +5,7 @@ Posts system metrics to the Screentra Cast signage server so the Connected Clien
 can show enrolled player uptime and usage.
 """
 import argparse
+from datetime import datetime, timezone
 import ctypes
 import hashlib
 import io
@@ -1856,30 +1857,81 @@ def failure_backoff_seconds(base_interval, consecutive_failures, rng=None):
     )
 
 
+NEXT_CHANGE_WAKE_FLOOR_SECONDS = 5
+NEXT_CHANGE_WAKE_SKEW_SECONDS = 1
+
+
+def parse_next_change_at(payload):
+    """Return an aware UTC datetime from ``next_change_at``, or None."""
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get('next_change_at')
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith('Z'):
+        text = text[:-1] + '+00:00'
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def seconds_until_next_change(payload, now=None):
+    """Seconds until ``next_change_at``, or None when the field is absent/invalid."""
+    target = parse_next_change_at(payload)
+    if target is None:
+        return None
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    delta = (target - current.astimezone(timezone.utc)).total_seconds() + NEXT_CHANGE_WAKE_SKEW_SECONDS
+    if delta < NEXT_CHANGE_WAKE_FLOOR_SECONDS:
+        return NEXT_CHANGE_WAKE_FLOOR_SECONDS
+    return int(delta) if delta == int(delta) else int(delta) + 1
+
+
 def next_heartbeat_sleep_seconds(
     register_payload,
     local_interval,
     consecutive_failures,
     checkin_ok,
     rng=None,
+    config_payload=None,
+    now=None,
 ):
     """Choose the sleep until the next check-in.
 
     Successful check-ins honor a valid server ``next_checkin_seconds``. Older
     servers fall back to the local ``--interval`` with mild jitter. Repeated
     failures use capped exponential backoff and reset on the next success.
+    When player config includes ``next_change_at``, wake at that instant if it
+    is sooner than the normal interval, with a floor so clock skew cannot
+    hot-loop.
     """
     if checkin_ok:
         server_interval = parse_next_checkin_seconds(register_payload)
+        if server_interval is None and isinstance(config_payload, dict):
+            server_interval = parse_next_checkin_seconds(config_payload)
         if server_interval is not None:
-            return server_interval
-        return jittered_seconds(
-            local_interval,
-            LOCAL_CHECKIN_JITTER_FRACTION,
-            rng=rng,
-            minimum=1,
-            maximum=CHECKIN_SLEEP_MAX_SECONDS,
-        )
+            sleep_for = server_interval
+        else:
+            sleep_for = jittered_seconds(
+                local_interval,
+                LOCAL_CHECKIN_JITTER_FRACTION,
+                rng=rng,
+                minimum=1,
+                maximum=CHECKIN_SLEEP_MAX_SECONDS,
+            )
+        wake_in = seconds_until_next_change(config_payload, now=now)
+        if wake_in is None:
+            wake_in = seconds_until_next_change(register_payload, now=now)
+        if wake_in is not None and wake_in < sleep_for:
+            return max(NEXT_CHANGE_WAKE_FLOOR_SECONDS, wake_in)
+        return sleep_for
     return failure_backoff_seconds(local_interval, consecutive_failures, rng=rng)
 
 
@@ -2081,6 +2133,7 @@ def main():
             args.interval,
             consecutive_failures,
             checkin_ok,
+            config_payload=cfg if isinstance(cfg, dict) else None,
         ))
 
 

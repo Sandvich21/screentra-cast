@@ -2038,6 +2038,8 @@ html[data-theme="classic"] {
 }
 
 
+.content-expiry-badge { white-space: nowrap; }
+
 /* News Ticker marquee animation. The .ripley-news-ticker wrapper has
    overflow:hidden; the inner div has padding-left:100% and animates
    from translateX(0) to translateX(-100%) so the content scrolls from

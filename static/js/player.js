@@ -3794,7 +3794,10 @@ async function init() {
           var cr = await playerFetchJsonConditional(configUrl, {cache:'no-store'});
           if (cr.response.ok || cr.notModified) {
             var config = cr.json;
-            selected = Object.assign({}, selected, {active_layout_revision: config.active_layout_revision});
+            selected = Object.assign({}, selected, {
+              active_layout_revision: config.active_layout_revision,
+              next_change_at: config.next_change_at || selected.next_change_at || null
+            });
           }
         } catch (_configError) { /* keep the assignment usable during a transient config failure */ }
       }
@@ -4448,6 +4451,9 @@ async function init() {
       var rg = document.getElementById('r-' + myConnector);
       if (!rg) return;
       var clientDisplay = await fetchClientDisplayAssignment();
+      if (clientDisplay && clientDisplay.next_change_at) {
+        lastKnownGoodDisplay = Object.assign({}, lastKnownGoodDisplay || {}, { next_change_at: clientDisplay.next_change_at });
+      }
       // (Legacy kiosk_page branch removed in Phase 5. Old clients that had
       // a `kiosk_page_id` assignment were migrated to `interactive_layout_id`
       // and will now fall through to the normal layout rendering path. If
@@ -4635,8 +4641,27 @@ async function init() {
       playCurrentTrack(state);
   }
 
+  var RENDER_LOOP_MS = 10000;
+  var RENDER_LOOP_FLOOR_MS = 1000;
+  var renderLoopTimer = null;
+  function scheduleRenderLoop(nextChangeAt) {
+    var delay = RENDER_LOOP_MS;
+    if (nextChangeAt) {
+      var target = Date.parse(nextChangeAt);
+      if (Number.isFinite(target)) {
+        var until = target - Date.now() + 250;
+        delay = Math.max(RENDER_LOOP_FLOOR_MS, Math.min(RENDER_LOOP_MS, until > 0 ? until : RENDER_LOOP_FLOOR_MS));
+      }
+    }
+    if (renderLoopTimer) clearTimeout(renderLoopTimer);
+    renderLoopTimer = setTimeout(function() {
+      renderLoop().finally(function() {
+        scheduleRenderLoop(lastKnownGoodDisplay && lastKnownGoodDisplay.next_change_at);
+      });
+    }, delay);
+  }
   await renderLoop();
-  setInterval(renderLoop, 10000);
+  scheduleRenderLoop(lastKnownGoodDisplay && lastKnownGoodDisplay.next_change_at);
   // Renew the short-lived player capability before it expires, while the screen is idle (see PLAYER CAPABILITY RENEWAL).
   if (PLAYER_CAPABILITY_RENEW_AT) {
     setInterval(function() {

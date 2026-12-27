@@ -2333,6 +2333,159 @@ fn validate_layout_payload(layout: &Layout) -> Result<(), (StatusCode, String)> 
     Ok(())
 }
 
+fn bad_request(message: impl Into<String>) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, message.into())
+}
+
+fn normalize_layout_expiry(layout: &mut Layout) -> Result<(), (StatusCode, String)> {
+    let (publish_at, expires_at) = crate::content_expiry::normalize_window(
+        layout.publish_at.as_deref(),
+        layout.expires_at.as_deref(),
+    )
+    .map_err(bad_request)?;
+    layout.publish_at = publish_at;
+    layout.expires_at = expires_at;
+    Ok(())
+}
+
+fn normalize_entry_expiry(
+    publish_at: Option<&str>,
+    expires_at: Option<&str>,
+) -> Result<(Option<String>, Option<String>), StatusCode> {
+    crate::content_expiry::normalize_window(publish_at, expires_at).map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+struct ResolvedPlayerContent {
+    layout_id: Option<String>,
+    layout: Option<Layout>,
+    layout_set: Option<LayoutSetWithItems>,
+    next_change_at: Option<String>,
+}
+
+async fn load_layout_for_player(
+    repository: &ClientRepository,
+    layout_id: &str,
+    prefer_published: bool,
+) -> Result<Option<Layout>, String> {
+    if prefer_published {
+        if let Some(layout) = repository.get_published_layout(layout_id).await? {
+            return Ok(Some(layout));
+        }
+    }
+    repository.get_layout(layout_id).await
+}
+
+async fn resolve_player_content(
+    repository: &ClientRepository,
+    client_id: &str,
+    display_index: Option<i64>,
+    prefer_published: bool,
+) -> Result<ResolvedPlayerContent, String> {
+    let now = Utc::now();
+    let assigned = if let Some(index) = display_index {
+        repository.get_display_config(client_id, index).await?.0
+    } else {
+        repository.get_client_assignment(client_id).await?
+    };
+    let default_layout = repository.get_client_assignment(client_id).await?;
+    let scheduled = if let Some(index) = display_index {
+        crate::schedule::scheduled_layout_for_display(
+            repository,
+            client_id,
+            index,
+            chrono::Local::now(),
+        )
+        .await?
+    } else {
+        crate::schedule::scheduled_layout_for_display(repository, client_id, 0, chrono::Local::now())
+            .await?
+    };
+
+    let mut layouts = std::collections::HashMap::<String, Layout>::new();
+    for candidate in [&assigned, &scheduled, &default_layout] {
+        if let Some(id) = candidate.as_deref().filter(|id| !id.is_empty()) {
+            if !layouts.contains_key(id) {
+                if let Some(layout) = repository.get_layout(id).await? {
+                    layouts.insert(id.to_string(), layout);
+                }
+            }
+        }
+    }
+
+    let layout_id = crate::content_expiry::first_active_layout_id(
+        &[assigned.clone(), scheduled.clone(), default_layout.clone()],
+        |id| {
+            layouts
+                .get(id)
+                .is_some_and(|layout| crate::content_expiry::layout_is_active(layout, now))
+        },
+    );
+
+    let mut unfiltered_set = None;
+    if let Some(id) = assigned.as_deref().or(layout_id.as_deref()) {
+        let sets = repository.get_layout_sets_for_layouts(&[id.to_string()]).await?;
+        unfiltered_set = sets.get(id).cloned();
+        if let Some(set) = unfiltered_set.as_ref() {
+            for entry in &set.items {
+                if !layouts.contains_key(&entry.layout_id) {
+                    if let Some(layout) = repository.get_layout(&entry.layout_id).await? {
+                        layouts.insert(entry.layout_id.clone(), layout);
+                    }
+                }
+            }
+        }
+    }
+
+    let layout = if let Some(ref id) = layout_id {
+        load_layout_for_player(repository, id, prefer_published).await?
+    } else {
+        None
+    };
+
+    let layout_set = if let Some(set) = unfiltered_set.as_ref() {
+        let filtered = crate::content_expiry::filter_active_set_entries(
+            set,
+            |entry_layout_id| {
+                layouts.get(entry_layout_id).is_some_and(|layout| {
+                    crate::content_expiry::layout_is_active(layout, now)
+                })
+            },
+            now,
+        );
+        if filtered.items.is_empty() {
+            None
+        } else {
+            Some(filtered)
+        }
+    } else {
+        None
+    };
+
+    let mut next_layouts: Vec<&Layout> = layouts.values().collect();
+    if let Some(layout) = layout.as_ref() {
+        next_layouts.push(layout);
+    }
+    let next_change_at = crate::content_expiry::collect_next_changes(
+        &next_layouts,
+        unfiltered_set.as_ref(),
+        now,
+    )
+    .map(crate::content_expiry::format_utc);
+
+    Ok(ResolvedPlayerContent {
+        layout_id,
+        layout,
+        layout_set,
+        next_change_at,
+    })
+}
+
+fn insert_next_change_at(payload: &mut serde_json::Value, next_change_at: Option<String>) {
+    if let (Some(object), Some(next)) = (payload.as_object_mut(), next_change_at) {
+        object.insert("next_change_at".to_string(), serde_json::Value::String(next));
+    }
+}
+
 async fn create_layout(
     State(repository): State<ClientRepository>,
     AxumJson(mut layout): AxumJson<Layout>,
@@ -2359,6 +2512,7 @@ async fn create_layout(
     }
     layout.updated_at = now;
     crate::layout_normalize::normalize_layout(&mut layout);
+    normalize_layout_expiry(&mut layout)?;
     validate_layout_payload(&layout)?;
 
     repository
@@ -2384,15 +2538,25 @@ async fn create_layout(
 async fn update_layout(
     State(repository): State<ClientRepository>,
     Path(id): Path<String>,
-    AxumJson(mut layout): AxumJson<Layout>,
+    body: axum::body::Bytes,
 ) -> Result<AxumJson<Layout>, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
+    let raw: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid layout".to_string()))?;
+    let mut layout: Layout = serde_json::from_value(raw.clone())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid layout".to_string()))?;
     let existing = repository
         .get_layout(&id)
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
     layout.id = id;
+    if raw.get("publish_at").is_none() {
+        layout.publish_at = existing.publish_at.clone();
+    }
+    if raw.get("expires_at").is_none() {
+        layout.expires_at = existing.expires_at.clone();
+    }
     preserve_calendar_sources(&existing, &mut layout);
     if layout.page_type.is_empty() {
         layout.page_type = "single".to_string();
@@ -2412,6 +2576,7 @@ async fn update_layout(
     }
     layout.updated_at = Utc::now().to_rfc3339();
     crate::layout_normalize::normalize_layout(&mut layout);
+    normalize_layout_expiry(&mut layout)?;
     validate_layout_payload(&layout)?;
     repository
         .save_layout(&layout)
@@ -5113,6 +5278,14 @@ fn validate_layout_set_values(set: &LayoutSetWithItems) -> Result<(), StatusCode
         {
             return Err(StatusCode::BAD_REQUEST);
         }
+        if crate::content_expiry::normalize_window(
+            item.publish_at.as_deref(),
+            item.expires_at.as_deref(),
+        )
+        .is_err()
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
     }
     Ok(())
 }
@@ -5252,15 +5425,21 @@ async fn create_layout_set(
     let items: Vec<LayoutSetEntry> = payload
         .items
         .into_iter()
-        .map(|li| LayoutSetEntry {
-            id: uuid::Uuid::new_v4().to_string(),
-            layout_set_id: payload.id.clone(),
-            layout_id: li.layout_id,
-            position: li.position,
-            interval_secs: li.interval_secs,
-            transition: None,
+        .map(|li| {
+            let (publish_at, expires_at) =
+                normalize_entry_expiry(li.publish_at.as_deref(), li.expires_at.as_deref())?;
+            Ok(LayoutSetEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                layout_set_id: payload.id.clone(),
+                layout_id: li.layout_id,
+                position: li.position,
+                interval_secs: li.interval_secs,
+                transition: None,
+                publish_at,
+                expires_at,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, StatusCode>>()?;
     let set = LayoutSetWithItems {
         id: payload.id.clone(),
         name: payload.name.clone(),
@@ -5369,6 +5548,8 @@ async fn replace_layout_set_entries(
             {
                 return Err(StatusCode::BAD_REQUEST);
             }
+            let (publish_at, expires_at) =
+                normalize_entry_expiry(e.publish_at.as_deref(), e.expires_at.as_deref())?;
             Ok(LayoutSetEntry {
             id: uuid::Uuid::new_v4().to_string(),
             layout_set_id: layout_set_id.clone(),
@@ -5376,6 +5557,8 @@ async fn replace_layout_set_entries(
             position: e.position,
             interval_secs: e.interval_secs,
             transition: None,
+            publish_at,
+            expires_at,
             })
         })
         .collect::<Result<_, _>>()?;
@@ -8138,27 +8321,21 @@ async fn get_client_config(
     if let Some(entry) = crate::response_cache::lookup(&cache_key) {
         return cached_config_http_response(&headers, &entry, &crate::checkin::cached_policy());
     }
-    let layout_id = repository
-        .get_client_assignment(&id)
+    let resolved = resolve_player_content(&repository, &id, None, false)
         .await
         .map_err(|_| internal_server_error())?;
+    let layout_id = resolved.layout_id.clone();
     let theme = repository
         .get_client_theme(&id)
         .await
         .map_err(|_| internal_server_error())?;
-    let layout = if let Some(ref lid) = layout_id {
-        repository
-            .get_layout(lid)
-            .await
-            .map_err(|_| internal_server_error())?
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|_| internal_server_error())?
-    } else {
-        None
-    };
+    let layout = resolved
+        .layout
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| internal_server_error())?;
     let policy = refresh_checkin_policy(&repository).await;
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "client_id": id,
         "assigned_layout_id": layout_id,
         "theme": theme,
@@ -8167,6 +8344,7 @@ async fn get_client_config(
         "next_checkin_seconds": policy.next_checkin_seconds(),
         "server_time": Utc::now().to_rfc3339(),
     });
+    insert_next_change_at(&mut payload, resolved.next_change_at);
     let canonical = crate::response_cache::canonical_config_bytes(&payload)
         .map_err(|_| internal_server_error())?;
     let entry = crate::response_cache::store_canonical(
@@ -9763,7 +9941,10 @@ pub(crate) async fn list_client_displays(
             .is_some_and(|key| blacklisted_keys.iter().any(|item| item == key));
         let enabled = record.enabled;
         let last_seen = record.last_seen.clone();
-        let assigned_layout_id = record.assigned_layout_id.clone();
+        let assigned_layout_id = match resolve_player_content(&repository, &id, Some(display_index as i64), true).await {
+            Ok(resolved) => resolved.layout_id,
+            Err(_) => record.assigned_layout_id.clone(),
+        };
         out.push(ClientDisplayInfo {
             client_id: record.client_id,
             display_index,
@@ -9799,9 +9980,30 @@ pub(crate) async fn list_client_displays(
             let sets_map = repository.get_layout_sets_for_layouts(&layout_ids)
             .await
             .map_err(|_| internal_server_error())?;
+            let now = Utc::now();
+            let mut layout_windows = std::collections::HashMap::<String, Layout>::new();
+            for set in sets_map.values() {
+                for entry in &set.items {
+                    if !layout_windows.contains_key(&entry.layout_id) {
+                        if let Ok(Some(layout)) = repository.get_layout(&entry.layout_id).await {
+                            layout_windows.insert(entry.layout_id.clone(), layout);
+                        }
+                    }
+                }
+            }
             for disp in out.iter_mut() {
                 if let Some(ref lid) = disp.assigned_layout_id {
-                    disp.layout_set = sets_map.get(lid).cloned();
+                    disp.layout_set = sets_map.get(lid).map(|set| {
+                        crate::content_expiry::filter_active_set_entries(
+                            set,
+                            |layout_id| {
+                                layout_windows.get(layout_id).is_some_and(|layout| {
+                                    crate::content_expiry::layout_is_active(layout, now)
+                                })
+                            },
+                            now,
+                        )
+                    }).filter(|set| !set.items.is_empty());
                 }
             }
         }
@@ -9870,25 +10072,19 @@ async fn get_client_display_config(
     if let Some(entry) = crate::response_cache::lookup(&cache_key) {
         return cached_config_http_response(&headers, &entry, &crate::checkin::cached_policy());
     }
-    let (layout_id, orientation) = repository
+    let (_assigned_layout_id, orientation) = repository
         .get_display_config(&id, index)
         .await
         .map_err(|_| internal_server_error())?;
-    let layout = if let Some(ref lid) = layout_id {
-        repository
-            .get_published_layout(lid)
-            .await
-            .map_err(|_| internal_server_error())?
-            .or(repository
-                .get_layout(lid)
-                .await
-                .map_err(|_| internal_server_error())?)
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|_| internal_server_error())?
-    } else {
-        None
-    };
+    let resolved = resolve_player_content(&repository, &id, Some(index), true)
+        .await
+        .map_err(|_| internal_server_error())?;
+    let layout_id = resolved.layout_id.clone();
+    let layout = resolved
+        .layout
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| internal_server_error())?;
     let published_revision = if let Some(ref lid) = layout_id {
         repository
             .list_layout_revisions(lid)
@@ -9901,7 +10097,7 @@ async fn get_client_display_config(
         None
     };
     let policy = refresh_checkin_policy(&repository).await;
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "client_id": id,
         "display_index": index,
         "assigned_layout_id": layout_id,
@@ -9913,6 +10109,15 @@ async fn get_client_display_config(
         "next_checkin_seconds": policy.next_checkin_seconds(),
         "orientation": orientation,
     });
+    insert_next_change_at(&mut payload, resolved.next_change_at);
+    if let Some(layout_set) = resolved.layout_set {
+        if let Some(object) = payload.as_object_mut() {
+            object.insert(
+                "layout_set".to_string(),
+                serde_json::to_value(layout_set).map_err(|_| internal_server_error())?,
+            );
+        }
+    }
     let canonical = crate::response_cache::canonical_config_bytes(&payload)
         .map_err(|_| internal_server_error())?;
     let entry = crate::response_cache::store_canonical(
@@ -10392,6 +10597,9 @@ async fn get_player_layout(
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
     if layout.kind == "label" {
+        return Err((StatusCode::NOT_FOUND, "Layout not found".to_string()));
+    }
+    if !crate::content_expiry::layout_is_active(&layout, Utc::now()) {
         return Err((StatusCode::NOT_FOUND, "Layout not found".to_string()));
     }
     redact_calendar_sources(&mut layout);
@@ -11468,7 +11676,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None, interactive_theme: None, kind: "signage".into(),
+            data_capture: None, interactive_theme: None, kind: "signage".into(), publish_at: None, expires_at: None,
         };
 
         assert_eq!(
@@ -11509,7 +11717,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None, interactive_theme: None, kind: "signage".into(),
+            data_capture: None, interactive_theme: None, kind: "signage".into(), publish_at: None, expires_at: None,
         };
         let mut redacted = existing.clone();
         redact_calendar_sources(&mut redacted);
@@ -11588,7 +11796,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None, interactive_theme: None, kind: "signage".into(),
+            data_capture: None, interactive_theme: None, kind: "signage".into(), publish_at: None, expires_at: None,
         };
         assert!(validate_layout_payload(&valid).is_ok());
         let mut oversized = valid;
@@ -11622,7 +11830,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None, interactive_theme: None, kind: "signage".into(),
+            data_capture: None, interactive_theme: None, kind: "signage".into(), publish_at: None, expires_at: None,
         };
         let err = validate_layout_payload(&layout).unwrap_err();
         assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
@@ -13274,6 +13482,8 @@ mod tests {
             data_capture: None,
             interactive_theme: None,
             kind: "signage".to_string(),
+            publish_at: None,
+            expires_at: None,
         }
     }
 
@@ -13436,6 +13646,212 @@ mod tests {
             .await
             .expect("star player layout");
         assert_eq!(star.status(), StatusCode::NOT_MODIFIED);
+        crate::response_cache::reset_for_test();
+    }
+
+    #[tokio::test]
+    async fn layout_expiry_timestamps_are_validated_normalized_and_cleared() {
+        let repository = crate::test_db::repo().await;
+        let mut layout = sample_layout("expiry-validate", "Expiry Validate");
+        layout.publish_at = Some("2026-12-27T08:00:00-05:00".into());
+        layout.expires_at = Some("2026-12-28T00:00:00Z".into());
+        let created = create_layout(State(repository.clone()), AxumJson(layout))
+            .await
+            .expect("create layout with window");
+        assert_eq!(created.0.publish_at.as_deref(), Some("2026-12-27T13:00:00Z"));
+        assert_eq!(created.0.expires_at.as_deref(), Some("2026-12-28T00:00:00Z"));
+
+        let mut invalid = sample_layout("expiry-invalid", "Bad Window");
+        invalid.publish_at = Some("not-a-timestamp".into());
+        let err = create_layout(State(repository.clone()), AxumJson(invalid))
+            .await
+            .expect_err("invalid timestamp");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let mut inverted = sample_layout("expiry-inverted", "Inverted");
+        inverted.publish_at = Some("2026-12-28T00:00:00Z".into());
+        inverted.expires_at = Some("2026-12-27T00:00:00Z".into());
+        let err = create_layout(State(repository.clone()), AxumJson(inverted))
+            .await
+            .expect_err("inverted window");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let omitted = serde_json::json!({
+            "id": "expiry-validate",
+            "name": "Expiry Validate",
+            "widgets": [],
+            "kind": "signage",
+            "page_type": "single",
+            "timing_mode": "global",
+            "canvas_orientation": "landscape"
+        });
+        let preserved = update_layout(
+            State(repository.clone()),
+            Path("expiry-validate".into()),
+            axum::body::Bytes::from(serde_json::to_vec(&omitted).unwrap()),
+        )
+        .await
+        .expect("omitted expiry fields stay");
+        assert_eq!(preserved.0.publish_at.as_deref(), Some("2026-12-27T13:00:00Z"));
+
+        let cleared = serde_json::json!({
+            "id": "expiry-validate",
+            "name": "Expiry Validate",
+            "widgets": [],
+            "kind": "signage",
+            "page_type": "single",
+            "timing_mode": "global",
+            "canvas_orientation": "landscape",
+            "publish_at": "",
+            "expires_at": null
+        });
+        let cleared = update_layout(
+            State(repository),
+            Path("expiry-validate".into()),
+            axum::body::Bytes::from(serde_json::to_vec(&cleared).unwrap()),
+        )
+        .await
+        .expect("clear expiry");
+        assert!(cleared.0.publish_at.is_none());
+        assert!(cleared.0.expires_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn player_config_filters_set_entries_falls_back_and_sets_next_change_at() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _cache_lock = crate::response_cache::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::response_cache::reset_for_test();
+
+        let repository = crate::test_db::repo().await;
+        let token = "e".repeat(32);
+        let client_id = "expiry-player";
+        register_checkin_client(&repository, client_id, &token).await;
+
+        let mut default_layout = sample_layout("expiry-default", "Default");
+        let mut assigned = sample_layout("expiry-assigned", "Assigned");
+        assigned.expires_at = Some((Utc::now() - chrono::Duration::minutes(1)).to_rfc3339());
+        let mut future_slide = sample_layout("expiry-future-slide", "Future Slide");
+        future_slide.publish_at = Some((Utc::now() + chrono::Duration::hours(3)).to_rfc3339());
+        let live_slide = sample_layout("expiry-live-slide", "Live Slide");
+        default_layout.expires_at = Some((Utc::now() + chrono::Duration::hours(6)).to_rfc3339());
+        for layout in [&default_layout, &assigned, &future_slide, &live_slide] {
+            repository.save_layout(layout).await.expect("save layout");
+        }
+        repository
+            .set_client_assignment(client_id, Some(&default_layout.id))
+            .await
+            .expect("default assignment");
+        repository
+            .set_display_layout(client_id, 0, Some(&assigned.id))
+            .await
+            .expect("display assignment");
+
+        let set = LayoutSetWithItems {
+            id: "expiry-set".into(),
+            name: "Expiry set".into(),
+            shuffle: false,
+            dwell_secs: 15,
+            items: vec![
+                LayoutSetEntry {
+                    id: "expiry-set-default".into(),
+                    layout_set_id: "expiry-set".into(),
+                    layout_id: default_layout.id.clone(),
+                    position: 0,
+                    interval_secs: Some(15),
+                    transition: None,
+                    publish_at: None,
+                    expires_at: None,
+                },
+                LayoutSetEntry {
+                    id: "expiry-set-live".into(),
+                    layout_set_id: "expiry-set".into(),
+                    layout_id: live_slide.id.clone(),
+                    position: 1,
+                    interval_secs: Some(15),
+                    transition: None,
+                    publish_at: None,
+                    expires_at: None,
+                },
+                LayoutSetEntry {
+                    id: "expiry-set-future".into(),
+                    layout_set_id: "expiry-set".into(),
+                    layout_id: future_slide.id.clone(),
+                    position: 2,
+                    interval_secs: Some(15),
+                    transition: None,
+                    publish_at: Some((Utc::now() + chrono::Duration::hours(2)).to_rfc3339()),
+                    expires_at: None,
+                },
+            ],
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        repository.create_layout_set(&set).await.expect("create set");
+
+        let auth = crate::auth::AuthState::from_env();
+        let response = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            client_headers(&token),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("display config");
+        let (status, etag, body) = handler_json_and_etag(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["assigned_layout_id"], default_layout.id);
+        let next_change = body["next_change_at"].as_str().expect("next_change_at");
+        assert!(crate::content_expiry::parse_timestamp_utc(next_change).unwrap() > Utc::now());
+        if let Some(items) = body.pointer("/layout_set/items").and_then(|value| value.as_array()) {
+            let ids: Vec<_> = items.iter().filter_map(|item| item["layout_id"].as_str()).collect();
+            assert!(ids.contains(&live_slide.id.as_str()) || ids.contains(&default_layout.id.as_str()));
+            assert!(!ids.contains(&future_slide.id.as_str()));
+        }
+
+        crate::response_cache::set_ttl_for_test(Duration::from_secs(30));
+        let etag = etag.expect("etag");
+        let matched = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            inm_headers(Some(&token), &etag),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("cached config");
+        assert_eq!(matched.status(), StatusCode::NOT_MODIFIED);
+
+        let mut soon = default_layout.clone();
+        soon.expires_at = Some((Utc::now() + chrono::Duration::seconds(1)).to_rfc3339());
+        repository.save_layout(&soon).await.expect("short expiry");
+        crate::response_cache::invalidate_all();
+        let first = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            client_headers(&token),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("config before expiry");
+        let (_, first_etag, first_body) = handler_json_and_etag(first).await;
+        assert_eq!(first_body["assigned_layout_id"], default_layout.id);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let after = get_client_display_config(
+            State(repository),
+            Extension(auth),
+            inm_headers(Some(&token), first_etag.as_deref().unwrap_or("")),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("config after next_change_at");
+        assert_ne!(after.status(), StatusCode::NOT_MODIFIED);
+        let (_, _, after_body) = handler_json_and_etag(after).await;
+        assert_ne!(after_body["assigned_layout_id"], default_layout.id);
         crate::response_cache::reset_for_test();
     }
 
@@ -15110,6 +15526,8 @@ mod audit_validation_tests {
                 position: 0,
                 interval_secs: Some(0),
                 transition: None,
+                    publish_at: None,
+                    expires_at: None,
             }],
         };
         assert_eq!(validate_layout_set_values(&set), Err(StatusCode::BAD_REQUEST));

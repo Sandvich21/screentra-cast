@@ -136,6 +136,12 @@ pub struct Layout {
     /// `signage`, `interactive`, or `label`. Label layouts never show on displays or schedules.
     #[serde(default = "default_layout_kind")]
     pub kind: String,
+    /// Optional UTC RFC 3339 instant when this layout becomes eligible to play.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_at: Option<String>,
+    /// Optional UTC RFC 3339 instant when this layout stops being eligible to play.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +159,10 @@ pub struct SetScheduleItem {
     pub layout_id: String,
     #[serde(default)]
     pub duration: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -176,6 +186,12 @@ pub struct LayoutSetEntry {
     pub position: u32,
     pub interval_secs: Option<u32>,
     pub transition: Option<String>,
+    /// Optional UTC RFC 3339 instant when this set entry becomes eligible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_at: Option<String>,
+    /// Optional UTC RFC 3339 instant when this set entry stops being eligible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -225,6 +241,10 @@ pub struct CreateLayoutSetItem {
     pub position: u32,
     #[serde(default)]
     pub interval_secs: Option<u32>,
+    #[serde(default)]
+    pub publish_at: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
 }
 
 /// Payload for updating an existing layout set (partial update).
@@ -260,6 +280,10 @@ pub struct AddLayoutSetEntry {
     pub position: u32,
     #[serde(default)]
     pub interval_secs: Option<u32>,
+    #[serde(default)]
+    pub publish_at: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
 }
 
 /// Payload for updating a single entry (partial update).
@@ -269,6 +293,16 @@ pub struct UpdateLayoutSetEntry {
     pub position: Option<u32>,
     #[serde(default)]
     pub interval_secs: Option<u32>,
+    #[serde(default)]
+    pub publish_at: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    /// When true, clear `publish_at` even if the field is omitted as null.
+    #[serde(default)]
+    pub clear_publish_at: bool,
+    /// When true, clear `expires_at` even if the field is omitted as null.
+    #[serde(default)]
+    pub clear_expires_at: bool,
 }
 
 /// A detected physical display.
