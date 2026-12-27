@@ -42,6 +42,13 @@ _status_report_mod = importlib.util.module_from_spec(_status_report_spec)
 _sys.modules['screentra_client_status_report_admission'] = _status_report_mod
 _status_report_spec.loader.exec_module(_status_report_mod)
 validate_status_report = _status_report_mod.validate_status_report
+_watchdog_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-watchdog.py')
+_watchdog = None
+if os.path.isfile(_watchdog_path):
+    _watchdog_spec = importlib.util.spec_from_file_location('screentra_player_watchdog', _watchdog_path)
+    _watchdog = importlib.util.module_from_spec(_watchdog_spec)
+    _sys.modules['screentra_player_watchdog'] = _watchdog
+    _watchdog_spec.loader.exec_module(_watchdog)
 
 from pathlib import Path
 
@@ -385,7 +392,7 @@ def payload(args):
         except Exception:
             display['active_layout_id'] = active_layout_id
             display['active_layout_revision'] = active_layout_revision
-    return {
+    data = {
         'client_agent': True,
         'client_installed': True,
         'identity_source': 'persistent_client_id',
@@ -416,6 +423,75 @@ def payload(args):
         'touch_binding': _touch_binding(),
         'theme': _read_theme(),
     }
+    watchdog_report = _watchdog_payload(args.cache_dir)
+    if watchdog_report is not None:
+        data['watchdog'] = watchdog_report
+    return data
+
+
+def _watchdog_payload(cache_dir):
+    if _watchdog is None:
+        return None
+    try:
+        return _watchdog.load_watchdog_report(cache_dir)
+    except Exception:
+        return None
+
+
+def _watchdog_state_is_fresh(cache_dir):
+    if _watchdog is None:
+        return False
+    try:
+        return _watchdog.load_watchdog_report(cache_dir) is not None
+    except Exception:
+        return False
+
+
+def maybe_run_watchdog_fallback(args):
+    """Sample displays when the watching actor has not written fresh state."""
+    if _watchdog is None or _watchdog_state_is_fresh(args.cache_dir):
+        return
+    cache_dir = Path(args.cache_dir)
+    actor = None
+    actor_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-actor.py')
+    installed_actor = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-client-actor.py')
+    for candidate in (actor_path, installed_actor):
+        if os.path.isfile(candidate):
+            spec = importlib.util.spec_from_file_location('screentra_player_actor_watchdog', candidate)
+            actor = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(actor)
+            break
+
+    def recover(display_index):
+        if actor is None:
+            return False, 'actor is unavailable for tier 1 recovery'
+        result = actor.execute(
+            'restart_renderer',
+            {'display_index': display_index},
+            {'server': args.server, 'client_id': args.client_id or '', 'cache_dir': str(cache_dir)},
+        )
+        return bool(result.get('ok')), str(result.get('message') or '')
+
+    def preview_alive(display_index):
+        if actor is None:
+            return False
+        return actor._preview_process_alive(actor._preview_pid_path(cache_dir, display_index))
+
+    def power_state(connector):
+        if actor is None:
+            return None
+        return actor.current_display_power_state(connector, actor._preview_wayland_env())
+
+    try:
+        _watchdog.run_watchdog_tick(
+            cache_dir,
+            adopted=bool(args.server),
+            recover_fn=recover,
+            power_state_fn=power_state,
+            preview_alive_fn=preview_alive,
+        )
+    except Exception as exc:
+        print(f'watchdog fallback skipped: {exc}', flush=True)
 
 
 
@@ -1985,6 +2061,7 @@ def main():
         except Exception:
             pass
         args.server = failover.refresh_current_server(args.server)
+        maybe_run_watchdog_fallback(args)
         data = payload(args)
         data = failover.attach_failed_servers(data)
         register_response = None

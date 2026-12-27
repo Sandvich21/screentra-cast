@@ -19,6 +19,7 @@ import select
 import selectors
 import signal
 import shutil
+import threading
 import ssl
 import stat
 import subprocess
@@ -76,6 +77,21 @@ def _load_status_request_admission():
 _TRANSCRIPTION_REQUEST_ADMISSION = _load_transcription_request_admission()
 _ROLLBACK_REQUEST_ADMISSION = _load_rollback_request_admission()
 _STATUS_REQUEST_ADMISSION = _load_status_request_admission()
+
+
+def _load_watchdog():
+    module_path = Path(__file__).with_name('screentra-player-watchdog.py')
+    if not module_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('screentra_player_watchdog', module_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_WATCHDOG = _load_watchdog()
 
 MAX_PENDING_BYTES = 1 << 20
 MAX_JSON_FILE_BYTES = 1 << 20
@@ -1786,9 +1802,15 @@ def run_preview_loop(server: str, client_id: str, cache_dir: Path, display_index
         while time.time() - started < duration:
             command = ['grim', '-o', connector, '-']
             try:
-                returncode, frame = _bounded_capture_stdout(
-                    command, MAX_PREVIEW_FRAME_BYTES, 20, env=_preview_wayland_env()
-                )
+                if _WATCHDOG is not None:
+                    with _WATCHDOG.capture_lock(cache_dir, display_index, timeout=5.0):
+                        returncode, frame = _bounded_capture_stdout(
+                            command, MAX_PREVIEW_FRAME_BYTES, 20, env=_preview_wayland_env()
+                        )
+                else:
+                    returncode, frame = _bounded_capture_stdout(
+                        command, MAX_PREVIEW_FRAME_BYTES, 20, env=_preview_wayland_env()
+                    )
             except ValueError:
                 _write_preview_state(cache_dir, display_index, {'status': 'unavailable', 'connector': connector, 'message': 'grim capture exceeded the preview frame bound'})
                 time.sleep(interval)
@@ -1807,6 +1829,11 @@ def run_preview_loop(server: str, client_id: str, cache_dir: Path, display_index
                 _write_preview_state(cache_dir, display_index, {'status': 'unavailable', 'connector': connector, 'message': 'grim could not capture the display'})
                 time.sleep(interval)
                 continue
+            if _WATCHDOG is not None:
+                try:
+                    _WATCHDOG.write_preview_frame(cache_dir, display_index, frame)
+                except Exception:
+                    pass
             ok, message = _upload_preview_frame(
                 _shared_current_server_url(server), client_id, display_index, frame, cache_dir
             )
@@ -2342,6 +2369,11 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
     if action == 'display_power':
         state = payload.get('state')
         ok, message, details = apply_display_power(Path(ctx['cache_dir']), display_index, state)
+        if ok and _WATCHDOG is not None and display_index is not None and state in {'on', 'off'}:
+            try:
+                _WATCHDOG.record_display_power_intent(Path(ctx['cache_dir']), display_index, state, 'display_power')
+            except Exception:
+                pass
         return {'action': action, 'display_index': display_index, 'ok': ok, 'message': message, 'details': details, 'started_at': started}
 
     # ── Display control (DDC/CI + CEC) ────────────────────────────────────────
@@ -2370,6 +2402,13 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
             render_ok, render_message, render_details = sync_display_renderer_power_state(display_index, render_state)
             details.update(render_details)
             details['render_state'] = render_state
+            if ok and _WATCHDOG is not None and display_index is not None:
+                try:
+                    _WATCHDOG.record_display_power_intent(
+                        Path(ctx['cache_dir']), display_index, render_state, 'ddc_set'
+                    )
+                except Exception:
+                    pass
             if not render_ok:
                 return {
                     'action': action, 'display_index': display_index, 'ok': False,
@@ -2394,6 +2433,15 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
             render_ok, render_message, render_details = sync_display_renderer_power_state(display_index, render_state)
             details.update(render_details)
             details['render_state'] = render_state
+            if ok and _WATCHDOG is not None and display_index is not None:
+                try:
+                    _WATCHDOG.record_display_power_intent(
+                        Path(ctx['cache_dir']), display_index,
+                        'sleep' if render_state == 'off' else 'on',
+                        'cec_send',
+                    )
+                except Exception:
+                    pass
             if not render_ok:
                 return {
                     'action': action, 'display_index': display_index, 'ok': False,
@@ -2412,6 +2460,53 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
     return {'action': action, 'display_index': display_index, 'ok': False,
             'code': 'unsupported_action', 'execution_enabled': False,
             'message': f'unknown action: {action}', 'started_at': started}
+
+
+def _watchdog_adopted(server: str | None) -> bool:
+    try:
+        _shared_current_server_url(server)
+        return True
+    except ValueError:
+        return False
+
+
+def run_watchdog_tick(ctx: dict) -> dict | None:
+    if _WATCHDOG is None:
+        return None
+    cache_dir = Path(ctx['cache_dir'])
+
+    def recover(display_index: int):
+        result = execute('restart_renderer', {'display_index': display_index}, ctx)
+        return bool(result.get('ok')), str(result.get('message') or '')
+
+    def preview_alive(display_index: int) -> bool:
+        return _preview_process_alive(_preview_pid_path(cache_dir, display_index))
+
+    def power_state(connector: str):
+        return current_display_power_state(connector, _preview_wayland_env())
+
+    return _WATCHDOG.run_watchdog_tick(
+        cache_dir,
+        adopted=_watchdog_adopted(ctx.get('server')),
+        recover_fn=recover,
+        power_state_fn=power_state,
+        preview_alive_fn=preview_alive,
+    )
+
+
+def _watchdog_loop(ctx: dict, stop_event: threading.Event) -> None:
+    interval = getattr(_WATCHDOG, 'WATCHDOG_INTERVAL_SECONDS', 60) if _WATCHDOG is not None else 60
+    while not stop_event.is_set():
+        try:
+            ctx['server'] = _shared_current_server_url(ctx.get('server'))
+        except ValueError:
+            stop_event.wait(1.0)
+            continue
+        try:
+            run_watchdog_tick(ctx)
+        except Exception as exc:
+            print(f'watchdog tick failed: {exc}', flush=True)
+        stop_event.wait(interval)
 
 
 def main() -> int:
@@ -2514,10 +2609,21 @@ def main() -> int:
         return True
 
     if args.watch:
-        while True:
-            if process_one():
-                continue
-            time.sleep(args.watch_interval)
+        stop_event = threading.Event()
+        watchdog_thread = None
+        if _WATCHDOG is not None:
+            watchdog_thread = threading.Thread(
+                target=_watchdog_loop, args=(ctx, stop_event),
+                name='screentra-watchdog', daemon=True,
+            )
+            watchdog_thread.start()
+        try:
+            while True:
+                if process_one():
+                    continue
+                time.sleep(args.watch_interval)
+        finally:
+            stop_event.set()
     else:
         processed = process_one()
         return 0 if processed else 0

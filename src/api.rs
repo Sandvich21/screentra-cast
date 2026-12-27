@@ -7422,6 +7422,12 @@ pub(crate) struct ClientRegisterRequest {
     /// is still NULL, so an admin-assigned tag is never overwritten.
     #[serde(default)]
     site: Option<String>,
+    /// Optional per-display watchdog report from PR F3 clients. Accepted and
+    /// ignored until PR F4 persists health on `client_displays`. Older clients
+    /// omit the field.
+    #[serde(default)]
+    #[allow(dead_code)]
+    watchdog: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -11623,6 +11629,36 @@ mod characterization;
 mod tests {
     use super::*;
     use crate::models::{Widget, WidgetType};
+
+    #[test]
+    fn client_register_payload_accepts_optional_watchdog_and_legacy_omission() {
+        let with_watchdog: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": "watchdog-client",
+            "hostname": "watchdog-client",
+            "client_agent": true,
+            "watchdog": {
+                "displays": [{
+                    "display": 0,
+                    "health": "blank",
+                    "since": "2026-12-27T06:00:00Z",
+                    "last_recovery_at": "2026-12-27T06:03:00Z",
+                    "recoveries_last_hour": 1,
+                    "reason": "near-uniform frame"
+                }],
+                "updated_at": "2026-12-27T06:03:00Z"
+            }
+        }))
+        .expect("register payload with watchdog");
+        assert!(with_watchdog.watchdog.is_some());
+
+        let legacy: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": "legacy-client",
+            "hostname": "legacy-client",
+            "client_agent": true
+        }))
+        .expect("legacy register payload");
+        assert!(legacy.watchdog.is_none());
+    }
 
     #[test]
     fn client_site_tags_trim_blank_and_reject_overlong_values() {
