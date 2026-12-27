@@ -137,6 +137,8 @@ const CLIENT_COMMAND_HISTORY_MIGRATION: &str =
     include_str!("../migrations/postgres/0033_client_command_history.sql");
 const CONTENT_EXPIRY_MIGRATION: &str =
     include_str!("../migrations/postgres/0034_content_expiry.sql");
+const CLIENT_DISPLAY_HEALTH_MIGRATION: &str =
+    include_str!("../migrations/postgres/0035_client_display_health.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -3450,6 +3452,98 @@ impl PostgresStore {
             .map_err(|error| format!("set display control method: {error}"))
     }
 
+    pub async fn persist_display_watchdog_health(
+        &self,
+        client_id: &str,
+        samples: &[crate::display_watchdog::WatchdogDisplayHealth],
+    ) -> Result<(), String> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let client = self.db().await?;
+        for sample in samples {
+            let display_index = sample.display_index as i32;
+            client
+                .execute(
+                    "UPDATE client_displays SET health=$1, health_since=$2, watchdog_last_recovery=$3, watchdog_reason=$4 WHERE client_id=$5 AND display_index=$6",
+                    &[
+                        &sample.health,
+                        &sample.health_since,
+                        &sample.last_recovery_at,
+                        &sample.reason,
+                        &client_id,
+                        &display_index,
+                    ],
+                )
+                .await
+                .map_err(|error| format!("persist display watchdog health: {error}"))?;
+        }
+        Ok(())
+    }
+
+    pub async fn get_display_watchdog_static(
+        &self,
+        client_id: &str,
+        display_index: i64,
+    ) -> Result<Option<bool>, String> {
+        let display_index = display_index as i32;
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT watchdog_static FROM client_displays WHERE client_id=$1 AND display_index=$2",
+                &[&client_id, &display_index],
+            )
+            .await
+            .map_err(|error| format!("get display watchdog_static: {error}"))?
+            .map(|row| row.col::<Option<bool>>(0).map(|value| value.unwrap_or(false)))
+            .transpose()
+    }
+
+    pub async fn set_display_watchdog_static(
+        &self,
+        client_id: &str,
+        display_index: i64,
+        watchdog_static: bool,
+    ) -> Result<usize, String> {
+        let display_index = display_index as i32;
+        self.db()
+            .await?
+            .execute(
+                "UPDATE client_displays SET watchdog_static=$1 WHERE client_id=$2 AND display_index=$3",
+                &[&watchdog_static, &client_id, &display_index],
+            )
+            .await
+            .map(|rows| rows as usize)
+            .map_err(|error| format!("set display watchdog_static: {error}"))
+    }
+
+    pub async fn get_display_watchdog_state(
+        &self,
+        client_id: &str,
+        display_index: i64,
+    ) -> Result<Option<(Option<String>, Option<String>, Option<String>, bool, Option<String>)>, String>
+    {
+        let display_index = display_index as i32;
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT health, health_since, watchdog_last_recovery, watchdog_static, watchdog_reason FROM client_displays WHERE client_id=$1 AND display_index=$2",
+                &[&client_id, &display_index],
+            )
+            .await
+            .map_err(|error| format!("get display watchdog state: {error}"))?
+            .map(|row| -> Result<_, String> {
+                Ok((
+                    row.col(0)?,
+                    row.col(1)?,
+                    row.col(2)?,
+                    row.col::<Option<bool>>(3)?.unwrap_or(false),
+                    row.col(4)?,
+                ))
+            })
+            .transpose()
+    }
+
     pub async fn set_display_orientation(
         &self,
         client_id: &str,
@@ -3725,7 +3819,7 @@ impl PostgresStore {
         let rows = self
             .db().await?
             .query(
-                "SELECT client_id, display_index, connector, label, width, height, refresh_rate, enabled, assigned_layout_id, active_layout_id, last_seen, last_error, orientation, control_method, display_key, gpu, gpu_driver, drm_device FROM client_displays WHERE client_id=$1 ORDER BY display_index ASC LIMIT 4096",
+                "SELECT client_id, display_index, connector, label, width, height, refresh_rate, enabled, assigned_layout_id, active_layout_id, last_seen, last_error, orientation, control_method, display_key, gpu, gpu_driver, drm_device, health, health_since, watchdog_last_recovery, watchdog_static, watchdog_reason FROM client_displays WHERE client_id=$1 ORDER BY display_index ASC LIMIT 4096",
                 &[&client_id],
             )
             .await
@@ -3752,6 +3846,11 @@ impl PostgresStore {
                     gpu: row.col(15)?,
                     gpu_driver: row.col(16)?,
                     drm_device: row.col(17)?,
+                    health: row.col(18)?,
+                    health_since: row.col(19)?,
+                    watchdog_last_recovery: row.col(20)?,
+                    watchdog_static: row.col::<Option<bool>>(21)?.unwrap_or(false),
+                    watchdog_reason: row.col(22)?,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -4170,6 +4269,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0032_client_site_tags", CLIENT_SITE_TAGS_MIGRATION),
         ("0033_client_command_history", CLIENT_COMMAND_HISTORY_MIGRATION),
         ("0034_content_expiry", CONTENT_EXPIRY_MIGRATION),
+        ("0035_client_display_health", CLIENT_DISPLAY_HEALTH_MIGRATION),
     ]
 }
 
