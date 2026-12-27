@@ -45,6 +45,7 @@ mod state_store;
 mod maintenance;
 mod content_expiry;
 mod display_watchdog;
+mod client_diagnostics;
 mod checkin;
 mod heartbeat_buffer;
 mod cluster_hooks;

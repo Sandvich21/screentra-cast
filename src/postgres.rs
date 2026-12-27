@@ -83,6 +83,36 @@ pub struct ClientCommandLogRow {
     pub result_json: Option<String>,
 }
 
+/// One uploaded player diagnostics bundle.
+#[derive(Debug, Clone)]
+pub struct ClientDiagnosticsBundleRow {
+    pub bundle_id: String,
+    pub client_id: String,
+    pub command_id: Option<String>,
+    pub filename: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub requested_by: Option<String>,
+}
+
+fn client_diagnostics_bundle_from_row(
+    row: &tokio_postgres::Row,
+) -> Result<ClientDiagnosticsBundleRow, String> {
+    Ok(ClientDiagnosticsBundleRow {
+        bundle_id: row.col(0)?,
+        client_id: row.col(1)?,
+        command_id: row.col(2)?,
+        filename: row.col(3)?,
+        size_bytes: row.col(4)?,
+        sha256: row.col(5)?,
+        created_at: row.col(6)?,
+        expires_at: row.col(7)?,
+        requested_by: row.col(8)?,
+    })
+}
+
 fn client_command_log_from_row(row: &tokio_postgres::Row) -> Result<ClientCommandLogRow, String> {
     Ok(ClientCommandLogRow {
         id: row.col(0)?,
@@ -139,6 +169,8 @@ const CONTENT_EXPIRY_MIGRATION: &str =
     include_str!("../migrations/postgres/0034_content_expiry.sql");
 const CLIENT_DISPLAY_HEALTH_MIGRATION: &str =
     include_str!("../migrations/postgres/0035_client_display_health.sql");
+const CLIENT_DIAGNOSTICS_BUNDLES_MIGRATION: &str =
+    include_str!("../migrations/postgres/0036_client_diagnostics_bundles.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -2259,6 +2291,180 @@ impl PostgresStore {
             .map_err(|error| format!("check client existence: {error}"))
     }
 
+    pub async fn insert_diagnostics_bundle(
+        &self,
+        bundle_id: &str,
+        client_id: &str,
+        command_id: Option<&str>,
+        filename: &str,
+        size_bytes: i64,
+        sha256: &str,
+        created_at: &str,
+        expires_at: &str,
+        requested_by: Option<&str>,
+    ) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_diagnostics_bundles
+                 (bundle_id, client_id, command_id, filename, size_bytes, sha256, created_at, expires_at, requested_by)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                &[
+                    &bundle_id,
+                    &client_id,
+                    &command_id,
+                    &filename,
+                    &size_bytes,
+                    &sha256,
+                    &created_at,
+                    &expires_at,
+                    &requested_by,
+                ],
+            )
+            .await
+            .map_err(|error| format!("insert diagnostics bundle: {error}"))?;
+        Ok(())
+    }
+
+    pub async fn list_diagnostics_bundles(
+        &self,
+        client_id: &str,
+        limit: i64,
+    ) -> Result<Vec<ClientDiagnosticsBundleRow>, String> {
+        let limit = limit.clamp(1, 200);
+        self.db()
+            .await?
+            .query(
+                "SELECT bundle_id, client_id, command_id, filename, size_bytes, sha256, created_at, expires_at, requested_by
+                 FROM client_diagnostics_bundles
+                 WHERE client_id=$1
+                 ORDER BY created_at DESC, bundle_id DESC
+                 LIMIT $2",
+                &[&client_id, &limit],
+            )
+            .await
+            .map_err(|error| format!("list diagnostics bundles: {error}"))?
+            .into_iter()
+            .map(|row| client_diagnostics_bundle_from_row(&row))
+            .collect()
+    }
+
+    pub async fn get_diagnostics_bundle(
+        &self,
+        client_id: &str,
+        bundle_id: &str,
+    ) -> Result<Option<ClientDiagnosticsBundleRow>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT bundle_id, client_id, command_id, filename, size_bytes, sha256, created_at, expires_at, requested_by
+                 FROM client_diagnostics_bundles
+                 WHERE client_id=$1 AND bundle_id=$2",
+                &[&client_id, &bundle_id],
+            )
+            .await
+            .map_err(|error| format!("get diagnostics bundle: {error}"))?
+            .map(|row| client_diagnostics_bundle_from_row(&row))
+            .transpose()
+    }
+
+    pub async fn delete_diagnostics_bundle(
+        &self,
+        client_id: &str,
+        bundle_id: &str,
+    ) -> Result<bool, String> {
+        let deleted = self
+            .db()
+            .await?
+            .execute(
+                "DELETE FROM client_diagnostics_bundles WHERE client_id=$1 AND bundle_id=$2",
+                &[&client_id, &bundle_id],
+            )
+            .await
+            .map_err(|error| format!("delete diagnostics bundle: {error}"))?;
+        Ok(deleted > 0)
+    }
+
+    pub async fn list_expired_diagnostics_bundles(
+        &self,
+        client_id: &str,
+        now: &str,
+    ) -> Result<Vec<ClientDiagnosticsBundleRow>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT bundle_id, client_id, command_id, filename, size_bytes, sha256, created_at, expires_at, requested_by
+                 FROM client_diagnostics_bundles
+                 WHERE client_id=$1 AND expires_at::timestamptz <= $2::text::timestamptz",
+                &[&client_id, &now],
+            )
+            .await
+            .map_err(|error| format!("list expired diagnostics bundles: {error}"))?
+            .into_iter()
+            .map(|row| client_diagnostics_bundle_from_row(&row))
+            .collect()
+    }
+
+    pub async fn list_all_expired_diagnostics_bundles(
+        &self,
+        now: &str,
+    ) -> Result<Vec<ClientDiagnosticsBundleRow>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT bundle_id, client_id, command_id, filename, size_bytes, sha256, created_at, expires_at, requested_by
+                 FROM client_diagnostics_bundles
+                 WHERE expires_at::timestamptz <= $1::text::timestamptz",
+                &[&now],
+            )
+            .await
+            .map_err(|error| format!("list all expired diagnostics bundles: {error}"))?
+            .into_iter()
+            .map(|row| client_diagnostics_bundle_from_row(&row))
+            .collect()
+    }
+
+    pub async fn list_overflow_diagnostics_bundles(
+        &self,
+        client_id: &str,
+        keep: i64,
+    ) -> Result<Vec<ClientDiagnosticsBundleRow>, String> {
+        let keep = keep.max(1);
+        self.db()
+            .await?
+            .query(
+                "SELECT bundle_id, client_id, command_id, filename, size_bytes, sha256, created_at, expires_at, requested_by
+                 FROM client_diagnostics_bundles
+                 WHERE client_id=$1
+                 ORDER BY created_at DESC, bundle_id DESC
+                 OFFSET $2",
+                &[&client_id, &keep],
+            )
+            .await
+            .map_err(|error| format!("list overflow diagnostics bundles: {error}"))?
+            .into_iter()
+            .map(|row| client_diagnostics_bundle_from_row(&row))
+            .collect()
+    }
+
+    pub async fn diagnostics_command_requester(
+        &self,
+        client_id: &str,
+        command_id: &str,
+    ) -> Result<Option<String>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT requested_by FROM client_command_log WHERE client_id=$1 AND id=$2",
+                &[&client_id, &command_id],
+            )
+            .await
+            .map_err(|error| format!("lookup diagnostics command requester: {error}"))?
+            .map(|row| row.col(0))
+            .transpose()
+            .map(|value| value.flatten())
+    }
+
     pub async fn get_client_auth_token_hash(&self, client_id: &str) -> Result<Option<String>, String> {
         self.db().await?
             .query_opt(
@@ -4270,6 +4476,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0033_client_command_history", CLIENT_COMMAND_HISTORY_MIGRATION),
         ("0034_content_expiry", CONTENT_EXPIRY_MIGRATION),
         ("0035_client_display_health", CLIENT_DISPLAY_HEALTH_MIGRATION),
+        ("0036_client_diagnostics_bundles", CLIENT_DIAGNOSTICS_BUNDLES_MIGRATION),
     ]
 }
 
