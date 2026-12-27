@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-use chrono::{DateTime, Datelike, Local, Timelike};
+use chrono::{DateTime, Datelike, Local, Timelike, Utc};
 
 use crate::models::LayoutSetWithItems;
 
@@ -497,13 +497,48 @@ fn schedules_needing_end_action(
         .collect()
 }
 
+async fn layout_is_currently_active(
+    repository: &crate::api::ClientRepository,
+    layout_id: &str,
+    now: DateTime<Utc>,
+) -> Result<bool, String> {
+    match repository.get_layout(layout_id).await? {
+        Some(layout) => Ok(crate::content_expiry::layout_is_active(&layout, now)),
+        None => Ok(false),
+    }
+}
+
+async fn filter_set_for_now(
+    repository: &crate::api::ClientRepository,
+    set: &LayoutSetWithItems,
+    now: DateTime<Utc>,
+) -> Result<LayoutSetWithItems, String> {
+    let mut active_ids = std::collections::HashSet::new();
+    for entry in &set.items {
+        if crate::content_expiry::entry_window_is_active(entry, now)
+            && layout_is_currently_active(repository, &entry.layout_id, now).await?
+        {
+            active_ids.insert(entry.layout_id.clone());
+        }
+    }
+    Ok(crate::content_expiry::filter_active_set_entries(
+        set,
+        |layout_id| active_ids.contains(layout_id),
+        now,
+    ))
+}
+
 async fn resolve_repository_layout(
     repository: &crate::api::ClientRepository,
     schedule: &ScheduleEntry,
     now: DateTime<Local>,
 ) -> Result<String, String> {
+    let now_utc = now.with_timezone(&Utc);
     if !schedule.layout_id.is_empty() {
-        return Ok(schedule.layout_id.clone());
+        if layout_is_currently_active(repository, &schedule.layout_id, now_utc).await? {
+            return Ok(schedule.layout_id.clone());
+        }
+        return Ok(String::new());
     }
     let Some(set_id) = schedule.layout_set_id.as_deref().filter(|id| !id.is_empty()) else {
         return Ok(String::new());
@@ -511,9 +546,50 @@ async fn resolve_repository_layout(
     let Some(set) = repository.get_layout_set(set_id).await? else {
         return Ok(String::new());
     };
+    let set = filter_set_for_now(repository, &set, now_utc).await?;
     Ok(pick_entry_from_set(&set, &schedule.start_time, now)
         .map(|entry| entry.layout_id.clone())
         .unwrap_or_default())
+}
+
+fn schedule_targets_client_display(schedule: &ScheduleEntry, client_id: &str, display_index: i64) -> bool {
+    let action = if schedule.action.is_empty() {
+        "switch_layout"
+    } else {
+        schedule.action.as_str()
+    };
+    if action != "switch_layout" {
+        return false;
+    }
+    if let Some(target) = schedule.target_client.as_deref().filter(|id| !id.is_empty()) {
+        return target == client_id && i64::from(schedule.display_index.unwrap_or(0)) == display_index;
+    }
+    schedule.display == client_id || schedule.display.starts_with(&format!("{client_id}:"))
+}
+
+/// Active scheduled layout for a client display, ignoring expired or unpublished content.
+pub(crate) async fn scheduled_layout_for_display(
+    repository: &crate::api::ClientRepository,
+    client_id: &str,
+    display_index: i64,
+    now: DateTime<Local>,
+) -> Result<Option<String>, String> {
+    let day = now.weekday().num_days_from_sunday() as i32;
+    let current_time = format!("{:02}:{:02}", now.hour(), now.minute());
+    let active = repository
+        .get_active_schedules_full(&current_time, day)
+        .await?;
+    let mut chosen = None;
+    for schedule in active {
+        if !schedule_targets_client_display(&schedule, client_id, display_index) {
+            continue;
+        }
+        let layout_id = resolve_repository_layout(repository, &schedule, now).await?;
+        if !layout_id.is_empty() {
+            chosen = Some(layout_id);
+        }
+    }
+    Ok(chosen)
 }
 
 async fn apply_repository_display_settings_action(
@@ -1176,7 +1252,7 @@ mod tests {
             folder_id: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
-            data_capture: None, interactive_theme: None, kind: "signage".into(),
+            data_capture: None, interactive_theme: None, kind: "signage".into(), publish_at: None, expires_at: None,
         };
         db.save_layout(&layout).await.expect("create layout");
         id.to_string()
@@ -1488,6 +1564,8 @@ mod tests {
                     position,
                     interval_secs: Some(interval_secs),
                     transition: None,
+                    publish_at: None,
+                    expires_at: None,
                 })
                 .collect(),
             created_at: "2026-01-01T00:00:00Z".to_string(),
@@ -1637,6 +1715,8 @@ mod tests {
                     position: 0,
                     interval_secs: Some(60),
                     transition: None,
+                    publish_at: None,
+                    expires_at: None,
                 },
                 LayoutSetEntry {
                     id: "test-set-B".to_string(),
@@ -1645,6 +1725,8 @@ mod tests {
                     position: 1,
                     interval_secs: Some(60),
                     transition: None,
+                    publish_at: None,
+                    expires_at: None,
                 },
                 LayoutSetEntry {
                     id: "test-set-C".to_string(),
@@ -1653,6 +1735,8 @@ mod tests {
                     position: 2,
                     interval_secs: Some(60),
                     transition: None,
+                    publish_at: None,
+                    expires_at: None,
                 },
             ],
             created_at: "2026-01-01T00:00:00Z".to_string(),

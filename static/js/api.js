@@ -119,11 +119,14 @@ function normalizeLayoutForApi(layout) {
     };
     // `layouts` columns include interactive_theme. Omitting it made every save
     // store a classic layout, so Modernize look and new-layout themes never stuck.
-    const allowed = new Set(['id','name','interactive','page_type','timing_mode','duration','shuffle','canvas_orientation','folder_id','items','widgets','interactive_theme']);
+    const allowed = new Set(['id','name','interactive','page_type','timing_mode','duration','shuffle','canvas_orientation','folder_id','items','widgets','interactive_theme','publish_at','expires_at']);
     const clean = {};
     for (const k of Object.keys(layout || {})) {
         if (allowed.has(k)) clean[k] = layout[k];
     }
+    // Always send the expiry window so clearing a datetime control persists as null.
+    clean.publish_at = layout && layout.publish_at ? layout.publish_at : null;
+    clean.expires_at = layout && layout.expires_at ? layout.expires_at : null;
     if (!Array.isArray(clean.widgets)) clean.widgets = [];
     clean.widgets = clean.widgets.map(w => {
         const out = Object.assign({}, w);
@@ -275,6 +278,8 @@ window.API = {
                 layout_id: entry.layout_id,
                 position: Number.isFinite(Number(entry.position)) ? Number(entry.position) : position,
                 interval_secs: entry.interval_secs == null ? null : Math.max(1, Number(entry.interval_secs) || 1),
+                publish_at: entry.publish_at || null,
+                expires_at: entry.expires_at || null,
             }))),
         });
         if (!res.ok) throw new Error(`Failed to save layout rotation entries (HTTP ${res.status})`);

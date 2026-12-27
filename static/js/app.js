@@ -237,6 +237,35 @@ async function waitForServerRestart(setStatus, opts = {}) {
 // Global HTML escape helper. Prefer this over inline regex substitutions.
 window.esc = window.esc || function (v) { return String(v == null ? "" : v).replace(/[&<>"'`]/g, function (c) { return ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;", "`":"&#96;" })[c]; }); };
 
+window.utcIsoToLocalInput = window.utcIsoToLocalInput || function (iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+};
+window.localInputToUtcIso = window.localInputToUtcIso || function (value) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return null;
+  return date.toISOString().replace(/\.\d{3}Z$/, 'Z');
+};
+window.contentExpiryStatus = window.contentExpiryStatus || function (publishAt, expiresAt, nowMs) {
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const expires = expiresAt ? Date.parse(expiresAt) : NaN;
+  const publish = publishAt ? Date.parse(publishAt) : NaN;
+  if (Number.isFinite(expires) && expires <= now) return 'Expired';
+  if (Number.isFinite(publish) && publish > now) return 'Scheduled';
+  if (Number.isFinite(expires) && (expires - now) <= 48 * 60 * 60 * 1000) return 'Expiring soon';
+  return '';
+};
+window.contentExpiryBadgeHtml = window.contentExpiryBadgeHtml || function (publishAt, expiresAt) {
+  const status = window.contentExpiryStatus(publishAt, expiresAt);
+  if (!status) return '';
+  const tone = status === 'Expired' ? '#fca5a5' : (status === 'Scheduled' ? '#93c5fd' : '#fbbf24');
+  return `<span class="content-expiry-badge" data-expiry-status="${window.esc(status)}" style="display:inline-block;margin-left:.35rem;padding:.05rem .4rem;border-radius:999px;border:1px solid ${tone};color:${tone};font-size:.7rem;font-weight:700;">${window.esc(status)}</span>`;
+};
+
 function scheduleTimeToMinutes(value) {
     const parts = String(value || '').split(':');
     const isTwoDigits = value => value.length === 2 && Array.from(value).every(char => char >= '0' && char <= '9');

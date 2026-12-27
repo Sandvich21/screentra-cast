@@ -552,6 +552,8 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
                 position,
                 interval_secs: Some(30),
                 transition: None,
+                    publish_at: None,
+                    expires_at: None,
             })
             .collect();
         let error = db
@@ -663,7 +665,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             updated_at: "2026-10-01T00:00:00Z".into(),
             data_capture: None,
             interactive_theme: None,
-            kind: "interactive".into(),
+            kind: "interactive".into(), publish_at: None, expires_at: None,
         };
         db.save_layout(&classic).await.expect("save classic");
         let stored = db.get_layout(&classic.id).await.expect("get classic").expect("classic row");
@@ -707,7 +709,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             items: vec![],
             created_at: "2026-10-01T00:00:00Z".into(),
             updated_at: "2026-10-01T00:00:00Z".into(),
-            data_capture: None, interactive_theme: None, kind: "signage".into(),
+            data_capture: None, interactive_theme: None, kind: "signage".into(), publish_at: None, expires_at: None,
         };
         let snapshot = serde_json::to_string(&layout).expect("encode snapshot");
         db.db().await.expect("test connection")
@@ -808,6 +810,21 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             .collect();
         assert!(versions.iter().any(|version| version == "0032_client_site_tags"));
         assert!(versions.iter().any(|version| version == "0033_client_command_history"));
+        assert!(versions.iter().any(|version| version == "0034_content_expiry"));
+        let columns: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query(
+                "SELECT column_name FROM information_schema.columns WHERE table_name IN ('layouts','layout_set_entries') AND column_name IN ('publish_at','expires_at') ORDER BY table_name, column_name",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(columns, vec!["expires_at", "publish_at", "expires_at", "publish_at"]);
     }
 
     #[tokio::test]

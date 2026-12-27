@@ -40,6 +40,13 @@ fn default_client_command_ttl_seconds(action: &str) -> i64 {
     }
 }
 
+fn empty_to_none(value: Option<String>) -> Option<String> {
+    value.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+    })
+}
+
 fn command_timestamp_expired(expires_at: &str, now: &str) -> bool {
     match (
         chrono::DateTime::parse_from_rfc3339(expires_at),
@@ -128,6 +135,8 @@ const CLIENT_SITE_TAGS_MIGRATION: &str =
     include_str!("../migrations/postgres/0032_client_site_tags.sql");
 const CLIENT_COMMAND_HISTORY_MIGRATION: &str =
     include_str!("../migrations/postgres/0033_client_command_history.sql");
+const CONTENT_EXPIRY_MIGRATION: &str =
+    include_str!("../migrations/postgres/0034_content_expiry.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -2852,8 +2861,8 @@ impl PostgresStore {
     pub async fn get_layout_set(&self, id: &str) -> Result<Option<LayoutSetWithItems>, String> {
         let row = self.db().await?.query_opt("SELECT id,name,shuffle,dwell_secs,created_at,updated_at FROM layout_sets WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout set: {error}"))?;
         let Some(row) = row else { return Ok(None); };
-        let entries = self.db().await?.query("SELECT id,layout_id,order_index,interval_secs FROM layout_set_entries WHERE layout_set_id=$1 ORDER BY order_index LIMIT 4096", &[&id]).await.map_err(|error| format!("get layout set entries: {error}"))?;
-        Ok(Some(LayoutSetWithItems { id: row.col(0)?, name: row.col(1)?, shuffle: row.col(2)?, dwell_secs: row.col::<i32>(3)? as u32, items: entries.into_iter().map(|entry| -> Result<_, String> { Ok(LayoutSetEntry { id: entry.col(0)?, layout_set_id: id.to_string(), layout_id: entry.col(1)?, position: entry.col::<i32>(2)? as u32, interval_secs: entry.col::<Option<i32>>(3)?.map(|value| value as u32), transition: None }) }).collect::<Result<_, String>>()?, created_at: row.col(4)?, updated_at: row.col(5)? }))
+        let entries = self.db().await?.query("SELECT id,layout_id,order_index,interval_secs,publish_at,expires_at FROM layout_set_entries WHERE layout_set_id=$1 ORDER BY order_index LIMIT 4096", &[&id]).await.map_err(|error| format!("get layout set entries: {error}"))?;
+        Ok(Some(LayoutSetWithItems { id: row.col(0)?, name: row.col(1)?, shuffle: row.col(2)?, dwell_secs: row.col::<i32>(3)? as u32, items: entries.into_iter().map(|entry| -> Result<_, String> { Ok(LayoutSetEntry { id: entry.col(0)?, layout_set_id: id.to_string(), layout_id: entry.col(1)?, position: entry.col::<i32>(2)? as u32, interval_secs: entry.col::<Option<i32>>(3)?.map(|value| value as u32), transition: None, publish_at: empty_to_none(entry.col::<Option<String>>(4)?), expires_at: empty_to_none(entry.col::<Option<String>>(5)?) }) }).collect::<Result<_, String>>()?, created_at: row.col(4)?, updated_at: row.col(5)? }))
     }
 
     pub async fn create_layout_set(&self, set: &LayoutSetWithItems) -> Result<(), String> {
@@ -2871,11 +2880,11 @@ impl PostgresStore {
             .map_err(|error| format!("create layout set: {error}"))?;
         for (position, item) in set.items.iter().enumerate() {
             let position = position as i32;
-            let interval = item.interval_secs.map(|value| value as i32);
+            let interval = item.interval_secs.unwrap_or(30) as i32;
             transaction
                 .execute(
-                    "INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs) VALUES ($1,$2,$3,$4,$5)",
-                    &[&item.id, &set.id, &item.layout_id, &position, &interval],
+                    "INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs,publish_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                    &[&item.id, &set.id, &item.layout_id, &position, &interval, &item.publish_at, &item.expires_at],
                 )
                 .await
                 .map_err(|error| format!("create layout set entry: {error}"))?;
@@ -2914,11 +2923,11 @@ impl PostgresStore {
             .map_err(|error| format!("replace layout set entries: {error}"))?;
         for (position, item) in set.items.iter().enumerate() {
             let position = position as i32;
-            let interval = item.interval_secs.map(|value| value as i32);
+            let interval = item.interval_secs.unwrap_or(30) as i32;
             transaction
                 .execute(
-                    "INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs) VALUES ($1,$2,$3,$4,$5)",
-                    &[&item.id, &set.id, &item.layout_id, &position, &interval],
+                    "INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs,publish_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                    &[&item.id, &set.id, &item.layout_id, &position, &interval, &item.publish_at, &item.expires_at],
                 )
                 .await
                 .map_err(|error| format!("update layout set entry: {error}"))?;
@@ -2945,7 +2954,7 @@ impl PostgresStore {
         let rows = self
             .db().await?
             .query(
-                "SELECT ls.id,ls.name,ls.shuffle,ls.dwell_secs,ls.created_at,ls.updated_at,lse.layout_id,lse.order_index,lse.interval_secs FROM layout_sets ls JOIN layout_set_entries lse ON lse.layout_set_id=ls.id WHERE EXISTS (SELECT 1 FROM layout_set_entries assigned WHERE assigned.layout_set_id=ls.id AND assigned.layout_id=ANY($1::text[])) LIMIT 10000",
+                "SELECT ls.id,ls.name,ls.shuffle,ls.dwell_secs,ls.created_at,ls.updated_at,lse.layout_id,lse.order_index,lse.interval_secs,lse.publish_at,lse.expires_at,lse.id FROM layout_sets ls JOIN layout_set_entries lse ON lse.layout_set_id=ls.id WHERE EXISTS (SELECT 1 FROM layout_set_entries assigned WHERE assigned.layout_set_id=ls.id AND assigned.layout_id=ANY($1::text[])) LIMIT 10000",
                 &[&layout_ids],
             )
             .await
@@ -2955,12 +2964,14 @@ impl PostgresStore {
             let set_id: String = row.col(0)?;
             let layout_id: String = row.col(6)?;
             let entry = LayoutSetEntry {
-                id: format!("{set_id}-{layout_id}"),
+                id: row.col::<String>(11).unwrap_or_else(|_| format!("{set_id}-{layout_id}")),
                 layout_set_id: set_id.clone(),
                 layout_id,
                 position: row.col::<i32>(7)? as u32,
                 interval_secs: row.col::<Option<i32>>(8)?.map(|value| value as u32),
                 transition: None,
+                publish_at: empty_to_none(row.col::<Option<String>>(9)?),
+                expires_at: empty_to_none(row.col::<Option<String>>(10)?),
             };
             let name: String = row.col(1)?;
             let shuffle: bool = row.col(2)?;
@@ -2998,8 +3009,8 @@ impl PostgresStore {
         let position = entry.position as i32;
         let interval = entry.interval_secs.unwrap_or(30) as i32;
         transaction.execute(
-            "INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs) VALUES ($1,$2,$3,$4,$5)",
-            &[&id, &layout_set_id, &entry.layout_id, &position, &interval],
+            "INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs,publish_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+            &[&id, &layout_set_id, &entry.layout_id, &position, &interval, &entry.publish_at, &entry.expires_at],
         ).await.map_err(|error| format!("add layout set entry: {error}"))?;
         let now = chrono::Utc::now().to_rfc3339();
         transaction.execute("UPDATE layout_sets SET updated_at=$1 WHERE id=$2", &[&now, &layout_set_id]).await.map_err(|error| format!("update layout set entry timestamp: {error}"))?;
@@ -3016,6 +3027,18 @@ impl PostgresStore {
         if let Some(interval_secs) = update.interval_secs {
             transaction.execute("UPDATE layout_set_entries SET interval_secs=$1 WHERE id=$2", &[&(interval_secs as i32), &entry_id]).await.map_err(|error| format!("update layout set entry interval: {error}"))?;
         }
+        if update.clear_publish_at {
+            transaction.execute("UPDATE layout_set_entries SET publish_at=NULL WHERE id=$1", &[&entry_id]).await.map_err(|error| format!("clear layout set entry publish_at: {error}"))?;
+        } else if let Some(publish_at) = update.publish_at.as_deref() {
+            let publish_at = if publish_at.trim().is_empty() { None } else { Some(publish_at.to_string()) };
+            transaction.execute("UPDATE layout_set_entries SET publish_at=$1 WHERE id=$2", &[&publish_at, &entry_id]).await.map_err(|error| format!("update layout set entry publish_at: {error}"))?;
+        }
+        if update.clear_expires_at {
+            transaction.execute("UPDATE layout_set_entries SET expires_at=NULL WHERE id=$1", &[&entry_id]).await.map_err(|error| format!("clear layout set entry expires_at: {error}"))?;
+        } else if let Some(expires_at) = update.expires_at.as_deref() {
+            let expires_at = if expires_at.trim().is_empty() { None } else { Some(expires_at.to_string()) };
+            transaction.execute("UPDATE layout_set_entries SET expires_at=$1 WHERE id=$2", &[&expires_at, &entry_id]).await.map_err(|error| format!("update layout set entry expires_at: {error}"))?;
+        }
         transaction.commit().await.map_err(|error| format!("commit layout set entry update: {error}"))?;
         Ok(())
     }
@@ -3030,7 +3053,7 @@ impl PostgresStore {
         for item in &entries {
             let position = item.position as i32;
             let interval = item.interval_secs.unwrap_or(30) as i32;
-            transaction.execute("INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs) VALUES ($1,$2,$3,$4,$5)", &[&item.id, &layout_set_id, &item.layout_id, &position, &interval]).await.map_err(|error| format!("insert replacement layout set entry: {error}"))?;
+            transaction.execute("INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs,publish_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)", &[&item.id, &layout_set_id, &item.layout_id, &position, &interval, &item.publish_at, &item.expires_at]).await.map_err(|error| format!("insert replacement layout set entry: {error}"))?;
         }
         let now = chrono::Utc::now().to_rfc3339();
         transaction.execute("UPDATE layout_sets SET updated_at=$1 WHERE id=$2", &[&now, &layout_set_id]).await.map_err(|error| format!("update replaced layout set timestamp: {error}"))?;
@@ -3044,14 +3067,14 @@ impl PostgresStore {
         let set_id = format!("__postgres_layout_set_probe_{}", Uuid::new_v4());
         self.db().await?.execute("INSERT INTO layouts (id,name,created_at,updated_at) VALUES ($1,$2,$3,$4)", &[&layout_id, &"Set item probe", &"2026-01-01T00:00:00Z", &"2026-01-01T00:00:00Z"]).await.map_err(|error| format!("create set probe layout: {error}"))?;
         self.db().await?.execute("INSERT INTO layouts (id,name,created_at,updated_at) VALUES ($1,$2,$3,$4)", &[&layout_id_two, &"Set item probe two", &"2026-01-01T00:00:00Z", &"2026-01-01T00:00:00Z"]).await.map_err(|error| format!("create second set probe layout: {error}"))?;
-        let set = LayoutSetWithItems { id: set_id.clone(), name: "PostgreSQL layout set probe".into(), shuffle: true, dwell_secs: 45, items: vec![LayoutSetEntry { id: format!("{set_id}-entry"), layout_set_id: set_id.clone(), layout_id: layout_id.clone(), position: 0, interval_secs: Some(12), transition: None }], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into() };
+        let set = LayoutSetWithItems { id: set_id.clone(), name: "PostgreSQL layout set probe".into(), shuffle: true, dwell_secs: 45, items: vec![LayoutSetEntry { id: format!("{set_id}-entry"), layout_set_id: set_id.clone(), layout_id: layout_id.clone(), position: 0, interval_secs: Some(12), transition: None, publish_at: None, expires_at: None }], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into() };
         self.create_layout_set(&set).await?;
         let stored = self.get_layout_set(&set_id).await?.ok_or("layout set missing")?;
         if stored.name != set.name || !stored.shuffle || stored.dwell_secs != 45 || stored.items.len() != 1 || stored.items[0].interval_secs != Some(12) { return Err("layout set round-trip mismatch".into()); }
-        self.add_layout_set_entry(&set_id, &AddLayoutSetEntry { layout_id: layout_id_two.clone(), position: 1, interval_secs: Some(18) }).await?;
+        self.add_layout_set_entry(&set_id, &AddLayoutSetEntry { layout_id: layout_id_two.clone(), position: 1, interval_secs: Some(18), publish_at: None, expires_at: None }).await?;
         let with_entry = self.get_layout_set(&set_id).await?.ok_or("layout set entry missing")?;
         if with_entry.items.len() != 2 { return Err("layout set entry add mismatch".into()); }
-        self.update_layout_set_entry(&with_entry.items[1].id, &UpdateLayoutSetEntry { position: Some(3), interval_secs: Some(20) }).await?;
+        self.update_layout_set_entry(&with_entry.items[1].id, &UpdateLayoutSetEntry { position: Some(3), interval_secs: Some(20), publish_at: None, expires_at: None, clear_publish_at: false, clear_expires_at: false }).await?;
         let indexed = self.get_layout_set(&set_id).await?.ok_or("updated layout set entry missing")?;
         if indexed.items.iter().find(|item| item.id == with_entry.items[1].id).and_then(|item| item.interval_secs) != Some(20) { return Err("layout set entry update mismatch".into()); }
         let matching = self.get_layout_sets_for_layouts(&[layout_id.clone(), layout_id_two.clone()]).await?;
@@ -3094,11 +3117,11 @@ impl PostgresStore {
             if trimmed.is_empty() { None } else { serde_json::from_str(trimmed).ok() }
         });
         let kind = row.col::<Option<String>>(13)?.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| if row.col::<bool>(2).unwrap_or(false) { "interactive".into() } else { "signage".into() });
-        Ok(Layout { id: row.col(0)?, name: row.col(1)?, interactive: row.col(2)?, page_type: row.col(3)?, timing_mode: row.col(4)?, duration: row.col::<i32>(5)?.max(1), shuffle: row.col(6)?, canvas_orientation: row.col(7)?, folder_id: row.col(8)?, items, created_at: row.col(10)?, updated_at: row.col(11)?, widgets: Vec::new(), data_capture: None, interactive_theme, kind })
+        Ok(Layout { id: row.col(0)?, name: row.col(1)?, interactive: row.col(2)?, page_type: row.col(3)?, timing_mode: row.col(4)?, duration: row.col::<i32>(5)?.max(1), shuffle: row.col(6)?, canvas_orientation: row.col(7)?, folder_id: row.col(8)?, items, created_at: row.col(10)?, updated_at: row.col(11)?, widgets: Vec::new(), data_capture: None, interactive_theme, kind, publish_at: empty_to_none(row.col::<Option<String>>(14).ok().flatten()), expires_at: empty_to_none(row.col::<Option<String>>(15).ok().flatten()) })
     }
 
     pub async fn list_layouts(&self) -> Result<Vec<Layout>, String> {
-        let rows = self.db().await?.query("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at, interactive_theme, kind FROM layouts ORDER BY updated_at DESC LIMIT 10000", &[]).await.map_err(|error| format!("list layouts: {error}"))?;
+        let rows = self.db().await?.query("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at, interactive_theme, kind, publish_at, expires_at FROM layouts ORDER BY updated_at DESC LIMIT 10000", &[]).await.map_err(|error| format!("list layouts: {error}"))?;
         let mut layouts = Vec::with_capacity(rows.len());
         for row in rows {
             let mut layout = Self::layout_from_row(&row)?;
@@ -3109,7 +3132,7 @@ impl PostgresStore {
     }
 
     pub async fn get_layout(&self, id: &str) -> Result<Option<Layout>, String> {
-        let row = self.db().await?.query_opt("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at, interactive_theme, kind FROM layouts WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout: {error}"))?;
+        let row = self.db().await?.query_opt("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at, interactive_theme, kind, publish_at, expires_at FROM layouts WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout: {error}"))?;
         match row {
             Some(row) => { let mut layout = Self::layout_from_row(&row)?; layout.widgets = self.load_layout_widgets(&layout.id).await?; Ok(Some(layout)) }
             None => Ok(None),
@@ -3120,7 +3143,7 @@ impl PostgresStore {
         let items = serde_json::to_string(&layout.items).map_err(|error| format!("encode layout items: {error}"))?;
         let interactive_theme = layout.interactive_theme.as_ref().map(|value| value.to_string());
         let kind = if layout.kind.trim().is_empty() { if layout.interactive { "interactive" } else { "signage" } } else { layout.kind.as_str() };
-        self.db().await?.execute("INSERT INTO layouts (id,name,interactive,page_type,timing_mode,duration,shuffle,canvas_orientation,folder_id,items,created_at,updated_at,interactive_theme,kind) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, interactive=EXCLUDED.interactive, page_type=EXCLUDED.page_type, timing_mode=EXCLUDED.timing_mode, duration=EXCLUDED.duration, shuffle=EXCLUDED.shuffle, canvas_orientation=EXCLUDED.canvas_orientation, folder_id=EXCLUDED.folder_id, items=EXCLUDED.items, updated_at=EXCLUDED.updated_at, interactive_theme=EXCLUDED.interactive_theme, kind=EXCLUDED.kind", &[&layout.id, &layout.name, &layout.interactive, &layout.page_type, &layout.timing_mode, &layout.duration, &layout.shuffle, &layout.canvas_orientation, &layout.folder_id, &items, &layout.created_at, &layout.updated_at, &interactive_theme, &kind]).await.map_err(|error| format!("save layout: {error}"))?;
+        self.db().await?.execute("INSERT INTO layouts (id,name,interactive,page_type,timing_mode,duration,shuffle,canvas_orientation,folder_id,items,created_at,updated_at,interactive_theme,kind,publish_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, interactive=EXCLUDED.interactive, page_type=EXCLUDED.page_type, timing_mode=EXCLUDED.timing_mode, duration=EXCLUDED.duration, shuffle=EXCLUDED.shuffle, canvas_orientation=EXCLUDED.canvas_orientation, folder_id=EXCLUDED.folder_id, items=EXCLUDED.items, updated_at=EXCLUDED.updated_at, interactive_theme=EXCLUDED.interactive_theme, kind=EXCLUDED.kind, publish_at=EXCLUDED.publish_at, expires_at=EXCLUDED.expires_at", &[&layout.id, &layout.name, &layout.interactive, &layout.page_type, &layout.timing_mode, &layout.duration, &layout.shuffle, &layout.canvas_orientation, &layout.folder_id, &items, &layout.created_at, &layout.updated_at, &interactive_theme, &kind, &layout.publish_at, &layout.expires_at]).await.map_err(|error| format!("save layout: {error}"))?;
         self.db().await?.execute("DELETE FROM widgets WHERE layout_id=$1", &[&layout.id]).await.map_err(|error| format!("replace layout widgets: {error}"))?;
         for widget in &layout.widgets {
             let widget_type = serde_json::to_value(&widget.widget_type).map_err(|error| format!("encode widget type: {error}"))?.as_str().unwrap_or("text").to_string();
@@ -3153,7 +3176,15 @@ impl PostgresStore {
 
     pub async fn get_published_layout(&self, layout_id: &str) -> Result<Option<Layout>, String> {
         let row = self.db().await?.query_opt("SELECT snapshot FROM layout_revisions WHERE layout_id=$1 ORDER BY revision DESC LIMIT 1", &[&layout_id]).await.map_err(|error| format!("get published layout: {error}"))?;
-        row.map(|row| serde_json::from_str(row.col::<&str>(0)?).map_err(|error| format!("decode published layout: {error}"))).transpose()
+        let Some(row) = row else { return Ok(None); };
+        let mut layout: Layout = serde_json::from_str(row.col::<&str>(0)?).map_err(|error| format!("decode published layout: {error}"))?;
+        // Publish/expiry windows live on the draft row so operators can change
+        // them without republishing the visual snapshot.
+        if let Some(draft) = self.get_layout(layout_id).await? {
+            layout.publish_at = draft.publish_at;
+            layout.expires_at = draft.expires_at;
+        }
+        Ok(Some(layout))
     }
 
     pub async fn delete_layout(&self, id: &str) -> Result<(), String> {
@@ -3166,7 +3197,7 @@ impl PostgresStore {
     pub async fn layout_round_trip_probe(&self) -> Result<(), String> {
         let id = format!("__postgres_layout_probe_{}", Uuid::new_v4());
         let widget = Widget { id: "probe-widget".into(), widget_type: WidgetType::Text, x: 0.1, y: 0.2, w: 0.5, h: 0.3, z: 1, props: serde_json::json!({"text": "hello"}) };
-        let layout = Layout { id: id.clone(), name: "PostgreSQL layout probe".into(), widgets: vec![widget], interactive: true, canvas_orientation: "portrait".into(), folder_id: None, page_type: "single".into(), timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into(), data_capture: None, interactive_theme: Some(serde_json::json!({"version": 1, "preset": "dark"})), kind: "interactive".into() };
+        let layout = Layout { id: id.clone(), name: "PostgreSQL layout probe".into(), widgets: vec![widget], interactive: true, canvas_orientation: "portrait".into(), folder_id: None, page_type: "single".into(), timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into(), data_capture: None, interactive_theme: Some(serde_json::json!({"version": 1, "preset": "dark"})), kind: "interactive".into(), publish_at: None, expires_at: None };
         self.save_layout(&layout).await?;
         let stored = self.get_layout(&id).await?.ok_or("layout missing")?;
         if stored.name != layout.name || !stored.interactive || stored.canvas_orientation != "portrait" || stored.widgets.len() != 1 || stored.widgets[0].widget_type != WidgetType::Text || stored.widgets[0].props["text"] != "hello" || stored.interactive_theme.as_ref().and_then(|value| value.get("version")).and_then(|value| value.as_i64()) != Some(1) || !self.list_layouts().await?.iter().any(|item| item.id == id && item.interactive_theme.as_ref().and_then(|value| value.get("preset")).and_then(|value| value.as_str()) == Some("dark")) { return Err("layout round-trip mismatch".into()); }
@@ -4138,6 +4169,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0031_server_runtime_state", SERVER_RUNTIME_STATE_MIGRATION),
         ("0032_client_site_tags", CLIENT_SITE_TAGS_MIGRATION),
         ("0033_client_command_history", CLIENT_COMMAND_HISTORY_MIGRATION),
+        ("0034_content_expiry", CONTENT_EXPIRY_MIGRATION),
     ]
 }
 

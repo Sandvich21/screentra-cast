@@ -43,6 +43,7 @@ mod media_migrate;
 mod storage;
 mod state_store;
 mod maintenance;
+mod content_expiry;
 mod checkin;
 mod heartbeat_buffer;
 mod cluster_hooks;
