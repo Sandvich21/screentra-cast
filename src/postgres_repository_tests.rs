@@ -811,6 +811,30 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         assert!(versions.iter().any(|version| version == "0032_client_site_tags"));
         assert!(versions.iter().any(|version| version == "0033_client_command_history"));
         assert!(versions.iter().any(|version| version == "0034_content_expiry"));
+        assert!(versions.iter().any(|version| version == "0035_client_display_health"));
+        let health_columns: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query(
+                "SELECT column_name FROM information_schema.columns WHERE table_name='client_displays' AND column_name IN ('health','health_since','watchdog_last_recovery','watchdog_static','watchdog_reason') ORDER BY column_name",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(
+            health_columns,
+            vec![
+                "health",
+                "health_since",
+                "watchdog_last_recovery",
+                "watchdog_reason",
+                "watchdog_static"
+            ]
+        );
         let columns: Vec<String> = db
             .db()
             .await

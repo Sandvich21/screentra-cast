@@ -8265,19 +8265,58 @@ ${_cmds.oneLiner}`;
     const s = d.status || 'unknown';
     return String(s).toLowerCase().replace(/[^a-z0-9_-]+/g,'-').replace(/^-+|-+$/g,'').slice(0,40) || 'unknown';
   }
+  function displayHealthValue(d){
+    const health = String(d && d.health || '').toLowerCase();
+    return ['ok', 'blank', 'frozen', 'sleeping'].includes(health) ? health : '';
+  }
+  function displayHealthLabel(health){
+    return ({ ok: 'Healthy', blank: 'Blank', frozen: 'Frozen', sleeping: 'Sleeping' })[health] || '';
+  }
+  function formatWatchdogWhen(value){
+    if (!value) return '';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    const delta = Date.now() - date.getTime();
+    if (delta >= 0 && delta < 90 * 1000) return 'just now';
+    if (delta >= 0 && delta < 90 * 60 * 1000) return `${Math.max(1, Math.round(delta / 60000))} min ago`;
+    return date.toLocaleString();
+  }
+  function displayHealthMeta(d){
+    const parts = [];
+    if (d && d.health_since) parts.push(`since ${formatWatchdogWhen(d.health_since)}`);
+    if (d && d.watchdog_last_recovery) parts.push(`last recovery ${formatWatchdogWhen(d.watchdog_last_recovery)}`);
+    if (d && d.watchdog_reason) parts.push(String(d.watchdog_reason));
+    return parts.join(' · ');
+  }
+  function displayHealthPillHtml(d){
+    const health = displayHealthValue(d);
+    if (!health) return '';
+    const meta = displayHealthMeta(d);
+    const title = meta ? `${displayHealthLabel(health)} · ${meta}` : displayHealthLabel(health);
+    return `<span class="client-display-health-pill client-display-health-${esc(health)}" title="${esc(title)}">${esc(displayHealthLabel(health))}</span>`;
+  }
+  function clientHasUnhealthyDisplay(displays){
+    return (displays || []).some(d => ['blank', 'frozen'].includes(displayHealthValue(d)));
+  }
+  window.displayHealthValue = displayHealthValue;
+  window.displayHealthPillHtml = displayHealthPillHtml;
+  window.displayHealthMeta = displayHealthMeta;
+  window.clientHasUnhealthyDisplay = clientHasUnhealthyDisplay;
   function tileHtml(d, compact=false){
     const assigned = !!d.assigned_layout_id;
     const title = d.label || d.connector || `Display ${d.display_index}`;
     const preview = assigned
       ? `<iframe class="client-display-tile-frame" src="/preview.html?layout=${encodeURIComponent(d.assigned_layout_id)}&display=${encodeURIComponent(d.display_index)}" loading="lazy" sandbox="allow-scripts allow-same-origin"></iframe>`
       : `<div class="client-display-tile-empty"><strong>No layout</strong><span>Waiting for publish</span></div>`;
+    const healthMeta = displayHealthMeta(d);
     return `<article class="client-display-tile ${compact?'compact':''} status-${esc(statusClass(d))}" data-display-index="${esc(d.display_index)}">
       <div class="client-display-tile-preview">${preview}</div>
       <div class="client-display-live-controls"><button class="btn btn-ghost btn-sm client-display-live-button" type="button">Live View</button><span class="client-display-live-status"></span></div>
       <div class="client-display-tile-meta">
-        <div class="client-display-tile-title"><span>${esc(d.display_index)}</span><b>${esc(title)}</b></div>
+        <div class="client-display-tile-title"><span>${esc(d.display_index)}</span><b>${esc(title)}</b>${displayHealthPillHtml(d)}</div>
         <div class="client-display-tile-sub">:${esc(d.port)} · ${esc(modeText(d))}</div>
         <div class="client-display-tile-row"><span class="client-display-status client-display-status-${esc(statusClass(d))}">${esc(d.status || 'unknown')}</span><em>${esc(layoutName(d.assigned_layout_id))}</em></div>
+        ${healthMeta ? `<div class="client-display-health-meta">${esc(healthMeta)}</div>` : ''}
       </div>
     </article>`;
   }
@@ -8379,6 +8418,19 @@ ${_cmds.oneLiner}`;
         : '';
       root.classList.toggle('client-card-display-focus', active.length === 1 && inactive.length > 0);
       root.innerHTML = activeVisible.map(d => tileHtml(d, true)).join('') + activeOverflow + inactiveHtml;
+      let badge = card.querySelector('.client-display-unhealthy-badge');
+      if (clientHasUnhealthyDisplay(displays)) {
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'client-display-unhealthy-badge';
+          const identity = card.querySelector('.client-name') || card.querySelector('.client-card-kicker');
+          identity?.insertAdjacentElement('afterend', badge);
+        }
+        badge.textContent = 'Display alert';
+        badge.title = 'One or more displays reported a blank or frozen screen';
+      } else if (badge) {
+        badge.remove();
+      }
       wireLiveView(root, client);
     } catch(e) {
       root.innerHTML = `<span class="client-card-display-loading">Display load failed</span>`;
@@ -8421,6 +8473,7 @@ ${_cmds.oneLiner}`;
           <button class="btn btn-primary btn-sm client-display-tile-assign">Publish</button>
         </div>
         <div class="client-display-tile-actions">
+          <label class="client-display-static-sign"><input type="checkbox" class="client-display-static-toggle" ${d.watchdog_static ? 'checked' : ''}> Static sign</label>
           <button class="btn btn-ghost btn-sm" data-action="reload_layout">Reload</button>
           <button class="btn btn-ghost btn-sm" data-action="restart_renderer">Renderer</button>
           <button class="btn btn-ghost btn-sm client-display-tile-open" ${d.assigned_layout_id?'':'disabled'}>Open Preview</button>
@@ -8450,6 +8503,24 @@ ${_cmds.oneLiner}`;
           const st = wrap.querySelector('.client-display-tile-action-status');
           try { await API.sendDisplayCommand(client.id, idx, btn.dataset.action); st.textContent = `Queued ${btn.dataset.action} for display ${idx}.`; st.style.color = '#86efac'; }
           catch(e){ st.textContent = 'Command failed: '+e.message; st.style.color = '#fca5a5'; }
+        };
+      });
+      grid.querySelectorAll('.client-display-static-toggle').forEach(input => {
+        input.onchange = async () => {
+          const wrap = input.closest('.client-display-tile-wrap');
+          const idx = Number(wrap.dataset.displayIndex);
+          const st = wrap.querySelector('.client-display-tile-action-status');
+          const next = !!input.checked;
+          try {
+            const result = await API.setDisplayWatchdogStatic(client.id, idx, next);
+            input.checked = !!result.watchdog_static;
+            st.textContent = result.watchdog_static ? 'Static sign enabled.' : 'Static sign disabled.';
+            st.style.color = '#86efac';
+          } catch(e) {
+            input.checked = !next;
+            st.textContent = 'Static sign update failed: '+e.message;
+            st.style.color = '#fca5a5';
+          }
         };
       });
       grid.querySelectorAll('.client-display-tile-open').forEach(btn => {

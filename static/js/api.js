@@ -677,6 +677,19 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async setDisplayWatchdogStatic(clientId, displayIndex, watchdogStatic) {
+        const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/displays/${displayIndex}/watchdog-static`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ watchdog_static: !!watchdogStatic }),
+        });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || 'Failed to update static sign');
+        }
+        return _readApiJsonBounded(res);
+    },
+
     async updateDisplayOrientation(clientId, displayIndex, orientation) {
         const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/displays/${displayIndex}/orientation`, {
             method: 'PATCH',

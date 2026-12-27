@@ -851,8 +851,17 @@ html[data-theme="classic"] {
 .client-display-tile-empty span { display:block; font-size:.72rem; margin-top:.2rem; }
 .client-display-tile-meta { padding:.5rem .6rem .6rem; }
 .client-display-tile-title { display:flex; gap:.4rem; align-items:center; min-width:0; }
-.client-display-tile-title span { width:1.4rem; height:1.4rem; border-radius:999px; display:inline-grid; place-items:center; background:rgba(125,211,252,.14); color:var(--accent-blue); font-weight:800; font-size:.72rem; flex:0 0 auto; }
+.client-display-tile-title > span:first-child { width:1.4rem; height:1.4rem; border-radius:999px; display:inline-grid; place-items:center; background:rgba(125,211,252,.14); color:var(--accent-blue); font-weight:800; font-size:.72rem; flex:0 0 auto; }
 .client-display-tile-title b { color:var(--btn-ghost-text); overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.client-display-health-pill { margin-left:auto; flex:0 0 auto; padding:.08rem .45rem; border-radius:999px; font-size:.68rem; font-weight:800; letter-spacing:.02em; border:1px solid transparent; }
+.client-display-health-ok { color:#86efac; background:rgba(22,163,74,.16); border-color:rgba(74,222,128,.35); }
+.client-display-health-blank { color:#fecaca; background:rgba(185,28,28,.22); border-color:rgba(248,113,113,.45); }
+.client-display-health-frozen { color:#fde68a; background:rgba(180,83,9,.22); border-color:rgba(251,191,36,.45); }
+.client-display-health-sleeping { color:#cbd5e1; background:rgba(100,116,139,.2); border-color:rgba(148,163,184,.35); }
+.client-display-health-meta { color:var(--accent-muted); font-size:.7rem; margin-top:.28rem; line-height:1.35; }
+.client-display-unhealthy-badge { display:inline-block; margin:.2rem 0 .15rem; padding:.08rem .45rem; border-radius:999px; font-size:.68rem; font-weight:800; color:#fecaca; background:rgba(185,28,28,.22); border:1px solid rgba(248,113,113,.45); }
+.client-display-static-sign { display:inline-flex; align-items:center; gap:.35rem; font-size:.76rem; color:var(--btn-ghost-text); white-space:nowrap; }
+.client-display-tile.compact .client-display-health-meta { display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .client-display-tile-sub { color:var(--accent-muted); font-size:.74rem; margin:.25rem 0; }
 .client-display-tile-row { display:flex; justify-content:space-between; gap:.5rem; align-items:center; }
 .client-display-tile-row em { color:var(--status-not-enrolled-text); font-style:normal; font-size:.76rem; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }

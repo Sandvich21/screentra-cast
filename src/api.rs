@@ -1214,6 +1214,54 @@ impl ClientRepository {
         }
     }
 
+    async fn persist_display_watchdog_health(
+        &self,
+        client_id: &str,
+        samples: &[crate::display_watchdog::WatchdogDisplayHealth],
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(db) => db.persist_display_watchdog_health(client_id, samples).await,
+        }
+    }
+
+    async fn get_display_watchdog_static(
+        &self,
+        client_id: &str,
+        display_index: i64,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => Ok(db
+                .get_display_watchdog_static(client_id, display_index)
+                .await?
+                .unwrap_or(false)),
+        }
+    }
+
+    async fn set_display_watchdog_static(
+        &self,
+        client_id: &str,
+        display_index: i64,
+        watchdog_static: bool,
+    ) -> Result<usize, String> {
+        match self {
+            Self::Postgres(db) => {
+                db.set_display_watchdog_static(client_id, display_index, watchdog_static)
+                    .await
+            }
+        }
+    }
+
+    async fn get_display_watchdog_state(
+        &self,
+        client_id: &str,
+        display_index: i64,
+    ) -> Result<Option<(Option<String>, Option<String>, Option<String>, bool, Option<String>)>, String>
+    {
+        match self {
+            Self::Postgres(db) => db.get_display_watchdog_state(client_id, display_index).await,
+        }
+    }
+
     async fn publish_scene_assignments(
         &self,
         client_id: &str,
@@ -1649,6 +1697,10 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route(
             "/api/clients/{id}/displays/{index}/orientation",
             patch(set_client_display_orientation).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/clients/{id}/displays/{index}/watchdog-static",
+            patch(set_client_display_watchdog_static).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/api/clients/{id}/displays/{index}/config",
@@ -2484,6 +2536,42 @@ fn insert_next_change_at(payload: &mut serde_json::Value, next_change_at: Option
     if let (Some(object), Some(next)) = (payload.as_object_mut(), next_change_at) {
         object.insert("next_change_at".to_string(), serde_json::Value::String(next));
     }
+}
+
+async fn insert_watchdog_config_hints(
+    repository: &ClientRepository,
+    client_id: &str,
+    display_index: i64,
+    resolved: &ResolvedPlayerContent,
+    prefer_published: bool,
+    payload: &mut serde_json::Value,
+) -> Result<(), String> {
+    let watchdog_static = repository
+        .get_display_watchdog_static(client_id, display_index)
+        .await?;
+    let mut member_layouts = Vec::new();
+    if let Some(set) = resolved.layout_set.as_ref() {
+        if set.items.len() == 1 {
+            if let Some(layout) =
+                load_layout_for_player(repository, &set.items[0].layout_id, prefer_published).await?
+            {
+                member_layouts.push(layout);
+            }
+        }
+    }
+    let dynamic = crate::display_watchdog::player_content_is_dynamic(
+        resolved.layout.as_ref(),
+        resolved.layout_set.as_ref(),
+        &member_layouts,
+    );
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("dynamic".to_string(), serde_json::Value::Bool(dynamic));
+        object.insert(
+            "watchdog_static".to_string(),
+            serde_json::Value::Bool(watchdog_static),
+        );
+    }
+    Ok(())
 }
 
 async fn create_layout(
@@ -7422,11 +7510,10 @@ pub(crate) struct ClientRegisterRequest {
     /// is still NULL, so an admin-assigned tag is never overwritten.
     #[serde(default)]
     site: Option<String>,
-    /// Optional per-display watchdog report from PR F3 clients. Accepted and
-    /// ignored until PR F4 persists health on `client_displays`. Older clients
-    /// omit the field.
+    /// Optional per-display watchdog report from current clients. Older clients
+    /// omit the field. Malformed entries are ignored rather than rejecting the
+    /// heartbeat.
     #[serde(default)]
-    #[allow(dead_code)]
     watchdog: Option<serde_json::Value>,
 }
 
@@ -8335,22 +8422,28 @@ async fn get_client_config(
         .get_client_theme(&id)
         .await
         .map_err(|_| internal_server_error())?;
-    let layout = resolved
-        .layout
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(|_| internal_server_error())?;
     let policy = refresh_checkin_policy(&repository).await;
     let mut payload = serde_json::json!({
         "client_id": id,
         "assigned_layout_id": layout_id,
         "theme": theme,
-        "layout": layout,
+        "layout": serde_json::Value::Null,
         "sync_interval_seconds": 30,
         "next_checkin_seconds": policy.next_checkin_seconds(),
         "server_time": Utc::now().to_rfc3339(),
     });
-    insert_next_change_at(&mut payload, resolved.next_change_at);
+    insert_next_change_at(&mut payload, resolved.next_change_at.clone());
+    insert_watchdog_config_hints(&repository, &id, 0, &resolved, false, &mut payload)
+        .await
+        .map_err(|_| internal_server_error())?;
+    let layout = resolved
+        .layout
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| internal_server_error())?;
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("layout".to_string(), layout.unwrap_or(serde_json::Value::Null));
+    }
     let canonical = crate::response_cache::canonical_config_bytes(&payload)
         .map_err(|_| internal_server_error())?;
     let entry = crate::response_cache::store_canonical(
@@ -9757,6 +9850,11 @@ pub(crate) struct ClientDisplayInfo {
     /// Present when the assigned layout is a set page
     #[serde(skip_serializing_if = "Option::is_none")]
     layout_set: Option<LayoutSetWithItems>,
+    health: Option<String>,
+    health_since: Option<String>,
+    watchdog_last_recovery: Option<String>,
+    watchdog_static: bool,
+    watchdog_reason: Option<String>,
 }
 
 fn client_display_status(last_seen: &str) -> String {
@@ -9974,6 +10072,11 @@ pub(crate) async fn list_client_displays(
             drm_device: record.drm_device,
             blacklisted,
             layout_set: None,
+            health: record.health,
+            health_since: record.health_since,
+            watchdog_last_recovery: record.watchdog_last_recovery,
+            watchdog_static: record.watchdog_static,
+            watchdog_reason: record.watchdog_reason,
         });
     }
 
@@ -10086,11 +10189,6 @@ async fn get_client_display_config(
         .await
         .map_err(|_| internal_server_error())?;
     let layout_id = resolved.layout_id.clone();
-    let layout = resolved
-        .layout
-        .map(serde_json::to_value)
-        .transpose()
-        .map_err(|_| internal_server_error())?;
     let published_revision = if let Some(ref lid) = layout_id {
         repository
             .list_layout_revisions(lid)
@@ -10108,16 +10206,25 @@ async fn get_client_display_config(
         "display_index": index,
         "assigned_layout_id": layout_id,
         "active_layout_revision": published_revision,
-        "layout": layout,
+        "layout": serde_json::Value::Null,
         "port": 3900 + index,
         "server_time": Utc::now().to_rfc3339(),
         "sync_interval_seconds": 30,
         "next_checkin_seconds": policy.next_checkin_seconds(),
         "orientation": orientation,
     });
-    insert_next_change_at(&mut payload, resolved.next_change_at);
-    if let Some(layout_set) = resolved.layout_set {
-        if let Some(object) = payload.as_object_mut() {
+    insert_next_change_at(&mut payload, resolved.next_change_at.clone());
+    insert_watchdog_config_hints(&repository, &id, index, &resolved, true, &mut payload)
+        .await
+        .map_err(|_| internal_server_error())?;
+    let layout = resolved
+        .layout
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| internal_server_error())?;
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("layout".to_string(), layout.unwrap_or(serde_json::Value::Null));
+        if let Some(layout_set) = resolved.layout_set {
             object.insert(
                 "layout_set".to_string(),
                 serde_json::to_value(layout_set).map_err(|_| internal_server_error())?,
@@ -10306,6 +10413,74 @@ async fn set_client_display_control_method(
         "client_id": id,
         "display_index": index,
         "control_method": method,
+    })))
+}
+
+async fn persist_register_watchdog(
+    repository: &ClientRepository,
+    client_id: &str,
+    watchdog: Option<&serde_json::Value>,
+) {
+    let samples = crate::display_watchdog::parse_watchdog_report(watchdog);
+    if samples.is_empty() {
+        return;
+    }
+    if let Err(error) = repository
+        .persist_display_watchdog_health(client_id, &samples)
+        .await
+    {
+        log::warn!("failed to persist display watchdog health for {client_id}: {error}");
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DisplayWatchdogStaticRequest {
+    watchdog_static: bool,
+}
+
+async fn set_client_display_watchdog_static(
+    State(repository): State<ClientRepository>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+    Path((id, index)): Path<(String, i64)>,
+    Json(payload): Json<DisplayWatchdogStaticRequest>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_client_identifier(&id)?;
+    validate_client_display_index(index)?;
+    let updated = repository
+        .set_display_watchdog_static(&id, index, payload.watchdog_static)
+        .await
+        .map_err(|_| internal_server_error())?;
+    if updated == 0 {
+        return Err((StatusCode::NOT_FOUND, "Display not found".to_string()));
+    }
+    let now = Utc::now().to_rfc3339();
+    let detail = format!("display={index} watchdog_static={}", payload.watchdog_static);
+    let _ = repository
+        .record_audit_event(
+            Some(&principal.username),
+            Some(&principal.role),
+            "client_display_watchdog_static",
+            Some(&id),
+            "success",
+            Some(&detail),
+            &now,
+        )
+        .await;
+    crate::pg_notify::invalidate_client(&id).await;
+    let state = repository
+        .get_display_watchdog_state(&id, index)
+        .await
+        .map_err(|_| internal_server_error())?
+        .ok_or((StatusCode::NOT_FOUND, "Display not found".to_string()))?;
+    Ok(AxumJson(serde_json::json!({
+        "updated": updated,
+        "client_id": id,
+        "display_index": index,
+        "health": state.0,
+        "health_since": state.1,
+        "watchdog_last_recovery": state.2,
+        "watchdog_static": state.3,
+        "watchdog_reason": state.4,
     })))
 }
 
@@ -11121,6 +11296,7 @@ pub(crate) async fn register_client(
             was_enrolled,
         );
     }
+    persist_register_watchdog(&repository, &id, payload.watchdog.as_ref()).await;
     if let Some((action, ok)) = command_result.as_ref() {
         let outcome = if *ok { "success" } else { "failure" };
         let detail = format!("action={action}");
@@ -14385,6 +14561,334 @@ mod tests {
         .0;
         assert_eq!(history["commands"][0]["status"], "expired");
     }
+
+    async fn register_watchdog_client(
+        repository: &ClientRepository,
+        client_id: &str,
+        token: &str,
+        watchdog: Option<serde_json::Value>,
+    ) {
+        let mut payload = serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+            "displays": [{
+                "display_index": 0,
+                "connector": "HDMI-A-1",
+                "label": "Main",
+                "width": 1920,
+                "height": 1080,
+                "enabled": true
+            }]
+        });
+        if let Some(watchdog) = watchdog {
+            payload
+                .as_object_mut()
+                .unwrap()
+                .insert("watchdog".to_string(), watchdog);
+        }
+        let parsed: ClientRegisterRequest =
+            serde_json::from_value(payload).expect("register payload");
+        let state = RuntimeState::postgres(repository.postgres_store());
+        let _ = register_client(
+            State(state),
+            HeaderMap::new(),
+            Uri::from_static("/api/clients/register"),
+            Json(parsed),
+        )
+        .await
+        .expect("register");
+    }
+
+    #[tokio::test]
+    async fn register_persists_watchdog_health_and_ignores_invalid_entries() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+        let _buffer = crate::heartbeat_buffer::TEST_LOCK.lock().await;
+
+        let repository = crate::test_db::repo().await;
+        let token = "w".repeat(32);
+        let client_id = "watchdog-health-client";
+        register_watchdog_client(&repository, client_id, &token, None).await;
+        let (_, _, displays) = repository
+            .list_client_displays(client_id)
+            .await
+            .expect("legacy displays");
+        assert_eq!(displays.len(), 1);
+        assert!(displays[0].health.is_none());
+        assert!(!displays[0].watchdog_static);
+
+        register_watchdog_client(
+            &repository,
+            client_id,
+            &token,
+            Some(serde_json::json!({
+                "displays": [
+                    {
+                        "display": 0,
+                        "health": "blank",
+                        "since": "2026-12-27T06:00:00Z",
+                        "last_recovery_at": "2026-12-27T06:03:00Z",
+                        "recoveries_last_hour": 1,
+                        "reason": "near-uniform frame"
+                    },
+                    { "display": 0, "health": "sparkling" }
+                ],
+                "updated_at": "2026-12-27T06:03:00Z"
+            })),
+        )
+        .await;
+        let listed = list_client_displays(
+            State(repository.clone()),
+            Extension(crate::auth::AuthState::from_env()),
+            {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    "X-SCREENTRA-CLIENT-TOKEN",
+                    token.parse().expect("token header"),
+                );
+                headers
+            },
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("list displays")
+        .0;
+        assert_eq!(listed[0].health.as_deref(), Some("blank"));
+        assert_eq!(listed[0].health_since.as_deref(), Some("2026-12-27T06:00:00Z"));
+        assert_eq!(
+            listed[0].watchdog_last_recovery.as_deref(),
+            Some("2026-12-27T06:03:00Z")
+        );
+        assert_eq!(listed[0].watchdog_reason.as_deref(), Some("near-uniform frame"));
+        assert!(!listed[0].watchdog_static);
+
+        repository
+            .set_display_watchdog_static(client_id, 0, true)
+            .await
+            .expect("set static");
+        register_watchdog_client(
+            &repository,
+            client_id,
+            &token,
+            Some(serde_json::json!({
+                "displays": [{
+                    "display": 0,
+                    "health": "ok",
+                    "since": null,
+                    "last_recovery_at": "2026-12-27T06:03:00Z"
+                }],
+                "updated_at": "2026-12-27T06:04:00Z"
+            })),
+        )
+        .await;
+        let (_, _, displays) = repository
+            .list_client_displays(client_id)
+            .await
+            .expect("after ok");
+        assert_eq!(displays[0].health.as_deref(), Some("ok"));
+        assert!(displays[0].watchdog_static, "heartbeats must not clear watchdog_static");
+    }
+
+    #[tokio::test]
+    async fn player_config_sets_dynamic_and_watchdog_static_hints() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _cache_lock = crate::response_cache::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::response_cache::reset_for_test();
+        let _env = CheckinEnvGuard::clear();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+        let _buffer = crate::heartbeat_buffer::TEST_LOCK.lock().await;
+
+        let repository = crate::test_db::repo().await;
+        let token = "d".repeat(32);
+        let client_id = "watchdog-dynamic-client";
+        register_watchdog_client(&repository, client_id, &token, None).await;
+
+        let mut static_layout = sample_layout("watchdog-static-layout", "Static");
+        static_layout.widgets = vec![Widget {
+            id: "text-1".into(),
+            widget_type: WidgetType::Text,
+            x: 0.0,
+            y: 0.0,
+            w: 50.0,
+            h: 20.0,
+            z: 0,
+            props: serde_json::json!({"text": "Lobby"}),
+        }];
+        let mut video_layout = sample_layout("watchdog-video-layout", "Video");
+        video_layout.widgets = vec![Widget {
+            id: "video-1".into(),
+            widget_type: WidgetType::Video,
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+            z: 0,
+            props: serde_json::json!({"url": "/uploads/videos/clip.mp4"}),
+        }];
+        let mut slide_a = sample_layout("watchdog-slide-a", "Slide A");
+        slide_a.widgets = vec![Widget {
+            id: "slide-a-text".into(),
+            widget_type: WidgetType::Text,
+            x: 0.0,
+            y: 0.0,
+            w: 50.0,
+            h: 20.0,
+            z: 0,
+            props: serde_json::json!({"text": "A"}),
+        }];
+        let mut slide_b = sample_layout("watchdog-slide-b", "Slide B");
+        slide_b.widgets = vec![Widget {
+            id: "slide-b-text".into(),
+            widget_type: WidgetType::Text,
+            x: 0.0,
+            y: 0.0,
+            w: 50.0,
+            h: 20.0,
+            z: 0,
+            props: serde_json::json!({"text": "B"}),
+        }];
+        for layout in [&static_layout, &video_layout, &slide_a, &slide_b] {
+            repository.save_layout(layout).await.expect("save layout");
+        }
+        repository
+            .set_display_layout(client_id, 0, Some(&static_layout.id))
+            .await
+            .expect("assign static");
+
+        let auth = crate::auth::AuthState::from_env();
+        let headers = client_headers(&token);
+        let static_config = json_from_handler_response(
+            get_client_display_config(
+                State(repository.clone()),
+                Extension(auth.clone()),
+                headers.clone(),
+                Path((client_id.to_string(), 0)),
+            )
+            .await
+            .expect("static config"),
+        )
+        .await;
+        assert_eq!(static_config["dynamic"], false);
+        assert_eq!(static_config["watchdog_static"], false);
+
+        repository
+            .set_display_layout(client_id, 0, Some(&video_layout.id))
+            .await
+            .expect("assign video");
+        crate::response_cache::reset_for_test();
+        let video_config = json_from_handler_response(
+            get_client_display_config(
+                State(repository.clone()),
+                Extension(auth.clone()),
+                headers.clone(),
+                Path((client_id.to_string(), 0)),
+            )
+            .await
+            .expect("video config"),
+        )
+        .await;
+        assert_eq!(video_config["dynamic"], true);
+
+        let set = LayoutSetWithItems {
+            id: "watchdog-set".into(),
+            name: "Watchdog set".into(),
+            shuffle: false,
+            dwell_secs: 15,
+            items: vec![
+                LayoutSetEntry {
+                    id: "watchdog-set-a".into(),
+                    layout_set_id: "watchdog-set".into(),
+                    layout_id: slide_a.id.clone(),
+                    position: 0,
+                    interval_secs: Some(15),
+                    transition: None,
+                    publish_at: None,
+                    expires_at: None,
+                },
+                LayoutSetEntry {
+                    id: "watchdog-set-b".into(),
+                    layout_set_id: "watchdog-set".into(),
+                    layout_id: slide_b.id.clone(),
+                    position: 1,
+                    interval_secs: Some(15),
+                    transition: None,
+                    publish_at: None,
+                    expires_at: None,
+                },
+            ],
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        repository.create_layout_set(&set).await.expect("create set");
+        repository
+            .set_display_layout(client_id, 0, Some(&slide_a.id))
+            .await
+            .expect("assign set page");
+        crate::response_cache::reset_for_test();
+        let set_config = json_from_handler_response(
+            get_client_display_config(
+                State(repository.clone()),
+                Extension(auth.clone()),
+                headers.clone(),
+                Path((client_id.to_string(), 0)),
+            )
+            .await
+            .expect("set config"),
+        )
+        .await;
+        assert_eq!(set_config["dynamic"], true);
+
+        let first = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("cached config");
+        let (_, etag, _) = handler_json_and_etag(first).await;
+        let etag = etag.expect("etag");
+
+        let toggled = set_client_display_watchdog_static(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path((client_id.to_string(), 0)),
+            Json(DisplayWatchdogStaticRequest {
+                watchdog_static: true,
+            }),
+        )
+        .await
+        .expect("toggle static")
+        .0;
+        assert_eq!(toggled["watchdog_static"], true);
+
+        let after = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            inm_headers(Some(&token), &etag),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("config after toggle");
+        let (status, new_etag, body) = handler_json_and_etag(after).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(new_etag.as_deref(), Some(etag.as_str()));
+        assert_eq!(body["watchdog_static"], true);
+        crate::response_cache::reset_for_test();
+    }
 }
 
 #[cfg(test)]
@@ -15659,6 +16163,7 @@ mod audit_validation_tests {
         }
         let _ = std::fs::remove_dir_all(root);
     }
+
 }
 
 #[derive(Clone)]
