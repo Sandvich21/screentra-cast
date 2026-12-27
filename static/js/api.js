@@ -694,6 +694,88 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async setClientUpdateRing(clientId, updateRing) {
+        const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/update-ring`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ update_ring: updateRing }),
+        });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || 'Failed to update client ring');
+        }
+        return _readApiJsonBounded(res);
+    },
+
+    async setClientUpdateRingBulk(clientIds, updateRing) {
+        const res = await fetch('/api/clients/update-ring-bulk', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ client_ids: clientIds, update_ring: updateRing }),
+        });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || 'Failed to update client rings');
+        }
+        return _readApiJsonBounded(res);
+    },
+
+    async listClientReleases() {
+        const res = await fetch('/api/client-releases');
+        if (!res.ok) throw new Error('Failed to list client releases');
+        return _readApiJsonBounded(res);
+    },
+
+    async uploadClientRelease(formData) {
+        const res = await fetch('/api/client-releases', { method: 'POST', body: formData });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || 'Failed to upload client release');
+        }
+        return _readApiJsonBounded(res);
+    },
+
+    async deleteClientRelease(releaseId) {
+        const res = await fetch(`/api/client-releases/${encodeURIComponent(releaseId)}`, { method: 'DELETE' });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || 'Failed to delete client release');
+        }
+        return _readApiJsonBounded(res);
+    },
+
+    async listClientRollouts() {
+        const res = await fetch('/api/client-rollouts');
+        if (!res.ok) throw new Error('Failed to list client rollouts');
+        return _readApiJsonBounded(res);
+    },
+
+    async startClientRollout(payload) {
+        const res = await fetch('/api/client-rollouts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload || {}),
+        });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || 'Failed to start client rollout');
+        }
+        return _readApiJsonBounded(res);
+    },
+
+    async clientRolloutAction(rolloutId, action, payload) {
+        const res = await fetch(`/api/client-rollouts/${encodeURIComponent(rolloutId)}/${encodeURIComponent(action)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload || {}),
+        });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || `Failed to ${action} client rollout`);
+        }
+        return _readApiJsonBounded(res);
+    },
+
     async setDisplayWatchdogStatic(clientId, displayIndex, watchdogStatic) {
         const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/displays/${displayIndex}/watchdog-static`, {
             method: 'PATCH',

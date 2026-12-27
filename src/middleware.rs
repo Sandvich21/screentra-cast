@@ -55,6 +55,19 @@ pub const OPEN_ROUTES: &[&str] = &[
     "/install/screentra-cast-signage-ca.crt",
 ];
 
+fn is_client_release_artifact_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/install/releases/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    parts.len() == 2
+        && !parts[0].is_empty()
+        && parts[0]
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && (parts[1] == "player-client.sh" || parts[1] == "player-client.sh.sig")
+}
+
 fn is_client_resource_path(path: &str, expected: &[&str]) -> bool {
     let Some(rest) = path.strip_prefix("/api/clients/") else {
         return false;
@@ -204,6 +217,9 @@ fn is_open_path(path: &str, method: &str) -> bool {
         if public_method {
             return true;
         }
+    }
+    if method == "GET" && is_client_release_artifact_path(path) {
+        return true;
     }
     if (path == "/api/auth/google/login-url" || path == "/api/auth/google/callback")
         && method == "GET"
@@ -552,7 +568,20 @@ fn required_capability(path: &str, method: &str) -> &'static str {
             "viewer"
         };
     }
+    if path.starts_with("/api/client-releases") || path.starts_with("/api/client-rollouts") {
+        return if is_unsafe_method(method) {
+            "manage_clients"
+        } else {
+            "viewer"
+        };
+    }
     if path.starts_with("/api/clients") {
+        if path == "/api/clients/update-ring-bulk" && method == "POST" {
+            return "manage_clients";
+        }
+        if path.ends_with("/update-ring") && method == "PATCH" {
+            return "manage_clients";
+        }
         if path == "/api/clients/discovered" && method == "GET" {
             return "manage_clients";
         }
@@ -830,6 +859,9 @@ mod authorization_tests {
         assert!(is_open_path("/install/player-client-bundle-install.sh", "GET"));
         assert!(is_open_path("/install/screentra-cast-signage-ca.crt", "GET"));
         assert!(!is_open_path("/install/unknown.sh", "GET"));
+        assert!(is_open_path("/install/releases/abc123/player-client.sh", "GET"));
+        assert!(is_open_path("/install/releases/abc123/player-client.sh.sig", "GET"));
+        assert!(!is_open_path("/install/releases/../player-client.sh", "GET"));
     }
 
     #[test]
@@ -974,6 +1006,9 @@ mod authorization_tests {
         assert!(role_has_capability("admin", "data_pii_view"));
         assert_eq!(required_capability("/api/clients/one/nudge", "POST"), "control_clients");
         assert_eq!(required_capability("/api/clients/one/site-tags", "PATCH"), "control_clients");
+        assert_eq!(required_capability("/api/clients/one/update-ring", "PATCH"), "manage_clients");
+        assert_eq!(required_capability("/api/client-releases", "POST"), "manage_clients");
+        assert_eq!(required_capability("/api/client-rollouts", "GET"), "viewer");
         assert_eq!(required_capability("/api/clients/one/assignment", "PUT"), "assign_clients");
         assert_eq!(required_capability("/api/backups", "GET"), "manage_backups");
         assert_eq!(required_capability("/api/version/update/apply", "POST"), "server_update");
