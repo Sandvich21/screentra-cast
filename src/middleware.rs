@@ -548,6 +548,15 @@ fn required_capability(path: &str, method: &str) -> &'static str {
         };
     }
     if path.starts_with("/api/clients") {
+        if path == "/api/clients/discovered" && method == "GET" {
+            return "manage_clients";
+        }
+        if path.starts_with("/api/clients/discovered/")
+            && path.ends_with("/dismiss")
+            && method == "POST"
+        {
+            return "manage_clients";
+        }
         if !is_unsafe_method(method) {
             return "viewer";
         }
@@ -954,6 +963,12 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/layouts/one", "GET"), "viewer");
         assert_eq!(required_capability("/api/clients/one", "DELETE"), "manage_clients");
         assert_eq!(required_capability("/api/clients/virtual", "POST"), "manage_clients");
+        assert_eq!(required_capability("/api/clients/discovered", "GET"), "manage_clients");
+        assert_eq!(
+            required_capability("/api/clients/discovered/ripley-1/dismiss", "POST"),
+            "manage_clients"
+        );
+        assert_eq!(required_capability("/api/clients", "GET"), "viewer");
         assert_eq!(required_capability("/api/display-overrides/x", "DELETE"), "manage_layouts");
         assert!(!role_has_capability("operator", "manage_clients"));
         assert!(!role_has_capability("layout-manager", "manage_clients"));

@@ -1,14 +1,31 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::io::Read;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::net::UdpSocket;
 
 pub const DISCOVERY_PORT: u16 = 3911;
 pub const DISCOVERY_PROTOCOL: &str = "screentra-cast-discovery-v1";
 pub const DISCOVERY_REQUEST: &[u8] = b"SCREENTRA_CAST_DISCOVER_V1";
+pub const CLIENT_ANNOUNCE_PROTOCOL: &str = "SCREENTRA_CLIENT_ANNOUNCE_V1";
+/// Maximum accepted `SCREENTRA_CLIENT_ANNOUNCE_V1` datagram size.
+pub const MAX_ANNOUNCE_DATAGRAM_BYTES: usize = 2048;
+/// Drop discovered clients that have not announced for this long.
+pub const DISCOVERED_CLIENT_TTL: Duration = Duration::from_secs(60);
+/// Hard cap on in-memory discovered-client rows, including dismissed ones.
+pub const MAX_DISCOVERED_CLIENTS: usize = 256;
 const MAX_PUBLISHED_CA_BYTES: usize = 128 * 1024;
+const MAX_CLIENT_ID_CHARS: usize = 256;
+const MAX_HOSTNAME_CHARS: usize = 255;
+const MAX_CLIENT_VERSION_CHARS: usize = 64;
+const FINGERPRINT_HEX_LEN: usize = 64;
+const NONCE_HEX_LEN: usize = 32;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveryResponse {
@@ -21,11 +38,399 @@ pub struct DiscoveryResponse {
     pub ca_sha256: Option<String>,
 }
 
+/// Validated `SCREENTRA_CLIENT_ANNOUNCE_V1` fields from one UDP datagram.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClientAnnounce {
+    pub client_id: String,
+    pub hostname: String,
+    pub adoption_port: u16,
+    pub client_version: String,
+    pub pubkey_fingerprint: String,
+    pub nonce: String,
+}
+
+/// One discovered player as returned by `GET /api/clients/discovered`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct DiscoveredClientInfo {
+    pub client_id: String,
+    pub ip: String,
+    pub hostname: String,
+    pub adoption_port: u16,
+    pub client_version: String,
+    pub pubkey_fingerprint: String,
+    pub nonce: String,
+    pub first_seen: String,
+    pub last_seen: String,
+    pub last_seen_age_seconds: u64,
+}
+
+#[derive(Debug, Clone)]
+struct DiscoveredClientEntry {
+    client_id: String,
+    ip: IpAddr,
+    hostname: String,
+    adoption_port: u16,
+    client_version: String,
+    pubkey_fingerprint: String,
+    nonce: String,
+    first_seen_at: DateTime<Utc>,
+    last_seen_at: DateTime<Utc>,
+    last_seen_instant: Instant,
+    dismissed: bool,
+}
+
+/// Shared in-memory table of unadopted players heard on UDP 3911.
+///
+/// Entries expire [`DISCOVERED_CLIENT_TTL`] after `last_seen`. Dismiss hides a
+/// `client_id` from the admin list while that player keeps announcing, even
+/// though each datagram carries a fresh nonce. The dismiss is dropped with the
+/// entry on expiry, so a later announcement after silence is shown again.
+#[derive(Debug, Default)]
+pub struct DiscoveredClients {
+    inner: Mutex<HashMap<String, DiscoveredClientEntry>>,
+}
+
+impl DiscoveredClients {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn record(&self, announce: ClientAnnounce, ip: IpAddr) {
+        self.record_at(announce, ip, Instant::now(), Utc::now());
+    }
+
+    pub fn record_at(
+        &self,
+        announce: ClientAnnounce,
+        ip: IpAddr,
+        now: Instant,
+        now_utc: DateTime<Utc>,
+    ) {
+        let mut table = self.lock_table();
+        evict_expired_locked(&mut table, now);
+        if let Some(existing) = table.get_mut(&announce.client_id) {
+            existing.ip = ip;
+            existing.hostname = announce.hostname;
+            existing.adoption_port = announce.adoption_port;
+            existing.client_version = announce.client_version;
+            existing.pubkey_fingerprint = announce.pubkey_fingerprint;
+            existing.nonce = announce.nonce;
+            existing.last_seen_at = now_utc;
+            existing.last_seen_instant = now;
+            return;
+        }
+        if table.len() >= MAX_DISCOVERED_CLIENTS {
+            log::debug!(
+                "dropping discovered client {}: table is at the {}-entry bound",
+                announce.client_id,
+                MAX_DISCOVERED_CLIENTS
+            );
+            return;
+        }
+        table.insert(
+            announce.client_id.clone(),
+            DiscoveredClientEntry {
+                client_id: announce.client_id,
+                ip,
+                hostname: announce.hostname,
+                adoption_port: announce.adoption_port,
+                client_version: announce.client_version,
+                pubkey_fingerprint: announce.pubkey_fingerprint,
+                nonce: announce.nonce,
+                first_seen_at: now_utc,
+                last_seen_at: now_utc,
+                last_seen_instant: now,
+                dismissed: false,
+            },
+        );
+    }
+
+    /// Hide `client_id` from [`Self::list_visible`] until the entry expires.
+    ///
+    /// Returns `false` when the id is unknown or already expired.
+    pub fn dismiss(&self, client_id: &str) -> bool {
+        self.dismiss_at(client_id, Instant::now())
+    }
+
+    pub fn dismiss_at(&self, client_id: &str, now: Instant) -> bool {
+        let mut table = self.lock_table();
+        evict_expired_locked(&mut table, now);
+        match table.get_mut(client_id) {
+            Some(entry) => {
+                entry.dismissed = true;
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Active, non-dismissed discovered clients, newest `last_seen` first.
+    pub fn list_visible(&self) -> Vec<DiscoveredClientInfo> {
+        self.list_visible_at(Instant::now(), Utc::now())
+    }
+
+    pub fn list_visible_at(
+        &self,
+        now: Instant,
+        now_utc: DateTime<Utc>,
+    ) -> Vec<DiscoveredClientInfo> {
+        let mut table = self.lock_table();
+        evict_expired_locked(&mut table, now);
+        let mut rows: Vec<DiscoveredClientInfo> = table
+            .values()
+            .filter(|entry| !entry.dismissed)
+            .map(|entry| entry.to_info(now_utc))
+            .collect();
+        rows.sort_by(|left, right| {
+            right
+                .last_seen
+                .cmp(&left.last_seen)
+                .then_with(|| left.client_id.cmp(&right.client_id))
+        });
+        rows
+    }
+
+    #[cfg(test)]
+    pub fn tracked_len_at(&self, now: Instant) -> usize {
+        let mut table = self.lock_table();
+        evict_expired_locked(&mut table, now);
+        table.len()
+    }
+
+    fn lock_table(&self) -> std::sync::MutexGuard<'_, HashMap<String, DiscoveredClientEntry>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl DiscoveredClientEntry {
+    fn to_info(&self, now_utc: DateTime<Utc>) -> DiscoveredClientInfo {
+        let age = now_utc
+            .signed_duration_since(self.last_seen_at)
+            .to_std()
+            .unwrap_or(Duration::ZERO)
+            .as_secs();
+        DiscoveredClientInfo {
+            client_id: self.client_id.clone(),
+            ip: self.ip.to_string(),
+            hostname: self.hostname.clone(),
+            adoption_port: self.adoption_port,
+            client_version: self.client_version.clone(),
+            pubkey_fingerprint: self.pubkey_fingerprint.clone(),
+            nonce: self.nonce.clone(),
+            first_seen: self.first_seen_at.to_rfc3339(),
+            last_seen: self.last_seen_at.to_rfc3339(),
+            last_seen_age_seconds: age,
+        }
+    }
+}
+
+fn evict_expired_locked(table: &mut HashMap<String, DiscoveredClientEntry>, now: Instant) {
+    table.retain(|_, entry| {
+        now.saturating_duration_since(entry.last_seen_instant) < DISCOVERED_CLIENT_TTL
+    });
+}
+
 pub fn is_discovery_request(payload: &[u8]) -> bool {
     std::str::from_utf8(payload)
         .map(str::trim)
         .map(|value| value == std::str::from_utf8(DISCOVERY_REQUEST).unwrap())
         .unwrap_or(false)
+}
+
+/// Parse and strictly validate one `SCREENTRA_CLIENT_ANNOUNCE_V1` datagram.
+///
+/// Malformed, oversized, or schema-invalid payloads return `None` and must be
+/// dropped by the caller.
+pub fn parse_client_announce(payload: &[u8]) -> Option<ClientAnnounce> {
+    if payload.is_empty() || payload.len() > MAX_ANNOUNCE_DATAGRAM_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(payload).ok()?;
+    let value = parse_json_object_rejecting_duplicates(text)?;
+    let object = value.as_object()?;
+    if object.len() != 7 {
+        return None;
+    }
+    let protocol = json_string(object, "protocol")?;
+    if protocol != CLIENT_ANNOUNCE_PROTOCOL {
+        return None;
+    }
+    let client_id = json_string(object, "client_id")?;
+    if !valid_client_id(client_id) {
+        return None;
+    }
+    let hostname = json_string(object, "hostname")?;
+    if !valid_hostname(hostname) {
+        return None;
+    }
+    let adoption_port = json_port(object, "adoption_port")?;
+    let client_version = json_string(object, "client_version")?;
+    if !valid_client_version(client_version) {
+        return None;
+    }
+    let pubkey_fingerprint = json_string(object, "pubkey_fingerprint")?;
+    if !is_lowercase_hex(pubkey_fingerprint, FINGERPRINT_HEX_LEN) {
+        return None;
+    }
+    let nonce = json_string(object, "nonce")?;
+    if !is_lowercase_hex(nonce, NONCE_HEX_LEN) {
+        return None;
+    }
+    Some(ClientAnnounce {
+        client_id: client_id.to_string(),
+        hostname: hostname.to_string(),
+        adoption_port,
+        client_version: client_version.to_string(),
+        pubkey_fingerprint: pubkey_fingerprint.to_string(),
+        nonce: nonce.to_string(),
+    })
+}
+
+fn parse_json_object_rejecting_duplicates(text: &str) -> Option<Value> {
+    let mut deserializer = serde_json::Deserializer::from_str(text);
+    let value = UniqueJson::deserialize(&mut deserializer).ok()?.0;
+    deserializer.end().ok()?;
+    value.as_object()?;
+    Some(value)
+}
+
+struct UniqueJson(Value);
+
+impl<'de> Deserialize<'de> for UniqueJson {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        deserializer.deserialize_any(UniqueJsonVisitor)
+    }
+}
+
+struct UniqueJsonVisitor;
+
+impl<'de> serde::de::Visitor<'de> for UniqueJsonVisitor {
+    type Value = UniqueJson;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter) -> std::fmt::Result {
+        formatter.write_str("a JSON value without duplicate object keys")
+    }
+
+    fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Bool(value)))
+    }
+
+    fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Number(value.into())))
+    }
+
+    fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Number(value.into())))
+    }
+
+    fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+    where
+        E: serde::de::Error,
+    {
+        serde_json::Number::from_f64(value)
+            .map(Value::Number)
+            .map(UniqueJson)
+            .ok_or_else(|| E::custom("non-standard JSON number"))
+    }
+
+    fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::String(value.to_string())))
+    }
+
+    fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::String(value)))
+    }
+
+    fn visit_none<E>(self) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Null))
+    }
+
+    fn visit_unit<E>(self) -> Result<Self::Value, E> {
+        Ok(UniqueJson(Value::Null))
+    }
+
+    fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::SeqAccess<'de>,
+    {
+        let mut items = Vec::new();
+        while let Some(item) = seq.next_element::<UniqueJson>()? {
+            items.push(item.0);
+        }
+        Ok(UniqueJson(Value::Array(items)))
+    }
+
+    fn visit_map<A>(self, mut map: A) -> Result<Self::Value, A::Error>
+    where
+        A: serde::de::MapAccess<'de>,
+    {
+        let mut object = Map::new();
+        while let Some(key) = map.next_key::<String>()? {
+            if object.contains_key(&key) {
+                return Err(serde::de::Error::custom("JSON contains duplicate fields"));
+            }
+            let value = map.next_value::<UniqueJson>()?;
+            object.insert(key, value.0);
+        }
+        Ok(UniqueJson(Value::Object(object)))
+    }
+}
+
+fn json_string<'a>(object: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
+    object.get(key)?.as_str()
+}
+
+fn json_port(object: &Map<String, Value>, key: &str) -> Option<u16> {
+    let number = object.get(key)?.as_u64()?;
+    let port = u16::try_from(number).ok()?;
+    (1..=65535).contains(&port).then_some(port)
+}
+
+fn valid_client_id(value: &str) -> bool {
+    let chars = value.chars().count();
+    (1..=MAX_CLIENT_ID_CHARS).contains(&chars) && !value.chars().any(|ch| ch.is_control())
+}
+
+fn valid_hostname(value: &str) -> bool {
+    let chars = value.chars().count();
+    (1..=MAX_HOSTNAME_CHARS).contains(&chars) && !value.chars().any(|ch| ch.is_control())
+}
+
+fn valid_client_version(value: &str) -> bool {
+    let chars = value.chars().count();
+    (1..=MAX_CLIENT_VERSION_CHARS).contains(&chars) && !value.chars().any(|ch| ch.is_control())
+}
+
+fn is_lowercase_hex(value: &str, length: usize) -> bool {
+    value.len() == length
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Classify one datagram: reply to installers, record a client announce, or drop.
+pub fn handle_discovery_datagram(
+    payload: &[u8],
+    peer: SocketAddr,
+    web_port: u16,
+    tls_enabled: bool,
+    server_name: &str,
+    ca_pem: Option<&str>,
+    discovered: &DiscoveredClients,
+) -> Option<Vec<u8>> {
+    if is_discovery_request(payload) {
+        let response = build_response(peer, web_port, tls_enabled, server_name, ca_pem);
+        return serde_json::to_vec(&response).ok();
+    }
+    if let Some(announce) = parse_client_announce(payload) {
+        discovered.record(announce, peer.ip());
+    }
+    None
 }
 
 pub fn build_response(
@@ -118,25 +523,46 @@ pub async fn run_server(
     tls_enabled: bool,
     server_name: String,
     ca_pem: Option<String>,
+    discovered: Arc<DiscoveredClients>,
 ) -> std::io::Result<()> {
-    let socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT)).await?;
-    let mut buffer = [0_u8; 256];
-    log::info!(
-        "LAN discovery listener active on 0.0.0.0:{}",
-        DISCOVERY_PORT
-    );
+    run_server_on(
+        DISCOVERY_PORT,
+        web_port,
+        tls_enabled,
+        server_name,
+        ca_pem,
+        discovered,
+    )
+    .await
+}
+
+pub async fn run_server_on(
+    bind_port: u16,
+    web_port: u16,
+    tls_enabled: bool,
+    server_name: String,
+    ca_pem: Option<String>,
+    discovered: Arc<DiscoveredClients>,
+) -> std::io::Result<()> {
+    let socket = UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, bind_port)).await?;
+    // One extra byte so a datagram larger than the announce bound can be detected.
+    let mut buffer = vec![0_u8; MAX_ANNOUNCE_DATAGRAM_BYTES + 1];
+    log::info!("LAN discovery listener active on 0.0.0.0:{}", bind_port);
     loop {
         let (length, peer) = socket.recv_from(&mut buffer).await?;
-        if !is_discovery_request(&buffer[..length]) {
+        if length > MAX_ANNOUNCE_DATAGRAM_BYTES {
             continue;
         }
-        let response = build_response(peer, web_port, tls_enabled, &server_name, ca_pem.as_deref());
-        let payload = match serde_json::to_vec(&response) {
-            Ok(payload) => payload,
-            Err(error) => {
-                log::warn!("could not serialize LAN discovery response: {error}");
-                continue;
-            }
+        let Some(payload) = handle_discovery_datagram(
+            &buffer[..length],
+            peer,
+            web_port,
+            tls_enabled,
+            &server_name,
+            ca_pem.as_deref(),
+            discovered.as_ref(),
+        ) else {
+            continue;
         };
         if let Err(error) = socket.send_to(&payload, peer).await {
             log::debug!("could not send LAN discovery response to {peer}: {error}");
@@ -152,6 +578,23 @@ fn hex_digest(bytes: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+
+    fn sample_announce_json() -> String {
+        serde_json::json!({
+            "protocol": CLIENT_ANNOUNCE_PROTOCOL,
+            "client_id": "ripley-display-01",
+            "hostname": "display-01",
+            "adoption_port": 3912,
+            "client_version": "0.1.22-rc.24",
+            "pubkey_fingerprint": "a".repeat(64),
+            "nonce": "b".repeat(32),
+        })
+        .to_string()
+    }
+
+    fn sample_announce() -> ClientAnnounce {
+        parse_client_announce(sample_announce_json().as_bytes()).expect("sample announce")
+    }
 
     #[test]
     fn builds_https_discovery_response_for_ipv4_peer() {
@@ -194,14 +637,15 @@ mod tests {
 
     #[test]
     fn bounded_ca_reader_rejects_oversized_files() {
-        let path = std::env::temp_dir().join(format!(
-            "screentra-discovery-ca-{}",
-            uuid::Uuid::new_v4()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("screentra-discovery-ca-{}", uuid::Uuid::new_v4()));
         std::fs::write(&path, vec![b'x'; 17]).unwrap();
         assert!(read_bounded_text(&path, 16).is_none());
         let expected = "x".repeat(17);
-        assert_eq!(read_bounded_text(&path, 17).as_deref(), Some(expected.as_str()));
+        assert_eq!(
+            read_bounded_text(&path, 17).as_deref(),
+            Some(expected.as_str())
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -211,5 +655,469 @@ mod tests {
         assert!(is_discovery_request(b" SCREENTRA_CAST_DISCOVER_V1\n"));
         assert!(!is_discovery_request(b"SCREENTRA_CAST_DISCOVER_V0"));
         assert!(!is_discovery_request(b"SCREENTRA_CAST_DISCOVER_V1 extra"));
+    }
+
+    #[test]
+    fn parses_valid_client_announce_payload() {
+        let parsed = parse_client_announce(sample_announce_json().as_bytes()).unwrap();
+        assert_eq!(parsed.client_id, "ripley-display-01");
+        assert_eq!(parsed.hostname, "display-01");
+        assert_eq!(parsed.adoption_port, 3912);
+        assert_eq!(parsed.client_version, "0.1.22-rc.24");
+        assert_eq!(parsed.pubkey_fingerprint, "a".repeat(64));
+        assert_eq!(parsed.nonce, "b".repeat(32));
+    }
+
+    #[test]
+    fn rejects_malformed_or_out_of_range_client_announces() {
+        let valid = sample_announce_json();
+        assert!(parse_client_announce(valid.as_bytes()).is_some());
+        assert!(parse_client_announce(b"").is_none());
+        assert!(parse_client_announce(b"not-json").is_none());
+        assert!(parse_client_announce(&[0xff, 0xfe, 0xfd]).is_none());
+        assert!(parse_client_announce(&vec![b'x'; MAX_ANNOUNCE_DATAGRAM_BYTES + 1]).is_none());
+
+        let mut extra = serde_json::from_str::<Value>(&valid).unwrap();
+        extra["adoption_code"] = Value::String("123456".into());
+        assert!(parse_client_announce(extra.to_string().as_bytes()).is_none());
+
+        let mut missing = serde_json::from_str::<Value>(&valid).unwrap();
+        missing.as_object_mut().unwrap().remove("nonce");
+        assert!(parse_client_announce(missing.to_string().as_bytes()).is_none());
+
+        let duplicate = r#"{"protocol":"SCREENTRA_CLIENT_ANNOUNCE_V1","client_id":"ripley-display-01","hostname":"display-01","adoption_port":3912,"client_version":"0.1.22-rc.24","pubkey_fingerprint":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","nonce":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","nonce":"cccccccccccccccccccccccccccccccc"}"#;
+        assert!(parse_client_announce(duplicate.as_bytes()).is_none());
+
+        let mut bad_protocol = serde_json::from_str::<Value>(&valid).unwrap();
+        bad_protocol["protocol"] = Value::String("SCREENTRA_CLIENT_ANNOUNCE_V0".into());
+        assert!(parse_client_announce(bad_protocol.to_string().as_bytes()).is_none());
+
+        let mut empty_id = serde_json::from_str::<Value>(&valid).unwrap();
+        empty_id["client_id"] = Value::String(String::new());
+        assert!(parse_client_announce(empty_id.to_string().as_bytes()).is_none());
+
+        let mut long_id = serde_json::from_str::<Value>(&valid).unwrap();
+        long_id["client_id"] = Value::String("x".repeat(MAX_CLIENT_ID_CHARS + 1));
+        assert!(parse_client_announce(long_id.to_string().as_bytes()).is_none());
+
+        let mut bad_port = serde_json::from_str::<Value>(&valid).unwrap();
+        bad_port["adoption_port"] = Value::from(0);
+        assert!(parse_client_announce(bad_port.to_string().as_bytes()).is_none());
+
+        let mut float_port = serde_json::from_str::<Value>(&valid).unwrap();
+        float_port["adoption_port"] = Value::from(3912.5);
+        assert!(parse_client_announce(float_port.to_string().as_bytes()).is_none());
+
+        let mut upper_fp = serde_json::from_str::<Value>(&valid).unwrap();
+        upper_fp["pubkey_fingerprint"] = Value::String("A".repeat(64));
+        assert!(parse_client_announce(upper_fp.to_string().as_bytes()).is_none());
+
+        let mut short_nonce = serde_json::from_str::<Value>(&valid).unwrap();
+        short_nonce["nonce"] = Value::String("b".repeat(31));
+        assert!(parse_client_announce(short_nonce.to_string().as_bytes()).is_none());
+
+        let mut nan = valid.clone();
+        nan = nan.replace("3912", "NaN");
+        assert!(parse_client_announce(nan.as_bytes()).is_none());
+    }
+
+    #[test]
+    fn discovery_request_replies_stay_unchanged_alongside_announces() {
+        let discovered = DiscoveredClients::new();
+        let peer = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 42)), 45678);
+        let reply = handle_discovery_datagram(
+            DISCOVERY_REQUEST,
+            peer,
+            3000,
+            true,
+            "Screentra Cast",
+            Some("-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n"),
+            &discovered,
+        )
+        .expect("installer discovery still replies");
+        let parsed: DiscoveryResponse = serde_json::from_slice(&reply).unwrap();
+        let expected = build_response(
+            peer,
+            3000,
+            true,
+            "Screentra Cast",
+            Some("-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----\n"),
+        );
+        assert_eq!(parsed.protocol, expected.protocol);
+        assert_eq!(parsed.server_name, expected.server_name);
+        assert_eq!(parsed.url, expected.url);
+        assert_eq!(parsed.ca_pem_b64, expected.ca_pem_b64);
+        assert_eq!(parsed.ca_sha256, expected.ca_sha256);
+        assert!(discovered.list_visible().is_empty());
+
+        assert!(handle_discovery_datagram(
+            sample_announce_json().as_bytes(),
+            peer,
+            3000,
+            true,
+            "Screentra Cast",
+            None,
+            &discovered,
+        )
+        .is_none());
+        let listed = discovered.list_visible();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].client_id, "ripley-display-01");
+        assert_eq!(listed[0].ip, "10.0.0.42");
+    }
+
+    #[test]
+    fn discovered_clients_expire_sixty_seconds_after_last_seen() {
+        let store = DiscoveredClients::new();
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        store.record_at(sample_announce(), IpAddr::V4(Ipv4Addr::LOCALHOST), t0, utc0);
+        assert_eq!(
+            store
+                .list_visible_at(t0 + Duration::from_secs(59), utc0)
+                .len(),
+            1
+        );
+        assert!(store
+            .list_visible_at(t0 + Duration::from_secs(60), utc0)
+            .is_empty());
+        assert_eq!(store.tracked_len_at(t0 + Duration::from_secs(60)), 0);
+    }
+
+    #[test]
+    fn discovered_client_table_is_bounded() {
+        let store = DiscoveredClients::new();
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        for index in 0..MAX_DISCOVERED_CLIENTS {
+            let mut announce = sample_announce();
+            announce.client_id = format!("client-{index}");
+            store.record_at(announce, IpAddr::V4(Ipv4Addr::LOCALHOST), t0, utc0);
+        }
+        assert_eq!(store.tracked_len_at(t0), MAX_DISCOVERED_CLIENTS);
+
+        let mut overflow = sample_announce();
+        overflow.client_id = "client-overflow".into();
+        store.record_at(overflow, IpAddr::V4(Ipv4Addr::LOCALHOST), t0, utc0);
+        assert_eq!(store.tracked_len_at(t0), MAX_DISCOVERED_CLIENTS);
+        assert!(store
+            .list_visible_at(t0, utc0)
+            .iter()
+            .all(|row| row.client_id != "client-overflow"));
+
+        let mut update = sample_announce();
+        update.client_id = "client-0".into();
+        update.hostname = "renamed".into();
+        store.record_at(update, IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9)), t0, utc0);
+        let renamed = store
+            .list_visible_at(t0, utc0)
+            .into_iter()
+            .find(|row| row.client_id == "client-0")
+            .unwrap();
+        assert_eq!(renamed.hostname, "renamed");
+        assert_eq!(renamed.ip, "10.0.0.9");
+    }
+
+    #[test]
+    fn dismiss_hides_until_expiry_even_when_nonce_changes() {
+        let store = DiscoveredClients::new();
+        let t0 = Instant::now();
+        let utc0 = Utc::now();
+        store.record_at(sample_announce(), IpAddr::V4(Ipv4Addr::LOCALHOST), t0, utc0);
+        assert!(store.dismiss_at("ripley-display-01", t0));
+        assert!(store.list_visible_at(t0, utc0).is_empty());
+        assert_eq!(store.tracked_len_at(t0), 1);
+
+        let mut again = sample_announce();
+        again.nonce = "c".repeat(32);
+        store.record_at(
+            again,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            t0 + Duration::from_secs(5),
+            utc0,
+        );
+        assert!(
+            store
+                .list_visible_at(t0 + Duration::from_secs(5), utc0)
+                .is_empty(),
+            "continued announcements keep a dismissed client hidden"
+        );
+
+        let later = t0 + Duration::from_secs(5) + DISCOVERED_CLIENT_TTL;
+        assert_eq!(store.tracked_len_at(later), 0);
+        store.record_at(
+            sample_announce(),
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            later,
+            utc0,
+        );
+        let listed = store.list_visible_at(later, utc0);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].client_id, "ripley-display-01");
+        assert!(!store.dismiss_at("missing-client", later));
+    }
+
+    #[tokio::test]
+    async fn udp_listener_answers_discover_and_records_announces() {
+        let discovered = Arc::new(DiscoveredClients::new());
+        let probe = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+
+        let store = discovered.clone();
+        let server = tokio::spawn(async move {
+            let _ = run_server_on(port, 3000, false, "Test Server".into(), None, store).await;
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        client
+            .send_to(DISCOVERY_REQUEST, ("127.0.0.1", port))
+            .await
+            .unwrap();
+        let mut buffer = [0_u8; 2048];
+        let (length, _) =
+            tokio::time::timeout(Duration::from_secs(2), client.recv_from(&mut buffer))
+                .await
+                .expect("discovery reply timeout")
+                .unwrap();
+        let reply: DiscoveryResponse = serde_json::from_slice(&buffer[..length]).unwrap();
+        assert_eq!(reply.protocol, DISCOVERY_PROTOCOL);
+        assert_eq!(reply.url, "http://127.0.0.1:3000");
+
+        client
+            .send_to(sample_announce_json().as_bytes(), ("127.0.0.1", port))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let listed = discovered.list_visible();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].hostname, "display-01");
+        server.abort();
+    }
+
+    fn pin_test_auth() {
+        static PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let path = PATH.get_or_init(|| {
+            let path = std::env::temp_dir().join(format!(
+                "screentra-discovery-signing-{}.key",
+                std::process::id()
+            ));
+            if !path.exists() {
+                let mut bytes = [0u8; 32];
+                ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes)
+                    .unwrap();
+                std::fs::write(
+                    &path,
+                    format!(
+                        "{}\n",
+                        base64::Engine::encode(
+                            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                            bytes
+                        )
+                    ),
+                )
+                .unwrap();
+            }
+            path
+        });
+        std::env::set_var("SIGNAGE_SIGNING_KEY_FILE", path);
+        std::env::set_var("SIGNAGE_ALLOW_DEFAULT_PASSWORD", "1");
+    }
+
+    async fn session_for(
+        repo: &crate::api::ClientRepository,
+        username: &str,
+        role: &str,
+    ) -> String {
+        let auth = crate::auth::AuthState::from_env();
+        let token = auth.issue_for(username, role);
+        let now = chrono::Utc::now().to_rfc3339();
+        crate::interactive_data::x(
+            repo,
+            "INSERT INTO users (id, username, display_name, role, password_hash, active, created_at, updated_at) VALUES (?1, ?2, ?2, ?3, 'x', true, ?4, ?4)",
+            &[
+                crate::interactive_data::DVal::t(username),
+                crate::interactive_data::DVal::t(username),
+                crate::interactive_data::DVal::t(role),
+                crate::interactive_data::DVal::t(&now),
+            ],
+        )
+        .await
+        .unwrap();
+        crate::interactive_data::x(
+            repo,
+            "INSERT INTO sessions (token, username, expires_at, revoked) VALUES (?1, ?2, ?3, false)",
+            &[
+                crate::interactive_data::DVal::t(&token),
+                crate::interactive_data::DVal::t(username),
+                crate::interactive_data::DVal::i(chrono::Utc::now().timestamp() + 3600),
+            ],
+        )
+        .await
+        .unwrap();
+        token
+    }
+
+    async fn http_json(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+    ) -> (axum::http::StatusCode, serde_json::Value) {
+        use axum::body::{to_bytes, Body};
+        use tower::ServiceExt;
+        let mut builder = axum::http::Request::builder().method(method).uri(uri);
+        if let Some(token) = token {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        let response = app
+            .clone()
+            .oneshot(builder.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, value)
+    }
+
+    fn record_sample(store: &DiscoveredClients, client_id: &str, hostname: &str) {
+        let mut announce = sample_announce();
+        announce.client_id = client_id.to_string();
+        announce.hostname = hostname.to_string();
+        store.record(announce, IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3)));
+    }
+
+    #[tokio::test]
+    async fn discovered_client_http_endpoints_require_manage_clients() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        record_sample(
+            state.discovered_clients().as_ref(),
+            "ripley-http-1",
+            "lobby-display",
+        );
+        let repo = state.client_repository();
+        let admin = session_for(&repo, "disc-admin", "admin").await;
+        let operator = session_for(&repo, "disc-operator", "operator").await;
+        let viewer = session_for(&repo, "disc-viewer", "viewer").await;
+        let app = crate::api::router(state);
+
+        let (status, _) = http_json(&app, "GET", "/api/clients/discovered", None).await;
+        assert_eq!(status, axum::http::StatusCode::UNAUTHORIZED);
+
+        for token in [&operator, &viewer] {
+            let (status, _) = http_json(&app, "GET", "/api/clients/discovered", Some(token)).await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+            let (status, _) = http_json(
+                &app,
+                "POST",
+                "/api/clients/discovered/ripley-http-1/dismiss",
+                Some(token),
+            )
+            .await;
+            assert_eq!(status, axum::http::StatusCode::FORBIDDEN);
+        }
+
+        let (status, listed) =
+            http_json(&app, "GET", "/api/clients/discovered", Some(&admin)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{listed}");
+        let rows = listed.as_array().expect("discovered list");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["client_id"], "ripley-http-1");
+        assert_eq!(rows[0]["hostname"], "lobby-display");
+        assert_eq!(rows[0]["ip"], "10.1.2.3");
+        assert_eq!(rows[0]["client_version"], "0.1.22-rc.24");
+        assert!(rows[0]["last_seen_age_seconds"].as_u64().is_some());
+
+        let (status, dismissed) = http_json(
+            &app,
+            "POST",
+            "/api/clients/discovered/ripley-http-1/dismiss",
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{dismissed}");
+        assert_eq!(dismissed["ok"], true);
+        assert_eq!(dismissed["dismissed"], true);
+
+        let (status, listed) =
+            http_json(&app, "GET", "/api/clients/discovered", Some(&admin)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{listed}");
+        assert_eq!(listed.as_array().unwrap().len(), 0);
+
+        let (status, _) = http_json(
+            &app,
+            "POST",
+            "/api/clients/discovered/missing-client/dismiss",
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(status, axum::http::StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn discovered_list_excludes_client_ids_already_in_the_clients_table() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let enrolled_id = format!("enrolled-{}", uuid::Uuid::new_v4().simple());
+        record_sample(
+            state.discovered_clients().as_ref(),
+            &enrolled_id,
+            "already-there",
+        );
+        record_sample(
+            state.discovered_clients().as_ref(),
+            "ripley-unadopted",
+            "fresh-display",
+        );
+        let repo = state.client_repository();
+        let admin = session_for(&repo, "disc-admin-enrolled", "admin").await;
+        let app = crate::api::router(state.clone());
+
+        use axum::body::{to_bytes, Body};
+        use tower::ServiceExt;
+        let payload = serde_json::json!({
+            "client_id": enrolled_id,
+            "hostname": "already-there",
+            "address": "10.1.2.3",
+            "client_agent": true,
+            "client_auth_token": "e".repeat(32),
+        });
+        let response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/clients/register")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), axum::http::StatusCode::OK);
+        let _ = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+
+        let (status, listed) =
+            http_json(&app, "GET", "/api/clients/discovered", Some(&admin)).await;
+        assert_eq!(status, axum::http::StatusCode::OK, "{listed}");
+        let ids: Vec<&str> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["client_id"].as_str().unwrap())
+            .collect();
+        assert!(!ids.contains(&enrolled_id.as_str()), "{listed}");
+        assert!(ids.contains(&"ripley-unadopted"), "{listed}");
     }
 }

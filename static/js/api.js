@@ -536,6 +536,26 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async getDiscoveredClients() {
+        const res = await fetch('/api/clients/discovered');
+        if (res.status === 403) {
+            const error = new Error('manage_clients capability required');
+            error.status = 403;
+            throw error;
+        }
+        if (!res.ok) throw new Error('Failed to fetch discovered clients');
+        return _readApiJsonBounded(res);
+    },
+
+    async dismissDiscoveredClient(clientId) {
+        const res = await fetch(`/api/clients/discovered/${encodeURIComponent(clientId)}/dismiss`, {
+            method: 'POST',
+        });
+        const body = await _readApiJsonBounded(res).catch(() => ({}));
+        if (!res.ok) throw new Error(body.error || body || `HTTP ${res.status}`);
+        return body;
+    },
+
     async getScenes() {
         const res = await fetch('/api/scenes');
         if (!res.ok) throw new Error('Failed to fetch scenes');

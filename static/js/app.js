@@ -730,6 +730,7 @@ const App = {
                     if (typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') Editor.onEditorShown();
                 }
                 if (page === 'displays') this.loadConnectedClientsPage ? this.loadConnectedClientsPage() : this.loadDisplaysPage();
+                else if (typeof this.stopDiscoveredClientsRefresh === 'function') this.stopDiscoveredClientsRefresh();
                 if (page === 'schedules') this.loadSchedulesPage();
                 if (page === 'widget-templates') {
                     const tab = (window.TemplatesPage && TemplatesPage._pendingTab) || undefined;
@@ -5899,6 +5900,114 @@ document.addEventListener('DOMContentLoaded', () => App.init());
   App.loadConnectedClientsPage = async function(){
     this.wireConnectedClientsPanel();
     await this.loadConnectedClients(false);
+    this.startDiscoveredClientsRefresh();
+  };
+
+  App.discoveredClientsPanelVisible = function(){
+    const page = document.getElementById('page-displays');
+    return !!(page && page.classList.contains('active'));
+  };
+
+  App.stopDiscoveredClientsRefresh = function(){
+    if (this._discoveredClientsTimer) {
+      clearInterval(this._discoveredClientsTimer);
+      this._discoveredClientsTimer = null;
+    }
+  };
+
+  App.startDiscoveredClientsRefresh = function(){
+    this.stopDiscoveredClientsRefresh();
+    if (!this.discoveredClientsPanelVisible()) return;
+    this.refreshDiscoveredClients();
+    this._discoveredClientsTimer = setInterval(() => {
+      if (!this.discoveredClientsPanelVisible()) {
+        this.stopDiscoveredClientsRefresh();
+        return;
+      }
+      this.refreshDiscoveredClients();
+    }, 3000);
+  };
+
+  App.formatDiscoveredAge = function(seconds){
+    const age = Number(seconds);
+    if (!Number.isFinite(age) || age < 0) return 'just now';
+    if (age < 5) return 'just now';
+    if (age < 60) return `${Math.floor(age)}s ago`;
+    const minutes = Math.floor(age / 60);
+    return `${minutes}m ago`;
+  };
+
+  App.renderDiscoveredClients = function(clients){
+    const list = document.getElementById('discovered-clients-list');
+    if (!list) return;
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    if (!clients || !clients.length) {
+      list.innerHTML = '<div class="client-empty">No unadopted players are announcing right now.</div>';
+      return;
+    }
+    list.innerHTML = clients.map(client => {
+      const age = client.last_seen_age_seconds != null
+        ? client.last_seen_age_seconds
+        : 0;
+      return `<div class="discovered-client-row" data-client-id="${esc(client.client_id)}">
+        <div>
+          <div class="discovered-client-name">${esc(client.hostname || client.client_id)}</div>
+          <div class="discovered-client-meta">${esc(client.client_id)} · v${esc(client.client_version || 'unknown')}</div>
+        </div>
+        <div>
+          <div class="discovered-client-meta">${esc(client.ip || '—')}</div>
+          <div class="discovered-client-age">Last seen: ${esc(this.formatDiscoveredAge(age))}</div>
+        </div>
+        <button type="button" class="btn btn-secondary btn-sm discovered-client-dismiss" data-client-id="${esc(client.client_id)}">Dismiss</button>
+      </div>`;
+    }).join('');
+    list.querySelectorAll('.discovered-client-dismiss').forEach(btn => {
+      btn.addEventListener('click', async (event) => {
+        event.preventDefault();
+        const clientId = btn.getAttribute('data-client-id');
+        if (!clientId) return;
+        btn.disabled = true;
+        try {
+          await API.dismissDiscoveredClient(clientId);
+          await this.refreshDiscoveredClients();
+        } catch (error) {
+          btn.disabled = false;
+          list.insertAdjacentHTML('afterbegin', `<div class="client-empty">Could not dismiss client: ${esc(error && error.message ? error.message : error)}</div>`);
+        }
+      });
+    });
+  };
+
+  App.refreshDiscoveredClients = async function(){
+    const panel = document.getElementById('discovered-clients-panel');
+    const list = document.getElementById('discovered-clients-list');
+    if (!panel || !list) return;
+    if (!this.discoveredClientsPanelVisible()) {
+      this.stopDiscoveredClientsRefresh();
+      return;
+    }
+    try {
+      const status = await fetch('/api/auth/status');
+      const session = status.ok ? await readAppJsonBounded(status, 64 * 1024) : null;
+      if (!session || session.role !== 'admin') {
+        panel.hidden = true;
+        this.stopDiscoveredClientsRefresh();
+        return;
+      }
+      panel.hidden = false;
+      const clients = await API.getDiscoveredClients();
+      if (!this.discoveredClientsPanelVisible()) return;
+      this.renderDiscoveredClients(Array.isArray(clients) ? clients : []);
+    } catch (error) {
+      if (error && error.status === 403) {
+        panel.hidden = true;
+        this.stopDiscoveredClientsRefresh();
+        return;
+      }
+      const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+      panel.hidden = false;
+      list.innerHTML = `<div class="client-empty">Failed to load discovered clients: ${esc(error && error.message ? error.message : error)}</div>`;
+    }
   };
 
   App.wireConnectedClientsPanel = function(){
