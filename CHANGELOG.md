@@ -41,6 +41,10 @@
 - **Content-hashed media.** New uploads are stored as `<sha256>.<ext>` (identical content is kept once per category) with aliases so upload responses, file listings, and `/uploads/<category>/<alias>` URLs stay the same. Hashed URLs are served with long-lived immutable cache headers. Fonts, the Google Fonts preview cache, and print-job files keep their existing names. Stop the service and run `screentra-cast --migrate-media-hashes [--dry-run] [--reverse]` to hash existing files, rewrite database references in one transaction, and roll back if needed. Migration `0029_media_objects` adds `media_objects`, `media_aliases`, `media_trash`, and `media_migrations`.
 - **Client add-on status in Postgres.** Latest `POST /api/clients/{id}/addons/status` reports now live in `client_addon_status` (migration `0030_client_addon_status`) instead of `$SIGNAGE_DATA_DIR/addon-client-status/*.json`. HTTP routes and JSON shapes are unchanged. On startup, leftover status files are imported once if Postgres has no row yet, then renamed with a `.migrated` suffix so a rollback can still read them. Malformed files are skipped. Signed add-on packages, secrets, keys, e-sign PDFs, certificates, and media stay on disk and remain covered by the existing full backup. See `docs/runbooks/durable-state.md`.
 
+## [v0.1.22-rc.25] — 2026-12-28 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-28-0.1.22-rc.25.md`](docs/release-notes/2026-12-28-0.1.22-rc.25.md). Not the latest stable release; `v0.1.20` is.
+
 ## [v0.1.22-rc.24] — 2026-12-25 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-25-0.1.22-rc.24.md`](docs/release-notes/2026-12-25-0.1.22-rc.24.md). Not the latest stable release; `v0.1.20` is.
