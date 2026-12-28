@@ -3,7 +3,7 @@
 <head><meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Digital Signage — Layout Editor</title>
-    <link rel="stylesheet" href="/css/main.css?v=20261228-webhook">
+    <link rel="stylesheet" href="/css/main.css?v=20261228-cap">
     <link rel="stylesheet" href="/css/editor.css?v=20261222-widget-data-scope">
     <link rel="stylesheet" href="/css/interactive-widgets.css?v=20261223-required-fields">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261222-data-pill-all">
@@ -692,7 +692,12 @@
                             <select id="emergency-target-scope" class="select">
                                 <option value="all">All clients</option>
                                 <option value="clients">Selected clients</option>
+                                <option value="site">Site tag</option>
+                                <option value="building">Building tag</option>
                             </select>
+                        </label>
+                        <label id="emergency-tag-target-wrap" hidden>Site or building
+                            <input id="emergency-tag-target" class="select" type="text" maxlength="64" placeholder="HQ">
                         </label>
                         <div id="emergency-client-picker" class="emergency-client-picker" hidden></div>
                         <label>Expires (optional)
@@ -711,6 +716,88 @@
                     <div id="emergency-status-table"></div>
                     <h3>Alerts</h3>
                     <div id="emergency-alerts-list"></div>
+                </section>
+                <section class="emergency-card" id="emergency-cap-card">
+                    <h2>Weather / CAP feeds</h2>
+                    <p class="text-dim">Poll NWS or a CAP 1.2 feed and raise core emergency alerts. Only the node holding the CAP poller advisory lock fetches feeds. Set <code>SCREENTRA_NWS_USER_AGENT</code> to a contact string NWS will accept.</p>
+                    <div id="emergency-cap-lock" class="text-dim"></div>
+                    <form id="emergency-cap-form" class="emergency-trigger-form">
+                        <input type="hidden" id="emergency-cap-id">
+                        <label>Name
+                            <input id="emergency-cap-name" class="select" type="text" maxlength="80" required>
+                        </label>
+                        <label>Kind
+                            <select id="emergency-cap-kind" class="select">
+                                <option value="nws">NWS API</option>
+                                <option value="cap_url">Generic CAP URL</option>
+                            </select>
+                        </label>
+                        <div id="emergency-cap-nws-fields">
+                            <label>NWS zones / counties
+                                <input id="emergency-cap-zones" class="select" type="text" placeholder="OKZ025,OKC109">
+                            </label>
+                            <p class="text-dim">Example: <code>OKC109</code> is Oklahoma County; <code>OKZ025</code> is an Oklahoma forecast zone. SAME/FIPS codes such as <code>040109</code> can be mapped below.</p>
+                            <label>SAME / FIPS
+                                <input id="emergency-cap-same" class="select" type="text" placeholder="040109">
+                            </label>
+                            <label>State / area
+                                <input id="emergency-cap-area" class="select" type="text" maxlength="2" placeholder="OK">
+                            </label>
+                            <label>Point (lat,lon)
+                                <input id="emergency-cap-point" class="select" type="text" placeholder="35.47,-97.52">
+                            </label>
+                        </div>
+                        <label>CAP or override URL
+                            <input id="emergency-cap-url" class="select" type="url" placeholder="https://alerts.example.gov/cap.xml">
+                        </label>
+                        <label>Min severity
+                            <select id="emergency-cap-severity" class="select">
+                                <option value="Minor">Minor</option>
+                                <option value="Moderate">Moderate</option>
+                                <option value="Severe" selected>Severe</option>
+                                <option value="Extreme">Extreme</option>
+                            </select>
+                        </label>
+                        <label>Event → template
+                            <input id="emergency-cap-mapping" class="select" type="text" placeholder="Tornado Warning=shelter_in_place, Severe Thunderstorm Warning=severe_weather">
+                        </label>
+                        <label>Poll interval (seconds, min 30)
+                            <input id="emergency-cap-interval" class="select" type="number" min="30" value="60">
+                        </label>
+                        <label class="emergency-webhook-check"><input id="emergency-cap-autoclear" type="checkbox" checked> Auto-clear when the alert expires or is cancelled</label>
+                        <label class="emergency-webhook-check"><input id="emergency-cap-enabled" type="checkbox" checked> Enabled</label>
+                        <h3>Area mapping</h3>
+                        <label>Area type
+                            <select id="emergency-cap-area-type" class="select">
+                                <option value="ugc_county">UGC county</option>
+                                <option value="ugc_zone">UGC zone</option>
+                                <option value="same">SAME</option>
+                                <option value="fips">FIPS</option>
+                                <option value="polygon">Polygon / point</option>
+                                <option value="any">Any area</option>
+                            </select>
+                        </label>
+                        <label>Area value
+                            <input id="emergency-cap-area-value" class="select" type="text" placeholder="OKC109 or 35.47,-97.52">
+                        </label>
+                        <label>Map to
+                            <select id="emergency-cap-target-scope" class="select">
+                                <option value="all">All clients</option>
+                                <option value="clients">Selected clients</option>
+                                <option value="site">Site tag</option>
+                                <option value="building">Building tag</option>
+                            </select>
+                        </label>
+                        <label>Target value
+                            <input id="emergency-cap-target-value" class="select" type="text" placeholder="HQ, West, or client ids">
+                        </label>
+                        <div class="emergency-webhook-example-tabs">
+                            <button type="submit" class="btn btn-primary" id="emergency-cap-save-btn">Save feed</button>
+                            <button type="button" class="btn btn-secondary" id="emergency-cap-reset-btn">New feed</button>
+                        </div>
+                    </form>
+                    <div id="emergency-cap-feeds-list"></div>
+                    <div id="emergency-cap-test-result" class="emergency-cap-test-result" hidden></div>
                 </section>
                 <section class="emergency-card" id="emergency-webhooks-card" hidden>
                     <h2>Webhooks</h2>
@@ -1459,7 +1546,7 @@
     <script defer src="/js/permissions.js?v=20261228-approvals"></script>
     <script defer src="/js/approvals.js?v=20261228-approvals"></script>
     <script defer src="/js/traffic-runtime.js?v=20261011140500-manual-traffic-closure-classification"></script>
-    <script defer src="/js/api.js?v=20261228-webhook"></script>
+    <script defer src="/js/api.js?v=20261228-cap"></script>
     <script src="/js/filebrowser.js?v=1789404930"></script>
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
@@ -1494,7 +1581,7 @@
 <script defer src="/js/printers-admin.js?v=20261226-label-sizes"></script>
 <script defer src="/js/label-editor.js?v=20261223-templates"></script>
 <script defer src="/js/templates-page.js?v=20261223-templates3"></script>
-<script defer src="/js/emergency-admin.js?v=20261228-webhook"></script>
+<script defer src="/js/emergency-admin.js?v=20261228-cap"></script>
 <script defer src="/js/app.js?v=20261228-emergency"></script>
 <script defer src="/js/data-tables.js?v=20261226-gdir-system"></script>
 

@@ -615,6 +615,12 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     if path.starts_with("/api/emergency/webhooks") {
         return "server_admin";
     }
+    if path.starts_with("/api/emergency/cap-feeds") {
+        if path == "/api/emergency/cap-feeds/status" || !is_unsafe_method(method) {
+            return "viewer";
+        }
+        return "server_admin";
+    }
     if path.starts_with("/api/emergency") {
         return if is_unsafe_method(method) {
             "control_displays"
@@ -1184,6 +1190,11 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/emergency/webhooks/one", "PATCH"), "server_admin");
         assert_eq!(required_capability("/api/emergency/webhooks/one", "DELETE"), "server_admin");
         assert_eq!(required_capability("/api/emergency/webhooks/one/rotate", "POST"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/cap-feeds", "GET"), "viewer");
+        assert_eq!(required_capability("/api/emergency/cap-feeds", "POST"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/cap-feeds/status", "GET"), "viewer");
+        assert_eq!(required_capability("/api/emergency/cap-feeds/one", "PATCH"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/cap-feeds/one/test", "POST"), "server_admin");
         assert!(!role_has_capability("operator", "server_admin"));
         assert!(!role_has_capability("viewer", "server_admin"));
         assert!(role_has_capability("operator", "control_displays"));

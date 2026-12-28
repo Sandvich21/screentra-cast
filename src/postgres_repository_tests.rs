@@ -820,6 +820,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         assert!(versions.iter().any(|version| version == "0041_emergency_webhooks"));
         assert!(versions.iter().any(|version| version == "0042_user_scopes"));
         assert!(versions.iter().any(|version| version == "0043_layout_approvals"));
+        assert!(versions.iter().any(|version| version == "0044_emergency_cap_feeds"));
         let health_columns: Vec<String> = db
             .db()
             .await

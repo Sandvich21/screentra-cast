@@ -32,6 +32,8 @@ pub const JOB_ADDON_SCHEDULER: &str = "addon_scheduler";
 pub const JOB_AUTO_UPDATE: &str = "auto_update";
 /// Client update rollout progression (`src/client_updates.rs`).
 pub const JOB_CLIENT_ROLLOUT: &str = "client_rollout";
+/// CAP / NWS weather alert poller (`src/emergency_cap.rs`).
+pub const JOB_EMERGENCY_CAP: &str = "emergency_cap_poller";
 
 const TRY_LOCK_SQL: &str = "SELECT pg_try_advisory_lock(hashtextextended($1, 0))";
 const UNLOCK_SQL: &str = "SELECT pg_advisory_unlock(hashtextextended($1, 0))";
@@ -252,6 +254,10 @@ mod tests {
             "screentra.job.addon_scheduler"
         );
         assert_eq!(job_lock_key(JOB_AUTO_UPDATE), "screentra.job.auto_update");
+        assert_eq!(
+            job_lock_key(JOB_EMERGENCY_CAP),
+            "screentra.job.emergency_cap_poller"
+        );
     }
 
     #[tokio::test]

@@ -1443,4 +1443,57 @@ window.API = {
         }
         return _readApiJsonBounded(res);
     },
+    async listEmergencyCapFeeds() {
+        const res = await fetch('/api/emergency/cap-feeds');
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to fetch CAP feeds');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async getEmergencyCapStatus() {
+        const res = await fetch('/api/emergency/cap-feeds/status');
+        if (!res.ok) throw new Error('Failed to fetch CAP feed status');
+        return _readApiJsonBounded(res);
+    },
+    async createEmergencyCapFeed(payload) {
+        const res = await fetch('/api/emergency/cap-feeds', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to create CAP feed');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async patchEmergencyCapFeed(id, payload) {
+        const res = await fetch('/api/emergency/cap-feeds/' + encodeURIComponent(id), {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to update CAP feed');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async deleteEmergencyCapFeed(id) {
+        const res = await fetch('/api/emergency/cap-feeds/' + encodeURIComponent(id), { method: 'DELETE' });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to delete CAP feed');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async testEmergencyCapFeed(id) {
+        const res = await fetch('/api/emergency/cap-feeds/' + encodeURIComponent(id) + '/test', { method: 'POST' });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'CAP test fetch failed');
+        }
+        return _readApiJsonBounded(res);
+    },
 };

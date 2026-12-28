@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+  <identifier>CAP-MINOR-1</identifier>
+  <sender>nws@example.gov</sender>
+  <sent>2026-12-28T12:00:00-00:00</sent>
+  <status>Actual</status>
+  <msgType>Alert</msgType>
+  <scope>Public</scope>
+  <info>
+    <event>Special Weather Statement</event>
+    <urgency>Expected</urgency>
+    <severity>Minor</severity>
+    <certainty>Possible</certainty>
+    <expires>2026-12-28T18:00:00-00:00</expires>
+    <headline>Minor weather statement</headline>
+    <description>Breezy conditions.</description>
+    <area>
+      <areaDesc>Oklahoma County</areaDesc>
+      <geocode>
+        <valueName>UGC</valueName>
+        <value>OKC109</value>
+      </geocode>
+    </area>
+  </info>
+</alert>

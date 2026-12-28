@@ -44,6 +44,9 @@
     if (!alert) return 'unknown';
     if (alert.source === 'webhook') return alert.triggered_by || 'webhook';
     if (alert.source === 'manual') return 'manual';
+    if (alert.source === 'cap' || alert.source === 'nws') {
+      return 'CAP: ' + (alert.triggered_by || 'feed');
+    }
     return alert.source || alert.triggered_by || 'unknown';
   }
 
@@ -107,6 +110,8 @@
     status: null,
     selectedAlertId: null,
     webhooks: [],
+    capFeeds: [],
+    capStatus: null,
 
     async load() {
       await this.refresh();
@@ -168,6 +173,24 @@
           copyText(value ? value.textContent : '');
         });
       }
+      var capForm = document.getElementById('emergency-cap-form');
+      if (capForm && !capForm.dataset.wired) {
+        capForm.dataset.wired = '1';
+        capForm.addEventListener('submit', (event) => {
+          event.preventDefault();
+          this.saveCapFeed();
+        });
+      }
+      var capKind = document.getElementById('emergency-cap-kind');
+      if (capKind && !capKind.dataset.wired) {
+        capKind.dataset.wired = '1';
+        capKind.addEventListener('change', () => this.syncCapKindUi());
+      }
+      var capReset = document.getElementById('emergency-cap-reset-btn');
+      if (capReset && !capReset.dataset.wired) {
+        capReset.dataset.wired = '1';
+        capReset.addEventListener('click', () => this.resetCapForm());
+      }
       var closeSecret = document.getElementById('emergency-webhook-secret-close');
       if (closeSecret && !closeSecret.dataset.wired) {
         closeSecret.dataset.wired = '1';
@@ -194,6 +217,7 @@
         this.syncTargetUi();
         await this.fillClients();
         await this.refreshWebhooks();
+        await this.refreshCapFeeds();
       } catch (error) {
         var el = document.getElementById('emergency-page-error');
         if (el) el.textContent = error.message || 'Could not load emergency alerts';
@@ -234,6 +258,14 @@
       var scope = document.getElementById('emergency-target-scope');
       var box = document.getElementById('emergency-client-picker');
       if (box) box.hidden = !(scope && scope.value === 'clients');
+      var tagWrap = document.getElementById('emergency-tag-target-wrap');
+      if (tagWrap) tagWrap.hidden = !(scope && (scope.value === 'site' || scope.value === 'building'));
+    },
+
+    syncCapKindUi() {
+      var kind = document.getElementById('emergency-cap-kind');
+      var nws = document.getElementById('emergency-cap-nws-fields');
+      if (nws) nws.hidden = !(kind && kind.value === 'nws');
     },
 
     syncWebhookTargetUi() {
@@ -478,6 +510,7 @@
           clientIds.push(input.value);
         });
       }
+      var tagValue = (document.getElementById('emergency-tag-target') || {}).value || '';
       var expires = document.getElementById('emergency-expires').value;
       var payload = {
         template: document.getElementById('emergency-template').value,
@@ -486,6 +519,7 @@
         severity: document.getElementById('emergency-severity').value,
         target_scope: scope,
         client_ids: clientIds,
+        target_value: (scope === 'site' || scope === 'building') ? tagValue : null,
         expires_at: expires ? new Date(expires).toISOString() : null,
       };
       try {
@@ -493,6 +527,199 @@
         await this.refresh();
       } catch (error) {
         alert('Could not trigger alert: ' + error.message);
+      }
+    },
+
+    parseEventMapping(raw) {
+      var mapping = {};
+      String(raw || '').split(',').forEach(function (part) {
+        var bits = part.split('=');
+        if (bits.length >= 2 && bits[0].trim() && bits[1].trim()) {
+          mapping[bits[0].trim()] = bits[1].trim();
+        }
+      });
+      return mapping;
+    },
+
+    capPayloadFromForm() {
+      var zones = (document.getElementById('emergency-cap-zones').value || '').trim();
+      var same = (document.getElementById('emergency-cap-same').value || '').trim();
+      return {
+        name: document.getElementById('emergency-cap-name').value,
+        kind: document.getElementById('emergency-cap-kind').value,
+        url: document.getElementById('emergency-cap-url').value || null,
+        nws_zones: zones,
+        nws_counties: zones,
+        nws_same: same,
+        nws_fips: same,
+        nws_area: document.getElementById('emergency-cap-area').value || null,
+        nws_point: document.getElementById('emergency-cap-point').value || null,
+        min_severity: document.getElementById('emergency-cap-severity').value,
+        event_template_mapping: this.parseEventMapping(document.getElementById('emergency-cap-mapping').value),
+        poll_interval_seconds: Number(document.getElementById('emergency-cap-interval').value || 60),
+        auto_clear: document.getElementById('emergency-cap-autoclear').checked,
+        enabled: document.getElementById('emergency-cap-enabled').checked,
+        mappings: [{
+          area_type: document.getElementById('emergency-cap-area-type').value,
+          area_value: document.getElementById('emergency-cap-area-value').value || null,
+          target_scope: document.getElementById('emergency-cap-target-scope').value,
+          target_value: document.getElementById('emergency-cap-target-value').value || null,
+        }],
+      };
+    },
+
+    resetCapForm() {
+      var form = document.getElementById('emergency-cap-form');
+      if (form) form.reset();
+      var id = document.getElementById('emergency-cap-id');
+      if (id) id.value = '';
+      this.syncCapKindUi();
+    },
+
+    fillCapForm(feed) {
+      document.getElementById('emergency-cap-id').value = feed.id || '';
+      document.getElementById('emergency-cap-name').value = feed.name || '';
+      document.getElementById('emergency-cap-kind').value = feed.kind || 'nws';
+      document.getElementById('emergency-cap-url').value = feed.url || '';
+      document.getElementById('emergency-cap-zones').value = [].concat(feed.nws_zones || [], feed.nws_counties || []).join(',');
+      document.getElementById('emergency-cap-same').value = [].concat(feed.nws_same || [], feed.nws_fips || []).join(',');
+      document.getElementById('emergency-cap-area').value = feed.nws_area || '';
+      document.getElementById('emergency-cap-point').value = feed.nws_point || '';
+      document.getElementById('emergency-cap-severity').value = feed.min_severity || 'Severe';
+      var mapping = feed.event_template_mapping || {};
+      document.getElementById('emergency-cap-mapping').value = Object.keys(mapping).map(function (key) {
+        return key + '=' + mapping[key];
+      }).join(', ');
+      document.getElementById('emergency-cap-interval').value = feed.poll_interval_seconds || 60;
+      document.getElementById('emergency-cap-autoclear').checked = feed.auto_clear !== false;
+      document.getElementById('emergency-cap-enabled').checked = feed.enabled !== false;
+      var first = (feed.mappings && feed.mappings[0]) || {};
+      document.getElementById('emergency-cap-area-type').value = first.area_type || 'ugc_county';
+      document.getElementById('emergency-cap-area-value').value = first.area_value || '';
+      document.getElementById('emergency-cap-target-scope').value = first.target_scope || 'all';
+      document.getElementById('emergency-cap-target-value').value = first.target_value || '';
+      this.syncCapKindUi();
+    },
+
+    async refreshCapFeeds() {
+      var card = document.getElementById('emergency-cap-card');
+      if (!card) return;
+      this.syncCapKindUi();
+      var role = await resolveRole();
+      var admin = role.indexOf('admin') !== -1;
+      var form = document.getElementById('emergency-cap-form');
+      if (form) form.hidden = !admin;
+      try {
+        var data = await API.listEmergencyCapFeeds();
+        this.capFeeds = data.feeds || [];
+        this.capStatus = data.lock || null;
+        this.renderCapFeeds(data);
+      } catch (error) {
+        var list = document.getElementById('emergency-cap-feeds-list');
+        if (list) list.innerHTML = '<p class="text-dim">' + escapeHtml(error.message || 'Could not load CAP feeds') + '</p>';
+      }
+    },
+
+    renderCapFeeds(data) {
+      var lock = document.getElementById('emergency-cap-lock');
+      if (lock) {
+        var holder = (data.lock && (data.lock.lock_holder || data.lock.this_node)) || 'unknown';
+        lock.textContent = 'Poller lock holder: ' + holder + (data.user_agent ? ' · User-Agent: ' + data.user_agent : '');
+      }
+      var host = document.getElementById('emergency-cap-feeds-list');
+      if (!host) return;
+      if (!this.capFeeds.length) {
+        host.innerHTML = '<p>No CAP feeds yet.</p>';
+        return;
+      }
+      var self = this;
+      var admin = currentRole().indexOf('admin') !== -1;
+      host.innerHTML = '<table class="emergency-webhooks-table"><thead><tr><th>Name</th><th>Kind</th><th>Status</th><th>Last poll</th><th></th></tr></thead><tbody>' +
+        this.capFeeds.map(function (feed) {
+          var mapping = (feed.mappings || []).map(function (item) {
+            return (item.area_type || 'any') + ' ' + (item.area_value || '') + ' → ' + (item.target_scope || 'all') + (item.target_value ? ' ' + item.target_value : '');
+          }).join('; ');
+          return '<tr data-cap-feed-id="' + escapeHtml(feed.id) + '"><td>' + escapeHtml(feed.name) +
+            '<div class="text-dim">' + escapeHtml(mapping || 'no mappings') + '</div></td><td>' + escapeHtml(feed.kind) +
+            '</td><td>' + escapeHtml(feed.last_status || (feed.enabled ? 'idle' : 'disabled')) +
+            (feed.last_error ? '<div class="text-dim">' + escapeHtml(feed.last_error) + '</div>' : '') +
+            '</td><td>' + escapeHtml(feed.last_polled_at || 'never') +
+            '</td><td class="emergency-cap-feed-actions">' +
+            (admin ? '<button type="button" class="btn btn-secondary" data-cap-edit="' + escapeHtml(feed.id) + '">Edit</button>' : '') +
+            (admin ? '<button type="button" class="btn btn-secondary" data-cap-toggle="' + escapeHtml(feed.id) + '">' + (feed.enabled ? 'Disable' : 'Enable') + '</button>' : '') +
+            (admin ? '<button type="button" class="btn btn-secondary" data-cap-test="' + escapeHtml(feed.id) + '">Test fetch</button>' : '') +
+            (admin ? '<button type="button" class="btn btn-secondary" data-cap-delete="' + escapeHtml(feed.id) + '">Delete</button>' : '') +
+            '</td></tr>';
+        }).join('') + '</tbody></table>';
+      host.querySelectorAll('[data-cap-edit]').forEach(function (btn) {
+        btn.addEventListener('click', function () {
+          var feed = self.capFeeds.find(function (item) { return item.id === btn.getAttribute('data-cap-edit'); });
+          if (feed) self.fillCapForm(feed);
+        });
+      });
+      host.querySelectorAll('[data-cap-toggle]').forEach(function (btn) {
+        btn.addEventListener('click', function () { self.toggleCapFeed(btn.getAttribute('data-cap-toggle')); });
+      });
+      host.querySelectorAll('[data-cap-test]').forEach(function (btn) {
+        btn.addEventListener('click', function () { self.testCapFeed(btn.getAttribute('data-cap-test')); });
+      });
+      host.querySelectorAll('[data-cap-delete]').forEach(function (btn) {
+        btn.addEventListener('click', function () { self.deleteCapFeed(btn.getAttribute('data-cap-delete')); });
+      });
+    },
+
+    async saveCapFeed() {
+      var role = await resolveRole();
+      if (role.indexOf('admin') === -1) {
+        alert('Only administrators can manage CAP feeds.');
+        return;
+      }
+      var id = document.getElementById('emergency-cap-id').value;
+      var payload = this.capPayloadFromForm();
+      try {
+        if (id) await API.patchEmergencyCapFeed(id, payload);
+        else await API.createEmergencyCapFeed(payload);
+        this.resetCapForm();
+        await this.refreshCapFeeds();
+      } catch (error) {
+        alert('Could not save CAP feed: ' + error.message);
+      }
+    },
+
+    async toggleCapFeed(id) {
+      var feed = this.capFeeds.find(function (item) { return item.id === id; });
+      if (!feed) return;
+      try {
+        await API.patchEmergencyCapFeed(id, { enabled: !feed.enabled });
+        await this.refreshCapFeeds();
+      } catch (error) {
+        alert('Could not update CAP feed: ' + error.message);
+      }
+    },
+
+    async testCapFeed(id) {
+      var box = document.getElementById('emergency-cap-test-result');
+      try {
+        var result = await API.testEmergencyCapFeed(id);
+        if (box) {
+          box.hidden = false;
+          box.textContent = JSON.stringify(result, null, 2);
+        }
+      } catch (error) {
+        if (box) {
+          box.hidden = false;
+          box.textContent = error.message || 'Test fetch failed';
+        }
+      }
+    },
+
+    async deleteCapFeed(id) {
+      if (!window.confirm('Delete this CAP feed?')) return;
+      try {
+        await API.deleteEmergencyCapFeed(id);
+        await this.refreshCapFeeds();
+      } catch (error) {
+        alert('Could not delete CAP feed: ' + error.message);
       }
     },
 
