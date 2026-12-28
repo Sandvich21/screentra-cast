@@ -1,6 +1,6 @@
 # Scoped permissions and the contributor role
 
-RBAC stays in core: scoped roles, the contributor role, and (in F13) layout approvals. This is not a paid-tier feature.
+RBAC stays in core: scoped roles, the contributor role, and layout approvals. This is not a paid-tier feature.
 
 ## Roles
 
@@ -10,9 +10,9 @@ RBAC stays in core: scoped roles, the contributor role, and (in F13) layout appr
 | `layout-manager` | Layouts, publish, files, fonts, presets, data schema. |
 | `operator` | Clients, assignment, displays, schedules, emergency trigger/clear. |
 | `viewer` | Read-only dashboard. |
-| `contributor` | Upload media and create or edit layouts. Cannot publish, assign layouts, change schedules, manage clients, users, settings, add-ons, or updates, or trigger or clear emergency alerts. |
+| `contributor` | Upload media and create or edit layouts. Publish submits an approval request. Cannot assign layouts, change schedules, manage clients, users, settings, add-ons, or updates, or trigger or clear emergency alerts. |
 
-A contributor publish attempt returns **403** with: `Contributors cannot publish layouts. Layout approvals in F13 will turn this into an approval request.`
+See `docs/layout-approvals.md` for the approval workflow.
 
 ## Scopes
 

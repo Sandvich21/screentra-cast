@@ -260,6 +260,8 @@ const EMERGENCY_WEBHOOKS_MIGRATION: &str =
     include_str!("../migrations/postgres/0041_emergency_webhooks.sql");
 const USER_SCOPES_MIGRATION: &str =
     include_str!("../migrations/postgres/0042_user_scopes.sql");
+const LAYOUT_APPROVALS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0043_layout_approvals.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -3267,6 +3269,230 @@ impl PostgresStore {
         Ok(out)
     }
 
+    pub async fn list_layout_approval_settings(
+        &self,
+    ) -> Result<Vec<crate::layout_approvals::ApprovalSetting>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT scope_type, scope_value, require_approval FROM layout_approval_settings ORDER BY scope_type, scope_value",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list layout approval settings: {error}"))?
+            .into_iter()
+            .map(|row| {
+                Ok(crate::layout_approvals::ApprovalSetting {
+                    scope_type: row.try_get(0).map_err(|error| format!("list layout approval settings: {error}"))?,
+                    scope_value: row.try_get(1).map_err(|error| format!("list layout approval settings: {error}"))?,
+                    require_approval: row.try_get(2).map_err(|error| format!("list layout approval settings: {error}"))?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn replace_layout_approval_settings(
+        &self,
+        settings: &[crate::layout_approvals::ApprovalSetting],
+    ) -> Result<(), String> {
+        let mut client = self.db().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|error| format!("replace layout approval settings: {error}"))?;
+        tx.execute("DELETE FROM layout_approval_settings", &[])
+            .await
+            .map_err(|error| format!("replace layout approval settings: {error}"))?;
+        for setting in settings {
+            tx.execute(
+                "INSERT INTO layout_approval_settings (scope_type, scope_value, require_approval) VALUES ($1,$2,$3)",
+                &[&setting.scope_type, &setting.scope_value, &setting.require_approval],
+            )
+            .await
+            .map_err(|error| format!("replace layout approval settings: {error}"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|error| format!("replace layout approval settings: {error}"))
+    }
+
+    fn approval_request_from_row(
+        row: &tokio_postgres::Row,
+    ) -> Result<crate::layout_approvals::ApprovalRequest, String> {
+        Ok(crate::layout_approvals::ApprovalRequest {
+            id: row.try_get(0).map_err(|error| format!("read approval request: {error}"))?,
+            layout_id: row.try_get(1).map_err(|error| format!("read approval request: {error}"))?,
+            revision_snapshot: row.try_get(2).map_err(|error| format!("read approval request: {error}"))?,
+            note: row.try_get(3).map_err(|error| format!("read approval request: {error}"))?,
+            submitted_by: row.try_get(4).map_err(|error| format!("read approval request: {error}"))?,
+            submitted_at: row.try_get(5).map_err(|error| format!("read approval request: {error}"))?,
+            status: row.try_get(6).map_err(|error| format!("read approval request: {error}"))?,
+            decided_by: row.try_get(7).map_err(|error| format!("read approval request: {error}"))?,
+            decided_at: row.try_get(8).map_err(|error| format!("read approval request: {error}"))?,
+            comment: row.try_get(9).map_err(|error| format!("read approval request: {error}"))?,
+            published_revision_id: row.try_get(10).map_err(|error| format!("read approval request: {error}"))?,
+        })
+    }
+
+    pub async fn insert_layout_approval_request(
+        &self,
+        request: &crate::layout_approvals::ApprovalRequest,
+    ) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO layout_approval_requests (id, layout_id, revision_snapshot, note, submitted_by, submitted_at, status, decided_by, decided_at, comment, published_revision_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                &[
+                    &request.id,
+                    &request.layout_id,
+                    &request.revision_snapshot,
+                    &request.note,
+                    &request.submitted_by,
+                    &request.submitted_at,
+                    &request.status,
+                    &request.decided_by,
+                    &request.decided_at,
+                    &request.comment,
+                    &request.published_revision_id,
+                ],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("insert layout approval request: {error}"))
+    }
+
+    pub async fn get_layout_approval_request(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::layout_approvals::ApprovalRequest>, String> {
+        let row = self
+            .db()
+            .await?
+            .query_opt(
+                "SELECT id, layout_id, revision_snapshot, note, submitted_by, submitted_at, status, decided_by, decided_at, comment, published_revision_id FROM layout_approval_requests WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(|error| format!("get layout approval request: {error}"))?;
+        row.map(|row| Self::approval_request_from_row(&row)).transpose()
+    }
+
+    pub async fn list_layout_approval_requests(
+        &self,
+        status: Option<&str>,
+    ) -> Result<Vec<crate::layout_approvals::ApprovalRequest>, String> {
+        let rows = if let Some(status) = status {
+            self.db()
+                .await?
+                .query(
+                    "SELECT id, layout_id, revision_snapshot, note, submitted_by, submitted_at, status, decided_by, decided_at, comment, published_revision_id FROM layout_approval_requests WHERE status=$1 ORDER BY submitted_at DESC LIMIT 1000",
+                    &[&status],
+                )
+                .await
+        } else {
+            self.db()
+                .await?
+                .query(
+                    "SELECT id, layout_id, revision_snapshot, note, submitted_by, submitted_at, status, decided_by, decided_at, comment, published_revision_id FROM layout_approval_requests ORDER BY submitted_at DESC LIMIT 1000",
+                    &[],
+                )
+                .await
+        }
+        .map_err(|error| format!("list layout approval requests: {error}"))?;
+        rows.iter()
+            .map(Self::approval_request_from_row)
+            .collect()
+    }
+
+    pub async fn supersede_pending_layout_approvals(
+        &self,
+        layout_id: &str,
+        decided_by: &str,
+        decided_at: &str,
+    ) -> Result<i64, String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE layout_approval_requests SET status='superseded', decided_by=$1, decided_at=$2 WHERE layout_id=$3 AND status='pending'",
+                &[&decided_by, &decided_at, &layout_id],
+            )
+            .await
+            .map(|count| count as i64)
+            .map_err(|error| format!("supersede layout approval requests: {error}"))
+    }
+
+    pub async fn decide_layout_approval_request(
+        &self,
+        id: &str,
+        status: &str,
+        decided_by: &str,
+        decided_at: &str,
+        comment: Option<&str>,
+        published_revision_id: Option<i64>,
+    ) -> Result<(), String> {
+        let updated = self
+            .db()
+            .await?
+            .execute(
+                "UPDATE layout_approval_requests SET status=$1, decided_by=$2, decided_at=$3, comment=$4, published_revision_id=$5 WHERE id=$6 AND status='pending'",
+                &[&status, &decided_by, &decided_at, &comment, &published_revision_id, &id],
+            )
+            .await
+            .map_err(|error| format!("decide layout approval request: {error}"))?;
+        if updated == 0 {
+            return Err("Approval request is no longer pending".into());
+        }
+        Ok(())
+    }
+
+    pub async fn list_layout_assignment_targets(
+        &self,
+        layout_id: &str,
+    ) -> Result<Vec<(String, Option<String>, Option<String>)>, String> {
+        let rows = self
+            .db()
+            .await?
+            .query(
+                "SELECT DISTINCT c.id, c.site, c.building
+                 FROM clients c
+                 WHERE c.assigned_layout_id=$1 OR c.active_layout_id=$1
+                 UNION
+                 SELECT DISTINCT c.id, c.site, c.building
+                 FROM client_displays d
+                 JOIN clients c ON c.id = d.client_id
+                 WHERE d.assigned_layout_id=$1",
+                &[&layout_id],
+            )
+            .await
+            .map_err(|error| format!("list layout assignment targets: {error}"))?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get(0).map_err(|error| format!("list layout assignment targets: {error}"))?,
+                    row.try_get(1).map_err(|error| format!("list layout assignment targets: {error}"))?,
+                    row.try_get(2).map_err(|error| format!("list layout assignment targets: {error}"))?,
+                ))
+            })
+            .collect()
+    }
+
+    pub async fn set_layout_publish_window(
+        &self,
+        layout_id: &str,
+        publish_at: Option<&str>,
+        expires_at: Option<&str>,
+    ) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE layouts SET publish_at=$1, expires_at=$2 WHERE id=$3",
+                &[&publish_at, &expires_at, &layout_id],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("set layout publish window: {error}"))
+    }
+
     pub async fn list_scope_catalog(&self) -> Result<(Vec<String>, Vec<String>, Vec<String>, Vec<(String, String)>), String> {
         let db = self.db().await?;
         let sites = db
@@ -5143,6 +5369,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0040_emergency_alerts", EMERGENCY_ALERTS_MIGRATION),
         ("0041_emergency_webhooks", EMERGENCY_WEBHOOKS_MIGRATION),
         ("0042_user_scopes", USER_SCOPES_MIGRATION),
+        ("0043_layout_approvals", LAYOUT_APPROVALS_MIGRATION),
     ]
 }
 

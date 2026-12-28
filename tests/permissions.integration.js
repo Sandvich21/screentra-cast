@@ -10,6 +10,7 @@ const capabilities = [
   'manage_users', 'manage_backups', 'view_audit', 'server_update',
   'server_admin', 'manage_submissions', 'manage_layouts', 'publish_layout',
   'manage_presets', 'manage_files', 'manage_fonts', 'manage_schedules',
+  'submit_layout_approval', 'approve_layouts',
   'control_displays', 'manage_clients', 'assign_clients', 'control_clients',
   'control_system', 'viewer'
 ];

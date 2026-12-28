@@ -117,6 +117,9 @@
                 <li class="nav-link" data-page="printers">
                     <span class="nav-icon">🖨️</span><span class="nav-text">Printers</span>
                 </li>
+                <li class="nav-link" data-page="approvals">
+                    <span class="nav-icon">✅</span><span class="nav-text">Approvals</span>
+                </li>
                 <li class="nav-link" data-page="system">
                     <span class="nav-icon">⚙️</span><span class="nav-text">System</span>
                 </li>
@@ -173,7 +176,9 @@
                         <button id="btn-editor-save-as-template" class="btn btn-secondary" type="button" title="Save this layout as a Layout Page template">Save as template</button>
                         <button id="btn-editor-delete" class="btn btn-danger">Delete</button>
                         <button id="btn-editor-publish" class="btn btn-primary" disabled title="Save the current layout and tell players to refresh">Publish</button>
+                        <button id="btn-editor-withdraw-approval" class="btn btn-secondary" type="button" hidden>Withdraw request</button>
                         <span id="editor-publish-status" role="status" aria-live="polite" style="font-size:.75rem;color:var(--text-dim);min-width:12rem;"></span>
+                        <span id="editor-approval-status" role="status" style="font-size:.75rem;color:var(--text-dim);"></span>
                         <div id="snap-options-dropdown" style="position:relative;display:inline-block;">
                             <button id="btn-snap-options" class="btn btn-secondary" title="Canvas snap and grid options" style="font-size:0.8rem;padding:0.3rem 0.75rem;">⚙ Snap &amp; Grid ▾</button>
                             <div id="snap-options-panel" style="display:none;position:absolute;top:100%;left:0;z-index:9999;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;padding:0.75rem;min-width:280px;box-shadow:0 4px 12px rgba(0,0,0,0.4);margin-top:4px;">
@@ -765,6 +770,30 @@
             </div>
 
             <!-- ── System Page ── -->
+            <div id="page-approvals" class="page">
+                <div class="page-header">
+                    <div>
+                        <h2>Layout approvals</h2>
+                        <p class="page-description">Review submitted layout snapshots, then approve to publish or reject with a comment.</p>
+                    </div>
+                    <div style="display:flex;gap:.5rem;align-items:center;">
+                        <select id="approvals-status-filter" class="select">
+                            <option value="pending">Pending</option>
+                            <option value="approved">Approved</option>
+                            <option value="rejected">Rejected</option>
+                            <option value="withdrawn">Withdrawn</option>
+                            <option value="superseded">Superseded</option>
+                            <option value="all">All</option>
+                        </select>
+                        <button type="button" class="btn btn-secondary" id="btn-approvals-refresh">Refresh</button>
+                    </div>
+                </div>
+                <div class="approvals-layout">
+                    <div id="approvals-list" class="approvals-list"><p>Loading approval requests...</p></div>
+                    <div id="approvals-detail" class="approvals-detail"><p>Select a request to review the submitted snapshot.</p></div>
+                </div>
+            </div>
+
             <div id="page-system" class="page system-page">
                 <div class="page-header system-page-header">
                     <div>
@@ -791,6 +820,11 @@
                         <button type="button" id="btn-maintenance-read-only-save" class="btn btn-secondary">Save</button>
                     </div>
                     <div id="maintenance-read-only-status" style="margin-top:0.6rem; font-size:0.8rem; color:var(--text-dim,#888);">Loading…</div>
+                </div>
+
+                <div class="sys-card" id="layout-approval-settings" style="padding:1rem 1.25rem; margin-top:1rem;">
+                    <h3 style="margin:0 0 0.5rem 0; font-size:1rem;">Layout approvals</h3>
+                    <p>Loading approval settings...</p>
                 </div>
 
                 <div class="sys-card" id="prefetch-settings-card" style="padding:1rem 1.25rem; margin-top:1rem;">
@@ -1422,7 +1456,8 @@
     </div>
 
     <script defer src="/js/auth.js?v=20261105130000-stepup-http-fix"></script>
-    <script defer src="/js/permissions.js?v=20261228-scopes"></script>
+    <script defer src="/js/permissions.js?v=20261228-approvals"></script>
+    <script defer src="/js/approvals.js?v=20261228-approvals"></script>
     <script defer src="/js/traffic-runtime.js?v=20261011140500-manual-traffic-closure-classification"></script>
     <script defer src="/js/api.js?v=20261228-webhook"></script>
     <script src="/js/filebrowser.js?v=1789404930"></script>

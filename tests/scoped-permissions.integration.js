@@ -45,10 +45,12 @@ vm.runInNewContext(permissions, sandbox);
 const perms = sandbox.ScreentraPermissions;
 assert(perms && typeof perms.can === 'function', 'permissions helper exports can()');
 perms.state.role = 'contributor';
-perms.state.capabilities = ['viewer', 'manage_layouts', 'manage_files', 'manage_fonts'];
+perms.state.capabilities = ['viewer', 'manage_layouts', 'manage_files', 'manage_fonts', 'submit_layout_approval'];
 perms.state.loaded = true;
 assert(perms.can('manage_layouts'), 'contributor can edit layouts');
 assert(!perms.can('publish_layout'), 'contributor cannot publish');
+assert(perms.can('submit_layout_approval'), 'contributor can submit layouts for approval');
+assert(!perms.can('approve_layouts'), 'contributor cannot approve layouts');
 assert(!perms.can('assign_clients'), 'contributor cannot assign layouts');
 assert(!perms.can('manage_schedules'), 'contributor cannot change schedules');
 assert(!perms.can('control_displays'), 'contributor cannot trigger emergency alerts');
@@ -59,7 +61,7 @@ const badge = perms.scopeBadge([{ type: 'site', value: 'HQ' }]);
 assert(badge.includes('Scoped: site:HQ'), 'scope badge text');
 
 const hidden = [];
-const publishBtn = { hidden: false, disabled: false, title: '' };
+const publishBtn = { hidden: false, disabled: false, title: '', textContent: 'Publish' };
 sandbox.document.querySelector = (sel) => {
   if (sel.includes('data-page="system"') || sel.includes('data-page="printers"') || sel.includes('data-page="interactive-data"') || sel.includes('data-page="schedules"')) {
     return { hidden: false, style: {}, set hidden(v) { hidden.push(sel); }, get hidden() { return false; } };
@@ -68,9 +70,10 @@ sandbox.document.querySelector = (sel) => {
 };
 sandbox.document.getElementById = (id) => (id === 'btn-editor-publish' ? publishBtn : null);
 perms.state.role = 'contributor';
-perms.state.capabilities = ['viewer', 'manage_layouts', 'manage_files', 'manage_fonts'];
+perms.state.capabilities = ['viewer', 'manage_layouts', 'manage_files', 'manage_fonts', 'submit_layout_approval'];
 perms.applyNav(sandbox.document);
-assert(publishBtn.hidden === true, 'contributor publish button is hidden');
+assert(publishBtn.hidden === false, 'contributor submit button stays visible');
+assert(publishBtn.textContent === 'Submit for approval', 'contributor sees Submit for approval');
 assert(hidden.length >= 1, 'contributor nav hides pages they cannot use');
 
 console.log('scoped permissions UI gating: ok');

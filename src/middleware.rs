@@ -372,7 +372,11 @@ fn is_open_path(path: &str, method: &str) -> bool {
                 if rest.strip_suffix("/player").is_some_and(|layout_id| !layout_id.is_empty() && !layout_id.contains('/')) {
                     return true;
                 }
-                if !rest.is_empty() && !rest.contains('/') {
+                if !rest.is_empty()
+                    && !rest.contains('/')
+                    && rest != "approvals"
+                    && rest != "approval-settings"
+                {
                     return true;
                 }
             }
@@ -486,11 +490,20 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     if path.starts_with("/api/interactive/submissions") {
         return "manage_submissions";
     }
-    if path.starts_with("/api/layouts/")
-        && (path.ends_with("/publish") || path.ends_with("/rollback"))
+    if path.starts_with("/api/layouts/") && path.ends_with("/publish") && method == "POST" {
+        return "submit_layout_approval";
+    }
+    if path.starts_with("/api/layouts/") && path.ends_with("/rollback") && method == "POST" {
+        return "publish_layout";
+    }
+    if path.starts_with("/api/layouts/approvals/")
+        && (path.ends_with("/approve") || path.ends_with("/reject"))
         && method == "POST"
     {
-        return "publish_layout";
+        return "approve_layouts";
+    }
+    if path == "/api/layouts/approval-settings" {
+        return "server_admin";
     }
     if path.starts_with("/api/google-directory") {
         return "server_admin";
@@ -705,6 +718,8 @@ pub(crate) fn role_has_capability(role: &str, capability: &str) -> bool {
             "viewer"
                 | "manage_layouts"
                 | "publish_layout"
+                | "submit_layout_approval"
+                | "approve_layouts"
                 | "manage_files"
                 | "manage_fonts"
                 | "manage_presets"
@@ -724,7 +739,11 @@ pub(crate) fn role_has_capability(role: &str, capability: &str) -> bool {
         "viewer" => capability == "viewer",
         "contributor" => matches!(
             capability,
-            "viewer" | "manage_layouts" | "manage_files" | "manage_fonts"
+            "viewer"
+                | "manage_layouts"
+                | "manage_files"
+                | "manage_fonts"
+                | "submit_layout_approval"
         ),
         _ => false,
     }
@@ -786,12 +805,6 @@ pub async fn require_auth(
         .to_string();
     let capability = required_capability(&path, method.as_str());
     if !role_has_capability(actual_role, capability) {
-        if actual_role == "contributor" && capability == "publish_layout" {
-            return Err((
-                StatusCode::FORBIDDEN,
-                crate::scope::CONTRIBUTOR_PUBLISH_DENIED.to_string(),
-            ));
-        }
         return Err((
             StatusCode::FORBIDDEN,
             format!("{capability} capability required"),
@@ -880,6 +893,8 @@ mod authorization_tests {
         assert!(!is_open_path("/js/app.js", "DELETE"));
         assert!(!is_open_path("/api/layouts", "GET"));
         assert!(is_open_path("/api/layouts/layout-1", "GET"));
+        assert!(!is_open_path("/api/layouts/approvals", "GET"));
+        assert!(!is_open_path("/api/layouts/approval-settings", "GET"));
         assert!(is_open_path("/api/layouts/layout-1/player", "GET"));
         assert!(!is_open_path("/api/layouts/layout-1/player/extra", "GET"));
         assert!(!is_open_path("/api/layouts/layout-1/revisions", "GET"));
@@ -923,6 +938,9 @@ mod authorization_tests {
         assert!(role_has_capability("contributor", "manage_layouts"));
         assert!(role_has_capability("contributor", "manage_files"));
         assert!(!role_has_capability("contributor", "publish_layout"));
+        assert!(role_has_capability("contributor", "submit_layout_approval"));
+        assert!(role_has_capability("layout-manager", "approve_layouts"));
+        assert!(!role_has_capability("contributor", "approve_layouts"));
         assert!(!role_has_capability("contributor", "assign_clients"));
         assert!(!role_has_capability("contributor", "manage_schedules"));
         assert!(!role_has_capability("contributor", "control_displays"));
@@ -1012,8 +1030,10 @@ mod authorization_tests {
     fn capability_policy_is_explicit_and_fails_closed() {
         assert_eq!(required_capability("/api/new-state-changing-route", "POST"), "server_admin");
         assert_eq!(required_capability("/api/layouts/one", "PUT"), "manage_layouts");
-        assert_eq!(required_capability("/api/layouts/one/publish", "POST"), "publish_layout");
+        assert_eq!(required_capability("/api/layouts/one/publish", "POST"), "submit_layout_approval");
         assert_eq!(required_capability("/api/layouts/one/rollback", "POST"), "publish_layout");
+        assert_eq!(required_capability("/api/layouts/approvals/req-1/approve", "POST"), "approve_layouts");
+        assert_eq!(required_capability("/api/layouts/approval-settings", "PUT"), "server_admin");
         assert_eq!(required_capability("/api/data/tables", "GET"), "data_view");
         assert_eq!(required_capability("/api/data/tables", "POST"), "data_schema");
         assert_eq!(required_capability("/api/data/tables/t1/fields/a", "PATCH"), "data_schema");
