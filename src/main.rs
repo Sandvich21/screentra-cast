@@ -48,6 +48,7 @@ mod maintenance;
 mod content_expiry;
 mod emergency;
 mod emergency_webhook;
+mod emergency_cap;
 mod prefetch;
 mod display_watchdog;
 mod client_diagnostics;
@@ -840,6 +841,7 @@ async fn main() {
     crate::esign_bridge::spawn_monitor(runtime_state.client_repository());
     // Google Workspace directory: pulls the staff list for kiosk name lookup. Idle until an admin saves a key.
     crate::google_directory::spawn(runtime_state.client_repository());
+    crate::emergency_cap::spawn_poller(runtime_state.client_repository());
     {
         let print_repo = runtime_state.client_repository();
         tokio::spawn(async move { crate::printing::spawn_ready(print_repo).await; });

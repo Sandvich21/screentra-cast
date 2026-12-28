@@ -1995,6 +1995,16 @@ html[data-theme="classic"] {
   word-break: break-all;
 }
 .emergency-webhook-secret-actions { display: flex; gap: .5rem; justify-content: flex-end; }
+.emergency-cap-test-result {
+  margin-top: .75rem;
+  padding: .75rem;
+  border: 1px solid var(--border, #30363d);
+  border-radius: 8px;
+  background: #0d1117;
+  white-space: pre-wrap;
+  font-size: .85rem;
+}
+.emergency-cap-feed-actions { display: flex; flex-wrap: wrap; gap: .35rem; }
 .emergency-source-pill {
   display: inline-block;
   padding: .1rem .5rem;

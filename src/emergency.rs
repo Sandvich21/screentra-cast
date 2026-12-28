@@ -1,9 +1,9 @@
 //! Core emergency alerts: model, templates, targeting, delivery, and acks.
 //!
 //! All emergency alerting lives in core. Delivery is on the next player
-//! check-in (register or config). `source` is `manual` or `webhook`; CAP and
-//! NWS ingest can plug in later without a schema change. `target_scope`
-//! is `all` or `clients`; tags can be added later as another scope.
+//! check-in (register or config). `source` is `manual`, `webhook`, or `cap`.
+//! `target_scope` is `all` or `clients`. Site and building tags resolve to
+//! client ids at trigger time and keep the existing clients shape.
 
 use axum::{
     extract::{Path, State},
@@ -23,8 +23,11 @@ use crate::middleware::AuthenticatedPrincipal;
 
 pub const SOURCE_MANUAL: &str = "manual";
 pub const SOURCE_WEBHOOK: &str = "webhook";
+pub const SOURCE_CAP: &str = "cap";
 pub const SCOPE_ALL: &str = "all";
 pub const SCOPE_CLIENTS: &str = "clients";
+pub const SCOPE_SITE: &str = "site";
+pub const SCOPE_BUILDING: &str = "building";
 pub const ACK_RECEIVED: &str = "received";
 pub const ACK_DISPLAYED: &str = "displayed";
 pub const ACK_CLEARED: &str = "cleared";
@@ -33,7 +36,7 @@ pub const EMERGENCY_CHECKIN_MAX: u64 = 10;
 pub const RECENT_ALERT_LIMIT: i64 = 25;
 
 const ALLOWED_SEVERITIES: &[&str] = &["info", "warning", "high", "critical"];
-const ALLOWED_SCOPES: &[&str] = &[SCOPE_ALL, SCOPE_CLIENTS, "tags"];
+const ALLOWED_SCOPES: &[&str] = &[SCOPE_ALL, SCOPE_CLIENTS, SCOPE_SITE, SCOPE_BUILDING, "tags"];
 const ALLOWED_SOURCES: &[&str] = &["manual", "webhook", "cap", "nws"];
 const ALLOWED_ACK_STATES: &[&str] = &[ACK_RECEIVED, ACK_DISPLAYED, ACK_CLEARED];
 
@@ -83,6 +86,7 @@ pub struct EmergencyAlertRow {
     pub version: i32,
     pub external_id: Option<String>,
     pub webhook_id: Option<String>,
+    pub cap_feed_id: Option<String>,
 }
 
 /// Shared create payload used by the admin trigger and webhook ingest.
@@ -102,6 +106,8 @@ pub struct CreateAlertSpec {
     pub triggered_by: String,
     pub external_id: Option<String>,
     pub webhook_id: Option<String>,
+    pub cap_feed_id: Option<String>,
+    pub target_value: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -135,6 +141,8 @@ pub struct TriggerAlertRequest {
     pub target_scope: Option<String>,
     #[serde(default)]
     pub client_ids: Vec<String>,
+    #[serde(default)]
+    pub target_value: Option<String>,
     #[serde(default)]
     pub display_index: Option<i64>,
     #[serde(default)]
@@ -337,7 +345,7 @@ pub(crate) async fn load_alert_rows(
         .db()
         .await?
         .query(
-            "SELECT id, title, severity, message_json, layout_id, target_scope, target_value, source, triggered_by, triggered_at, expires_at, cleared_at, cleared_by, priority, version, external_id, webhook_id FROM emergency_alerts ORDER BY triggered_at DESC LIMIT 200",
+            "SELECT id, title, severity, message_json, layout_id, target_scope, target_value, source, triggered_by, triggered_at, expires_at, cleared_at, cleared_by, priority, version, external_id, webhook_id, cap_feed_id FROM emergency_alerts ORDER BY triggered_at DESC LIMIT 200",
             &[],
         )
         .await
@@ -362,6 +370,7 @@ pub(crate) async fn load_alert_rows(
                 version: row.try_get(14).map_err(|e| e.to_string())?,
                 external_id: row.try_get(15).map_err(|e| e.to_string())?,
                 webhook_id: row.try_get(16).map_err(|e| e.to_string())?,
+                cap_feed_id: row.try_get(17).map_err(|e| e.to_string())?,
             })
         })
         .collect()
@@ -465,6 +474,7 @@ pub(crate) fn alert_to_json(alert: &EmergencyAlertRow, now: &str) -> Value {
         "version": alert.version,
         "external_id": alert.external_id,
         "webhook_id": alert.webhook_id,
+        "cap_feed_id": alert.cap_feed_id,
         "active": alert_is_active(alert, now),
     })
 }
@@ -503,11 +513,9 @@ pub async fn list_alerts(
 ) -> Result<AxumJson<Value>, (StatusCode, String)> {
     let now = Utc::now().to_rfc3339();
     let alerts = load_alert_rows(&repository).await.map_err(|_| internal())?;
-    let filter = crate::scope::filter_from_principal(
-        &repository,
-        principal.as_ref().map(|Extension(p)| p),
-    )
-    .await?;
+    let filter =
+        crate::scope::filter_from_principal(&repository, principal.as_ref().map(|Extension(p)| p))
+            .await?;
     let mut active = Vec::new();
     let mut recent = Vec::new();
     for alert in &alerts {
@@ -633,13 +641,26 @@ pub async fn trigger_alert(
     if target_scope == "tags" {
         return Err(http_error(
             StatusCode::BAD_REQUEST,
-            "tag targeting is not available yet",
+            "use target_scope site or building",
         ));
     }
     if target_scope == SCOPE_CLIENTS && payload.client_ids.is_empty() {
         return Err(http_error(
             StatusCode::BAD_REQUEST,
             "client_ids is required when target_scope is clients",
+        ));
+    }
+    if (target_scope == SCOPE_SITE || target_scope == SCOPE_BUILDING)
+        && payload
+            .target_value
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .is_none()
+    {
+        return Err(http_error(
+            StatusCode::BAD_REQUEST,
+            "target_value is required when target_scope is site or building",
         ));
     }
     let source = payload
@@ -693,7 +714,15 @@ pub async fn trigger_alert(
     let filter = crate::scope::load_filter(&repository, &principal)
         .await
         .map_err(|_| internal())?;
-    let (target_scope, client_ids) = apply_emergency_scope(&repository, &filter, &target_scope, &payload.client_ids).await?;
+    let (resolved_scope, resolved_ids, stored_value) = resolve_alert_targets(
+        &repository,
+        &target_scope,
+        &payload.client_ids,
+        payload.target_value.as_deref(),
+    )
+    .await?;
+    let (target_scope, client_ids) =
+        apply_emergency_scope(&repository, &filter, &resolved_scope, &resolved_ids).await?;
     let created = create_alert_record(
         &repository,
         CreateAlertSpec {
@@ -711,6 +740,8 @@ pub async fn trigger_alert(
             triggered_by: principal.username.clone(),
             external_id: None,
             webhook_id: None,
+            cap_feed_id: None,
+            target_value: stored_value,
         },
     )
     .await?;
@@ -754,12 +785,76 @@ async fn apply_emergency_scope(
         return Ok((SCOPE_CLIENTS.to_string(), ids));
     }
     for client_id in client_ids {
-        crate::scope::require_client_in_scope(repository, Some(&AuthenticatedPrincipal {
-            username: filter.username.clone(),
-            role: filter.role.clone(),
-        }), client_id.trim()).await?;
+        crate::scope::require_client_in_scope(
+            repository,
+            Some(&AuthenticatedPrincipal {
+                username: filter.username.clone(),
+                role: filter.role.clone(),
+            }),
+            client_id.trim(),
+        )
+        .await?;
     }
     Ok((target_scope.to_string(), client_ids.to_vec()))
+}
+
+pub(crate) async fn resolve_alert_targets(
+    repository: &ClientRepository,
+    target_scope: &str,
+    client_ids: &[String],
+    target_value: Option<&str>,
+) -> Result<(String, Vec<String>, Option<String>), (StatusCode, String)> {
+    match target_scope {
+        SCOPE_ALL => Ok((SCOPE_ALL.to_string(), Vec::new(), None)),
+        SCOPE_CLIENTS => Ok((
+            SCOPE_CLIENTS.to_string(),
+            client_ids.to_vec(),
+            target_value.map(ToOwned::to_owned),
+        )),
+        SCOPE_SITE | SCOPE_BUILDING => {
+            let value = target_value
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .ok_or_else(|| {
+                    http_error(
+                        StatusCode::BAD_REQUEST,
+                        "target_value is required when target_scope is site or building",
+                    )
+                })?;
+            let ids = clients_for_tag(repository, target_scope, value).await?;
+            if ids.is_empty() {
+                return Err(http_error(
+                    StatusCode::BAD_REQUEST,
+                    "no clients match that site or building tag",
+                ));
+            }
+            Ok((SCOPE_CLIENTS.to_string(), ids, Some(value.to_string())))
+        }
+        _ => Err(http_error(StatusCode::BAD_REQUEST, "invalid target_scope")),
+    }
+}
+
+pub(crate) async fn clients_for_tag(
+    repository: &ClientRepository,
+    scope: &str,
+    value: &str,
+) -> Result<Vec<String>, (StatusCode, String)> {
+    let column = if scope == SCOPE_BUILDING {
+        "building"
+    } else {
+        "site"
+    };
+    let sql = format!("SELECT id FROM clients WHERE {column}=$1 ORDER BY id LIMIT 10000");
+    let rows = store(repository)
+        .db()
+        .await
+        .map_err(|_| internal())?
+        .query(&sql, &[&value])
+        .await
+        .map_err(|_| internal())?;
+    rows.into_iter()
+        .map(|row| row.try_get(0).map_err(|_| internal()))
+        .collect()
 }
 
 pub(crate) async fn create_alert_record(
@@ -779,6 +874,15 @@ pub(crate) async fn create_alert_record(
     {
         if let Some(existing) =
             find_alert_by_external_id(repository, webhook_id, external_id).await?
+        {
+            return Ok(existing);
+        }
+    }
+    if let (Some(feed_id), Some(external_id)) =
+        (spec.cap_feed_id.as_deref(), spec.external_id.as_deref())
+    {
+        if let Some(existing) =
+            find_alert_by_cap_external_id(repository, feed_id, external_id).await?
         {
             return Ok(existing);
         }
@@ -803,7 +907,7 @@ pub(crate) async fn create_alert_record(
     let db = store(repository).db().await.map_err(|_| internal())?;
     let insert = db
         .execute(
-            "INSERT INTO emergency_alerts (id, title, severity, message_json, layout_id, target_scope, target_value, source, triggered_by, triggered_at, expires_at, cleared_at, cleared_by, priority, version, external_id, webhook_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,NULL,$12,1,$13,$14)",
+            "INSERT INTO emergency_alerts (id, title, severity, message_json, layout_id, target_scope, target_value, source, triggered_by, triggered_at, expires_at, cleared_at, cleared_by, priority, version, external_id, webhook_id, cap_feed_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,NULL,$12,1,$13,$14,$15)",
             &[
                 &id,
                 &spec.title,
@@ -811,7 +915,7 @@ pub(crate) async fn create_alert_record(
                 &message_json,
                 &spec.layout_id,
                 &spec.target_scope,
-                &Option::<String>::None,
+                &spec.target_value,
                 &spec.source,
                 &spec.triggered_by,
                 &now,
@@ -819,6 +923,7 @@ pub(crate) async fn create_alert_record(
                 &spec.priority,
                 &spec.external_id,
                 &spec.webhook_id,
+                &spec.cap_feed_id,
             ],
         )
         .await;
@@ -829,6 +934,17 @@ pub(crate) async fn create_alert_record(
             if is_unique_violation(&error) {
                 if let Some(existing) =
                     find_alert_by_external_id(repository, webhook_id, external_id).await?
+                {
+                    return Ok(existing);
+                }
+            }
+        }
+        if let (Some(feed_id), Some(external_id)) =
+            (spec.cap_feed_id.as_deref(), spec.external_id.as_deref())
+        {
+            if is_unique_violation(&error) {
+                if let Some(existing) =
+                    find_alert_by_cap_external_id(repository, feed_id, external_id).await?
                 {
                     return Ok(existing);
                 }
@@ -866,6 +982,106 @@ async fn find_alert_by_external_id(
         alert.webhook_id.as_deref() == Some(webhook_id)
             && alert.external_id.as_deref() == Some(external_id)
     }))
+}
+
+pub(crate) async fn find_alert_by_cap_external_id(
+    repository: &ClientRepository,
+    feed_id: &str,
+    external_id: &str,
+) -> Result<Option<EmergencyAlertRow>, (StatusCode, String)> {
+    let alerts = load_alert_rows(repository).await.map_err(|_| internal())?;
+    Ok(alerts.into_iter().find(|alert| {
+        alert.cap_feed_id.as_deref() == Some(feed_id)
+            && alert.external_id.as_deref() == Some(external_id)
+    }))
+}
+
+pub(crate) async fn find_active_cap_alert(
+    repository: &ClientRepository,
+    feed_id: &str,
+    identifiers: &[String],
+) -> Result<Option<EmergencyAlertRow>, (StatusCode, String)> {
+    let now = Utc::now().to_rfc3339();
+    let alerts = load_alert_rows(repository).await.map_err(|_| internal())?;
+    Ok(alerts.into_iter().find(|alert| {
+        alert.cap_feed_id.as_deref() == Some(feed_id)
+            && alert_is_active(alert, &now)
+            && alert
+                .external_id
+                .as_deref()
+                .is_some_and(|id| identifiers.iter().any(|wanted| wanted == id))
+    }))
+}
+
+pub(crate) async fn update_alert_record(
+    repository: &ClientRepository,
+    id: &str,
+    spec: &CreateAlertSpec,
+) -> Result<EmergencyAlertRow, (StatusCode, String)> {
+    if id.trim().is_empty() || id.len() > 128 {
+        return Err(http_error(StatusCode::BAD_REQUEST, "invalid alert id"));
+    }
+    let colors = spec
+        .template
+        .as_ref()
+        .map(|item| item.colors.clone())
+        .unwrap_or(EmergencyColors {
+            background: "#7f1d1d".into(),
+            foreground: "#ffffff".into(),
+            accent: "#fecaca".into(),
+        });
+    let message_json = serde_json::to_string(&EmergencyMessage {
+        text: spec.message.clone(),
+        template: spec.template.as_ref().map(|item| item.id.clone()),
+        colors: Some(colors),
+    })
+    .map_err(|_| internal())?;
+    let db = store(repository).db().await.map_err(|_| internal())?;
+    let updated = db
+        .execute(
+            "UPDATE emergency_alerts SET title=$1, severity=$2, message_json=$3, layout_id=$4, target_scope=$5, target_value=$6, expires_at=$7, priority=$8, external_id=$9, version=version+1 WHERE id=$10 AND cleared_at IS NULL",
+            &[
+                &spec.title,
+                &spec.severity,
+                &message_json,
+                &spec.layout_id,
+                &spec.target_scope,
+                &spec.target_value,
+                &spec.expires_at,
+                &spec.priority,
+                &spec.external_id,
+                &id,
+            ],
+        )
+        .await
+        .map_err(|_| internal())?;
+    if updated == 0 {
+        return Err(http_error(StatusCode::NOT_FOUND, "active alert not found"));
+    }
+    db.execute(
+        "DELETE FROM emergency_alert_targets WHERE alert_id=$1",
+        &[&id],
+    )
+    .await
+    .map_err(|_| internal())?;
+    if spec.target_scope == SCOPE_CLIENTS {
+        for client_id in &spec.client_ids {
+            let client_id = client_id.trim();
+            let display_index = spec.display_index.map(|value| value as i32);
+            db.execute(
+                "INSERT INTO emergency_alert_targets (alert_id, client_id, display_index) VALUES ($1,$2,$3)",
+                &[&id, &client_id, &display_index],
+            )
+            .await
+            .map_err(|_| internal())?;
+        }
+    }
+    crate::pg_notify::invalidate_all().await;
+    let alerts = load_alert_rows(repository).await.map_err(|_| internal())?;
+    alerts
+        .into_iter()
+        .find(|alert| alert.id == id)
+        .ok_or_else(internal)
 }
 
 fn is_unique_violation(error: &tokio_postgres::Error) -> bool {
@@ -920,7 +1136,9 @@ pub async fn clear_alert(
                 "scoped operators cannot clear an alert targeted at all clients",
             ));
         }
-        let targets = load_targets(&repository, &id).await.map_err(|_| internal())?;
+        let targets = load_targets(&repository, &id)
+            .await
+            .map_err(|_| internal())?;
         for (client_id, _) in &targets {
             crate::scope::require_client_in_scope(&repository, Some(&principal), client_id).await?;
         }
@@ -976,11 +1194,9 @@ pub async fn alert_status(
     principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<Value>, (StatusCode, String)> {
-    let filter = crate::scope::filter_from_principal(
-        &repository,
-        principal.as_ref().map(|Extension(p)| p),
-    )
-    .await?;
+    let filter =
+        crate::scope::filter_from_principal(&repository, principal.as_ref().map(|Extension(p)| p))
+            .await?;
     let now = Utc::now().to_rfc3339();
     let alerts = load_alert_rows(&repository).await.map_err(|_| internal())?;
     let alert = alerts
@@ -1173,6 +1389,7 @@ mod tests {
             version: 1,
             external_id: None,
             webhook_id: None,
+            cap_feed_id: None,
         }
     }
 
@@ -1319,6 +1536,8 @@ mod integration {
                 "emergency_alert_acks".to_string(),
                 "emergency_alert_targets".to_string(),
                 "emergency_alerts".to_string(),
+                "emergency_cap_area_mappings".to_string(),
+                "emergency_cap_feeds".to_string(),
                 "emergency_webhook_nonces".to_string(),
                 "emergency_webhooks".to_string()
             ]
@@ -1344,6 +1563,7 @@ mod integration {
                 layout_id: None,
                 target_scope: Some("all".into()),
                 client_ids: vec![],
+                target_value: None,
                 display_index: None,
                 expires_at: None,
                 priority: None,
@@ -1374,6 +1594,7 @@ mod integration {
                 layout_id: None,
                 target_scope: Some("clients".into()),
                 client_ids: vec!["player-b".into()],
+                target_value: None,
                 display_index: None,
                 expires_at: None,
                 priority: Some(10),
@@ -1484,6 +1705,7 @@ mod integration {
                 layout_id: None,
                 target_scope: Some("all".into()),
                 client_ids: vec![],
+                target_value: None,
                 display_index: None,
                 expires_at: Some(past),
                 priority: None,
@@ -1515,6 +1737,7 @@ mod integration {
                 layout_id: None,
                 target_scope: Some("all".into()),
                 client_ids: vec![],
+                target_value: None,
                 display_index: None,
                 expires_at: None,
                 priority: None,

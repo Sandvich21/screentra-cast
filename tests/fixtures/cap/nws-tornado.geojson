@@ -1,0 +1,39 @@
+{
+  "type": "FeatureCollection",
+  "features": [
+    {
+      "id": "https://api.weather.gov/alerts/urn:oid:2.49.0.1.840.0.nws-tornado-1",
+      "type": "Feature",
+      "geometry": {
+        "type": "Polygon",
+        "coordinates": [[
+          [-97.6, 35.4],
+          [-97.4, 35.4],
+          [-97.4, 35.6],
+          [-97.6, 35.6],
+          [-97.6, 35.4]
+        ]]
+      },
+      "properties": {
+        "id": "urn:oid:2.49.0.1.840.0.nws-tornado-1",
+        "event": "Tornado Warning",
+        "severity": "Extreme",
+        "urgency": "Immediate",
+        "certainty": "Observed",
+        "status": "Actual",
+        "messageType": "Alert",
+        "headline": "Tornado Warning for Oklahoma County",
+        "description": "A tornado has been spotted.",
+        "instruction": "Take shelter now.",
+        "sent": "2026-12-28T12:00:00-00:00",
+        "effective": "2026-12-28T12:00:00-00:00",
+        "onset": "2026-12-28T12:00:00-00:00",
+        "expires": "2026-12-28T18:00:00-00:00",
+        "geocode": {
+          "UGC": ["OKC109", "OKZ025"],
+          "SAME": ["040109"]
+        }
+      }
+    }
+  ]
+}

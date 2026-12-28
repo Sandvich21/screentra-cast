@@ -1260,6 +1260,8 @@ async fn handle_trigger(
             triggered_by: webhook.name.clone(),
             external_id,
             webhook_id: Some(webhook.id.clone()),
+            cap_feed_id: None,
+            target_value: webhook.default_target_value.clone(),
         },
     )
     .await?;
@@ -1686,6 +1688,7 @@ mod tests {
                 layout_id: None,
                 target_scope: Some("all".into()),
                 client_ids: vec![],
+                target_value: None,
                 display_index: None,
                 expires_at: None,
                 priority: None,

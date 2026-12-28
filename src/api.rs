@@ -1683,6 +1683,27 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/emergency/webhooks/{id}/rotate",
             post(crate::emergency_webhook::rotate_webhook),
         )
+        .route(
+            "/api/emergency/cap-feeds",
+            get(crate::emergency_cap::list_feeds)
+                .post(crate::emergency_cap::create_feed)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/emergency/cap-feeds/status",
+            get(crate::emergency_cap::feed_status),
+        )
+        .route(
+            "/api/emergency/cap-feeds/{id}",
+            get(crate::emergency_cap::get_feed)
+                .patch(crate::emergency_cap::patch_feed)
+                .delete(crate::emergency_cap::delete_feed)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/emergency/cap-feeds/{id}/test",
+            post(crate::emergency_cap::test_fetch),
+        )
         .route("/api/layouts", get(list_layouts).post(create_layout))
         .route(
             "/api/layouts/approvals",
