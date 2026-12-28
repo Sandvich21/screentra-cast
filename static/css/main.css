@@ -1949,6 +1949,60 @@ html[data-theme="classic"] {
 .emergency-status-offline { background: #3f3f46; color: #e4e4e7; }
 .emergency-status-unsupported { background: #7f1d1d; color: #fecaca; }
 .emergency-active-header { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
+.emergency-alerts-table, .emergency-webhooks-table { width: 100%; border-collapse: collapse; }
+.emergency-alerts-table th, .emergency-alerts-table td,
+.emergency-webhooks-table th, .emergency-webhooks-table td {
+  text-align: left;
+  padding: .45rem .5rem;
+  border-bottom: 1px solid var(--border, #30363d);
+}
+.emergency-webhook-actions { display: flex; flex-wrap: wrap; gap: .35rem; }
+.emergency-webhook-example {
+  white-space: pre-wrap;
+  background: #0d1117;
+  border: 1px solid var(--border, #30363d);
+  border-radius: 8px;
+  padding: .75rem;
+  overflow: auto;
+  font-size: .8rem;
+}
+.emergency-webhook-example-tabs { display: flex; gap: .5rem; margin: .5rem 0; }
+.emergency-webhook-check { display: flex; gap: .5rem; align-items: center; }
+.emergency-webhook-secret-dialog {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,.65);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1200;
+}
+.emergency-webhook-secret-dialog[hidden] { display: none; }
+.emergency-webhook-secret-card {
+  background: var(--bg-card, #161b22);
+  border: 1px solid var(--border, #30363d);
+  border-radius: 10px;
+  padding: 1.1rem 1.2rem;
+  max-width: 36rem;
+  width: calc(100% - 2rem);
+}
+.emergency-webhook-secret-card code {
+  display: block;
+  margin: .75rem 0;
+  padding: .6rem .7rem;
+  background: #0d1117;
+  border-radius: 8px;
+  word-break: break-all;
+}
+.emergency-webhook-secret-actions { display: flex; gap: .5rem; justify-content: flex-end; }
+.emergency-source-pill {
+  display: inline-block;
+  padding: .1rem .5rem;
+  border-radius: 999px;
+  font-size: .78rem;
+  background: #1e3a8a;
+  color: #bfdbfe;
+}
 .maintenance-read-only-banner strong {
   color: #fbbf24;
 }

@@ -281,6 +281,14 @@ fn is_open_path(path: &str, method: &str) -> bool {
     if method == "POST" && is_client_resource_path(path, &["emergency-ack"]) {
         return true;
     }
+    // Signed emergency webhook ingest authenticates with HMAC in the handler.
+    if method == "POST"
+        && (path == "/api/emergency/webhook"
+            || (path.starts_with("/api/emergency/webhook/")
+                && !path["/api/emergency/webhook/".len()..].contains('/')))
+    {
+        return true;
+    }
     // Player config fetches (read-only) are open so enrolled players still work
     // without a session. Player writes (assign layout, set command) stay gated.
     if method == "GET" && (path == "/uploads" || path.starts_with("/uploads/")) {
@@ -584,6 +592,9 @@ fn required_capability(path: &str, method: &str) -> &'static str {
         } else {
             "viewer"
         };
+    }
+    if path.starts_with("/api/emergency/webhooks") {
+        return "server_admin";
     }
     if path.starts_with("/api/emergency") {
         return if is_unsafe_method(method) {
@@ -918,6 +929,11 @@ mod authorization_tests {
         assert!(!is_open_path("/api/clients/example/nested/diagnostics-bundle", "POST"));
         assert!(is_open_path("/api/clients/example/emergency-ack", "POST"));
         assert!(!is_open_path("/api/clients/example/emergency-ack", "GET"));
+        assert!(is_open_path("/api/emergency/webhook", "POST"));
+        assert!(is_open_path("/api/emergency/webhook/ewh-1", "POST"));
+        assert!(!is_open_path("/api/emergency/webhook/ewh-1", "GET"));
+        assert!(!is_open_path("/api/emergency/webhooks", "GET"));
+        assert!(!is_open_path("/api/emergency/webhooks", "POST"));
         assert!(is_open_path("/api/clients/example/enroll", "POST"));
         assert!(!is_open_path("/api/clients/example/nested/enroll", "POST"));
         assert!(is_open_path("/clients/example/screenshot", "POST"));
@@ -1119,6 +1135,13 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/emergency/alerts", "GET"), "viewer");
         assert_eq!(required_capability("/api/emergency/alerts", "POST"), "control_displays");
         assert_eq!(required_capability("/api/emergency/alerts/one/clear", "POST"), "control_displays");
+        assert_eq!(required_capability("/api/emergency/webhooks", "GET"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/webhooks", "POST"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/webhooks/one", "PATCH"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/webhooks/one", "DELETE"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/webhooks/one/rotate", "POST"), "server_admin");
+        assert!(!role_has_capability("operator", "server_admin"));
+        assert!(!role_has_capability("viewer", "server_admin"));
         assert!(role_has_capability("operator", "control_displays"));
         assert!(!role_has_capability("viewer", "control_displays"));
         assert_eq!(required_capability("/api/system/maintenance", "GET"), "server_admin");

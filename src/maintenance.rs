@@ -336,6 +336,9 @@ pub fn request_allowed(method: &Method, path: &str) -> bool {
         || is_client_path(path, &["emergency-ack"])
         || path == "/api/emergency/alerts"
         || (path.starts_with("/api/emergency/alerts/") && path.ends_with("/clear"))
+        || path == "/api/emergency/webhook"
+        || (path.starts_with("/api/emergency/webhook/")
+            && !path["/api/emergency/webhook/".len()..].contains('/'))
         || is_screenshot_post(path)
 }
 
@@ -566,6 +569,12 @@ mod tests {
         assert!(request_allowed(&Method::POST, "/player.html"));
         assert!(request_allowed(&Method::POST, "/api/auth/login"));
         assert!(request_allowed(&Method::POST, "/api/auth/logout"));
+        assert!(request_allowed(&Method::POST, "/api/emergency/webhook"));
+        assert!(request_allowed(
+            &Method::POST,
+            "/api/emergency/webhook/ewh-1"
+        ));
+        assert!(request_allowed(&Method::POST, "/api/emergency/alerts"));
         assert!(request_allowed(&Method::POST, "/api/backups"));
         assert!(request_allowed(&Method::POST, "/api/setup"));
         assert!(request_allowed(

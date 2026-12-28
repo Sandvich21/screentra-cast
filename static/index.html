@@ -3,7 +3,7 @@
 <head><meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Digital Signage — Layout Editor</title>
-    <link rel="stylesheet" href="/css/main.css?v=20261228-emergency">
+    <link rel="stylesheet" href="/css/main.css?v=20261228-webhook">
     <link rel="stylesheet" href="/css/editor.css?v=20261222-widget-data-scope">
     <link rel="stylesheet" href="/css/interactive-widgets.css?v=20261223-required-fields">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261222-data-pill-all">
@@ -704,7 +704,60 @@
                     <div id="emergency-active-summary"></div>
                     <h3>Screen status</h3>
                     <div id="emergency-status-table"></div>
+                    <h3>Alerts</h3>
+                    <div id="emergency-alerts-list"></div>
                 </section>
+                <section class="emergency-card" id="emergency-webhooks-card" hidden>
+                    <h2>Webhooks</h2>
+                    <p class="text-dim">Administrators can create signed webhook integrations that trigger or clear alerts. The secret is shown once.</p>
+                    <form id="emergency-webhook-form" class="emergency-trigger-form">
+                        <label>Name
+                            <input id="emergency-webhook-name" class="select" type="text" maxlength="80" required>
+                        </label>
+                        <label>Allowed templates
+                            <select id="emergency-webhook-templates" class="select" multiple size="5"></select>
+                        </label>
+                        <label>Allowed actions
+                            <select id="emergency-webhook-actions" class="select">
+                                <option value="trigger,clear">Trigger and clear</option>
+                                <option value="trigger">Trigger only</option>
+                                <option value="clear">Clear only</option>
+                            </select>
+                        </label>
+                        <label>Default targets
+                            <select id="emergency-webhook-scope" class="select">
+                                <option value="all">All clients</option>
+                                <option value="clients">Selected clients</option>
+                            </select>
+                        </label>
+                        <div id="emergency-webhook-client-picker" class="emergency-client-picker" hidden></div>
+                        <label>Max priority
+                            <input id="emergency-webhook-priority" class="select" type="number" min="0" max="1000" value="100">
+                        </label>
+                        <label class="emergency-webhook-check"><input id="emergency-webhook-clear-any" type="checkbox"> Allow clearing alerts this webhook did not create</label>
+                        <button type="submit" class="btn btn-primary" id="emergency-webhook-create-btn">Create webhook</button>
+                    </form>
+                    <div id="emergency-webhooks-list"></div>
+                    <h3>Signing example</h3>
+                    <p class="text-dim">HMAC-SHA256 over <code>timestamp.nonce.raw_body</code>. Send <code>X-Screentra-Timestamp</code>, <code>X-Screentra-Nonce</code>, and <code>X-Screentra-Signature: sha256=&lt;hex&gt;</code>.</p>
+                    <div class="emergency-webhook-example-tabs">
+                        <button type="button" class="btn btn-secondary" id="emergency-webhook-copy-curl">Copy curl</button>
+                        <button type="button" class="btn btn-secondary" id="emergency-webhook-copy-python">Copy Python</button>
+                    </div>
+                    <pre id="emergency-webhook-curl" class="emergency-webhook-example"></pre>
+                    <pre id="emergency-webhook-python" class="emergency-webhook-example"></pre>
+                </section>
+                <div id="emergency-webhook-secret-dialog" class="emergency-webhook-secret-dialog" hidden>
+                    <div class="emergency-webhook-secret-card" role="dialog" aria-labelledby="emergency-webhook-secret-title">
+                        <h2 id="emergency-webhook-secret-title">Webhook secret</h2>
+                        <p>Copy this secret now. It is stored encrypted and will not be shown again.</p>
+                        <code id="emergency-webhook-secret-value"></code>
+                        <div class="emergency-webhook-secret-actions">
+                            <button type="button" class="btn btn-primary" id="emergency-webhook-secret-copy">Copy secret</button>
+                            <button type="button" class="btn btn-secondary" id="emergency-webhook-secret-close">Close</button>
+                        </div>
+                    </div>
+                </div>
             </div>
 
             <div id="page-printers" class="page">
@@ -1369,7 +1422,7 @@
 
     <script defer src="/js/auth.js?v=20261105130000-stepup-http-fix"></script>
     <script defer src="/js/traffic-runtime.js?v=20261011140500-manual-traffic-closure-classification"></script>
-    <script defer src="/js/api.js?v=20261228-emergency"></script>
+    <script defer src="/js/api.js?v=20261228-webhook"></script>
     <script src="/js/filebrowser.js?v=1789404930"></script>
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
@@ -1404,7 +1457,7 @@
 <script defer src="/js/printers-admin.js?v=20261226-label-sizes"></script>
 <script defer src="/js/label-editor.js?v=20261223-templates"></script>
 <script defer src="/js/templates-page.js?v=20261223-templates3"></script>
-<script defer src="/js/emergency-admin.js?v=20261228-emergency"></script>
+<script defer src="/js/emergency-admin.js?v=20261228-webhook"></script>
 <script defer src="/js/app.js?v=20261228-emergency"></script>
 <script defer src="/js/data-tables.js?v=20261226-gdir-system"></script>
 

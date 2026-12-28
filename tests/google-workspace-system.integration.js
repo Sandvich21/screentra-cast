@@ -17,7 +17,7 @@ assert(index.includes('id="google-directory-root"'), 'Google Workspace controls 
 assert(index.includes('google-directory-admin.js?v=20261226-gdir-system'), 'google directory cache bust');
 assert(index.includes('app.js?v=20261228-emergency'), 'app.js cache bust');
 assert(index.includes('data-tables.js?v=20261226-gdir-system'), 'data tables cache bust');
-assert(index.includes('main.css?v=20261228-emergency'), 'main.css cache bust');
+assert(index.includes('main.css?v=20261228-webhook'), 'main.css cache bust');
 
 const admin = read('static/js/google-directory-admin.js');
 assert(admin.includes("document.getElementById('google-directory-root')"), 'admin UI still targets google-directory-root');

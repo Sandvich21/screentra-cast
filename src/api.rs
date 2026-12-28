@@ -1657,6 +1657,32 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/clients/{id}/emergency-ack",
             post(crate::emergency::post_ack).layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/api/emergency/webhook",
+            post(crate::emergency_webhook::ingest_webhook)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/emergency/webhook/{id}",
+            post(crate::emergency_webhook::ingest_webhook_with_id)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/emergency/webhooks",
+            get(crate::emergency_webhook::list_webhooks)
+                .post(crate::emergency_webhook::create_webhook)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/emergency/webhooks/{id}",
+            axum::routing::patch(crate::emergency_webhook::patch_webhook)
+                .delete(crate::emergency_webhook::delete_webhook)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/emergency/webhooks/{id}/rotate",
+            post(crate::emergency_webhook::rotate_webhook),
+        )
         .route("/api/layouts", get(list_layouts).post(create_layout))
         .route(
             "/api/layout-folders",

@@ -45,6 +45,7 @@ mod state_store;
 mod maintenance;
 mod content_expiry;
 mod emergency;
+mod emergency_webhook;
 mod prefetch;
 mod display_watchdog;
 mod client_diagnostics;
