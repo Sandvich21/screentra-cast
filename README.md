@@ -256,7 +256,7 @@ the old `sqlite` value is refused at start-up.
 Durable server state is split on purpose. Postgres holds layouts, clients,
 sessions, add-on key/value rows, and each client's latest add-on status report
 (`client_addon_status`). Signed add-on packages (`addons-v2/`, `addons/`),
-secrets and keys (`addon-secrets/`, `signing.key`, `google-directory.key`,
+secrets and keys (`addon-secrets/`, `signing.key`, `google-directory.key`, `emergency-webhook.key`,
 `esign/google-service-account.json`), `esign/pdfs`, `certs`, and media stay on
 disk and are included in the existing full backup archive. In-memory nudge
 observations and screenshots are not restored onto a promoted standby; clients

@@ -1,8 +1,8 @@
 //! Core emergency alerts: model, templates, targeting, delivery, and acks.
 //!
 //! All emergency alerting lives in core. Delivery is on the next player
-//! check-in (register or config). `source` is `manual` today so webhook, CAP,
-//! and NWS ingest can plug in later without a schema change. `target_scope`
+//! check-in (register or config). `source` is `manual` or `webhook`; CAP and
+//! NWS ingest can plug in later without a schema change. `target_scope`
 //! is `all` or `clients`; tags can be added later as another scope.
 
 use axum::{
@@ -22,6 +22,7 @@ use crate::content_expiry::parse_timestamp_utc;
 use crate::middleware::AuthenticatedPrincipal;
 
 pub const SOURCE_MANUAL: &str = "manual";
+pub const SOURCE_WEBHOOK: &str = "webhook";
 pub const SCOPE_ALL: &str = "all";
 pub const SCOPE_CLIENTS: &str = "clients";
 pub const ACK_RECEIVED: &str = "received";
@@ -80,6 +81,27 @@ pub struct EmergencyAlertRow {
     pub cleared_by: Option<String>,
     pub priority: i32,
     pub version: i32,
+    pub external_id: Option<String>,
+    pub webhook_id: Option<String>,
+}
+
+/// Shared create payload used by the admin trigger and webhook ingest.
+#[derive(Debug, Clone)]
+pub struct CreateAlertSpec {
+    pub title: String,
+    pub message: String,
+    pub severity: String,
+    pub template: Option<EmergencyTemplate>,
+    pub layout_id: Option<String>,
+    pub target_scope: String,
+    pub client_ids: Vec<String>,
+    pub display_index: Option<i64>,
+    pub expires_at: Option<String>,
+    pub priority: i32,
+    pub source: String,
+    pub triggered_by: String,
+    pub external_id: Option<String>,
+    pub webhook_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -285,7 +307,9 @@ pub fn delivery_from_alert(alert: &EmergencyAlertRow) -> EmergencyDelivery {
     }
 }
 
-fn store(repository: &ClientRepository) -> std::sync::Arc<crate::postgres::PostgresStore> {
+pub(crate) fn store(
+    repository: &ClientRepository,
+) -> std::sync::Arc<crate::postgres::PostgresStore> {
     repository.postgres_store()
 }
 
@@ -306,12 +330,14 @@ pub async fn persist_emergency_capable(
     Ok(())
 }
 
-async fn load_alert_rows(repository: &ClientRepository) -> Result<Vec<EmergencyAlertRow>, String> {
+pub(crate) async fn load_alert_rows(
+    repository: &ClientRepository,
+) -> Result<Vec<EmergencyAlertRow>, String> {
     let rows = store(repository)
         .db()
         .await?
         .query(
-            "SELECT id, title, severity, message_json, layout_id, target_scope, target_value, source, triggered_by, triggered_at, expires_at, cleared_at, cleared_by, priority, version FROM emergency_alerts ORDER BY triggered_at DESC LIMIT 200",
+            "SELECT id, title, severity, message_json, layout_id, target_scope, target_value, source, triggered_by, triggered_at, expires_at, cleared_at, cleared_by, priority, version, external_id, webhook_id FROM emergency_alerts ORDER BY triggered_at DESC LIMIT 200",
             &[],
         )
         .await
@@ -334,6 +360,8 @@ async fn load_alert_rows(repository: &ClientRepository) -> Result<Vec<EmergencyA
                 cleared_by: row.try_get(12).map_err(|e| e.to_string())?,
                 priority: row.try_get(13).map_err(|e| e.to_string())?,
                 version: row.try_get(14).map_err(|e| e.to_string())?,
+                external_id: row.try_get(15).map_err(|e| e.to_string())?,
+                webhook_id: row.try_get(16).map_err(|e| e.to_string())?,
             })
         })
         .collect()
@@ -414,7 +442,7 @@ pub fn next_checkin_for_emergency(policy: &CheckinPolicy, emergency_active: bool
     }
 }
 
-fn alert_to_json(alert: &EmergencyAlertRow, now: &str) -> Value {
+pub(crate) fn alert_to_json(alert: &EmergencyAlertRow, now: &str) -> Value {
     let delivery = delivery_from_alert(alert);
     json!({
         "id": alert.id,
@@ -435,15 +463,17 @@ fn alert_to_json(alert: &EmergencyAlertRow, now: &str) -> Value {
         "cleared_by": alert.cleared_by,
         "priority": alert.priority,
         "version": alert.version,
+        "external_id": alert.external_id,
+        "webhook_id": alert.webhook_id,
         "active": alert_is_active(alert, now),
     })
 }
 
-fn http_error(status: StatusCode, message: impl Into<String>) -> (StatusCode, String) {
+pub(crate) fn http_error(status: StatusCode, message: impl Into<String>) -> (StatusCode, String) {
     (status, message.into())
 }
 
-fn internal() -> (StatusCode, String) {
+pub(crate) fn internal() -> (StatusCode, String) {
     http_error(StatusCode::INTERNAL_SERVER_ERROR, "Internal server error")
 }
 
@@ -600,63 +630,39 @@ pub async fn trigger_alert(
         .or_else(|| template.as_ref().map(|item| item.priority))
         .unwrap_or(50)
         .clamp(0, 1000);
-    let colors = template
-        .as_ref()
-        .map(|item| item.colors.clone())
-        .unwrap_or(EmergencyColors {
-            background: "#7f1d1d".into(),
-            foreground: "#ffffff".into(),
-            accent: "#fecaca".into(),
-        });
-    let message_json = serde_json::to_string(&EmergencyMessage {
-        text: message,
-        template: template.as_ref().map(|item| item.id.clone()),
-        colors: Some(colors),
-    })
-    .map_err(|_| internal())?;
-    let id = format!("emg-{}", Uuid::new_v4().simple());
-    let now = Utc::now().to_rfc3339();
-    let db = store(&repository).db().await.map_err(|_| internal())?;
-    db.execute(
-        "INSERT INTO emergency_alerts (id, title, severity, message_json, layout_id, target_scope, target_value, source, triggered_by, triggered_at, expires_at, cleared_at, cleared_by, priority, version) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,NULL,$12,1)",
-        &[
-            &id,
-            &title,
-            &severity,
-            &message_json,
-            &layout_id,
-            &target_scope,
-            &Option::<String>::None,
-            &source,
-            &principal.username,
-            &now,
-            &expires_at,
-            &priority,
-        ],
-    )
-    .await
-    .map_err(|_| internal())?;
     if target_scope == SCOPE_CLIENTS {
         for client_id in &payload.client_ids {
             let client_id = client_id.trim();
             if client_id.is_empty() || client_id.len() > 128 {
                 return Err(http_error(StatusCode::BAD_REQUEST, "invalid client_id"));
             }
-            let display_index = payload.display_index.map(|value| value as i32);
-            db.execute(
-                "INSERT INTO emergency_alert_targets (alert_id, client_id, display_index) VALUES ($1,$2,$3)",
-                &[&id, &client_id, &display_index],
-            )
-            .await
-            .map_err(|_| internal())?;
         }
     }
-    crate::pg_notify::invalidate_all().await;
+    let created = create_alert_record(
+        &repository,
+        CreateAlertSpec {
+            title: title.clone(),
+            message,
+            severity: severity.clone(),
+            template: template.clone(),
+            layout_id,
+            target_scope: target_scope.clone(),
+            client_ids: payload.client_ids.clone(),
+            display_index: payload.display_index,
+            expires_at,
+            priority,
+            source: source.clone(),
+            triggered_by: principal.username.clone(),
+            external_id: None,
+            webhook_id: None,
+        },
+    )
+    .await?;
     audit(
         &repository,
         &principal,
         "emergency.trigger",
-        &id,
+        &created.id,
         json!({
             "title": title,
             "severity": severity,
@@ -666,28 +672,134 @@ pub async fn trigger_alert(
         }),
     )
     .await;
-    let alerts = load_alert_rows(&repository).await.map_err(|_| internal())?;
-    let created = alerts
-        .iter()
-        .find(|alert| alert.id == id)
-        .ok_or_else(internal)?;
-    Ok(AxumJson(alert_to_json(created, &now)))
+    let now = Utc::now().to_rfc3339();
+    Ok(AxumJson(alert_to_json(&created, &now)))
 }
 
-pub async fn clear_alert(
-    State(repository): State<ClientRepository>,
-    Extension(principal): Extension<AuthenticatedPrincipal>,
-    Path(id): Path<String>,
-) -> Result<AxumJson<Value>, (StatusCode, String)> {
+pub(crate) async fn create_alert_record(
+    repository: &ClientRepository,
+    spec: CreateAlertSpec,
+) -> Result<EmergencyAlertRow, (StatusCode, String)> {
+    if spec.target_scope == SCOPE_CLIENTS {
+        for client_id in &spec.client_ids {
+            let client_id = client_id.trim();
+            if client_id.is_empty() || client_id.len() > 128 {
+                return Err(http_error(StatusCode::BAD_REQUEST, "invalid client_id"));
+            }
+        }
+    }
+    if let (Some(webhook_id), Some(external_id)) =
+        (spec.webhook_id.as_deref(), spec.external_id.as_deref())
+    {
+        if let Some(existing) =
+            find_alert_by_external_id(repository, webhook_id, external_id).await?
+        {
+            return Ok(existing);
+        }
+    }
+    let colors = spec
+        .template
+        .as_ref()
+        .map(|item| item.colors.clone())
+        .unwrap_or(EmergencyColors {
+            background: "#7f1d1d".into(),
+            foreground: "#ffffff".into(),
+            accent: "#fecaca".into(),
+        });
+    let message_json = serde_json::to_string(&EmergencyMessage {
+        text: spec.message.clone(),
+        template: spec.template.as_ref().map(|item| item.id.clone()),
+        colors: Some(colors),
+    })
+    .map_err(|_| internal())?;
+    let id = format!("emg-{}", Uuid::new_v4().simple());
+    let now = Utc::now().to_rfc3339();
+    let db = store(repository).db().await.map_err(|_| internal())?;
+    let insert = db
+        .execute(
+            "INSERT INTO emergency_alerts (id, title, severity, message_json, layout_id, target_scope, target_value, source, triggered_by, triggered_at, expires_at, cleared_at, cleared_by, priority, version, external_id, webhook_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,NULL,NULL,$12,1,$13,$14)",
+            &[
+                &id,
+                &spec.title,
+                &spec.severity,
+                &message_json,
+                &spec.layout_id,
+                &spec.target_scope,
+                &Option::<String>::None,
+                &spec.source,
+                &spec.triggered_by,
+                &now,
+                &spec.expires_at,
+                &spec.priority,
+                &spec.external_id,
+                &spec.webhook_id,
+            ],
+        )
+        .await;
+    if let Err(error) = insert {
+        if let (Some(webhook_id), Some(external_id)) =
+            (spec.webhook_id.as_deref(), spec.external_id.as_deref())
+        {
+            if is_unique_violation(&error) {
+                if let Some(existing) =
+                    find_alert_by_external_id(repository, webhook_id, external_id).await?
+                {
+                    return Ok(existing);
+                }
+            }
+        }
+        return Err(internal());
+    }
+    if spec.target_scope == SCOPE_CLIENTS {
+        for client_id in &spec.client_ids {
+            let client_id = client_id.trim();
+            let display_index = spec.display_index.map(|value| value as i32);
+            db.execute(
+                "INSERT INTO emergency_alert_targets (alert_id, client_id, display_index) VALUES ($1,$2,$3)",
+                &[&id, &client_id, &display_index],
+            )
+            .await
+            .map_err(|_| internal())?;
+        }
+    }
+    crate::pg_notify::invalidate_all().await;
+    let alerts = load_alert_rows(repository).await.map_err(|_| internal())?;
+    alerts
+        .into_iter()
+        .find(|alert| alert.id == id)
+        .ok_or_else(internal)
+}
+
+async fn find_alert_by_external_id(
+    repository: &ClientRepository,
+    webhook_id: &str,
+    external_id: &str,
+) -> Result<Option<EmergencyAlertRow>, (StatusCode, String)> {
+    let alerts = load_alert_rows(repository).await.map_err(|_| internal())?;
+    Ok(alerts.into_iter().find(|alert| {
+        alert.webhook_id.as_deref() == Some(webhook_id)
+            && alert.external_id.as_deref() == Some(external_id)
+    }))
+}
+
+fn is_unique_violation(error: &tokio_postgres::Error) -> bool {
+    error.code().is_some_and(|code| code.code() == "23505")
+}
+
+pub(crate) async fn clear_alert_record(
+    repository: &ClientRepository,
+    id: &str,
+    cleared_by: &str,
+) -> Result<EmergencyAlertRow, (StatusCode, String)> {
     if id.trim().is_empty() || id.len() > 128 {
         return Err(http_error(StatusCode::BAD_REQUEST, "invalid alert id"));
     }
     let now = Utc::now().to_rfc3339();
-    let db = store(&repository).db().await.map_err(|_| internal())?;
+    let db = store(repository).db().await.map_err(|_| internal())?;
     let updated = db
         .execute(
             "UPDATE emergency_alerts SET cleared_at=$1, cleared_by=$2, version=version+1 WHERE id=$3 AND cleared_at IS NULL",
-            &[&now, &principal.username, &id],
+            &[&now, &cleared_by, &id],
         )
         .await
         .map_err(|_| internal())?;
@@ -695,6 +807,19 @@ pub async fn clear_alert(
         return Err(http_error(StatusCode::NOT_FOUND, "active alert not found"));
     }
     crate::pg_notify::invalidate_all().await;
+    let alerts = load_alert_rows(repository).await.map_err(|_| internal())?;
+    alerts
+        .into_iter()
+        .find(|alert| alert.id == id)
+        .ok_or_else(internal)
+}
+
+pub async fn clear_alert(
+    State(repository): State<ClientRepository>,
+    Extension(principal): Extension<AuthenticatedPrincipal>,
+    Path(id): Path<String>,
+) -> Result<AxumJson<Value>, (StatusCode, String)> {
+    let cleared = clear_alert_record(&repository, &id, &principal.username).await?;
     audit(
         &repository,
         &principal,
@@ -703,12 +828,8 @@ pub async fn clear_alert(
         json!({ "cleared_by": principal.username }),
     )
     .await;
-    let alerts = load_alert_rows(&repository).await.map_err(|_| internal())?;
-    let cleared = alerts
-        .iter()
-        .find(|alert| alert.id == id)
-        .ok_or_else(internal)?;
-    Ok(AxumJson(alert_to_json(cleared, &now)))
+    let now = Utc::now().to_rfc3339();
+    Ok(AxumJson(alert_to_json(&cleared, &now)))
 }
 
 fn client_is_online(last_seen: &str) -> bool {
@@ -927,6 +1048,8 @@ mod tests {
             cleared_by: None,
             priority,
             version: 1,
+            external_id: None,
+            webhook_id: None,
         }
     }
 
@@ -1059,7 +1182,7 @@ mod integration {
             .await
             .unwrap()
             .query(
-                "SELECT table_name FROM information_schema.tables WHERE table_name LIKE 'emergency_alert%' ORDER BY table_name",
+                "SELECT table_name FROM information_schema.tables WHERE table_name LIKE 'emergency_%' ORDER BY table_name",
                 &[],
             )
             .await
@@ -1072,7 +1195,9 @@ mod integration {
             vec![
                 "emergency_alert_acks".to_string(),
                 "emergency_alert_targets".to_string(),
-                "emergency_alerts".to_string()
+                "emergency_alerts".to_string(),
+                "emergency_webhook_nonces".to_string(),
+                "emergency_webhooks".to_string()
             ]
         );
     }

@@ -30,7 +30,7 @@ assert.match(api, /async getClientDiagnosticsBundles\(clientId\)/);
 assert.match(api, /async downloadClientDiagnosticsBundle\(clientId, bundleId\)/);
 assert.match(api, /\/diagnostics-bundles\/\$\{encodeURIComponent\(bundleId\)\}\/download/);
 assert.match(html, /app\.js\?v=20261228-emergency/);
-assert.match(html, /api\.js\?v=20261228-emergency/);
+assert.match(html, /api\.js\?v=20261228-webhook/);
 assert.match(css, /\.client-diagbundle-row/);
 assert.match(server, /"pull_logs"/);
 assert.match(server, /"clear_cache"/);

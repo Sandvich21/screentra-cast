@@ -39,6 +39,7 @@ These stay on disk by design and are included in the full backup archive:
 
 - Signed add-on packages: `addons-v2/`, `addons/`
 - Secrets and keys: `addon-secrets/`, `signing.key`, `google-directory.key`,
+  `emergency-webhook.key`,
   `esign/google-service-account.json`
 - `esign/pdfs`
 - `certs`

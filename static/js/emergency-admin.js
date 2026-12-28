@@ -7,10 +7,95 @@
     });
   }
 
-  function canControl() {
+  function currentRole() {
     var role = (window.Auth && Auth.role) || (document.getElementById('account-menu-role') || {}).textContent || '';
-    role = String(role).toLowerCase();
+    return String(role).toLowerCase();
+  }
+
+  async function resolveRole() {
+    try {
+      if (window.API && typeof API.getAccount === 'function') {
+        var account = await API.getAccount();
+        if (account && account.role) {
+          var roleEl = document.getElementById('account-menu-role');
+          var nameEl = document.getElementById('account-menu-name');
+          if (roleEl) roleEl.textContent = account.role;
+          if (nameEl && account.username) nameEl.textContent = account.username;
+          return String(account.role).toLowerCase();
+        }
+      }
+    } catch (_e) { /* fall back to the cached label */ }
+    return currentRole();
+  }
+
+  function canControl() {
+    var role = currentRole();
     return role.indexOf('admin') !== -1 || role.indexOf('operator') !== -1;
+  }
+
+  function isAdmin() {
+    return currentRole().indexOf('admin') !== -1;
+  }
+
+  function alertSourceLabel(alert) {
+    if (!alert) return 'unknown';
+    if (alert.source === 'webhook') return alert.triggered_by || 'webhook';
+    if (alert.source === 'manual') return 'manual';
+    return alert.source || alert.triggered_by || 'unknown';
+  }
+
+  function curlExample() {
+    return [
+      'TIMESTAMP=$(date +%s)',
+      'NONCE=$(openssl rand -hex 16)',
+      'BODY=\'{"action":"trigger","template":"lockdown","external_id":"panel-1"}\'',
+      'SIG=$(printf \'%s.%s.%s\' "$TIMESTAMP" "$NONCE" "$BODY" | openssl dgst -sha256 -hmac "$SECRET" | awk \'{print $2}\')',
+      'curl -sS -X POST "$SERVER/api/emergency/webhook/$WEBHOOK_ID" \\',
+      '  -H "Content-Type: application/json" \\',
+      '  -H "X-Screentra-Timestamp: $TIMESTAMP" \\',
+      '  -H "X-Screentra-Nonce: $NONCE" \\',
+      '  -H "X-Screentra-Signature: sha256=$SIG" \\',
+      '  --data "$BODY"',
+    ].join('\n');
+  }
+
+  function pythonExample() {
+    return [
+      'import hashlib, hmac, json, os, time, urllib.request, uuid',
+      'secret = os.environ["SECRET"].encode()',
+      'webhook_id = os.environ["WEBHOOK_ID"]',
+      'server = os.environ["SERVER"].rstrip("/")',
+      'body = json.dumps({"action": "trigger", "template": "lockdown", "external_id": "panel-1"}, separators=(",", ":")).encode()',
+      'timestamp = str(int(time.time()))',
+      'nonce = uuid.uuid4().hex',
+      'signed = timestamp.encode() + b"." + nonce.encode() + b"." + body',
+      'signature = hmac.new(secret, signed, hashlib.sha256).hexdigest()',
+      'req = urllib.request.Request(',
+      '    server + "/api/emergency/webhook/" + webhook_id,',
+      '    data=body,',
+      '    headers={',
+      '        "Content-Type": "application/json",',
+      '        "X-Screentra-Timestamp": timestamp,',
+      '        "X-Screentra-Nonce": nonce,',
+      '        "X-Screentra-Signature": "sha256=" + signature,',
+      '    },',
+      '    method="POST",',
+      ')',
+      'print(urllib.request.urlopen(req).read().decode())',
+    ].join('\n');
+  }
+
+  async function copyText(value) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(value);
+      return;
+    }
+    var area = document.createElement('textarea');
+    area.value = value;
+    document.body.appendChild(area);
+    area.select();
+    document.execCommand('copy');
+    area.remove();
   }
 
   var EmergencyAdmin = {
@@ -18,6 +103,7 @@
     alerts: { active: [], recent: [], winning: null },
     status: null,
     selectedAlertId: null,
+    webhooks: [],
 
     async load() {
       await this.refresh();
@@ -48,6 +134,42 @@
         clearBtn.dataset.wired = '1';
         clearBtn.addEventListener('click', () => this.clearSelected());
       }
+      var webhookForm = document.getElementById('emergency-webhook-form');
+      if (webhookForm && !webhookForm.dataset.wired) {
+        webhookForm.dataset.wired = '1';
+        webhookForm.addEventListener('submit', (event) => {
+          event.preventDefault();
+          this.createWebhook();
+        });
+      }
+      var webhookScope = document.getElementById('emergency-webhook-scope');
+      if (webhookScope && !webhookScope.dataset.wired) {
+        webhookScope.dataset.wired = '1';
+        webhookScope.addEventListener('change', () => this.syncWebhookTargetUi());
+      }
+      var copyCurl = document.getElementById('emergency-webhook-copy-curl');
+      if (copyCurl && !copyCurl.dataset.wired) {
+        copyCurl.dataset.wired = '1';
+        copyCurl.addEventListener('click', () => copyText(curlExample()));
+      }
+      var copyPython = document.getElementById('emergency-webhook-copy-python');
+      if (copyPython && !copyPython.dataset.wired) {
+        copyPython.dataset.wired = '1';
+        copyPython.addEventListener('click', () => copyText(pythonExample()));
+      }
+      var copySecret = document.getElementById('emergency-webhook-secret-copy');
+      if (copySecret && !copySecret.dataset.wired) {
+        copySecret.dataset.wired = '1';
+        copySecret.addEventListener('click', () => {
+          var value = document.getElementById('emergency-webhook-secret-value');
+          copyText(value ? value.textContent : '');
+        });
+      }
+      var closeSecret = document.getElementById('emergency-webhook-secret-close');
+      if (closeSecret && !closeSecret.dataset.wired) {
+        closeSecret.dataset.wired = '1';
+        closeSecret.addEventListener('click', () => this.hideSecret());
+      }
     },
 
     async refresh() {
@@ -65,8 +187,10 @@
         }
         this.renderActive();
         this.renderStatus();
+        this.renderAlerts();
         this.syncTargetUi();
         await this.fillClients();
+        await this.refreshWebhooks();
       } catch (error) {
         var el = document.getElementById('emergency-page-error');
         if (el) el.textContent = error.message || 'Could not load emergency alerts';
@@ -82,6 +206,12 @@
       }).join('');
       if (current) picker.value = current;
       this.applyTemplate();
+      var webhookTemplates = document.getElementById('emergency-webhook-templates');
+      if (webhookTemplates) {
+        webhookTemplates.innerHTML = this.templates.map(function (item) {
+          return '<option value="' + escapeHtml(item.id) + '">' + escapeHtml(item.title) + '</option>';
+        }).join('');
+      }
     },
 
     applyTemplate() {
@@ -103,17 +233,26 @@
       if (box) box.hidden = !(scope && scope.value === 'clients');
     },
 
+    syncWebhookTargetUi() {
+      var scope = document.getElementById('emergency-webhook-scope');
+      var box = document.getElementById('emergency-webhook-client-picker');
+      if (box) box.hidden = !(scope && scope.value === 'clients');
+    },
+
     async fillClients() {
-      var box = document.getElementById('emergency-client-picker');
-      if (!box) return;
+      var boxes = [
+        document.getElementById('emergency-client-picker'),
+        document.getElementById('emergency-webhook-client-picker'),
+      ];
       try {
         var clients = await API.getClients();
         var list = Array.isArray(clients) ? clients : (clients.clients || []);
-        box.innerHTML = list.map(function (client) {
+        var html = list.map(function (client) {
           return '<label class="emergency-client-option"><input type="checkbox" value="' + escapeHtml(client.id) + '"> ' + escapeHtml(client.name || client.id) + '</label>';
         }).join('') || '<span class="text-dim">No clients yet.</span>';
+        boxes.forEach(function (box) { if (box) box.innerHTML = html; });
       } catch (_e) {
-        box.innerHTML = '<span class="text-dim">Could not load clients.</span>';
+        boxes.forEach(function (box) { if (box) box.innerHTML = '<span class="text-dim">Could not load clients.</span>'; });
       }
     },
 
@@ -137,7 +276,8 @@
         return;
       }
       host.innerHTML = '<p><strong>' + escapeHtml(winning.title) + '</strong> · ' + escapeHtml(winning.severity) +
-        ' · priority ' + escapeHtml(winning.priority) + ' · triggered by ' + escapeHtml(winning.triggered_by || 'unknown') +
+        ' · priority ' + escapeHtml(winning.priority) + ' · source <span class="emergency-source-pill">' +
+        escapeHtml(alertSourceLabel(winning)) + '</span> · triggered by ' + escapeHtml(winning.triggered_by || 'unknown') +
         '</p><p>' + escapeHtml(winning.message || '') + '</p>';
     },
 
@@ -145,16 +285,182 @@
       var table = document.getElementById('emergency-status-table');
       if (!table) return;
       var screens = (this.status && this.status.screens) || [];
+      var alert = this.status && this.status.alert;
+      var sourceLine = alert
+        ? '<p>Source: <span class="emergency-source-pill">' + escapeHtml(alertSourceLabel(alert)) + '</span></p>'
+        : '';
       if (!screens.length) {
-        table.innerHTML = '<p>No targeted screens to show.</p>';
+        table.innerHTML = sourceLine + '<p>No targeted screens to show.</p>';
         return;
       }
-      table.innerHTML = '<table class="emergency-status-table"><thead><tr><th>Client</th><th>Display</th><th>Status</th><th>Ack</th></tr></thead><tbody>' +
+      table.innerHTML = sourceLine + '<table class="emergency-status-table"><thead><tr><th>Client</th><th>Display</th><th>Status</th><th>Ack</th></tr></thead><tbody>' +
         screens.map(function (row) {
           return '<tr><td>' + escapeHtml(row.client_name || row.client_id) + '</td><td>' + escapeHtml(row.display_label || ('Display ' + row.display_index)) +
             '</td><td><span class="emergency-status-pill emergency-status-' + escapeHtml(row.status) + '">' + escapeHtml(row.status) +
             '</span></td><td>' + escapeHtml(row.ack_state || '—') + '</td></tr>';
         }).join('') + '</tbody></table>';
+    },
+
+    renderAlerts() {
+      var host = document.getElementById('emergency-alerts-list');
+      if (!host) return;
+      var rows = [].concat(this.alerts.active || [], this.alerts.recent || []);
+      if (!rows.length) {
+        host.innerHTML = '<p>No emergency alerts yet.</p>';
+        return;
+      }
+      host.innerHTML = '<table class="emergency-alerts-table"><thead><tr><th>Title</th><th>Source</th><th>Severity</th><th>Status</th><th>Triggered</th></tr></thead><tbody>' +
+        rows.map(function (alert) {
+          return '<tr><td>' + escapeHtml(alert.title) + '</td><td><span class="emergency-source-pill">' +
+            escapeHtml(alertSourceLabel(alert)) + '</span></td><td>' + escapeHtml(alert.severity) +
+            '</td><td>' + (alert.active ? 'active' : 'cleared') + '</td><td>' + escapeHtml(alert.triggered_at || '') +
+            '</td></tr>';
+        }).join('') + '</tbody></table>';
+    },
+
+    async refreshWebhooks() {
+      var card = document.getElementById('emergency-webhooks-card');
+      if (!card) return;
+      var role = await resolveRole();
+      var admin = role.indexOf('admin') !== -1;
+      card.hidden = !admin;
+      this.renderExamples();
+      this.syncWebhookTargetUi();
+      if (!admin) {
+        this.webhooks = [];
+        return;
+      }
+      try {
+        var data = await API.listEmergencyWebhooks();
+        this.webhooks = data.webhooks || [];
+        this.renderWebhooks();
+      } catch (error) {
+        var list = document.getElementById('emergency-webhooks-list');
+        if (list) list.innerHTML = '<p class="text-dim">' + escapeHtml(error.message || 'Could not load webhooks') + '</p>';
+      }
+    },
+
+    renderExamples() {
+      var curl = document.getElementById('emergency-webhook-curl');
+      var python = document.getElementById('emergency-webhook-python');
+      if (curl) curl.textContent = curlExample();
+      if (python) python.textContent = pythonExample();
+    },
+
+    renderWebhooks() {
+      var host = document.getElementById('emergency-webhooks-list');
+      if (!host) return;
+      if (!this.webhooks.length) {
+        host.innerHTML = '<p>No webhook integrations yet.</p>';
+        return;
+      }
+      var self = this;
+      host.innerHTML = '<table class="emergency-webhooks-table"><thead><tr><th>Name</th><th>Status</th><th>Last used</th><th></th></tr></thead><tbody>' +
+        this.webhooks.map(function (hook) {
+          return '<tr data-webhook-id="' + escapeHtml(hook.id) + '"><td>' + escapeHtml(hook.name) +
+            '<div class="text-dim">' + escapeHtml(hook.id) + '</div></td><td>' + (hook.enabled ? 'enabled' : 'disabled') +
+            '</td><td>' + escapeHtml(hook.last_used_at || 'never') +
+            '</td><td class="emergency-webhook-actions">' +
+            '<button type="button" class="btn btn-secondary" data-webhook-toggle="' + escapeHtml(hook.id) + '">' + (hook.enabled ? 'Disable' : 'Enable') + '</button>' +
+            '<button type="button" class="btn btn-secondary" data-webhook-rotate="' + escapeHtml(hook.id) + '">Rotate secret</button>' +
+            '<button type="button" class="btn btn-secondary" data-webhook-delete="' + escapeHtml(hook.id) + '">Delete</button>' +
+            '</td></tr>';
+        }).join('') + '</tbody></table>';
+      host.querySelectorAll('[data-webhook-toggle]').forEach(function (btn) {
+        btn.addEventListener('click', function () { self.toggleWebhook(btn.getAttribute('data-webhook-toggle')); });
+      });
+      host.querySelectorAll('[data-webhook-rotate]').forEach(function (btn) {
+        btn.addEventListener('click', function () { self.rotateWebhook(btn.getAttribute('data-webhook-rotate')); });
+      });
+      host.querySelectorAll('[data-webhook-delete]').forEach(function (btn) {
+        btn.addEventListener('click', function () { self.deleteWebhook(btn.getAttribute('data-webhook-delete')); });
+      });
+    },
+
+    showSecret(secret) {
+      var dialog = document.getElementById('emergency-webhook-secret-dialog');
+      var value = document.getElementById('emergency-webhook-secret-value');
+      if (value) value.textContent = secret || '';
+      if (dialog) dialog.hidden = false;
+    },
+
+    hideSecret() {
+      var dialog = document.getElementById('emergency-webhook-secret-dialog');
+      var value = document.getElementById('emergency-webhook-secret-value');
+      if (value) value.textContent = '';
+      if (dialog) dialog.hidden = true;
+    },
+
+    async createWebhook() {
+      var role = await resolveRole();
+      if (role.indexOf('admin') === -1) {
+        alert('Only administrators can manage emergency webhooks.');
+        return;
+      }
+      var templates = [];
+      var picker = document.getElementById('emergency-webhook-templates');
+      if (picker) {
+        Array.prototype.forEach.call(picker.selectedOptions || [], function (option) {
+          templates.push(option.value);
+        });
+      }
+      var scope = document.getElementById('emergency-webhook-scope').value;
+      var clientIds = [];
+      if (scope === 'clients') {
+        document.querySelectorAll('#emergency-webhook-client-picker input[type=checkbox]:checked').forEach(function (input) {
+          clientIds.push(input.value);
+        });
+      }
+      var actions = document.getElementById('emergency-webhook-actions').value.split(',');
+      var payload = {
+        name: document.getElementById('emergency-webhook-name').value,
+        allowed_templates: templates.length ? templates : null,
+        allowed_actions: actions,
+        allow_clear_any: document.getElementById('emergency-webhook-clear-any').checked,
+        default_target_scope: scope,
+        default_target_value: clientIds.join(','),
+        max_priority: Number(document.getElementById('emergency-webhook-priority').value || 100),
+      };
+      try {
+        var created = await API.createEmergencyWebhook(payload);
+        this.showSecret(created.secret);
+        document.getElementById('emergency-webhook-form').reset();
+        await this.refreshWebhooks();
+      } catch (error) {
+        alert('Could not create webhook: ' + error.message);
+      }
+    },
+
+    async toggleWebhook(id) {
+      var hook = this.webhooks.find(function (item) { return item.id === id; });
+      if (!hook) return;
+      try {
+        await API.patchEmergencyWebhook(id, { enabled: !hook.enabled });
+        await this.refreshWebhooks();
+      } catch (error) {
+        alert('Could not update webhook: ' + error.message);
+      }
+    },
+
+    async rotateWebhook(id) {
+      if (!window.confirm('Rotate this webhook secret? The previous secret will stop working immediately.')) return;
+      try {
+        var rotated = await API.rotateEmergencyWebhook(id);
+        this.showSecret(rotated.secret);
+        await this.refreshWebhooks();
+      } catch (error) {
+        alert('Could not rotate webhook secret: ' + error.message);
+      }
+    },
+
+    async deleteWebhook(id) {
+      if (!window.confirm('Delete this webhook integration?')) return;
+      try {
+        await API.deleteEmergencyWebhook(id);
+        await this.refreshWebhooks();
+      } catch (error) {
+        alert('Could not delete webhook: ' + error.message);
+      }
     },
 
     async trigger() {
@@ -209,4 +515,5 @@
   window.emergencyStatusPill = function (status) {
     return '<span class="emergency-status-pill emergency-status-' + escapeHtml(status) + '">' + escapeHtml(status) + '</span>';
   };
+  window.emergencyAlertSourceLabel = alertSourceLabel;
 })();

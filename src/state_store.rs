@@ -18,6 +18,7 @@
 //! into Postgres:
 //! - signed add-on packages: `addons-v2/`, `addons/`
 //! - secrets and keys: `addon-secrets/`, `signing.key`, `google-directory.key`,
+//!   `emergency-webhook.key`,
 //!   `esign/google-service-account.json`
 //! - `esign/pdfs`, `certs`, and media (`uploads/`, `trash/`)
 //!
