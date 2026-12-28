@@ -78,6 +78,24 @@ pub struct PrefetchAsset {
     pub size: u64,
     pub needed_by: String,
     pub mime: String,
+    /// Original `/uploads/<category>/<name>` path so players can map layout URLs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+}
+
+/// Latest player staging report stored on `clients.prefetch_status`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrefetchClientStatus {
+    pub ready: u64,
+    pub total: u64,
+    pub bytes_ready: u64,
+    pub bytes_total: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub cache_bytes: u64,
+    pub quota_bytes: u64,
 }
 
 /// Quiet-window policy included with the manifest so players can throttle.
@@ -255,8 +273,9 @@ pub fn dedupe_assets(mut assets: Vec<PrefetchAsset>) -> Vec<PrefetchAsset> {
         match by_hash.get_mut(&asset.sha256) {
             Some(existing) => {
                 if asset.needed_by < existing.needed_by {
-                    existing.needed_by = asset.needed_by;
+                    existing.needed_by = asset.needed_by.clone();
                 }
+                merge_asset_paths(existing, &asset);
             }
             None => {
                 by_hash.insert(asset.sha256.clone(), asset);
@@ -282,9 +301,18 @@ pub fn manifest_version(manifest: &PrefetchManifest) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn summarize_manifest(
     display_index: i64,
     manifest: &PrefetchManifest,
+) -> PrefetchDisplaySummary {
+    summarize_manifest_with_status(display_index, manifest, None)
+}
+
+pub fn summarize_manifest_with_status(
+    display_index: i64,
+    manifest: &PrefetchManifest,
+    status: Option<&PrefetchClientStatus>,
 ) -> PrefetchDisplaySummary {
     let total_bytes = manifest
         .prefetch_assets
@@ -302,8 +330,130 @@ pub fn summarize_manifest(
         total_bytes,
         next_needed_at,
         prefetch_manifest_version: manifest.prefetch_manifest_version.clone(),
-        staged_status: "not reported yet".to_string(),
+        staged_status: staged_status_label(status, manifest.prefetch_assets.len()),
     }
+}
+
+pub fn staged_status_label(status: Option<&PrefetchClientStatus>, fallback_total: usize) -> String {
+    match status {
+        Some(status) => format!(
+            "{} of {} staged",
+            status.ready,
+            status.total.max(fallback_total as u64)
+        ),
+        None => "not reported yet".to_string(),
+    }
+}
+
+pub fn parse_client_status(value: &serde_json::Value) -> Option<PrefetchClientStatus> {
+    let object = value.as_object()?;
+    let ready = json_u64(object.get("ready")?)?;
+    let total = json_u64(object.get("total")?)?;
+    let bytes_ready = json_u64(object.get("bytes_ready").unwrap_or(&serde_json::json!(0)))?;
+    let bytes_total = json_u64(object.get("bytes_total").unwrap_or(&serde_json::json!(0)))?;
+    let cache_bytes = json_u64(object.get("cache_bytes").unwrap_or(&serde_json::json!(0)))?;
+    let quota_bytes = json_u64(object.get("quota_bytes").unwrap_or(&serde_json::json!(0)))?;
+    let last_error = object
+        .get("last_error")
+        .and_then(|value| value.as_str())
+        .map(|text| text.chars().take(400).collect::<String>())
+        .filter(|text| !text.is_empty());
+    Some(PrefetchClientStatus {
+        ready,
+        total,
+        bytes_ready,
+        bytes_total,
+        last_error,
+        cache_bytes,
+        quota_bytes,
+    })
+}
+
+pub async fn ingest_client_status(
+    repository: &ClientRepository,
+    client_id: &str,
+    value: &serde_json::Value,
+    now: &str,
+) -> Result<(), String> {
+    let Some(status) = parse_client_status(value) else {
+        return Ok(());
+    };
+    let json = serde_json::to_string(&status).map_err(|error| error.to_string())?;
+    repository
+        .persist_client_prefetch_status(client_id, &json, now)
+        .await
+}
+
+pub async fn load_client_status(
+    repository: &ClientRepository,
+    client_id: &str,
+) -> Option<PrefetchClientStatus> {
+    let rows = repository.list_client_prefetch_status().await.ok()?;
+    let raw = rows
+        .into_iter()
+        .find(|(id, _)| id == client_id)
+        .and_then(|(_, json)| json)?;
+    serde_json::from_str::<PrefetchClientStatus>(&raw)
+        .ok()
+        .or_else(|| {
+            serde_json::from_str::<serde_json::Value>(&raw)
+                .ok()
+                .and_then(|value| parse_client_status(&value))
+        })
+}
+
+pub async fn attach_prefetch_status(
+    repository: &ClientRepository,
+    clients: &mut [crate::api::ConnectedClientInfo],
+) {
+    let Ok(rows) = repository.list_client_prefetch_status().await else {
+        return;
+    };
+    let map: HashMap<_, _> = rows.into_iter().collect();
+    for client in clients {
+        if let Some(raw) = map.get(&client.id).and_then(|value| value.as_deref()) {
+            if let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) {
+                if parse_client_status(&value).is_some() {
+                    client.prefetch = Some(value);
+                }
+            }
+        }
+    }
+}
+
+fn json_u64(value: &serde_json::Value) -> Option<u64> {
+    if let Some(number) = value.as_u64() {
+        return Some(number);
+    }
+    if let Some(number) = value.as_i64() {
+        return u64::try_from(number).ok();
+    }
+    value.as_f64().and_then(|number| {
+        if number.is_finite() && number >= 0.0 {
+            Some(number as u64)
+        } else {
+            None
+        }
+    })
+}
+
+fn merge_asset_paths(existing: &mut PrefetchAsset, incoming: &PrefetchAsset) {
+    let mut paths = existing.paths.clone();
+    if let Some(path) = existing.path.clone() {
+        paths.push(path);
+    }
+    if let Some(path) = incoming.path.clone() {
+        paths.push(path);
+    }
+    paths.extend(incoming.paths.iter().cloned());
+    paths.sort();
+    paths.dedup();
+    existing.path = paths.first().cloned();
+    existing.paths = paths;
+}
+
+fn upload_path(category: &str, name: &str) -> String {
+    format!("/uploads/{category}/{name}")
 }
 
 pub async fn load_settings(repository: &ClientRepository) -> PrefetchSettings {
@@ -547,7 +697,11 @@ async fn resolve_prefetch_asset(
         return Ok(None);
     };
     if let Some(object) = store.media_object(category, &resolved.stored_name).await? {
-        return Ok(Some(asset_from_object(&object, needed_by)));
+        return Ok(Some(asset_from_object(
+            &object,
+            needed_by,
+            Some(upload_path(category, name)),
+        )));
     }
     let storage = crate::storage::default_storage();
     if !storage.exists(category, &resolved.stored_name) {
@@ -563,16 +717,23 @@ async fn resolve_prefetch_asset(
     ))
     .unwrap_or("application/octet-stream")
     .to_string();
+    let path = upload_path(category, name);
     Ok(Some(PrefetchAsset {
         url: by_hash_url(&sha256),
         sha256,
         size,
         needed_by: needed_by.to_string(),
         mime,
+        path: Some(path.clone()),
+        paths: vec![path],
     }))
 }
 
-fn asset_from_object(object: &crate::media_catalog::MediaObject, needed_by: &str) -> PrefetchAsset {
+fn asset_from_object(
+    object: &crate::media_catalog::MediaObject,
+    needed_by: &str,
+    path: Option<String>,
+) -> PrefetchAsset {
     let mime = object
         .content_type
         .clone()
@@ -583,12 +744,15 @@ fn asset_from_object(object: &crate::media_catalog::MediaObject, needed_by: &str
             .map(str::to_string)
         })
         .unwrap_or_else(|| "application/octet-stream".to_string());
+    let paths = path.clone().into_iter().collect();
     PrefetchAsset {
         sha256: object.sha256.clone(),
         url: by_hash_url(&object.sha256),
         size: object.size_bytes.max(0) as u64,
         needed_by: needed_by.to_string(),
         mime,
+        path,
+        paths,
     }
 }
 
@@ -1169,6 +1333,8 @@ mod tests {
                 size: 10,
                 needed_by: "2026-12-27T12:00:00Z".to_string(),
                 mime: "image/png".to_string(),
+                path: Some("/uploads/images/a.png".to_string()),
+                paths: vec!["/uploads/images/a.png".to_string()],
             },
             PrefetchAsset {
                 sha256: "aa".repeat(32),
@@ -1176,6 +1342,8 @@ mod tests {
                 size: 10,
                 needed_by: "2026-12-27T10:00:00Z".to_string(),
                 mime: "image/png".to_string(),
+                path: Some("/uploads/images/alias.png".to_string()),
+                paths: vec!["/uploads/images/alias.png".to_string()],
             },
             PrefetchAsset {
                 sha256: "bb".repeat(32),
@@ -1183,10 +1351,48 @@ mod tests {
                 size: 20,
                 needed_by: "2026-12-27T11:00:00Z".to_string(),
                 mime: "video/mp4".to_string(),
+                path: Some("/uploads/videos/b.mp4".to_string()),
+                paths: vec!["/uploads/videos/b.mp4".to_string()],
             },
         ]);
         assert_eq!(assets.len(), 2);
         assert_eq!(assets[0].needed_by, "2026-12-27T10:00:00Z");
         assert_eq!(assets[0].sha256, "aa".repeat(32));
+        assert!(assets[0]
+            .paths
+            .contains(&"/uploads/images/a.png".to_string()));
+        assert!(assets[0]
+            .paths
+            .contains(&"/uploads/images/alias.png".to_string()));
+    }
+
+    #[test]
+    fn parse_client_status_accepts_staging_counts_and_rejects_garbage() {
+        let parsed = parse_client_status(&serde_json::json!({
+            "ready": 3,
+            "total": 5,
+            "bytes_ready": 30,
+            "bytes_total": 50,
+            "last_error": null,
+            "cache_bytes": 30,
+            "quota_bytes": 2147483648u64
+        }))
+        .unwrap();
+        assert_eq!(parsed.ready, 3);
+        assert_eq!(staged_status_label(Some(&parsed), 5), "3 of 5 staged");
+        assert!(parse_client_status(&serde_json::json!({"ready": "nope"})).is_none());
+        assert_eq!(staged_status_label(None, 5), "not reported yet");
+        let manifest = PrefetchManifest {
+            prefetch_assets: Vec::new(),
+            prefetch_manifest_version: "v".to_string(),
+            prefetch_lookahead_hours: 24,
+            prefetch_quiet_window: PrefetchQuietWindow {
+                start: None,
+                end: None,
+                quiet_mbps: 8.0,
+                normal_mbps: 2.0,
+            },
+        };
+        assert_eq!(summarize_manifest(0, &manifest).staged_status, "not reported yet");
     }
 }

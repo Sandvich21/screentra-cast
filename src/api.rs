@@ -515,6 +515,28 @@ impl ClientRepository {
         }
     }
 
+    pub(crate) async fn list_client_prefetch_status(
+        &self,
+    ) -> Result<Vec<(String, Option<String>)>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_prefetch_status().await,
+        }
+    }
+
+    pub(crate) async fn persist_client_prefetch_status(
+        &self,
+        client_id: &str,
+        status_json: &str,
+        reported_at: &str,
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(db) => {
+                db.persist_client_prefetch_status(client_id, status_json, reported_at)
+                    .await
+            }
+        }
+    }
+
     pub(crate) async fn persist_client_update_result(
         &self,
         client_id: &str,
@@ -4844,11 +4866,12 @@ async fn get_client_prefetch_summary(
     let mut total_assets = 0usize;
     let mut total_bytes = 0u64;
     let mut next_needed: Option<String> = None;
+    let reported = crate::prefetch::load_client_status(&repository, &id).await;
     if displays.is_empty() {
         let manifest = crate::prefetch::build_display_manifest(&repository, &id, 0)
             .await
             .map_err(|_| internal_server_error())?;
-        let summary = crate::prefetch::summarize_manifest(0, &manifest);
+        let summary = crate::prefetch::summarize_manifest_with_status(0, &manifest, reported.as_ref());
         total_assets += summary.asset_count;
         total_bytes += summary.total_bytes;
         next_needed = summary.next_needed_at.clone();
@@ -4859,7 +4882,11 @@ async fn get_client_prefetch_summary(
                 crate::prefetch::build_display_manifest(&repository, &id, display.display_index)
                     .await
                     .map_err(|_| internal_server_error())?;
-            let summary = crate::prefetch::summarize_manifest(display.display_index, &manifest);
+            let summary = crate::prefetch::summarize_manifest_with_status(
+                display.display_index,
+                &manifest,
+                reported.as_ref(),
+            );
             total_assets += summary.asset_count;
             total_bytes += summary.total_bytes;
             if let Some(needed) = summary.next_needed_at.clone() {
@@ -4876,7 +4903,8 @@ async fn get_client_prefetch_summary(
         "asset_count": total_assets,
         "total_bytes": total_bytes,
         "next_needed_at": next_needed,
-        "staged_status": "not reported yet",
+        "staged_status": crate::prefetch::staged_status_label(reported.as_ref(), total_assets),
+        "prefetch": reported,
         "displays": summaries,
     })))
 }
@@ -7914,6 +7942,8 @@ pub(crate) struct ConnectedClientInfo {
     pub(crate) update_ring: Option<String>,
     #[serde(default)]
     pub(crate) last_update_result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prefetch: Option<serde_json::Value>,
 }
 
 async fn refresh_checkin_policy(repository: &ClientRepository) -> crate::checkin::CheckinPolicy {
@@ -8015,6 +8045,9 @@ pub(crate) struct ClientRegisterRequest {
     /// Optional latest player update/rollback result. Older clients omit it.
     #[serde(default)]
     last_update_result: Option<serde_json::Value>,
+    /// Optional media-prefetch staging report. Older clients omit it.
+    #[serde(default)]
+    prefetch: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -8091,6 +8124,7 @@ pub(crate) async fn connected_clients(
     let mut clients = collect_connected_clients_from_rows(rows, false);
     crate::client_updates::attach_update_rings(&repository, &mut clients).await;
     crate::client_updates::attach_last_update_results(&repository, &mut clients).await;
+    crate::prefetch::attach_prefetch_status(&repository, &mut clients).await;
     Ok(AxumJson(filter_connected_clients(clients, &query)?))
 }
 
@@ -8423,6 +8457,7 @@ async fn search_connected_clients(
     let mut clients = collect_connected_clients_from_rows(rows, true);
     crate::client_updates::attach_update_rings(&repository, &mut clients).await;
     crate::client_updates::attach_last_update_results(&repository, &mut clients).await;
+    crate::prefetch::attach_prefetch_status(&repository, &mut clients).await;
     Ok(AxumJson(filter_connected_clients(clients, &query)?))
 }
 
@@ -10940,6 +10975,22 @@ async fn persist_register_update_result(
     }
 }
 
+async fn persist_register_prefetch(
+    repository: &ClientRepository,
+    client_id: &str,
+    prefetch: Option<&serde_json::Value>,
+    now: &str,
+) {
+    let Some(prefetch) = prefetch else {
+        return;
+    };
+    if let Err(error) =
+        crate::prefetch::ingest_client_status(repository, client_id, prefetch, now).await
+    {
+        log::warn!("failed to persist client prefetch status for {client_id}: {error}");
+    }
+}
+
 async fn persist_register_watchdog(
     repository: &ClientRepository,
     client_id: &str,
@@ -11855,6 +11906,7 @@ pub(crate) async fn register_client(
     }
     persist_register_watchdog(&repository, &id, payload.watchdog.as_ref()).await;
     persist_register_update_result(&repository, &id, payload.last_update_result.as_ref(), &now).await;
+    persist_register_prefetch(&repository, &id, payload.prefetch.as_ref(), &now).await;
     if let Some((action, ok)) = command_result.as_ref() {
         let outcome = if *ok { "success" } else { "failure" };
         let detail = format!("action={action}");
@@ -12017,6 +12069,7 @@ pub(crate) async fn register_client(
     let mut info = info;
     crate::client_updates::attach_update_rings(&repository, std::slice::from_mut(&mut info)).await;
     crate::client_updates::attach_last_update_results(&repository, std::slice::from_mut(&mut info)).await;
+    crate::prefetch::attach_prefetch_status(&repository, std::slice::from_mut(&mut info)).await;
     let mut response = serde_json::to_value(&info).map_err(|_| internal_server_error())?;
     if let Some(servers) = standalone_checkin_servers(&headers, &uri) {
         response["servers"] = serde_json::json!(servers);
@@ -12071,6 +12124,7 @@ fn collect_connected_clients_from_rows(rows: Vec<RegisteredClientRow>, run_searc
             building: None,
             update_ring: None,
             last_update_result: None,
+            prefetch: None,
         }]
     } else {
         Vec::new()
@@ -12164,6 +12218,7 @@ fn load_registered_clients_from_rows(rows: Vec<RegisteredClientRow>) -> Vec<Conn
             building,
             update_ring: Some("stable".to_string()),
             last_update_result: None,
+            prefetch: None,
         })
         .collect()
 }
@@ -12302,6 +12357,7 @@ fn discover_ripley_client_candidates() -> Vec<ConnectedClientInfo> {
                     building: None,
                     update_ring: None,
                     last_update_result: None,
+                    prefetch: None,
                 });
                 break;
             }
@@ -15871,12 +15927,51 @@ mod tests {
         .unwrap();
         assert_eq!(saved.0.lookahead_hours, 12);
 
-        let summary = get_client_prefetch_summary(State(repository), Path(client_id.to_string()))
+        let summary = get_client_prefetch_summary(State(repository.clone()), Path(client_id.to_string()))
             .await
             .unwrap()
             .0;
         assert_eq!(summary["asset_count"], 1);
         assert_eq!(summary["staged_status"], "not reported yet");
+
+        let staged: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+            "prefetch": {
+                "ready": 1,
+                "total": 1,
+                "bytes_ready": 14,
+                "bytes_total": 14,
+                "last_error": null,
+                "cache_bytes": 14,
+                "quota_bytes": 2147483648u64
+            }
+        }))
+        .unwrap();
+        let _ = register_client(
+            State(state.clone()),
+            HeaderMap::new(),
+            Uri::from_static("/api/clients/register"),
+            Json(staged),
+        )
+        .await;
+        let listed = connected_clients(
+            State(repository.clone()),
+            Query(ClientListQuery::default()),
+        )
+        .await
+        .unwrap()
+        .0;
+        let listed_client = listed.iter().find(|client| client.id == client_id).unwrap();
+        assert_eq!(listed_client.prefetch.as_ref().unwrap()["ready"], 1);
+        let summary = get_client_prefetch_summary(State(repository), Path(client_id.to_string()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(summary["staged_status"], "1 of 1 staged");
+        assert_eq!(summary["prefetch"]["cache_bytes"], 14);
 
         if let Some(value) = old_data_dir {
             unsafe {

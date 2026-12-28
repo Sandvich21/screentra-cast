@@ -31,12 +31,14 @@ import shutil
 import signal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import importlib.util
 
 MAX_REQUEST_BODY_BYTES = 1 << 20
 MAX_JSON_FILE_BYTES = 1 << 20
 MAX_DATA_PROXY_BYTES = 4 * 1024 * 1024
 MAX_BACKUP_DOWNLOAD_BYTES = 256 * 1024 * 1024
 MAX_CACHED_ASSET_BYTES = 16 * 1024 * 1024
+MAX_MEDIA_CACHE_BYTES = 512 * 1024 * 1024
 MAX_INPUT_DEVICE_FILE_BYTES = 256 * 1024
 MAX_TOUCH_DEVICES = 128
 MAX_DISPLAY_OUTPUTS = 32
@@ -1250,7 +1252,8 @@ async function readTextBounded(response,maximum){const reader=response.body&&res
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function normWidgetType(w){return (w.widget_type || w.type || '').toLowerCase().replace(/_/g,'-');}
 function props(w){return w.props || w.properties || {};}
-function cachedAssetUrl(u){const value=String(u||'');return value.startsWith('/uploads/')&&cachedServerUrl?cachedServerUrl+value:value;}
+const cachedMediaIndex=(typeof __SCREENTRA_MEDIA_INDEX__==='undefined'||!__SCREENTRA_MEDIA_INDEX__)?{}:__SCREENTRA_MEDIA_INDEX__;
+function cachedAssetUrl(u){const value=String(u||'');const sha=cachedMediaIndex[value]||(value.startsWith('/media/by-hash/')?value.slice(15):'');if(sha&&/^[0-9a-f]{64}$/.test(sha))return '/media-cache/'+sha;return value.startsWith('/uploads/')&&cachedServerUrl?cachedServerUrl+value:value;}
 function isYouTubeUrl(u){return /(?:youtube\.com|youtu\.be)/i.test(String(u||''));}
 function youtubeId(u){const s=String(u||'');let m=s.match(/[?&]v=([^&]+)/); if(m) return m[1]; m=s.match(/youtu\.be\/([^?&/]+)/); if(m) return m[1]; m=s.match(/youtube\.com\/(?:embed|shorts)\/([^?&/]+)/); return m?m[1]:'';}
 function youtubeEmbedUrl(u,p){const id=youtubeId(u); const params=new URLSearchParams({autoplay:'1',mute:(p.mute||p.muted)?'1':'0',loop:'1',playsinline:'1',rel:'0'}); if(id) params.set('playlist',id); return id ? ('https://www.youtube.com/embed/'+encodeURIComponent(id)+'?'+params.toString()) : String(u||'');}
@@ -1373,6 +1376,21 @@ ENABLE_LIVE_PLAYER_REDIRECT = os.environ.get('SCREENTRA_LIVE_PLAYER_REDIRECT', '
 # source for rollback, but do not expose its routes from any renderer port.
 LOCAL_ADMIN_ENABLED = False
 SHOW_NO_LAYOUT_SCREEN = False
+
+_prefetch = None
+_prefetch_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-prefetch.py')
+if os.path.isfile(_prefetch_path):
+    _prefetch_spec = importlib.util.spec_from_file_location('screentra_player_prefetch', _prefetch_path)
+    _prefetch = importlib.util.module_from_spec(_prefetch_spec)
+    sys.modules['screentra_player_prefetch'] = _prefetch
+    _prefetch_spec.loader.exec_module(_prefetch)
+
+
+def resolve_cached_asset_url(url, cache_dir, server_url=''):
+    if _prefetch is None:
+        value = str(url or '')
+        return value if not (value.startswith('/uploads/') and server_url) else str(server_url).rstrip('/') + value
+    return _prefetch.renderer_asset_url(url, cache_dir, server_url)
 
 
 def _client_install_dir() -> Path:
@@ -2991,6 +3009,78 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_text(404, json.dumps({'error': 'not found'}), 'application/json')
     def log_message(self, fmt, *args):
         pass
+    def _serve_media_cache(self, path):
+        digest = path[len('/media-cache/'):]
+        if _prefetch is None or _prefetch.parse_sha256(digest) is None:
+            return self.send_text(404, 'not found')
+        digest = _prefetch.parse_sha256(digest)
+        target = _prefetch.cached_file_for_url('/media/by-hash/' + digest, self.cache_dir)
+        if target is None:
+            server = _live_player_url()
+            if server:
+                self.send_response(302)
+                self.send_header('Location', server.rstrip('/') + '/media/by-hash/' + digest)
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                return
+            return self.send_text(404, 'not found')
+        try:
+            size = target.stat().st_size
+        except OSError:
+            return self.send_text(404, 'not found')
+        if size > MAX_MEDIA_CACHE_BYTES:
+            return self.send_text(413, 'asset too large')
+        start = 0
+        end = size - 1 if size else 0
+        status = 200
+        range_header = self.headers.get('Range')
+        if range_header and range_header.startswith('bytes=') and size:
+            spec = range_header.split('=', 1)[1]
+            left, _, right = spec.partition('-')
+            try:
+                if left:
+                    start = int(left)
+                    end = int(right) if right else size - 1
+                elif right:
+                    suffix = int(right)
+                    start = max(0, size - suffix)
+                    end = size - 1
+            except ValueError:
+                start, end = 0, size - 1
+            if start >= size or start < 0 or end < start:
+                self.send_response(416)
+                self.send_header('Content-Range', 'bytes */%d' % size)
+                self.end_headers()
+                return
+            end = min(end, size - 1)
+            status = 206
+        length = 0 if size == 0 else (end - start + 1)
+        mime = mimetypes.guess_type(str(target))[0] or 'application/octet-stream'
+        index = _prefetch._read_json(_prefetch.index_path(_prefetch.media_cache_dir(self.cache_dir)), {})
+        if isinstance(index, dict):
+            for asset in index.get('assets') or []:
+                if isinstance(asset, dict) and asset.get('sha256') == digest and asset.get('mime'):
+                    mime = str(asset.get('mime'))
+                    break
+        self.send_response(status)
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(length))
+        self.send_header('Accept-Ranges', 'bytes')
+        self.send_header('Cache-Control', 'public, max-age=31536000, immutable')
+        self.send_header('ETag', '"%s"' % digest)
+        if status == 206:
+            self.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, size))
+        self.end_headers()
+        with open(target, 'rb') as handle:
+            handle.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = handle.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+        return
     def send_text(self, status, text, ctype='text/plain'):
         data = text.encode()
         self.send_response(status)
@@ -3004,6 +3094,13 @@ class Handler(BaseHTTPRequestHandler):
         html = PLAYER_HTML.replace('<title>Screentra Cast Cached Player</title>', f'<title>Screentra Cast Display {display_index}</title>')
         html = html.replace('__SCREENTRA_SERVER_URL__', json.dumps(_live_player_url() or ''))
         html = html.replace('__SCREENTRA_CLIENT_ID__', json.dumps(_client_id_from_env() or _client_id_from_cache() or '').replace('<', '\\u003c'))
+        media_index = {}
+        if _prefetch is not None:
+            try:
+                media_index = _prefetch.media_index_for_renderer(self.cache_dir)
+            except Exception:
+                media_index = {}
+        html = html.replace('__SCREENTRA_MEDIA_INDEX__', json.dumps(media_index).replace('<', '\\u003c'))
         synced = _synced_fonts(self.cache_dir)
         html = html.replace('</head>', '<style id="synced-fonts">' + _synced_font_css(self.cache_dir) + '</style><script>window.__SYNCED_FONT_FAMILIES=' + json.dumps(sorted({f['family'] for f in synced})).replace('<', '\\u003c') + ';</script></head>', 1)
         return html
@@ -3016,6 +3113,8 @@ class Handler(BaseHTTPRequestHandler):
             # Phase 6 (0.1.12): the local ffmpeg relay is gone; camera widgets are screentra.camera add-on widgets
             # and play in the live server player.
             return self.send_text(410, 'camera stream removed; cameras play in the live player (screentra.camera)')
+        if path.startswith('/media-cache/'):
+            return self._serve_media_cache(path)
         if path.startswith('/assets/synced-fonts/'):
             name = path[len('/assets/synced-fonts/'):]
             if not SYNCED_FONT_FILENAME_RE.match(name) or name not in {f['filename'] for f in _synced_fonts(self.cache_dir)}:
