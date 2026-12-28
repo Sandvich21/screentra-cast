@@ -822,7 +822,11 @@ const Editor = {
     const E = this.el;
     const l = this.currentLayout;
     if (E.canvasInfo) E.canvasInfo.textContent = l ? `${l.name}${l.interactive ? ' · interactive' : ''} · ${(l.widgets || []).length} widget(s)` : '';
-    if (E.publishBtn) E.publishBtn.disabled = !l || !l.id || this._publishBusy;
+    if (E.publishBtn) {
+      const canPublish = !(window.ScreentraPermissions && typeof ScreentraPermissions.can === 'function') || ScreentraPermissions.can('publish_layout');
+      E.publishBtn.hidden = !canPublish;
+      E.publishBtn.disabled = !l || !l.id || this._publishBusy || !canPublish;
+    }
   },
 
   renderLayoutBrowser() {

@@ -1125,7 +1125,13 @@ pub async fn set_client_ring_bulk(
 
 pub async fn list_rollouts(
     State(repository): State<ClientRepository>,
+    principal: Option<axum::extract::Extension<crate::middleware::AuthenticatedPrincipal>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|axum::extract::Extension(p)| p),
+    )
+    .await?;
     let rows = repository.list_client_rollouts().await.map_err(|_| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -1134,6 +1140,19 @@ pub async fn list_rollouts(
     })?;
     let mut rollouts = Vec::new();
     for row in rows {
+        if !filter.is_unrestricted() {
+            let site_ok = row
+                .site_filter
+                .as_deref()
+                .is_some_and(|site| filter.allows_client("", Some(site), None));
+            let building_ok = row
+                .building_filter
+                .as_deref()
+                .is_some_and(|building| filter.allows_client("", None, Some(building)));
+            if !(site_ok || building_ok) {
+                continue;
+            }
+        }
         rollouts.push(rollout_json(&repository, &row).await.map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,

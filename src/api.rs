@@ -2313,6 +2313,8 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             post(rollback_github_update_handler),
         )
         .route("/api/audit", get(list_audit_events_handler))
+        .route("/api/me", get(get_me))
+        .route("/api/scope-catalog", get(get_scope_catalog))
         // System time
         .route("/api/system/time", get(get_system_time))
         .route(
@@ -2439,6 +2441,10 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             rate_limit_state,
             crate::api::rate_limit_files_layer,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
+            runtime_state.client_repository(),
+            crate::scope::scope_guard,
         ))
         .layer(axum::middleware::from_fn_with_state(
             auth.clone(),
@@ -2615,12 +2621,26 @@ mod host_header_tests {
 
 async fn list_layout_folders(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
 ) -> Result<AxumJson<Vec<LayoutFolder>>, (StatusCode, String)> {
-    repository
+    let folders = repository
         .list_layout_folders()
         .await
-        .map(AxumJson)
-        .map_err(|_| internal_server_error())
+        .map_err(|_| internal_server_error())?;
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    if filter.is_unrestricted() {
+        return Ok(AxumJson(folders));
+    }
+    Ok(AxumJson(
+        folders
+            .into_iter()
+            .filter(|folder| filter.allows_folder(&folder.id))
+            .collect(),
+    ))
 }
 
 fn validate_layout_folder(folder: &LayoutFolder) -> Result<(), (StatusCode, String)> {
@@ -2698,17 +2718,29 @@ async fn delete_layout_folder(
 
 async fn list_layouts(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
 ) -> Result<AxumJson<Vec<Layout>>, (StatusCode, String)> {
-    let layouts = repository
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    let mut layouts = Vec::new();
+    for mut layout in repository
         .list_layouts()
         .await
         .map_err(|_| internal_server_error())?
-        .into_iter()
-        .map(|mut layout| {
+    {
+        let created_by = repository
+            .postgres_store()
+            .get_layout_created_by(&layout.id)
+            .await
+            .map_err(|_| internal_server_error())?;
+        if filter.allows_layout(&layout.id, layout.folder_id.as_deref(), created_by.as_deref()) {
             redact_calendar_sources(&mut layout);
-            layout
-        })
-        .collect();
+            layouts.push(layout);
+        }
+    }
     Ok(AxumJson(layouts))
 }
 
@@ -2728,9 +2760,16 @@ async fn get_layout(
 
 async fn get_edit_layout(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<Layout>, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
+    crate::scope::require_layout_in_scope(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+        &id,
+    )
+    .await?;
     repository
         .get_layout(&id)
         .await
@@ -2976,6 +3015,7 @@ async fn insert_watchdog_config_hints(
 
 async fn create_layout(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     AxumJson(mut layout): AxumJson<Layout>,
 ) -> Result<AxumJson<Layout>, (StatusCode, String)> {
     if layout.id.is_empty() {
@@ -3003,10 +3043,29 @@ async fn create_layout(
     normalize_layout_expiry(&mut layout)?;
     validate_layout_payload(&layout)?;
 
+    if let Some(Extension(principal)) = principal.as_ref() {
+        let filter = crate::scope::load_filter(&repository, principal)
+            .await
+            .map_err(|_| internal_server_error())?;
+        if !filter.is_unrestricted() {
+            if let Some(folder_id) = layout.folder_id.as_deref() {
+                if !filter.allows_folder(folder_id) {
+                    return Err(crate::scope::deny_out_of_scope());
+                }
+            }
+        }
+    }
     repository
         .save_layout(&layout)
         .await
         .map_err(|_| internal_server_error())?;
+    if let Some(Extension(principal)) = principal.as_ref() {
+        repository
+            .postgres_store()
+            .set_layout_created_by_if_empty(&layout.id, &principal.username)
+            .await
+            .map_err(|_| internal_server_error())?;
+    }
     if let Err(error) = crate::interactive_data::sync_layout_bindings(&repository, &layout).await {
         log::warn!("could not index data field bindings for layout {}: {error}", layout.id);
     }
@@ -3025,10 +3084,17 @@ async fn create_layout(
 
 async fn update_layout(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
     body: axum::body::Bytes,
 ) -> Result<AxumJson<Layout>, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
+    crate::scope::require_layout_in_scope(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+        &id,
+    )
+    .await?;
     let raw: serde_json::Value = serde_json::from_slice(&body)
         .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid layout".to_string()))?;
     let mut layout: Layout = serde_json::from_value(raw.clone())
@@ -3120,6 +3186,12 @@ async fn publish_layout(
     body: axum::body::Bytes,
 ) -> Result<Response, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
+    crate::scope::require_layout_in_scope(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+        &id,
+    )
+    .await?;
     let note = publish_note(&body)?;
     let layout = repository
         .get_layout(&id)
@@ -3252,9 +3324,16 @@ async fn publish_snapshot(
 
 async fn delete_layout(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
+    crate::scope::require_layout_in_scope(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+        &id,
+    )
+    .await?;
     repository
         .delete_layout(&id)
         .await
@@ -4900,9 +4979,16 @@ async fn put_prefetch_settings(
 
 async fn get_client_prefetch_summary(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     validate_client_identifier(&id)?;
+    crate::scope::require_client_in_scope(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+        &id,
+    )
+    .await?;
     let (_virtual, _layout, displays) = repository
         .list_client_displays(&id)
         .await
@@ -5946,12 +6032,27 @@ fn validate_layout_set_values(set: &LayoutSetWithItems) -> Result<(), StatusCode
 
 async fn list_schedules(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
 ) -> Result<AxumJson<Vec<ScheduleEntry>>, (StatusCode, String)> {
-    repository
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    let entries = repository
         .list_schedules()
         .await
-        .map(AxumJson)
-        .map_err(|_| internal_server_error())
+        .map_err(|_| internal_server_error())?;
+    if filter.is_unrestricted() {
+        return Ok(AxumJson(entries));
+    }
+    let mut visible = Vec::new();
+    for entry in entries {
+        if crate::scope::schedule_entry_in_scope(&repository, &filter, &entry).await? {
+            visible.push(entry);
+        }
+    }
+    Ok(AxumJson(visible))
 }
 
 fn validate_schedule_id(id: &str) -> Result<(), (StatusCode, String)> {
@@ -5992,8 +6093,17 @@ async fn validate_schedule_references(
 
 async fn create_schedule(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     AxumJson(mut entry): AxumJson<ScheduleEntry>,
 ) -> Result<AxumJson<ScheduleEntry>, (StatusCode, String)> {
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    if !crate::scope::schedule_entry_in_scope(&repository, &filter, &entry).await? {
+        return Err(crate::scope::deny_out_of_scope());
+    }
     if entry.id.is_empty() {
         entry.id = Uuid::new_v4().to_string();
     }
@@ -6012,23 +6122,46 @@ async fn create_schedule(
 
 async fn get_schedule(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<ScheduleEntry>, (StatusCode, String)> {
     validate_schedule_id(&id)?;
-    repository
+    let entry = repository
         .get_schedule(&id)
         .await
         .map_err(|_| internal_server_error())?
-        .map(AxumJson)
-        .ok_or((StatusCode::NOT_FOUND, "Schedule not found".to_string()))
+        .ok_or((StatusCode::NOT_FOUND, "Schedule not found".to_string()))?;
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    if !crate::scope::schedule_entry_in_scope(&repository, &filter, &entry).await? {
+        return Err(crate::scope::deny_out_of_scope());
+    }
+    Ok(AxumJson(entry))
 }
 
 async fn update_schedule(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
     AxumJson(mut entry): AxumJson<ScheduleEntry>,
 ) -> Result<AxumJson<ScheduleEntry>, (StatusCode, String)> {
-    entry.id = id;
+    entry.id = id.clone();
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    if let Ok(Some(existing)) = repository.get_schedule(&id).await {
+        if !crate::scope::schedule_entry_in_scope(&repository, &filter, &existing).await? {
+            return Err(crate::scope::deny_out_of_scope());
+        }
+    }
+    if !crate::scope::schedule_entry_in_scope(&repository, &filter, &entry).await? {
+        return Err(crate::scope::deny_out_of_scope());
+    }
     validate_schedule_entry(&entry)?;
     validate_schedule_references(&repository, &entry).await?;
     repository
@@ -6041,9 +6174,20 @@ async fn update_schedule(
 
 async fn delete_schedule(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     validate_schedule_id(&id)?;
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    if let Ok(Some(existing)) = repository.get_schedule(&id).await {
+        if !crate::scope::schedule_entry_in_scope(&repository, &filter, &existing).await? {
+            return Err(crate::scope::deny_out_of_scope());
+        }
+    }
     repository
         .delete_schedule(&id)
         .await
@@ -7634,6 +7778,8 @@ struct UserInfo {
     created_at: String,
     updated_at: String,
     last_login_at: Option<String>,
+    #[serde(default)]
+    scopes: Vec<crate::scope::UserScope>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -7645,6 +7791,8 @@ struct CreateUserRequest {
     password: String,
     #[serde(default = "default_true")]
     active: bool,
+    #[serde(default)]
+    scopes: Vec<crate::scope::UserScope>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -7659,6 +7807,8 @@ struct UpdateUserRequest {
     password: Option<String>,
     #[serde(default)]
     active: Option<bool>,
+    #[serde(default)]
+    scopes: Option<Vec<crate::scope::UserScope>>,
 }
 
 fn default_true() -> bool {
@@ -7719,10 +7869,10 @@ fn normalize_username(username: &str) -> Result<String, (StatusCode, String)> {
 fn normalize_role(role: &str) -> Result<String, (StatusCode, String)> {
     let r = role.trim().to_lowercase();
     match r.as_str() {
-        "admin" | "layout-manager" | "operator" | "viewer" => Ok(r),
+        "admin" | "layout-manager" | "operator" | "viewer" | "contributor" => Ok(r),
         _ => Err((
             StatusCode::BAD_REQUEST,
-            "Role must be admin, layout-manager, operator, or viewer".to_string(),
+            "Role must be admin, layout-manager, operator, viewer, or contributor".to_string(),
         )),
     }
 }
@@ -7737,7 +7887,52 @@ fn user_from_record(record: crate::records::UserRecord) -> UserInfo {
         created_at: record.created_at,
         updated_at: record.updated_at,
         last_login_at: record.last_login_at,
+        scopes: Vec::new(),
     }
+}
+
+async fn user_from_record_with_scopes(
+    repository: &crate::auth::AuthRepository,
+    record: crate::records::UserRecord,
+) -> Result<UserInfo, (StatusCode, String)> {
+    let mut info = user_from_record(record);
+    info.scopes = repository
+        .list_user_scopes(&info.username)
+        .await
+        .map_err(|_| internal_server_error())?;
+    Ok(info)
+}
+
+async fn get_me(
+    State(repository): State<ClientRepository>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    let filter = crate::scope::load_filter(&repository, &principal)
+        .await
+        .map_err(|_| internal_server_error())?;
+    Ok(AxumJson(serde_json::json!({
+        "username": principal.username,
+        "role": principal.role,
+        "scopes": filter.scopes,
+        "capabilities": filter.capabilities(),
+        "unrestricted": filter.is_unrestricted(),
+    })))
+}
+
+async fn get_scope_catalog(
+    State(repository): State<ClientRepository>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    let (sites, buildings, clients, folders) = repository
+        .postgres_store()
+        .list_scope_catalog()
+        .await
+        .map_err(|_| internal_server_error())?;
+    Ok(AxumJson(serde_json::json!({
+        "sites": sites,
+        "buildings": buildings,
+        "clients": clients,
+        "folders": folders.into_iter().map(|(id, name)| serde_json::json!({"id": id, "name": name})).collect::<Vec<_>>(),
+    })))
 }
 
 async fn require_admin_user_manager(
@@ -7770,7 +7965,25 @@ async fn list_users(
         .list_users()
         .await
         .map_err(|_| internal_server_error())?;
-    Ok(AxumJson(users.into_iter().map(user_from_record).collect()))
+    let all_scopes = state
+        .repository
+        .list_all_user_scopes()
+        .await
+        .map_err(|_| internal_server_error())?;
+    let mut by_user: HashMap<String, Vec<crate::scope::UserScope>> = HashMap::new();
+    for (username, scope) in all_scopes {
+        by_user.entry(username).or_default().push(scope);
+    }
+    Ok(AxumJson(
+        users
+            .into_iter()
+            .map(|record| {
+                let mut info = user_from_record(record);
+                info.scopes = by_user.remove(&info.username).unwrap_or_default();
+                info
+            })
+            .collect(),
+    ))
 }
 
 async fn get_user(
@@ -7786,7 +7999,7 @@ async fn get_user(
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "User not found".to_string()))?;
-    Ok(AxumJson(user_from_record(user)))
+    Ok(AxumJson(user_from_record_with_scopes(&state.repository, user).await?))
 }
 
 async fn create_user(
@@ -7825,13 +8038,23 @@ async fn create_user(
                 internal_server_error()
             }
         })?;
+    let scopes = crate::scope::normalize_scopes(&payload.scopes)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    if !scopes.is_empty() {
+        state
+            .repository
+            .replace_user_scopes(&username, &scopes)
+            .await
+            .map_err(|_| internal_server_error())?;
+        audit_scope_change(&state, &headers, &username, &scopes).await;
+    }
     let user = state
         .repository
         .get_user(&id)
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "User insert failed".to_string()))?;
-    Ok(AxumJson(user_from_record(user)))
+    Ok(AxumJson(user_from_record_with_scopes(&state.repository, user).await?))
 }
 
 async fn update_user(
@@ -7906,13 +8129,65 @@ async fn update_user(
     if !updated {
         return Err((StatusCode::NOT_FOUND, "User not found".to_string()));
     }
+    if let Some(raw_scopes) = payload.scopes {
+        let scopes = crate::scope::normalize_scopes(&raw_scopes)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+        let previous = state
+            .repository
+            .list_user_scopes(&username)
+            .await
+            .map_err(|_| internal_server_error())?;
+        state
+            .repository
+            .replace_user_scopes(&username, &scopes)
+            .await
+            .map_err(|_| internal_server_error())?;
+        if previous != scopes {
+            audit_scope_change(&state, &headers, &username, &scopes).await;
+        }
+    }
     let user = state
         .repository
         .get_user(&id)
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "User update failed".to_string()))?;
-    Ok(AxumJson(user_from_record(user)))
+    Ok(AxumJson(user_from_record_with_scopes(&state.repository, user).await?))
+}
+
+async fn audit_scope_change(
+    state: &crate::auth::AuthAppState,
+    headers: &HeaderMap,
+    username: &str,
+    scopes: &[crate::scope::UserScope],
+) {
+    let payload = match crate::auth::extract_token(headers).as_deref() {
+        Some(token) => state.auth.token_payload(token).await,
+        None => None,
+    };
+    let actor = payload
+        .as_ref()
+        .and_then(|value| value.get("sub"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("admin");
+    let role = payload
+        .as_ref()
+        .and_then(|value| value.get("role"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("admin");
+    let detail = serde_json::json!({ "scopes": scopes }).to_string();
+    let _ = state
+        .repository
+        .record_audit_event(
+            actor,
+            role,
+            "user.scopes",
+            username,
+            "ok",
+            &detail,
+            &Utc::now().to_rfc3339(),
+        )
+        .await;
 }
 
 async fn delete_user(
@@ -8165,6 +8440,7 @@ pub(crate) struct ClientListQuery {
 
 pub(crate) async fn connected_clients(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Query(query): Query<ClientListQuery>,
 ) -> Result<AxumJson<Vec<ConnectedClientInfo>>, (StatusCode, String)> {
     let _ = refresh_checkin_policy(&repository).await;
@@ -8173,6 +8449,14 @@ pub(crate) async fn connected_clients(
     crate::client_updates::attach_update_rings(&repository, &mut clients).await;
     crate::client_updates::attach_last_update_results(&repository, &mut clients).await;
     crate::prefetch::attach_prefetch_status(&repository, &mut clients).await;
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    clients.retain(|client| {
+        filter.allows_client(&client.id, client.site.as_deref(), client.building.as_deref())
+    });
     Ok(AxumJson(filter_connected_clients(clients, &query)?))
 }
 
@@ -8498,6 +8782,7 @@ pub(crate) async fn adopt_discovered_client(
 
 async fn search_connected_clients(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Query(query): Query<ClientListQuery>,
 ) -> Result<AxumJson<Vec<ConnectedClientInfo>>, (StatusCode, String)> {
     let _ = refresh_checkin_policy(&repository).await;
@@ -8506,6 +8791,14 @@ async fn search_connected_clients(
     crate::client_updates::attach_update_rings(&repository, &mut clients).await;
     crate::client_updates::attach_last_update_results(&repository, &mut clients).await;
     crate::prefetch::attach_prefetch_status(&repository, &mut clients).await;
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    clients.retain(|client| {
+        filter.allows_client(&client.id, client.site.as_deref(), client.building.as_deref())
+    });
     Ok(AxumJson(filter_connected_clients(clients, &query)?))
 }
 
@@ -8530,10 +8823,17 @@ async fn get_client_assignment(
 
 async fn set_client_assignment(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
     Json(payload): Json<ClientAssignmentRequest>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     validate_client_identifier(&id)?;
+    crate::scope::require_client_in_scope(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+        &id,
+    )
+    .await?;
     validate_optional_layout_id(payload.layout_id.as_deref())?;
     repository
         .set_client_assignment(&id, payload.layout_id.as_deref())
@@ -9828,6 +10128,7 @@ async fn set_client_command(
     Path(id): Path<String>,
     Json(payload): Json<CommandRequest>,
 ) -> Result<AxumJson<CommandRecord>, (StatusCode, String)> {
+    crate::scope::require_client_in_scope(&repository, Some(&principal), &id).await?;
     let rec = queue_repository_command_with_ttl(
         &repository,
         &id,
@@ -14366,6 +14667,7 @@ mod tests {
         }
         let listed = connected_clients(
             State(repository.clone()),
+            None,
             Query(ClientListQuery::default()),
         )
         .await
@@ -14583,7 +14885,7 @@ mod tests {
         let mut layout = sample_layout("expiry-validate", "Expiry Validate");
         layout.publish_at = Some("2026-12-27T08:00:00-05:00".into());
         layout.expires_at = Some("2026-12-28T00:00:00Z".into());
-        let created = create_layout(State(repository.clone()), AxumJson(layout))
+        let created = create_layout(State(repository.clone()), None, AxumJson(layout))
             .await
             .expect("create layout with window");
         assert_eq!(created.0.publish_at.as_deref(), Some("2026-12-27T13:00:00Z"));
@@ -14591,7 +14893,7 @@ mod tests {
 
         let mut invalid = sample_layout("expiry-invalid", "Bad Window");
         invalid.publish_at = Some("not-a-timestamp".into());
-        let err = create_layout(State(repository.clone()), AxumJson(invalid))
+        let err = create_layout(State(repository.clone()), None, AxumJson(invalid))
             .await
             .expect_err("invalid timestamp");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -14599,7 +14901,7 @@ mod tests {
         let mut inverted = sample_layout("expiry-inverted", "Inverted");
         inverted.publish_at = Some("2026-12-28T00:00:00Z".into());
         inverted.expires_at = Some("2026-12-27T00:00:00Z".into());
-        let err = create_layout(State(repository.clone()), AxumJson(inverted))
+        let err = create_layout(State(repository.clone()), None, AxumJson(inverted))
             .await
             .expect_err("inverted window");
         assert_eq!(err.0, StatusCode::BAD_REQUEST);
@@ -14615,6 +14917,7 @@ mod tests {
         });
         let preserved = update_layout(
             State(repository.clone()),
+            None,
             Path("expiry-validate".into()),
             axum::body::Bytes::from(serde_json::to_vec(&omitted).unwrap()),
         )
@@ -14635,6 +14938,7 @@ mod tests {
         });
         let cleared = update_layout(
             State(repository),
+            None,
             Path("expiry-validate".into()),
             axum::body::Bytes::from(serde_json::to_vec(&cleared).unwrap()),
         )
@@ -16018,7 +16322,7 @@ mod tests {
         .unwrap();
         assert_eq!(saved.0.lookahead_hours, 12);
 
-        let summary = get_client_prefetch_summary(State(repository.clone()), Path(client_id.to_string()))
+        let summary = get_client_prefetch_summary(State(repository.clone()), None, Path(client_id.to_string()))
             .await
             .unwrap()
             .0;
@@ -16050,6 +16354,7 @@ mod tests {
         .await;
         let listed = connected_clients(
             State(repository.clone()),
+            None,
             Query(ClientListQuery::default()),
         )
         .await
@@ -16057,7 +16362,7 @@ mod tests {
         .0;
         let listed_client = listed.iter().find(|client| client.id == client_id).unwrap();
         assert_eq!(listed_client.prefetch.as_ref().unwrap()["ready"], 1);
-        let summary = get_client_prefetch_summary(State(repository), Path(client_id.to_string()))
+        let summary = get_client_prefetch_summary(State(repository), None, Path(client_id.to_string()))
             .await
             .unwrap()
             .0;

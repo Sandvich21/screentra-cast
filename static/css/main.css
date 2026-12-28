@@ -2179,6 +2179,10 @@ html[data-theme="classic"] {
 
 
 .content-expiry-badge { white-space: nowrap; }
+.scope-badge { display:inline-flex; align-items:center; gap:.25rem; margin-left:.35rem; padding:.1rem .45rem; border-radius:999px; border:1px solid rgba(125,211,252,.45); background:rgba(14,116,144,.18); color:#bae6fd; font-size:.72rem; }
+.user-scope-picker { display:grid; gap:.45rem; }
+.user-scope-picker label { font-size:.78rem; color:var(--text-dim,#888); }
+.user-scope-picker select[multiple] { min-height:5.5rem; }
 
 /* News Ticker marquee animation. The .ripley-news-ticker wrapper has
    overflow:hidden; the inner div has padding-left:100% and animates
