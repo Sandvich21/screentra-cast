@@ -238,7 +238,7 @@ pub fn jitter_bounds(base: u64, min_seconds: u64, max_seconds: u64) -> (u64, u64
     )
 }
 
-fn jittered_interval(base: u64, min_seconds: u64, max_seconds: u64) -> u64 {
+pub(crate) fn jittered_interval(base: u64, min_seconds: u64, max_seconds: u64) -> u64 {
     let span = (base as f64) * JITTER_FRACTION;
     let unit = random_signed_unit();
     let jittered = (base as f64 + unit * span).round();

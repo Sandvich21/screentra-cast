@@ -1638,6 +1638,25 @@ pub fn router(runtime_state: RuntimeState) -> Router {
     let metrics = runtime_state.metrics.clone();
 
     Router::new()
+        .route("/api/emergency/templates", get(crate::emergency::list_templates))
+        .route(
+            "/api/emergency/alerts",
+            get(crate::emergency::list_alerts)
+                .post(crate::emergency::trigger_alert)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/emergency/alerts/{id}/clear",
+            post(crate::emergency::clear_alert),
+        )
+        .route(
+            "/api/emergency/alerts/{id}/status",
+            get(crate::emergency::alert_status),
+        )
+        .route(
+            "/api/clients/{id}/emergency-ack",
+            post(crate::emergency::post_ack).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/layouts", get(list_layouts).post(create_layout))
         .route(
             "/api/layout-folders",
@@ -8048,6 +8067,9 @@ pub(crate) struct ClientRegisterRequest {
     /// Optional media-prefetch staging report. Older clients omit it.
     #[serde(default)]
     prefetch: Option<serde_json::Value>,
+    /// True when this player can show emergency overlays. Older clients omit it.
+    #[serde(default)]
+    pub(crate) emergency: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -8931,10 +8953,11 @@ fn cached_config_http_response(
     if crate::response_cache::request_matches(headers, &entry.etag) {
         return Ok(crate::response_cache::not_modified(&entry.etag));
     }
+    let emergency_active = crate::emergency::payload_emergency_active(&entry.canonical_bytes);
     let body = crate::response_cache::config_body_from_canonical(
         &entry.canonical_bytes,
         &Utc::now().to_rfc3339(),
-        policy.next_checkin_seconds(),
+        crate::emergency::next_checkin_for_emergency(policy, emergency_active),
     )
     .map_err(|_| internal_server_error())?;
     Ok(crate::response_cache::json_bytes_response(body, &entry.etag))
@@ -8978,6 +9001,13 @@ async fn get_client_config(
     if let Err(error) = crate::prefetch::insert_prefetch_fields(&repository, &id, 0, &mut payload).await
     {
         log::warn!("prefetch manifest for client {id} display 0 failed: {error}");
+    }
+    if let Err(error) = crate::emergency::insert_emergency_field(&repository, &id, None, &mut payload).await
+    {
+        log::warn!("emergency payload for client {id} failed: {error}");
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("emergency".to_string(), serde_json::Value::Null);
+        }
     }
     let layout = resolved
         .layout
@@ -10760,6 +10790,14 @@ async fn get_client_display_config(
     {
         log::warn!("prefetch manifest for client {id} display {index} failed: {error}");
     }
+    if let Err(error) =
+        crate::emergency::insert_emergency_field(&repository, &id, Some(index), &mut payload).await
+    {
+        log::warn!("emergency payload for client {id} display {index} failed: {error}");
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("emergency".to_string(), serde_json::Value::Null);
+        }
+    }
     let layout = resolved
         .layout
         .map(serde_json::to_value)
@@ -10988,6 +11026,21 @@ async fn persist_register_prefetch(
         crate::prefetch::ingest_client_status(repository, client_id, prefetch, now).await
     {
         log::warn!("failed to persist client prefetch status for {client_id}: {error}");
+    }
+}
+
+async fn persist_register_emergency(
+    repository: &ClientRepository,
+    client_id: &str,
+    emergency: Option<bool>,
+) {
+    let Some(capable) = emergency else {
+        return;
+    };
+    if let Err(error) =
+        crate::emergency::persist_emergency_capable(repository, client_id, capable).await
+    {
+        log::warn!("failed to persist emergency capability for {client_id}: {error}");
     }
 }
 
@@ -11907,6 +11960,7 @@ pub(crate) async fn register_client(
     persist_register_watchdog(&repository, &id, payload.watchdog.as_ref()).await;
     persist_register_update_result(&repository, &id, payload.last_update_result.as_ref(), &now).await;
     persist_register_prefetch(&repository, &id, payload.prefetch.as_ref(), &now).await;
+    persist_register_emergency(&repository, &id, payload.emergency).await;
     if let Some((action, ok)) = command_result.as_ref() {
         let outcome = if *ok { "success" } else { "failure" };
         let detail = format!("action={action}");
@@ -12073,6 +12127,17 @@ pub(crate) async fn register_client(
     let mut response = serde_json::to_value(&info).map_err(|_| internal_server_error())?;
     if let Some(servers) = standalone_checkin_servers(&headers, &uri) {
         response["servers"] = serde_json::json!(servers);
+    }
+    match crate::emergency::insert_emergency_field(&repository, &id, None, &mut response).await {
+        Ok(true) => {
+            response["next_checkin_seconds"] =
+                serde_json::json!(crate::emergency::emergency_checkin_seconds());
+        }
+        Ok(false) => {}
+        Err(error) => {
+            log::warn!("emergency payload for register {id} failed: {error}");
+            response["emergency"] = serde_json::Value::Null;
+        }
     }
     hooks.on_checkin_response(
         &crate::cluster_hooks::CheckinClientContext {

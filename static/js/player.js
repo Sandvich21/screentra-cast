@@ -3796,14 +3796,73 @@ async function init() {
             var config = cr.json;
             selected = Object.assign({}, selected, {
               active_layout_revision: config.active_layout_revision,
-              next_change_at: config.next_change_at || selected.next_change_at || null
+              next_change_at: config.next_change_at || selected.next_change_at || null,
+              emergency: Object.prototype.hasOwnProperty.call(config, 'emergency') ? config.emergency : selected.emergency
             });
+            applyEmergencyOverlay(selected.emergency, index);
           }
         } catch (_configError) { /* keep the assignment usable during a transient config failure */ }
       }
       return selected;
     } catch (_e) { return null; }
   }
+
+  var lastEmergencyKey = '';
+  function applyEmergencyOverlay(alert, displayIndex) {
+    var existing = document.getElementById('screentra-emergency-overlay');
+    if (!alert) {
+      if (existing) existing.remove();
+      if (lastEmergencyKey && clientId) {
+        var parts = lastEmergencyKey.split(':');
+        playerFetch('/api/clients/' + encodeURIComponent(clientId) + '/emergency-ack', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ alert_id: parts[0], version: Number(parts[1] || 1), display_index: displayIndex || 0, state: 'cleared' })
+        }).catch(function(){});
+        lastEmergencyKey = '';
+        try { localStorage.removeItem('screentra.emergency'); } catch (_e) {}
+      }
+      return;
+    }
+    try { localStorage.setItem('screentra.emergency', JSON.stringify(alert)); } catch (_e) {}
+    var colors = alert.colors || {};
+    if (!existing) {
+      existing = document.createElement('div');
+      existing.id = 'screentra-emergency-overlay';
+      document.body.appendChild(existing);
+    }
+    existing.setAttribute('role', 'alertdialog');
+    existing.setAttribute('aria-modal', 'true');
+    existing.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;background:' + (colors.background || '#7f1d1d') + ';color:' + (colors.foreground || '#fff') + ';font-family:system-ui,sans-serif;text-align:center;padding:6vw;pointer-events:auto;';
+    existing.innerHTML = '<div><div style="letter-spacing:.2em;font-size:1rem"></div><h1 style="font-size:clamp(2.4rem,8vw,6rem);margin:.4em 0;"></h1><p style="font-size:clamp(1.2rem,3vw,2rem);max-width:40rem;margin:0 auto;"></p></div>';
+    existing.querySelector('div div').textContent = String(alert.severity || 'critical').toUpperCase();
+    existing.querySelector('h1').textContent = alert.title || 'EMERGENCY';
+    existing.querySelector('p').textContent = alert.message || '';
+    var key = String(alert.id) + ':' + String(alert.version || 1);
+    if (lastEmergencyKey !== key && clientId) {
+      lastEmergencyKey = key;
+      var ack = function(state) {
+        playerFetch('/api/clients/' + encodeURIComponent(clientId) + '/emergency-ack', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ alert_id: alert.id, version: alert.version || 1, display_index: displayIndex || 0, state: state })
+        }).catch(function(){});
+      };
+      ack('received');
+      requestAnimationFrame(function() { ack('displayed'); });
+    }
+  }
+  ['pointerdown','click','touchstart','keydown'].forEach(function(name) {
+    window.addEventListener(name, function(ev) {
+      if (!document.getElementById('screentra-emergency-overlay')) return;
+      ev.stopPropagation();
+      if (ev.cancelable) ev.preventDefault();
+    }, true);
+  });
+  try {
+    var cachedEmergency = JSON.parse(localStorage.getItem('screentra.emergency') || 'null');
+    if (cachedEmergency && cachedEmergency.id) applyEmergencyOverlay(cachedEmergency, 0);
+  } catch (_e) {}
 
   // ── Layout cache for offline button navigation ─────────────────────────
   // Holds the most-recently-rendered layouts keyed by id. Button widgets in

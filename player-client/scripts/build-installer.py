@@ -20,6 +20,7 @@ SECTIONS = {
     "PY_ACTOR":               PLAYER_ROOT / "scripts/screentra-player-actor.py",
     "PY_WATCHDOG":            PLAYER_ROOT / "scripts/screentra-player-watchdog.py",
     "PY_PREFETCH":            PLAYER_ROOT / "scripts/screentra-player-prefetch.py",
+    "PY_EMERGENCY":           PLAYER_ROOT / "scripts/screentra-player-emergency.py",
     "PY_DIAGNOSTICS":         PLAYER_ROOT / "scripts/screentra-player-diagnostics.py",
     "PY_UPDATER":             PLAYER_ROOT / "scripts/screentra-cast-client-updater.py",
     "PY_PRINTER":             PLAYER_ROOT / "scripts/screentra-client-printer.py",

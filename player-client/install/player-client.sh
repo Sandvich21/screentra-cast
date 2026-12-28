@@ -137,6 +137,7 @@ STATUS_ADMISSION="$INSTALL_DIR/screentra-client-service-status-request-admission
 STATUS_REPORT_ADMISSION="$INSTALL_DIR/screentra-client-status-report-admission.py"
 WATCHDOG="$INSTALL_DIR/screentra-player-watchdog.py"
 PREFETCH="$INSTALL_DIR/screentra-player-prefetch.py"
+EMERGENCY="$INSTALL_DIR/screentra-player-emergency.py"
 DIAGNOSTICS="$INSTALL_DIR/screentra-player-diagnostics.py"
 ACTOR_SERVICE_FILE="$SYSTEMD_USER_DIR/screentra-client-actor.service"
 ACTOR_SERVICE_NAME="screentra-client-actor.service"
@@ -5864,6 +5865,10 @@ chmod +x "$WATCHDOG"
 cat > "$PREFETCH" <<'PY_PREFETCH'
 PY_PREFETCH
 chmod +x "$PREFETCH"
+
+cat > "$EMERGENCY" <<'PY_EMERGENCY'
+PY_EMERGENCY
+chmod +x "$EMERGENCY"
 
 cat > "$DIAGNOSTICS" <<'PY_DIAGNOSTICS'
 PY_DIAGNOSTICS

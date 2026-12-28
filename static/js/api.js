@@ -1349,4 +1349,34 @@ window.API = {
             throw new Error(err || 'NTP sync failed (' + res.status + ')');
         }
     },
+    async listEmergencyAlerts() {
+        const res = await fetch('/api/emergency/alerts');
+        if (!res.ok) throw new Error('Failed to fetch emergency alerts');
+        return _readApiJsonBounded(res);
+    },
+    async triggerEmergencyAlert(payload) {
+        const res = await fetch('/api/emergency/alerts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to trigger emergency alert');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async clearEmergencyAlert(id) {
+        const res = await fetch('/api/emergency/alerts/' + encodeURIComponent(id) + '/clear', { method: 'POST' });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to clear emergency alert');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async getEmergencyAlertStatus(id) {
+        const res = await fetch('/api/emergency/alerts/' + encodeURIComponent(id) + '/status');
+        if (!res.ok) throw new Error('Failed to fetch emergency status');
+        return _readApiJsonBounded(res);
+    },
 };

@@ -333,6 +333,9 @@ pub fn request_allowed(method: &Method, path: &str) -> bool {
     ) || is_client_path(path, &["addons", "status"])
         || is_client_path(path, &["command", "ack"])
         || is_client_path(path, &["diagnostics-bundle"])
+        || is_client_path(path, &["emergency-ack"])
+        || path == "/api/emergency/alerts"
+        || (path.starts_with("/api/emergency/alerts/") && path.ends_with("/clear"))
         || is_screenshot_post(path)
 }
 
