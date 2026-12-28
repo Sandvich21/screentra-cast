@@ -142,6 +142,17 @@ fn cache_deadline_from_bytes(bytes: &[u8]) -> Option<DateTime<Utc>> {
             consider(parsed);
         }
     }
+    if let Some(raw) = object
+        .get("emergency")
+        .and_then(|item| item.get("expires_at"))
+        .and_then(|item| item.as_str())
+    {
+        if let Ok(parsed) = crate::content_expiry::parse_timestamp_utc(raw) {
+            if parsed > now {
+                consider(parsed);
+            }
+        }
+    }
     // Layout bodies carry publish/expiry windows. Only future bounds are
     // deadlines; a publish_at already in the past must not bust the cache.
     for field in ["expires_at", "publish_at"] {

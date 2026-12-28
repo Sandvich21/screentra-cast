@@ -49,6 +49,13 @@ if os.path.isfile(_watchdog_path):
     _watchdog = importlib.util.module_from_spec(_watchdog_spec)
     _sys.modules['screentra_player_watchdog'] = _watchdog
     _watchdog_spec.loader.exec_module(_watchdog)
+_emergency_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-emergency.py')
+_emergency = None
+if os.path.isfile(_emergency_path):
+    _emergency_spec = importlib.util.spec_from_file_location('screentra_player_emergency', _emergency_path)
+    _emergency = importlib.util.module_from_spec(_emergency_spec)
+    _sys.modules['screentra_player_emergency'] = _emergency
+    _emergency_spec.loader.exec_module(_emergency)
 _prefetch_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-prefetch.py')
 _prefetch = None
 if os.path.isfile(_prefetch_path):
@@ -447,6 +454,7 @@ def payload(args):
         'max_displays': _display_governance_count('override'),
         'touch_binding': _touch_binding(),
         'theme': _read_theme(),
+        'emergency': True,
     }
     watchdog_report = _watchdog_payload(args.cache_dir)
     if watchdog_report is not None:
@@ -1879,6 +1887,11 @@ def fetch_config(server, client_id, cache_dir, display_index=0, config_pattern='
             pass
         if config_text is not None:
             _atomic_write_text_if_changed(config_path, config_text)
+        if _emergency is not None and isinstance(data, dict):
+            try:
+                _emergency.apply_config(cache_dir, data, display_index=display_index)
+            except Exception as emergency_error:
+                print(f'emergency cache update failed: {emergency_error}', flush=True)
         if response_etag:
             _write_cached_etag(cache_dir, display_index, response_etag)
         elif cached_etag:
@@ -2176,6 +2189,11 @@ def main():
                 response = _parse_server_json(body)
                 register_response = response
                 server_theme = response.get('theme')
+                if _emergency is not None and isinstance(response, dict) and 'emergency' in response:
+                    try:
+                        _emergency.apply_config(args.cache_dir, response, display_index=0)
+                    except Exception as emergency_error:
+                        print(f'emergency register update failed: {emergency_error}', flush=True)
                 if server_theme in ('midnight', 'light', 'classic'):
                     theme_path = Path(args.cache_dir) / 'client-config.json'
                     try:

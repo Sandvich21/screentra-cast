@@ -606,6 +606,8 @@ const App = {
         this.applySystemVars(_savedVars);
         this.refreshMaintenanceBanner();
         setInterval(() => this.refreshMaintenanceBanner(), 10000);
+        this.refreshEmergencyBanner();
+        setInterval(() => this.refreshEmergencyBanner(), 5000);
         // Only the active page should start data loading. Hidden pages are
         // fetched when opened, so the dashboard can become interactive without
         // waiting on clients, displays, system status, or backups.
@@ -760,6 +762,7 @@ const App = {
                 }
                 if (page === 'displays') this.loadConnectedClientsPage ? this.loadConnectedClientsPage() : this.loadDisplaysPage();
                 else if (typeof this.stopDiscoveredClientsRefresh === 'function') this.stopDiscoveredClientsRefresh();
+                if (page === 'emergency' && window.EmergencyAdmin) EmergencyAdmin.load();
                 if (page === 'schedules') this.loadSchedulesPage();
                 if (page === 'widget-templates') {
                     const tab = (window.TemplatesPage && TemplatesPage._pendingTab) || undefined;
@@ -1055,6 +1058,16 @@ const App = {
                 }
             };
         });
+    },
+    async refreshEmergencyBanner() {
+        try {
+            const data = await API.listEmergencyAlerts();
+            if (window.EmergencyAdmin) EmergencyAdmin.renderBanner(data.winning);
+            else {
+                const banner = document.getElementById('emergency-active-banner');
+                if (banner) banner.hidden = !(data && data.winning);
+            }
+        } catch (_e) { /* signed out or unavailable */ }
     },
     updateMaintenanceBanner(status) {
         const banner = document.getElementById('maintenance-read-only-banner');

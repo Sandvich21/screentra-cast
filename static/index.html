@@ -3,7 +3,7 @@
 <head><meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Digital Signage — Layout Editor</title>
-    <link rel="stylesheet" href="/css/main.css?v=20261227-prefetch-cache">
+    <link rel="stylesheet" href="/css/main.css?v=20261228-emergency">
     <link rel="stylesheet" href="/css/editor.css?v=20261222-widget-data-scope">
     <link rel="stylesheet" href="/css/interactive-widgets.css?v=20261223-required-fields">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261222-data-pill-all">
@@ -111,6 +111,9 @@
                 <li class="nav-link" data-page="displays">
                     <span class="nav-icon">📺</span><span class="nav-text">Connected Clients</span>
                 </li>
+                <li class="nav-link" data-page="emergency">
+                    <span class="nav-icon">🚨</span><span class="nav-text">Emergency</span>
+                </li>
                 <li class="nav-link" data-page="printers">
                     <span class="nav-icon">🖨️</span><span class="nav-text">Printers</span>
                 </li>
@@ -129,6 +132,11 @@
             <div id="maintenance-read-only-banner" class="maintenance-read-only-banner" hidden role="status">
                 <strong>Read-only maintenance</strong>
                 <span id="maintenance-read-only-banner-text">The server is in read-only maintenance. Displays keep playing; admin changes and kiosk submissions are paused.</span>
+            </div>
+            <div id="emergency-active-banner" class="emergency-active-banner" hidden role="alert">
+                <strong>Emergency alert</strong>
+                <span id="emergency-active-banner-text">An emergency alert is active.</span>
+                <a href="#emergency" id="emergency-banner-open">Open Emergency</a>
             </div>
             <!-- ── Layout Editor Page ── -->
             <div id="page-editor" class="page active">
@@ -647,6 +655,56 @@
 
             <div id="page-labels" class="page" hidden>
                 <div id="labels-root"></div>
+            </div>
+
+            <div id="page-emergency" class="page">
+                <div class="page-header">
+                    <h1>Emergency</h1>
+                    <p>Trigger a full-screen overlay on targeted displays. Delivery happens on the next player check-in.</p>
+                </div>
+                <div id="emergency-page-error" class="text-dim"></div>
+                <section class="emergency-card" id="emergency-trigger-card">
+                    <h2>Trigger alert</h2>
+                    <form id="emergency-trigger-form" class="emergency-trigger-form">
+                        <label>Template
+                            <select id="emergency-template" class="select"></select>
+                        </label>
+                        <label>Title
+                            <input id="emergency-title" class="select" type="text" maxlength="200">
+                        </label>
+                        <label>Message
+                            <textarea id="emergency-message" class="select" rows="3" maxlength="4000"></textarea>
+                        </label>
+                        <label>Severity
+                            <select id="emergency-severity" class="select">
+                                <option value="critical">critical</option>
+                                <option value="high">high</option>
+                                <option value="warning">warning</option>
+                                <option value="info">info</option>
+                            </select>
+                        </label>
+                        <label>Targets
+                            <select id="emergency-target-scope" class="select">
+                                <option value="all">All clients</option>
+                                <option value="clients">Selected clients</option>
+                            </select>
+                        </label>
+                        <div id="emergency-client-picker" class="emergency-client-picker" hidden></div>
+                        <label>Expires (optional)
+                            <input id="emergency-expires" class="select" type="datetime-local">
+                        </label>
+                        <button type="submit" class="btn btn-primary" id="emergency-trigger-btn">Trigger emergency</button>
+                    </form>
+                </section>
+                <section class="emergency-card">
+                    <div class="emergency-active-header">
+                        <h2>Active alert</h2>
+                        <button type="button" class="btn btn-secondary" id="emergency-clear-btn">Clear alert</button>
+                    </div>
+                    <div id="emergency-active-summary"></div>
+                    <h3>Screen status</h3>
+                    <div id="emergency-status-table"></div>
+                </section>
             </div>
 
             <div id="page-printers" class="page">
@@ -1311,7 +1369,7 @@
 
     <script defer src="/js/auth.js?v=20261105130000-stepup-http-fix"></script>
     <script defer src="/js/traffic-runtime.js?v=20261011140500-manual-traffic-closure-classification"></script>
-    <script defer src="/js/api.js?v=20261227-prefetch-cache"></script>
+    <script defer src="/js/api.js?v=20261228-emergency"></script>
     <script src="/js/filebrowser.js?v=1789404930"></script>
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
@@ -1346,7 +1404,8 @@
 <script defer src="/js/printers-admin.js?v=20261226-label-sizes"></script>
 <script defer src="/js/label-editor.js?v=20261223-templates"></script>
 <script defer src="/js/templates-page.js?v=20261223-templates3"></script>
-<script defer src="/js/app.js?v=20261227-prefetch-cache"></script>
+<script defer src="/js/emergency-admin.js?v=20261228-emergency"></script>
+<script defer src="/js/app.js?v=20261228-emergency"></script>
 <script defer src="/js/data-tables.js?v=20261226-gdir-system"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>

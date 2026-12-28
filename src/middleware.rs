@@ -276,6 +276,11 @@ fn is_open_path(path: &str, method: &str) -> bool {
     if method == "POST" && is_client_resource_path(path, &["diagnostics-bundle"]) {
         return true;
     }
+    // Players ack emergency overlays with the enrolled client token or a
+    // short-lived player capability; the handler performs the real check.
+    if method == "POST" && is_client_resource_path(path, &["emergency-ack"]) {
+        return true;
+    }
     // Player config fetches (read-only) are open so enrolled players still work
     // without a session. Player writes (assign layout, set command) stay gated.
     if method == "GET" && (path == "/uploads" || path.starts_with("/uploads/")) {
@@ -576,6 +581,13 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     if path.starts_with("/api/client-releases") || path.starts_with("/api/client-rollouts") {
         return if is_unsafe_method(method) {
             "manage_clients"
+        } else {
+            "viewer"
+        };
+    }
+    if path.starts_with("/api/emergency") {
+        return if is_unsafe_method(method) {
+            "control_displays"
         } else {
             "viewer"
         };
@@ -904,6 +916,8 @@ mod authorization_tests {
         assert!(!is_open_path("/api/clients/example/diagnostics-bundle", "GET"));
         assert!(!is_open_path("/api/clients/example/diagnostics-bundles", "GET"));
         assert!(!is_open_path("/api/clients/example/nested/diagnostics-bundle", "POST"));
+        assert!(is_open_path("/api/clients/example/emergency-ack", "POST"));
+        assert!(!is_open_path("/api/clients/example/emergency-ack", "GET"));
         assert!(is_open_path("/api/clients/example/enroll", "POST"));
         assert!(!is_open_path("/api/clients/example/nested/enroll", "POST"));
         assert!(is_open_path("/clients/example/screenshot", "POST"));
@@ -1102,6 +1116,11 @@ mod authorization_tests {
         assert_eq!(required_step_up_scope("/api/version/update/github/settings", "POST"), Some("server-update".to_string()));
         assert_eq!(required_capability("/api/version/update/apply", "POST"), "server_update");
         assert_eq!(required_capability("/api/version/update/github", "GET"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/alerts", "GET"), "viewer");
+        assert_eq!(required_capability("/api/emergency/alerts", "POST"), "control_displays");
+        assert_eq!(required_capability("/api/emergency/alerts/one/clear", "POST"), "control_displays");
+        assert!(role_has_capability("operator", "control_displays"));
+        assert!(!role_has_capability("viewer", "control_displays"));
         assert_eq!(required_capability("/api/system/maintenance", "GET"), "server_admin");
         assert_eq!(required_capability("/api/system/maintenance/read-only", "POST"), "server_admin");
         assert_eq!(required_step_up_scope("/api/clients/one/displays/0/layout", "POST"), None);

@@ -253,6 +253,8 @@ const CLIENT_UPDATE_RESULTS_MIGRATION: &str =
     include_str!("../migrations/postgres/0038_client_update_results.sql");
 const CLIENT_PREFETCH_STATUS_MIGRATION: &str =
     include_str!("../migrations/postgres/0039_client_prefetch_status.sql");
+const EMERGENCY_ALERTS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0040_emergency_alerts.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -4971,6 +4973,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0037_client_update_rings", CLIENT_UPDATE_RINGS_MIGRATION),
         ("0038_client_update_results", CLIENT_UPDATE_RESULTS_MIGRATION),
         ("0039_client_prefetch_status", CLIENT_PREFETCH_STATUS_MIGRATION),
+        ("0040_emergency_alerts", EMERGENCY_ALERTS_MIGRATION),
     ]
 }
 

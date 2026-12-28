@@ -13,8 +13,8 @@ const editor = fs.readFileSync(path.join(root, 'static/js/editor.js'), 'utf8');
 const player = fs.readFileSync(path.join(root, 'static/js/player.js'), 'utf8');
 const heartbeat = fs.readFileSync(path.join(root, 'player-client/scripts/screentra-player-heartbeat.py'), 'utf8');
 
-assert(index.includes('app.js?v=20261227-prefetch-cache'), 'app.js cache bust');
-assert(index.includes('main.css?v=20261227-prefetch-cache'), 'main.css cache bust');
+assert(index.includes('app.js?v=20261228-emergency'), 'app.js cache bust');
+assert(index.includes('main.css?v=20261228-emergency'), 'main.css cache bust');
 assert(editor.includes('prop-layout-publish-at'), 'layout publish-at control');
 assert(editor.includes('prop-layout-expires-at'), 'layout expires-at control');
 assert(editor.includes('item-publish-at'), 'layout-set entry publish-at control');

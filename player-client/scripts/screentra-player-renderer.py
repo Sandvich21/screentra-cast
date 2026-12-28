@@ -1385,6 +1385,14 @@ if os.path.isfile(_prefetch_path):
     sys.modules['screentra_player_prefetch'] = _prefetch
     _prefetch_spec.loader.exec_module(_prefetch)
 
+_emergency = None
+_emergency_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-emergency.py')
+if os.path.isfile(_emergency_path):
+    _emergency_spec = importlib.util.spec_from_file_location('screentra_player_emergency', _emergency_path)
+    _emergency = importlib.util.module_from_spec(_emergency_spec)
+    sys.modules['screentra_player_emergency'] = _emergency
+    _emergency_spec.loader.exec_module(_emergency)
+
 
 def resolve_cached_asset_url(url, cache_dir, server_url=''):
     if _prefetch is None:
@@ -1672,6 +1680,65 @@ def _server_reachable(server_url: str, timeout: float) -> bool:
         return 200 <= exc.code < 500
     except Exception:
         return False
+
+
+def _post_emergency_ack(cache_dir: Path, payload: dict) -> dict:
+    """POST the overlay ack to the server with the enrolled client token."""
+    if _emergency is None:
+        return {'ok': False, 'error': 'emergency support unavailable'}
+    display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
+    model = _emergency.overlay_model(cache_dir, display_index)
+    state = str(payload.get('state') or '')
+    alert = model.get('alert') or {}
+    alert_id = str(payload.get('alert_id') or alert.get('id') or '')
+    try:
+        version = int(payload.get('version') or alert.get('version') or 1)
+    except (TypeError, ValueError):
+        version = 1
+    if state not in ('received', 'displayed', 'cleared') or not alert_id:
+        return {'ok': False, 'error': 'invalid ack'}
+    if _emergency.already_acked(cache_dir, alert_id, version, display_index, state):
+        return {'ok': True, 'duplicate': True}
+    if state == 'displayed' and not _emergency.already_acked(cache_dir, alert_id, version, display_index, 'received'):
+        received = dict(payload)
+        received['state'] = 'received'
+        nested = _post_emergency_ack(cache_dir, received)
+        if not nested.get('ok'):
+            return nested
+    server = _live_player_url()
+    client_id = _client_id_from_env() or _client_id_from_cache()
+    token = _client_auth_token(cache_dir)
+    if not server or not client_id or not token:
+        # Keep the overlay; retry on the next paint/poll.
+        return {'ok': False, 'error': 'server unavailable'}
+    body = json.dumps(_emergency.ack_payload({'id': alert_id, 'version': version}, display_index, state)).encode()
+    req = urllib.request.Request(
+        server.rstrip('/') + '/api/clients/' + urllib.parse.quote(client_id, safe='') + '/emergency-ack',
+        data=body,
+        headers={'Content-Type': 'application/json', 'X-SCREENTRA-CLIENT-TOKEN': token},
+        method='POST',
+    )
+    try:
+        parsed = urllib.parse.urlparse(server)
+        context = None
+        if parsed.scheme == 'https':
+            for cafile in (
+                os.environ.get('RIPLEY_CA_CERT', ''),
+                str(Path.home() / '.local/share/screentra-client/screentra-cast-signage-ca.crt'),
+            ):
+                if cafile and Path(cafile).exists():
+                    try:
+                        context = ssl.create_default_context(cafile=cafile)
+                        break
+                    except Exception:
+                        continue
+        with urllib.request.urlopen(req, timeout=8, context=context) as response:
+            if getattr(response, 'status', 200) >= 400:
+                return {'ok': False, 'error': 'ack rejected'}
+        _emergency.mark_acked(cache_dir, alert_id, version, display_index, state)
+        return {'ok': True}
+    except Exception as error:
+        return {'ok': False, 'error': _bound_text(str(error), MAX_ERROR_BYTES)}
 
 
 def _client_auth_token(cache_dir: Path) -> str:
@@ -2868,6 +2935,13 @@ class Handler(BaseHTTPRequestHandler):
                 print(f'offline spool write failed: {_bound_text(str(exc), MAX_ERROR_BYTES)}', flush=True)
                 return self.send_text(507, json.dumps({'error': 'This device could not store the form. Please try again.'}), 'application/json')
             return self.send_text(status, json.dumps(response), 'application/json')
+        if path == '/api/emergency-painted':
+            try:
+                payload = json.loads(body) if body and body.strip() else {}
+            except Exception:
+                return self.send_text(400, json.dumps({'error': 'invalid json'}), 'application/json')
+            result = _post_emergency_ack(self.cache_dir, payload if isinstance(payload, dict) else {})
+            return self.send_text(200 if result.get('ok') else 502, json.dumps(result), 'application/json')
         if path == '/api/admin/auth/login':
             try:
                 payload = _parse_request_json(body) if body and body.strip() else {}
@@ -3103,6 +3177,8 @@ class Handler(BaseHTTPRequestHandler):
         html = html.replace('__SCREENTRA_MEDIA_INDEX__', json.dumps(media_index).replace('<', '\\u003c'))
         synced = _synced_fonts(self.cache_dir)
         html = html.replace('</head>', '<style id="synced-fonts">' + _synced_font_css(self.cache_dir) + '</style><script>window.__SYNCED_FONT_FAMILIES=' + json.dumps(sorted({f['family'] for f in synced})).replace('<', '\\u003c') + ';</script></head>', 1)
+        if _emergency is not None:
+            html = html.replace('</body>', '<script>' + _emergency.overlay_script() + '</script></body>', 1)
         return html
 
     def do_GET(self):
@@ -3291,6 +3367,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_text(200, html, 'text/html; charset=utf-8')
             except FileNotFoundError:
                 return self.send_text(404, 'calibration page not installed', 'text/plain')
+        if path == '/api/emergency.json':
+            display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
+            if _emergency is None:
+                return self.send_text(200, json.dumps({'active': False, 'alert': None}), 'application/json')
+            try:
+                cfg_name = 'client-config.json' if display_index == 0 else f'display-config-{display_index}.json'
+                cfg_path = Handler.cache_dir / cfg_name
+                if cfg_path.exists():
+                    cfg = _read_json_file(cfg_path, {})
+                    if isinstance(cfg, dict) and 'emergency' in cfg:
+                        _emergency.apply_config(Handler.cache_dir, cfg, display_index=display_index)
+            except Exception:
+                pass
+            model = _emergency.overlay_model(Handler.cache_dir, display_index)
+            return self.send_text(200, json.dumps(model), 'application/json')
         if path == '/api/live-available':
             # Offline-first (0.1.13): the cached page polls this and goes back to the live player once the
             # server answers again, so the display catches up on its own after an outage.
