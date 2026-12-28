@@ -607,8 +607,17 @@ const App = {
         this.bindLegacyTemplateRoutes();
         Editor.init();
         if (window.ScreentraPermissions && typeof ScreentraPermissions.load === 'function') {
-            ScreentraPermissions.load();
+            ScreentraPermissions.load().then(() => {
+                if (window.ScreentraApprovals) {
+                    ScreentraApprovals.applyNav();
+                    ScreentraApprovals.refreshBadge();
+                }
+            });
         }
+        const approvalFilter = document.getElementById('approvals-status-filter');
+        if (approvalFilter) approvalFilter.onchange = () => window.ScreentraApprovals && ScreentraApprovals.loadPage();
+        const approvalRefresh = document.getElementById('btn-approvals-refresh');
+        if (approvalRefresh) approvalRefresh.onclick = () => window.ScreentraApprovals && ScreentraApprovals.loadPage();
         this.refreshAddonPages();
         // Apply persisted system variables (theme, etc.) before any UI renders.
         let _savedVars = null;
@@ -773,6 +782,7 @@ const App = {
                 if (page === 'displays') this.loadConnectedClientsPage ? this.loadConnectedClientsPage() : this.loadDisplaysPage();
                 else if (typeof this.stopDiscoveredClientsRefresh === 'function') this.stopDiscoveredClientsRefresh();
                 if (page === 'emergency' && window.EmergencyAdmin) EmergencyAdmin.load();
+                if (page === 'approvals' && window.ScreentraApprovals) ScreentraApprovals.loadPage();
                 if (page === 'schedules') this.loadSchedulesPage();
                 if (page === 'widget-templates') {
                     const tab = (window.TemplatesPage && TemplatesPage._pendingTab) || undefined;
@@ -1218,6 +1228,10 @@ const App = {
         this.wireExternalMonitoring();
         this.loadMaintenanceControls();
         this.loadPrefetchSettings();
+        if (window.ScreentraApprovals) {
+            ScreentraApprovals.loadSettings();
+            ScreentraApprovals.refreshBadge();
+        }
         // If an import completed just before the service restarted, verify the
         // newly serving process reports the signed build identity.
         this.verifyPendingUpdate();

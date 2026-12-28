@@ -1,6 +1,7 @@
 
 const params=new URLSearchParams(window.location.search);
 const layoutId=params.get('layout');
+const approvalId=params.get('approval');
 
 const MAX_PREVIEW_RESPONSE_BYTES = 4 * 1024 * 1024;
 async function readPreviewTextBounded(response, maximumBytes = MAX_PREVIEW_RESPONSE_BYTES) {
@@ -149,10 +150,22 @@ async function load(){
      if(document.fonts && document.fonts.ready) await document.fonts.ready;
    }
  } catch(_fontError) { /* system fallback remains usable */ }
- if(!layoutId){ document.getElementById('title').textContent='No layout specified'; return; }
- const r=await fetch('/api/layouts/'+encodeURIComponent(layoutId)+'/render');
- if(!r.ok){ document.getElementById('title').textContent='Layout not found'; return; }
- const layout=await readPreviewJsonBounded(r);await ripleyHydrateTrafficTemplates(layout);await refreshPreviewWeather(layout);await refreshPreviewTraffic(layout);await refreshPreviewCalendars(layout);
+ if(!layoutId && !approvalId){ document.getElementById('title').textContent='No layout specified'; return; }
+ let layout;
+ if(approvalId){
+   const headers={};
+   try{ const tok=localStorage.getItem('signage.adminToken'); if(tok) headers.Authorization='Bearer '+tok; }catch(_e){}
+   const r=await fetch('/api/layouts/approvals/'+encodeURIComponent(approvalId),{credentials:'same-origin',headers});
+   if(!r.ok){ document.getElementById('title').textContent='Approval snapshot not found'; return; }
+   const detail=await readPreviewJsonBounded(r);
+   layout=detail.snapshot||detail.request&&detail.request.revision_snapshot;
+   if(!layout){ document.getElementById('title').textContent='Approval snapshot not found'; return; }
+ } else {
+   const r=await fetch('/api/layouts/'+encodeURIComponent(layoutId)+'/render');
+   if(!r.ok){ document.getElementById('title').textContent='Layout not found'; return; }
+   layout=await readPreviewJsonBounded(r);
+ }
+ await ripleyHydrateTrafficTemplates(layout);await refreshPreviewWeather(layout);await refreshPreviewTraffic(layout);await refreshPreviewCalendars(layout);
  document.getElementById('title').textContent='Preview: '+layout.name+' • '+layout.id;
  if(window.RipleyPreviewRenderer){ renderShared(layout); return; }
  const stage=document.getElementById('stage'); ripleySetRenderOrientation(layout); stage.innerHTML='';

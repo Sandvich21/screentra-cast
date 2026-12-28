@@ -24,6 +24,7 @@ mod github_update;
 mod google_directory;
 mod middleware;
 mod scope;
+mod layout_approvals;
 mod models;
 mod news;
 mod observability;

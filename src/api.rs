@@ -1685,6 +1685,32 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         .route("/api/layouts", get(list_layouts).post(create_layout))
         .route(
+            "/api/layouts/approvals",
+            get(crate::layout_approvals::list_approvals),
+        )
+        .route(
+            "/api/layouts/approvals/{id}",
+            get(crate::layout_approvals::get_approval),
+        )
+        .route(
+            "/api/layouts/approvals/{id}/approve",
+            post(crate::layout_approvals::approve_approval),
+        )
+        .route(
+            "/api/layouts/approvals/{id}/reject",
+            post(crate::layout_approvals::reject_approval),
+        )
+        .route(
+            "/api/layouts/approvals/{id}/withdraw",
+            post(crate::layout_approvals::withdraw_approval),
+        )
+        .route(
+            "/api/layouts/approval-settings",
+            get(crate::layout_approvals::get_approval_settings)
+                .put(crate::layout_approvals::put_approval_settings)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
             "/api/layout-folders",
             get(list_layout_folders)
                 .post(create_layout_folder)
@@ -3164,11 +3190,13 @@ async fn list_layout_revisions(
 struct PublishLayoutPayload {
     #[serde(default)]
     note: Option<String>,
+    #[serde(default)]
+    request_approval: bool,
 }
 
-fn publish_note(body: &[u8]) -> Result<Option<String>, (StatusCode, String)> {
+fn publish_payload(body: &[u8]) -> Result<(Option<String>, bool), (StatusCode, String)> {
     if body.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok(None);
+        return Ok((None, false));
     }
     let payload: PublishLayoutPayload = serde_json::from_slice(body)
         .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid publish request".to_string()))?;
@@ -3176,7 +3204,7 @@ fn publish_note(body: &[u8]) -> Result<Option<String>, (StatusCode, String)> {
     if note.as_ref().is_some_and(|n| n.len() > 500 || n.chars().any(|c| c.is_control())) {
         return Err((StatusCode::BAD_REQUEST, "Publish note must be 1-500 printable characters".to_string()));
     }
-    Ok(note)
+    Ok((note, payload.request_approval))
 }
 
 async fn publish_layout(
@@ -3192,7 +3220,7 @@ async fn publish_layout(
         &id,
     )
     .await?;
-    let note = publish_note(&body)?;
+    let (note, request_approval) = publish_payload(&body)?;
     let layout = repository
         .get_layout(&id)
         .await
@@ -3210,6 +3238,20 @@ async fn publish_layout(
         Ok(warnings) => warnings,
         Err(error) => return Ok(error.into_response()),
     };
+    let principal_ref = principal.as_ref().map(|Extension(p)| p);
+    let role = principal_ref.map(|p| p.role.as_str()).unwrap_or("admin");
+    let required = crate::layout_approvals::approval_required_for_layout(&repository, &layout)
+        .await
+        .map_err(|_| internal_server_error())?;
+    if crate::layout_approvals::should_queue_publish(role, required, request_approval) {
+        return crate::layout_approvals::queue_publish(
+            &repository,
+            principal_ref,
+            &layout,
+            note.as_deref(),
+        )
+        .await;
+    }
     let by = principal.map(|Extension(p)| p.username);
     let mut result = publish_snapshot(&repository, &id, &layout, by.as_deref(), note.as_deref(), None).await?;
     result["warnings"] = serde_json::json!(warnings);
@@ -3253,7 +3295,7 @@ async fn rollback_layout(
     Ok(AxumJson(result).into_response())
 }
 
-async fn publish_snapshot(
+pub(crate) async fn publish_snapshot(
     repository: &ClientRepository,
     id: &str,
     layout: &Layout,

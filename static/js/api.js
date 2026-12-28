@@ -230,10 +230,15 @@ window.API = {
         return body;
     },
 
-    async publishLayout(id) {
-        const res = await fetch(`/api/layouts/${encodeURIComponent(id)}/publish`, { method: 'POST' });
+    async publishLayout(id, payload) {
+        const res = await fetch(`/api/layouts/${encodeURIComponent(id)}/publish`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload || {}),
+        });
         const body = await _readApiJsonBounded(res).catch(() => ({}));
         if (!res.ok) throw new Error(body.error || body.message || `Failed to publish layout (HTTP ${res.status})`);
+        body.http_status = res.status;
         return body;
     },
 

@@ -10,8 +10,8 @@
 //! assigned.
 //!
 //! Contributor can upload media and create or edit in-scope layouts. Publish
-//! stays 403 until F13 turns that into an approval request. A contributor with
-//! no scopes can only work on layouts they created.
+//! always becomes an approval request. A contributor with no scopes can only
+//! work on layouts they created.
 //!
 //! Emergency target `all` from a scoped operator is expanded to that
 //! operator's in-scope clients rather than rejected, so a site operator can
@@ -27,8 +27,6 @@ use crate::api::ClientRepository;
 use crate::middleware::{role_has_capability, AuthenticatedPrincipal};
 
 pub const SCOPE_TYPES: &[&str] = &["site", "building", "layout_folder", "client"];
-pub const CONTRIBUTOR_PUBLISH_DENIED: &str =
-    "Contributors cannot publish layouts. Layout approvals in F13 will turn this into an approval request.";
 pub const OUT_OF_SCOPE: &str = "out of scope";
 
 const ALL_CAPABILITIES: &[&str] = &[
@@ -41,6 +39,8 @@ const ALL_CAPABILITIES: &[&str] = &[
     "manage_submissions",
     "manage_layouts",
     "publish_layout",
+    "submit_layout_approval",
+    "approve_layouts",
     "manage_presets",
     "manage_files",
     "manage_fonts",
@@ -390,7 +390,7 @@ fn client_id_from_path(path: &str) -> Option<&str> {
 fn layout_id_from_path(path: &str) -> Option<&str> {
     let rest = path.strip_prefix("/api/layouts/")?;
     let id = rest.split('/').next().unwrap_or("");
-    if id.is_empty() {
+    if id.is_empty() || crate::layout_approvals::reserved_layout_segment(id) {
         None
     } else {
         Some(id)
@@ -1191,8 +1191,7 @@ mod http_tests {
             Some("{}"),
         )
         .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{text}");
-        assert!(text.contains("F13"), "{text}");
+        assert_eq!(status, StatusCode::ACCEPTED, "{text}");
 
         let (status, _, _) = http(
             &app,

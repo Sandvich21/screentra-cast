@@ -192,7 +192,9 @@ const Editor = {
       assignLayoutBtn: document.getElementById('btn-assign-layout'),
       saveBtn: document.getElementById('btn-editor-save'),
       publishBtn: document.getElementById('btn-editor-publish'),
+      withdrawApprovalBtn: document.getElementById('btn-editor-withdraw-approval'),
       publishStatus: document.getElementById('editor-publish-status'),
+      approvalStatus: document.getElementById('editor-approval-status'),
       deleteBtn: document.getElementById('btn-editor-delete'),
       previewBtn: document.getElementById('btn-editor-preview'),
       exportBtn: document.getElementById('btn-editor-export'),
@@ -265,6 +267,7 @@ const Editor = {
     const saveAsTpl = document.getElementById('btn-editor-save-as-template');
     if (saveAsTpl) saveAsTpl.onclick = () => this.saveCurrentAsTemplate();
     if (E.publishBtn) E.publishBtn.onclick = () => this.publishCurrent();
+    if (E.withdrawApprovalBtn) E.withdrawApprovalBtn.onclick = () => this.withdrawCurrentApproval();
     E.previewBtn.onclick = () => this.openPreview();
     E.exportBtn.onclick = () => this.exportAll();
 
@@ -565,6 +568,7 @@ const Editor = {
       const layouts = await API.getLayouts();
       if (epoch !== this._fetchEpoch) return;
       this.layouts = (Array.isArray(layouts) ? layouts : []).map(l => this._normalizeLayout(l));
+      if (typeof this.refreshApprovalUi === 'function') this.refreshApprovalUi();
     } catch (e) { console.warn(e); this.layouts = []; }
   },
 
@@ -809,6 +813,7 @@ const Editor = {
       this.renderCanvas();
       this.renderProps();
       this.updateInfo();
+      if (typeof this.refreshApprovalUi === 'function') this.refreshApprovalUi();
     }).catch(error => {
       if (loadEpoch === this._layoutLoadEpoch) console.warn('Failed to load editable layout:', error);
     });
@@ -823,9 +828,41 @@ const Editor = {
     const l = this.currentLayout;
     if (E.canvasInfo) E.canvasInfo.textContent = l ? `${l.name}${l.interactive ? ' · interactive' : ''} · ${(l.widgets || []).length} widget(s)` : '';
     if (E.publishBtn) {
-      const canPublish = !(window.ScreentraPermissions && typeof ScreentraPermissions.can === 'function') || ScreentraPermissions.can('publish_layout');
+      const perms = window.ScreentraPermissions;
+      const contributor = perms && perms.state && perms.state.role === 'contributor';
+      const canPublish = !perms || typeof perms.can !== 'function' || perms.can('publish_layout') || perms.can('submit_layout_approval');
       E.publishBtn.hidden = !canPublish;
       E.publishBtn.disabled = !l || !l.id || this._publishBusy || !canPublish;
+      E.publishBtn.textContent = contributor ? 'Submit for approval' : 'Publish';
+    }
+  },
+
+  async refreshApprovalUi() {
+    const layout = this.currentLayout;
+    const pendingMap = window.ScreentraApprovals ? await ScreentraApprovals.pendingByLayout() : {};
+    this._pendingApprovals = pendingMap;
+    const pending = layout && pendingMap[layout.id];
+    if (this.el.approvalStatus) {
+      this.el.approvalStatus.textContent = pending ? `Pending approval · submitted by ${pending.submitted_by}` : '';
+    }
+    if (this.el.withdrawApprovalBtn) {
+      const mine = pending && window.ScreentraPermissions && pending.submitted_by === ScreentraPermissions.state.username;
+      this.el.withdrawApprovalBtn.hidden = !mine;
+    }
+    this.renderLayoutBrowser();
+  },
+
+  async withdrawCurrentApproval() {
+    const layout = this.currentLayout;
+    const pending = layout && this._pendingApprovals && this._pendingApprovals[layout.id];
+    if (!pending) return;
+    try {
+      const res = await fetch(`/api/layouts/approvals/${encodeURIComponent(pending.id)}/withdraw`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      if (!res.ok) throw new Error(await res.text() || 'Withdraw failed');
+      if (this.el.publishStatus) this.el.publishStatus.textContent = 'Approval request withdrawn';
+      await this.refreshApprovalUi();
+    } catch (error) {
+      if (this.el.publishStatus) this.el.publishStatus.textContent = `Withdraw failed: ${error.message}`;
     }
   },
 
@@ -873,7 +910,7 @@ const Editor = {
 
     E.layoutBrowserList.innerHTML = [
       ...visibleFolders.map(folder => `<div style="display:flex;align-items:center;gap:.25rem;padding:.35rem;border-radius:5px;" data-folder-row="${this.esc(folder.id)}"><button type="button" data-folder-open="${this.esc(folder.id)}" style="flex:1;text-align:left;border:0;background:none;color:var(--text);cursor:pointer;padding:.3rem;">📁 ${this.esc(folder.name)}</button><button type="button" data-folder-rename="${this.esc(folder.id)}" title="Rename folder" style="border:0;background:none;color:var(--text-muted);cursor:pointer;">✎</button><button type="button" data-folder-delete="${this.esc(folder.id)}" title="Delete empty folder" style="border:0;background:none;color:var(--danger);cursor:pointer;">🗑</button></div>`),
-      ...visibleLayouts.map(layout => `<div style="display:flex;align-items:center;gap:.35rem;padding:.35rem;border-radius:5px;${layout.id === this.currentLayoutId ? 'background:rgba(167,139,250,.16);' : ''}" data-layout-row="${this.esc(layout.id)}"><button type="button" data-layout-open="${this.esc(layout.id)}" style="flex:1;min-width:0;text-align:left;border:0;background:none;color:var(--text);cursor:pointer;padding:.25rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${layout.interactive ? '🕹️' : '📐'} ${this.esc(layout.name)} <small style="color:var(--text-muted);">· ${layout.canvas_orientation === 'portrait' ? 'portrait' : 'landscape'} · ${(layout.widgets || []).length} widget(s)${layout.updated_at ? ' · ' + this.esc(ago(layout.updated_at)) : ''}</small></button>${typeof window.contentExpiryBadgeHtml === 'function' ? window.contentExpiryBadgeHtml(layout.publish_at, layout.expires_at) : ''}<button type="button" data-layout-rename="${this.esc(layout.id)}" title="Rename layout" style="border:0;background:none;color:var(--text-muted);cursor:pointer;">✎</button><button type="button" data-layout-delete="${this.esc(layout.id)}" title="Delete layout" style="border:0;background:none;color:var(--danger);cursor:pointer;">🗑</button><select data-layout-move="${this.esc(layout.id)}" title="Move layout" style="max-width:92px;font-size:.7rem;background:var(--bg);color:var(--text);border:1px solid var(--border);"><option value="">Root</option>${this.folders.map(f => `<option value="${this.esc(f.id)}" ${layout.folder_id === f.id ? 'selected' : ''}>${this.esc(f.name)}</option>`).join('')}</select></div>`),
+      ...visibleLayouts.map(layout => `<div style="display:flex;align-items:center;gap:.35rem;padding:.35rem;border-radius:5px;${layout.id === this.currentLayoutId ? 'background:rgba(167,139,250,.16);' : ''}" data-layout-row="${this.esc(layout.id)}"><button type="button" data-layout-open="${this.esc(layout.id)}" style="flex:1;min-width:0;text-align:left;border:0;background:none;color:var(--text);cursor:pointer;padding:.25rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${layout.interactive ? '🕹️' : '📐'} ${this.esc(layout.name)} <small style="color:var(--text-muted);">· ${layout.canvas_orientation === 'portrait' ? 'portrait' : 'landscape'} · ${(layout.widgets || []).length} widget(s)${layout.updated_at ? ' · ' + this.esc(ago(layout.updated_at)) : ''}</small></button>${this._pendingApprovals && this._pendingApprovals[layout.id] ? '<span class="layout-approval-pill">Pending approval</span>' : ''}${typeof window.contentExpiryBadgeHtml === 'function' ? window.contentExpiryBadgeHtml(layout.publish_at, layout.expires_at) : ''}<button type="button" data-layout-rename="${this.esc(layout.id)}" title="Rename layout" style="border:0;background:none;color:var(--text-muted);cursor:pointer;">✎</button><button type="button" data-layout-delete="${this.esc(layout.id)}" title="Delete layout" style="border:0;background:none;color:var(--danger);cursor:pointer;">🗑</button><select data-layout-move="${this.esc(layout.id)}" title="Move layout" style="max-width:92px;font-size:.7rem;background:var(--bg);color:var(--text);border:1px solid var(--border);"><option value="">Root</option>${this.folders.map(f => `<option value="${this.esc(f.id)}" ${layout.folder_id === f.id ? 'selected' : ''}>${this.esc(f.name)}</option>`).join('')}</select></div>`),
     ].join('') || `<div style="padding:1rem;text-align:center;color:var(--text-muted);">${search ? 'No matching layouts' : 'This folder is empty'}</div>`;
 
     E.layoutBrowserList.querySelectorAll('[data-folder-open]').forEach(btn => btn.onclick = (e) => {
@@ -6022,6 +6059,12 @@ const Editor = {
     try {
       await this.saveCurrent({ silent: false });
       const result = await API.publishLayout(layout.id);
+      if (result && (result.queued || result.http_status === 202)) {
+        if (E.publishStatus) E.publishStatus.textContent = 'Submitted for approval';
+        await this.refreshApprovalUi();
+        if (window.ScreentraApprovals) ScreentraApprovals.refreshBadge();
+        return;
+      }
       if (E.publishStatus) {
         const epoch = result?.refresh_epoch;
         E.publishStatus.textContent = epoch == null ? 'Published · checking players…' : `Published · refresh ${epoch} · checking players…`;

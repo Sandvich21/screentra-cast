@@ -21,6 +21,7 @@
     if (!documentRef) return;
     var pages = {
       editor: 'viewer',
+      approvals: 'viewer',
       'interactive-data': 'data_view',
       'widget-templates': 'viewer',
       schedules: 'viewer',
@@ -35,17 +36,25 @@
       var allowed = can(pages[page]);
       if (page === 'system' && state.role === 'contributor') allowed = false;
       if (page === 'schedules' && !can('manage_schedules') && state.role === 'contributor') allowed = false;
+      if (page === 'approvals') allowed = can('approve_layouts') || can('submit_layout_approval') || can('manage_layouts');
       link.hidden = !allowed;
       link.style.display = allowed ? '' : 'none';
     });
     var publish = documentRef.getElementById('btn-editor-publish');
     if (publish) {
-      var canPublish = can('publish_layout');
-      publish.hidden = !canPublish;
-      publish.disabled = publish.disabled || !canPublish;
-      if (!canPublish) {
-        publish.title = 'Contributors cannot publish layouts. Layout approvals in F13 will turn this into an approval request.';
+      var canSubmit = can('publish_layout') || can('submit_layout_approval');
+      publish.hidden = !canSubmit;
+      publish.disabled = publish.disabled || !canSubmit;
+      if (state.role === 'contributor') {
+        publish.textContent = 'Submit for approval';
+        publish.title = 'Submit this layout for approval. A layout-manager or admin must approve it before players refresh.';
+      } else {
+        publish.textContent = 'Publish';
+        publish.title = 'Save the current layout and tell players to refresh';
       }
+    }
+    if (typeof root.ScreentraApprovals !== 'undefined' && ScreentraApprovals.applyNav) {
+      ScreentraApprovals.applyNav();
     }
     documentRef.querySelectorAll('#btn-assign-layout, [data-assign-layout], button').forEach(function (el) {
       var label = (el.textContent || '').trim();
@@ -81,6 +90,9 @@
         window.Auth.scopes = state.scopes;
       }
       applyNav();
+      if (typeof Editor !== 'undefined' && typeof Editor.refreshApprovalUi === 'function') {
+        Editor.refreshApprovalUi();
+      }
     } catch (_e) { /* login page or offline */ }
     return state;
   }
