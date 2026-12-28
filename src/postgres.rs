@@ -21,6 +21,7 @@ use crate::records::UserRecord;
 use crate::schedule::{ScheduleDayWindow, ScheduleEntry};
 use crate::models::{AddLayoutSetEntry, Backup, DisplayAssignment, DisplayState, Layout, LayoutFolder, LayoutRevision, LayoutSetEntry, LayoutSetSummary, LayoutSetWithItems, NewsFeed, ScheduleRun, AuditEvent, TemplateMeta, UpdateLayoutSetEntry, Widget, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType};
 use crate::records::{ClientAdminUser, ClientDisplayRecord, ClientDisplayRegistration, ClientRegistration};
+use std::collections::HashSet;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::Client;
 use uuid::Uuid;
@@ -257,6 +258,8 @@ const EMERGENCY_ALERTS_MIGRATION: &str =
     include_str!("../migrations/postgres/0040_emergency_alerts.sql");
 const EMERGENCY_WEBHOOKS_MIGRATION: &str =
     include_str!("../migrations/postgres/0041_emergency_webhooks.sql");
+const USER_SCOPES_MIGRATION: &str =
+    include_str!("../migrations/postgres/0042_user_scopes.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -3140,6 +3143,168 @@ impl PostgresStore {
         self.db().await?.execute("DELETE FROM users WHERE id=$1", &[&id]).await.map(|count| count > 0).map_err(|error| format!("delete user: {error}"))
     }
 
+    pub async fn list_user_scopes(&self, username: &str) -> Result<Vec<crate::scope::UserScope>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT scope_type, scope_value FROM user_scopes WHERE username=$1 ORDER BY scope_type, scope_value",
+                &[&username],
+            )
+            .await
+            .map_err(|error| format!("list user scopes: {error}"))?
+            .into_iter()
+            .map(|row| {
+                Ok(crate::scope::UserScope {
+                    scope_type: row.try_get(0).map_err(|error| format!("list user scopes: {error}"))?,
+                    value: row.try_get(1).map_err(|error| format!("list user scopes: {error}"))?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn list_all_user_scopes(&self) -> Result<Vec<(String, crate::scope::UserScope)>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT username, scope_type, scope_value FROM user_scopes ORDER BY username, scope_type, scope_value LIMIT 100000",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list all user scopes: {error}"))?
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get(0).map_err(|error| format!("list all user scopes: {error}"))?,
+                    crate::scope::UserScope {
+                        scope_type: row.try_get(1).map_err(|error| format!("list all user scopes: {error}"))?,
+                        value: row.try_get(2).map_err(|error| format!("list all user scopes: {error}"))?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub async fn replace_user_scopes(
+        &self,
+        username: &str,
+        scopes: &[crate::scope::UserScope],
+    ) -> Result<(), String> {
+        let mut client = self.db().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|error| format!("replace user scopes: {error}"))?;
+        tx.execute("DELETE FROM user_scopes WHERE username=$1", &[&username])
+            .await
+            .map_err(|error| format!("replace user scopes: {error}"))?;
+        for scope in scopes {
+            tx.execute(
+                "INSERT INTO user_scopes (username, scope_type, scope_value) VALUES ($1,$2,$3)",
+                &[&username, &scope.scope_type, &scope.value],
+            )
+            .await
+            .map_err(|error| format!("replace user scopes: {error}"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|error| format!("replace user scopes: {error}"))
+    }
+
+    pub async fn get_layout_created_by(&self, layout_id: &str) -> Result<Option<String>, String> {
+        self.db()
+            .await?
+            .query_opt("SELECT created_by FROM layouts WHERE id=$1", &[&layout_id])
+            .await
+            .map_err(|error| format!("get layout created_by: {error}"))?
+            .map(|row| row.try_get(0).map_err(|error| format!("get layout created_by: {error}")))
+            .transpose()
+            .map(|value| value.flatten())
+    }
+
+    pub async fn set_layout_created_by_if_empty(&self, layout_id: &str, username: &str) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE layouts SET created_by=$1 WHERE id=$2 AND (created_by IS NULL OR created_by='')",
+                &[&username, &layout_id],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("set layout created_by: {error}"))
+    }
+
+    pub async fn list_layout_ids_created_by(&self, username: &str) -> Result<HashSet<String>, String> {
+        let rows = self
+            .db()
+            .await?
+            .query("SELECT id FROM layouts WHERE created_by=$1 LIMIT 10000", &[&username])
+            .await
+            .map_err(|error| format!("list layouts created_by: {error}"))?;
+        let mut ids = HashSet::new();
+        for row in rows {
+            ids.insert(row.try_get(0).map_err(|error| format!("list layouts created_by: {error}"))?);
+        }
+        Ok(ids)
+    }
+
+    pub async fn list_display_assigned_layouts(&self) -> Result<Vec<(String, String)>, String> {
+        let rows = self
+            .db()
+            .await?
+            .query(
+                "SELECT client_id, assigned_layout_id FROM client_displays WHERE assigned_layout_id IS NOT NULL AND assigned_layout_id <> '' LIMIT 20000",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list display assigned layouts: {error}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push((
+                row.try_get(0).map_err(|error| format!("list display assigned layouts: {error}"))?,
+                row.try_get(1).map_err(|error| format!("list display assigned layouts: {error}"))?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn list_scope_catalog(&self) -> Result<(Vec<String>, Vec<String>, Vec<String>, Vec<(String, String)>), String> {
+        let db = self.db().await?;
+        let sites = db
+            .query("SELECT DISTINCT site FROM clients WHERE site IS NOT NULL AND site <> '' ORDER BY site LIMIT 10000", &[])
+            .await
+            .map_err(|error| format!("list scope sites: {error}"))?
+            .into_iter()
+            .map(|row| row.try_get(0).map_err(|error| format!("list scope sites: {error}")))
+            .collect::<Result<Vec<String>, _>>()?;
+        let buildings = db
+            .query("SELECT DISTINCT building FROM clients WHERE building IS NOT NULL AND building <> '' ORDER BY building LIMIT 10000", &[])
+            .await
+            .map_err(|error| format!("list scope buildings: {error}"))?
+            .into_iter()
+            .map(|row| row.try_get(0).map_err(|error| format!("list scope buildings: {error}")))
+            .collect::<Result<Vec<String>, _>>()?;
+        let clients = db
+            .query("SELECT id FROM clients ORDER BY id LIMIT 10000", &[])
+            .await
+            .map_err(|error| format!("list scope clients: {error}"))?
+            .into_iter()
+            .map(|row| row.try_get(0).map_err(|error| format!("list scope clients: {error}")))
+            .collect::<Result<Vec<String>, _>>()?;
+        let folders = db
+            .query("SELECT id, name FROM layout_folders ORDER BY name, id LIMIT 10000", &[])
+            .await
+            .map_err(|error| format!("list scope folders: {error}"))?
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get(0).map_err(|error| format!("list scope folders: {error}"))?,
+                    row.try_get(1).map_err(|error| format!("list scope folders: {error}"))?,
+                ))
+            })
+            .collect::<Result<Vec<(String, String)>, String>>()?;
+        Ok((sites, buildings, clients, folders))
+    }
+
     pub async fn user_round_trip_probe(&self) -> Result<(), String> {
         let id = format!("__postgres_user_probe_{}", Uuid::new_v4());
         self.create_user(&id,"probe-admin","Probe Admin","admin","hash-1",true,"2026-01-01T00:00:00Z").await?;
@@ -4977,6 +5142,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0039_client_prefetch_status", CLIENT_PREFETCH_STATUS_MIGRATION),
         ("0040_emergency_alerts", EMERGENCY_ALERTS_MIGRATION),
         ("0041_emergency_webhooks", EMERGENCY_WEBHOOKS_MIGRATION),
+        ("0042_user_scopes", USER_SCOPES_MIGRATION),
     ]
 }
 

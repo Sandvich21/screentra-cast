@@ -1077,10 +1077,11 @@
                             <div class="user-manager-form" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:0.65rem; align-items:end;">
                                 <label style="font-size:0.8rem;">Username<input id="user-new-username" class="select" type="text" placeholder="jane" autocomplete="off"></label>
                                 <label style="font-size:0.8rem;">Display name<input id="user-new-display" class="select" type="text" placeholder="Jane Smith" autocomplete="off"></label>
-                                <label style="font-size:0.8rem;">Role<select id="user-new-role" class="select"><option value="admin">admin</option><option value="layout-manager" selected>layout-manager</option><option value="operator">operator</option><option value="viewer">viewer</option></select></label>
+                                <label style="font-size:0.8rem;">Role<select id="user-new-role" class="select"><option value="admin">admin</option><option value="layout-manager" selected>layout-manager</option><option value="operator">operator</option><option value="viewer">viewer</option><option value="contributor">contributor</option></select></label>
                                 <label style="font-size:0.8rem;">Password<input id="user-new-password" class="select" type="password" placeholder="8+ characters" autocomplete="new-password"></label>
                                 <button class="btn btn-primary" id="btn-user-create">Create User</button>
                             </div>
+                            <div id="user-new-scopes" class="user-scope-picker" style="margin-top:0.75rem;"></div>
                             <div id="user-manager-status" style="font-size:0.85rem; color:var(--text-dim,#888); margin-top:0.65rem;"></div>
                         </div>
                         <div class="sys-card" style="padding:1rem 1.25rem;">
@@ -1421,6 +1422,7 @@
     </div>
 
     <script defer src="/js/auth.js?v=20261105130000-stepup-http-fix"></script>
+    <script defer src="/js/permissions.js?v=20261228-scopes"></script>
     <script defer src="/js/traffic-runtime.js?v=20261011140500-manual-traffic-closure-classification"></script>
     <script defer src="/js/api.js?v=20261228-webhook"></script>
     <script src="/js/filebrowser.js?v=1789404930"></script>

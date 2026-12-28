@@ -456,6 +456,12 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     if path == "/api/auth/step-up" || path == "/api/auth/logout" || path.starts_with("/api/account") {
         return "viewer";
     }
+    if path == "/api/me" {
+        return "viewer";
+    }
+    if path == "/api/scope-catalog" {
+        return "manage_users";
+    }
     if path.starts_with("/api/users") {
         return "manage_users";
     }
@@ -716,6 +722,10 @@ pub(crate) fn role_has_capability(role: &str, capability: &str) -> bool {
                 | "control_system"
         ),
         "viewer" => capability == "viewer",
+        "contributor" => matches!(
+            capability,
+            "viewer" | "manage_layouts" | "manage_files" | "manage_fonts"
+        ),
         _ => false,
     }
 }
@@ -776,6 +786,12 @@ pub async fn require_auth(
         .to_string();
     let capability = required_capability(&path, method.as_str());
     if !role_has_capability(actual_role, capability) {
+        if actual_role == "contributor" && capability == "publish_layout" {
+            return Err((
+                StatusCode::FORBIDDEN,
+                crate::scope::CONTRIBUTOR_PUBLISH_DENIED.to_string(),
+            ));
+        }
         return Err((
             StatusCode::FORBIDDEN,
             format!("{capability} capability required"),
@@ -904,6 +920,14 @@ mod authorization_tests {
         assert!(!role_has_capability("layout-manager", "control_clients"));
         assert!(role_has_capability("admin", "manage_users"));
         assert!(role_has_capability("admin", "server_update"));
+        assert!(role_has_capability("contributor", "manage_layouts"));
+        assert!(role_has_capability("contributor", "manage_files"));
+        assert!(!role_has_capability("contributor", "publish_layout"));
+        assert!(!role_has_capability("contributor", "assign_clients"));
+        assert!(!role_has_capability("contributor", "manage_schedules"));
+        assert!(!role_has_capability("contributor", "control_displays"));
+        assert!(!role_has_capability("contributor", "manage_users"));
+        assert_eq!(required_capability("/api/me", "GET"), "viewer");
     }
 
     #[test]

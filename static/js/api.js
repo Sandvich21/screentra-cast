@@ -1172,6 +1172,17 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async getMe() {
+        const res = await fetch('/api/me');
+        if (!res.ok) throw new Error('Failed to fetch current user');
+        return _readApiJsonBounded(res);
+    },
+    async getScopeCatalog() {
+        const res = await fetch('/api/scope-catalog');
+        if (!res.ok) throw new Error('Failed to fetch scope catalog');
+        return _readApiJsonBounded(res);
+    },
+
     // ── User Manager ──
     async listUsers() {
         const res = await fetch('/api/users');

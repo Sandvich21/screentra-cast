@@ -499,12 +499,21 @@ async fn audit(
 
 pub async fn list_alerts(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
 ) -> Result<AxumJson<Value>, (StatusCode, String)> {
     let now = Utc::now().to_rfc3339();
     let alerts = load_alert_rows(&repository).await.map_err(|_| internal())?;
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
     let mut active = Vec::new();
     let mut recent = Vec::new();
     for alert in &alerts {
+        if !alert_visible_to_scope(&repository, &filter, alert).await? {
+            continue;
+        }
         let item = alert_to_json(alert, &now);
         if alert_is_active(alert, &now) {
             active.push(item);
@@ -512,13 +521,56 @@ pub async fn list_alerts(
             recent.push(item);
         }
     }
-    let winning = pick_winning_alert(&alerts, &now).map(|alert| alert_to_json(alert, &now));
+    let winning = pick_winning_alert(&alerts, &now)
+        .filter(|alert| {
+            // Winning is recomputed below if the global winner is out of scope.
+            filter.is_unrestricted() || alert.target_scope != SCOPE_ALL
+        })
+        .map(|alert| alert_to_json(alert, &now));
+    let winning = if winning.is_some() || filter.is_unrestricted() {
+        winning
+    } else {
+        let visible: Vec<_> = alerts
+            .iter()
+            .filter(|alert| alert_is_active(alert, &now))
+            .cloned()
+            .collect();
+        pick_winning_alert(&visible, &now).map(|alert| alert_to_json(alert, &now))
+    };
     Ok(AxumJson(json!({
         "active": active,
         "recent": recent,
         "winning": winning,
         "templates": builtin_templates(),
     })))
+}
+
+async fn alert_visible_to_scope(
+    repository: &ClientRepository,
+    filter: &crate::scope::ScopeFilter,
+    alert: &EmergencyAlertRow,
+) -> Result<bool, (StatusCode, String)> {
+    if filter.is_unrestricted() {
+        return Ok(true);
+    }
+    if alert.target_scope == SCOPE_ALL {
+        return Ok(true);
+    }
+    let targets = load_targets(repository, &alert.id)
+        .await
+        .map_err(|_| internal())?;
+    for (client_id, _) in targets {
+        let tags = repository
+            .get_client_site_tags(&client_id)
+            .await
+            .map_err(|_| internal())?;
+        if tags.is_some_and(|(site, building)| {
+            filter.allows_client(&client_id, site.as_deref(), building.as_deref())
+        }) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub async fn list_templates() -> AxumJson<Value> {
@@ -638,6 +690,10 @@ pub async fn trigger_alert(
             }
         }
     }
+    let filter = crate::scope::load_filter(&repository, &principal)
+        .await
+        .map_err(|_| internal())?;
+    let (target_scope, client_ids) = apply_emergency_scope(&repository, &filter, &target_scope, &payload.client_ids).await?;
     let created = create_alert_record(
         &repository,
         CreateAlertSpec {
@@ -647,7 +703,7 @@ pub async fn trigger_alert(
             template: template.clone(),
             layout_id,
             target_scope: target_scope.clone(),
-            client_ids: payload.client_ids.clone(),
+            client_ids: client_ids.clone(),
             display_index: payload.display_index,
             expires_at,
             priority,
@@ -674,6 +730,36 @@ pub async fn trigger_alert(
     .await;
     let now = Utc::now().to_rfc3339();
     Ok(AxumJson(alert_to_json(&created, &now)))
+}
+
+async fn apply_emergency_scope(
+    repository: &ClientRepository,
+    filter: &crate::scope::ScopeFilter,
+    target_scope: &str,
+    client_ids: &[String],
+) -> Result<(String, Vec<String>), (StatusCode, String)> {
+    if filter.is_unrestricted() {
+        return Ok((target_scope.to_string(), client_ids.to_vec()));
+    }
+    if target_scope == SCOPE_ALL {
+        let ids = crate::scope::in_scope_client_ids(repository, filter)
+            .await
+            .map_err(|_| internal())?;
+        if ids.is_empty() {
+            return Err(http_error(
+                StatusCode::FORBIDDEN,
+                "no in-scope clients for this emergency target",
+            ));
+        }
+        return Ok((SCOPE_CLIENTS.to_string(), ids));
+    }
+    for client_id in client_ids {
+        crate::scope::require_client_in_scope(repository, Some(&AuthenticatedPrincipal {
+            username: filter.username.clone(),
+            role: filter.role.clone(),
+        }), client_id.trim()).await?;
+    }
+    Ok((target_scope.to_string(), client_ids.to_vec()))
 }
 
 pub(crate) async fn create_alert_record(
@@ -819,6 +905,26 @@ pub async fn clear_alert(
     Extension(principal): Extension<AuthenticatedPrincipal>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<Value>, (StatusCode, String)> {
+    let filter = crate::scope::load_filter(&repository, &principal)
+        .await
+        .map_err(|_| internal())?;
+    if !filter.is_unrestricted() {
+        let alerts = load_alert_rows(&repository).await.map_err(|_| internal())?;
+        let alert = alerts
+            .iter()
+            .find(|item| item.id == id)
+            .ok_or_else(|| http_error(StatusCode::NOT_FOUND, "active alert not found"))?;
+        if alert.target_scope == SCOPE_ALL {
+            return Err(http_error(
+                StatusCode::FORBIDDEN,
+                "scoped operators cannot clear an alert targeted at all clients",
+            ));
+        }
+        let targets = load_targets(&repository, &id).await.map_err(|_| internal())?;
+        for (client_id, _) in &targets {
+            crate::scope::require_client_in_scope(&repository, Some(&principal), client_id).await?;
+        }
+    }
     let cleared = clear_alert_record(&repository, &id, &principal.username).await?;
     audit(
         &repository,
@@ -867,8 +973,14 @@ fn screen_status(
 
 pub async fn alert_status(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<Value>, (StatusCode, String)> {
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
     let now = Utc::now().to_rfc3339();
     let alerts = load_alert_rows(&repository).await.map_err(|_| internal())?;
     let alert = alerts
@@ -930,6 +1042,17 @@ pub async fn alert_status(
             }
             if !target_matches(alert, &targets, &client_id, Some(i64::from(display_index))) {
                 continue;
+            }
+            if !filter.is_unrestricted() {
+                let tags = repository
+                    .get_client_site_tags(&client_id)
+                    .await
+                    .map_err(|_| internal())?;
+                if !tags.is_some_and(|(site, building)| {
+                    filter.allows_client(&client_id, site.as_deref(), building.as_deref())
+                }) {
+                    continue;
+                }
             }
             let ack = acks.iter().find(|row| {
                 row.get::<_, String>(0) == client_id && row.get::<_, i32>(1) == display_index
@@ -1307,7 +1430,7 @@ mod integration {
         .await
         .expect("ack displayed");
 
-        let status = alert_status(State(repository.clone()), Path(alert_id.clone()))
+        let status = alert_status(State(repository.clone()), None, Path(alert_id.clone()))
             .await
             .expect("status")
             .0;

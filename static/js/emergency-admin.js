@@ -29,6 +29,9 @@
   }
 
   function canControl() {
+    if (window.ScreentraPermissions && typeof ScreentraPermissions.can === 'function' && ScreentraPermissions.state.loaded) {
+      return ScreentraPermissions.can('control_displays');
+    }
     var role = currentRole();
     return role.indexOf('admin') !== -1 || role.indexOf('operator') !== -1;
   }

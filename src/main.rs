@@ -23,6 +23,7 @@ mod interactive_data;
 mod github_update;
 mod google_directory;
 mod middleware;
+mod scope;
 mod models;
 mod news;
 mod observability;

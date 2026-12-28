@@ -746,6 +746,7 @@ mod tests {
 
         let listed = crate::api::connected_clients(
             axum::extract::State(repository.clone()),
+            None,
             axum::extract::Query(crate::api::ClientListQuery::default()),
         )
         .await

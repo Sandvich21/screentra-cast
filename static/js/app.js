@@ -181,6 +181,13 @@ async function waitForServerRestart(setStatus, opts = {}) {
                     return;
                 }
                 hideOverlay();
+                if (window.ScreentraPermissions && typeof ScreentraPermissions.load === 'function') {
+                    const me = await ScreentraPermissions.load();
+                    const nameEl = document.getElementById('account-menu-name');
+                    const roleEl = document.getElementById('account-menu-role');
+                    if (nameEl && me && me.username) nameEl.textContent = me.username;
+                    if (roleEl && me && me.role) roleEl.textContent = me.role;
+                }
                 if (typeof App !== 'undefined' && App.refreshMaintenanceBanner) App.refreshMaintenanceBanner();
                 // Refresh only the page the user is currently viewing. Hidden
                 // pages load lazily when opened instead of competing with the
@@ -599,6 +606,9 @@ const App = {
         this.bindNav();
         this.bindLegacyTemplateRoutes();
         Editor.init();
+        if (window.ScreentraPermissions && typeof ScreentraPermissions.load === 'function') {
+            ScreentraPermissions.load();
+        }
         this.refreshAddonPages();
         // Apply persisted system variables (theme, etc.) before any UI renders.
         let _savedVars = null;
@@ -2253,7 +2263,41 @@ const App = {
         const status = document.getElementById('user-manager-status');
         const setStatus = (msg, bad=false) => { if (status) { status.textContent = msg || ''; status.style.color = bad ? 'var(--danger,#ef4444)' : 'var(--text-dim,#888)'; } };
         const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-        const roleOptions = (role) => ['admin','layout-manager','operator','viewer'].map(r => `<option value="${r}" ${r===role?'selected':''}>${r}</option>`).join('');
+        const roleOptions = (role) => ['admin','layout-manager','operator','viewer','contributor'].map(r => `<option value="${r}" ${r===role?'selected':''}>${r}</option>`).join('');
+        const catalog = { sites: [], buildings: [], clients: [], folders: [] };
+        const selectedValues = (select) => Array.from(select.selectedOptions || []).map(opt => opt.value).filter(Boolean);
+        const scopePickerHtml = (scopes, prefix) => {
+            const selected = new Set((scopes || []).map(s => `${s.type || s.scope_type}:${s.value}`));
+            const options = (type, values, labelFn) => (values || []).map(item => {
+                const value = typeof item === 'string' ? item : item.id;
+                const label = labelFn ? labelFn(item) : value;
+                const key = `${type}:${value}`;
+                return `<option value="${esc(value)}" ${selected.has(key)?'selected':''}>${esc(label)}</option>`;
+            }).join('');
+            return `<div class="user-scope-picker" data-scope-picker="${esc(prefix)}">
+                <div style="font-size:.75rem;color:var(--text-dim,#888);">Scopes limit this user to matching sites, buildings, clients, or layout folders. Leave empty for global access. Admin ignores scopes.</div>
+                <label>Sites<select class="select" multiple data-scope-type="site">${options('site', catalog.sites)}</select></label>
+                <label>Buildings<select class="select" multiple data-scope-type="building">${options('building', catalog.buildings)}</select></label>
+                <label>Clients<select class="select" multiple data-scope-type="client">${options('client', catalog.clients)}</select></label>
+                <label>Layout folders<select class="select" multiple data-scope-type="layout_folder">${options('layout_folder', catalog.folders, f => f.name || f.id)}</select></label>
+            </div>`;
+        };
+        const readScopes = (root) => {
+            const scopes = [];
+            (root || document).querySelectorAll('[data-scope-type]').forEach(select => {
+                selectedValues(select).forEach(value => scopes.push({ type: select.dataset.scopeType, value }));
+            });
+            return scopes;
+        };
+        try {
+            const loaded = await API.getScopeCatalog();
+            catalog.sites = loaded.sites || [];
+            catalog.buildings = loaded.buildings || [];
+            catalog.clients = loaded.clients || [];
+            catalog.folders = loaded.folders || [];
+        } catch (_e) { /* catalog is admin-only */ }
+        const newScopes = document.getElementById('user-new-scopes');
+        if (newScopes) newScopes.innerHTML = scopePickerHtml([], 'new');
         const load = async () => {
             try {
                 const users = await API.listUsers();
@@ -2272,7 +2316,8 @@ const App = {
                             <button class="btn btn-secondary btn-sm user-password">Password</button>
                             <button class="btn btn-danger btn-sm user-delete">Delete</button>
                         </div>
-                        <div style="grid-column:1/-1;font-size:.72rem;color:var(--text-dim,#888);">Role: ${esc(u.role)} · Created ${esc(u.created_at || '—')} · Last login ${esc(u.last_login_at || 'never')}</div>
+                        <div style="grid-column:1/-1;">${scopePickerHtml(u.scopes || [], u.id)}</div>
+                        <div style="grid-column:1/-1;font-size:.72rem;color:var(--text-dim,#888);">Role: ${esc(u.role)} · Created ${esc(u.created_at || '—')} · Last login ${esc(u.last_login_at || 'never')}${(window.ScreentraPermissions && ScreentraPermissions.scopeBadge(u.scopes)) || ((u.scopes && u.scopes.length) ? ' · Scoped: ' + u.scopes.map(s => (s.type||'') + ':' + (s.value||'')).join(', ') : '')}</div>
                     </div>`).join('');
                 list.querySelectorAll('.user-row').forEach(row => {
                     const id = row.dataset.id;
@@ -2283,6 +2328,7 @@ const App = {
                                 display_name: row.querySelector('.user-display').value.trim(),
                                 role: row.querySelector('.user-role').value,
                                 active: row.querySelector('.user-active').checked,
+                                scopes: readScopes(row),
                             });
                             setStatus('✓ User saved');
                             await load();
@@ -2313,7 +2359,7 @@ const App = {
                 const role = document.getElementById('user-new-role').value;
                 const password = document.getElementById('user-new-password').value;
                 try {
-                    await API.createUser({ username, display_name: display || username, role, password, active: true });
+                    await API.createUser({ username, display_name: display || username, role, password, active: true, scopes: readScopes(document.getElementById('user-new-scopes')) });
                     document.getElementById('user-new-username').value = '';
                     document.getElementById('user-new-display').value = '';
                     document.getElementById('user-new-password').value = '';
