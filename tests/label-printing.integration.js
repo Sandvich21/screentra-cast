@@ -17,9 +17,9 @@ assert(index.includes('canvas-host.js?v=20261229-hallpass'), 'canvas host cache 
 assert(index.includes('templates.css?v=20261229-hallpass'), 'templates css cache bust');
 
 const player = read('static/player.html');
-assert(player.includes('player.js?v=20261228-emergency'), 'player cache bust');
+assert(player.includes('player.js?v=20261229-trigger'), 'player cache bust');
 const preview = read('static/preview.html');
-assert(preview.includes('player.js?v=20261228-emergency'), 'preview player cache bust');
+assert(preview.includes('player.js?v=20261229-trigger'), 'preview player cache bust');
 
 const printers = read('static/js/printers-admin.js');
 assert(printers.includes('Scan for printers'), 'scan button');

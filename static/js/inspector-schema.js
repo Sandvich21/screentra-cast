@@ -9,6 +9,7 @@
     { id: 'content', label: 'Content', open: true },
     { id: 'data', label: 'Data', open: true },
     { id: 'behavior', label: 'Behavior', open: true },
+    { id: 'trigger', label: 'Show on Trigger', open: true },
     { id: 'appearance', label: 'Appearance', open: false },
     { id: 'text', label: 'Text', open: false },
     { id: 'border', label: 'Border and shadow', open: false },
@@ -273,7 +274,7 @@
   }
 
   function shell(parts) {
-    const openDefault = { content: 1, data: 1, behavior: 1 };
+    const openDefault = { content: 1, data: 1, behavior: 1, trigger: 1 };
     return `<div class="inspector-search"><input type="search" data-inspector-search placeholder="Find a setting..." style="${inputStyle()}"></div>` +
       SECTIONS.map((section) => {
         const body = parts[section.id] || '';

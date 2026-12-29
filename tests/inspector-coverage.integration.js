@@ -24,8 +24,8 @@ const gaps = schema.gaps();
 assert.deepStrictEqual(Array.from(gaps.missing), [], 'renderer-read keys with no control: ' + Array.from(gaps.missing).join(', '));
 assert.deepStrictEqual(Array.from(gaps.dead), [], 'controls nothing reads: ' + Array.from(gaps.dead).join(', '));
 
-assert.deepStrictEqual(Array.from(schema.SECTIONS).map((s) => s.id), ['content', 'data', 'behavior', 'appearance', 'text', 'border', 'position', 'advanced']);
-assert.deepStrictEqual(Array.from(schema.SECTIONS).filter((s) => s.open).map((s) => s.id), ['content', 'data', 'behavior']);
+assert.deepStrictEqual(Array.from(schema.SECTIONS).map((s) => s.id), ['content', 'data', 'behavior', 'trigger', 'appearance', 'text', 'border', 'position', 'advanced']);
+assert.deepStrictEqual(Array.from(schema.SECTIONS).filter((s) => s.open).map((s) => s.id), ['content', 'data', 'behavior', 'trigger']);
 
 const readKeys = new Set();
 Object.keys(schema.reads).forEach((type) => schema.reads[type].forEach((key) => readKeys.add(key)));

@@ -1745,6 +1745,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         .route("/api/layouts/{id}/render", get(render_layout))
         .route("/api/layouts/{id}/player", get(get_player_layout))
+        .route("/api/layouts/{id}/triggers", get(crate::show_on_trigger::preview_triggers))
         .route("/api/layouts/{id}/edit", get(get_edit_layout))
         // Phase 6 (0.1.12): the legacy in-core camera stream is gone; camera widgets use screentra.camera.
         .route("/camera-stream.mjpeg", get(legacy_route_gone))
@@ -1773,6 +1774,8 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/api/data/display/player/update", post(crate::interactive_data::display::player_update))
         .route("/api/data/display/lookup", get(crate::interactive_data::lookup::player))
         .route("/api/data/display/lookup/preview", get(crate::interactive_data::lookup::preview))
+        .route("/api/data/display/triggers", get(crate::show_on_trigger::player_triggers))
+        .route("/api/data/trigger-catalog", get(crate::show_on_trigger::editor_catalog))
         .route("/api/data/templates", get(crate::interactive_data::templates_handler))
         .route("/api/data/tables/from-layout", post(crate::interactive_data::from_layout_handler))
         .route("/api/data/legacy/sync", post(crate::interactive_data::legacy_sync_handler))
@@ -3090,6 +3093,14 @@ async fn create_layout(
     crate::layout_normalize::normalize_layout(&mut layout);
     normalize_layout_expiry(&mut layout)?;
     validate_layout_payload(&layout)?;
+    crate::show_on_trigger::stamp_immediate_durations(&mut layout, None);
+    crate::show_on_trigger::validate_layout_triggers(&layout).map_err(bad_request)?;
+    crate::show_on_trigger::preserve_data_triggers_without_access(
+        &mut layout,
+        None,
+        principal.as_ref().map(|Extension(p)| p.role.as_str()),
+    )
+    .map_err(|message| (StatusCode::FORBIDDEN, message))?;
 
     if let Some(Extension(principal)) = principal.as_ref() {
         let filter = crate::scope::load_filter(&repository, principal)
@@ -3180,6 +3191,14 @@ async fn update_layout(
     crate::layout_normalize::normalize_layout(&mut layout);
     normalize_layout_expiry(&mut layout)?;
     validate_layout_payload(&layout)?;
+    crate::show_on_trigger::stamp_immediate_durations(&mut layout, Some(&existing));
+    crate::show_on_trigger::validate_layout_triggers(&layout).map_err(bad_request)?;
+    crate::show_on_trigger::preserve_data_triggers_without_access(
+        &mut layout,
+        Some(&existing),
+        principal.as_ref().map(|Extension(p)| p.role.as_str()),
+    )
+    .map_err(|message| (StatusCode::FORBIDDEN, message))?;
     repository
         .save_layout(&layout)
         .await
@@ -3256,6 +3275,11 @@ async fn publish_layout(
     if let Err(error) = crate::interactive_data::lookup::validate_publish(&repository, &layout, principal.as_ref().map(|p| p.0.role.as_str())).await {
         return Ok(error.into_response());
     }
+    if crate::show_on_trigger::layout_uses_data_tables(&layout)
+        && !principal.as_ref().is_some_and(|Extension(p)| crate::middleware::role_has_capability(&p.role, "data_view"))
+    {
+        return Err((StatusCode::FORBIDDEN, "Publishing data-table Show on Trigger conditions requires permission to view data tables".into()));
+    }
     let warnings = match crate::interactive_data::attach_data_capture(&repository, &mut layout).await {
         Ok(warnings) => warnings,
         Err(error) => return Ok(error.into_response()),
@@ -3306,6 +3330,11 @@ async fn rollback_layout(
     }
     if let Err(error) = crate::interactive_data::lookup::validate_publish(&repository, &layout, principal.as_ref().map(|p| p.0.role.as_str())).await {
         return Ok(error.into_response());
+    }
+    if crate::show_on_trigger::layout_uses_data_tables(&layout)
+        && !principal.as_ref().is_some_and(|Extension(p)| crate::middleware::role_has_capability(&p.role, "data_view"))
+    {
+        return Err((StatusCode::FORBIDDEN, "Publishing data-table Show on Trigger conditions requires permission to view data tables".into()));
     }
     let note = payload
         .note
@@ -11849,7 +11878,7 @@ async fn get_player_layout(
         Ok(None) => {}
         Err(error) => log::warn!("could not read published data pin for layout {id}: {error}"),
     }
-    let bytes = serde_json::to_vec(&layout).map_err(|_| internal_server_error())?;
+    let bytes = serde_json::to_vec(&crate::show_on_trigger::inject_player_layout(&layout)).map_err(|_| internal_server_error())?;
     let entry = crate::response_cache::store_canonical(
         cache_key,
         bytes,

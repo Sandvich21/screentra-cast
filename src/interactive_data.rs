@@ -2347,6 +2347,7 @@ pub(crate) async fn submit_to_capture(repo: &ClientRepository, p: SubmitPayload,
                     log::warn!("could not close open entry {close_id}: {error}");
                 }
             }
+            crate::show_on_trigger::notify_table_changed(repo, &table_id).await;
             Ok(SubmitOutcome::Saved(json!({"status": "saved", "id": p.id, "table_id": table_id, "schema_version": version, "layout_revision": revision})))
         }
         Err(TxError::Expectation(0)) => Ok(SubmitOutcome::Duplicate(json!({"status": "duplicate", "id": p.id, "table_id": table_id}))),
@@ -2902,6 +2903,7 @@ pub(crate) async fn archive_table_handler(State(repo): State<ClientRepository>, 
         st("UPDATE data_tables SET archived_at = ?1, updated_at = ?1 WHERE id = ?2", vec![DVal::t(now()), DVal::t(&id)]),
         audit_stmt(Some(&principal.username), "table.archive", Some(&id), Some(&table.name), &json!({"used_by": used.len()})),
     ]).await.map_err(|e| tx_err(e, "Table"))?;
+    crate::show_on_trigger::notify_table_changed(&repo, &id).await;
     Ok(Json(json!({"archived": true, "used_by": used})))
 }
 
@@ -2913,6 +2915,7 @@ pub(crate) struct PurgeTablePayload {
 
 pub(crate) async fn request_table_deletion_handler(State(repo): State<ClientRepository>, Extension(principal): Principal, Path(id): Path<String>) -> Result<Json<Value>, OpError> {
     let requested_at = directory::request_table_deletion(&repo, &id, Some(&principal.username), &principal.role).await?;
+    crate::show_on_trigger::notify_table_changed(&repo, &id).await;
     Ok(Json(json!({"deletion_requested_at": requested_at, "grace_days": directory::TABLE_DELETE_GRACE_DAYS})))
 }
 
@@ -2994,6 +2997,7 @@ pub(crate) async fn patch_field_handler(State(repo): State<ClientRepository>, Ex
         extra.push(st("DELETE FROM data_unique_keys WHERE table_id = ?1 AND field_id = ?2", vec![DVal::t(&id), DVal::t(&fid)]));
     }
     let version = commit_schema(&repo, &table, &old, new_fields, "field.update", Some(&principal.username), extra).await?;
+    crate::show_on_trigger::notify_table_changed(&repo, &id).await;
     Ok(Json(json!({"field": field, "schema_version": version})))
 }
 
@@ -3573,6 +3577,7 @@ pub(crate) async fn delete_records_handler(State(repo): State<ClientRepository>,
     statements.push(audit_stmt(Some(&principal.username), "records.delete", Some(&id), None, &json!({"ids": p.ids})));
     let counts = tx(&repo, &statements).await.map_err(|e| tx_err(e, "Records"))?;
     let deleted: u64 = counts.iter().step_by(2).take(p.ids.len()).sum();
+    crate::show_on_trigger::notify_table_changed(&repo, &id).await;
     Ok(Json(json!({"deleted": deleted})))
 }
 

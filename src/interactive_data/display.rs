@@ -901,6 +901,7 @@ async fn apply_player_edit(
             repo, &table, fields, &payload.record_id, None, "display", &before, &after, Some(&touched),
         ).await;
     }
+    crate::show_on_trigger::notify_table_changed(repo, &cfg.display_table_id).await;
     Ok(updated_at)
 }
 
