@@ -10206,6 +10206,20 @@ async fn set_client_command(
     Ok(AxumJson(rec))
 }
 
+// TEMPORARY BRIDGE (remove in 0.1.23): pre-0.1.22-rc.25 players reject pending
+// commands that include `command_id` or `expires_at`.  `clients.version` is the
+// heartbeat `--version` string: installers stamp `0.1.22-rc.23` (no `v`), some
+// older reports used `v0.1.20`, and missing / `unknown` / unparseable stays legacy.
+fn client_supports_pending_command_identity(version: Option<&str>) -> bool {
+    let Some(version) = version.map(str::trim).filter(|value| !value.is_empty()) else {
+        return false;
+    };
+    let Some(parsed) = crate::version::SemVer::parse(version) else {
+        return false;
+    };
+    crate::version::SemVer::parse("0.1.22-rc.25").is_some_and(|minimum| parsed >= minimum)
+}
+
 async fn get_client_command(
     State(repository): State<ClientRepository>,
     Path(id): Path<String>,
@@ -10241,7 +10255,7 @@ async fn get_client_command(
             .payload
             .as_deref()
             .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
-        let record = CommandRecord {
+        let mut record = CommandRecord {
             client_id: command.client_id,
             action: command.action,
             payload,
@@ -10250,6 +10264,21 @@ async fn get_client_command(
             command_id: Some(command.id),
             expires_at: Some(command.expires_at),
         };
+        // TEMPORARY BRIDGE (remove in 0.1.23): omit command_id/expires_at on
+        // update_client for players older than 0.1.22-rc.25 so they can accept
+        // the remote upgrade.  History still records the command as usual.
+        if record.action == "update_client" {
+            let version = repository
+                .get_registered_client(&id)
+                .await
+                .ok()
+                .flatten()
+                .and_then(|row| row.4);
+            if !client_supports_pending_command_identity(version.as_deref()) {
+                record.command_id = None;
+                record.expires_at = None;
+            }
+        }
         let poll_detail = format!("action={}", record.action);
         let _ = repository
             .record_audit_event(
@@ -15338,6 +15367,31 @@ mod tests {
         register_checkin_client(repository, client_id, token).await;
     }
 
+    async fn register_command_client_version(
+        repository: &ClientRepository,
+        client_id: &str,
+        token: &str,
+        version: &str,
+    ) {
+        let payload: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+            "version": version,
+        }))
+        .expect("register payload with version");
+        let state = RuntimeState::postgres(repository.postgres_store());
+        let _ = register_client(
+            State(state),
+            HeaderMap::new(),
+            Uri::from_static("/api/clients/register"),
+            Json(payload),
+        )
+        .await
+        .expect("register with version");
+    }
+
     fn command_token_headers(token: &str) -> HeaderMap {
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -15345,6 +15399,41 @@ mod tests {
             token.parse().expect("client token header"),
         );
         headers
+    }
+
+    #[test]
+    fn pending_command_identity_support_follows_client_version() {
+        for version in [
+            None,
+            Some(""),
+            Some("unknown"),
+            Some("0.1.20"),
+            Some("v0.1.20"),
+            Some("0.1.21-rc.1"),
+            Some("0.1.22-rc.2"),
+            Some("0.1.22-rc.23"),
+            Some("0.1.22-rc.24"),
+        ] {
+            assert!(
+                !client_supports_pending_command_identity(version),
+                "expected legacy version {version:?}"
+            );
+        }
+        for version in [
+            "0.1.22-rc.25",
+            "v0.1.22-rc.25",
+            "0.1.22-rc.26",
+            "0.1.22",
+            "v0.1.22",
+            "0.1.23-rc.1",
+            "0.1.23",
+            "0.2.0",
+        ] {
+            assert!(
+                client_supports_pending_command_identity(Some(version)),
+                "expected modern version {version}"
+            );
+        }
     }
 
     #[test]
@@ -15644,6 +15733,167 @@ mod tests {
         .expect("expired history")
         .0;
         assert_eq!(history["commands"][0]["status"], "expired");
+    }
+
+    #[tokio::test]
+    async fn legacy_update_client_omits_command_identity_and_still_finishes_history() {
+        let repository = crate::test_db::repo().await;
+        let token = "a".repeat(32);
+        let client_id = "legacy-update-client";
+        register_command_client_version(&repository, client_id, &token, "0.1.22-rc.23").await;
+
+        let queued = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "update_client".into(),
+                payload: None,
+                ttl_seconds: None,
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue update")
+        .0;
+        assert!(queued.command_id.is_some());
+
+        let delivered = get_client_command(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("poll")
+        .0
+        .expect("update command");
+        assert_eq!(delivered.action, "update_client");
+        let encoded = serde_json::to_value(&delivered).expect("serialize pending command");
+        assert!(encoded.get("command_id").is_none());
+        assert!(encoded.get("expires_at").is_none());
+        assert_eq!(encoded["action"], "update_client");
+
+        let _ = acknowledge_client_command(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("ack update");
+
+        let payload: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+            "version": "0.1.22-rc.23",
+            "last_command_result": {
+                "action": "update_client",
+                "ok": true,
+                "finished_at": Utc::now().to_rfc3339(),
+                "message": "legacy client omitted command_id"
+            }
+        }))
+        .expect("legacy result payload");
+        let state = RuntimeState::postgres(repository.postgres_store());
+        let _ = register_client(
+            State(state),
+            HeaderMap::new(),
+            Uri::from_static("/api/clients/register"),
+            Json(payload),
+        )
+        .await
+        .expect("legacy result");
+
+        let history = list_client_commands(
+            State(repository),
+            Path(client_id.to_string()),
+            Query(ClientCommandHistoryQuery { limit: Some(5) }),
+        )
+        .await
+        .expect("history after legacy result")
+        .0;
+        let row = history["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == queued.command_id.clone().unwrap())
+            .expect("update history row");
+        assert_eq!(row["status"], "succeeded");
+        assert_eq!(row["result"]["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn modern_update_client_keeps_command_identity_fields() {
+        for (client_id, version, token_byte) in [
+            ("modern-rc25-update-client", "0.1.22-rc.25", "b"),
+            ("modern-stable-update-client", "0.1.22", "c"),
+        ] {
+            let repository = crate::test_db::repo().await;
+            let token = token_byte.repeat(32);
+            register_command_client_version(&repository, client_id, &token, version).await;
+            let queued = set_client_command(
+                State(repository.clone()),
+                Extension(command_admin()),
+                Path(client_id.to_string()),
+                Json(CommandRequest {
+                    action: "update_client".into(),
+                    payload: None,
+                    ttl_seconds: None,
+                    _requested_by: None,
+                }),
+            )
+            .await
+            .expect("queue update")
+            .0;
+            let delivered = get_client_command(
+                State(repository),
+                Path(client_id.to_string()),
+                command_token_headers(&token),
+            )
+            .await
+            .expect("poll")
+            .0
+            .expect("update command");
+            let encoded = serde_json::to_value(&delivered).expect("serialize pending command");
+            assert_eq!(encoded["command_id"], queued.command_id.clone().unwrap());
+            assert_eq!(encoded["expires_at"], queued.expires_at.clone().unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_non_update_command_keeps_command_identity_fields() {
+        let repository = crate::test_db::repo().await;
+        let token = "d".repeat(32);
+        let client_id = "legacy-reload-client";
+        register_command_client_version(&repository, client_id, &token, "0.1.22-rc.23").await;
+        let queued = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "reload_layout".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue reload")
+        .0;
+        let delivered = get_client_command(
+            State(repository),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("poll")
+        .0
+        .expect("reload command");
+        let encoded = serde_json::to_value(&delivered).expect("serialize pending command");
+        assert_eq!(encoded["action"], "reload_layout");
+        assert_eq!(encoded["command_id"], queued.command_id.clone().unwrap());
+        assert_eq!(encoded["expires_at"], queued.expires_at.clone().unwrap());
     }
 
     async fn register_watchdog_client(

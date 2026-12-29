@@ -2167,6 +2167,20 @@ mod tests {
     const CAP_ATOM: &str = include_str!("../tests/fixtures/cap/atom-feed.xml");
     const NWS_GEOJSON: &str = include_str!("../tests/fixtures/cap/nws-tornado.geojson");
 
+    /// Rewrite fixture timestamps from `Utc::now()` so CAP alerts stay active.
+    fn live_cap_fixture(template: &str) -> String {
+        let now = Utc::now();
+        let stamp = |delta: ChronoDuration| {
+            (now + delta).to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+        };
+        template
+            .replace("__CAP_SENT__", &stamp(ChronoDuration::hours(-1)))
+            .replace("__CAP_UPDATE_SENT__", &stamp(ChronoDuration::minutes(-30)))
+            .replace("__CAP_CANCEL_SENT__", &stamp(ChronoDuration::zero()))
+            .replace("__CAP_EXPIRES__", &stamp(ChronoDuration::hours(6)))
+            .replace("__CAP_UPDATE_EXPIRES__", &stamp(ChronoDuration::hours(7)))
+    }
+
     fn admin() -> AuthenticatedPrincipal {
         AuthenticatedPrincipal {
             username: "ada.admin".into(),
@@ -2198,9 +2212,9 @@ mod tests {
     }
 
     impl ScriptedFetcher {
-        fn new(body: &str, status: u16) -> Arc<Self> {
+        fn new(body: impl AsRef<str>, status: u16) -> Arc<Self> {
             Arc::new(Self {
-                body: body.as_bytes().to_vec(),
+                body: body.as_ref().as_bytes().to_vec(),
                 status,
                 etag: Some("\"cap-etag-1\"".into()),
                 calls: AtomicUsize::new(0),
@@ -2334,7 +2348,7 @@ mod tests {
 
     #[test]
     fn parse_cap_xml_geojson_and_atom() {
-        let xml = parse_feed_body(CAP_ALERT.as_bytes()).unwrap();
+        let xml = parse_feed_body(live_cap_fixture(CAP_ALERT).as_bytes()).unwrap();
         assert_eq!(xml.len(), 1);
         assert_eq!(xml[0].identifier, "CAP-OK-TORNADO-1");
         assert_eq!(xml[0].status, "Actual");
@@ -2346,19 +2360,19 @@ mod tests {
         assert!(xml[0].areas[0].fips.iter().any(|code| code == "040109"));
         assert!(!xml[0].areas[0].polygons.is_empty());
 
-        let geo = parse_feed_body(NWS_GEOJSON.as_bytes()).unwrap();
+        let geo = parse_feed_body(live_cap_fixture(NWS_GEOJSON).as_bytes()).unwrap();
         assert_eq!(geo[0].identifier, "urn:oid:2.49.0.1.840.0.nws-tornado-1");
         assert_eq!(geo[0].event, "Tornado Warning");
         assert!(geo[0].areas[0].ugc.iter().any(|code| code == "OKZ025"));
 
-        let atom = parse_feed_body(CAP_ATOM.as_bytes()).unwrap();
+        let atom = parse_feed_body(live_cap_fixture(CAP_ATOM).as_bytes()).unwrap();
         assert_eq!(atom[0].identifier, "CAP-OK-TORNADO-1");
         assert_eq!(atom[0].headline, "Tornado Warning for Oklahoma County");
     }
 
     #[test]
     fn test_and_exercise_are_filtered_unless_allowed() {
-        let parsed = parse_feed_body(CAP_TEST.as_bytes()).unwrap();
+        let parsed = parse_feed_body(live_cap_fixture(CAP_TEST).as_bytes()).unwrap();
         let feed = CapFeedRow {
             id: "f".into(),
             name: "n".into(),
@@ -2408,7 +2422,9 @@ mod tests {
 
     #[test]
     fn area_mapping_matches_ugc_same_fips_and_polygon() {
-        let alert = parse_feed_body(CAP_ALERT.as_bytes()).unwrap().remove(0);
+        let alert = parse_feed_body(live_cap_fixture(CAP_ALERT).as_bytes())
+            .unwrap()
+            .remove(0);
         let ugc = AreaMappingRow {
             id: "1".into(),
             feed_id: "f".into(),
@@ -2450,7 +2466,9 @@ mod tests {
         assert!(!mapping_matches(&miss, &alert));
         assert!(point_in_polygon(35.5, -97.5, &alert.areas[0].polygons[0]));
         assert!(!point_in_polygon(10.0, 10.0, &alert.areas[0].polygons[0]));
-        let geo = parse_feed_body(NWS_GEOJSON.as_bytes()).unwrap().remove(0);
+        let geo = parse_feed_body(live_cap_fixture(NWS_GEOJSON).as_bytes())
+            .unwrap()
+            .remove(0);
         assert!(mapping_matches(&zone, &geo));
     }
 
@@ -2496,7 +2514,7 @@ mod tests {
         let repository = crate::test_db::repo().await;
         register_tagged(&repository, "cap-hq", Some("HQ"), Some("West")).await;
         register_tagged(&repository, "cap-annex", Some("Annex"), Some("East")).await;
-        let fetcher = ScriptedFetcher::new(CAP_ALERT, 200);
+        let fetcher = ScriptedFetcher::new(live_cap_fixture(CAP_ALERT), 200);
         set_test_fetcher(Some(fetcher.clone()));
         let feed_id = insert_feed(
             &repository,
@@ -2544,7 +2562,7 @@ mod tests {
             1
         );
 
-        set_test_fetcher(Some(ScriptedFetcher::new(CAP_UPDATE, 200)));
+        set_test_fetcher(Some(ScriptedFetcher::new(live_cap_fixture(CAP_UPDATE), 200)));
         feed = load_feed(&repository, &feed_id).await.unwrap().unwrap();
         feed.etag = None;
         let updated = poll_feed(&repository, &mut feed, false).await.unwrap();
@@ -2555,7 +2573,7 @@ mod tests {
         assert_eq!(row.external_id.as_deref(), Some("CAP-OK-TORNADO-2"));
         assert!(row.title.contains("extended"));
 
-        set_test_fetcher(Some(ScriptedFetcher::new(CAP_CANCEL, 200)));
+        set_test_fetcher(Some(ScriptedFetcher::new(live_cap_fixture(CAP_CANCEL), 200)));
         feed = load_feed(&repository, &feed_id).await.unwrap().unwrap();
         feed.etag = None;
         let cancelled = poll_feed(&repository, &mut feed, false).await.unwrap();
@@ -2572,7 +2590,7 @@ mod tests {
         let _guard = TEST_SERIAL.lock().await;
         let repository = crate::test_db::repo().await;
         register_tagged(&repository, "cap-min-hq", Some("HQ"), None).await;
-        set_test_fetcher(Some(ScriptedFetcher::new(CAP_MINOR, 200)));
+        set_test_fetcher(Some(ScriptedFetcher::new(live_cap_fixture(CAP_MINOR), 200)));
         let feed_id = insert_feed(
             &repository,
             "Severe only",
@@ -2585,7 +2603,7 @@ mod tests {
         let result = poll_feed(&repository, &mut feed, false).await.unwrap();
         assert_eq!(result["created"], 0);
 
-        set_test_fetcher(Some(ScriptedFetcher::new(CAP_TEST, 200)));
+        set_test_fetcher(Some(ScriptedFetcher::new(live_cap_fixture(CAP_TEST), 200)));
         feed = load_feed(&repository, &feed_id).await.unwrap().unwrap();
         feed.etag = None;
         let tested = poll_feed(&repository, &mut feed, false).await.unwrap();
@@ -2598,7 +2616,7 @@ mod tests {
         let _guard = TEST_SERIAL.lock().await;
         let repository = crate::test_db::repo().await;
         register_tagged(&repository, "cap-dry-hq", Some("HQ"), None).await;
-        set_test_fetcher(Some(ScriptedFetcher::new(CAP_ALERT, 200)));
+        set_test_fetcher(Some(ScriptedFetcher::new(live_cap_fixture(CAP_ALERT), 200)));
         let feed_id = insert_feed(
             &repository,
             "Dry run feed",
@@ -2668,7 +2686,7 @@ mod tests {
         let _guard = TEST_SERIAL.lock().await;
         let repository = crate::test_db::repo().await;
         register_tagged(&repository, "cap-etag-hq", Some("HQ"), None).await;
-        let fetcher = ScriptedFetcher::new(CAP_ALERT, 200);
+        let fetcher = ScriptedFetcher::new(live_cap_fixture(CAP_ALERT), 200);
         set_test_fetcher(Some(fetcher.clone()));
         let feed_id = insert_feed(
             &repository,
@@ -2734,7 +2752,7 @@ mod tests {
         let _guard = TEST_SERIAL.lock().await;
         let repository = crate::test_db::repo().await;
         register_tagged(&repository, "cap-exp-hq", Some("HQ"), None).await;
-        set_test_fetcher(Some(ScriptedFetcher::new(CAP_ALERT, 200)));
+        set_test_fetcher(Some(ScriptedFetcher::new(live_cap_fixture(CAP_ALERT), 200)));
         let feed_id = insert_feed(
             &repository,
             "Expiry feed",
@@ -2759,7 +2777,7 @@ mod tests {
             .unwrap();
         feed = load_feed(&repository, &feed_id).await.unwrap().unwrap();
         feed.etag = None;
-        set_test_fetcher(Some(ScriptedFetcher::new(CAP_ALERT, 200)));
+        set_test_fetcher(Some(ScriptedFetcher::new(live_cap_fixture(CAP_ALERT), 200)));
         // Empty active set after expiry clear path: poll a cancel-less empty geojson.
         set_test_fetcher(Some(ScriptedFetcher::new(
             r#"{"type":"FeatureCollection","features":[]}"#,
@@ -2807,7 +2825,7 @@ mod tests {
         let repository = crate::test_db::repo().await;
         register_tagged(&repository, "cap-west", Some("HQ"), Some("West")).await;
         register_tagged(&repository, "cap-east", Some("HQ"), Some("East")).await;
-        set_test_fetcher(Some(ScriptedFetcher::new(NWS_GEOJSON, 200)));
+        set_test_fetcher(Some(ScriptedFetcher::new(live_cap_fixture(NWS_GEOJSON), 200)));
         let created = create_feed(
             State(repository.clone()),
             Extension(admin()),

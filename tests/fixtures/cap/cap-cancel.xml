@@ -2,17 +2,17 @@
 <alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
   <identifier>CAP-OK-TORNADO-3</identifier>
   <sender>nws@example.gov</sender>
-  <sent>2026-12-28T13:00:00-00:00</sent>
+  <sent>__CAP_CANCEL_SENT__</sent>
   <status>Actual</status>
   <msgType>Cancel</msgType>
   <scope>Public</scope>
-  <references>nws@example.gov,CAP-OK-TORNADO-2,2026-12-28T12:30:00-00:00 nws@example.gov,CAP-OK-TORNADO-1,2026-12-28T12:00:00-00:00</references>
+  <references>nws@example.gov,CAP-OK-TORNADO-2,__CAP_UPDATE_SENT__ nws@example.gov,CAP-OK-TORNADO-1,__CAP_SENT__</references>
   <info>
     <event>Tornado Warning</event>
     <urgency>Past</urgency>
     <severity>Extreme</severity>
     <certainty>Observed</certainty>
-    <expires>2026-12-28T13:00:00-00:00</expires>
+    <expires>__CAP_CANCEL_SENT__</expires>
     <headline>Tornado Warning cancelled</headline>
     <area>
       <areaDesc>Oklahoma County</areaDesc>
