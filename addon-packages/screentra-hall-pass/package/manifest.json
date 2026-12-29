@@ -1,0 +1,17 @@
+{
+  "schema_version": 2,
+  "id": "screentra.hall-pass",
+  "name": "Hall pass",
+  "version": "0.1.22",
+  "description": "First-party hall-pass add-on for non-emergency student hallway traffic: E-Paper Hall Pass templates, destination capacity, overdue flags, and pass image preview/download. Runs no add-on code: the package switches on the hall-pass dashboard built into the core. Ships disabled. Emergencies stay on phones, radios, cell phones, and the classroom two-way PA. Bundled with and pinned to the core release.",
+  "publisher": {
+    "name": "Screentra Cast"
+  },
+  "compat": {
+    "min_server_version": "0.1.22",
+    "max_server_version": "0.1.23",
+    "host_api": "1"
+  },
+  "components": [],
+  "capabilities": []
+}

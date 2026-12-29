@@ -157,7 +157,7 @@ fn first_party_seed_packages_accept_this_server_version() {
     use super::semver::Version;
     let server = Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version");
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for name in ["screentra-weather", "screentra-traffic", "screentra-camera", "screentra-esign-bridge"] {
+    for name in ["screentra-weather", "screentra-traffic", "screentra-camera", "screentra-esign-bridge", "screentra-hall-pass"] {
         let path = root.join(format!("addon-packages/{name}/package/manifest.json"));
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap())
             .unwrap_or_else(|e| panic!("parse {path:?}: {e}"));
@@ -176,7 +176,7 @@ fn bundled_first_party_manifests_pass_package_validation() {
     // The v0.1.19 release pack failed on "description is too long" (the e-sign bridge description grew past the
     // 500-character limit) after CI had passed, because only the release workflow packs the seed. Validate here.
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for name in ["screentra-weather", "screentra-traffic", "screentra-camera", "screentra-esign-bridge"] {
+    for name in ["screentra-weather", "screentra-traffic", "screentra-camera", "screentra-esign-bridge", "screentra-hall-pass"] {
         let path = root.join(format!("addon-packages/{name}/package/manifest.json"));
         // Validate exactly what `screentra-addon pack` would produce (as `screentra-addon validate <dir>` does).
         let dir = path.parent().unwrap();
@@ -198,7 +198,7 @@ fn first_party_seed_packages_cover_a_release_candidate_and_its_final_release() {
     let server = Version::parse(env!("CARGO_PKG_VERSION")).expect("crate version");
     let final_release = Version::parse(&format!("{}.{}.{}", server.major, server.minor, server.patch)).unwrap();
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    for name in ["screentra-weather", "screentra-traffic", "screentra-camera", "screentra-esign-bridge"] {
+    for name in ["screentra-weather", "screentra-traffic", "screentra-camera", "screentra-esign-bridge", "screentra-hall-pass"] {
         let path = root.join(format!("addon-packages/{name}/package/manifest.json"));
         let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         let max = Version::parse(v["compat"]["max_server_version"].as_str().unwrap()).unwrap();
