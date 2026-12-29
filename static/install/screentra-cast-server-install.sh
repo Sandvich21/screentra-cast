@@ -367,6 +367,7 @@ provision_update_pubkey
 log "Creating directories..."
 mkdir -p "$BOARD_INSTALL_DIR/static" \
          "$BOARD_DATA_DIR/uploads" \
+         "$BOARD_DATA_DIR/trash" \
          "$BOARD_DATA_DIR/backups" \
          "$LOG_DIR" \
          "$TMP" \
@@ -631,7 +632,7 @@ cat << EOF
 Screentra Cast server installed.
 
   Binary:      $BIN
-  Data dir:    $BOARD_DATA_DIR (uploads/backups)
+  Data dir:    $BOARD_DATA_DIR (uploads/trash/backups)
   Database:    $DATABASE_SUMMARY
   Config:      $ENV_FILE
   Bind:        $BOARD_LISTEN_ADDR

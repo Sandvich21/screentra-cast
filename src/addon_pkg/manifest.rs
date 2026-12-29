@@ -145,6 +145,25 @@ pub struct Signing {
     pub format: String,
 }
 
+/// How players may keep the last successful answer for an add-on channel.
+/// Channel-level values override the add-on default when both are set.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub enum PlayerCachePolicy {
+    #[serde(rename = "cacheable")]
+    Cacheable,
+    #[serde(rename = "live-only")]
+    LiveOnly,
+}
+
+impl PlayerCachePolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlayerCachePolicy::Cacheable => "cacheable",
+            PlayerCachePolicy::LiveOnly => "live-only",
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct PackageManifest {
@@ -164,6 +183,10 @@ pub struct PackageManifest {
     pub capabilities: Vec<Capability>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub config_schema: Option<serde_json::Value>,
+    /// Optional player-side cache policy for this add-on.  Omitted on signed
+    /// packages; the host then infers cacheable vs live-only from the channels.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub player_cache: Option<PlayerCachePolicy>,
     /// `path -> "sha256:<lowercase hex>"` for every file except the manifest and signature.
     #[serde(default)]
     pub files: BTreeMap<String, String>,
@@ -425,6 +448,24 @@ mod tests {
         let mut manifest = base();
         manifest.schema_version = 1;
         assert!(manifest.validate().is_err());
+    }
+
+    #[test]
+    fn parses_player_cache_and_rejects_invalid_values() {
+        let mut value = serde_json::to_value(base()).unwrap();
+        value["player_cache"] = serde_json::json!("cacheable");
+        let parsed = PackageManifest::parse(value.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.player_cache, Some(PlayerCachePolicy::Cacheable));
+        value["player_cache"] = serde_json::json!("live-only");
+        let parsed = PackageManifest::parse(value.to_string().as_bytes()).unwrap();
+        assert_eq!(parsed.player_cache, Some(PlayerCachePolicy::LiveOnly));
+        value["player_cache"] = serde_json::json!("forever");
+        assert!(PackageManifest::parse(value.to_string().as_bytes()).is_err());
+        value["player_cache"] = serde_json::json!("Cacheable");
+        assert!(PackageManifest::parse(value.to_string().as_bytes()).is_err());
+        // Omitted on existing signed packages: still valid, field stays unset.
+        let omitted = PackageManifest::parse(serde_json::to_vec(&base()).unwrap().as_slice()).unwrap();
+        assert_eq!(omitted.player_cache, None);
     }
 
     #[test]

@@ -13,9 +13,9 @@ updates.
 
 - **Latest stable release:** [`v0.1.20`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.20)
   (supersedes `v0.1.19`, whose GitHub release build failed and has no files). Notes: [`docs/release-notes/2026-12-07-0.1.20.md`](docs/release-notes/2026-12-07-0.1.20.md).
-- **Latest release candidate:** [`v0.1.22-rc.23`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.22-rc.23)
-  (pre-release; unified Templates page, shared editing canvas, and label fixes). Servers on the default `stable`
-  update channel are not offered it; set the release channel to `rc` to opt in. Notes: [`docs/release-notes/2026-12-23-0.1.22-rc.23.md`](docs/release-notes/2026-12-23-0.1.22-rc.23.md).
+- **Latest release candidate:** [`v0.1.22-rc.25`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.22-rc.25)
+  (pre-release; Cold-Standby/HA groundwork, Zero-IP adoption, and features F1–F14). Servers on the default `stable`
+  update channel are not offered it; set the release channel to `rc` to opt in. Notes: [`docs/release-notes/2026-12-28-0.1.22-rc.25.md`](docs/release-notes/2026-12-28-0.1.22-rc.25.md).
 - **Nightly:** [`nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly),
   rebuilt from `main`; untested, not for production
 - **Validated server platform:** Debian 13 amd64. Ubuntu Server amd64 with `apt`
@@ -252,6 +252,18 @@ PostgreSQL is the only supported database. The server reads
 `postgres://` URL) and applies the migrations in `migrations/postgres/` at
 start-up. `SIGNAGE_REPOSITORY_BACKEND` may be left unset or set to `postgres`;
 the old `sqlite` value is refused at start-up.
+
+Durable server state is split on purpose. Postgres holds layouts, clients,
+sessions, add-on key/value rows, and each client's latest add-on status report
+(`client_addon_status`). Signed add-on packages (`addons-v2/`, `addons/`),
+secrets and keys (`addon-secrets/`, `signing.key`, `google-directory.key`, `emergency-webhook.key`,
+`esign/google-service-account.json`), `esign/pdfs`, `certs`, and media stay on
+disk and are included in the existing full backup archive. In-memory nudge
+observations and screenshots are not restored onto a promoted standby; clients
+refill them on the next heartbeat or screenshot upload. See
+`docs/runbooks/durable-state.md`. Consistent backups, the archive manifest,
+and cold-standby restore (`--backup-create` / `--backup-restore`) are in
+`docs/runbooks/cold-standby.md`.
 
 For a PostgreSQL server on another machine, turn on TLS with the libpq
 settings `sslmode`, `sslrootcert`, and optionally `sslcert`/`sslkey` in the

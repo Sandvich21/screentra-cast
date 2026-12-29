@@ -222,6 +222,7 @@ async fn finish(
     match result {
         Ok((addon, events)) => {
             record(state, principal, &events).await;
+            crate::pg_notify::invalidate_addon(&addon.id).await;
             Ok(AxumJson(view(&addon)))
         }
         Err(failure) => {
@@ -368,6 +369,7 @@ pub(super) async fn remove_v2(
         .await
         .map_err(|_| internal_server_error())?;
     crate::addon_runtime::http::stop_addon(&stop_id).await;
+    crate::pg_notify::invalidate_addon(&stop_id).await;
     match result {
         Ok(events) => {
             record(&state, &principal, &events).await;

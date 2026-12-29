@@ -2,8 +2,20 @@
 set -euo pipefail
 
 SERVER_URL="${SCREENTRA_SERVER_URL:-${RIPLEY_SERVER_URL:-}}"
+UNADOPTED_INSTALL=0
 DISCOVERED_CA_B64=""
 DISCOVERED_SERVER_NAME=""
+for installer_arg in "$@"; do
+    case "$installer_arg" in
+        --unadopted) UNADOPTED_INSTALL=1 ;;
+    esac
+done
+if [ "${SCREENTRA_UNADOPTED:-}" = "1" ]; then
+    UNADOPTED_INSTALL=1
+fi
+if [ "$UNADOPTED_INSTALL" = "1" ]; then
+    SERVER_URL=""
+fi
 # online (default): a normal install on a running system. offline: the ISO installs into a chroot, so the installer
 # never talks to a service manager bus, never starts services and skips the first server check-in.
 SCREENTRA_INSTALL_MODE="${SCREENTRA_INSTALL_MODE:-online}"
@@ -109,6 +121,7 @@ validate_runtime_directory "$BIN_DIR"
 validate_runtime_directory "$SYSTEMD_USER_DIR"
 CLIENT_ID_FILE="$INSTALL_DIR/client-id"
 HEARTBEAT="$INSTALL_DIR/screentra-client-heartbeat.py"
+ADOPTION="$INSTALL_DIR/screentra-client-adoption.py"
 RENDERER="$INSTALL_DIR/screentra-client-renderer.py"
 GPU_HEALTH="$INSTALL_DIR/screentra-gpu-health.py"
 KIOSK_LAUNCHER="$INSTALL_DIR/screentra-kiosk.sh"
@@ -122,9 +135,14 @@ TRANSCRIPTION_ADMISSION="$INSTALL_DIR/screentra-stt-transcription-request-admiss
 ROLLBACK_ADMISSION="$INSTALL_DIR/screentra-client-service-rollback-request-admission.py"
 STATUS_ADMISSION="$INSTALL_DIR/screentra-client-service-status-request-admission.py"
 STATUS_REPORT_ADMISSION="$INSTALL_DIR/screentra-client-status-report-admission.py"
+WATCHDOG="$INSTALL_DIR/screentra-player-watchdog.py"
+PREFETCH="$INSTALL_DIR/screentra-player-prefetch.py"
+EMERGENCY="$INSTALL_DIR/screentra-player-emergency.py"
+DIAGNOSTICS="$INSTALL_DIR/screentra-player-diagnostics.py"
 ACTOR_SERVICE_FILE="$SYSTEMD_USER_DIR/screentra-client-actor.service"
 ACTOR_SERVICE_NAME="screentra-client-actor.service"
 SERVICE="$SYSTEMD_USER_DIR/screentra-client-heartbeat.service"
+ADOPTION_SERVICE="$SYSTEMD_USER_DIR/screentra-client-adoption.service"
 RENDER_SERVICE="$SYSTEMD_USER_DIR/screentra-client-renderer@.service"
 KIOSK_SERVICE="$SYSTEMD_USER_DIR/screentra-kiosk-browser@.service"
 SYSTEMD_KIOSK_UNIT="/etc/systemd/system/screentra-cast-kiosk@.service"
@@ -189,7 +207,7 @@ SOURCE_TARBALL_DIR="${RIPLEY_CLIENT_SOURCE_DIR:-/home/ripley/screentra-client-cl
 # Short git hash or "dev" if .git is missing. Used in no-layout.html footer.
 BUILD="$(git -C "$SOURCE_TARBALL_DIR" rev-parse --short HEAD 2>/dev/null || echo dev)"
 
-mkdir -p "$INSTALL_DIR" "$BIN_DIR" "$SYSTEMD_USER_DIR"
+mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/cache" "$INSTALL_DIR/media-cache" "$BIN_DIR" "$SYSTEMD_USER_DIR"
 # Sanitize VERSION: must be a single shell-safe token. Anything with
 # whitespace, parens, or shell metacharacters is replaced with the
 # default. This prevents '13 (trixie)' or '0.1.0; rm -rf /' from
@@ -199,73 +217,45 @@ if printf '%s' "$VERSION" | grep -qE '[^A-Za-z0-9._-]'; then
     VERSION="__SCREENTRA_RELEASE_VERSION__"
 fi
 printf "%s\n" "$VERSION" > "$INSTALL_DIR/VERSION"
-if [ -z "$SERVER_URL" ] && [ -f "$INSTALL_DIR/server" ]; then
+if [ "$UNADOPTED_INSTALL" != "1" ] && [ -z "$SERVER_URL" ] && [ -f "$INSTALL_DIR/server" ]; then
     SERVER_URL="$(read_saved_server_url "$INSTALL_DIR/server" 2>/dev/null || true)"
 fi
-if [ -z "$SERVER_URL" ]; then
+if [ "$UNADOPTED_INSTALL" != "1" ] && [ -z "$SERVER_URL" ]; then
     if discover_server; then
         echo "Using discovered Screentra Cast server: $DISCOVERED_SERVER_NAME ($SERVER_URL)"
     fi
 fi
-if [ -z "$SERVER_URL" ]; then
+if [ "$UNADOPTED_INSTALL" != "1" ] && [ -z "$SERVER_URL" ]; then
     if [ -t 0 ] && [ -t 1 ]; then
         # Interactive terminal (real TTY or 'ssh -t'): prompt the user.
-        echo "Screentra player installer — server URL required."
+        echo "Screentra player installer — server URL optional."
         echo
-        echo "Enter the Screentra Cast server URL (e.g. https://server.example:3000):"
+        echo "Enter the Screentra Cast server URL (e.g. https://server.example:3000),"
+        echo "or leave blank to install unadopted and wait for server adoption:"
         read -r SERVER_URL < /dev/tty || SERVER_URL=""
-        while [ -z "$SERVER_URL" ]; do
-            echo "Server URL cannot be empty. Enter the Screentra Cast server URL:"
-            read -r SERVER_URL < /dev/tty || SERVER_URL=""
-        done
-        # Trim trailing slash, normalize scheme.
-        SERVER_URL="${SERVER_URL%/}"
-        case "$SERVER_URL" in
-            http://*|https://*) ;;
-            *) SERVER_URL="https://$SERVER_URL" ;;
-        esac
-        echo "Using server: $SERVER_URL"
-    elif is_ssh_session; then
-        # Non-interactive SSH session: explain how to pass the URL and how to
-        # bootstrap the seat service so the kiosk can take over the display
-        # once the user is at a real TTY (or after they start the seat service
-        # from this SSH session).
-        cat <<SSH_HINT >&2
-ERROR: SCREENTRA_SERVER_URL is required for player install.
-
-You are running this over SSH, so the installer cannot prompt for the URL.
-Re-run with the URL set, for example:
-
-  SCREENTRA_SERVER_URL=https://<server-host-or-ip>:3000 $0
-
-Or pipe it through ssh:
-
-  ssh user@host "SCREENTRA_SERVER_URL=https://<server-host-or-ip>:3000 $0"
-
-Or use 'ssh -t' to allocate a TTY and let the installer prompt:
-
-  ssh -t user@host $0
-
-After install completes, start the system-level seat service so the kiosk
-takes over a real TTY (you can do this from the same SSH session):
-
-  sudo systemctl enable --now screentra-cast-kiosk@0.service
-
-This will spawn  on the next free TTY and run the kiosk browser.
-SSH_HINT
-        exit 1
-    else
-        echo "ERROR: SCREENTRA_SERVER_URL is required for player install." >&2
-        echo "Example: SCREENTRA_SERVER_URL=https://<server-host-or-ip>:3000 $0" >&2
-        echo "Or run interactively from a terminal so the installer can prompt." >&2
-        exit 1
+        if [ -n "$SERVER_URL" ]; then
+            # Trim trailing slash, normalize scheme.
+            SERVER_URL="${SERVER_URL%/}"
+            case "$SERVER_URL" in
+                http://*|https://*) ;;
+                *) SERVER_URL="https://$SERVER_URL" ;;
+            esac
+            echo "Using server: $SERVER_URL"
+        fi
     fi
 fi
+if [ -z "$SERVER_URL" ]; then
+    UNADOPTED_INSTALL=1
+    echo "No server URL given, discovered, or entered; installing in unadopted mode."
+    echo "The display will show a rotating adoption code until a server adopts this client."
+fi
 
-SERVER_URL="${SERVER_URL%/}"
-if [[ "$SERVER_URL" != https://* && ! "$SERVER_URL" =~ ^http://(127\.0\.0\.1|localhost|::1)(:[0-9]+)?(/.*)?$ ]]; then
-    echo "ERROR: remote player installs require an https:// server URL." >&2
-    exit 1
+if [ "$UNADOPTED_INSTALL" != "1" ]; then
+    SERVER_URL="${SERVER_URL%/}"
+    if [[ "$SERVER_URL" != https://* && ! "$SERVER_URL" =~ ^http://(127\.0\.0\.1|localhost|::1)(:[0-9]+)?(/.*)?$ ]]; then
+        echo "ERROR: remote player installs require an https:// server URL." >&2
+        exit 1
+    fi
 fi
 
 run_privileged() {
@@ -524,156 +514,16 @@ PUBLIC_KEY_FILE=/etc/screentra-cast/client-update-signing.pub
 DIGEST_FILE=$digest_file
 REQUEST_FILE=$request_file
 RESULT_FILE=$result_file
+UPDATE_DIR=$update_dir
+VERIFY_SECONDS=${SCREENTRA_UPDATE_VERIFY_SECONDS:-600}
+SYSTEMD_USER_DIR=$SYSTEMD_USER_DIR
+BIN_DIR=$BIN_DIR
+USR_BIN_DIR=/usr/local/bin
+LIBEXEC_DIR=/usr/local/libexec
+SYSTEMD_DIR=/etc/systemd/system
 EOF_UPDATE_ENV
     run_privileged chmod 0600 "$updater_env"
     run_privileged tee "$UPDATER_SCRIPT" >/dev/null <<'PY_UPDATER'
-#!/usr/bin/env python3
-import hashlib
-import json
-import os
-import pathlib
-import re
-import ssl
-import subprocess
-import tempfile
-import time
-import urllib.parse
-import urllib.request
-
-MAX_MANIFEST = 64 * 1024
-MAX_INSTALLER = 16 * 1024 * 1024
-MAX_SIGNATURE = 16 * 1024
-EXPECTED_ARTIFACT_PATH = '/install/player-client.sh'
-EXPECTED_SIGNATURE_PATH = '/install/player-client.sh.sig'
-
-
-def same_origin(server: str, candidate: str) -> bool:
-    base = urllib.parse.urlparse(server)
-    parsed = urllib.parse.urlparse(candidate)
-    return (parsed.scheme, parsed.hostname, parsed.port or (443 if parsed.scheme == 'https' else 80)) == (
-        base.scheme, base.hostname, base.port or (443 if base.scheme == 'https' else 80)
-    )
-
-
-def bounded_read(response, limit: int) -> bytes:
-    data = response.read(limit + 1)
-    if len(data) > limit:
-        raise RuntimeError('update response exceeded its size limit')
-    return data
-
-
-def bounded_read_text(path: pathlib.Path, limit: int, encoding: str = 'utf-8') -> str:
-    with path.open('rb') as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise RuntimeError('local update file exceeded its size limit')
-    return data.decode(encoding)
-
-
-def bounded_read_file(path: pathlib.Path, limit: int) -> bytes:
-    with path.open('rb') as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit:
-        raise RuntimeError('local update file exceeded its size limit')
-    return data
-
-
-def write_result(result_file: pathlib.Path, result: dict) -> None:
-    temporary = result_file.with_name('.result.tmp')
-    temporary.write_text(json.dumps(result, separators=(',', ':'))[:8192] + '\n', encoding='utf-8')
-    temporary.chmod(0o660)
-    os.replace(temporary, result_file)
-
-
-def main() -> int:
-    server = os.environ['SERVER_URL'].rstrip('/')
-    client_id = os.environ['CLIENT_ID']
-    install_dir = pathlib.Path(os.environ['INSTALL_DIR'])
-    ca_file = pathlib.Path(os.environ['CA_FILE'])
-    auth_token_file = pathlib.Path(os.environ['AUTH_TOKEN_FILE'])
-    public_key_file = pathlib.Path(os.environ['PUBLIC_KEY_FILE'])
-    digest_file = pathlib.Path(os.environ['DIGEST_FILE'])
-    request_file = pathlib.Path(os.environ['REQUEST_FILE'])
-    result_file = pathlib.Path(os.environ['RESULT_FILE'])
-    if not server.startswith('https://'):
-        raise RuntimeError('remote update requires HTTPS')
-    if not ca_file.is_file() or not public_key_file.is_file() or not auth_token_file.is_file():
-        raise RuntimeError('trusted update material is missing')
-    if not request_file.is_file():
-        raise RuntimeError('update request marker is missing')
-    marker = json.loads(bounded_read_text(request_file, 4096))
-    if not isinstance(marker, dict) or set(marker) - {'requested_at', 'client_id', 'reason'}:
-        raise RuntimeError('update request marker is invalid')
-    token = bounded_read_text(auth_token_file, 512).strip()
-    if not token or len(token) > 512:
-        raise RuntimeError('client token is invalid')
-    current = bounded_read_text(digest_file, 128, 'ascii').strip() if digest_file.is_file() else ''
-    if current and (len(current) != 64 or any(c not in '0123456789abcdef' for c in current.lower())):
-        current = ''
-    # The installed release (0.1.13-rc.3, from the VERSION file this installer stamped) lets the server compare full
-    # SemVer and refuse to walk a newer client back to an older installer.
-    version_file = install_dir / 'VERSION'
-    current_version = bounded_read_text(version_file, 128, 'ascii').strip() if version_file.is_file() else ''
-    if not re.fullmatch(r'[A-Za-z0-9._+-]{1,64}', current_version):
-        current_version = ''
-    check_url = server + '/api/clients/' + urllib.parse.quote(client_id, safe='') + '/update-check?current_sha256=' + urllib.parse.quote(current, safe='') + (('&current_version=' + urllib.parse.quote(current_version, safe='')) if current_version else '')
-    context = ssl.create_default_context(cafile=str(ca_file))
-    headers = {'X-SCREENTRA-CLIENT-TOKEN': token, 'Accept': 'application/json'}
-    request = urllib.request.Request(check_url, headers=headers)
-    with urllib.request.urlopen(request, context=context, timeout=30) as response:
-        manifest = json.loads(bounded_read(response, MAX_MANIFEST).decode('utf-8'))
-    if not isinstance(manifest, dict) or not manifest.get('update_required'):
-        request_file.unlink(missing_ok=True)
-        write_result(result_file, {'ok': True, 'updated': False, 'checked_at': time.time()})
-        return 0
-    artifact_url = urllib.parse.urljoin(server + '/', str(manifest.get('artifact_url', '')))
-    signature_url = urllib.parse.urljoin(server + '/', str(manifest.get('signature_url', '')))
-    expected_path: str = '/install/player-client.sh'
-    # The server answers with root-relative paths ("/install/player-client.sh"); check the joined URL, which stays
-    # foreign when the answer names another host (urljoin keeps an absolute URL as is). Checking the raw value rejected
-    # every legitimate answer, so the normal client update path never worked (0.1.13).
-    if not same_origin(server, artifact_url) or urllib.parse.urlparse(artifact_url).path != expected_path:
-        raise RuntimeError('update artifact origin or path is invalid')
-    if not same_origin(server, signature_url) or urllib.parse.urlparse(signature_url).path != EXPECTED_SIGNATURE_PATH:
-        raise RuntimeError('update signature origin or path is invalid')
-    expected_sha = str(manifest.get('sha256', '')).lower()
-    if len(expected_sha) != 64 or any(c not in '0123456789abcdef' for c in expected_sha):
-        raise RuntimeError('update digest is invalid')
-    with tempfile.TemporaryDirectory(prefix='screentra-client-update-', dir='/var/lib/screentra-cast/update') as temp:
-        installer = pathlib.Path(temp) / 'player-client.sh'
-        signature = pathlib.Path(temp) / 'player-client.sh.sig'
-        with urllib.request.urlopen(urllib.request.Request(artifact_url, headers=headers), context=context, timeout=30) as response:
-            installer.write_bytes(bounded_read(response, MAX_INSTALLER))
-        with urllib.request.urlopen(urllib.request.Request(signature_url, headers=headers), context=context, timeout=30) as response:
-            signature.write_bytes(bounded_read(response, MAX_SIGNATURE))
-        actual_sha = hashlib.sha256(bounded_read_file(installer, MAX_INSTALLER)).hexdigest()
-        if actual_sha != expected_sha:
-            raise RuntimeError('update digest verification failed')
-        verify = subprocess.run(["openssl", "pkeyutl", "-verify", "-rawin", "-pubin", "-inkey", str(public_key_file), "-sigfile", str(signature), "-in", str(installer)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=20)
-        if verify.returncode != 0:
-            raise RuntimeError('update signature verification failed')
-        installer.chmod(0o700)
-        environment = os.environ.copy()
-        environment.update({'SCREENTRA_SERVER_URL': server, 'RIPLEY_CLIENT_ID': client_id, 'SCREENTRA_CLIENT_DIR': str(install_dir)})
-        completed = subprocess.run(['/bin/bash', str(installer)], env=environment, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=300)
-        if completed.returncode != 0:
-            raise RuntimeError('verified installer failed')
-        digest_file.parent.mkdir(parents=True, exist_ok=True)
-        digest_file.write_text(actual_sha + '\n', encoding='ascii')
-        digest_file.chmod(0o644)
-    request_file.unlink(missing_ok=True)
-    write_result(result_file, {'ok': True, 'updated': True, 'sha256': expected_sha, 'updated_at': time.time()})
-    return 0
-
-
-if __name__ == '__main__':
-    try:
-        raise SystemExit(main())
-    except Exception as exc:
-        try:
-            write_result(pathlib.Path(os.environ['RESULT_FILE']), {'ok': False, 'error': str(exc)[:400]})
-        finally:
-            raise SystemExit(1)
 PY_UPDATER
     run_privileged chmod 0750 "$UPDATER_SCRIPT"
     run_privileged chown root:root "$UPDATER_SCRIPT"
@@ -700,9 +550,37 @@ Unit=screentra-client-updater.service
 [Install]
 WantedBy=multi-user.target
 EOF_UPDATER_PATH
-    run_privileged chmod 0644 "$updater_unit" "$updater_path"
+    local verify_unit="/etc/systemd/system/screentra-client-update-verify.service"
+    local verify_timer="/etc/systemd/system/screentra-client-update-verify.timer"
+    run_privileged tee "$verify_unit" >/dev/null <<EOF_VERIFY_UNIT
+[Unit]
+Description=Verify a Screentra Cast client update or roll it back
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=root
+EnvironmentFile=$updater_env
+ExecStart=$UPDATER_SCRIPT --verify
+EOF_VERIFY_UNIT
+    run_privileged tee "$verify_timer" >/dev/null <<EOF_VERIFY_TIMER
+[Unit]
+Description=Poll pending Screentra Cast client update verification
+
+[Timer]
+OnBootSec=30s
+OnUnitActiveSec=30s
+Persistent=true
+Unit=screentra-client-update-verify.service
+
+[Install]
+WantedBy=timers.target
+EOF_VERIFY_TIMER
+    run_privileged chmod 0644 "$updater_unit" "$updater_path" "$verify_unit" "$verify_timer"
     player_systemctl daemon-reload
     player_systemctl enable --now screentra-client-updater.path
+    player_systemctl enable --now screentra-client-update-verify.timer
 }
 # ── Create the appliance board user ───────────────────────────────────────────
 # The board user runs the display compositor (sway) and renderer.
@@ -741,7 +619,8 @@ create_board_user() {
     # the browser on Ubuntu 26.04).
     run_privileged install -d -o "$board_user" -g "$board_user" -m 0755 "$board_home/.config" "$board_home/.local" "$board_home/.local/share" "$board_home/.local/state"
     run_privileged chown "$board_user:$board_user" "$board_home/.config" "$board_home/.local"
-    run_privileged chown -R "$board_user:$board_user" "$INSTALL_DIR"
+    run_privileged mkdir -p "$INSTALL_DIR/media-cache"
+    run_privileged chown -R "$board_user:$board_user" "$INSTALL_DIR" "$INSTALL_DIR/media-cache"
     echo "[board] board user ready at $board_home"
 }
 
@@ -1534,8 +1413,12 @@ PY_PREFLIGHT
 chmod +x "$PREFLIGHT"
 ln -sf "$PREFLIGHT" "$BIN_DIR/screentra-client-preflight"
 
-mkdir -p "$INSTALL_DIR"
-echo "$SERVER_URL" > "$INSTALL_DIR/server"
+mkdir -p "$INSTALL_DIR" "$INSTALL_DIR/cache" "$INSTALL_DIR/media-cache"
+if [ "$UNADOPTED_INSTALL" = "1" ]; then
+    rm -f "$INSTALL_DIR/server" "$INSTALL_DIR/servers.json"
+else
+    echo "$SERVER_URL" > "$INSTALL_DIR/server"
+fi
 
 if [ ! -f "$CLIENT_ID_FILE" ]; then
   if [ -r /etc/machine-id ]; then
@@ -2199,6 +2082,11 @@ if __name__ == '__main__':
 PY
 chmod +x "$HEARTBEAT"
 ln -sf "$HEARTBEAT" "$BIN_DIR/screentra-client-heartbeat"
+
+cat > "$ADOPTION" <<'PY_ADOPTION'
+PY_ADOPTION
+chmod +x "$ADOPTION"
+ln -sf "$ADOPTION" "$BIN_DIR/screentra-client-adoption"
 
 cat > "$INSTALL_DIR/no-layout.html" <<'PY_NOLAYOUT'
 <!doctype html>
@@ -5970,6 +5858,22 @@ cat > "$STATUS_REPORT_ADMISSION" <<'PY_STATUS_REPORT_ADMISSION'
 PY_STATUS_REPORT_ADMISSION
 chmod +x "$STATUS_REPORT_ADMISSION"
 
+cat > "$WATCHDOG" <<'PY_WATCHDOG'
+PY_WATCHDOG
+chmod +x "$WATCHDOG"
+
+cat > "$PREFETCH" <<'PY_PREFETCH'
+PY_PREFETCH
+chmod +x "$PREFETCH"
+
+cat > "$EMERGENCY" <<'PY_EMERGENCY'
+PY_EMERGENCY
+chmod +x "$EMERGENCY"
+
+cat > "$DIAGNOSTICS" <<'PY_DIAGNOSTICS'
+PY_DIAGNOSTICS
+chmod +x "$DIAGNOSTICS"
+
 cat > "$ACTOR" <<'PY_ACTOR'
 #!/usr/bin/env python3
 """Screentra Cast client command actor.
@@ -7394,6 +7298,25 @@ Environment=PYTHONUNBUFFERED=1
 WantedBy=default.target
 EOF
 
+cat > "$ADOPTION_SERVICE" <<EOF
+[Unit]
+Description=Screentra Cast Client Adoption Code Manager
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart="$ADOPTION"
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=RIPLEY_CLIENT_DIR=$INSTALL_DIR
+Environment=RIPLEY_CLIENT_ID=$CLIENT_ID
+Environment=RIPLEY_CLIENT_VERSION=$VERSION
+
+[Install]
+WantedBy=default.target
+EOF
+
 cat > "$RENDER_SERVICE" <<EOF
 [Unit]
 Description=Screentra Cast Cached Player Renderer (display %i)
@@ -7535,6 +7458,44 @@ player_systemctl daemon-reload
 player_systemctl enable screentra-client-heartbeat.service
 player_systemctl restart screentra-client-heartbeat.service
 
+SYSTEM_ADOPTION_UNIT="/etc/systemd/system/screentra-client-adoption.service"
+run_privileged tee "$SYSTEM_ADOPTION_UNIT" >/dev/null <<EOF_SYSTEM_ADOPTION
+[Unit]
+Description=Screentra Cast Client Adoption Announcer and PAKE Listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=$BOARD_USER
+Group=$BOARD_USER
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+ProtectKernelLogs=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+WorkingDirectory=$INSTALL_DIR
+Environment=HOME=$BOARD_HOME
+Environment=RIPLEY_CLIENT_DIR=$INSTALL_DIR
+Environment=RIPLEY_CLIENT_ID=$CLIENT_ID
+Environment=RIPLEY_CLIENT_VERSION=$VERSION
+Environment=PYTHONUNBUFFERED=1
+ExecStart=$ADOPTION
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+EOF_SYSTEM_ADOPTION
+player_systemctl daemon-reload
+player_systemctl enable screentra-client-adoption.service
+player_systemctl restart screentra-client-adoption.service
+
 SYSTEM_ACTOR_UNIT="/etc/systemd/system/screentra-client-actor.service"
 run_privileged tee "$SYSTEM_ACTOR_UNIT" >/dev/null <<EOF_SYSTEM_ACTOR
 [Unit]
@@ -7673,6 +7634,8 @@ if command -v systemctl >/dev/null 2>&1; then
 
   systemctl --user daemon-reload || true
   systemctl --user enable screentra-client-heartbeat.service || true
+  systemctl --user enable screentra-client-adoption.service || true
+  systemctl --user restart screentra-client-adoption.service || true
   systemctl --user enable screentra-client-actor.service || true
   # Start renderer/browser services for the governed active count. The
   # display-governance config defaults to the detected enabled connectors, but
@@ -7722,19 +7685,29 @@ run_privileged chown -R "${SCREENTRA_BOARD_USER:-board}:${SCREENTRA_BOARD_USER:-
 
 if [ "$SCREENTRA_INSTALL_MODE" = offline ]; then
     echo "Offline install: skipping the first check-in; the heartbeat service registers with $SERVER_URL on first boot."
+    if [ "$UNADOPTED_INSTALL" = "1" ]; then
+        echo "Unadopted install: the heartbeat waits for a server URL on first boot."
+    fi
+elif [ "$UNADOPTED_INSTALL" = "1" ]; then
+    echo "Unadopted install: skipping the first check-in until a server adopts this client."
+    python3 "$ADOPTION" --once --install-dir "$INSTALL_DIR" || true
 else
     "$HEARTBEAT" --once --server "$SERVER_URL" --client-id "$CLIENT_ID" --name "$CLIENT_NAME" --role "$ROLE" --version "$VERSION"
 fi
 
 echo "Screentra player client installed."
-echo "Server: $SERVER_URL"
+if [ "$UNADOPTED_INSTALL" = "1" ]; then
+    echo "Server: waiting for adoption"
+else
+    echo "Server: $SERVER_URL"
+fi
 echo "Client ID: $CLIENT_ID"
 echo "Service: screentra-client-heartbeat.service"
 
 echo "Renderer: http://127.0.0.1:3900/"
 echo "Kiosk browser service: screentra-kiosk-browser@0.service"
 echo "Preferred display service: screentra-cast-kiosk@.service"
-echo "Helpers: screentra-client-preflight, screentra-client-status, screentra-client-heartbeat, screentra-client-renderer, screentra-client-actor, screentra-kiosk-launcher"
+echo "Helpers: screentra-client-preflight, screentra-client-status, screentra-client-heartbeat, screentra-client-adoption, screentra-client-renderer, screentra-client-actor, screentra-kiosk-launcher"
 
 # ----------------------------------------------------------------------
 # Final verification: run a small probe script that confirms the

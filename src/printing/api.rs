@@ -319,7 +319,7 @@ async fn ensure_test_template(repo: &ClientRepository) -> Result<String, String>
         ],
         interactive: false, canvas_orientation: "portrait".into(), folder_id: None, page_type: "single".into(),
         timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![], created_at: stamp.clone(), updated_at: stamp.clone(),
-        data_capture: None, interactive_theme: None, kind: "label".into(),
+        data_capture: None, interactive_theme: None, kind: "label".into(), publish_at: None, expires_at: None,
     };
     repo.save_layout(&layout).await?;
     x(repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at) VALUES (?1,NULL,'dk-1201',0,'fixed',true,'{}',?2,?2) ON CONFLICT (layout_id) DO NOTHING", &[DVal::t(id), DVal::t(&stamp)]).await?;
@@ -428,6 +428,8 @@ async fn save_template(repo: &ClientRepository, id: Option<String>, body: Value,
         folder_id: None, page_type: "single".into(), timing_mode: "global".into(), duration: 15, shuffle: false,
         items: vec![], created_at: existing.as_ref().map(|l| l.created_at.clone()).unwrap_or(stamp.clone()),
         updated_at: stamp.clone(), data_capture: None, interactive_theme: None, kind: "label".into(),
+        publish_at: existing.as_ref().and_then(|layout| layout.publish_at.clone()),
+        expires_at: existing.as_ref().and_then(|layout| layout.expires_at.clone()),
     };
     repo.save_layout(&layout).await?;
     let size_id = body.get("size_id").and_then(Value::as_str).unwrap_or("dk-1201");

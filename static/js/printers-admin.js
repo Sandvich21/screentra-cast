@@ -3,7 +3,7 @@
   'use strict';
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const root = () => document.getElementById('printers-root');
-  const S = { search: '', group: false, printers: [], groups: [], sizes: [], discovered: {}, settings: null, selected: null, jobs: [] };
+  const S = { search: '', group: false, printers: [], groups: [], sizes: [], discovered: {}, settings: null, selected: null, jobs: [], sizesOpen: false };
 
   async function api(method, url, body) {
     const init = { method, headers: {} };
@@ -94,24 +94,29 @@
         ${S.group ? grouped : `<table class="dt-grid"><thead><tr><th>Client</th><th>Model</th><th>Serial</th><th>Conn</th><th>Status</th><th>Detected roll</th><th>Effective roll</th><th>Last seen</th><th>Last print</th><th></th></tr></thead><tbody>${printerRows(list)}</tbody></table>`}
       </div>
       <div id="pr-detail"></div>
-      <div class="sys-card" style="padding:1rem 1.25rem;margin-bottom:1rem;">
-        <div style="font-weight:600;margin-bottom:.5rem;">Label sizes</div>
-        <table class="dt-grid"><thead><tr><th>Name</th><th>DK</th><th>Kind</th><th>mm</th><th>Printable dots</th><th>Status</th><th></th></tr></thead>
-        <tbody>${S.sizes.map((s) => `<tr>
-          <td>${esc(s.name)}</td><td>${esc(s.dk_code || '—')}</td><td>${esc(s.kind)}</td>
-          <td>${esc(s.width_mm)} × ${esc(s.length_mm || s.default_length_mm || 'cont')}</td>
-          <td>${esc(s.printable_w)} × ${esc(s.printable_l || 'cont')}</td>
-          <td>${s.builtin ? 'built-in' : 'custom'}${s.verified ? '' : ' · unverified'}${s.archived_at ? ' · archived' : ''}</td>
-          <td>${s.builtin ? 'read-only' : `<button type="button" class="btn btn-secondary btn-sm" data-archive-size="${esc(s.id)}">Archive</button> <button type="button" class="btn btn-secondary btn-sm" data-del-size="${esc(s.id)}">Delete</button>`}</td>
-        </tr>`).join('')}</tbody></table>
-        <div style="margin-top:.75rem;display:flex;gap:.4rem;flex-wrap:wrap;">
-          <input id="pr-size-name" placeholder="Custom size name">
-          <input id="pr-size-w" placeholder="Width mm" style="width:7rem;">
-          <input id="pr-size-l" placeholder="Length mm" style="width:7rem;">
-          <select id="pr-size-kind"><option value="die_cut">Die-cut</option><option value="continuous">Continuous</option><option value="round">Round</option></select>
-          <button type="button" class="btn btn-secondary" id="pr-size-add">Add custom size</button>
+      <details class="sys-collapsible" id="pr-sizes" style="margin-bottom:1rem;" ${S.sizesOpen ? 'open' : ''}>
+        <summary>
+          <span class="sys-collapsible-title">Label sizes</span>
+          <span class="sys-collapsible-hint">${esc(S.sizes.length === 1 ? '1 size' : S.sizes.length + ' sizes')}</span>
+        </summary>
+        <div class="sys-collapsible-body" style="overflow:auto;">
+          <table class="dt-grid"><thead><tr><th>Name</th><th>DK</th><th>Kind</th><th>mm</th><th>Printable dots</th><th>Status</th><th></th></tr></thead>
+          <tbody>${S.sizes.map((s) => `<tr>
+            <td>${esc(s.name)}</td><td>${esc(s.dk_code || '—')}</td><td>${esc(s.kind)}</td>
+            <td>${esc(s.width_mm)} × ${esc(s.length_mm || s.default_length_mm || 'cont')}</td>
+            <td>${esc(s.printable_w)} × ${esc(s.printable_l || 'cont')}</td>
+            <td>${s.builtin ? 'built-in' : 'custom'}${s.verified ? '' : ' · unverified'}${s.archived_at ? ' · archived' : ''}</td>
+            <td>${s.builtin ? 'read-only' : `<button type="button" class="btn btn-secondary btn-sm" data-archive-size="${esc(s.id)}">Archive</button> <button type="button" class="btn btn-secondary btn-sm" data-del-size="${esc(s.id)}">Delete</button>`}</td>
+          </tr>`).join('')}</tbody></table>
+          <div style="margin-top:.75rem;display:flex;gap:.4rem;flex-wrap:wrap;">
+            <input id="pr-size-name" placeholder="Custom size name">
+            <input id="pr-size-w" placeholder="Width mm" style="width:7rem;">
+            <input id="pr-size-l" placeholder="Length mm" style="width:7rem;">
+            <select id="pr-size-kind"><option value="die_cut">Die-cut</option><option value="continuous">Continuous</option><option value="round">Round</option></select>
+            <button type="button" class="btn btn-secondary" id="pr-size-add">Add custom size</button>
+          </div>
         </div>
-      </div>
+      </details>
       <div class="sys-card" style="padding:1rem 1.25rem;">
         <div style="font-weight:600;margin-bottom:.5rem;">Retention</div>
         <label>Keep job images after finish (hours, 0 = delete immediately, max 24)
@@ -198,6 +203,8 @@
       try { await api('POST', '/api/printers/scan', {}); flash('Scan requested on online clients'); setTimeout(load, 2000); }
       catch (e) { flash(e.message, true); }
     };
+    const sizesMenu = document.getElementById('pr-sizes');
+    if (sizesMenu) sizesMenu.addEventListener('toggle', () => { S.sizesOpen = sizesMenu.open; });
     document.querySelectorAll('[data-open]').forEach((btn) => { btn.onclick = () => openPrinter(btn.dataset.open); });
     document.querySelectorAll('[data-add-serial]').forEach((btn) => {
       btn.onclick = async () => {

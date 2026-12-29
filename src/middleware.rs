@@ -55,6 +55,19 @@ pub const OPEN_ROUTES: &[&str] = &[
     "/install/screentra-cast-signage-ca.crt",
 ];
 
+fn is_client_release_artifact_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/install/releases/") else {
+        return false;
+    };
+    let parts: Vec<&str> = rest.split('/').collect();
+    parts.len() == 2
+        && !parts[0].is_empty()
+        && parts[0]
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        && (parts[1] == "player-client.sh" || parts[1] == "player-client.sh.sig")
+}
+
 fn is_client_resource_path(path: &str, expected: &[&str]) -> bool {
     let Some(rest) = path.strip_prefix("/api/clients/") else {
         return false;
@@ -190,6 +203,7 @@ fn is_open_path(path: &str, method: &str) -> bool {
         && !path.starts_with("/api/")
         && !path.starts_with("/clients/")
         && !path.starts_with("/uploads/")
+        && !path.starts_with("/media/")
         && !path.starts_with("/install/")
         && path != "/metrics"
     {
@@ -204,6 +218,9 @@ fn is_open_path(path: &str, method: &str) -> bool {
         if public_method {
             return true;
         }
+    }
+    if method == "GET" && is_client_release_artifact_path(path) {
+        return true;
     }
     if (path == "/api/auth/google/login-url" || path == "/api/auth/google/callback")
         && method == "GET"
@@ -254,9 +271,31 @@ fn is_open_path(path: &str, method: &str) -> bool {
     if method == "POST" && is_client_resource_path(path, &["addons", "status"]) {
         return true;
     }
+    // Players upload pull_logs bundles with the enrolled client token; the
+    // handler authenticates and never accepts another client's credential.
+    if method == "POST" && is_client_resource_path(path, &["diagnostics-bundle"]) {
+        return true;
+    }
+    // Players ack emergency overlays with the enrolled client token or a
+    // short-lived player capability; the handler performs the real check.
+    if method == "POST" && is_client_resource_path(path, &["emergency-ack"]) {
+        return true;
+    }
+    // Signed emergency webhook ingest authenticates with HMAC in the handler.
+    if method == "POST"
+        && (path == "/api/emergency/webhook"
+            || (path.starts_with("/api/emergency/webhook/")
+                && !path["/api/emergency/webhook/".len()..].contains('/')))
+    {
+        return true;
+    }
     // Player config fetches (read-only) are open so enrolled players still work
     // without a session. Player writes (assign layout, set command) stay gated.
     if method == "GET" && (path == "/uploads" || path.starts_with("/uploads/")) {
+        return true;
+    }
+    // Content-addressed media is fetched by players the same way as /uploads/.
+    if method == "GET" && crate::prefetch::is_by_hash_path(path) {
         return true;
     }
     if method == "GET" {
@@ -333,7 +372,11 @@ fn is_open_path(path: &str, method: &str) -> bool {
                 if rest.strip_suffix("/player").is_some_and(|layout_id| !layout_id.is_empty() && !layout_id.contains('/')) {
                     return true;
                 }
-                if !rest.is_empty() && !rest.contains('/') {
+                if !rest.is_empty()
+                    && !rest.contains('/')
+                    && rest != "approvals"
+                    && rest != "approval-settings"
+                {
                     return true;
                 }
             }
@@ -417,6 +460,12 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     if path == "/api/auth/step-up" || path == "/api/auth/logout" || path.starts_with("/api/account") {
         return "viewer";
     }
+    if path == "/api/me" {
+        return "viewer";
+    }
+    if path == "/api/scope-catalog" {
+        return "manage_users";
+    }
     if path.starts_with("/api/users") {
         return "manage_users";
     }
@@ -425,6 +474,9 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     }
     if path == "/api/audit" {
         return "view_audit";
+    }
+    if path == "/api/system/maintenance" || path == "/api/system/maintenance/read-only" {
+        return "server_admin";
     }
     if path == "/api/version/update/apply"
         || path == "/api/version/update/rollback"
@@ -438,11 +490,20 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     if path.starts_with("/api/interactive/submissions") {
         return "manage_submissions";
     }
-    if path.starts_with("/api/layouts/")
-        && (path.ends_with("/publish") || path.ends_with("/rollback"))
+    if path.starts_with("/api/layouts/") && path.ends_with("/publish") && method == "POST" {
+        return "submit_layout_approval";
+    }
+    if path.starts_with("/api/layouts/") && path.ends_with("/rollback") && method == "POST" {
+        return "publish_layout";
+    }
+    if path.starts_with("/api/layouts/approvals/")
+        && (path.ends_with("/approve") || path.ends_with("/reject"))
         && method == "POST"
     {
-        return "publish_layout";
+        return "approve_layouts";
+    }
+    if path == "/api/layouts/approval-settings" {
+        return "server_admin";
     }
     if path.starts_with("/api/google-directory") {
         return "server_admin";
@@ -550,7 +611,45 @@ fn required_capability(path: &str, method: &str) -> &'static str {
             "viewer"
         };
     }
+    if path.starts_with("/api/client-releases") || path.starts_with("/api/client-rollouts") {
+        return if is_unsafe_method(method) {
+            "manage_clients"
+        } else {
+            "viewer"
+        };
+    }
+    if path.starts_with("/api/emergency/webhooks") {
+        return "server_admin";
+    }
+    if path.starts_with("/api/emergency/cap-feeds") {
+        if path == "/api/emergency/cap-feeds/status" || !is_unsafe_method(method) {
+            return "viewer";
+        }
+        return "server_admin";
+    }
+    if path.starts_with("/api/emergency") {
+        return if is_unsafe_method(method) {
+            "control_displays"
+        } else {
+            "viewer"
+        };
+    }
     if path.starts_with("/api/clients") {
+        if path == "/api/clients/update-ring-bulk" && method == "POST" {
+            return "manage_clients";
+        }
+        if path.ends_with("/update-ring") && method == "PATCH" {
+            return "manage_clients";
+        }
+        if path == "/api/clients/discovered" && method == "GET" {
+            return "manage_clients";
+        }
+        if path.starts_with("/api/clients/discovered/")
+            && (path.ends_with("/dismiss") || path.ends_with("/adopt"))
+            && method == "POST"
+        {
+            return "manage_clients";
+        }
         if !is_unsafe_method(method) {
             return "viewer";
         }
@@ -562,6 +661,16 @@ fn required_capability(path: &str, method: &str) -> &'static str {
         }
         if path.ends_with("/history") && method == "DELETE" {
             return "manage_clients";
+        }
+        if method == "DELETE" {
+            let client_parts: Vec<&str> = path
+                .strip_prefix("/api/clients/")
+                .unwrap_or("")
+                .split('/')
+                .collect();
+            if client_parts.len() == 3 && client_parts[1] == "commands" {
+                return "manage_clients";
+            }
         }
         let client_parts: Vec<&str> = path
             .strip_prefix("/api/clients/")
@@ -621,6 +730,8 @@ pub(crate) fn role_has_capability(role: &str, capability: &str) -> bool {
             "viewer"
                 | "manage_layouts"
                 | "publish_layout"
+                | "submit_layout_approval"
+                | "approve_layouts"
                 | "manage_files"
                 | "manage_fonts"
                 | "manage_presets"
@@ -638,6 +749,14 @@ pub(crate) fn role_has_capability(role: &str, capability: &str) -> bool {
                 | "control_system"
         ),
         "viewer" => capability == "viewer",
+        "contributor" => matches!(
+            capability,
+            "viewer"
+                | "manage_layouts"
+                | "manage_files"
+                | "manage_fonts"
+                | "submit_layout_approval"
+        ),
         _ => false,
     }
 }
@@ -786,6 +905,8 @@ mod authorization_tests {
         assert!(!is_open_path("/js/app.js", "DELETE"));
         assert!(!is_open_path("/api/layouts", "GET"));
         assert!(is_open_path("/api/layouts/layout-1", "GET"));
+        assert!(!is_open_path("/api/layouts/approvals", "GET"));
+        assert!(!is_open_path("/api/layouts/approval-settings", "GET"));
         assert!(is_open_path("/api/layouts/layout-1/player", "GET"));
         assert!(!is_open_path("/api/layouts/layout-1/player/extra", "GET"));
         assert!(!is_open_path("/api/layouts/layout-1/revisions", "GET"));
@@ -809,6 +930,9 @@ mod authorization_tests {
         assert!(is_open_path("/install/player-client-bundle-install.sh", "GET"));
         assert!(is_open_path("/install/screentra-cast-signage-ca.crt", "GET"));
         assert!(!is_open_path("/install/unknown.sh", "GET"));
+        assert!(is_open_path("/install/releases/abc123/player-client.sh", "GET"));
+        assert!(is_open_path("/install/releases/abc123/player-client.sh.sig", "GET"));
+        assert!(!is_open_path("/install/releases/../player-client.sh", "GET"));
     }
 
     #[test]
@@ -823,6 +947,17 @@ mod authorization_tests {
         assert!(!role_has_capability("layout-manager", "control_clients"));
         assert!(role_has_capability("admin", "manage_users"));
         assert!(role_has_capability("admin", "server_update"));
+        assert!(role_has_capability("contributor", "manage_layouts"));
+        assert!(role_has_capability("contributor", "manage_files"));
+        assert!(!role_has_capability("contributor", "publish_layout"));
+        assert!(role_has_capability("contributor", "submit_layout_approval"));
+        assert!(role_has_capability("layout-manager", "approve_layouts"));
+        assert!(!role_has_capability("contributor", "approve_layouts"));
+        assert!(!role_has_capability("contributor", "assign_clients"));
+        assert!(!role_has_capability("contributor", "manage_schedules"));
+        assert!(!role_has_capability("contributor", "control_displays"));
+        assert!(!role_has_capability("contributor", "manage_users"));
+        assert_eq!(required_capability("/api/me", "GET"), "viewer");
     }
 
     #[test]
@@ -842,6 +977,17 @@ mod authorization_tests {
         assert!(!is_open_path("/api/clients/example/command", "DELETE"));
         assert!(!is_open_path("/api/clients/example/displays/0/command", "DELETE"));
         assert!(is_open_path("/api/clients/example/command/ack", "POST"));
+        assert!(is_open_path("/api/clients/example/diagnostics-bundle", "POST"));
+        assert!(!is_open_path("/api/clients/example/diagnostics-bundle", "GET"));
+        assert!(!is_open_path("/api/clients/example/diagnostics-bundles", "GET"));
+        assert!(!is_open_path("/api/clients/example/nested/diagnostics-bundle", "POST"));
+        assert!(is_open_path("/api/clients/example/emergency-ack", "POST"));
+        assert!(!is_open_path("/api/clients/example/emergency-ack", "GET"));
+        assert!(is_open_path("/api/emergency/webhook", "POST"));
+        assert!(is_open_path("/api/emergency/webhook/ewh-1", "POST"));
+        assert!(!is_open_path("/api/emergency/webhook/ewh-1", "GET"));
+        assert!(!is_open_path("/api/emergency/webhooks", "GET"));
+        assert!(!is_open_path("/api/emergency/webhooks", "POST"));
         assert!(is_open_path("/api/clients/example/enroll", "POST"));
         assert!(!is_open_path("/api/clients/example/nested/enroll", "POST"));
         assert!(is_open_path("/clients/example/screenshot", "POST"));
@@ -896,8 +1042,10 @@ mod authorization_tests {
     fn capability_policy_is_explicit_and_fails_closed() {
         assert_eq!(required_capability("/api/new-state-changing-route", "POST"), "server_admin");
         assert_eq!(required_capability("/api/layouts/one", "PUT"), "manage_layouts");
-        assert_eq!(required_capability("/api/layouts/one/publish", "POST"), "publish_layout");
+        assert_eq!(required_capability("/api/layouts/one/publish", "POST"), "submit_layout_approval");
         assert_eq!(required_capability("/api/layouts/one/rollback", "POST"), "publish_layout");
+        assert_eq!(required_capability("/api/layouts/approvals/req-1/approve", "POST"), "approve_layouts");
+        assert_eq!(required_capability("/api/layouts/approval-settings", "PUT"), "server_admin");
         assert_eq!(required_capability("/api/data/tables", "GET"), "data_view");
         assert_eq!(required_capability("/api/data/tables", "POST"), "data_schema");
         assert_eq!(required_capability("/api/data/tables/t1/fields/a", "PATCH"), "data_schema");
@@ -953,6 +1101,10 @@ mod authorization_tests {
         assert!(!role_has_capability("viewer", "data_view"));
         assert!(role_has_capability("admin", "data_pii_view"));
         assert_eq!(required_capability("/api/clients/one/nudge", "POST"), "control_clients");
+        assert_eq!(required_capability("/api/clients/one/site-tags", "PATCH"), "control_clients");
+        assert_eq!(required_capability("/api/clients/one/update-ring", "PATCH"), "manage_clients");
+        assert_eq!(required_capability("/api/client-releases", "POST"), "manage_clients");
+        assert_eq!(required_capability("/api/client-rollouts", "GET"), "viewer");
         assert_eq!(required_capability("/api/clients/one/assignment", "PUT"), "assign_clients");
         assert_eq!(required_capability("/api/backups", "GET"), "manage_backups");
         assert_eq!(required_capability("/api/version/update/apply", "POST"), "server_update");
@@ -960,12 +1112,34 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/audit", "GET"), "view_audit");
         assert_eq!(required_capability("/api/layouts/one", "GET"), "viewer");
         assert_eq!(required_capability("/api/clients/one", "DELETE"), "manage_clients");
+        assert_eq!(
+            required_capability("/api/clients/one/commands/cmd-1", "DELETE"),
+            "manage_clients"
+        );
+        assert_eq!(required_capability("/api/clients/one/commands", "GET"), "viewer");
         assert_eq!(required_capability("/api/clients/virtual", "POST"), "manage_clients");
+        assert_eq!(required_capability("/api/clients/discovered", "GET"), "manage_clients");
+        assert_eq!(
+            required_capability("/api/clients/discovered/ripley-1/dismiss", "POST"),
+            "manage_clients"
+        );
+        assert_eq!(
+            required_capability("/api/clients/discovered/ripley-1/adopt", "POST"),
+            "manage_clients"
+        );
+        assert_eq!(required_capability("/api/clients", "GET"), "viewer");
         assert_eq!(required_capability("/api/display-overrides/x", "DELETE"), "manage_layouts");
         assert!(!role_has_capability("operator", "manage_clients"));
         assert!(!role_has_capability("layout-manager", "manage_clients"));
         assert!(!is_open_path("/api/system/time", "POST"));
         assert!(is_open_path("/api/system/time", "GET"));
+        assert!(is_open_path("/uploads/images/photo.png", "GET"));
+        assert!(is_open_path(
+            "/media/by-hash/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "GET"
+        ));
+        assert!(!is_open_path("/media/by-hash/../secret", "GET"));
+        assert!(is_open_path("/media/by-hash/abcd", "GET"));
         assert!(is_open_path("/api/display-state/display-1", "GET"));
         assert!(!is_open_path("/api/display-state/display-1/extra", "GET"));
         assert!(!is_open_path("/api/clients/example/virtual", "GET"));
@@ -1019,6 +1193,25 @@ mod authorization_tests {
         assert_eq!(required_step_up_scope("/api/version/update/github/settings", "POST"), Some("server-update".to_string()));
         assert_eq!(required_capability("/api/version/update/apply", "POST"), "server_update");
         assert_eq!(required_capability("/api/version/update/github", "GET"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/alerts", "GET"), "viewer");
+        assert_eq!(required_capability("/api/emergency/alerts", "POST"), "control_displays");
+        assert_eq!(required_capability("/api/emergency/alerts/one/clear", "POST"), "control_displays");
+        assert_eq!(required_capability("/api/emergency/webhooks", "GET"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/webhooks", "POST"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/webhooks/one", "PATCH"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/webhooks/one", "DELETE"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/webhooks/one/rotate", "POST"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/cap-feeds", "GET"), "viewer");
+        assert_eq!(required_capability("/api/emergency/cap-feeds", "POST"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/cap-feeds/status", "GET"), "viewer");
+        assert_eq!(required_capability("/api/emergency/cap-feeds/one", "PATCH"), "server_admin");
+        assert_eq!(required_capability("/api/emergency/cap-feeds/one/test", "POST"), "server_admin");
+        assert!(!role_has_capability("operator", "server_admin"));
+        assert!(!role_has_capability("viewer", "server_admin"));
+        assert!(role_has_capability("operator", "control_displays"));
+        assert!(!role_has_capability("viewer", "control_displays"));
+        assert_eq!(required_capability("/api/system/maintenance", "GET"), "server_admin");
+        assert_eq!(required_capability("/api/system/maintenance/read-only", "POST"), "server_admin");
         assert_eq!(required_step_up_scope("/api/clients/one/displays/0/layout", "POST"), None);
         assert_eq!(required_step_up_scope("/api/layouts/one/publish", "POST"), None);
         assert_eq!(required_step_up_scope("/api/addons/execution/approvals", "GET"), None);

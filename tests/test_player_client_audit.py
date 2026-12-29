@@ -57,11 +57,8 @@ class PlayerClientAuditTests(unittest.TestCase):
         self.assertIn('persisted client ID is missing or invalid', canonical)
 
     def test_embedded_updater_local_reads_are_bounded(self):
-        canonical = (ROOT / 'player-client/install/player-client.sh').read_text()
-        start = canonical.index("<<'PY_UPDATER'\n") + len("<<'PY_UPDATER'\n")
-        end = canonical.index('\nPY_UPDATER\n', start)
+        body = (ROOT / 'player-client/scripts/screentra-cast-client-updater.py').read_text()
         namespace = {'__name__': 'embedded_updater_test'}
-        body = canonical[start:end]
         self.assertNotIn('capture_output=True', body)
         exec(compile(body, 'embedded-updater.py', 'exec'), namespace)
         with tempfile.TemporaryDirectory() as temp:

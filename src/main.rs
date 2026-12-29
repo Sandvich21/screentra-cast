@@ -7,12 +7,14 @@ mod addon_capabilities;
 mod auth;
 mod backup_api;
 mod backup_crypto;
+mod backup_manifest;
 mod records;
 mod db_tls;
 mod destinations;
 mod display;
 mod esign_bridge;
 mod hall_pass;
+mod adoption;
 mod discovery;
 mod fonts;
 mod layout_normalize;
@@ -22,18 +24,40 @@ mod interactive_data;
 mod github_update;
 mod google_directory;
 mod middleware;
+mod scope;
+mod layout_approvals;
 mod models;
 mod news;
 mod observability;
 mod oidc;
 mod player_boot;
 mod postgres;
+mod advisory_lock;
+mod pg_notify;
 mod rate_limit;
 mod schedule;
 mod shutdown;
 mod signing_key;
 mod safe_archive;
 mod screenshot;
+mod media_catalog;
+mod media_hash_migrate;
+mod media_migrate;
+mod storage;
+mod state_store;
+mod maintenance;
+mod content_expiry;
+mod emergency;
+mod emergency_webhook;
+mod emergency_cap;
+mod prefetch;
+mod display_watchdog;
+mod client_diagnostics;
+mod client_updates;
+mod checkin;
+mod heartbeat_buffer;
+mod cluster_hooks;
+mod response_cache;
 mod system;
 mod version;
 #[cfg(test)]
@@ -123,6 +147,74 @@ async fn main() {
     }
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|arg| arg == "--migrate-media-root") {
+        let dry_run = args.iter().any(|arg| arg == "--dry-run");
+        let reverse = args.iter().any(|arg| arg == "--reverse");
+        match crate::media_migrate::run_cli(dry_run, reverse) {
+            Ok(report) => {
+                print!("{report}");
+                if report.has_conflicts() {
+                    std::process::exit(1);
+                }
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(index) = args.iter().position(|arg| arg == "--backup-create") {
+        let destination = args.get(index + 1).cloned().unwrap_or_else(|| {
+            eprintln!("--backup-create requires an output directory");
+            std::process::exit(2);
+        });
+        match crate::backup_api::run_cli_backup_create(std::path::Path::new(&destination)).await {
+            Ok(path) => println!("{path}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if let Some(index) = args.iter().position(|arg| arg == "--backup-restore") {
+        let archive = args.get(index + 1).cloned().unwrap_or_else(|| {
+            eprintln!("--backup-restore requires a backup archive path");
+            std::process::exit(2);
+        });
+        let dry_run = args.iter().any(|arg| arg == "--dry-run");
+        match crate::backup_api::run_cli_backup_restore(std::path::Path::new(&archive), dry_run).await
+        {
+            Ok(report) => print!("{report}"),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
+    if args.iter().any(|arg| arg == "--migrate-media-hashes") {
+        let dry_run = args.iter().any(|arg| arg == "--dry-run");
+        let reverse = args.iter().any(|arg| arg == "--reverse");
+        match crate::media_hash_migrate::run_cli(dry_run, reverse).await {
+            Ok(report) => {
+                print!("{report}");
+                if report.has_dangling() {
+                    std::process::exit(1);
+                }
+            }
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
+
     if args.iter().any(|arg| arg == "--rotate-signing-key") {
         // Run as the service user (it must own the key file), then restart the service.
         match crate::signing_key::rotate() {
@@ -641,46 +733,31 @@ async fn main() {
         return;
     }
 
-    let data_dir = std::env::var("SIGNAGE_DATA_DIR")
-        .unwrap_or_else(|_| "/home/board/data".to_string());
-    ensure_data_dir(std::path::Path::new(&data_dir)).unwrap_or_else(|error| {
+    let data_dir = crate::storage::signage_data_dir();
+    ensure_data_dir(&data_dir).unwrap_or_else(|error| {
         eprintln!("FATAL: failed to create data directory: {error}");
         std::process::exit(1);
     });
+    if let Err(error) = crate::media_migrate::ensure_media_roots(&data_dir) {
+        eprintln!("FATAL: failed to create media directories: {error}");
+        std::process::exit(1);
+    }
+    if let Err(error) = crate::media_migrate::migrate_at_startup() {
+        eprintln!("FATAL: media root migration failed: {error}");
+        std::process::exit(1);
+    }
 
     // Purge trash files older than 14 days on startup
     {
         const MAX_TRASH_PURGE_ENTRIES: usize = 10_000;
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let trash_dir = std::path::Path::new("trash");
-        if trash_dir.exists() {
-            let cutoff = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0)
-                .saturating_sub(14 * 24 * 3600);
-            for entry in std::fs::read_dir(trash_dir)
-                .into_iter()
-                .flatten()
-                .flatten()
-                .take(MAX_TRASH_PURGE_ENTRIES)
-            {
-                let path = entry.path();
-                if path.is_file() {
-                    if let Ok(meta) = std::fs::metadata(&path) {
-                        if let Ok(modified) = meta.modified() {
-                            let modified_secs = modified
-                                .duration_since(UNIX_EPOCH)
-                                .map(|d| d.as_secs())
-                                .unwrap_or(0);
-                            if modified_secs < cutoff {
-                                let _ = std::fs::remove_file(path);
-                            }
-                        }
-                    }
-                }
-            }
-        }
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+        let cutoff_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            .saturating_sub(14 * 24 * 3600);
+        let cutoff = UNIX_EPOCH + Duration::from_secs(cutoff_secs);
+        let _ = crate::storage::default_storage().purge_trash_older_than(cutoff, MAX_TRASH_PURGE_ENTRIES);
     }
 
     if let Err(error) = configured_repository_backend() {
@@ -691,6 +768,49 @@ async fn main() {
         eprintln!("FATAL: failed to initialize repository backend: {error}");
         std::process::exit(1);
     });
+    crate::media_hash_migrate::note_startup_hash_state(
+        &runtime_state.postgres_store(),
+    )
+    .await;
+    if let Err(error) = crate::state_store::StateStore::new(runtime_state.postgres_store())
+        .import_legacy_client_addon_status()
+        .await
+    {
+        eprintln!("FATAL: client addon status import failed: {error}");
+        std::process::exit(1);
+    }
+    if let Err(error) = crate::maintenance::load_from_store(
+        &crate::state_store::StateStore::new(runtime_state.postgres_store()),
+    )
+    .await
+    {
+        eprintln!("FATAL: failed to load read-only maintenance state: {error}");
+        std::process::exit(1);
+    }
+    let _ = crate::checkin::refresh_from_store(&crate::state_store::StateStore::new(
+        runtime_state.postgres_store(),
+    ))
+    .await;
+    crate::heartbeat_buffer::init(runtime_state.postgres_store());
+    crate::heartbeat_buffer::spawn_flush_loop();
+    if let Err(error) = crate::client_updates::seed_served_client_release(&runtime_state.client_repository()).await {
+        log::warn!("served client release seed skipped: {error}");
+    }
+    // No paid cluster add-on ships in this release. Register the no-op
+    // implementation so check-in and maintenance stay on the default path.
+    // A future compiled-in add-on (esign-bridge pattern) replaces this.
+    if crate::cluster_hooks::register_cluster_hooks(crate::cluster_hooks::cluster_hooks()).is_err() {
+        log::warn!("cluster hooks were already registered");
+    }
+    crate::maintenance::spawn_backup_quiesce_poller();
+    {
+        let cutoff = (chrono::Utc::now() - chrono::Duration::days(14)).to_rfc3339();
+        let _ = crate::media_catalog::purge_catalog_trash_older_than(
+            &runtime_state.postgres_store(),
+            &cutoff,
+        )
+        .await;
+    }
     crate::screenshot::init(256 * 1024 * 1024);
 
     match crate::addons::ensure_bundled_standard_addons() {
@@ -706,6 +826,9 @@ async fn main() {
     // Phase 6: legacy `rtsp-stream` camera widgets become screentra.camera cameras (one-time, idempotent).
     crate::api::migrate_legacy_layouts(&runtime_state.client_repository()).await;
     // Starts the add-on runtime (on by default since Phase 3), its scheduler and, when opted in, the service supervisor.
+    crate::advisory_lock::remember_database_url(runtime_state.postgres_store().database_url());
+    crate::pg_notify::remember_database_url(runtime_state.postgres_store().database_url());
+    crate::pg_notify::spawn(runtime_state.postgres_store().database_url());
     crate::addon_runtime::http::init_background();
 
     let scheduler_repository = runtime_state.client_repository();
@@ -719,6 +842,7 @@ async fn main() {
     crate::esign_bridge::spawn_monitor(runtime_state.client_repository());
     // Google Workspace directory: pulls the staff list for kiosk name lookup. Idle until an admin saves a key.
     crate::google_directory::spawn(runtime_state.client_repository());
+    crate::emergency_cap::spawn_poller(runtime_state.client_repository());
     {
         let print_repo = runtime_state.client_repository();
         tokio::spawn(async move { crate::printing::spawn_ready(print_repo).await; });
@@ -734,6 +858,11 @@ async fn main() {
         crate::run_maintenance_loop(maintenance_repository, maintenance_auth).await;
     });
 
+    let rollout_repository = runtime_state.client_repository();
+    tokio::spawn(async move {
+        crate::client_updates::run_rollout_loop(rollout_repository).await;
+    });
+
     // Background task: opt-in GitHub release updater. It is disabled by
     // default and only applies signed stable release bundles when enabled in
     // the System page.
@@ -744,7 +873,7 @@ async fn main() {
 
     // Background task: pre-cache Google Font previews. One weight
     // (400) of every catalog family is downloaded to
-    // ./uploads/google-fonts-cache/ so the font picker can show
+    // $SIGNAGE_DATA_DIR/uploads/google-fonts-cache/ so the font picker can show
     // each family's real face in its preview. The loop is rate-
     // limited (~10 req/s) and self-throttles (only re-downloads
     // uncached families) so the cost on a steady-state system is
@@ -754,6 +883,8 @@ async fn main() {
     });
 
     let state_for_3005 = runtime_state.clone();
+    let shutdown_store = runtime_state.postgres_store();
+    let discovered_clients = runtime_state.discovered_clients();
     let app_router = router(runtime_state);
     let addr_str = std::env::var("SIGNAGE_LISTEN_ADDR").unwrap_or_else(|_| "[::]:3000".to_string());
     let addr = parse_listen_addr(&addr_str).unwrap_or_else(|error| {
@@ -813,12 +944,14 @@ async fn main() {
     let discovery_ca = crate::discovery::load_published_ca(tls_cert_path.as_deref());
     let discovery_port = addr.port();
     let discovery_tls = !tls_disabled;
+    let adoption_ca = discovery_ca.clone();
     tokio::spawn(async move {
         if let Err(error) = crate::discovery::run_server(
             discovery_port,
             discovery_tls,
             discovery_name,
             discovery_ca,
+            discovered_clients,
         )
         .await
         {
@@ -829,6 +962,9 @@ async fn main() {
     // Use provided cert files if both are set, otherwise generate a
     // self-signed cert at startup. Connections are still encrypted; only
     // the browser trust flow changes (one-time "Not Secure" warning).
+    let mut adoption_cert_pem = tls_cert_path
+        .as_deref()
+        .and_then(|path| std::fs::read_to_string(path).ok());
     let rustls_config = if let (Some(cert_path), Some(key_path)) = (&tls_cert_path, &tls_key_path) {
         log::info!(
             "Loading TLS cert from {} and key from {}",
@@ -855,7 +991,9 @@ async fn main() {
                 return;
             }
         };
-        let cert_pem = cert.cert.pem().into_bytes();
+        let cert_pem = cert.cert.pem();
+        adoption_cert_pem = Some(cert_pem.clone());
+        let cert_pem = cert_pem.into_bytes();
         let key_pem = cert.key_pair.serialize_pem().into_bytes();
         match axum_server::tls_rustls::RustlsConfig::from_pem(cert_pem, key_pem).await {
             Ok(config) => config,
@@ -865,6 +1003,17 @@ async fn main() {
             }
         }
     };
+    state_for_3005.configure_adoption(crate::adoption::AdoptionServerConfig {
+        tls_enabled: !tls_disabled,
+        web_port: addr.port(),
+        hostname: read_bounded_hostname().unwrap_or_else(|_| "localhost".to_string()),
+        cert_pem: adoption_cert_pem,
+        ca_pem: adoption_ca,
+        public_url: std::env::var("SIGNAGE_PUBLIC_URL")
+            .ok()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty()),
+    });
 
     // Also serve on port 3005 (TLS terminator for direct browser access
     // and embedded webviews on player clients) - start in background
@@ -947,6 +1096,9 @@ async fn main() {
         }
     }
     if shutdown::is_requested() {
+        if let Err(error) = crate::heartbeat_buffer::flush_all(&shutdown_store).await {
+            log::warn!("heartbeat flush during shutdown drain failed: {error}");
+        }
         let code = shutdown::exit_code_requested();
         log::info!("listeners drained; exiting with status {code}");
         std::process::exit(code);
@@ -1061,8 +1213,8 @@ async fn refresh_repository_news_feeds(
 ///   * Count stale clients every 15 minutes (for the /api/system/health
 ///     endpoint to surface a "stale_clients" count).
 /// Both operations are O(N) over small tables and complete in well
-/// under a millisecond on the live DB. Cheap enough to run in every
-/// replica without coordination.
+/// under a millisecond on the live DB. A session advisory lock keeps
+/// at most one node in a shared-database cluster running the tick.
 pub(crate) async fn run_maintenance_loop(
     repository: crate::api::ClientRepository,
     auth_repository: crate::auth::AuthRepository,
@@ -1077,46 +1229,63 @@ pub(crate) async fn run_maintenance_loop(
 
     loop {
         interval.tick().await;
-        match auth_repository.purge_expired_sessions().await {
-            Ok(n) if n > 0 => log::info!("Maintenance: purged {n} expired sessions"),
-            Ok(_) => {}
-            Err(e) => log::warn!("Maintenance: purge_expired_sessions failed: {e}"),
+        if crate::maintenance::writes_paused() {
+            log::debug!("Maintenance: skipping write tick while read-only maintenance is on");
+            continue;
         }
-        // Count stale clients (no heartbeat in the last 5 minutes).
-        // We don't write anything here - the API just reads the count.
-        match repository.count_stale_clients(5 * 60).await {
-            Ok(n) => log::debug!("Maintenance: {n} clients have last_seen > 5m ago"),
-            Err(e) => log::warn!("Maintenance: count_stale_clients failed: {e}"),
-        }
-        match crate::interactive_data::purge_expired_tables(&repository).await {
-            Ok(n) if n > 0 => log::info!("Maintenance: permanently removed {n} data tables past the 30-day deletion window"),
-            Ok(_) => {}
-            Err(e) => log::warn!("Maintenance: purge_expired_tables failed: {e}"),
-        }
-        match crate::interactive_data::reporting::prune_expired_events(&repository).await {
-            Ok(n) if n > 0 => log::info!("Maintenance: pruned {n} expired data reporting events"),
-            Ok(_) => {}
-            Err(e) => log::warn!("Maintenance: prune_expired_events failed: {e}"),
-        }
-        match crate::printing::cleanup(&repository).await {
-            Ok((images, history)) if images > 0 || history > 0 => {
-                log::info!("Maintenance: removed {images} print images and {history} expired print jobs");
-            }
-            Ok(_) => {}
-            Err(e) => log::warn!("Maintenance: print cleanup failed: {e}"),
-        }
-        // Refresh news feeds every 5 minutes. The fetch is HTTP and can
-        // be slow, so we run it on a blocking task so the rest of the
-        // maintenance loop (and the rest of the server) keeps making
-        // progress.
-        if last_news_refresh.elapsed() >= std::time::Duration::from_secs(5 * 60) {
-            last_news_refresh = std::time::Instant::now();
-            match refresh_repository_news_feeds(&repository, 5 * 60).await {
-                Ok(n) if n > 0 => log::info!("Maintenance: refreshed {n} news feeds"),
-                Ok(_) => log::debug!("Maintenance: no news feeds needed refresh"),
-                Err(e) => log::warn!("Maintenance: news refresh failed: {e}"),
-            }
-        }
+        let Some(()) = crate::advisory_lock::try_with_job_lock_for_repo(
+            &repository,
+            crate::advisory_lock::JOB_MAINTENANCE,
+            || async {
+                match auth_repository.purge_expired_sessions().await {
+                    Ok(n) if n > 0 => log::info!("Maintenance: purged {n} expired sessions"),
+                    Ok(_) => {}
+                    Err(e) => log::warn!("Maintenance: purge_expired_sessions failed: {e}"),
+                }
+                // Count stale clients (no heartbeat in the last 5 minutes).
+                // We don't write anything here - the API just reads the count.
+                match repository
+                    .count_stale_clients(crate::checkin::stale_threshold_secs())
+                    .await
+                {
+                    Ok(n) => log::debug!("Maintenance: {n} clients have last_seen > 5m ago"),
+                    Err(e) => log::warn!("Maintenance: count_stale_clients failed: {e}"),
+                }
+                match crate::interactive_data::purge_expired_tables(&repository).await {
+                    Ok(n) if n > 0 => log::info!("Maintenance: permanently removed {n} data tables past the 30-day deletion window"),
+                    Ok(_) => {}
+                    Err(e) => log::warn!("Maintenance: purge_expired_tables failed: {e}"),
+                }
+                match crate::interactive_data::reporting::prune_expired_events(&repository).await {
+                    Ok(n) if n > 0 => log::info!("Maintenance: pruned {n} expired data reporting events"),
+                    Ok(_) => {}
+                    Err(e) => log::warn!("Maintenance: prune_expired_events failed: {e}"),
+                }
+                match crate::printing::cleanup(&repository).await {
+                    Ok((images, history)) if images > 0 || history > 0 => {
+                        log::info!("Maintenance: removed {images} print images and {history} expired print jobs");
+                    }
+                    Ok(_) => {}
+                    Err(e) => log::warn!("Maintenance: print cleanup failed: {e}"),
+                }
+                // Refresh news feeds every 5 minutes. The fetch is HTTP and can
+                // be slow, so we run it on a blocking task so the rest of the
+                // maintenance loop (and the rest of the server) keeps making
+                // progress.
+                if last_news_refresh.elapsed() >= std::time::Duration::from_secs(5 * 60) {
+                    last_news_refresh = std::time::Instant::now();
+                    match refresh_repository_news_feeds(&repository, 5 * 60).await {
+                        Ok(n) if n > 0 => log::info!("Maintenance: refreshed {n} news feeds"),
+                        Ok(_) => log::debug!("Maintenance: no news feeds needed refresh"),
+                        Err(e) => log::warn!("Maintenance: news refresh failed: {e}"),
+                    }
+                }
+            },
+        )
+        .await
+        else {
+            continue;
+        };
     }
 }
 

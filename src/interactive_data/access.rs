@@ -300,6 +300,8 @@ mod tests {
                         position: 0,
                         interval_secs: Some(15),
                         transition: None,
+                    publish_at: None,
+                    expires_at: None,
                     },
                     crate::models::LayoutSetEntry {
                         id: "cycle-set-peer".into(),
@@ -308,6 +310,8 @@ mod tests {
                         position: 1,
                         interval_secs: Some(15),
                         transition: None,
+                    publish_at: None,
+                    expires_at: None,
                     },
                 ],
                 created_at: "2026-12-22T00:00:00Z".into(),

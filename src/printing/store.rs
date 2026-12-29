@@ -118,23 +118,46 @@ pub async fn settings(repo: &ClientRepository) -> Result<Value, String> {
 }
 
 pub fn job_dir() -> std::path::PathBuf {
-    std::path::PathBuf::from("./uploads/print-jobs")
+    crate::storage::default_storage()
+        .contained_category_dir("print-jobs")
+        .unwrap_or_else(|_| crate::storage::media_uploads_dir().join("print-jobs"))
+}
+
+fn print_job_stored_name(path: &str) -> Result<String, String> {
+    let name = std::path::Path::new(path)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| "read print png: invalid raster path".to_string())?;
+    if name.is_empty() || !name.ends_with(".png") {
+        return Err("read print png: invalid raster path".to_string());
+    }
+    Ok(name.to_string())
 }
 
 pub fn write_png(job_id: &str, png: &[u8]) -> Result<String, String> {
-    let dir = job_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("print job dir: {e}"))?;
-    let path = dir.join(format!("{job_id}.png"));
-    std::fs::write(&path, png).map_err(|e| format!("write print png: {e}"))?;
-    Ok(path.to_string_lossy().into_owned())
+    crate::storage::default_storage()
+        .ensure_category("print-jobs")
+        .map_err(|e| format!("print job dir: {e}"))?;
+    let _ = job_dir();
+    let stored_name = format!("{job_id}.png");
+    crate::storage::default_storage()
+        .put("print-jobs", &stored_name, png)
+        .map_err(|e| format!("write print png: {e}"))?;
+    Ok(format!("./uploads/print-jobs/{job_id}.png"))
 }
 
 pub fn read_png(path: &str) -> Result<Vec<u8>, String> {
-    std::fs::read(path).map_err(|e| format!("read print png: {e}"))
+    let stored_name = print_job_stored_name(path)?;
+    crate::storage::default_storage()
+        .open("print-jobs", &stored_name, None)
+        .map(|opened| opened.bytes)
+        .map_err(|e| format!("read print png: {e}"))
 }
 
 pub fn delete_png(path: &str) {
-    let _ = std::fs::remove_file(path);
+    if let Ok(stored_name) = print_job_stored_name(path) {
+        let _ = crate::storage::default_storage().delete("print-jobs", &stored_name);
+    }
 }
 
 pub async fn cleanup(repo: &ClientRepository) -> Result<(u64, u64), String> {
@@ -188,5 +211,40 @@ mod tests {
         assert_eq!(dk["verified"], true);
         let small = sizes.iter().find(|s| s["id"] == "dk-1209").expect("dk-1209");
         assert_eq!(small["verified"], false);
+    }
+
+    #[test]
+    fn legacy_raster_path_resolves_from_data_dir_print_jobs() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        let data_dir = std::env::temp_dir().join(format!(
+            "screentra-print-raster-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let raster_dir = data_dir.join("uploads/print-jobs");
+        std::fs::create_dir_all(&raster_dir).unwrap();
+        std::fs::write(raster_dir.join("job-legacy.png"), b"png-bytes").unwrap();
+        let old = std::env::var_os("SIGNAGE_DATA_DIR");
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_dir);
+        }
+        let from_legacy = read_png("./uploads/print-jobs/job-legacy.png");
+        let from_relative = read_png("uploads/print-jobs/job-legacy.png");
+        let stored = write_png("job-new", b"new-bytes").expect("write");
+        let from_new = read_png(&stored);
+        unsafe {
+            match old {
+                Some(value) => std::env::set_var("SIGNAGE_DATA_DIR", value),
+                None => std::env::remove_var("SIGNAGE_DATA_DIR"),
+            }
+        }
+        assert_eq!(from_legacy.unwrap(), b"png-bytes");
+        assert_eq!(from_relative.unwrap(), b"png-bytes");
+        assert_eq!(stored, "./uploads/print-jobs/job-new.png");
+        assert_eq!(from_new.unwrap(), b"new-bytes");
+        assert!(data_dir.join("uploads/print-jobs/job-new.png").is_file());
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

@@ -391,6 +391,31 @@ async function readPlayerTextBounded(response, maximumBytes = MAX_PLAYER_RESPONS
 async function readPlayerJsonBounded(response, maximumBytes = MAX_PLAYER_RESPONSE_BYTES) {
   return JSON.parse(await readPlayerTextBounded(response, maximumBytes));
 }
+var playerConditionalCache = Object.create(null);
+function playerConditionalHeaders(url, headers) {
+  var next = new Headers(headers || {});
+  var cached = playerConditionalCache[url];
+  if (cached && cached.etag) next.set('If-None-Match', cached.etag);
+  return next;
+}
+function playerRememberConditional(url, response, json) {
+  var etag = response && response.headers && response.headers.get ? response.headers.get('ETag') : '';
+  if (etag && json !== undefined) playerConditionalCache[url] = { etag: etag, json: json };
+}
+async function playerFetchJsonConditional(url, options, maximumBytes) {
+  options = options || {};
+  options.headers = playerConditionalHeaders(url, options.headers);
+  var response = await playerFetch(url, options);
+  var cached = playerConditionalCache[url];
+  if (response.status === 304) {
+    if (!cached) throw new Error('304 without cached body');
+    return { response: response, json: cached.json, notModified: true };
+  }
+  if (!response.ok) return { response: response, json: null, notModified: false };
+  var json = await readPlayerJsonBounded(response, maximumBytes);
+  playerRememberConditional(url, response, json);
+  return { response: response, json: json, notModified: false };
+}
 
 function ripleyEmbedFrame(src, ratio, allow) {
   var safe = ripleyTplEsc(ripleySafeUrl(src));
@@ -1248,11 +1273,15 @@ var ripleyAddonSlots = (function() {
     return '<div class="ripley-addon-slot" data-addon-slot="' + key + '" data-addon-id="' + ripleyTplEsc(addonId) + '" data-addon-component="' + ripleyTplEsc(componentId) + '" style="position:relative;width:100%;height:100%;"></div>';
   }
   function fetchJson(url) {
-    return window.fetch(url, { cache: 'no-store', credentials: 'omit' }).then(function(r) {
+    var headers = playerConditionalHeaders(url);
+    return window.fetch(url, { cache: 'no-store', credentials: 'omit', headers: headers }).then(function(r) {
+      var cached = playerConditionalCache[url];
+      if (r.status === 304 && cached) return { status: 200, json: cached.json };
       // Bounded like every other player read (descriptors and channel payloads are capped server-side too).
       return readPlayerTextBounded(r, 1536 * 1024).then(function(text) {
         var j = null;
         try { j = JSON.parse(text); } catch (_) {}
+        if (r.status >= 200 && r.status < 300) playerRememberConditional(url, r, j);
         return { status: r.status, json: j };
       }, function() { return { status: r.status, json: null }; });
     });
@@ -3761,16 +3790,79 @@ async function init() {
       if (selected.display_index != null && selected.display_index !== '' && Number.isInteger(index)) playerDisplayIndex = index;
       if (Number.isFinite(index)) {
         try {
-          var cr = await playerFetch('/api/clients/' + encodeURIComponent(clientId) + '/displays/' + index + '/config', {cache:'no-store'});
-          if (cr.ok) {
-            var config = await readPlayerJsonBounded(cr);
-            selected = Object.assign({}, selected, {active_layout_revision: config.active_layout_revision});
+          var configUrl = '/api/clients/' + encodeURIComponent(clientId) + '/displays/' + index + '/config';
+          var cr = await playerFetchJsonConditional(configUrl, {cache:'no-store'});
+          if (cr.response.ok || cr.notModified) {
+            var config = cr.json;
+            selected = Object.assign({}, selected, {
+              active_layout_revision: config.active_layout_revision,
+              next_change_at: config.next_change_at || selected.next_change_at || null,
+              emergency: Object.prototype.hasOwnProperty.call(config, 'emergency') ? config.emergency : selected.emergency
+            });
+            applyEmergencyOverlay(selected.emergency, index);
           }
         } catch (_configError) { /* keep the assignment usable during a transient config failure */ }
       }
       return selected;
     } catch (_e) { return null; }
   }
+
+  var lastEmergencyKey = '';
+  function applyEmergencyOverlay(alert, displayIndex) {
+    var existing = document.getElementById('screentra-emergency-overlay');
+    if (!alert) {
+      if (existing) existing.remove();
+      if (lastEmergencyKey && clientId) {
+        var parts = lastEmergencyKey.split(':');
+        playerFetch('/api/clients/' + encodeURIComponent(clientId) + '/emergency-ack', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ alert_id: parts[0], version: Number(parts[1] || 1), display_index: displayIndex || 0, state: 'cleared' })
+        }).catch(function(){});
+        lastEmergencyKey = '';
+        try { localStorage.removeItem('screentra.emergency'); } catch (_e) {}
+      }
+      return;
+    }
+    try { localStorage.setItem('screentra.emergency', JSON.stringify(alert)); } catch (_e) {}
+    var colors = alert.colors || {};
+    if (!existing) {
+      existing = document.createElement('div');
+      existing.id = 'screentra-emergency-overlay';
+      document.body.appendChild(existing);
+    }
+    existing.setAttribute('role', 'alertdialog');
+    existing.setAttribute('aria-modal', 'true');
+    existing.style.cssText = 'position:fixed;inset:0;z-index:2147483647;display:flex;align-items:center;justify-content:center;background:' + (colors.background || '#7f1d1d') + ';color:' + (colors.foreground || '#fff') + ';font-family:system-ui,sans-serif;text-align:center;padding:6vw;pointer-events:auto;';
+    existing.innerHTML = '<div><div style="letter-spacing:.2em;font-size:1rem"></div><h1 style="font-size:clamp(2.4rem,8vw,6rem);margin:.4em 0;"></h1><p style="font-size:clamp(1.2rem,3vw,2rem);max-width:40rem;margin:0 auto;"></p></div>';
+    existing.querySelector('div div').textContent = String(alert.severity || 'critical').toUpperCase();
+    existing.querySelector('h1').textContent = alert.title || 'EMERGENCY';
+    existing.querySelector('p').textContent = alert.message || '';
+    var key = String(alert.id) + ':' + String(alert.version || 1);
+    if (lastEmergencyKey !== key && clientId) {
+      lastEmergencyKey = key;
+      var ack = function(state) {
+        playerFetch('/api/clients/' + encodeURIComponent(clientId) + '/emergency-ack', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ alert_id: alert.id, version: alert.version || 1, display_index: displayIndex || 0, state: state })
+        }).catch(function(){});
+      };
+      ack('received');
+      requestAnimationFrame(function() { ack('displayed'); });
+    }
+  }
+  ['pointerdown','click','touchstart','keydown'].forEach(function(name) {
+    window.addEventListener(name, function(ev) {
+      if (!document.getElementById('screentra-emergency-overlay')) return;
+      ev.stopPropagation();
+      if (ev.cancelable) ev.preventDefault();
+    }, true);
+  });
+  try {
+    var cachedEmergency = JSON.parse(localStorage.getItem('screentra.emergency') || 'null');
+    if (cachedEmergency && cachedEmergency.id) applyEmergencyOverlay(cachedEmergency, 0);
+  } catch (_e) {}
 
   // ── Layout cache for offline button navigation ─────────────────────────
   // Holds the most-recently-rendered layouts keyed by id. Button widgets in
@@ -3783,10 +3875,10 @@ async function init() {
   async function fetchAndCacheLayout(layoutId, forceFetch) {
     if (!forceFetch && layoutCache[layoutId]) return layoutCache[layoutId];
     try {
-      var ly = await playerFetch('/api/layouts/' + encodeURIComponent(layoutId) + '/player', {cache:'no-store'}).then(function(r){
-        if (!r.ok) throw new Error('layout HTTP ' + r.status);
-        return readPlayerJsonBounded(r);
-      });
+      var layoutUrl = '/api/layouts/' + encodeURIComponent(layoutId) + '/player';
+      var lyResult = await playerFetchJsonConditional(layoutUrl, {cache:'no-store'});
+      if (!(lyResult.response.ok || lyResult.notModified) || !lyResult.json) throw new Error('layout HTTP ' + lyResult.response.status);
+      var ly = lyResult.json;
       cacheLayout(ly);
       return ly;
     } catch (e) {
@@ -4418,6 +4510,9 @@ async function init() {
       var rg = document.getElementById('r-' + myConnector);
       if (!rg) return;
       var clientDisplay = await fetchClientDisplayAssignment();
+      if (clientDisplay && clientDisplay.next_change_at) {
+        lastKnownGoodDisplay = Object.assign({}, lastKnownGoodDisplay || {}, { next_change_at: clientDisplay.next_change_at });
+      }
       // (Legacy kiosk_page branch removed in Phase 5. Old clients that had
       // a `kiosk_page_id` assignment were migrated to `interactive_layout_id`
       // and will now fall through to the normal layout rendering path. If
@@ -4605,8 +4700,27 @@ async function init() {
       playCurrentTrack(state);
   }
 
+  var RENDER_LOOP_MS = 10000;
+  var RENDER_LOOP_FLOOR_MS = 1000;
+  var renderLoopTimer = null;
+  function scheduleRenderLoop(nextChangeAt) {
+    var delay = RENDER_LOOP_MS;
+    if (nextChangeAt) {
+      var target = Date.parse(nextChangeAt);
+      if (Number.isFinite(target)) {
+        var until = target - Date.now() + 250;
+        delay = Math.max(RENDER_LOOP_FLOOR_MS, Math.min(RENDER_LOOP_MS, until > 0 ? until : RENDER_LOOP_FLOOR_MS));
+      }
+    }
+    if (renderLoopTimer) clearTimeout(renderLoopTimer);
+    renderLoopTimer = setTimeout(function() {
+      renderLoop().finally(function() {
+        scheduleRenderLoop(lastKnownGoodDisplay && lastKnownGoodDisplay.next_change_at);
+      });
+    }, delay);
+  }
   await renderLoop();
-  setInterval(renderLoop, 10000);
+  scheduleRenderLoop(lastKnownGoodDisplay && lastKnownGoodDisplay.next_change_at);
   // Renew the short-lived player capability before it expires, while the screen is idle (see PLAYER CAPABILITY RENEWAL).
   if (PLAYER_CAPABILITY_RENEW_AT) {
     setInterval(function() {

@@ -21,11 +21,190 @@ use crate::records::UserRecord;
 use crate::schedule::{ScheduleDayWindow, ScheduleEntry};
 use crate::models::{AddLayoutSetEntry, Backup, DisplayAssignment, DisplayState, Layout, LayoutFolder, LayoutRevision, LayoutSetEntry, LayoutSetSummary, LayoutSetWithItems, NewsFeed, ScheduleRun, AuditEvent, TemplateMeta, UpdateLayoutSetEntry, Widget, WidgetPreset, WidgetPresetAsset, WidgetPresetMeta, WidgetType};
 use crate::records::{ClientAdminUser, ClientDisplayRecord, ClientDisplayRegistration, ClientRegistration};
+use std::collections::HashSet;
 use tokio_postgres::types::ToSql;
 use tokio_postgres::Client;
 use uuid::Uuid;
 
 const MAX_TABLE_ROWS: u32 = 10_000;
+const CLIENT_COMMAND_TTL_SECS: i64 = 180;
+const UPDATE_CLIENT_COMMAND_TTL_SECS: i64 = 7 * 24 * 3600;
+const MAX_CLIENT_COMMAND_TTL_SECS: i64 = 7 * 24 * 3600;
+const MAX_QUEUED_CLIENT_COMMANDS: i64 = 32;
+const MAX_CLIENT_COMMAND_HISTORY: i64 = 200;
+
+fn default_client_command_ttl_seconds(action: &str) -> i64 {
+    if action == "update_client" {
+        UPDATE_CLIENT_COMMAND_TTL_SECS
+    } else {
+        CLIENT_COMMAND_TTL_SECS
+    }
+}
+
+fn empty_to_none(value: Option<String>) -> Option<String> {
+    value.and_then(|raw| {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+    })
+}
+
+fn command_timestamp_expired(expires_at: &str, now: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(expires_at),
+        chrono::DateTime::parse_from_rfc3339(now),
+    ) {
+        (Ok(expires), Ok(now)) => expires <= now,
+        _ => expires_at <= now,
+    }
+}
+
+fn command_expires_at(requested_at: &str, ttl_seconds: i64) -> String {
+    chrono::DateTime::parse_from_rfc3339(requested_at)
+        .map(|ts| {
+            (ts.with_timezone(&chrono::Utc) + chrono::Duration::seconds(ttl_seconds)).to_rfc3339()
+        })
+        .unwrap_or_else(|_| {
+            (chrono::Utc::now() + chrono::Duration::seconds(ttl_seconds)).to_rfc3339()
+        })
+}
+
+/// One row from `client_command_log`.
+#[derive(Debug, Clone)]
+pub struct ClientCommandLogRow {
+    pub id: String,
+    pub client_id: String,
+    pub action: String,
+    pub payload: Option<String>,
+    pub requested_by: Option<String>,
+    pub requested_at: String,
+    pub expires_at: String,
+    pub delivered_at: Option<String>,
+    pub finished_at: Option<String>,
+    pub ok: Option<bool>,
+    pub result_json: Option<String>,
+}
+
+/// One stored signed player-client release.
+#[derive(Debug, Clone)]
+pub struct ClientReleaseRow {
+    pub id: String,
+    pub version: String,
+    pub release_tag: String,
+    pub sha256: String,
+    pub artifact_path: String,
+    pub signature_path: String,
+    pub uploaded_at: String,
+    pub uploaded_by: Option<String>,
+    pub notes: Option<String>,
+}
+
+/// One client update rollout.
+#[derive(Debug, Clone)]
+pub struct ClientRolloutRow {
+    pub id: String,
+    pub release_id: String,
+    pub ring: String,
+    pub state: String,
+    pub started_at: Option<String>,
+    pub bake_until: Option<String>,
+    pub batch_percent: i32,
+    pub site_filter: Option<String>,
+    pub building_filter: Option<String>,
+    pub paused_reason: Option<String>,
+    pub created_by: Option<String>,
+    pub updated_at: String,
+}
+
+/// Fleet client row used by ring targeting and rollout health checks.
+#[derive(Debug, Clone)]
+pub struct ClientUpdateTargetRow {
+    pub id: String,
+    pub update_ring: String,
+    pub version: Option<String>,
+    pub last_seen: String,
+    pub enrolled: bool,
+    pub is_virtual: bool,
+    pub site: Option<String>,
+    pub building: Option<String>,
+    pub last_update_result: Option<String>,
+}
+
+fn client_release_from_row(row: &tokio_postgres::Row) -> Result<ClientReleaseRow, String> {
+    Ok(ClientReleaseRow {
+        id: row.col(0)?,
+        version: row.col(1)?,
+        release_tag: row.col(2)?,
+        sha256: row.col(3)?,
+        artifact_path: row.col(4)?,
+        signature_path: row.col(5)?,
+        uploaded_at: row.col(6)?,
+        uploaded_by: row.col(7)?,
+        notes: row.col(8)?,
+    })
+}
+
+fn client_rollout_from_row(row: &tokio_postgres::Row) -> Result<ClientRolloutRow, String> {
+    Ok(ClientRolloutRow {
+        id: row.col(0)?,
+        release_id: row.col(1)?,
+        ring: row.col(2)?,
+        state: row.col(3)?,
+        started_at: row.col(4)?,
+        bake_until: row.col(5)?,
+        batch_percent: row.col(6)?,
+        site_filter: row.col(7)?,
+        building_filter: row.col(8)?,
+        paused_reason: row.col(9)?,
+        created_by: row.col(10)?,
+        updated_at: row.col(11)?,
+    })
+}
+
+/// One uploaded player diagnostics bundle.
+#[derive(Debug, Clone)]
+pub struct ClientDiagnosticsBundleRow {
+    pub bundle_id: String,
+    pub client_id: String,
+    pub command_id: Option<String>,
+    pub filename: String,
+    pub size_bytes: i64,
+    pub sha256: String,
+    pub created_at: String,
+    pub expires_at: String,
+    pub requested_by: Option<String>,
+}
+
+fn client_diagnostics_bundle_from_row(
+    row: &tokio_postgres::Row,
+) -> Result<ClientDiagnosticsBundleRow, String> {
+    Ok(ClientDiagnosticsBundleRow {
+        bundle_id: row.col(0)?,
+        client_id: row.col(1)?,
+        command_id: row.col(2)?,
+        filename: row.col(3)?,
+        size_bytes: row.col(4)?,
+        sha256: row.col(5)?,
+        created_at: row.col(6)?,
+        expires_at: row.col(7)?,
+        requested_by: row.col(8)?,
+    })
+}
+
+fn client_command_log_from_row(row: &tokio_postgres::Row) -> Result<ClientCommandLogRow, String> {
+    Ok(ClientCommandLogRow {
+        id: row.col(0)?,
+        client_id: row.col(1)?,
+        action: row.col(2)?,
+        payload: row.col(3)?,
+        requested_by: row.col(4)?,
+        requested_at: row.col(5)?,
+        expires_at: row.col(6)?,
+        delivered_at: row.col(7)?,
+        finished_at: row.col(8)?,
+        ok: row.col(9)?,
+        result_json: row.col(10)?,
+    })
+}
 
 const DATABASE_URL_ENV: &str = "SIGNAGE_DATABASE_URL";
 const INITIAL_SCHEMA: &str = include_str!("../migrations/postgres/0001_initial.sql");
@@ -54,7 +233,38 @@ const PRINTERS_MIGRATION: &str = include_str!("../migrations/postgres/0025_print
 const LABEL_TEMPLATES_MIGRATION: &str = include_str!("../migrations/postgres/0026_label_templates.sql");
 const PRINT_TRIGGERS_JOBS_MIGRATION: &str = include_str!("../migrations/postgres/0027_print_triggers_jobs.sql");
 const PAGE_TEMPLATES_MIGRATION: &str = include_str!("../migrations/postgres/0028_page_templates.sql");
-const HALL_PASS_MIGRATION: &str = include_str!("../migrations/postgres/0029_hall_pass.sql");
+const MEDIA_OBJECTS_MIGRATION: &str = include_str!("../migrations/postgres/0029_media_objects.sql");
+const CLIENT_ADDON_STATUS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0030_client_addon_status.sql");
+const SERVER_RUNTIME_STATE_MIGRATION: &str =
+    include_str!("../migrations/postgres/0031_server_runtime_state.sql");
+const CLIENT_SITE_TAGS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0032_client_site_tags.sql");
+const CLIENT_COMMAND_HISTORY_MIGRATION: &str =
+    include_str!("../migrations/postgres/0033_client_command_history.sql");
+const CONTENT_EXPIRY_MIGRATION: &str =
+    include_str!("../migrations/postgres/0034_content_expiry.sql");
+const CLIENT_DISPLAY_HEALTH_MIGRATION: &str =
+    include_str!("../migrations/postgres/0035_client_display_health.sql");
+const CLIENT_DIAGNOSTICS_BUNDLES_MIGRATION: &str =
+    include_str!("../migrations/postgres/0036_client_diagnostics_bundles.sql");
+const CLIENT_UPDATE_RINGS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0037_client_update_rings.sql");
+const CLIENT_UPDATE_RESULTS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0038_client_update_results.sql");
+const CLIENT_PREFETCH_STATUS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0039_client_prefetch_status.sql");
+const EMERGENCY_ALERTS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0040_emergency_alerts.sql");
+const EMERGENCY_WEBHOOKS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0041_emergency_webhooks.sql");
+const USER_SCOPES_MIGRATION: &str =
+    include_str!("../migrations/postgres/0042_user_scopes.sql");
+const LAYOUT_APPROVALS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0043_layout_approvals.sql");
+const EMERGENCY_CAP_FEEDS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0044_emergency_cap_feeds.sql");
+const HALL_PASS_MIGRATION: &str = include_str!("../migrations/postgres/0045_hall_pass.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -179,6 +389,8 @@ pub struct PostgresStore {
     /// recycle and replaced, so the server recovers without being restarted; transactions take
     /// a pooled connection instead of opening a new one.
     pool: deadpool_postgres::Pool,
+    /// Connection string used to open dedicated sessions (advisory locks) outside the pool.
+    url: String,
 }
 
 const DEFAULT_POOL_SIZE: usize = 16;
@@ -261,6 +473,11 @@ impl PostgresStore {
         self.db().await.expect("pooled test connection")
     }
 
+    /// Connection string for dedicated sessions that must not come from the pool.
+    pub(crate) fn database_url(&self) -> &str {
+        &self.url
+    }
+
     /// Take a connection from the pool (creating or replacing one as needed).
     pub(crate) async fn db(&self) -> Result<deadpool_postgres::Object, String> {
         self.pool
@@ -305,7 +522,10 @@ impl PostgresStore {
 
     /// Connect to an explicit database (tests use one database per test).
     pub async fn connect_url(url: &str) -> Result<Self, String> {
-        let store = Self { pool: build_pool(url)? };
+        let store = Self {
+            pool: build_pool(url)?,
+            url: url.to_string(),
+        };
         store
             .db()
             .await?
@@ -389,6 +609,218 @@ impl PostgresStore {
             .map_err(|error| format!("delete addon storage namespace: {error}"))
     }
 
+    pub async fn list_addon_storage(
+        &self,
+        addon_id: &str,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        crate::addons::validate_addon_storage_namespace(addon_id)?;
+        self.db()
+            .await?
+            .query(
+                "SELECT storage_key, value_json, updated_at FROM addon_storage WHERE addon_id = $1 ORDER BY storage_key",
+                &[&addon_id],
+            )
+            .await
+            .and_then(|rows| {
+                rows.into_iter()
+                    .map(|row| {
+                        Ok((
+                            row.try_get(0)?,
+                            row.try_get(1)?,
+                            row.try_get(2)?,
+                        ))
+                    })
+                    .collect()
+            })
+            .map_err(|error| format!("list addon storage: {error}"))
+    }
+
+    fn validate_client_addon_status_row(
+        client_id: &str,
+        report_json: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        crate::addons::validate_client_status_client_id(client_id)
+            .map_err(|error| error.to_string())?;
+        if report_json.is_empty()
+            || report_json.len() > crate::addons::MAX_CLIENT_STATUS_BYTES
+            || serde_json::from_str::<serde_json::Value>(report_json).is_err()
+        {
+            return Err("Invalid client addon status payload".to_string());
+        }
+        if updated_at.is_empty() || updated_at.len() > 80 || updated_at.chars().any(|ch| ch.is_control())
+        {
+            return Err("Invalid client addon status timestamp".to_string());
+        }
+        Ok(())
+    }
+
+    pub async fn put_client_addon_status(
+        &self,
+        client_id: &str,
+        report_json: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        Self::validate_client_addon_status_row(client_id, report_json, updated_at)?;
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_addon_status (client_id, report_json, updated_at)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (client_id) DO UPDATE SET
+                 report_json = EXCLUDED.report_json, updated_at = EXCLUDED.updated_at",
+                &[&client_id, &report_json, &updated_at],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("put client addon status: {error}"))
+    }
+
+    /// Insert a status row only when the client has none yet. Used by the
+    /// one-time file import so a live Postgres row is never overwritten.
+    pub async fn insert_client_addon_status_if_absent(
+        &self,
+        client_id: &str,
+        report_json: &str,
+        updated_at: &str,
+    ) -> Result<bool, String> {
+        Self::validate_client_addon_status_row(client_id, report_json, updated_at)?;
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_addon_status (client_id, report_json, updated_at)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (client_id) DO NOTHING",
+                &[&client_id, &report_json, &updated_at],
+            )
+            .await
+            .map(|count| count > 0)
+            .map_err(|error| format!("insert client addon status: {error}"))
+    }
+
+    pub async fn get_client_addon_status(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        crate::addons::validate_client_status_client_id(client_id)
+            .map_err(|error| error.to_string())?;
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT report_json, updated_at FROM client_addon_status WHERE client_id = $1",
+                &[&client_id],
+            )
+            .await
+            .and_then(|row| {
+                row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+                    .transpose()
+            })
+            .map_err(|error| format!("get client addon status: {error}"))
+    }
+
+    pub async fn list_client_addon_status(
+        &self,
+    ) -> Result<Vec<(String, String, String)>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT client_id, report_json, updated_at FROM client_addon_status ORDER BY client_id",
+                &[],
+            )
+            .await
+            .and_then(|rows| {
+                rows.into_iter()
+                    .map(|row| Ok((row.try_get(0)?, row.try_get(1)?, row.try_get(2)?)))
+                    .collect()
+            })
+            .map_err(|error| format!("list client addon status: {error}"))
+    }
+
+    fn validate_server_runtime_state_row(
+        key: &str,
+        value_json: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        if key.is_empty()
+            || key.len() > 128
+            || key.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err("Invalid server runtime state key".to_string());
+        }
+        if value_json.is_empty()
+            || value_json.len() > 16 * 1024
+            || serde_json::from_str::<serde_json::Value>(value_json).is_err()
+        {
+            return Err("Invalid server runtime state payload".to_string());
+        }
+        if updated_at.is_empty()
+            || updated_at.len() > 80
+            || updated_at.chars().any(|ch| ch.is_control())
+        {
+            return Err("Invalid server runtime state timestamp".to_string());
+        }
+        Ok(())
+    }
+
+    pub async fn put_server_runtime_state(
+        &self,
+        key: &str,
+        value_json: &str,
+        updated_at: &str,
+    ) -> Result<(), String> {
+        Self::validate_server_runtime_state_row(key, value_json, updated_at)?;
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO server_runtime_state (key, value_json, updated_at)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (key) DO UPDATE SET
+                 value_json = EXCLUDED.value_json, updated_at = EXCLUDED.updated_at",
+                &[&key, &value_json, &updated_at],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("put server runtime state: {error}"))
+    }
+
+    pub async fn get_server_runtime_state(
+        &self,
+        key: &str,
+    ) -> Result<Option<(String, String)>, String> {
+        if key.is_empty()
+            || key.len() > 128
+            || key.chars().any(|ch| ch.is_control() || ch.is_whitespace())
+        {
+            return Err("Invalid server runtime state key".to_string());
+        }
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT value_json, updated_at FROM server_runtime_state WHERE key = $1",
+                &[&key],
+            )
+            .await
+            .and_then(|row| {
+                row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+                    .transpose()
+            })
+            .map_err(|error| format!("get server runtime state: {error}"))
+    }
+
+    pub async fn delete_client_addon_status(&self, client_id: &str) -> Result<bool, String> {
+        crate::addons::validate_client_status_client_id(client_id)
+            .map_err(|error| error.to_string())?;
+        self.db()
+            .await?
+            .execute(
+                "DELETE FROM client_addon_status WHERE client_id = $1",
+                &[&client_id],
+            )
+            .await
+            .map(|count| count > 0)
+            .map_err(|error| format!("delete client addon status: {error}"))
+    }
+
     pub async fn insert_backup(&self, backup: &Backup) -> Result<(), String> {
         self.db().await?
             .execute(
@@ -407,8 +839,23 @@ impl PostgresStore {
             created_at: chrono::Utc::now().to_rfc3339(),
             file_path: file_path.to_string(),
             size_bytes: u64::try_from(size_bytes).map_err(|_| "backup size must not be negative".to_string())?,
+            consistency_mode: None,
+            consistent_read_only: None,
         };
         self.insert_backup(&backup).await
+    }
+
+    /// Ordered applied migration IDs from `schema_migrations`.
+    pub async fn list_schema_migrations(&self) -> Result<Vec<String>, String> {
+        let rows = self
+            .db()
+            .await?
+            .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+            .await
+            .map_err(|error| format!("list schema migrations: {error}"))?;
+        rows.into_iter()
+            .map(|row| row.try_get(0).map_err(|error| format!("read schema migration: {error}")))
+            .collect()
     }
 
     pub async fn get_backup_file_path(&self, id: &str) -> Result<String, String> {
@@ -431,12 +878,17 @@ impl PostgresStore {
         rows.into_iter()
             .map(|row| {
                 let size: i64 = row.try_get(4).map_err(|error| format!("read column 4: {error}"))?;
+                let file_path: String = row.try_get(3).map_err(|error| format!("read column 3: {error}"))?;
+                let (consistency_mode, consistent_read_only) =
+                    crate::backup_manifest::read_backup_sidecar_metadata(&file_path);
                 Ok(Backup {
                     id: row.try_get(0).map_err(|error| format!("read column 0: {error}"))?,
                     name: row.try_get(1).map_err(|error| format!("read column 1: {error}"))?,
                     created_at: row.try_get(2).map_err(|error| format!("read column 2: {error}"))?,
-                    file_path: row.try_get(3).map_err(|error| format!("read column 3: {error}"))?,
+                    file_path,
                     size_bytes: u64::try_from(size).map_err(|_| "negative backup size".to_string())?,
+                    consistency_mode,
+                    consistent_read_only,
                 })
             })
             .collect()
@@ -693,6 +1145,468 @@ impl PostgresStore {
             .map_err(|error| format!("set client theme: {error}"))
     }
 
+    pub async fn get_client_site_tags(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT site, building FROM clients WHERE id=$1",
+                &[&client_id],
+            )
+            .await
+            .and_then(|row| {
+                row.map(|row| Ok((row.try_get(0)?, row.try_get(1)?)))
+                    .transpose()
+            })
+            .map_err(|error| format!("get client site tags: {error}"))
+    }
+
+    pub async fn set_client_site_tags(
+        &self,
+        client_id: &str,
+        site: Option<&str>,
+        building: Option<&str>,
+    ) -> Result<bool, String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE clients SET site=$1, building=$2 WHERE id=$3",
+                &[&site, &building, &client_id],
+            )
+            .await
+            .map(|rows| rows > 0)
+            .map_err(|error| format!("set client site tags: {error}"))
+    }
+
+    pub async fn get_client_update_ring(&self, client_id: &str) -> Result<Option<String>, String> {
+        self.db()
+            .await?
+            .query_opt("SELECT update_ring FROM clients WHERE id=$1", &[&client_id])
+            .await
+            .and_then(|row| row.map(|row| row.try_get(0)).transpose())
+            .map_err(|error| format!("get client update ring: {error}"))
+    }
+
+    pub async fn set_client_update_ring(&self, client_id: &str, ring: &str) -> Result<bool, String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE clients SET update_ring=$1 WHERE id=$2",
+                &[&ring, &client_id],
+            )
+            .await
+            .map(|rows| rows > 0)
+            .map_err(|error| format!("set client update ring: {error}"))
+    }
+
+    pub async fn list_client_update_rings(&self) -> Result<Vec<(String, String)>, String> {
+        self.db()
+            .await?
+            .query("SELECT id, update_ring FROM clients LIMIT 10000", &[])
+            .await
+            .map_err(|error| format!("list client update rings: {error}"))?
+            .into_iter()
+            .map(|row| Ok((row.col(0)?, row.col(1)?)))
+            .collect()
+    }
+
+    pub async fn list_client_update_targets(&self) -> Result<Vec<ClientUpdateTargetRow>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT id, update_ring, version, last_seen, enrolled, is_virtual, site, building, last_update_result
+                 FROM clients
+                 ORDER BY id
+                 LIMIT 10000",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list client update targets: {error}"))?
+            .into_iter()
+            .map(|row| {
+                Ok(ClientUpdateTargetRow {
+                    id: row.col(0)?,
+                    update_ring: row.col(1)?,
+                    version: row.col(2)?,
+                    last_seen: row.col(3)?,
+                    enrolled: row.col(4)?,
+                    is_virtual: row.col(5)?,
+                    site: row.col(6)?,
+                    building: row.col(7)?,
+                    last_update_result: row.col(8)?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn list_client_prefetch_status(
+        &self,
+    ) -> Result<Vec<(String, Option<String>)>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT id, prefetch_status FROM clients LIMIT 10000",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list client prefetch status: {error}"))?
+            .into_iter()
+            .map(|row| Ok((row.col(0)?, row.col(1)?)))
+            .collect()
+    }
+
+    pub async fn persist_client_prefetch_status(
+        &self,
+        client_id: &str,
+        status_json: &str,
+        reported_at: &str,
+    ) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE clients SET prefetch_status=$1, prefetch_status_at=$2 WHERE id=$3",
+                &[&status_json, &reported_at, &client_id],
+            )
+            .await
+            .map_err(|error| format!("persist client prefetch status: {error}"))?;
+        Ok(())
+    }
+
+    pub async fn list_client_last_update_results(
+        &self,
+    ) -> Result<Vec<(String, Option<String>)>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT id, last_update_result FROM clients LIMIT 10000",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list client update results: {error}"))?
+            .into_iter()
+            .map(|row| Ok((row.col(0)?, row.col(1)?)))
+            .collect()
+    }
+
+    pub async fn persist_client_update_result(
+        &self,
+        client_id: &str,
+        result_json: &str,
+        reported_at: &str,
+        attempt_id: &str,
+        rollout_id: Option<&str>,
+        release_id: Option<&str>,
+        command_id: Option<&str>,
+        ok: Option<bool>,
+        verified: Option<bool>,
+        rolled_back: bool,
+        from_version: Option<&str>,
+        attempted_version: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<bool, String> {
+        let db = self.db().await?;
+        let previous: Option<String> = db
+            .query_opt(
+                "SELECT last_update_result FROM clients WHERE id=$1",
+                &[&client_id],
+            )
+            .await
+            .map_err(|error| format!("read client update result: {error}"))?
+            .and_then(|row| row.try_get(0).ok())
+            .flatten();
+        if previous.as_deref() == Some(result_json) {
+            return Ok(false);
+        }
+        db.execute(
+            "UPDATE clients SET last_update_result=$1, last_update_result_at=$2 WHERE id=$3",
+            &[&result_json, &reported_at, &client_id],
+        )
+        .await
+        .map_err(|error| format!("persist client update result: {error}"))?;
+        db.execute(
+            "INSERT INTO client_update_attempts
+                (id, client_id, rollout_id, release_id, command_id, ok, verified, rolled_back,
+                 from_version, attempted_version, reason, reported_at, result_json)
+             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+             ON CONFLICT (id) DO NOTHING",
+            &[
+                &attempt_id,
+                &client_id,
+                &rollout_id,
+                &release_id,
+                &command_id,
+                &ok,
+                &verified,
+                &rolled_back,
+                &from_version,
+                &attempted_version,
+                &reason,
+                &reported_at,
+                &result_json,
+            ],
+        )
+        .await
+        .map_err(|error| format!("insert client update attempt: {error}"))?;
+        Ok(true)
+    }
+
+    pub async fn find_client_id_by_auth_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<String>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id FROM clients WHERE client_auth_token_hash=$1 LIMIT 1",
+                &[&token_hash],
+            )
+            .await
+            .and_then(|row| row.map(|row| row.try_get(0)).transpose())
+            .map_err(|error| format!("find client by token hash: {error}"))
+    }
+
+    pub async fn insert_client_release(&self, row: &ClientReleaseRow) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_releases
+                 (id, version, release_tag, sha256, artifact_path, signature_path, uploaded_at, uploaded_by, notes)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                &[
+                    &row.id,
+                    &row.version,
+                    &row.release_tag,
+                    &row.sha256,
+                    &row.artifact_path,
+                    &row.signature_path,
+                    &row.uploaded_at,
+                    &row.uploaded_by,
+                    &row.notes,
+                ],
+            )
+            .await
+            .map_err(|error| format!("insert client release: {error}"))?;
+        Ok(())
+    }
+
+    pub async fn list_client_releases(&self) -> Result<Vec<ClientReleaseRow>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT id, version, release_tag, sha256, artifact_path, signature_path, uploaded_at, uploaded_by, notes
+                 FROM client_releases
+                 ORDER BY uploaded_at DESC, id DESC
+                 LIMIT 500",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list client releases: {error}"))?
+            .into_iter()
+            .map(|row| client_release_from_row(&row))
+            .collect()
+    }
+
+    pub async fn get_client_release(&self, id: &str) -> Result<Option<ClientReleaseRow>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id, version, release_tag, sha256, artifact_path, signature_path, uploaded_at, uploaded_by, notes
+                 FROM client_releases WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(|error| format!("get client release: {error}"))?
+            .map(|row| client_release_from_row(&row))
+            .transpose()
+    }
+
+    pub async fn get_client_release_by_sha256(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<ClientReleaseRow>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id, version, release_tag, sha256, artifact_path, signature_path, uploaded_at, uploaded_by, notes
+                 FROM client_releases WHERE sha256=$1",
+                &[&sha256],
+            )
+            .await
+            .map_err(|error| format!("get client release by sha256: {error}"))?
+            .map(|row| client_release_from_row(&row))
+            .transpose()
+    }
+
+    pub async fn delete_client_release(&self, id: &str) -> Result<bool, String> {
+        self.db()
+            .await?
+            .execute("DELETE FROM client_releases WHERE id=$1", &[&id])
+            .await
+            .map(|rows| rows > 0)
+            .map_err(|error| format!("delete client release: {error}"))
+    }
+
+    pub async fn release_referenced_by_active_rollout(&self, release_id: &str) -> Result<bool, String> {
+        self.db()
+            .await?
+            .query_one(
+                "SELECT EXISTS(
+                    SELECT 1 FROM client_rollouts
+                    WHERE release_id=$1
+                      AND state NOT IN ('completed', 'cancelled')
+                 )",
+                &[&release_id],
+            )
+            .await
+            .and_then(|row| row.try_get(0))
+            .map_err(|error| format!("check release rollout references: {error}"))
+    }
+
+    pub async fn insert_client_rollout(&self, row: &ClientRolloutRow) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_rollouts
+                 (id, release_id, ring, state, started_at, bake_until, batch_percent,
+                  site_filter, building_filter, paused_reason, created_by, updated_at)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)",
+                &[
+                    &row.id,
+                    &row.release_id,
+                    &row.ring,
+                    &row.state,
+                    &row.started_at,
+                    &row.bake_until,
+                    &row.batch_percent,
+                    &row.site_filter,
+                    &row.building_filter,
+                    &row.paused_reason,
+                    &row.created_by,
+                    &row.updated_at,
+                ],
+            )
+            .await
+            .map_err(|error| format!("insert client rollout: {error}"))?;
+        Ok(())
+    }
+
+    pub async fn update_client_rollout(&self, row: &ClientRolloutRow) -> Result<bool, String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE client_rollouts SET
+                    release_id=$2, ring=$3, state=$4, started_at=$5, bake_until=$6, batch_percent=$7,
+                    site_filter=$8, building_filter=$9, paused_reason=$10, created_by=$11, updated_at=$12
+                 WHERE id=$1",
+                &[
+                    &row.id,
+                    &row.release_id,
+                    &row.ring,
+                    &row.state,
+                    &row.started_at,
+                    &row.bake_until,
+                    &row.batch_percent,
+                    &row.site_filter,
+                    &row.building_filter,
+                    &row.paused_reason,
+                    &row.created_by,
+                    &row.updated_at,
+                ],
+            )
+            .await
+            .map(|rows| rows > 0)
+            .map_err(|error| format!("update client rollout: {error}"))
+    }
+
+    pub async fn list_client_rollouts(&self) -> Result<Vec<ClientRolloutRow>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT id, release_id, ring, state, started_at, bake_until, batch_percent,
+                        site_filter, building_filter, paused_reason, created_by, updated_at
+                 FROM client_rollouts
+                 ORDER BY updated_at DESC, id DESC
+                 LIMIT 200",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list client rollouts: {error}"))?
+            .into_iter()
+            .map(|row| client_rollout_from_row(&row))
+            .collect()
+    }
+
+    pub async fn get_client_rollout(&self, id: &str) -> Result<Option<ClientRolloutRow>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id, release_id, ring, state, started_at, bake_until, batch_percent,
+                        site_filter, building_filter, paused_reason, created_by, updated_at
+                 FROM client_rollouts WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(|error| format!("get client rollout: {error}"))?
+            .map(|row| client_rollout_from_row(&row))
+            .transpose()
+    }
+
+    pub async fn get_active_client_rollout(&self) -> Result<Option<ClientRolloutRow>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id, release_id, ring, state, started_at, bake_until, batch_percent,
+                        site_filter, building_filter, paused_reason, created_by, updated_at
+                 FROM client_rollouts
+                 WHERE state NOT IN ('completed', 'cancelled', 'draft')
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("get active client rollout: {error}"))?
+            .map(|row| client_rollout_from_row(&row))
+            .transpose()
+    }
+
+    pub async fn get_latest_completed_client_rollout(&self) -> Result<Option<ClientRolloutRow>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT id, release_id, ring, state, started_at, bake_until, batch_percent,
+                        site_filter, building_filter, paused_reason, created_by, updated_at
+                 FROM client_rollouts
+                 WHERE state='completed'
+                 ORDER BY updated_at DESC
+                 LIMIT 1",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("get completed client rollout: {error}"))?
+            .map(|row| client_rollout_from_row(&row))
+            .transpose()
+    }
+
+    /// Fill `clients.site` from a heartbeat hint only when the column is still
+    /// NULL. Admin-assigned tags are never overwritten.
+    pub async fn apply_client_site_hint(
+        &self,
+        client_id: &str,
+        site: &str,
+    ) -> Result<bool, String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE clients SET site=$1 WHERE id=$2 AND site IS NULL",
+                &[&site, &client_id],
+            )
+            .await
+            .map(|rows| rows > 0)
+            .map_err(|error| format!("apply client site hint: {error}"))
+    }
+
     pub async fn set_client_enrolled(&self, client_id: &str) -> Result<bool, String> {
         self.db().await?
             .execute(
@@ -824,13 +1738,19 @@ impl PostgresStore {
             .await
             .map_err(|error| format!("clear targeted display command: {error}"))?;
         if targeted > 0 {
+            let now = chrono::Utc::now().to_rfc3339();
+            let _ = self
+                .db()
+                .await?
+                .execute(
+                    "UPDATE client_command_log SET expires_at=$2 WHERE client_id=$1 AND finished_at IS NULL AND delivered_at IS NULL AND payload IS NOT NULL AND (payload::jsonb ->> 'display_index')=$3",
+                    &[&client_id, &now, &index],
+                )
+                .await;
+            let _ = self.promote_next_client_command(&client_id).await;
             return Ok(targeted as usize);
         }
-        self.db().await?
-            .execute("DELETE FROM client_commands WHERE client_id=$1", &[&client_id])
-            .await
-            .map(|rows| rows as usize)
-            .map_err(|error| format!("clear client display command: {error}"))
+        self.clear_client_command(&client_id).await
     }
 
     pub async fn virtual_client_round_trip_probe(&self) -> Result<(), String> {
@@ -857,7 +1777,7 @@ impl PostgresStore {
         if self.bulk_set_display_layout(&id, None).await? != 1 || self.get_display_config(&id, 0).await?.0.as_deref() != Some("virtual-layout") {
             return Err("bulk display layout fallback mismatch".into());
         }
-        self.queue_client_command(&id, "reload_layout", Some(r#"{"display_index":0}"#), "2026-01-01T00:00:00Z", Some("probe")).await?;
+        self.queue_client_command(&id, "reload_layout", Some(r#"{"display_index":0}"#), &chrono::Utc::now().to_rfc3339(), Some("probe")).await?;
         if self.clear_client_display_command(&id, 0).await? != 1 || self.get_client_command(&id).await?.is_some() {
             return Err("targeted display command cleanup mismatch".into());
         }
@@ -1246,68 +2166,88 @@ impl PostgresStore {
         requested_at: &str,
         requested_by: Option<&str>,
     ) -> Result<(), String> {
+        self.queue_client_command_with_ttl(
+            client_id,
+            action,
+            payload,
+            requested_at,
+            requested_by,
+            default_client_command_ttl_seconds(action),
+        )
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn queue_client_command_with_ttl(
+        &self,
+        client_id: &str,
+        action: &str,
+        payload: Option<&str>,
+        requested_at: &str,
+        requested_by: Option<&str>,
+        ttl_seconds: i64,
+    ) -> Result<String, String> {
         let burst_limit = crate::rate_limit::CLIENT_COMMAND_BURST_LIMIT;
-        // `$7` is used in PostgreSQL as a double-precision interval multiplier.
+        // `$6` is used in PostgreSQL as a double-precision interval multiplier.
         // Keep the policy constant integral for cooldown messages, but
         // bind the PostgreSQL parameter as f64 so tokio-postgres accepts float8.
         let cooldown_secs = crate::rate_limit::CLIENT_COMMAND_BURST_COOLDOWN_SECS as f64;
         let payload_param = payload.map(str::to_owned);
         let requested_by_param = requested_by.map(str::to_owned);
-        if self
-            .db().await?
-            .query_opt("SELECT 1 FROM client_commands WHERE client_id=$1", &[&client_id])
+        let ttl_seconds = ttl_seconds.clamp(1, MAX_CLIENT_COMMAND_TTL_SECS);
+        let expires_at = command_expires_at(requested_at, ttl_seconds);
+        self.expire_stale_client_commands(client_id, requested_at).await?;
+        let unfinished: i64 = self
+            .db()
+            .await?
+            .query_one(
+                "SELECT count(*) FROM client_command_log WHERE client_id=$1 AND finished_at IS NULL AND expires_at::timestamptz > $2::text::timestamptz",
+                &[&client_id, &requested_at],
+            )
             .await
-            .map_err(|error| format!("check pending client command: {error}"))?
-            .is_some()
-        {
-            return Err("command_pending".to_string());
+            .map_err(|error| format!("count pending client commands: {error}"))?
+            .col(0)?;
+        if unfinished >= MAX_QUEUED_CLIENT_COMMANDS {
+            return Err("command_queue_full".to_string());
         }
-        let rows = self
-            .db().await?
+        let cooldown_rows = self
+            .db()
+            .await?
             .execute(
-                r#"WITH eligible AS (
-                    INSERT INTO client_command_cooldowns
+                r#"INSERT INTO client_command_cooldowns
                         (client_id, action, last_requested_at, burst_started_at, burst_count, cooldown_until)
-                    VALUES ($1, $2, $4, NOW()::text, 1, NULL)
+                    VALUES ($1, $2, $3, NOW()::text, 1, NULL)
                     ON CONFLICT (client_id, action) DO UPDATE
                     SET last_requested_at = EXCLUDED.last_requested_at,
                         burst_started_at = CASE
                             WHEN client_command_cooldowns.burst_started_at IS NULL
-                                 OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($7::double precision * interval '1 second')
+                                 OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($5::double precision * interval '1 second')
                             THEN NOW()::text
                             ELSE client_command_cooldowns.burst_started_at
                         END,
                         burst_count = CASE
                             WHEN client_command_cooldowns.burst_started_at IS NULL
-                                 OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($7::double precision * interval '1 second')
+                                 OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($5::double precision * interval '1 second')
                             THEN 1
                             ELSE client_command_cooldowns.burst_count + 1
                         END,
                         cooldown_until = CASE
                             WHEN client_command_cooldowns.burst_started_at IS NULL
-                                 OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($7::double precision * interval '1 second')
+                                 OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($5::double precision * interval '1 second')
                             THEN NULL
-                            WHEN client_command_cooldowns.burst_count + 1 >= $6::bigint
-                            THEN (NOW() + ($7::double precision * interval '1 second'))::text
+                            WHEN client_command_cooldowns.burst_count + 1 >= $4::bigint
+                            THEN (NOW() + ($5::double precision * interval '1 second'))::text
                             ELSE NULL
                         END
                     WHERE (client_command_cooldowns.cooldown_until IS NULL
                            OR client_command_cooldowns.cooldown_until::timestamptz <= NOW())
                       AND (client_command_cooldowns.burst_started_at IS NULL
-                           OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($7::double precision * interval '1 second')
-                           OR client_command_cooldowns.burst_count < $6::bigint)
-                    RETURNING 1
-                )
-                INSERT INTO client_commands (client_id, action, payload, requested_at, requested_by)
-                SELECT $1, $2, $3, $4, $5 FROM eligible
-                WHERE NOT EXISTS (SELECT 1 FROM client_commands WHERE client_id=$1)
-                ON CONFLICT (client_id) DO NOTHING"#,
+                           OR client_command_cooldowns.burst_started_at::timestamptz <= NOW() - ($5::double precision * interval '1 second')
+                           OR client_command_cooldowns.burst_count < $4::bigint)"#,
                 &[
                     &client_id,
                     &action,
-                    &payload_param,
                     &requested_at,
-                    &requested_by_param,
                     &burst_limit,
                     &cooldown_secs,
                 ],
@@ -1332,19 +2272,28 @@ impl PostgresStore {
                 }
                 format!("queue client command: {error}")
             })?;
-        if rows == 0 {
-            if self
-                .db().await?
-                .query_opt("SELECT 1 FROM client_commands WHERE client_id=$1", &[&client_id])
-                .await
-                .map_err(|error| format!("check queued client command: {error}"))?
-                .is_some()
-            {
-                return Err("command_pending".to_string());
-            }
+        if cooldown_rows == 0 {
             return Err(format!("cooldown:{cooldown_secs}"));
         }
-        Ok(())
+        let command_id = Uuid::new_v4().to_string();
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_command_log (id, client_id, action, payload, requested_by, requested_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                &[
+                    &command_id,
+                    &client_id,
+                    &action,
+                    &payload_param,
+                    &requested_by_param,
+                    &requested_at,
+                    &expires_at,
+                ],
+            )
+            .await
+            .map_err(|error| format!("record client command history: {error}"))?;
+        self.promote_next_client_command(client_id).await?;
+        Ok(command_id)
     }
 
     pub async fn get_client_command(
@@ -1372,27 +2321,357 @@ impl PostgresStore {
             .map_err(|error| format!("get client command: {error}"))
     }
 
+    pub async fn expire_stale_client_commands(
+        &self,
+        client_id: &str,
+        now: &str,
+    ) -> Result<usize, String> {
+        let expired = self
+            .db()
+            .await?
+            .execute(
+                "UPDATE client_command_log SET expires_at=$2 WHERE client_id=$1 AND finished_at IS NULL AND expires_at::timestamptz <= $3::text::timestamptz",
+                &[&client_id, &now, &now],
+            )
+            .await
+            .map_err(|error| format!("expire client commands: {error}"))? as usize;
+        if expired > 0 {
+            self.db()
+                .await?
+                .execute(
+                    "DELETE FROM client_commands WHERE client_id=$1 AND requested_at IN (SELECT requested_at FROM client_command_log WHERE client_id=$1 AND finished_at IS NULL AND expires_at::timestamptz <= $2::text::timestamptz)",
+                    &[&client_id, &now],
+                )
+                .await
+                .map_err(|error| format!("clear expired client command slot: {error}"))?;
+            self.promote_next_client_command(client_id).await?;
+        }
+        Ok(expired)
+    }
+
+    pub async fn promote_next_client_command(&self, client_id: &str) -> Result<(), String> {
+        if self.get_client_command(client_id).await?.is_some() {
+            return Ok(());
+        }
+        let next = self
+            .db()
+            .await?
+            .query_opt(
+                "SELECT id, client_id, action, payload, requested_by, requested_at, expires_at, delivered_at, finished_at, ok, result_json
+                 FROM client_command_log
+                 WHERE client_id=$1 AND finished_at IS NULL AND delivered_at IS NULL AND expires_at::timestamptz > NOW()
+                 ORDER BY requested_at ASC, id ASC
+                 LIMIT 1",
+                &[&client_id],
+            )
+            .await
+            .map_err(|error| format!("select next client command: {error}"))?;
+        let Some(row) = next else {
+            return Ok(());
+        };
+        let command = client_command_log_from_row(&row)?;
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_commands (client_id, action, payload, requested_at, requested_by) VALUES ($1,$2,$3,$4,$5)
+                 ON CONFLICT (client_id) DO NOTHING",
+                &[
+                    &command.client_id,
+                    &command.action,
+                    &command.payload,
+                    &command.requested_at,
+                    &command.requested_by,
+                ],
+            )
+            .await
+            .map_err(|error| format!("promote client command: {error}"))?;
+        Ok(())
+    }
+
+    pub async fn claim_next_client_command(
+        &self,
+        client_id: &str,
+        now: &str,
+    ) -> Result<Option<ClientCommandLogRow>, String> {
+        self.expire_stale_client_commands(client_id, now).await?;
+        self.ensure_legacy_slot_logged(client_id).await?;
+        self.promote_next_client_command(client_id).await?;
+        let Some((_, action, payload, requested_at, requested_by)) =
+            self.get_client_command(client_id).await?
+        else {
+            return Ok(None);
+        };
+        let existing = self
+            .db()
+            .await?
+            .query_opt(
+                "SELECT id, client_id, action, payload, requested_by, requested_at, expires_at, delivered_at, finished_at, ok, result_json
+                 FROM client_command_log
+                 WHERE client_id=$1 AND action=$2 AND requested_at=$3 AND finished_at IS NULL
+                 ORDER BY requested_at ASC, id ASC
+                 LIMIT 1",
+                &[&client_id, &action, &requested_at],
+            )
+            .await
+            .map_err(|error| format!("load claimed client command: {error}"))?;
+        let mut command = if let Some(row) = existing {
+            client_command_log_from_row(&row)?
+        } else {
+            let id = Uuid::new_v4().to_string();
+            let expires_at = command_expires_at(&requested_at, default_client_command_ttl_seconds(&action));
+            self.db()
+                .await?
+                .execute(
+                    "INSERT INTO client_command_log (id, client_id, action, payload, requested_by, requested_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                    &[&id, &client_id, &action, &payload, &requested_by, &requested_at, &expires_at],
+                )
+                .await
+                .map_err(|error| format!("backfill client command history: {error}"))?;
+            ClientCommandLogRow {
+                id,
+                client_id: client_id.to_string(),
+                action,
+                payload,
+                requested_by,
+                requested_at,
+                expires_at,
+                delivered_at: None,
+                finished_at: None,
+                ok: None,
+                result_json: None,
+            }
+        };
+        if command_timestamp_expired(&command.expires_at, now) {
+            self.expire_stale_client_commands(client_id, now).await?;
+            let _ = self
+                .db()
+                .await?
+                .execute(
+                    "DELETE FROM client_commands WHERE client_id=$1 AND requested_at=$2",
+                    &[&client_id, &command.requested_at],
+                )
+                .await;
+            self.promote_next_client_command(client_id).await?;
+            return Ok(None);
+        }
+        if command.delivered_at.is_none() {
+            self.db()
+                .await?
+                .execute(
+                    "UPDATE client_command_log SET delivered_at=$2 WHERE id=$1 AND delivered_at IS NULL",
+                    &[&command.id, &now],
+                )
+                .await
+                .map_err(|error| format!("mark client command delivered: {error}"))?;
+            command.delivered_at = Some(now.to_string());
+        }
+        Ok(Some(command))
+    }
+
+    async fn ensure_legacy_slot_logged(&self, client_id: &str) -> Result<(), String> {
+        let Some((_, action, payload, requested_at, requested_by)) =
+            self.get_client_command(client_id).await?
+        else {
+            return Ok(());
+        };
+        let exists = self
+            .db()
+            .await?
+            .query_opt(
+                "SELECT 1 FROM client_command_log WHERE client_id=$1 AND action=$2 AND requested_at=$3",
+                &[&client_id, &action, &requested_at],
+            )
+            .await
+            .map_err(|error| format!("check legacy client command history: {error}"))?
+            .is_some();
+        if exists {
+            return Ok(());
+        }
+        let id = Uuid::new_v4().to_string();
+        let expires_at = command_expires_at(&requested_at, default_client_command_ttl_seconds(&action));
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_command_log (id, client_id, action, payload, requested_by, requested_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                &[&id, &client_id, &action, &payload, &requested_by, &requested_at, &expires_at],
+            )
+            .await
+            .map_err(|error| format!("backfill legacy client command: {error}"))?;
+        Ok(())
+    }
+
+    pub async fn finish_client_command_result(
+        &self,
+        client_id: &str,
+        command_id: Option<&str>,
+        ok: bool,
+        result_json: &str,
+        finished_at: &str,
+    ) -> Result<Option<String>, String> {
+        let target_id = if let Some(command_id) = command_id.filter(|value| !value.is_empty()) {
+            self.db()
+                .await?
+                .query_opt(
+                    "SELECT id FROM client_command_log WHERE client_id=$1 AND id=$2",
+                    &[&client_id, &command_id],
+                )
+                .await
+                .map_err(|error| format!("lookup client command result: {error}"))?
+                .map(|row| row.col::<String>(0))
+                .transpose()?
+        } else {
+            None
+        };
+        let target_id = if target_id.is_some() {
+            target_id
+        } else {
+            self.db()
+                .await?
+                .query_opt(
+                    "SELECT id FROM client_command_log
+                     WHERE client_id=$1 AND finished_at IS NULL AND delivered_at IS NOT NULL
+                     ORDER BY delivered_at DESC, requested_at DESC, id DESC
+                     LIMIT 1",
+                    &[&client_id],
+                )
+                .await
+                .map_err(|error| format!("fallback client command result: {error}"))?
+                .map(|row| row.col::<String>(0))
+                .transpose()?
+        };
+        let Some(target_id) = target_id else {
+            return Ok(None);
+        };
+        self.db()
+            .await?
+            .execute(
+                "UPDATE client_command_log SET finished_at=$2, ok=$3, result_json=$4 WHERE id=$1 AND client_id=$5 AND finished_at IS NULL",
+                &[&target_id, &finished_at, &ok, &result_json, &client_id],
+            )
+            .await
+            .map_err(|error| format!("store client command result: {error}"))?;
+        Ok(Some(target_id))
+    }
+
+    pub async fn list_client_command_history(
+        &self,
+        client_id: &str,
+        limit: i64,
+    ) -> Result<Vec<ClientCommandLogRow>, String> {
+        let limit = limit.clamp(1, MAX_CLIENT_COMMAND_HISTORY);
+        let now = chrono::Utc::now().to_rfc3339();
+        self.expire_stale_client_commands(client_id, &now).await?;
+        self.db()
+            .await?
+            .query(
+                "SELECT id, client_id, action, payload, requested_by, requested_at, expires_at, delivered_at, finished_at, ok, result_json
+                 FROM client_command_log
+                 WHERE client_id=$1
+                 ORDER BY requested_at DESC, id DESC
+                 LIMIT $2",
+                &[&client_id, &limit],
+            )
+            .await
+            .map_err(|error| format!("list client command history: {error}"))?
+            .into_iter()
+            .map(|row| client_command_log_from_row(&row))
+            .collect()
+    }
+
+    pub async fn cancel_queued_client_command(
+        &self,
+        client_id: &str,
+        command_id: &str,
+        now: &str,
+    ) -> Result<bool, String> {
+        let updated = self
+            .db()
+            .await?
+            .execute(
+                "UPDATE client_command_log SET expires_at=$3 WHERE client_id=$1 AND id=$2 AND finished_at IS NULL AND delivered_at IS NULL AND expires_at::timestamptz > $4::text::timestamptz",
+                &[&client_id, &command_id, &now, &now],
+            )
+            .await
+            .map_err(|error| format!("cancel client command: {error}"))?;
+        if updated == 0 {
+            return Ok(false);
+        }
+        self.db()
+            .await?
+            .execute(
+                "DELETE FROM client_commands WHERE client_id=$1 AND requested_at = (SELECT requested_at FROM client_command_log WHERE id=$2)",
+                &[&client_id, &command_id],
+            )
+            .await
+            .map_err(|error| format!("clear cancelled client command slot: {error}"))?;
+        self.promote_next_client_command(client_id).await?;
+        Ok(true)
+    }
+
     pub async fn delete_client_command_if_requested_at(
         &self,
         client_id: &str,
         requested_at: &str,
     ) -> Result<usize, String> {
-        self.db().await?
+        let rows = self
+            .db()
+            .await?
             .execute(
                 "DELETE FROM client_commands WHERE client_id=$1 AND requested_at=$2",
                 &[&client_id, &requested_at],
             )
             .await
             .map(|rows| rows as usize)
-            .map_err(|error| format!("delete client command: {error}"))
+            .map_err(|error| format!("delete client command: {error}"))?;
+        if rows > 0 {
+            let now = chrono::Utc::now().to_rfc3339();
+            let _ = self
+                .db()
+                .await?
+                .execute(
+                    "UPDATE client_command_log SET expires_at=$3 WHERE client_id=$1 AND requested_at=$2 AND finished_at IS NULL",
+                    &[&client_id, &requested_at, &now],
+                )
+                .await;
+            self.promote_next_client_command(client_id).await?;
+        }
+        Ok(rows)
     }
 
-    pub async fn clear_client_command(&self, client_id: &str) -> Result<usize, String> {
-        self.db().await?
+    pub async fn ack_client_command(&self, client_id: &str) -> Result<usize, String> {
+        let rows = self
+            .db()
+            .await?
             .execute("DELETE FROM client_commands WHERE client_id=$1", &[&client_id])
             .await
             .map(|rows| rows as usize)
-            .map_err(|error| format!("clear client command: {error}"))
+            .map_err(|error| format!("ack client command: {error}"))?;
+        self.promote_next_client_command(client_id).await?;
+        Ok(rows)
+    }
+
+    pub async fn clear_client_command(&self, client_id: &str) -> Result<usize, String> {
+        let slot = self.get_client_command(client_id).await?;
+        let rows = self
+            .db()
+            .await?
+            .execute("DELETE FROM client_commands WHERE client_id=$1", &[&client_id])
+            .await
+            .map(|rows| rows as usize)
+            .map_err(|error| format!("clear client command: {error}"))?;
+        if let Some((_, _, _, requested_at, _)) = slot {
+            let now = chrono::Utc::now().to_rfc3339();
+            let _ = self
+                .db()
+                .await?
+                .execute(
+                    "UPDATE client_command_log SET expires_at=$3 WHERE client_id=$1 AND requested_at=$2 AND finished_at IS NULL AND delivered_at IS NULL",
+                    &[&client_id, &requested_at, &now],
+                )
+                .await;
+        }
+        self.promote_next_client_command(client_id).await?;
+        Ok(rows)
     }
 
     pub async fn client_command_round_trip_probe(&self) -> Result<(), String> {
@@ -1421,16 +2700,17 @@ impl PostgresStore {
             client_auth_token_hash: None,
         };
         self.register_client(&client, &[]).await?;
-        self.queue_client_command(&id, "restart", Some("{\"scope\":\"kiosk\"}"), "2026-01-01T00:00:00Z", Some("probe"))
+        let first_at = chrono::Utc::now().to_rfc3339();
+        let second_at = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        let third_at = (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+        let fourth_at = (chrono::Utc::now() + chrono::Duration::seconds(3)).to_rfc3339();
+        self.queue_client_command(&id, "restart", Some("{\"scope\":\"kiosk\"}"), &first_at, Some("probe"))
             .await?;
         let command = self.get_client_command(&id).await?.ok_or("queued command missing")?;
         if command.1 != "restart" || command.2.as_deref() != Some("{\"scope\":\"kiosk\"}") || command.4.as_deref() != Some("probe") {
             return Err("client command round-trip mismatch".into());
         }
-        let pending = self.queue_client_command(&id, "audio_set_volume", None, "2026-01-01T00:01:00Z", None).await;
-        if !matches!(pending, Err(ref error) if error == "command_pending") {
-            return Err("pending client command was not preserved".into());
-        }
+        self.queue_client_command(&id, "audio_set_volume", None, &second_at, None).await?;
         let retained = self.get_client_command(&id).await?.ok_or("retained command missing")?;
         if retained.1 != "restart" || retained.2.as_deref() != Some("{\"scope\":\"kiosk\"}") {
             return Err("pending client command changed unexpectedly".into());
@@ -1438,14 +2718,21 @@ impl PostgresStore {
         if self.delete_client_command_if_requested_at(&id, "wrong-time").await? != 0 {
             return Err("conditional command delete removed the wrong row".into());
         }
-        if self.delete_client_command_if_requested_at(&id, "2026-01-01T00:00:00Z").await? != 1 {
+        if self.delete_client_command_if_requested_at(&id, &first_at).await? != 1 {
             return Err("conditional command delete affected the wrong number of rows".into());
         }
-        self.queue_client_command(&id, "restart", None, "2026-01-01T00:02:00Z", None).await?;
+        let promoted = self.get_client_command(&id).await?.ok_or("queued follow-up command missing")?;
+        if promoted.1 != "audio_set_volume" {
+            return Err("follow-up client command was not promoted".into());
+        }
+        if self.clear_client_command(&id).await? != 1 {
+            return Err("client command clear round-trip mismatch".into());
+        }
+        self.queue_client_command(&id, "restart", None, &third_at, None).await?;
         if self.clear_client_command(&id).await? != 1 || self.get_client_command(&id).await?.is_some() {
             return Err("client command clear round-trip mismatch".into());
         }
-        self.queue_client_command(&id, "restart", None, "2026-01-01T00:03:00Z", None).await?;
+        self.queue_client_command(&id, "restart", None, &fourth_at, None).await?;
         if self.get_client_command(&id).await?.is_none() {
             return Err("client command missing before client deletion".into());
         }
@@ -1455,11 +2742,14 @@ impl PostgresStore {
         let remaining_commands: i64 = self.db().await?.query_one(
             "SELECT count(*) FROM client_commands WHERE client_id=$1", &[&id]
         ).await.map_err(|error| format!("check command cleanup: {error}"))?.col(0)?;
+        let remaining_history: i64 = self.db().await?.query_one(
+            "SELECT count(*) FROM client_command_log WHERE client_id=$1", &[&id]
+        ).await.map_err(|error| format!("check command history cleanup: {error}"))?.col(0)?;
         let remaining_cooldowns: i64 = self.db().await?.query_one(
             "SELECT count(*) FROM client_command_cooldowns WHERE client_id=$1", &[&id]
         ).await.map_err(|error| format!("check cooldown cleanup: {error}"))?.col(0)?;
-        if remaining_commands != 0 || remaining_cooldowns != 0 {
-            return Err(format!("client command cleanup left {remaining_commands} commands and {remaining_cooldowns} cooldowns"));
+        if remaining_commands != 0 || remaining_history != 0 || remaining_cooldowns != 0 {
+            return Err(format!("client command cleanup left {remaining_commands} commands, {remaining_history} history rows, and {remaining_cooldowns} cooldowns"));
         }
         Ok(())
     }
@@ -1502,6 +2792,180 @@ impl PostgresStore {
             .await
             .and_then(|row| row.try_get(0))
             .map_err(|error| format!("check client existence: {error}"))
+    }
+
+    pub async fn insert_diagnostics_bundle(
+        &self,
+        bundle_id: &str,
+        client_id: &str,
+        command_id: Option<&str>,
+        filename: &str,
+        size_bytes: i64,
+        sha256: &str,
+        created_at: &str,
+        expires_at: &str,
+        requested_by: Option<&str>,
+    ) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO client_diagnostics_bundles
+                 (bundle_id, client_id, command_id, filename, size_bytes, sha256, created_at, expires_at, requested_by)
+                 VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                &[
+                    &bundle_id,
+                    &client_id,
+                    &command_id,
+                    &filename,
+                    &size_bytes,
+                    &sha256,
+                    &created_at,
+                    &expires_at,
+                    &requested_by,
+                ],
+            )
+            .await
+            .map_err(|error| format!("insert diagnostics bundle: {error}"))?;
+        Ok(())
+    }
+
+    pub async fn list_diagnostics_bundles(
+        &self,
+        client_id: &str,
+        limit: i64,
+    ) -> Result<Vec<ClientDiagnosticsBundleRow>, String> {
+        let limit = limit.clamp(1, 200);
+        self.db()
+            .await?
+            .query(
+                "SELECT bundle_id, client_id, command_id, filename, size_bytes, sha256, created_at, expires_at, requested_by
+                 FROM client_diagnostics_bundles
+                 WHERE client_id=$1
+                 ORDER BY created_at DESC, bundle_id DESC
+                 LIMIT $2",
+                &[&client_id, &limit],
+            )
+            .await
+            .map_err(|error| format!("list diagnostics bundles: {error}"))?
+            .into_iter()
+            .map(|row| client_diagnostics_bundle_from_row(&row))
+            .collect()
+    }
+
+    pub async fn get_diagnostics_bundle(
+        &self,
+        client_id: &str,
+        bundle_id: &str,
+    ) -> Result<Option<ClientDiagnosticsBundleRow>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT bundle_id, client_id, command_id, filename, size_bytes, sha256, created_at, expires_at, requested_by
+                 FROM client_diagnostics_bundles
+                 WHERE client_id=$1 AND bundle_id=$2",
+                &[&client_id, &bundle_id],
+            )
+            .await
+            .map_err(|error| format!("get diagnostics bundle: {error}"))?
+            .map(|row| client_diagnostics_bundle_from_row(&row))
+            .transpose()
+    }
+
+    pub async fn delete_diagnostics_bundle(
+        &self,
+        client_id: &str,
+        bundle_id: &str,
+    ) -> Result<bool, String> {
+        let deleted = self
+            .db()
+            .await?
+            .execute(
+                "DELETE FROM client_diagnostics_bundles WHERE client_id=$1 AND bundle_id=$2",
+                &[&client_id, &bundle_id],
+            )
+            .await
+            .map_err(|error| format!("delete diagnostics bundle: {error}"))?;
+        Ok(deleted > 0)
+    }
+
+    pub async fn list_expired_diagnostics_bundles(
+        &self,
+        client_id: &str,
+        now: &str,
+    ) -> Result<Vec<ClientDiagnosticsBundleRow>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT bundle_id, client_id, command_id, filename, size_bytes, sha256, created_at, expires_at, requested_by
+                 FROM client_diagnostics_bundles
+                 WHERE client_id=$1 AND expires_at::timestamptz <= $2::text::timestamptz",
+                &[&client_id, &now],
+            )
+            .await
+            .map_err(|error| format!("list expired diagnostics bundles: {error}"))?
+            .into_iter()
+            .map(|row| client_diagnostics_bundle_from_row(&row))
+            .collect()
+    }
+
+    pub async fn list_all_expired_diagnostics_bundles(
+        &self,
+        now: &str,
+    ) -> Result<Vec<ClientDiagnosticsBundleRow>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT bundle_id, client_id, command_id, filename, size_bytes, sha256, created_at, expires_at, requested_by
+                 FROM client_diagnostics_bundles
+                 WHERE expires_at::timestamptz <= $1::text::timestamptz",
+                &[&now],
+            )
+            .await
+            .map_err(|error| format!("list all expired diagnostics bundles: {error}"))?
+            .into_iter()
+            .map(|row| client_diagnostics_bundle_from_row(&row))
+            .collect()
+    }
+
+    pub async fn list_overflow_diagnostics_bundles(
+        &self,
+        client_id: &str,
+        keep: i64,
+    ) -> Result<Vec<ClientDiagnosticsBundleRow>, String> {
+        let keep = keep.max(1);
+        self.db()
+            .await?
+            .query(
+                "SELECT bundle_id, client_id, command_id, filename, size_bytes, sha256, created_at, expires_at, requested_by
+                 FROM client_diagnostics_bundles
+                 WHERE client_id=$1
+                 ORDER BY created_at DESC, bundle_id DESC
+                 OFFSET $2",
+                &[&client_id, &keep],
+            )
+            .await
+            .map_err(|error| format!("list overflow diagnostics bundles: {error}"))?
+            .into_iter()
+            .map(|row| client_diagnostics_bundle_from_row(&row))
+            .collect()
+    }
+
+    pub async fn diagnostics_command_requester(
+        &self,
+        client_id: &str,
+        command_id: &str,
+    ) -> Result<Option<String>, String> {
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT requested_by FROM client_command_log WHERE client_id=$1 AND id=$2",
+                &[&client_id, &command_id],
+            )
+            .await
+            .map_err(|error| format!("lookup diagnostics command requester: {error}"))?
+            .map(|row| row.col(0))
+            .transpose()
+            .map(|value| value.flatten())
     }
 
     pub async fn get_client_auth_token_hash(&self, client_id: &str) -> Result<Option<String>, String> {
@@ -1682,6 +3146,392 @@ impl PostgresStore {
 
     pub async fn delete_user_record(&self, id: &str) -> Result<bool, String> {
         self.db().await?.execute("DELETE FROM users WHERE id=$1", &[&id]).await.map(|count| count > 0).map_err(|error| format!("delete user: {error}"))
+    }
+
+    pub async fn list_user_scopes(&self, username: &str) -> Result<Vec<crate::scope::UserScope>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT scope_type, scope_value FROM user_scopes WHERE username=$1 ORDER BY scope_type, scope_value",
+                &[&username],
+            )
+            .await
+            .map_err(|error| format!("list user scopes: {error}"))?
+            .into_iter()
+            .map(|row| {
+                Ok(crate::scope::UserScope {
+                    scope_type: row.try_get(0).map_err(|error| format!("list user scopes: {error}"))?,
+                    value: row.try_get(1).map_err(|error| format!("list user scopes: {error}"))?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn list_all_user_scopes(&self) -> Result<Vec<(String, crate::scope::UserScope)>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT username, scope_type, scope_value FROM user_scopes ORDER BY username, scope_type, scope_value LIMIT 100000",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list all user scopes: {error}"))?
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get(0).map_err(|error| format!("list all user scopes: {error}"))?,
+                    crate::scope::UserScope {
+                        scope_type: row.try_get(1).map_err(|error| format!("list all user scopes: {error}"))?,
+                        value: row.try_get(2).map_err(|error| format!("list all user scopes: {error}"))?,
+                    },
+                ))
+            })
+            .collect()
+    }
+
+    pub async fn replace_user_scopes(
+        &self,
+        username: &str,
+        scopes: &[crate::scope::UserScope],
+    ) -> Result<(), String> {
+        let mut client = self.db().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|error| format!("replace user scopes: {error}"))?;
+        tx.execute("DELETE FROM user_scopes WHERE username=$1", &[&username])
+            .await
+            .map_err(|error| format!("replace user scopes: {error}"))?;
+        for scope in scopes {
+            tx.execute(
+                "INSERT INTO user_scopes (username, scope_type, scope_value) VALUES ($1,$2,$3)",
+                &[&username, &scope.scope_type, &scope.value],
+            )
+            .await
+            .map_err(|error| format!("replace user scopes: {error}"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|error| format!("replace user scopes: {error}"))
+    }
+
+    pub async fn get_layout_created_by(&self, layout_id: &str) -> Result<Option<String>, String> {
+        self.db()
+            .await?
+            .query_opt("SELECT created_by FROM layouts WHERE id=$1", &[&layout_id])
+            .await
+            .map_err(|error| format!("get layout created_by: {error}"))?
+            .map(|row| row.try_get(0).map_err(|error| format!("get layout created_by: {error}")))
+            .transpose()
+            .map(|value| value.flatten())
+    }
+
+    pub async fn set_layout_created_by_if_empty(&self, layout_id: &str, username: &str) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE layouts SET created_by=$1 WHERE id=$2 AND (created_by IS NULL OR created_by='')",
+                &[&username, &layout_id],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("set layout created_by: {error}"))
+    }
+
+    pub async fn list_layout_ids_created_by(&self, username: &str) -> Result<HashSet<String>, String> {
+        let rows = self
+            .db()
+            .await?
+            .query("SELECT id FROM layouts WHERE created_by=$1 LIMIT 10000", &[&username])
+            .await
+            .map_err(|error| format!("list layouts created_by: {error}"))?;
+        let mut ids = HashSet::new();
+        for row in rows {
+            ids.insert(row.try_get(0).map_err(|error| format!("list layouts created_by: {error}"))?);
+        }
+        Ok(ids)
+    }
+
+    pub async fn list_display_assigned_layouts(&self) -> Result<Vec<(String, String)>, String> {
+        let rows = self
+            .db()
+            .await?
+            .query(
+                "SELECT client_id, assigned_layout_id FROM client_displays WHERE assigned_layout_id IS NOT NULL AND assigned_layout_id <> '' LIMIT 20000",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list display assigned layouts: {error}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push((
+                row.try_get(0).map_err(|error| format!("list display assigned layouts: {error}"))?,
+                row.try_get(1).map_err(|error| format!("list display assigned layouts: {error}"))?,
+            ));
+        }
+        Ok(out)
+    }
+
+    pub async fn list_layout_approval_settings(
+        &self,
+    ) -> Result<Vec<crate::layout_approvals::ApprovalSetting>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT scope_type, scope_value, require_approval FROM layout_approval_settings ORDER BY scope_type, scope_value",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list layout approval settings: {error}"))?
+            .into_iter()
+            .map(|row| {
+                Ok(crate::layout_approvals::ApprovalSetting {
+                    scope_type: row.try_get(0).map_err(|error| format!("list layout approval settings: {error}"))?,
+                    scope_value: row.try_get(1).map_err(|error| format!("list layout approval settings: {error}"))?,
+                    require_approval: row.try_get(2).map_err(|error| format!("list layout approval settings: {error}"))?,
+                })
+            })
+            .collect()
+    }
+
+    pub async fn replace_layout_approval_settings(
+        &self,
+        settings: &[crate::layout_approvals::ApprovalSetting],
+    ) -> Result<(), String> {
+        let mut client = self.db().await?;
+        let tx = client
+            .transaction()
+            .await
+            .map_err(|error| format!("replace layout approval settings: {error}"))?;
+        tx.execute("DELETE FROM layout_approval_settings", &[])
+            .await
+            .map_err(|error| format!("replace layout approval settings: {error}"))?;
+        for setting in settings {
+            tx.execute(
+                "INSERT INTO layout_approval_settings (scope_type, scope_value, require_approval) VALUES ($1,$2,$3)",
+                &[&setting.scope_type, &setting.scope_value, &setting.require_approval],
+            )
+            .await
+            .map_err(|error| format!("replace layout approval settings: {error}"))?;
+        }
+        tx.commit()
+            .await
+            .map_err(|error| format!("replace layout approval settings: {error}"))
+    }
+
+    fn approval_request_from_row(
+        row: &tokio_postgres::Row,
+    ) -> Result<crate::layout_approvals::ApprovalRequest, String> {
+        Ok(crate::layout_approvals::ApprovalRequest {
+            id: row.try_get(0).map_err(|error| format!("read approval request: {error}"))?,
+            layout_id: row.try_get(1).map_err(|error| format!("read approval request: {error}"))?,
+            revision_snapshot: row.try_get(2).map_err(|error| format!("read approval request: {error}"))?,
+            note: row.try_get(3).map_err(|error| format!("read approval request: {error}"))?,
+            submitted_by: row.try_get(4).map_err(|error| format!("read approval request: {error}"))?,
+            submitted_at: row.try_get(5).map_err(|error| format!("read approval request: {error}"))?,
+            status: row.try_get(6).map_err(|error| format!("read approval request: {error}"))?,
+            decided_by: row.try_get(7).map_err(|error| format!("read approval request: {error}"))?,
+            decided_at: row.try_get(8).map_err(|error| format!("read approval request: {error}"))?,
+            comment: row.try_get(9).map_err(|error| format!("read approval request: {error}"))?,
+            published_revision_id: row.try_get(10).map_err(|error| format!("read approval request: {error}"))?,
+        })
+    }
+
+    pub async fn insert_layout_approval_request(
+        &self,
+        request: &crate::layout_approvals::ApprovalRequest,
+    ) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "INSERT INTO layout_approval_requests (id, layout_id, revision_snapshot, note, submitted_by, submitted_at, status, decided_by, decided_at, comment, published_revision_id) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                &[
+                    &request.id,
+                    &request.layout_id,
+                    &request.revision_snapshot,
+                    &request.note,
+                    &request.submitted_by,
+                    &request.submitted_at,
+                    &request.status,
+                    &request.decided_by,
+                    &request.decided_at,
+                    &request.comment,
+                    &request.published_revision_id,
+                ],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("insert layout approval request: {error}"))
+    }
+
+    pub async fn get_layout_approval_request(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::layout_approvals::ApprovalRequest>, String> {
+        let row = self
+            .db()
+            .await?
+            .query_opt(
+                "SELECT id, layout_id, revision_snapshot, note, submitted_by, submitted_at, status, decided_by, decided_at, comment, published_revision_id FROM layout_approval_requests WHERE id=$1",
+                &[&id],
+            )
+            .await
+            .map_err(|error| format!("get layout approval request: {error}"))?;
+        row.map(|row| Self::approval_request_from_row(&row)).transpose()
+    }
+
+    pub async fn list_layout_approval_requests(
+        &self,
+        status: Option<&str>,
+    ) -> Result<Vec<crate::layout_approvals::ApprovalRequest>, String> {
+        let rows = if let Some(status) = status {
+            self.db()
+                .await?
+                .query(
+                    "SELECT id, layout_id, revision_snapshot, note, submitted_by, submitted_at, status, decided_by, decided_at, comment, published_revision_id FROM layout_approval_requests WHERE status=$1 ORDER BY submitted_at DESC LIMIT 1000",
+                    &[&status],
+                )
+                .await
+        } else {
+            self.db()
+                .await?
+                .query(
+                    "SELECT id, layout_id, revision_snapshot, note, submitted_by, submitted_at, status, decided_by, decided_at, comment, published_revision_id FROM layout_approval_requests ORDER BY submitted_at DESC LIMIT 1000",
+                    &[],
+                )
+                .await
+        }
+        .map_err(|error| format!("list layout approval requests: {error}"))?;
+        rows.iter()
+            .map(Self::approval_request_from_row)
+            .collect()
+    }
+
+    pub async fn supersede_pending_layout_approvals(
+        &self,
+        layout_id: &str,
+        decided_by: &str,
+        decided_at: &str,
+    ) -> Result<i64, String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE layout_approval_requests SET status='superseded', decided_by=$1, decided_at=$2 WHERE layout_id=$3 AND status='pending'",
+                &[&decided_by, &decided_at, &layout_id],
+            )
+            .await
+            .map(|count| count as i64)
+            .map_err(|error| format!("supersede layout approval requests: {error}"))
+    }
+
+    pub async fn decide_layout_approval_request(
+        &self,
+        id: &str,
+        status: &str,
+        decided_by: &str,
+        decided_at: &str,
+        comment: Option<&str>,
+        published_revision_id: Option<i64>,
+    ) -> Result<(), String> {
+        let updated = self
+            .db()
+            .await?
+            .execute(
+                "UPDATE layout_approval_requests SET status=$1, decided_by=$2, decided_at=$3, comment=$4, published_revision_id=$5 WHERE id=$6 AND status='pending'",
+                &[&status, &decided_by, &decided_at, &comment, &published_revision_id, &id],
+            )
+            .await
+            .map_err(|error| format!("decide layout approval request: {error}"))?;
+        if updated == 0 {
+            return Err("Approval request is no longer pending".into());
+        }
+        Ok(())
+    }
+
+    pub async fn list_layout_assignment_targets(
+        &self,
+        layout_id: &str,
+    ) -> Result<Vec<(String, Option<String>, Option<String>)>, String> {
+        let rows = self
+            .db()
+            .await?
+            .query(
+                "SELECT DISTINCT c.id, c.site, c.building
+                 FROM clients c
+                 WHERE c.assigned_layout_id=$1 OR c.active_layout_id=$1
+                 UNION
+                 SELECT DISTINCT c.id, c.site, c.building
+                 FROM client_displays d
+                 JOIN clients c ON c.id = d.client_id
+                 WHERE d.assigned_layout_id=$1",
+                &[&layout_id],
+            )
+            .await
+            .map_err(|error| format!("list layout assignment targets: {error}"))?;
+        rows.into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get(0).map_err(|error| format!("list layout assignment targets: {error}"))?,
+                    row.try_get(1).map_err(|error| format!("list layout assignment targets: {error}"))?,
+                    row.try_get(2).map_err(|error| format!("list layout assignment targets: {error}"))?,
+                ))
+            })
+            .collect()
+    }
+
+    pub async fn set_layout_publish_window(
+        &self,
+        layout_id: &str,
+        publish_at: Option<&str>,
+        expires_at: Option<&str>,
+    ) -> Result<(), String> {
+        self.db()
+            .await?
+            .execute(
+                "UPDATE layouts SET publish_at=$1, expires_at=$2 WHERE id=$3",
+                &[&publish_at, &expires_at, &layout_id],
+            )
+            .await
+            .map(|_| ())
+            .map_err(|error| format!("set layout publish window: {error}"))
+    }
+
+    pub async fn list_scope_catalog(&self) -> Result<(Vec<String>, Vec<String>, Vec<String>, Vec<(String, String)>), String> {
+        let db = self.db().await?;
+        let sites = db
+            .query("SELECT DISTINCT site FROM clients WHERE site IS NOT NULL AND site <> '' ORDER BY site LIMIT 10000", &[])
+            .await
+            .map_err(|error| format!("list scope sites: {error}"))?
+            .into_iter()
+            .map(|row| row.try_get(0).map_err(|error| format!("list scope sites: {error}")))
+            .collect::<Result<Vec<String>, _>>()?;
+        let buildings = db
+            .query("SELECT DISTINCT building FROM clients WHERE building IS NOT NULL AND building <> '' ORDER BY building LIMIT 10000", &[])
+            .await
+            .map_err(|error| format!("list scope buildings: {error}"))?
+            .into_iter()
+            .map(|row| row.try_get(0).map_err(|error| format!("list scope buildings: {error}")))
+            .collect::<Result<Vec<String>, _>>()?;
+        let clients = db
+            .query("SELECT id FROM clients ORDER BY id LIMIT 10000", &[])
+            .await
+            .map_err(|error| format!("list scope clients: {error}"))?
+            .into_iter()
+            .map(|row| row.try_get(0).map_err(|error| format!("list scope clients: {error}")))
+            .collect::<Result<Vec<String>, _>>()?;
+        let folders = db
+            .query("SELECT id, name FROM layout_folders ORDER BY name, id LIMIT 10000", &[])
+            .await
+            .map_err(|error| format!("list scope folders: {error}"))?
+            .into_iter()
+            .map(|row| {
+                Ok((
+                    row.try_get(0).map_err(|error| format!("list scope folders: {error}"))?,
+                    row.try_get(1).map_err(|error| format!("list scope folders: {error}"))?,
+                ))
+            })
+            .collect::<Result<Vec<(String, String)>, String>>()?;
+        Ok((sites, buildings, clients, folders))
     }
 
     pub async fn user_round_trip_probe(&self) -> Result<(), String> {
@@ -2108,8 +3958,8 @@ impl PostgresStore {
     pub async fn get_layout_set(&self, id: &str) -> Result<Option<LayoutSetWithItems>, String> {
         let row = self.db().await?.query_opt("SELECT id,name,shuffle,dwell_secs,created_at,updated_at FROM layout_sets WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout set: {error}"))?;
         let Some(row) = row else { return Ok(None); };
-        let entries = self.db().await?.query("SELECT id,layout_id,order_index,interval_secs FROM layout_set_entries WHERE layout_set_id=$1 ORDER BY order_index LIMIT 4096", &[&id]).await.map_err(|error| format!("get layout set entries: {error}"))?;
-        Ok(Some(LayoutSetWithItems { id: row.col(0)?, name: row.col(1)?, shuffle: row.col(2)?, dwell_secs: row.col::<i32>(3)? as u32, items: entries.into_iter().map(|entry| -> Result<_, String> { Ok(LayoutSetEntry { id: entry.col(0)?, layout_set_id: id.to_string(), layout_id: entry.col(1)?, position: entry.col::<i32>(2)? as u32, interval_secs: entry.col::<Option<i32>>(3)?.map(|value| value as u32), transition: None }) }).collect::<Result<_, String>>()?, created_at: row.col(4)?, updated_at: row.col(5)? }))
+        let entries = self.db().await?.query("SELECT id,layout_id,order_index,interval_secs,publish_at,expires_at FROM layout_set_entries WHERE layout_set_id=$1 ORDER BY order_index LIMIT 4096", &[&id]).await.map_err(|error| format!("get layout set entries: {error}"))?;
+        Ok(Some(LayoutSetWithItems { id: row.col(0)?, name: row.col(1)?, shuffle: row.col(2)?, dwell_secs: row.col::<i32>(3)? as u32, items: entries.into_iter().map(|entry| -> Result<_, String> { Ok(LayoutSetEntry { id: entry.col(0)?, layout_set_id: id.to_string(), layout_id: entry.col(1)?, position: entry.col::<i32>(2)? as u32, interval_secs: entry.col::<Option<i32>>(3)?.map(|value| value as u32), transition: None, publish_at: empty_to_none(entry.col::<Option<String>>(4)?), expires_at: empty_to_none(entry.col::<Option<String>>(5)?) }) }).collect::<Result<_, String>>()?, created_at: row.col(4)?, updated_at: row.col(5)? }))
     }
 
     pub async fn create_layout_set(&self, set: &LayoutSetWithItems) -> Result<(), String> {
@@ -2127,11 +3977,11 @@ impl PostgresStore {
             .map_err(|error| format!("create layout set: {error}"))?;
         for (position, item) in set.items.iter().enumerate() {
             let position = position as i32;
-            let interval = item.interval_secs.map(|value| value as i32);
+            let interval = item.interval_secs.unwrap_or(30) as i32;
             transaction
                 .execute(
-                    "INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs) VALUES ($1,$2,$3,$4,$5)",
-                    &[&item.id, &set.id, &item.layout_id, &position, &interval],
+                    "INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs,publish_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                    &[&item.id, &set.id, &item.layout_id, &position, &interval, &item.publish_at, &item.expires_at],
                 )
                 .await
                 .map_err(|error| format!("create layout set entry: {error}"))?;
@@ -2170,11 +4020,11 @@ impl PostgresStore {
             .map_err(|error| format!("replace layout set entries: {error}"))?;
         for (position, item) in set.items.iter().enumerate() {
             let position = position as i32;
-            let interval = item.interval_secs.map(|value| value as i32);
+            let interval = item.interval_secs.unwrap_or(30) as i32;
             transaction
                 .execute(
-                    "INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs) VALUES ($1,$2,$3,$4,$5)",
-                    &[&item.id, &set.id, &item.layout_id, &position, &interval],
+                    "INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs,publish_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+                    &[&item.id, &set.id, &item.layout_id, &position, &interval, &item.publish_at, &item.expires_at],
                 )
                 .await
                 .map_err(|error| format!("update layout set entry: {error}"))?;
@@ -2201,7 +4051,7 @@ impl PostgresStore {
         let rows = self
             .db().await?
             .query(
-                "SELECT ls.id,ls.name,ls.shuffle,ls.dwell_secs,ls.created_at,ls.updated_at,lse.layout_id,lse.order_index,lse.interval_secs FROM layout_sets ls JOIN layout_set_entries lse ON lse.layout_set_id=ls.id WHERE EXISTS (SELECT 1 FROM layout_set_entries assigned WHERE assigned.layout_set_id=ls.id AND assigned.layout_id=ANY($1::text[])) LIMIT 10000",
+                "SELECT ls.id,ls.name,ls.shuffle,ls.dwell_secs,ls.created_at,ls.updated_at,lse.layout_id,lse.order_index,lse.interval_secs,lse.publish_at,lse.expires_at,lse.id FROM layout_sets ls JOIN layout_set_entries lse ON lse.layout_set_id=ls.id WHERE EXISTS (SELECT 1 FROM layout_set_entries assigned WHERE assigned.layout_set_id=ls.id AND assigned.layout_id=ANY($1::text[])) LIMIT 10000",
                 &[&layout_ids],
             )
             .await
@@ -2211,12 +4061,14 @@ impl PostgresStore {
             let set_id: String = row.col(0)?;
             let layout_id: String = row.col(6)?;
             let entry = LayoutSetEntry {
-                id: format!("{set_id}-{layout_id}"),
+                id: row.col::<String>(11).unwrap_or_else(|_| format!("{set_id}-{layout_id}")),
                 layout_set_id: set_id.clone(),
                 layout_id,
                 position: row.col::<i32>(7)? as u32,
                 interval_secs: row.col::<Option<i32>>(8)?.map(|value| value as u32),
                 transition: None,
+                publish_at: empty_to_none(row.col::<Option<String>>(9)?),
+                expires_at: empty_to_none(row.col::<Option<String>>(10)?),
             };
             let name: String = row.col(1)?;
             let shuffle: bool = row.col(2)?;
@@ -2254,8 +4106,8 @@ impl PostgresStore {
         let position = entry.position as i32;
         let interval = entry.interval_secs.unwrap_or(30) as i32;
         transaction.execute(
-            "INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs) VALUES ($1,$2,$3,$4,$5)",
-            &[&id, &layout_set_id, &entry.layout_id, &position, &interval],
+            "INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs,publish_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)",
+            &[&id, &layout_set_id, &entry.layout_id, &position, &interval, &entry.publish_at, &entry.expires_at],
         ).await.map_err(|error| format!("add layout set entry: {error}"))?;
         let now = chrono::Utc::now().to_rfc3339();
         transaction.execute("UPDATE layout_sets SET updated_at=$1 WHERE id=$2", &[&now, &layout_set_id]).await.map_err(|error| format!("update layout set entry timestamp: {error}"))?;
@@ -2272,6 +4124,18 @@ impl PostgresStore {
         if let Some(interval_secs) = update.interval_secs {
             transaction.execute("UPDATE layout_set_entries SET interval_secs=$1 WHERE id=$2", &[&(interval_secs as i32), &entry_id]).await.map_err(|error| format!("update layout set entry interval: {error}"))?;
         }
+        if update.clear_publish_at {
+            transaction.execute("UPDATE layout_set_entries SET publish_at=NULL WHERE id=$1", &[&entry_id]).await.map_err(|error| format!("clear layout set entry publish_at: {error}"))?;
+        } else if let Some(publish_at) = update.publish_at.as_deref() {
+            let publish_at = if publish_at.trim().is_empty() { None } else { Some(publish_at.to_string()) };
+            transaction.execute("UPDATE layout_set_entries SET publish_at=$1 WHERE id=$2", &[&publish_at, &entry_id]).await.map_err(|error| format!("update layout set entry publish_at: {error}"))?;
+        }
+        if update.clear_expires_at {
+            transaction.execute("UPDATE layout_set_entries SET expires_at=NULL WHERE id=$1", &[&entry_id]).await.map_err(|error| format!("clear layout set entry expires_at: {error}"))?;
+        } else if let Some(expires_at) = update.expires_at.as_deref() {
+            let expires_at = if expires_at.trim().is_empty() { None } else { Some(expires_at.to_string()) };
+            transaction.execute("UPDATE layout_set_entries SET expires_at=$1 WHERE id=$2", &[&expires_at, &entry_id]).await.map_err(|error| format!("update layout set entry expires_at: {error}"))?;
+        }
         transaction.commit().await.map_err(|error| format!("commit layout set entry update: {error}"))?;
         Ok(())
     }
@@ -2286,7 +4150,7 @@ impl PostgresStore {
         for item in &entries {
             let position = item.position as i32;
             let interval = item.interval_secs.unwrap_or(30) as i32;
-            transaction.execute("INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs) VALUES ($1,$2,$3,$4,$5)", &[&item.id, &layout_set_id, &item.layout_id, &position, &interval]).await.map_err(|error| format!("insert replacement layout set entry: {error}"))?;
+            transaction.execute("INSERT INTO layout_set_entries (id,layout_set_id,layout_id,order_index,interval_secs,publish_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7)", &[&item.id, &layout_set_id, &item.layout_id, &position, &interval, &item.publish_at, &item.expires_at]).await.map_err(|error| format!("insert replacement layout set entry: {error}"))?;
         }
         let now = chrono::Utc::now().to_rfc3339();
         transaction.execute("UPDATE layout_sets SET updated_at=$1 WHERE id=$2", &[&now, &layout_set_id]).await.map_err(|error| format!("update replaced layout set timestamp: {error}"))?;
@@ -2300,14 +4164,14 @@ impl PostgresStore {
         let set_id = format!("__postgres_layout_set_probe_{}", Uuid::new_v4());
         self.db().await?.execute("INSERT INTO layouts (id,name,created_at,updated_at) VALUES ($1,$2,$3,$4)", &[&layout_id, &"Set item probe", &"2026-01-01T00:00:00Z", &"2026-01-01T00:00:00Z"]).await.map_err(|error| format!("create set probe layout: {error}"))?;
         self.db().await?.execute("INSERT INTO layouts (id,name,created_at,updated_at) VALUES ($1,$2,$3,$4)", &[&layout_id_two, &"Set item probe two", &"2026-01-01T00:00:00Z", &"2026-01-01T00:00:00Z"]).await.map_err(|error| format!("create second set probe layout: {error}"))?;
-        let set = LayoutSetWithItems { id: set_id.clone(), name: "PostgreSQL layout set probe".into(), shuffle: true, dwell_secs: 45, items: vec![LayoutSetEntry { id: format!("{set_id}-entry"), layout_set_id: set_id.clone(), layout_id: layout_id.clone(), position: 0, interval_secs: Some(12), transition: None }], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into() };
+        let set = LayoutSetWithItems { id: set_id.clone(), name: "PostgreSQL layout set probe".into(), shuffle: true, dwell_secs: 45, items: vec![LayoutSetEntry { id: format!("{set_id}-entry"), layout_set_id: set_id.clone(), layout_id: layout_id.clone(), position: 0, interval_secs: Some(12), transition: None, publish_at: None, expires_at: None }], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into() };
         self.create_layout_set(&set).await?;
         let stored = self.get_layout_set(&set_id).await?.ok_or("layout set missing")?;
         if stored.name != set.name || !stored.shuffle || stored.dwell_secs != 45 || stored.items.len() != 1 || stored.items[0].interval_secs != Some(12) { return Err("layout set round-trip mismatch".into()); }
-        self.add_layout_set_entry(&set_id, &AddLayoutSetEntry { layout_id: layout_id_two.clone(), position: 1, interval_secs: Some(18) }).await?;
+        self.add_layout_set_entry(&set_id, &AddLayoutSetEntry { layout_id: layout_id_two.clone(), position: 1, interval_secs: Some(18), publish_at: None, expires_at: None }).await?;
         let with_entry = self.get_layout_set(&set_id).await?.ok_or("layout set entry missing")?;
         if with_entry.items.len() != 2 { return Err("layout set entry add mismatch".into()); }
-        self.update_layout_set_entry(&with_entry.items[1].id, &UpdateLayoutSetEntry { position: Some(3), interval_secs: Some(20) }).await?;
+        self.update_layout_set_entry(&with_entry.items[1].id, &UpdateLayoutSetEntry { position: Some(3), interval_secs: Some(20), publish_at: None, expires_at: None, clear_publish_at: false, clear_expires_at: false }).await?;
         let indexed = self.get_layout_set(&set_id).await?.ok_or("updated layout set entry missing")?;
         if indexed.items.iter().find(|item| item.id == with_entry.items[1].id).and_then(|item| item.interval_secs) != Some(20) { return Err("layout set entry update mismatch".into()); }
         let matching = self.get_layout_sets_for_layouts(&[layout_id.clone(), layout_id_two.clone()]).await?;
@@ -2350,11 +4214,11 @@ impl PostgresStore {
             if trimmed.is_empty() { None } else { serde_json::from_str(trimmed).ok() }
         });
         let kind = row.col::<Option<String>>(13)?.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| if row.col::<bool>(2).unwrap_or(false) { "interactive".into() } else { "signage".into() });
-        Ok(Layout { id: row.col(0)?, name: row.col(1)?, interactive: row.col(2)?, page_type: row.col(3)?, timing_mode: row.col(4)?, duration: row.col::<i32>(5)?.max(1), shuffle: row.col(6)?, canvas_orientation: row.col(7)?, folder_id: row.col(8)?, items, created_at: row.col(10)?, updated_at: row.col(11)?, widgets: Vec::new(), data_capture: None, interactive_theme, kind })
+        Ok(Layout { id: row.col(0)?, name: row.col(1)?, interactive: row.col(2)?, page_type: row.col(3)?, timing_mode: row.col(4)?, duration: row.col::<i32>(5)?.max(1), shuffle: row.col(6)?, canvas_orientation: row.col(7)?, folder_id: row.col(8)?, items, created_at: row.col(10)?, updated_at: row.col(11)?, widgets: Vec::new(), data_capture: None, interactive_theme, kind, publish_at: empty_to_none(row.col::<Option<String>>(14).ok().flatten()), expires_at: empty_to_none(row.col::<Option<String>>(15).ok().flatten()) })
     }
 
     pub async fn list_layouts(&self) -> Result<Vec<Layout>, String> {
-        let rows = self.db().await?.query("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at, interactive_theme, kind FROM layouts ORDER BY updated_at DESC LIMIT 10000", &[]).await.map_err(|error| format!("list layouts: {error}"))?;
+        let rows = self.db().await?.query("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at, interactive_theme, kind, publish_at, expires_at FROM layouts ORDER BY updated_at DESC LIMIT 10000", &[]).await.map_err(|error| format!("list layouts: {error}"))?;
         let mut layouts = Vec::with_capacity(rows.len());
         for row in rows {
             let mut layout = Self::layout_from_row(&row)?;
@@ -2365,7 +4229,7 @@ impl PostgresStore {
     }
 
     pub async fn get_layout(&self, id: &str) -> Result<Option<Layout>, String> {
-        let row = self.db().await?.query_opt("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at, interactive_theme, kind FROM layouts WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout: {error}"))?;
+        let row = self.db().await?.query_opt("SELECT id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, folder_id, items, created_at, updated_at, interactive_theme, kind, publish_at, expires_at FROM layouts WHERE id=$1", &[&id]).await.map_err(|error| format!("get layout: {error}"))?;
         match row {
             Some(row) => { let mut layout = Self::layout_from_row(&row)?; layout.widgets = self.load_layout_widgets(&layout.id).await?; Ok(Some(layout)) }
             None => Ok(None),
@@ -2376,7 +4240,7 @@ impl PostgresStore {
         let items = serde_json::to_string(&layout.items).map_err(|error| format!("encode layout items: {error}"))?;
         let interactive_theme = layout.interactive_theme.as_ref().map(|value| value.to_string());
         let kind = if layout.kind.trim().is_empty() { if layout.interactive { "interactive" } else { "signage" } } else { layout.kind.as_str() };
-        self.db().await?.execute("INSERT INTO layouts (id,name,interactive,page_type,timing_mode,duration,shuffle,canvas_orientation,folder_id,items,created_at,updated_at,interactive_theme,kind) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, interactive=EXCLUDED.interactive, page_type=EXCLUDED.page_type, timing_mode=EXCLUDED.timing_mode, duration=EXCLUDED.duration, shuffle=EXCLUDED.shuffle, canvas_orientation=EXCLUDED.canvas_orientation, folder_id=EXCLUDED.folder_id, items=EXCLUDED.items, updated_at=EXCLUDED.updated_at, interactive_theme=EXCLUDED.interactive_theme, kind=EXCLUDED.kind", &[&layout.id, &layout.name, &layout.interactive, &layout.page_type, &layout.timing_mode, &layout.duration, &layout.shuffle, &layout.canvas_orientation, &layout.folder_id, &items, &layout.created_at, &layout.updated_at, &interactive_theme, &kind]).await.map_err(|error| format!("save layout: {error}"))?;
+        self.db().await?.execute("INSERT INTO layouts (id,name,interactive,page_type,timing_mode,duration,shuffle,canvas_orientation,folder_id,items,created_at,updated_at,interactive_theme,kind,publish_at,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, interactive=EXCLUDED.interactive, page_type=EXCLUDED.page_type, timing_mode=EXCLUDED.timing_mode, duration=EXCLUDED.duration, shuffle=EXCLUDED.shuffle, canvas_orientation=EXCLUDED.canvas_orientation, folder_id=EXCLUDED.folder_id, items=EXCLUDED.items, updated_at=EXCLUDED.updated_at, interactive_theme=EXCLUDED.interactive_theme, kind=EXCLUDED.kind, publish_at=EXCLUDED.publish_at, expires_at=EXCLUDED.expires_at", &[&layout.id, &layout.name, &layout.interactive, &layout.page_type, &layout.timing_mode, &layout.duration, &layout.shuffle, &layout.canvas_orientation, &layout.folder_id, &items, &layout.created_at, &layout.updated_at, &interactive_theme, &kind, &layout.publish_at, &layout.expires_at]).await.map_err(|error| format!("save layout: {error}"))?;
         self.db().await?.execute("DELETE FROM widgets WHERE layout_id=$1", &[&layout.id]).await.map_err(|error| format!("replace layout widgets: {error}"))?;
         for widget in &layout.widgets {
             let widget_type = serde_json::to_value(&widget.widget_type).map_err(|error| format!("encode widget type: {error}"))?.as_str().unwrap_or("text").to_string();
@@ -2409,7 +4273,15 @@ impl PostgresStore {
 
     pub async fn get_published_layout(&self, layout_id: &str) -> Result<Option<Layout>, String> {
         let row = self.db().await?.query_opt("SELECT snapshot FROM layout_revisions WHERE layout_id=$1 ORDER BY revision DESC LIMIT 1", &[&layout_id]).await.map_err(|error| format!("get published layout: {error}"))?;
-        row.map(|row| serde_json::from_str(row.col::<&str>(0)?).map_err(|error| format!("decode published layout: {error}"))).transpose()
+        let Some(row) = row else { return Ok(None); };
+        let mut layout: Layout = serde_json::from_str(row.col::<&str>(0)?).map_err(|error| format!("decode published layout: {error}"))?;
+        // Publish/expiry windows live on the draft row so operators can change
+        // them without republishing the visual snapshot.
+        if let Some(draft) = self.get_layout(layout_id).await? {
+            layout.publish_at = draft.publish_at;
+            layout.expires_at = draft.expires_at;
+        }
+        Ok(Some(layout))
     }
 
     pub async fn delete_layout(&self, id: &str) -> Result<(), String> {
@@ -2422,7 +4294,7 @@ impl PostgresStore {
     pub async fn layout_round_trip_probe(&self) -> Result<(), String> {
         let id = format!("__postgres_layout_probe_{}", Uuid::new_v4());
         let widget = Widget { id: "probe-widget".into(), widget_type: WidgetType::Text, x: 0.1, y: 0.2, w: 0.5, h: 0.3, z: 1, props: serde_json::json!({"text": "hello"}) };
-        let layout = Layout { id: id.clone(), name: "PostgreSQL layout probe".into(), widgets: vec![widget], interactive: true, canvas_orientation: "portrait".into(), folder_id: None, page_type: "single".into(), timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into(), data_capture: None, interactive_theme: Some(serde_json::json!({"version": 1, "preset": "dark"})), kind: "interactive".into() };
+        let layout = Layout { id: id.clone(), name: "PostgreSQL layout probe".into(), widgets: vec![widget], interactive: true, canvas_orientation: "portrait".into(), folder_id: None, page_type: "single".into(), timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![], created_at: "2026-01-01T00:00:00Z".into(), updated_at: "2026-01-01T00:00:00Z".into(), data_capture: None, interactive_theme: Some(serde_json::json!({"version": 1, "preset": "dark"})), kind: "interactive".into(), publish_at: None, expires_at: None };
         self.save_layout(&layout).await?;
         let stored = self.get_layout(&id).await?.ok_or("layout missing")?;
         if stored.name != layout.name || !stored.interactive || stored.canvas_orientation != "portrait" || stored.widgets.len() != 1 || stored.widgets[0].widget_type != WidgetType::Text || stored.widgets[0].props["text"] != "hello" || stored.interactive_theme.as_ref().and_then(|value| value.get("version")).and_then(|value| value.as_i64()) != Some(1) || !self.list_layouts().await?.iter().any(|item| item.id == id && item.interactive_theme.as_ref().and_then(|value| value.get("preset")).and_then(|value| value.as_str()) == Some("dark")) { return Err("layout round-trip mismatch".into()); }
@@ -2585,7 +4457,7 @@ impl PostgresStore {
     pub async fn list_registered_clients(&self) -> Result<Vec<RegisteredClientTuple>, String> {
         self.db().await?
             .query(
-                "SELECT id, name, address, role, version, uptime_seconds, cpu_usage, memory_used, memory_total, disk_used, disk_total, active_layout_id, assigned_layout_id, last_seen, enrolled, last_command_result, last_command_at, max_displays, installer_detected_max_displays, touch_binding, theme, is_virtual FROM clients ORDER BY last_seen DESC LIMIT 10000",
+                "SELECT id, name, address, role, version, uptime_seconds, cpu_usage, memory_used, memory_total, disk_used, disk_total, active_layout_id, assigned_layout_id, last_seen, enrolled, last_command_result, last_command_at, max_displays, installer_detected_max_displays, touch_binding, theme, is_virtual, site, building FROM clients ORDER BY last_seen DESC LIMIT 10000",
                 &[],
             )
             .await
@@ -2597,7 +4469,7 @@ impl PostgresStore {
     pub async fn get_registered_client(&self, id: &str) -> Result<Option<RegisteredClientTuple>, String> {
         self.db().await?
             .query_opt(
-                "SELECT id, name, address, role, version, uptime_seconds, cpu_usage, memory_used, memory_total, disk_used, disk_total, active_layout_id, assigned_layout_id, last_seen, enrolled, last_command_result, last_command_at, max_displays, installer_detected_max_displays, touch_binding, theme, is_virtual FROM clients WHERE id = $1",
+                "SELECT id, name, address, role, version, uptime_seconds, cpu_usage, memory_used, memory_total, disk_used, disk_total, active_layout_id, assigned_layout_id, last_seen, enrolled, last_command_result, last_command_at, max_displays, installer_detected_max_displays, touch_binding, theme, is_virtual, site, building FROM clients WHERE id = $1",
                 &[&id],
             )
             .await
@@ -2673,6 +4545,98 @@ impl PostgresStore {
             .await
             .map(|rows| rows as usize)
             .map_err(|error| format!("set display control method: {error}"))
+    }
+
+    pub async fn persist_display_watchdog_health(
+        &self,
+        client_id: &str,
+        samples: &[crate::display_watchdog::WatchdogDisplayHealth],
+    ) -> Result<(), String> {
+        if samples.is_empty() {
+            return Ok(());
+        }
+        let client = self.db().await?;
+        for sample in samples {
+            let display_index = sample.display_index as i32;
+            client
+                .execute(
+                    "UPDATE client_displays SET health=$1, health_since=$2, watchdog_last_recovery=$3, watchdog_reason=$4 WHERE client_id=$5 AND display_index=$6",
+                    &[
+                        &sample.health,
+                        &sample.health_since,
+                        &sample.last_recovery_at,
+                        &sample.reason,
+                        &client_id,
+                        &display_index,
+                    ],
+                )
+                .await
+                .map_err(|error| format!("persist display watchdog health: {error}"))?;
+        }
+        Ok(())
+    }
+
+    pub async fn get_display_watchdog_static(
+        &self,
+        client_id: &str,
+        display_index: i64,
+    ) -> Result<Option<bool>, String> {
+        let display_index = display_index as i32;
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT watchdog_static FROM client_displays WHERE client_id=$1 AND display_index=$2",
+                &[&client_id, &display_index],
+            )
+            .await
+            .map_err(|error| format!("get display watchdog_static: {error}"))?
+            .map(|row| row.col::<Option<bool>>(0).map(|value| value.unwrap_or(false)))
+            .transpose()
+    }
+
+    pub async fn set_display_watchdog_static(
+        &self,
+        client_id: &str,
+        display_index: i64,
+        watchdog_static: bool,
+    ) -> Result<usize, String> {
+        let display_index = display_index as i32;
+        self.db()
+            .await?
+            .execute(
+                "UPDATE client_displays SET watchdog_static=$1 WHERE client_id=$2 AND display_index=$3",
+                &[&watchdog_static, &client_id, &display_index],
+            )
+            .await
+            .map(|rows| rows as usize)
+            .map_err(|error| format!("set display watchdog_static: {error}"))
+    }
+
+    pub async fn get_display_watchdog_state(
+        &self,
+        client_id: &str,
+        display_index: i64,
+    ) -> Result<Option<(Option<String>, Option<String>, Option<String>, bool, Option<String>)>, String>
+    {
+        let display_index = display_index as i32;
+        self.db()
+            .await?
+            .query_opt(
+                "SELECT health, health_since, watchdog_last_recovery, watchdog_static, watchdog_reason FROM client_displays WHERE client_id=$1 AND display_index=$2",
+                &[&client_id, &display_index],
+            )
+            .await
+            .map_err(|error| format!("get display watchdog state: {error}"))?
+            .map(|row| -> Result<_, String> {
+                Ok((
+                    row.col(0)?,
+                    row.col(1)?,
+                    row.col(2)?,
+                    row.col::<Option<bool>>(3)?.unwrap_or(false),
+                    row.col(4)?,
+                ))
+            })
+            .transpose()
     }
 
     pub async fn set_display_orientation(
@@ -2842,6 +4806,10 @@ impl PostgresStore {
             .execute("DELETE FROM client_heartbeats WHERE client_id=$1", &[&client_id])
             .await
             .map_err(|error| format!("delete client heartbeats: {error}"))?;
+        transaction
+            .execute("DELETE FROM client_addon_status WHERE client_id=$1", &[&client_id])
+            .await
+            .map_err(|error| format!("delete client addon status: {error}"))?;
         let deleted = transaction
             .execute("DELETE FROM clients WHERE id=$1", &[&client_id])
             .await
@@ -2888,6 +4856,10 @@ impl PostgresStore {
             .execute("DELETE FROM client_heartbeats WHERE client_id=$1", &[&client_id])
             .await
             .map_err(|error| format!("delete virtual client heartbeats: {error}"))?;
+        transaction
+            .execute("DELETE FROM client_addon_status WHERE client_id=$1", &[&client_id])
+            .await
+            .map_err(|error| format!("delete virtual client addon status: {error}"))?;
         let deleted = transaction
             .execute("DELETE FROM clients WHERE id=$1", &[&client_id])
             .await
@@ -2942,7 +4914,7 @@ impl PostgresStore {
         let rows = self
             .db().await?
             .query(
-                "SELECT client_id, display_index, connector, label, width, height, refresh_rate, enabled, assigned_layout_id, active_layout_id, last_seen, last_error, orientation, control_method, display_key, gpu, gpu_driver, drm_device FROM client_displays WHERE client_id=$1 ORDER BY display_index ASC LIMIT 4096",
+                "SELECT client_id, display_index, connector, label, width, height, refresh_rate, enabled, assigned_layout_id, active_layout_id, last_seen, last_error, orientation, control_method, display_key, gpu, gpu_driver, drm_device, health, health_since, watchdog_last_recovery, watchdog_static, watchdog_reason FROM client_displays WHERE client_id=$1 ORDER BY display_index ASC LIMIT 4096",
                 &[&client_id],
             )
             .await
@@ -2969,6 +4941,11 @@ impl PostgresStore {
                     gpu: row.col(15)?,
                     gpu_driver: row.col(16)?,
                     drm_device: row.col(17)?,
+                    health: row.col(18)?,
+                    health_since: row.col(19)?,
+                    watchdog_last_recovery: row.col(20)?,
+                    watchdog_static: row.col::<Option<bool>>(21)?.unwrap_or(false),
+                    watchdog_reason: row.col(22)?,
                 })
             })
             .collect::<Result<Vec<_>, String>>()?;
@@ -3094,16 +5071,11 @@ impl PostgresStore {
         Ok(())
     }
 
-    pub async fn register_client(
-        &self,
+    async fn persist_client_registration(
+        transaction: &tokio_postgres::Transaction<'_>,
         client: &ClientRegistration,
         displays: &[ClientDisplayRegistration],
     ) -> Result<(), String> {
-        let mut transaction_client = self.db().await?;
-        let transaction = transaction_client
-            .transaction()
-            .await
-            .map_err(|error| format!("begin client registration: {error}"))?;
         let version = client.version.as_deref();
         let active_layout_id = client.active_layout_id.as_deref();
         let last_command_result = client.last_command_result.as_deref();
@@ -3209,6 +5181,20 @@ impl PostgresStore {
                 .await
                 .map_err(|error| format!("register client display: {error}"))?;
         }
+        Ok(())
+    }
+
+    pub async fn register_client(
+        &self,
+        client: &ClientRegistration,
+        displays: &[ClientDisplayRegistration],
+    ) -> Result<(), String> {
+        let mut transaction_client = self.db().await?;
+        let transaction = transaction_client
+            .transaction()
+            .await
+            .map_err(|error| format!("begin client registration: {error}"))?;
+        Self::persist_client_registration(&transaction, client, displays).await?;
         // Commit through the Transaction handle: a raw "COMMIT" leaves the handle thinking it is
         // still open, so its Drop sent a ROLLBACK and PostgreSQL logged "there is no transaction in
         // progress" on every heartbeat.
@@ -3216,6 +5202,29 @@ impl PostgresStore {
             .commit()
             .await
             .map_err(|error| format!("commit client registration: {error}"))
+    }
+
+    /// Persist many buffered heartbeats in one transaction: clients last_seen/metrics,
+    /// display upserts, and client_heartbeats history rows.
+    pub async fn flush_buffered_heartbeats(
+        &self,
+        entries: &[(ClientRegistration, Vec<ClientDisplayRegistration>)],
+    ) -> Result<(), String> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut transaction_client = self.db().await?;
+        let transaction = transaction_client
+            .transaction()
+            .await
+            .map_err(|error| format!("begin heartbeat flush: {error}"))?;
+        for (client, displays) in entries {
+            Self::persist_client_registration(&transaction, client, displays).await?;
+        }
+        transaction
+            .commit()
+            .await
+            .map_err(|error| format!("commit heartbeat flush: {error}"))
     }
 
     pub async fn client_registration_round_trip_probe(&self) -> Result<(), String> {
@@ -3300,6 +5309,8 @@ impl PostgresStore {
             created_at: "1970-01-01T00:00:00Z".into(),
             file_path: "/var/tmp/postgres-probe.tar.gz".into(),
             size_bytes: 1,
+            consistency_mode: None,
+            consistent_read_only: None,
         };
         self.insert_backup(&backup).await?;
         let path = self.get_backup_file_path(&id).await?;
@@ -3314,26 +5325,9 @@ impl PostgresStore {
     }
 }
 
-pub async fn apply_initial_schema() -> Result<(), String> {
-    apply_initial_schema_at(&configured_database_url()?).await
-}
-
-/// Create or upgrade the schema in the database at `url`.
-pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
-    let mut client = connect_url(url).await?;
-    client
-        .batch_execute("CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
-        .await
-        .map_err(|error| format!("PostgreSQL migration ledger failed: {error}"))?;
-    let transaction = client
-        .transaction()
-        .await
-        .map_err(|error| format!("begin PostgreSQL migrations: {error}"))?;
-    transaction
-        .query_one("SELECT pg_advisory_xact_lock(hashtextextended('screentra.schema_migrations', 0))", &[])
-        .await
-        .map_err(|error| format!("lock PostgreSQL migrations: {error}"))?;
-    for (version, sql) in [
+/// Ordered schema migrations this binary knows how to apply.
+pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
+    &[
         ("0001_initial", INITIAL_SCHEMA),
         ("0002_runtime_columns", RUNTIME_COLUMNS_MIGRATION),
         ("0003_addon_storage", ADDON_STORAGE_MIGRATION),
@@ -3364,8 +5358,53 @@ pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
         ("0026_label_templates", LABEL_TEMPLATES_MIGRATION),
         ("0027_print_triggers_jobs", PRINT_TRIGGERS_JOBS_MIGRATION),
         ("0028_page_templates", PAGE_TEMPLATES_MIGRATION),
-        ("0029_hall_pass", HALL_PASS_MIGRATION),
-    ] {
+        ("0029_media_objects", MEDIA_OBJECTS_MIGRATION),
+        ("0030_client_addon_status", CLIENT_ADDON_STATUS_MIGRATION),
+        ("0031_server_runtime_state", SERVER_RUNTIME_STATE_MIGRATION),
+        ("0032_client_site_tags", CLIENT_SITE_TAGS_MIGRATION),
+        ("0033_client_command_history", CLIENT_COMMAND_HISTORY_MIGRATION),
+        ("0034_content_expiry", CONTENT_EXPIRY_MIGRATION),
+        ("0035_client_display_health", CLIENT_DISPLAY_HEALTH_MIGRATION),
+        ("0036_client_diagnostics_bundles", CLIENT_DIAGNOSTICS_BUNDLES_MIGRATION),
+        ("0037_client_update_rings", CLIENT_UPDATE_RINGS_MIGRATION),
+        ("0038_client_update_results", CLIENT_UPDATE_RESULTS_MIGRATION),
+        ("0039_client_prefetch_status", CLIENT_PREFETCH_STATUS_MIGRATION),
+        ("0040_emergency_alerts", EMERGENCY_ALERTS_MIGRATION),
+        ("0041_emergency_webhooks", EMERGENCY_WEBHOOKS_MIGRATION),
+        ("0042_user_scopes", USER_SCOPES_MIGRATION),
+        ("0043_layout_approvals", LAYOUT_APPROVALS_MIGRATION),
+        ("0044_emergency_cap_feeds", EMERGENCY_CAP_FEEDS_MIGRATION),
+        ("0045_hall_pass", HALL_PASS_MIGRATION),
+    ]
+}
+
+/// Migration IDs this binary can apply, in ledger order.
+pub fn known_schema_migration_ids() -> Vec<&'static str> {
+    schema_migrations().iter().map(|(version, _)| *version).collect()
+}
+
+pub async fn apply_initial_schema() -> Result<(), String> {
+    apply_initial_schema_at(&configured_database_url()?).await
+}
+
+/// Create or upgrade the schema in the database at `url`.
+pub async fn apply_initial_schema_at(url: &str) -> Result<(), String> {
+    let mut client = connect_url(url).await?;
+    client
+        .batch_execute("CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
+        .await
+        .map_err(|error| format!("PostgreSQL migration ledger failed: {error}"))?;
+    let transaction = client
+        .transaction()
+        .await
+        .map_err(|error| format!("begin PostgreSQL migrations: {error}"))?;
+    transaction
+        .query_one("SELECT pg_advisory_xact_lock(hashtextextended('screentra.schema_migrations', 0))", &[])
+        .await
+        .map_err(|error| format!("lock PostgreSQL migrations: {error}"))?;
+    for (version, sql) in schema_migrations() {
+        let version = *version;
+        let sql = *sql;
         let applied = transaction
             .query_opt("SELECT 1 FROM schema_migrations WHERE version=$1", &[&version])
             .await
@@ -3458,7 +5497,7 @@ mod repository_tests;
 pub type RegisteredClientTuple = (
     String, String, String, String, Option<String>, Option<i64>, Option<f32>, Option<i64>, Option<i64>,
     Option<i64>, Option<i64>, Option<String>, Option<String>, String, i64, Option<String>, Option<String>,
-    Option<i64>, Option<i64>, Option<String>, Option<String>, i64,
+    Option<i64>, Option<i64>, Option<String>, Option<String>, i64, Option<String>, Option<String>,
 );
 
 fn registered_client_tuple(row: &tokio_postgres::Row) -> PgResult<RegisteredClientTuple> {
@@ -3485,5 +5524,7 @@ fn registered_client_tuple(row: &tokio_postgres::Row) -> PgResult<RegisteredClie
         row.try_get(19)?,
         row.try_get(20)?,
         if row.try_get::<_, bool>(21)? { 1 } else { 0 },
+        row.try_get(22)?,
+        row.try_get(23)?,
     ))
 }

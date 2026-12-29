@@ -1,12 +1,13 @@
 /* Google Workspace directory (core settings, not an add-on).
- * The service-account JSON and the OAuth client secret are write-only:
- * the server never sends them back. Sign in with Google is stored but not used. */
+ * Lives in System → Google Workspace. The service-account JSON and the OAuth
+ * client secret are write-only: the server never sends them back. Sign in with
+ * Google is stored but not used. */
 (function () {
   'use strict';
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const root = () => document.getElementById('google-directory-root');
   const input = 'width:100%;padding:.45rem .6rem;border-radius:6px;border:1px solid var(--border,#444);background:var(--bg-input,#111);color:inherit;box-sizing:border-box;';
-  const S = { settings: null, keyText: '' };
+  const S = { settings: null, keyText: '', loaded: false, loading: false };
 
   async function api(method, url, body) {
     const init = { method, headers: {} };
@@ -45,8 +46,9 @@
   function frame(settings) {
     const oauth = (settings && settings.oauth) || {};
     const interval = String((settings && settings.sync_interval_secs) || 900);
-    root().innerHTML = `<div style="max-width:820px;">
-      <h2 style="margin:0 0 .25rem;">Google Workspace</h2>
+    const el = root();
+    if (!el) return;
+    el.innerHTML = `<div>
       <p style="margin:0 0 1rem;color:var(--text-dim,#888);font-size:.9rem;">Sync the staff directory so a kiosk sign-out form can offer names after a few characters. Players never talk to Google; only this server does. The key is encrypted on disk and is not shown again after you save it.</p>
       <div id="gd-flash" role="status" style="min-height:1.2em;margin-bottom:.75rem;font-size:.85rem;"></div>
       <div class="sys-card" style="padding:1rem 1.25rem;margin-bottom:1rem;">
@@ -107,6 +109,7 @@
     document.getElementById('gd-test').onclick = () => run('test');
     document.getElementById('gd-sync').onclick = () => run('sync');
     document.getElementById('gd-oauth-save').onclick = () => save(false);
+    S.loaded = true;
   }
 
   function formBody(clearKey) {
@@ -144,17 +147,27 @@
     } catch (e) { flash(e.message, true); }
   }
 
-  async function load() {
+  function hasForm() {
+    const el = root();
+    return !!(el && el.querySelector('#gd-save'));
+  }
+
+  async function load(force) {
     const el = root();
     if (!el) return;
-    el.innerHTML = '<p>Loading…</p>';
+    if (!force && (S.loading || (S.loaded && hasForm()))) return;
+    S.loading = true;
+    if (!hasForm()) el.innerHTML = '<p>Loading…</p>';
     try {
       S.settings = await api('GET', '/api/google-directory');
       frame(S.settings);
     } catch (e) {
-      el.innerHTML = `<div class="sys-card" style="padding:1rem 1.25rem;"><h2 style="margin:0 0 .5rem;">Google Workspace</h2><p style="color:#fca5a5;">${esc(e.message)}</p></div>`;
+      S.loaded = false;
+      el.innerHTML = `<div class="sys-card" style="padding:1rem 1.25rem;"><p style="color:#fca5a5;margin:0;">${esc(e.message)}</p></div>`;
+    } finally {
+      S.loading = false;
     }
   }
 
-  window.GoogleDirectoryAdmin = { load };
+  window.GoogleDirectoryAdmin = { load, isLoaded: () => S.loaded && hasForm() };
 })();

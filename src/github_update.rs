@@ -511,67 +511,78 @@ pub fn mark_error(error: impl Into<String>) -> Result<(), String> {
 pub async fn run_auto_update_loop(repository: ClientRepository) {
     tokio::time::sleep(Duration::from_secs(60)).await;
     loop {
+        if crate::maintenance::writes_paused() {
+            tokio::time::sleep(CHECK_INTERVAL).await;
+            continue;
+        }
         if read_settings().auto_update {
-            let check = check_latest().await;
-            let blocked = matches!(
-                &check,
-                Ok(status)
-                    if status.state == "available"
-                        && status.blocked_release_tag.is_some()
-                        && status.blocked_release_tag.as_deref() == status.latest_tag.as_deref()
-            );
-            if blocked {
-                log::warn!("Automatic GitHub update is paused after a failed release; retry it manually from System");
-            } else {
-                match apply_latest().await {
-                    Ok(Some(result)) => {
-                        let _ = repository
-                            .record_audit_event(
-                                Some("system"),
-                                Some("system"),
-                                "server_update_import",
-                                Some("github-latest"),
-                                "success",
-                                Some("signed GitHub release applied; restarting service"),
-                                &Utc::now().to_rfc3339(),
-                            )
-                            .await;
-                        match tokio::task::spawn_blocking(version::restart_configured_service).await
-                        {
-                            Ok(Ok(())) => {}
-                            Ok(Err(error)) => {
-                                let _ = mark_error(format!(
-                                    "update applied but restart failed: {error}"
-                                ));
+            let _ = crate::advisory_lock::try_with_job_lock_for_repo(
+                &repository,
+                crate::advisory_lock::JOB_AUTO_UPDATE,
+                || async {
+                    let check = check_latest().await;
+                    let blocked = matches!(
+                        &check,
+                        Ok(status)
+                            if status.state == "available"
+                                && status.blocked_release_tag.is_some()
+                                && status.blocked_release_tag.as_deref() == status.latest_tag.as_deref()
+                    );
+                    if blocked {
+                        log::warn!("Automatic GitHub update is paused after a failed release; retry it manually from System");
+                    } else {
+                        match apply_latest().await {
+                            Ok(Some(result)) => {
+                                let _ = repository
+                                    .record_audit_event(
+                                        Some("system"),
+                                        Some("system"),
+                                        "server_update_import",
+                                        Some("github-latest"),
+                                        "success",
+                                        Some("signed GitHub release applied; restarting service"),
+                                        &Utc::now().to_rfc3339(),
+                                    )
+                                    .await;
+                                match tokio::task::spawn_blocking(version::restart_configured_service).await
+                                {
+                                    Ok(Ok(())) => {}
+                                    Ok(Err(error)) => {
+                                        let _ = mark_error(format!(
+                                            "update applied but restart failed: {error}"
+                                        ));
+                                    }
+                                    Err(error) => {
+                                        let _ = mark_error(format!(
+                                            "update applied but restart task failed: {error}"
+                                        ));
+                                    }
+                                }
+                                log::info!(
+                                    "Automatic GitHub update applied: {}",
+                                    result.manifest.version
+                                );
                             }
+                            Ok(None) => {}
                             Err(error) => {
-                                let _ = mark_error(format!(
-                                    "update applied but restart task failed: {error}"
-                                ));
+                                let _ = repository
+                                    .record_audit_event(
+                                        Some("system"),
+                                        Some("system"),
+                                        "server_update_import",
+                                        Some("github-latest"),
+                                        "failure",
+                                        Some("automatic GitHub update rejected or failed"),
+                                        &Utc::now().to_rfc3339(),
+                                    )
+                                    .await;
+                                log::warn!("Automatic GitHub update failed: {error}");
                             }
                         }
-                        log::info!(
-                            "Automatic GitHub update applied: {}",
-                            result.manifest.version
-                        );
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        let _ = repository
-                            .record_audit_event(
-                                Some("system"),
-                                Some("system"),
-                                "server_update_import",
-                                Some("github-latest"),
-                                "failure",
-                                Some("automatic GitHub update rejected or failed"),
-                                &Utc::now().to_rfc3339(),
-                            )
-                            .await;
-                        log::warn!("Automatic GitHub update failed: {error}");
-                    }
-                }
-            }
+                },
+            )
+            .await;
         }
         tokio::time::sleep(CHECK_INTERVAL).await;
     }

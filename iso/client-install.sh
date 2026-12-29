@@ -269,7 +269,7 @@ for unit in ssh NetworkManager seatd screentra-cast-kiosk@0 screentra-client-hea
 done
 board_home=$(target_exec getent passwd board | cut -d: -f6)
 [[ "$board_home" == /home/board ]] || die 'Unexpected board home.'
-for helper in screentra-client-heartbeat.py screentra-client-renderer.py screentra-client-actor.py screentra-kiosk.sh screentra-display-detect.py; do
+for helper in screentra-client-heartbeat.py screentra-client-renderer.py screentra-client-actor.py screentra-player-watchdog.py screentra-player-prefetch.py screentra-kiosk.sh screentra-display-detect.py; do
     target_exec runuser -u board -- test -s "$board_home/.local/share/screentra-client/$helper"
 done
 for unit in screentra-client-heartbeat.service screentra-client-actor.service screentra-client-admin.service screentra-client-renderer@.service screentra-kiosk-browser@.service; do

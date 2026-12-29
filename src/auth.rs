@@ -253,6 +253,33 @@ impl AuthRepository {
             Self::Postgres(db) => db.delete_user_record(id).await,
         }
     }
+
+    pub(crate) async fn list_user_scopes(
+        &self,
+        username: &str,
+    ) -> Result<Vec<crate::scope::UserScope>, String> {
+        match self {
+            Self::Postgres(db) => db.list_user_scopes(username).await,
+        }
+    }
+
+    pub(crate) async fn list_all_user_scopes(
+        &self,
+    ) -> Result<Vec<(String, crate::scope::UserScope)>, String> {
+        match self {
+            Self::Postgres(db) => db.list_all_user_scopes().await,
+        }
+    }
+
+    pub(crate) async fn replace_user_scopes(
+        &self,
+        username: &str,
+        scopes: &[crate::scope::UserScope],
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(db) => db.replace_user_scopes(username, scopes).await,
+        }
+    }
 }
 
 impl AuthState {

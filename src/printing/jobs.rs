@@ -479,7 +479,7 @@ mod tests {
             updated_at: "2026-12-23T00:00:00Z".into(),
             data_capture: None,
             interactive_theme: None,
-            kind: "label".into(),
+            kind: "label".into(), publish_at: None, expires_at: None,
         }
     }
 

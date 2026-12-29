@@ -325,6 +325,63 @@
     };
   }
 
+  /** Channel override, then add-on default.  Empty string = older server omitted the field. */
+  function resolvePlayerCache(descriptor, channelName) {
+    var channels = (descriptor && descriptor.channels) || [];
+    var channel = null;
+    for (var i = 0; i < channels.length; i++) {
+      if (channels[i] && channels[i].name === channelName) { channel = channels[i]; break; }
+    }
+    var value = (channel && channel.player_cache) || (descriptor && descriptor.player_cache) || '';
+    return value === 'cacheable' || value === 'live-only' ? value : '';
+  }
+
+  function localStorageOf(win) {
+    try { return win.localStorage || null; } catch (e) { return null; }
+  }
+
+  function readDataCache(win, key) {
+    try {
+      var st = localStorageOf(win);
+      var cached = st && JSON.parse(st.getItem(key) || 'null');
+      return cached && cached.payload !== undefined ? cached : null;
+    } catch (e) { return null; }
+  }
+
+  /** Persist a successful answer.  Bounded, and quota errors drop older add-on data keys then retry once. */
+  function writeDataCache(win, key, payload, at) {
+    var st = localStorageOf(win);
+    if (!st) return;
+    var text;
+    try { text = JSON.stringify({ payload: payload, at: at || new Date().toISOString(), saved: Date.now() }); }
+    catch (e) { return; }
+    if (text.length > 512 * 1024) return;
+    try { st.setItem(key, text); return; } catch (e) { /* quota or private mode */ }
+    try {
+      var doomed = [];
+      for (var i = 0; i < st.length; i++) {
+        var k = st.key(i);
+        if (k && k.indexOf('screentra-addon-data:') === 0 && k !== key) doomed.push(k);
+      }
+      for (var j = 0; j < doomed.length; j++) { try { st.removeItem(doomed[j]); } catch (e2) { /* ignore */ } }
+      st.setItem(key, text);
+    } catch (e3) { /* still full: keep going without a cache */ }
+  }
+
+  function clearDataCache(win, key) {
+    try { var st = localStorageOf(win); if (st) st.removeItem(key); } catch (e) { /* ignore */ }
+  }
+
+  function isTransientFailure(err) {
+    if (!err || !err.status) return true;
+    var s = err.status;
+    return s === 304 || s === 408 || s === 425 || s === 429 || (s >= 500 && s !== 503);
+  }
+
+  function isConnectivityLoss(err) {
+    return !err || !err.status || err.status === 502 || err.status === 504;
+  }
+
   /**
    * Mount one widget component.  deps (all optional in a browser):
    *   document, window, fetchJson(url) -> Promise<{status, json}>, now, timers, onEvent(name, detail)
@@ -355,6 +412,23 @@
       container.appendChild(el);
     }
 
+    var staleMarker = null;
+    function setStaleMarker(visible) {
+      if (!visible) {
+        if (staleMarker && staleMarker.remove) staleMarker.remove();
+        staleMarker = null;
+        return;
+      }
+      if (staleMarker) return;
+      staleMarker = doc.createElement('div');
+      staleMarker.setAttribute('class', 'addon-widget-stale');
+      staleMarker.setAttribute('data-addon-id', descriptor.id);
+      staleMarker.setAttribute('data-addon-stale', '1');
+      staleMarker.setAttribute('role', 'status');
+      staleMarker.textContent = 'Live data unavailable';
+      container.appendChild(staleMarker);
+    }
+
     function clearWatch() {
       if (readyTimer) timers.clearTimeout(readyTimer);
       if (beatTimer) timers.clearInterval(beatTimer);
@@ -379,6 +453,7 @@
       var b = bridge;
       if (b && !b.state.killed) { try { b.kill(reason); } catch (e) { /* ignore */ } }
       teardownFrame();
+      setStaleMarker(false);
       placeholder(fallbackText || 'Widget unavailable');
       emit('unloaded', { reason: reason });
     }
@@ -407,24 +482,44 @@
           var q = Object.keys(params).map(function (k) { return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]); }).join('&');
           // `options.public` (Phase 3): players without a session read a first-party add-on's public channels.
           var url = '/api/addons/' + encodeURIComponent(descriptor.id) + (options.public ? '/public/' : '/data/') + encodeURIComponent(channel) + (q ? '?' + q : '');
-          // 0.1.13 offline-first: remember the last good answer per channel+params in the host page's storage
-          // and, while the server is unreachable, answer with it marked stale (with its time) instead of an error.
+          // 0.1.13 offline-first: remember the last good answer per channel+params in the host page's storage.
+          // `player_cache` (Phase 2): cacheable answers may be reused offline, on a transient error, or on 304;
+          // live-only answers are never served from that cache.  Older descriptors omit the field and keep the
+          // previous offline fallback (cached answer marked stale).
           var cacheKey = 'screentra-addon-data:' + descriptor.id + ':' + channel + '?' + q;
-          function ls() { try { return win.localStorage || null; } catch (e) { return null; } }
+          var policy = resolvePlayerCache(descriptor, channel);
+          var liveOnly = policy === 'live-only';
+          var cacheable = policy === 'cacheable';
+          function serveCached(markStale) {
+            var cached = readDataCache(win, cacheKey);
+            if (!cached) return null;
+            return { payload: cached.payload, stale: !!markStale, offline: !!markStale, at: String(cached.at || '') };
+          }
           return fetchJson(url).then(function (res) {
+            if (res.status === 304) {
+              if (liveOnly) {
+                setStaleMarker(true);
+                var unchanged = new Error('gateway'); unchanged.status = 304; unchanged.code = 'not_modified'; throw unchanged;
+              }
+              var reused = serveCached(!cacheable);
+              if (reused) { setStaleMarker(false); return reused; }
+              var miss = new Error('gateway'); miss.status = 304; miss.code = 'not_modified'; throw miss;
+            }
             if (res.status >= 200 && res.status < 300 && res.json) {
-              try {
-                var text = JSON.stringify({ payload: res.json.payload, at: res.json.at || new Date().toISOString(), saved: Date.now() });
-                var st = ls(); if (st && text.length <= 512 * 1024) st.setItem(cacheKey, text);
-              } catch (e) { /* storage full: keep going live-only */ }
+              if (liveOnly) clearDataCache(win, cacheKey);
+              else writeDataCache(win, cacheKey, res.json.payload, res.json.at);
+              setStaleMarker(false);
               return res.json;
             }
             var e = new Error('gateway'); e.status = res.status; e.code = res.json && res.json.error; throw e;
           }).catch(function (err) {
-            var offline = !err || !err.status || err.status === 502 || err.status === 504;
-            var cached = null;
-            if (offline) { try { var st = ls(); cached = st && JSON.parse(st.getItem(cacheKey) || 'null'); } catch (e) { cached = null; } }
-            if (cached && cached.payload !== undefined) return { payload: cached.payload, stale: true, offline: true, at: String(cached.at || '') };
+            if (liveOnly) {
+              if (isConnectivityLoss(err) || (err && err.status === 304)) setStaleMarker(true);
+              throw err;
+            }
+            var allowCache = cacheable ? isTransientFailure(err) : isConnectivityLoss(err);
+            var cached = allowCache ? serveCached(cacheable ? false : true) : null;
+            if (cached) { setStaleMarker(false); return cached; }
             throw err;
           });
         },
@@ -528,6 +623,6 @@
   return {
     HOST_API: HOST_API, LIMITS: LIMITS, SANDBOX: SANDBOX,
     createBridge: createBridge, mountWidget: mountWidget, mountPublicWidget: mountPublicWidget,
-    _validFrameUrl: validFrameUrl, _isPlainObject: isPlainObject
+    _validFrameUrl: validFrameUrl, _isPlainObject: isPlainObject, _resolvePlayerCache: resolvePlayerCache
   };
 });

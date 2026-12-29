@@ -192,7 +192,9 @@ const Editor = {
       assignLayoutBtn: document.getElementById('btn-assign-layout'),
       saveBtn: document.getElementById('btn-editor-save'),
       publishBtn: document.getElementById('btn-editor-publish'),
+      withdrawApprovalBtn: document.getElementById('btn-editor-withdraw-approval'),
       publishStatus: document.getElementById('editor-publish-status'),
+      approvalStatus: document.getElementById('editor-approval-status'),
       deleteBtn: document.getElementById('btn-editor-delete'),
       previewBtn: document.getElementById('btn-editor-preview'),
       exportBtn: document.getElementById('btn-editor-export'),
@@ -265,6 +267,7 @@ const Editor = {
     const saveAsTpl = document.getElementById('btn-editor-save-as-template');
     if (saveAsTpl) saveAsTpl.onclick = () => this.saveCurrentAsTemplate();
     if (E.publishBtn) E.publishBtn.onclick = () => this.publishCurrent();
+    if (E.withdrawApprovalBtn) E.withdrawApprovalBtn.onclick = () => this.withdrawCurrentApproval();
     E.previewBtn.onclick = () => this.openPreview();
     E.exportBtn.onclick = () => this.exportAll();
 
@@ -565,6 +568,7 @@ const Editor = {
       const layouts = await API.getLayouts();
       if (epoch !== this._fetchEpoch) return;
       this.layouts = (Array.isArray(layouts) ? layouts : []).map(l => this._normalizeLayout(l));
+      if (typeof this.refreshApprovalUi === 'function') this.refreshApprovalUi();
     } catch (e) { console.warn(e); this.layouts = []; }
   },
 
@@ -606,7 +610,7 @@ const Editor = {
         set,
         containerId,
         entries,
-        items: entries.slice(1).map(entry => ({ layout_id: entry.layout_id, duration: entry.interval_secs ?? null })),
+        items: entries.slice(1).map(entry => ({ layout_id: entry.layout_id, duration: entry.interval_secs ?? null, publish_at: entry.publish_at || null, expires_at: entry.expires_at || null })),
       };
     }
     const legacyItems = Array.isArray(layout?.items) ? layout.items : [];
@@ -614,7 +618,7 @@ const Editor = {
       set: null,
       containerId: layout?.id || null,
       entries: layout ? [{ layout_id: layout.id, position: 0, interval_secs: layout.duration || 15 }, ...legacyItems.map((item, index) => ({ layout_id: item.layout_id, position: index + 1, interval_secs: item.duration ?? null }))] : [],
-      items: legacyItems.slice(),
+      items: legacyItems.map(item => ({ layout_id: item.layout_id, duration: item.duration ?? null, publish_at: item.publish_at || null, expires_at: item.expires_at || null })),
     };
   },
 
@@ -624,11 +628,16 @@ const Editor = {
       layout_id: item.layout_id,
       position: index + 1,
       interval_secs: settings.timingMode === 'per_layout' && item.duration != null ? Math.max(1, Number(item.duration) || 1) : null,
+      publish_at: item.publish_at || null,
+      expires_at: item.expires_at || null,
     }));
+    const containerEntry = (state?.entries || []).find(entry => entry.layout_id === (state?.containerId || layout.id)) || {};
     const entries = [{
       layout_id: state?.containerId || layout.id,
       position: 0,
       interval_secs: Math.max(1, Number(settings.duration || layout.duration || 15) || 15),
+      publish_at: containerEntry.publish_at || layout.publish_at || null,
+      expires_at: containerEntry.expires_at || layout.expires_at || null,
     }, ...itemEntries];
     const existingSet = state?.set || this._layoutRotationSet(layout);
     if (entries.length === 1) {
@@ -645,7 +654,7 @@ const Editor = {
     layout.duration = Math.max(1, Number(settings.duration || layout.duration || 15) || 15);
     layout.shuffle = settings.shuffle == null ? !!layout.shuffle : !!settings.shuffle;
     layout.timing_mode = settings.timingMode || layout.timing_mode || 'global';
-    layout.items = itemEntries.map(item => ({ layout_id: item.layout_id, duration: item.interval_secs }));
+    layout.items = itemEntries.map(item => ({ layout_id: item.layout_id, duration: item.interval_secs, publish_at: item.publish_at || null, expires_at: item.expires_at || null }));
     await this.saveCurrent({ silent: false });
     let savedSet;
     if (!existingSet) {
@@ -804,6 +813,7 @@ const Editor = {
       this.renderCanvas();
       this.renderProps();
       this.updateInfo();
+      if (typeof this.refreshApprovalUi === 'function') this.refreshApprovalUi();
     }).catch(error => {
       if (loadEpoch === this._layoutLoadEpoch) console.warn('Failed to load editable layout:', error);
     });
@@ -817,7 +827,43 @@ const Editor = {
     const E = this.el;
     const l = this.currentLayout;
     if (E.canvasInfo) E.canvasInfo.textContent = l ? `${l.name}${l.interactive ? ' · interactive' : ''} · ${(l.widgets || []).length} widget(s)` : '';
-    if (E.publishBtn) E.publishBtn.disabled = !l || !l.id || this._publishBusy;
+    if (E.publishBtn) {
+      const perms = window.ScreentraPermissions;
+      const contributor = perms && perms.state && perms.state.role === 'contributor';
+      const canPublish = !perms || typeof perms.can !== 'function' || perms.can('publish_layout') || perms.can('submit_layout_approval');
+      E.publishBtn.hidden = !canPublish;
+      E.publishBtn.disabled = !l || !l.id || this._publishBusy || !canPublish;
+      E.publishBtn.textContent = contributor ? 'Submit for approval' : 'Publish';
+    }
+  },
+
+  async refreshApprovalUi() {
+    const layout = this.currentLayout;
+    const pendingMap = window.ScreentraApprovals ? await ScreentraApprovals.pendingByLayout() : {};
+    this._pendingApprovals = pendingMap;
+    const pending = layout && pendingMap[layout.id];
+    if (this.el.approvalStatus) {
+      this.el.approvalStatus.textContent = pending ? `Pending approval · submitted by ${pending.submitted_by}` : '';
+    }
+    if (this.el.withdrawApprovalBtn) {
+      const mine = pending && window.ScreentraPermissions && pending.submitted_by === ScreentraPermissions.state.username;
+      this.el.withdrawApprovalBtn.hidden = !mine;
+    }
+    this.renderLayoutBrowser();
+  },
+
+  async withdrawCurrentApproval() {
+    const layout = this.currentLayout;
+    const pending = layout && this._pendingApprovals && this._pendingApprovals[layout.id];
+    if (!pending) return;
+    try {
+      const res = await fetch(`/api/layouts/approvals/${encodeURIComponent(pending.id)}/withdraw`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' });
+      if (!res.ok) throw new Error(await res.text() || 'Withdraw failed');
+      if (this.el.publishStatus) this.el.publishStatus.textContent = 'Approval request withdrawn';
+      await this.refreshApprovalUi();
+    } catch (error) {
+      if (this.el.publishStatus) this.el.publishStatus.textContent = `Withdraw failed: ${error.message}`;
+    }
   },
 
   renderLayoutBrowser() {
@@ -864,7 +910,7 @@ const Editor = {
 
     E.layoutBrowserList.innerHTML = [
       ...visibleFolders.map(folder => `<div style="display:flex;align-items:center;gap:.25rem;padding:.35rem;border-radius:5px;" data-folder-row="${this.esc(folder.id)}"><button type="button" data-folder-open="${this.esc(folder.id)}" style="flex:1;text-align:left;border:0;background:none;color:var(--text);cursor:pointer;padding:.3rem;">📁 ${this.esc(folder.name)}</button><button type="button" data-folder-rename="${this.esc(folder.id)}" title="Rename folder" style="border:0;background:none;color:var(--text-muted);cursor:pointer;">✎</button><button type="button" data-folder-delete="${this.esc(folder.id)}" title="Delete empty folder" style="border:0;background:none;color:var(--danger);cursor:pointer;">🗑</button></div>`),
-      ...visibleLayouts.map(layout => `<div style="display:flex;align-items:center;gap:.35rem;padding:.35rem;border-radius:5px;${layout.id === this.currentLayoutId ? 'background:rgba(167,139,250,.16);' : ''}" data-layout-row="${this.esc(layout.id)}"><button type="button" data-layout-open="${this.esc(layout.id)}" style="flex:1;min-width:0;text-align:left;border:0;background:none;color:var(--text);cursor:pointer;padding:.25rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${layout.interactive ? '🕹️' : '📐'} ${this.esc(layout.name)} <small style="color:var(--text-muted);">· ${layout.canvas_orientation === 'portrait' ? 'portrait' : 'landscape'} · ${(layout.widgets || []).length} widget(s)${layout.updated_at ? ' · ' + this.esc(ago(layout.updated_at)) : ''}</small></button><button type="button" data-layout-rename="${this.esc(layout.id)}" title="Rename layout" style="border:0;background:none;color:var(--text-muted);cursor:pointer;">✎</button><button type="button" data-layout-delete="${this.esc(layout.id)}" title="Delete layout" style="border:0;background:none;color:var(--danger);cursor:pointer;">🗑</button><select data-layout-move="${this.esc(layout.id)}" title="Move layout" style="max-width:92px;font-size:.7rem;background:var(--bg);color:var(--text);border:1px solid var(--border);"><option value="">Root</option>${this.folders.map(f => `<option value="${this.esc(f.id)}" ${layout.folder_id === f.id ? 'selected' : ''}>${this.esc(f.name)}</option>`).join('')}</select></div>`),
+      ...visibleLayouts.map(layout => `<div style="display:flex;align-items:center;gap:.35rem;padding:.35rem;border-radius:5px;${layout.id === this.currentLayoutId ? 'background:rgba(167,139,250,.16);' : ''}" data-layout-row="${this.esc(layout.id)}"><button type="button" data-layout-open="${this.esc(layout.id)}" style="flex:1;min-width:0;text-align:left;border:0;background:none;color:var(--text);cursor:pointer;padding:.25rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${layout.interactive ? '🕹️' : '📐'} ${this.esc(layout.name)} <small style="color:var(--text-muted);">· ${layout.canvas_orientation === 'portrait' ? 'portrait' : 'landscape'} · ${(layout.widgets || []).length} widget(s)${layout.updated_at ? ' · ' + this.esc(ago(layout.updated_at)) : ''}</small></button>${this._pendingApprovals && this._pendingApprovals[layout.id] ? '<span class="layout-approval-pill">Pending approval</span>' : ''}${typeof window.contentExpiryBadgeHtml === 'function' ? window.contentExpiryBadgeHtml(layout.publish_at, layout.expires_at) : ''}<button type="button" data-layout-rename="${this.esc(layout.id)}" title="Rename layout" style="border:0;background:none;color:var(--text-muted);cursor:pointer;">✎</button><button type="button" data-layout-delete="${this.esc(layout.id)}" title="Delete layout" style="border:0;background:none;color:var(--danger);cursor:pointer;">🗑</button><select data-layout-move="${this.esc(layout.id)}" title="Move layout" style="max-width:92px;font-size:.7rem;background:var(--bg);color:var(--text);border:1px solid var(--border);"><option value="">Root</option>${this.folders.map(f => `<option value="${this.esc(f.id)}" ${layout.folder_id === f.id ? 'selected' : ''}>${this.esc(f.name)}</option>`).join('')}</select></div>`),
     ].join('') || `<div style="padding:1rem;text-align:center;color:var(--text-muted);">${search ? 'No matching layouts' : 'This folder is empty'}</div>`;
 
     E.layoutBrowserList.querySelectorAll('[data-folder-open]').forEach(btn => btn.onclick = (e) => {
@@ -4210,13 +4256,19 @@ const Editor = {
       const perItemDur = (timingMode === 'per_layout' && it.duration != null) ? it.duration : '';
       const linkedMode = linked && linked.interactive ? 'interactive' : 'display';
       return `
-        <div class="slideshow-item-row layout-slideshow-item-row" draggable="true" data-idx="${idx}" style="display:flex;align-items:center;gap:.4rem;padding:.35rem .45rem;background:rgba(255,255,255,.04);border:1px solid var(--border,#30363d);border-radius:6px;">
+        <div class="slideshow-item-row layout-slideshow-item-row" draggable="true" data-idx="${idx}" style="display:flex;flex-direction:column;gap:.35rem;padding:.35rem .45rem;background:rgba(255,255,255,.04);border:1px solid var(--border,#30363d);border-radius:6px;">
+          <div style="display:flex;align-items:center;gap:.4rem;">
           <span class="layout-slideshow-drag" title="Drag to reorder" aria-hidden="true">☰</span>
-          <span style="flex:1;min-width:0;font-size:.85rem;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;" title="${this.esc(linkedName)}">${idx + 1}. ${this.esc(linkedName)} <small style="color:#888;">· ${linkedMode}</small></span>
+          <span style="flex:1;min-width:0;font-size:.85rem;overflow:hidden;text-overflow:ellipsis;white-space:normal;" title="${this.esc(linkedName)}">${idx + 1}. ${this.esc(linkedName)} <small style="color:#888;">· ${linkedMode}</small>${typeof window.contentExpiryBadgeHtml === 'function' ? window.contentExpiryBadgeHtml(it.publish_at || linked?.publish_at, it.expires_at || linked?.expires_at) : ''}</span>
           ${timingMode === 'per_layout' ? `<input type="number" class="text-input item-duration" placeholder="${duration}" value="${this.esc(String(perItemDur))}" min="1" max="3600" style="width:64px;padding:.3rem .4rem;border-radius:4px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);" title="Per-item duration (sec)">` : ''}
           <button type="button" class="btn btn-secondary btn-sm item-up" style="padding:.2rem .45rem;" title="Move up">↑</button>
           <button type="button" class="btn btn-secondary btn-sm item-down" style="padding:.2rem .45rem;" title="Move down">↓</button>
           <button type="button" class="btn btn-danger btn-sm item-remove" style="padding:.2rem .55rem;" title="Remove">✕</button>
+          </div>
+          <div style="display:flex;flex-wrap:wrap;gap:.35rem;">
+          <label style="display:flex;flex-direction:column;gap:.15rem;font-size:.7rem;color:#888;flex:1 1 100%;min-width:0;">Publish at<input type="datetime-local" class="text-input item-publish-at" value="${this.esc((window.utcIsoToLocalInput || (() => ''))(it.publish_at || ''))}" title="Publish at" style="width:100%;min-width:0;box-sizing:border-box;padding:.25rem .3rem;"></label>
+          <label style="display:flex;flex-direction:column;gap:.15rem;font-size:.7rem;color:#888;flex:1 1 100%;min-width:0;">Expires at<input type="datetime-local" class="text-input item-expires-at" value="${this.esc((window.utcIsoToLocalInput || (() => ''))(it.expires_at || ''))}" title="Expires at" style="width:100%;min-width:0;box-sizing:border-box;padding:.25rem .3rem;"></label>
+          </div>
         </div>
       `;
     }).join('');
@@ -4402,6 +4454,18 @@ const Editor = {
         arr[idx] = Object.assign({}, arr[idx], { duration: v ? Math.max(1, parseInt(v, 10)) : null });
         commitRotation(arr);
       };
+      const publishInput = row.querySelector('.item-publish-at');
+      const expiresInput = row.querySelector('.item-expires-at');
+      const commitEntryWindow = () => {
+        const arr = items.slice();
+        arr[idx] = Object.assign({}, arr[idx], {
+          publish_at: typeof window.localInputToUtcIso === 'function' ? window.localInputToUtcIso(publishInput?.value || '') : (publishInput?.value || null),
+          expires_at: typeof window.localInputToUtcIso === 'function' ? window.localInputToUtcIso(expiresInput?.value || '') : (expiresInput?.value || null),
+        });
+        commitRotation(arr);
+      };
+      if (publishInput) publishInput.onchange = commitEntryWindow;
+      if (expiresInput) expiresInput.onchange = commitEntryWindow;
     });
     let draggedIndex = null;
     E.props.querySelectorAll('.layout-slideshow-item-row').forEach(row => {
@@ -4505,6 +4569,8 @@ const Editor = {
             </label>
             <small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">When enabled, the client will look for input on widgets and capture/temp-store submissions. Use this for layouts that collect data via interactive widgets.</small>
           </div>
+          <div class="prop-group"><label>Publish at</label><input type="datetime-local" id="prop-layout-publish-at" class="text-input" value="${this.esc((window.utcIsoToLocalInput || (() => ''))(layout.publish_at || ''))}" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help">Optional. Players hide this layout until this local time.</small></div>
+          <div class="prop-group"><label>Expires at</label><input type="datetime-local" id="prop-layout-expires-at" class="text-input" value="${this.esc((window.utcIsoToLocalInput || (() => ''))(layout.expires_at || ''))}" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><small class="tpl-field-help">Optional. After this local time the display falls back to its scheduled or default layout.</small>${typeof window.contentExpiryBadgeHtml === 'function' ? window.contentExpiryBadgeHtml(layout.publish_at, layout.expires_at) : ''}</div>
         </div>
       </details>
       ${this._interactiveThemeSection(layout)}
@@ -4615,6 +4681,17 @@ const Editor = {
       this.renderSidebar();
       this.renderProps();
     };
+    const publishAtInput = document.getElementById('prop-layout-publish-at');
+    const expiresAtInput = document.getElementById('prop-layout-expires-at');
+    const commitLayoutWindow = () => {
+      layout.publish_at = typeof window.localInputToUtcIso === 'function' ? window.localInputToUtcIso(publishAtInput?.value || '') : (publishAtInput?.value || null);
+      layout.expires_at = typeof window.localInputToUtcIso === 'function' ? window.localInputToUtcIso(expiresAtInput?.value || '') : (expiresAtInput?.value || null);
+      this.saveCurrent();
+      this.renderLayoutBrowser();
+      this.renderProps();
+    };
+    if (publishAtInput) publishAtInput.onchange = commitLayoutWindow;
+    if (expiresAtInput) expiresAtInput.onchange = commitLayoutWindow;
     E.props.querySelectorAll('.interactive-widget-list-item').forEach(btn => {
       btn.onclick = () => {
         const id = btn.dataset.widgetId;
@@ -5982,6 +6059,12 @@ const Editor = {
     try {
       await this.saveCurrent({ silent: false });
       const result = await API.publishLayout(layout.id);
+      if (result && (result.queued || result.http_status === 202)) {
+        if (E.publishStatus) E.publishStatus.textContent = 'Submitted for approval';
+        await this.refreshApprovalUi();
+        if (window.ScreentraApprovals) ScreentraApprovals.refreshBadge();
+        return;
+      }
       if (E.publishStatus) {
         const epoch = result?.refresh_epoch;
         E.publishStatus.textContent = epoch == null ? 'Published · checking players…' : `Published · refresh ${epoch} · checking players…`;

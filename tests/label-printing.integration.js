@@ -11,15 +11,15 @@ assert(index.includes('data-page="printers"'), 'Printers nav missing');
 assert(!index.includes('data-page="labels"'), 'Labels sidebar item should be removed');
 assert(index.includes('>Templates<'), 'Templates nav rename');
 assert(index.includes('data-page="widget-templates"'), 'Templates keeps widget-templates routing key');
-assert(index.includes('printers-admin.js?v=20261223-templates2'), 'printers cache bust');
-assert(index.includes('templates-page.js?v=20261224-hallpass'), 'templates page cache bust');
-assert(index.includes('canvas-host.js?v=20261224-hallpass'), 'canvas host cache bust');
-assert(index.includes('templates.css?v=20261224-hallpass'), 'templates css cache bust');
+assert(index.includes('printers-admin.js?v=20261226-label-sizes'), 'printers cache bust');
+assert(index.includes('templates-page.js?v=20261229-hallpass'), 'templates page cache bust');
+assert(index.includes('canvas-host.js?v=20261229-hallpass'), 'canvas host cache bust');
+assert(index.includes('templates.css?v=20261229-hallpass'), 'templates css cache bust');
 
 const player = read('static/player.html');
-assert(player.includes('player.js?v=20261223-label-print'), 'player cache bust');
+assert(player.includes('player.js?v=20261228-emergency'), 'player cache bust');
 const preview = read('static/preview.html');
-assert(preview.includes('player.js?v=20261223-label-print'), 'preview player cache bust');
+assert(preview.includes('player.js?v=20261228-emergency'), 'preview player cache bust');
 
 const printers = read('static/js/printers-admin.js');
 assert(printers.includes('Scan for printers'), 'scan button');
@@ -27,6 +27,10 @@ assert(printers.includes('/api/printers/scan'), 'scan API');
 assert(printers.includes('Test print'), 'test print');
 assert(printers.includes('Edit label templates in Templates'), 'printers shortcut to Templates');
 assert(printers.includes('id="pr-edit-labels"'), 'printers shortcut is a button');
+assert(printers.includes('id="pr-sizes"'), 'label sizes collapsible menu');
+assert(printers.includes('class="sys-collapsible" id="pr-sizes"'), 'label sizes uses the admin collapsible pattern');
+assert(printers.includes('sizesOpen: false'), 'label sizes start collapsed');
+assert(printers.includes('Add custom size'), 'custom size controls remain in the sizes menu');
 
 const templates = read('static/js/templates-page.js');
 assert(templates.includes('Layout Page'), 'layout page tab');

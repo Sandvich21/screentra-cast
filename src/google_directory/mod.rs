@@ -4,7 +4,7 @@
 //! the player through an authenticated route and stored in Postgres next to
 //! interactive form submissions. A first-party package would only gate that
 //! code, and it cannot be installed on an existing server until a release signs
-//! it. Settings live on the Google Workspace page.
+//! it. Settings live on System → Google Workspace.
 //!
 //! The service-account JSON is encrypted with AES-256-GCM. The wrapping key is
 //! a 0600 file created the same way as the token-signing key (`google-directory.key`
@@ -449,7 +449,19 @@ pub fn spawn(repo: ClientRepository) {
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
-            match maybe_sync(&repo).await {
+            if crate::maintenance::writes_paused() {
+                continue;
+            }
+            let Some(result) = crate::advisory_lock::try_with_job_lock_for_repo(
+                &repo,
+                crate::advisory_lock::JOB_DIRECTORY_SYNC,
+                || maybe_sync(&repo),
+            )
+            .await
+            else {
+                continue;
+            };
+            match result {
                 Ok(Some(n)) => log::info!("google directory sync: {n} people"),
                 Ok(None) => {}
                 Err(error) => log::warn!("google directory sync: {error}"),

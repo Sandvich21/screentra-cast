@@ -119,11 +119,14 @@ function normalizeLayoutForApi(layout) {
     };
     // `layouts` columns include interactive_theme. Omitting it made every save
     // store a classic layout, so Modernize look and new-layout themes never stuck.
-    const allowed = new Set(['id','name','interactive','page_type','timing_mode','duration','shuffle','canvas_orientation','folder_id','items','widgets','interactive_theme']);
+    const allowed = new Set(['id','name','interactive','page_type','timing_mode','duration','shuffle','canvas_orientation','folder_id','items','widgets','interactive_theme','publish_at','expires_at']);
     const clean = {};
     for (const k of Object.keys(layout || {})) {
         if (allowed.has(k)) clean[k] = layout[k];
     }
+    // Always send the expiry window so clearing a datetime control persists as null.
+    clean.publish_at = layout && layout.publish_at ? layout.publish_at : null;
+    clean.expires_at = layout && layout.expires_at ? layout.expires_at : null;
     if (!Array.isArray(clean.widgets)) clean.widgets = [];
     clean.widgets = clean.widgets.map(w => {
         const out = Object.assign({}, w);
@@ -227,10 +230,15 @@ window.API = {
         return body;
     },
 
-    async publishLayout(id) {
-        const res = await fetch(`/api/layouts/${encodeURIComponent(id)}/publish`, { method: 'POST' });
+    async publishLayout(id, payload) {
+        const res = await fetch(`/api/layouts/${encodeURIComponent(id)}/publish`, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(payload || {}),
+        });
         const body = await _readApiJsonBounded(res).catch(() => ({}));
         if (!res.ok) throw new Error(body.error || body.message || `Failed to publish layout (HTTP ${res.status})`);
+        body.http_status = res.status;
         return body;
     },
 
@@ -275,6 +283,8 @@ window.API = {
                 layout_id: entry.layout_id,
                 position: Number.isFinite(Number(entry.position)) ? Number(entry.position) : position,
                 interval_secs: entry.interval_secs == null ? null : Math.max(1, Number(entry.interval_secs) || 1),
+                publish_at: entry.publish_at || null,
+                expires_at: entry.expires_at || null,
             }))),
         });
         if (!res.ok) throw new Error(`Failed to save layout rotation entries (HTTP ${res.status})`);
@@ -317,6 +327,41 @@ window.API = {
     async getSystemStatus() {
         const res = await fetch('/api/system');
         if (!res.ok) throw new Error('Failed to fetch system status');
+        return _readApiJsonBounded(res);
+    },
+
+    async getPrefetchSettings() {
+        const res = await fetch('/api/system/prefetch-settings');
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch prefetch settings');
+        return _readApiJsonBounded(res);
+    },
+    async setPrefetchSettings(payload) {
+        const res = await fetch('/api/system/prefetch-settings', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload || {}),
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to save prefetch settings');
+        return _readApiJsonBounded(res);
+    },
+    async getClientPrefetch(id) {
+        const res = await fetch('/api/clients/' + encodeURIComponent(id) + '/prefetch');
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch prefetch manifest');
+        return _readApiJsonBounded(res);
+    },
+    async getMaintenanceStatus() {
+        const res = await fetch('/api/system/maintenance');
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch maintenance status');
+        return _readApiJsonBounded(res);
+    },
+
+    async setMaintenanceReadOnly(enabled, reason) {
+        const res = await fetch('/api/system/maintenance/read-only', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: !!enabled, reason: reason || undefined }),
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to update read-only maintenance');
         return _readApiJsonBounded(res);
     },
 
@@ -430,6 +475,41 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async getClientCommandHistory(clientId, limit = 50) {
+        const params = new URLSearchParams({ limit: String(limit) });
+        const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/commands?${params}`, {
+            credentials: 'same-origin',
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch client command history');
+        return _readApiJsonBounded(res);
+    },
+
+    async getClientDiagnosticsBundles(clientId) {
+        const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/diagnostics-bundles`, {
+            credentials: 'same-origin',
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch diagnostics bundles');
+        return _readApiJsonBounded(res);
+    },
+
+    async downloadClientDiagnosticsBundle(clientId, bundleId) {
+        const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/diagnostics-bundles/${encodeURIComponent(bundleId)}/download`, {
+            credentials: 'same-origin',
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to download diagnostics bundle');
+        const blob = await res.blob();
+        return { blob, filename: `${bundleId}.tar.gz` };
+    },
+
+    async cancelClientCommand(clientId, commandId) {
+        const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/commands/${encodeURIComponent(commandId)}`, {
+            method: 'DELETE',
+            credentials: 'same-origin',
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to cancel client command');
+        return _readApiJsonBounded(res);
+    },
+
     async installAddon(manifest) {
         const res = await fetch('/api/addons', {
             method: 'POST',
@@ -520,6 +600,51 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async getDiscoveredClients() {
+        const res = await fetch('/api/clients/discovered');
+        if (res.status === 403) {
+            const error = new Error('manage_clients capability required');
+            error.status = 403;
+            throw error;
+        }
+        if (!res.ok) throw new Error('Failed to fetch discovered clients');
+        return _readApiJsonBounded(res);
+    },
+
+    async adoptDiscoveredClient(clientId, pairingCode, tags) {
+        const body = { pairing_code: pairingCode };
+        if (tags && typeof tags === 'object') {
+            if (tags.site != null) body.site = tags.site;
+            if (tags.building != null) body.building = tags.building;
+        }
+        const res = await fetch(`/api/clients/discovered/${encodeURIComponent(clientId)}/adopt`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(body),
+        });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            let message = text;
+            try {
+                const parsed = JSON.parse(text);
+                message = parsed.error || parsed.message || text;
+            } catch (_) {}
+            const error = new Error(message || `HTTP ${res.status}`);
+            error.status = res.status;
+            throw error;
+        }
+        return _readApiJsonBounded(res);
+    },
+
+    async dismissDiscoveredClient(clientId) {
+        const res = await fetch(`/api/clients/discovered/${encodeURIComponent(clientId)}/dismiss`, {
+            method: 'POST',
+        });
+        const body = await _readApiJsonBounded(res).catch(() => ({}));
+        if (!res.ok) throw new Error(body.error || body || `HTTP ${res.status}`);
+        return body;
+    },
+
     async getScenes() {
         const res = await fetch('/api/scenes');
         if (!res.ok) throw new Error('Failed to fetch scenes');
@@ -590,6 +715,101 @@ window.API = {
             body: JSON.stringify({ layout_id: layoutId || null }),
         });
         if (!res.ok) throw new Error('Failed to assign display layout');
+        return _readApiJsonBounded(res);
+    },
+
+    async setClientUpdateRing(clientId, updateRing) {
+        const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/update-ring`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ update_ring: updateRing }),
+        });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || 'Failed to update client ring');
+        }
+        return _readApiJsonBounded(res);
+    },
+
+    async setClientUpdateRingBulk(clientIds, updateRing) {
+        const res = await fetch('/api/clients/update-ring-bulk', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ client_ids: clientIds, update_ring: updateRing }),
+        });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || 'Failed to update client rings');
+        }
+        return _readApiJsonBounded(res);
+    },
+
+    async listClientReleases() {
+        const res = await fetch('/api/client-releases');
+        if (!res.ok) throw new Error('Failed to list client releases');
+        return _readApiJsonBounded(res);
+    },
+
+    async uploadClientRelease(formData) {
+        const res = await fetch('/api/client-releases', { method: 'POST', body: formData });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || 'Failed to upload client release');
+        }
+        return _readApiJsonBounded(res);
+    },
+
+    async deleteClientRelease(releaseId) {
+        const res = await fetch(`/api/client-releases/${encodeURIComponent(releaseId)}`, { method: 'DELETE' });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || 'Failed to delete client release');
+        }
+        return _readApiJsonBounded(res);
+    },
+
+    async listClientRollouts() {
+        const res = await fetch('/api/client-rollouts');
+        if (!res.ok) throw new Error('Failed to list client rollouts');
+        return _readApiJsonBounded(res);
+    },
+
+    async startClientRollout(payload) {
+        const res = await fetch('/api/client-rollouts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload || {}),
+        });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || 'Failed to start client rollout');
+        }
+        return _readApiJsonBounded(res);
+    },
+
+    async clientRolloutAction(rolloutId, action, payload) {
+        const res = await fetch(`/api/client-rollouts/${encodeURIComponent(rolloutId)}/${encodeURIComponent(action)}`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload || {}),
+        });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || `Failed to ${action} client rollout`);
+        }
+        return _readApiJsonBounded(res);
+    },
+
+    async setDisplayWatchdogStatic(clientId, displayIndex, watchdogStatic) {
+        const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/displays/${displayIndex}/watchdog-static`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ watchdog_static: !!watchdogStatic }),
+        });
+        if (!res.ok) {
+            const text = await readApiError(res);
+            throw new Error(text || 'Failed to update static sign');
+        }
         return _readApiJsonBounded(res);
     },
 
@@ -957,6 +1177,17 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async getMe() {
+        const res = await fetch('/api/me');
+        if (!res.ok) throw new Error('Failed to fetch current user');
+        return _readApiJsonBounded(res);
+    },
+    async getScopeCatalog() {
+        const res = await fetch('/api/scope-catalog');
+        if (!res.ok) throw new Error('Failed to fetch scope catalog');
+        return _readApiJsonBounded(res);
+    },
+
     // ── User Manager ──
     async listUsers() {
         const res = await fetch('/api/users');
@@ -1133,5 +1364,136 @@ window.API = {
             const err = await readApiError(res);
             throw new Error(err || 'NTP sync failed (' + res.status + ')');
         }
+    },
+    async listEmergencyAlerts() {
+        const res = await fetch('/api/emergency/alerts');
+        if (!res.ok) throw new Error('Failed to fetch emergency alerts');
+        return _readApiJsonBounded(res);
+    },
+    async triggerEmergencyAlert(payload) {
+        const res = await fetch('/api/emergency/alerts', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to trigger emergency alert');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async clearEmergencyAlert(id) {
+        const res = await fetch('/api/emergency/alerts/' + encodeURIComponent(id) + '/clear', { method: 'POST' });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to clear emergency alert');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async getEmergencyAlertStatus(id) {
+        const res = await fetch('/api/emergency/alerts/' + encodeURIComponent(id) + '/status');
+        if (!res.ok) throw new Error('Failed to fetch emergency status');
+        return _readApiJsonBounded(res);
+    },
+    async listEmergencyWebhooks() {
+        const res = await fetch('/api/emergency/webhooks');
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to fetch emergency webhooks');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async createEmergencyWebhook(payload) {
+        const res = await fetch('/api/emergency/webhooks', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to create emergency webhook');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async patchEmergencyWebhook(id, payload) {
+        const res = await fetch('/api/emergency/webhooks/' + encodeURIComponent(id), {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to update emergency webhook');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async rotateEmergencyWebhook(id) {
+        const res = await fetch('/api/emergency/webhooks/' + encodeURIComponent(id) + '/rotate', { method: 'POST' });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to rotate emergency webhook secret');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async deleteEmergencyWebhook(id) {
+        const res = await fetch('/api/emergency/webhooks/' + encodeURIComponent(id), { method: 'DELETE' });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to delete emergency webhook');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async listEmergencyCapFeeds() {
+        const res = await fetch('/api/emergency/cap-feeds');
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to fetch CAP feeds');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async getEmergencyCapStatus() {
+        const res = await fetch('/api/emergency/cap-feeds/status');
+        if (!res.ok) throw new Error('Failed to fetch CAP feed status');
+        return _readApiJsonBounded(res);
+    },
+    async createEmergencyCapFeed(payload) {
+        const res = await fetch('/api/emergency/cap-feeds', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to create CAP feed');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async patchEmergencyCapFeed(id, payload) {
+        const res = await fetch('/api/emergency/cap-feeds/' + encodeURIComponent(id), {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to update CAP feed');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async deleteEmergencyCapFeed(id) {
+        const res = await fetch('/api/emergency/cap-feeds/' + encodeURIComponent(id), { method: 'DELETE' });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'Failed to delete CAP feed');
+        }
+        return _readApiJsonBounded(res);
+    },
+    async testEmergencyCapFeed(id) {
+        const res = await fetch('/api/emergency/cap-feeds/' + encodeURIComponent(id) + '/test', { method: 'POST' });
+        if (!res.ok) {
+            const err = await readApiError(res);
+            throw new Error(err || 'CAP test fetch failed');
+        }
+        return _readApiJsonBounded(res);
     },
 };

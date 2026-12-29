@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+  <identifier>CAP-OK-TORNADO-2</identifier>
+  <sender>nws@example.gov</sender>
+  <sent>2026-12-28T12:30:00-00:00</sent>
+  <status>Actual</status>
+  <msgType>Update</msgType>
+  <scope>Public</scope>
+  <references>nws@example.gov,CAP-OK-TORNADO-1,2026-12-28T12:00:00-00:00</references>
+  <info>
+    <event>Tornado Warning</event>
+    <urgency>Immediate</urgency>
+    <severity>Extreme</severity>
+    <certainty>Observed</certainty>
+    <expires>2026-12-28T19:00:00-00:00</expires>
+    <headline>Tornado Warning extended for Oklahoma County</headline>
+    <description>The tornado warning continues.</description>
+    <instruction>Remain sheltered.</instruction>
+    <area>
+      <areaDesc>Oklahoma County</areaDesc>
+      <geocode>
+        <valueName>UGC</valueName>
+        <value>OKC109</value>
+      </geocode>
+    </area>
+  </info>
+</alert>

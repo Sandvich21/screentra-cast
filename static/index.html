@@ -3,14 +3,14 @@
 <head><meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Digital Signage — Layout Editor</title>
-    <link rel="stylesheet" href="/css/main.css?v=20261030-live-preview">
+    <link rel="stylesheet" href="/css/main.css?v=20261228-cap">
     <link rel="stylesheet" href="/css/editor.css?v=20261222-widget-data-scope">
     <link rel="stylesheet" href="/css/interactive-widgets.css?v=20261223-required-fields">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261222-data-pill-all">
     <link rel="stylesheet" href="/css/data-tables.css?v=20261222-data-reporting">
     <link rel="stylesheet" href="/css/labels.css?v=20261223-templates">
-    <link rel="stylesheet" href="/css/templates.css?v=20261224-hallpass">
-    <link rel="stylesheet" href="/css/hall-pass.css?v=20261224-hallpass">
+    <link rel="stylesheet" href="/css/templates.css?v=20261229-hallpass">
+    <link rel="stylesheet" href="/css/hall-pass.css?v=20261229-hallpass">
 
 <style id="ripley-link-guard-style">
 .was-link,.ripley-was-link{display:inline-flex;align-items:center;gap:.45em;border:1px dashed rgba(125,211,252,.65);background:rgba(14,116,144,.16);color:#bae6fd;border-radius:999px;padding:.14em .55em;text-decoration:none;cursor:default;}
@@ -115,11 +115,14 @@
                 <li class="nav-link" data-page="displays">
                     <span class="nav-icon">📺</span><span class="nav-text">Connected Clients</span>
                 </li>
-                <li class="nav-link" data-page="google-directory">
-                    <span class="nav-icon">👤</span><span class="nav-text">Google Workspace</span>
+                <li class="nav-link" data-page="emergency">
+                    <span class="nav-icon">🚨</span><span class="nav-text">Emergency</span>
                 </li>
                 <li class="nav-link" data-page="printers">
                     <span class="nav-icon">🖨️</span><span class="nav-text">Printers</span>
+                </li>
+                <li class="nav-link" data-page="approvals">
+                    <span class="nav-icon">✅</span><span class="nav-text">Approvals</span>
                 </li>
                 <li class="nav-link" data-page="system">
                     <span class="nav-icon">⚙️</span><span class="nav-text">System</span>
@@ -133,6 +136,15 @@
 
         <!-- Main Content -->
         <main id="content">
+            <div id="maintenance-read-only-banner" class="maintenance-read-only-banner" hidden role="status">
+                <strong>Read-only maintenance</strong>
+                <span id="maintenance-read-only-banner-text">The server is in read-only maintenance. Displays keep playing; admin changes and kiosk submissions are paused.</span>
+            </div>
+            <div id="emergency-active-banner" class="emergency-active-banner" hidden role="alert">
+                <strong>Emergency alert</strong>
+                <span id="emergency-active-banner-text">An emergency alert is active.</span>
+                <a href="#emergency" id="emergency-banner-open">Open Emergency</a>
+            </div>
             <!-- ── Layout Editor Page ── -->
             <div id="page-editor" class="page active">
                 <div class="toolbar">
@@ -141,7 +153,7 @@
                             <button id="layout-browser-button" class="btn btn-secondary" type="button" style="width:100%;text-align:left;display:flex;align-items:center;justify-content:space-between;gap:.5rem;">
                                 <span id="layout-browser-current">Select Layout</span><span aria-hidden="true">▾</span>
                             </button>
-                            <div id="layout-browser-panel" style="display:none;position:absolute;top:100%;left:0;z-index:10000;width:360px;max-height:520px;overflow:hidden;background:var(--bg-card);border:1px solid var(--border);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.45);margin-top:4px;">
+                            <div id="layout-browser-panel" style="display:none;position:absolute;top:100%;left:0;z-index:10000;width:440px;max-height:520px;overflow:hidden;background:var(--bg-card);border:1px solid var(--border);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.45);margin-top:4px;">
                                 <div style="padding:.6rem;border-bottom:1px solid var(--border);display:flex;gap:.4rem;">
                                     <input id="layout-browser-search" class="text-input" type="search" placeholder="Search layouts..." style="flex:1;min-width:0;padding:.4rem .5rem;">
                                     <select id="layout-browser-sort" class="select" title="Sort layouts" aria-label="Sort layouts" style="width:auto;padding:.3rem;font-size:.75rem;">
@@ -168,7 +180,9 @@
                         <button id="btn-editor-save-as-template" class="btn btn-secondary" type="button" title="Save this layout as a Layout Page template">Save as template</button>
                         <button id="btn-editor-delete" class="btn btn-danger">Delete</button>
                         <button id="btn-editor-publish" class="btn btn-primary" disabled title="Save the current layout and tell players to refresh">Publish</button>
+                        <button id="btn-editor-withdraw-approval" class="btn btn-secondary" type="button" hidden>Withdraw request</button>
                         <span id="editor-publish-status" role="status" aria-live="polite" style="font-size:.75rem;color:var(--text-dim);min-width:12rem;"></span>
+                        <span id="editor-approval-status" role="status" style="font-size:.75rem;color:var(--text-dim);"></span>
                         <div id="snap-options-dropdown" style="position:relative;display:inline-block;">
                             <button id="btn-snap-options" class="btn btn-secondary" title="Canvas snap and grid options" style="font-size:0.8rem;padding:0.3rem 0.75rem;">⚙ Snap &amp; Grid ▾</button>
                             <div id="snap-options-panel" style="display:none;position:absolute;top:100%;left:0;z-index:9999;background:var(--bg-card);border:1px solid var(--border);border-radius:6px;padding:0.75rem;min-width:280px;box-shadow:0 4px 12px rgba(0,0,0,0.4);margin-top:4px;">
@@ -290,11 +304,102 @@
                         <button id="btn-refresh-displays" class="btn btn-secondary">↻ Refresh List</button>
                     </div>
                 </div>
+                <section id="discovered-clients-panel" class="discovered-clients-panel" hidden>
+                    <div class="discovered-clients-header">
+                        <h3>Discovered clients</h3>
+                        <p>Unadopted players announcing on the LAN. Dismiss hides a row until that player stops announcing and the discovery entry expires.</p>
+                    </div>
+                    <div id="discovered-clients-list" class="discovered-clients-list">
+                        <div class="client-empty">Listening for unadopted players…</div>
+                    </div>
+                </section>
+                <div id="discovered-adopt-modal" class="discovered-adopt-modal" hidden>
+                    <div class="discovered-adopt-dialog" role="dialog" aria-modal="true" aria-labelledby="discovered-adopt-title">
+                        <div class="discovered-adopt-header">
+                            <h3 id="discovered-adopt-title">Adopt discovered player</h3>
+                            <button type="button" id="discovered-adopt-close" class="btn btn-secondary btn-sm">×</button>
+                        </div>
+                        <p class="discovered-adopt-help">Enter the 6-digit code shown on the player. Compare the Local CA fingerprint with the value printed by the installer.</p>
+                        <dl class="discovered-adopt-meta">
+                            <div><dt>Hostname</dt><dd id="discovered-adopt-hostname">—</dd></div>
+                            <div><dt>IP</dt><dd id="discovered-adopt-ip">—</dd></div>
+                            <div><dt>Client ID</dt><dd id="discovered-adopt-client-id">—</dd></div>
+                            <div><dt>Local CA SHA-256</dt><dd id="discovered-adopt-ca">—</dd></div>
+                        </dl>
+                        <label class="discovered-adopt-code-label" for="discovered-adopt-code">Pairing code
+                            <input id="discovered-adopt-code" type="text" inputmode="numeric" maxlength="6" autocomplete="one-time-code" placeholder="123456">
+                        </label>
+                        <div class="discovered-adopt-tags">
+                            <label for="discovered-adopt-site">Site
+                                <input id="discovered-adopt-site" type="text" maxlength="64" placeholder="Site" autocomplete="off">
+                            </label>
+                            <label for="discovered-adopt-building">Building
+                                <input id="discovered-adopt-building" type="text" maxlength="64" placeholder="Building" autocomplete="off">
+                            </label>
+                        </div>
+                        <div id="discovered-adopt-status" class="discovered-adopt-status" hidden></div>
+                        <div class="discovered-adopt-actions">
+                            <button type="button" id="discovered-adopt-cancel" class="btn btn-secondary">Cancel</button>
+                            <button type="button" id="discovered-adopt-submit" class="btn btn-primary">Adopt</button>
+                        </div>
+                    </div>
+                </div>
                 <div style="display:flex;align-items:center;gap:.75rem;margin:0 0 1rem 0;padding:.75rem 1rem;border:1px solid var(--border,#30363d);border-radius:8px;background:var(--bg-card,#161b22);">
                     <button id="btn-create-virtual" class="btn btn-primary" type="button">＋ Create Virtual Client</button>
                     <span style="color:var(--text-muted,#9ca3af);font-size:.9rem;">Create a browser-based virtual player for testing layouts and displays.</span>
                 </div>
+                <div id="client-site-filters" class="client-site-filters">
+                    <label>Site
+                        <input type="search" id="client-filter-site" class="client-filter-input" list="client-site-options" placeholder="All sites" autocomplete="off">
+                    </label>
+                    <label>Building
+                        <input type="search" id="client-filter-building" class="client-filter-input" list="client-building-options" placeholder="All buildings" autocomplete="off">
+                    </label>
+                    <datalist id="client-site-options"></datalist>
+                    <datalist id="client-building-options"></datalist>
+                    <button type="button" id="btn-clear-site-filters" class="btn btn-ghost btn-sm">Clear site filters</button>
+                </div>
                 <div id="client-search-status" class="client-search-status" style="margin-bottom:1rem;">Showing known connected/seen clients.</div>
+                <section id="client-releases-panel" class="client-releases-panel">
+                    <div class="client-releases-header">
+                        <h3>Releases / Rollouts</h3>
+                        <p>Upload a signed player installer, start a canary rollout, then promote stable clients in batches.</p>
+                    </div>
+                    <form id="client-release-upload-form" class="client-release-upload-form">
+                        <label>Installer <input id="client-release-installer" type="file" accept=".sh,text/x-shellscript"></label>
+                        <label>Signature <input id="client-release-signature" type="file" accept=".sig"></label>
+                        <label>Notes <input id="client-release-notes" type="text" maxlength="500" placeholder="Optional notes"></label>
+                        <button type="submit" class="btn btn-primary btn-sm" id="btn-upload-client-release">Upload release</button>
+                    </form>
+                    <div id="client-releases-list" class="client-releases-list"><div class="client-empty">Loading releases…</div></div>
+                    <div class="client-rollout-start">
+                        <label>Release
+                            <select id="client-rollout-release" class="select"></select>
+                        </label>
+                        <label>Bake hours
+                            <input id="client-rollout-bake-hours" class="input" type="number" min="1" max="336" value="24">
+                        </label>
+                        <label>Site filter
+                            <input id="client-rollout-site" class="input" type="text" maxlength="64" placeholder="All sites">
+                        </label>
+                        <label>Building filter
+                            <input id="client-rollout-building" class="input" type="text" maxlength="64" placeholder="All buildings">
+                        </label>
+                        <button type="button" class="btn btn-secondary btn-sm" id="btn-start-client-rollout">Start canary rollout</button>
+                    </div>
+                    <div id="client-rollouts-list" class="client-rollouts-list"><div class="client-empty">No rollouts yet.</div></div>
+                    <p id="client-releases-status" class="client-releases-status" hidden></p>
+                </section>
+                <div class="client-ring-bulk">
+                    <label>Bulk update ring
+                        <select id="client-bulk-ring" class="select">
+                            <option value="canary">Canary</option>
+                            <option value="stable" selected>Stable</option>
+                            <option value="pinned">Pinned</option>
+                        </select>
+                    </label>
+                    <button type="button" class="btn btn-secondary btn-sm" id="btn-apply-bulk-ring">Apply to selected clients</button>
+                </div>
                 <div id="connected-clients-page-body" class="connected-clients-page-body">
                     <div id="connected-clients-list" class="connected-clients-list">
                         <div class="client-empty">Loading connected clients...</div>
@@ -557,22 +662,231 @@
 
             <!-- ── E-sign bridge (add-on) ── -->
 
-            <!-- ── Google Workspace directory (core) ── -->
-            <div id="page-google-directory" class="page">
-                <div id="google-directory-root"></div>
-            </div>
-
             <div id="page-labels" class="page" hidden>
                 <div id="labels-root"></div>
             </div>
 
             <div id="page-hall-pass" class="page"></div>
 
+            <div id="page-emergency" class="page">
+                <div class="page-header">
+                    <h1>Emergency</h1>
+                    <p>Trigger a full-screen overlay on targeted displays. Delivery happens on the next player check-in.</p>
+                </div>
+                <div id="emergency-page-error" class="text-dim"></div>
+                <section class="emergency-card" id="emergency-trigger-card">
+                    <h2>Trigger alert</h2>
+                    <form id="emergency-trigger-form" class="emergency-trigger-form">
+                        <label>Template
+                            <select id="emergency-template" class="select"></select>
+                        </label>
+                        <label>Title
+                            <input id="emergency-title" class="select" type="text" maxlength="200">
+                        </label>
+                        <label>Message
+                            <textarea id="emergency-message" class="select" rows="3" maxlength="4000"></textarea>
+                        </label>
+                        <label>Severity
+                            <select id="emergency-severity" class="select">
+                                <option value="critical">critical</option>
+                                <option value="high">high</option>
+                                <option value="warning">warning</option>
+                                <option value="info">info</option>
+                            </select>
+                        </label>
+                        <label>Targets
+                            <select id="emergency-target-scope" class="select">
+                                <option value="all">All clients</option>
+                                <option value="clients">Selected clients</option>
+                                <option value="site">Site tag</option>
+                                <option value="building">Building tag</option>
+                            </select>
+                        </label>
+                        <label id="emergency-tag-target-wrap" hidden>Site or building
+                            <input id="emergency-tag-target" class="select" type="text" maxlength="64" placeholder="HQ">
+                        </label>
+                        <div id="emergency-client-picker" class="emergency-client-picker" hidden></div>
+                        <label>Expires (optional)
+                            <input id="emergency-expires" class="select" type="datetime-local">
+                        </label>
+                        <button type="submit" class="btn btn-primary" id="emergency-trigger-btn">Trigger emergency</button>
+                    </form>
+                </section>
+                <section class="emergency-card">
+                    <div class="emergency-active-header">
+                        <h2>Active alert</h2>
+                        <button type="button" class="btn btn-secondary" id="emergency-clear-btn">Clear alert</button>
+                    </div>
+                    <div id="emergency-active-summary"></div>
+                    <h3>Screen status</h3>
+                    <div id="emergency-status-table"></div>
+                    <h3>Alerts</h3>
+                    <div id="emergency-alerts-list"></div>
+                </section>
+                <section class="emergency-card" id="emergency-cap-card">
+                    <h2>Weather / CAP feeds</h2>
+                    <p class="text-dim">Poll NWS or a CAP 1.2 feed and raise core emergency alerts. Only the node holding the CAP poller advisory lock fetches feeds. Set <code>SCREENTRA_NWS_USER_AGENT</code> to a contact string NWS will accept.</p>
+                    <div id="emergency-cap-lock" class="text-dim"></div>
+                    <form id="emergency-cap-form" class="emergency-trigger-form">
+                        <input type="hidden" id="emergency-cap-id">
+                        <label>Name
+                            <input id="emergency-cap-name" class="select" type="text" maxlength="80" required>
+                        </label>
+                        <label>Kind
+                            <select id="emergency-cap-kind" class="select">
+                                <option value="nws">NWS API</option>
+                                <option value="cap_url">Generic CAP URL</option>
+                            </select>
+                        </label>
+                        <div id="emergency-cap-nws-fields">
+                            <label>NWS zones / counties
+                                <input id="emergency-cap-zones" class="select" type="text" placeholder="OKZ025,OKC109">
+                            </label>
+                            <p class="text-dim">Example: <code>OKC109</code> is Oklahoma County; <code>OKZ025</code> is an Oklahoma forecast zone. SAME/FIPS codes such as <code>040109</code> can be mapped below.</p>
+                            <label>SAME / FIPS
+                                <input id="emergency-cap-same" class="select" type="text" placeholder="040109">
+                            </label>
+                            <label>State / area
+                                <input id="emergency-cap-area" class="select" type="text" maxlength="2" placeholder="OK">
+                            </label>
+                            <label>Point (lat,lon)
+                                <input id="emergency-cap-point" class="select" type="text" placeholder="35.47,-97.52">
+                            </label>
+                        </div>
+                        <label>CAP or override URL
+                            <input id="emergency-cap-url" class="select" type="url" placeholder="https://alerts.example.gov/cap.xml">
+                        </label>
+                        <label>Min severity
+                            <select id="emergency-cap-severity" class="select">
+                                <option value="Minor">Minor</option>
+                                <option value="Moderate">Moderate</option>
+                                <option value="Severe" selected>Severe</option>
+                                <option value="Extreme">Extreme</option>
+                            </select>
+                        </label>
+                        <label>Event → template
+                            <input id="emergency-cap-mapping" class="select" type="text" placeholder="Tornado Warning=shelter_in_place, Severe Thunderstorm Warning=severe_weather">
+                        </label>
+                        <label>Poll interval (seconds, min 30)
+                            <input id="emergency-cap-interval" class="select" type="number" min="30" value="60">
+                        </label>
+                        <label class="emergency-webhook-check"><input id="emergency-cap-autoclear" type="checkbox" checked> Auto-clear when the alert expires or is cancelled</label>
+                        <label class="emergency-webhook-check"><input id="emergency-cap-enabled" type="checkbox" checked> Enabled</label>
+                        <h3>Area mapping</h3>
+                        <label>Area type
+                            <select id="emergency-cap-area-type" class="select">
+                                <option value="ugc_county">UGC county</option>
+                                <option value="ugc_zone">UGC zone</option>
+                                <option value="same">SAME</option>
+                                <option value="fips">FIPS</option>
+                                <option value="polygon">Polygon / point</option>
+                                <option value="any">Any area</option>
+                            </select>
+                        </label>
+                        <label>Area value
+                            <input id="emergency-cap-area-value" class="select" type="text" placeholder="OKC109 or 35.47,-97.52">
+                        </label>
+                        <label>Map to
+                            <select id="emergency-cap-target-scope" class="select">
+                                <option value="all">All clients</option>
+                                <option value="clients">Selected clients</option>
+                                <option value="site">Site tag</option>
+                                <option value="building">Building tag</option>
+                            </select>
+                        </label>
+                        <label>Target value
+                            <input id="emergency-cap-target-value" class="select" type="text" placeholder="HQ, West, or client ids">
+                        </label>
+                        <div class="emergency-webhook-example-tabs">
+                            <button type="submit" class="btn btn-primary" id="emergency-cap-save-btn">Save feed</button>
+                            <button type="button" class="btn btn-secondary" id="emergency-cap-reset-btn">New feed</button>
+                        </div>
+                    </form>
+                    <div id="emergency-cap-feeds-list"></div>
+                    <div id="emergency-cap-test-result" class="emergency-cap-test-result" hidden></div>
+                </section>
+                <section class="emergency-card" id="emergency-webhooks-card" hidden>
+                    <h2>Webhooks</h2>
+                    <p class="text-dim">Administrators can create signed webhook integrations that trigger or clear alerts. The secret is shown once.</p>
+                    <form id="emergency-webhook-form" class="emergency-trigger-form">
+                        <label>Name
+                            <input id="emergency-webhook-name" class="select" type="text" maxlength="80" required>
+                        </label>
+                        <label>Allowed templates
+                            <select id="emergency-webhook-templates" class="select" multiple size="5"></select>
+                        </label>
+                        <label>Allowed actions
+                            <select id="emergency-webhook-actions" class="select">
+                                <option value="trigger,clear">Trigger and clear</option>
+                                <option value="trigger">Trigger only</option>
+                                <option value="clear">Clear only</option>
+                            </select>
+                        </label>
+                        <label>Default targets
+                            <select id="emergency-webhook-scope" class="select">
+                                <option value="all">All clients</option>
+                                <option value="clients">Selected clients</option>
+                            </select>
+                        </label>
+                        <div id="emergency-webhook-client-picker" class="emergency-client-picker" hidden></div>
+                        <label>Max priority
+                            <input id="emergency-webhook-priority" class="select" type="number" min="0" max="1000" value="100">
+                        </label>
+                        <label class="emergency-webhook-check"><input id="emergency-webhook-clear-any" type="checkbox"> Allow clearing alerts this webhook did not create</label>
+                        <button type="submit" class="btn btn-primary" id="emergency-webhook-create-btn">Create webhook</button>
+                    </form>
+                    <div id="emergency-webhooks-list"></div>
+                    <h3>Signing example</h3>
+                    <p class="text-dim">HMAC-SHA256 over <code>timestamp.nonce.raw_body</code>. Send <code>X-Screentra-Timestamp</code>, <code>X-Screentra-Nonce</code>, and <code>X-Screentra-Signature: sha256=&lt;hex&gt;</code>.</p>
+                    <div class="emergency-webhook-example-tabs">
+                        <button type="button" class="btn btn-secondary" id="emergency-webhook-copy-curl">Copy curl</button>
+                        <button type="button" class="btn btn-secondary" id="emergency-webhook-copy-python">Copy Python</button>
+                    </div>
+                    <pre id="emergency-webhook-curl" class="emergency-webhook-example"></pre>
+                    <pre id="emergency-webhook-python" class="emergency-webhook-example"></pre>
+                </section>
+                <div id="emergency-webhook-secret-dialog" class="emergency-webhook-secret-dialog" hidden>
+                    <div class="emergency-webhook-secret-card" role="dialog" aria-labelledby="emergency-webhook-secret-title">
+                        <h2 id="emergency-webhook-secret-title">Webhook secret</h2>
+                        <p>Copy this secret now. It is stored encrypted and will not be shown again.</p>
+                        <code id="emergency-webhook-secret-value"></code>
+                        <div class="emergency-webhook-secret-actions">
+                            <button type="button" class="btn btn-primary" id="emergency-webhook-secret-copy">Copy secret</button>
+                            <button type="button" class="btn btn-secondary" id="emergency-webhook-secret-close">Close</button>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
             <div id="page-printers" class="page">
                 <div id="printers-root"></div>
             </div>
 
             <!-- ── System Page ── -->
+            <div id="page-approvals" class="page">
+                <div class="page-header">
+                    <div>
+                        <h2>Layout approvals</h2>
+                        <p class="page-description">Review submitted layout snapshots, then approve to publish or reject with a comment.</p>
+                    </div>
+                    <div style="display:flex;gap:.5rem;align-items:center;">
+                        <select id="approvals-status-filter" class="select">
+                            <option value="pending">Pending</option>
+                            <option value="approved">Approved</option>
+                            <option value="rejected">Rejected</option>
+                            <option value="withdrawn">Withdrawn</option>
+                            <option value="superseded">Superseded</option>
+                            <option value="all">All</option>
+                        </select>
+                        <button type="button" class="btn btn-secondary" id="btn-approvals-refresh">Refresh</button>
+                    </div>
+                </div>
+                <div class="approvals-layout">
+                    <div id="approvals-list" class="approvals-list"><p>Loading approval requests...</p></div>
+                    <div id="approvals-detail" class="approvals-detail"><p>Select a request to review the submitted snapshot.</p></div>
+                </div>
+            </div>
+
             <div id="page-system" class="page system-page">
                 <div class="page-header system-page-header">
                     <div>
@@ -583,6 +897,55 @@
                 </div>
                 <div id="system-info" class="system-grid system-status-grid">
                     <p>Loading system info...</p>
+                </div>
+
+                <div class="sys-card" id="maintenance-read-only-card" style="padding:1rem 1.25rem; margin-top:1rem;">
+                    <h3 style="margin:0 0 0.5rem 0; font-size:1rem;">Read-only maintenance</h3>
+                    <p style="margin:0 0 0.75rem 0; font-size:0.85rem; color:var(--text-dim,#888);">
+                        Pause admin writes and kiosk submissions while displays keep playing. Use this before a consistent backup or a live media migration.
+                    </p>
+                    <div style="display:flex; align-items:center; gap:0.75rem; flex-wrap:wrap;">
+                        <label style="display:flex; align-items:center; gap:0.45rem; cursor:pointer;">
+                            <input type="checkbox" id="maintenance-read-only-toggle">
+                            <span>Enable read-only maintenance</span>
+                        </label>
+                        <input type="text" id="maintenance-read-only-reason" class="select" maxlength="512" placeholder="Reason (optional)" style="min-width:220px; flex:1;">
+                        <button type="button" id="btn-maintenance-read-only-save" class="btn btn-secondary">Save</button>
+                    </div>
+                    <div id="maintenance-read-only-status" style="margin-top:0.6rem; font-size:0.8rem; color:var(--text-dim,#888);">Loading…</div>
+                </div>
+
+                <div class="sys-card" id="layout-approval-settings" style="padding:1rem 1.25rem; margin-top:1rem;">
+                    <h3 style="margin:0 0 0.5rem 0; font-size:1rem;">Layout approvals</h3>
+                    <p>Loading approval settings...</p>
+                </div>
+
+                <div class="sys-card" id="prefetch-settings-card" style="padding:1rem 1.25rem; margin-top:1rem;">
+                    <h3 style="margin:0 0 0.5rem 0; font-size:1rem;">Media prefetch</h3>
+                    <p style="margin:0 0 0.75rem 0; font-size:0.85rem; color:var(--text-dim,#888);">
+                        Players receive a lookahead manifest of upcoming images and videos. Quiet-window times are local to the server. Bandwidth caps are advertised for the player cache; per-site windows come later.
+                    </p>
+                    <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(160px, 1fr)); gap:0.75rem;">
+                        <label>Lookahead (hours)
+                            <input id="prefetch-lookahead-hours" class="select" type="number" min="1" max="72" value="24" style="width:100%; margin-top:0.25rem;">
+                        </label>
+                        <label>Quiet start
+                            <input id="prefetch-quiet-start" class="select" type="time" style="width:100%; margin-top:0.25rem;">
+                        </label>
+                        <label>Quiet end
+                            <input id="prefetch-quiet-end" class="select" type="time" style="width:100%; margin-top:0.25rem;">
+                        </label>
+                        <label>Quiet cap (Mbps)
+                            <input id="prefetch-quiet-mbps" class="select" type="number" min="0.1" max="1000" step="0.1" value="8" style="width:100%; margin-top:0.25rem;">
+                        </label>
+                        <label>Normal cap (Mbps)
+                            <input id="prefetch-normal-mbps" class="select" type="number" min="0.1" max="1000" step="0.1" value="2" style="width:100%; margin-top:0.25rem;">
+                        </label>
+                    </div>
+                    <div style="margin-top:0.75rem; display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap;">
+                        <button type="button" id="btn-prefetch-settings-save" class="btn btn-secondary">Save prefetch settings</button>
+                        <span id="prefetch-settings-status" style="font-size:0.8rem; color:var(--text-dim,#888);">Loading…</span>
+                    </div>
                 </div>
 
                 <!-- ── Collapsible: System Variables ── -->
@@ -841,10 +1204,11 @@
                             <div class="user-manager-form" style="display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:0.65rem; align-items:end;">
                                 <label style="font-size:0.8rem;">Username<input id="user-new-username" class="select" type="text" placeholder="jane" autocomplete="off"></label>
                                 <label style="font-size:0.8rem;">Display name<input id="user-new-display" class="select" type="text" placeholder="Jane Smith" autocomplete="off"></label>
-                                <label style="font-size:0.8rem;">Role<select id="user-new-role" class="select"><option value="admin">admin</option><option value="layout-manager" selected>layout-manager</option><option value="operator">operator</option><option value="viewer">viewer</option></select></label>
+                                <label style="font-size:0.8rem;">Role<select id="user-new-role" class="select"><option value="admin">admin</option><option value="layout-manager" selected>layout-manager</option><option value="operator">operator</option><option value="viewer">viewer</option><option value="contributor">contributor</option></select></label>
                                 <label style="font-size:0.8rem;">Password<input id="user-new-password" class="select" type="password" placeholder="8+ characters" autocomplete="new-password"></label>
                                 <button class="btn btn-primary" id="btn-user-create">Create User</button>
                             </div>
+                            <div id="user-new-scopes" class="user-scope-picker" style="margin-top:0.75rem;"></div>
                             <div id="user-manager-status" style="font-size:0.85rem; color:var(--text-dim,#888); margin-top:0.65rem;"></div>
                         </div>
                         <div class="sys-card" style="padding:1rem 1.25rem;">
@@ -854,6 +1218,18 @@
                             </div>
                             <div id="users-list" class="users-list"><p>Loading users...</p></div>
                         </div>
+                    </div>
+                </details>
+
+                <!-- ── Collapsible: Google Workspace directory ── -->
+                <details class="sys-collapsible" id="vars-google-workspace" style="margin-top:1rem;">
+                    <summary>
+                        <span class="sys-collapsible-icon">👤</span>
+                        <span class="sys-collapsible-title">Google Workspace</span>
+                        <span class="sys-collapsible-hint">Directory sync, service-account key, and saved sign-in details</span>
+                    </summary>
+                    <div class="sys-collapsible-body">
+                        <div id="google-directory-root"></div>
                     </div>
                 </details>
 
@@ -1173,8 +1549,10 @@
     </div>
 
     <script defer src="/js/auth.js?v=20261105130000-stepup-http-fix"></script>
+    <script defer src="/js/permissions.js?v=20261228-approvals"></script>
+    <script defer src="/js/approvals.js?v=20261228-approvals"></script>
     <script defer src="/js/traffic-runtime.js?v=20261011140500-manual-traffic-closure-classification"></script>
-    <script defer src="/js/api.js?v=20261207-eb1"></script>
+    <script defer src="/js/api.js?v=20261228-cap"></script>
     <script src="/js/filebrowser.js?v=1789404930"></script>
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
@@ -1183,7 +1561,7 @@
     <script src="/js/data-table-datetime.js?v=20261223-datetime-format"></script>
     <script src="/js/inspector-schema.js?v=20261223-rc21"></script>
     <script src="/js/editor.js?v=20261223-templates"></script>
-    <script src="/js/canvas-host.js?v=20261224-hallpass"></script>
+    <script src="/js/canvas-host.js?v=20261229-hallpass"></script>
     <script src="/js/editor-data.js?v=20261223-rc21"></script>
     <script src="/js/widget-schemas.js?v=1789404930"></script>
     <script src="/js/widget-template-editor.js?v=1789404930"></script>
@@ -1205,13 +1583,14 @@
 
 <script defer src="/js/addon-manage.js?v=20261208-rc1"></script>
 <script defer src="/js/esign-bridge-admin.js?v=20261208-rc1"></script>
-<script defer src="/js/google-directory-admin.js?v=20261214-gdir"></script>
-<script defer src="/js/printers-admin.js?v=20261223-templates2"></script>
+<script defer src="/js/google-directory-admin.js?v=20261226-gdir-system"></script>
+<script defer src="/js/printers-admin.js?v=20261226-label-sizes"></script>
 <script defer src="/js/label-editor.js?v=20261223-templates"></script>
-<script defer src="/js/templates-page.js?v=20261224-hallpass"></script>
-<script defer src="/js/hall-pass-admin.js?v=20261224-hallpass3"></script>
-<script defer src="/js/app.js?v=20261224-hallpass2"></script>
-<script defer src="/js/data-tables.js?v=20261223-label-print"></script>
+<script defer src="/js/templates-page.js?v=20261229-hallpass"></script>
+<script defer src="/js/hall-pass-admin.js?v=20261229-hallpass"></script>
+<script defer src="/js/emergency-admin.js?v=20261228-cap"></script>
+<script defer src="/js/app.js?v=20261229-hallpass"></script>
+<script defer src="/js/data-tables.js?v=20261226-gdir-system"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>
 </body>

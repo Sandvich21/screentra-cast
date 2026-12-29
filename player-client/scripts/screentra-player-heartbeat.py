@@ -5,12 +5,15 @@ Posts system metrics to the Screentra Cast signage server so the Connected Clien
 can show enrolled player uptime and usage.
 """
 import argparse
+from datetime import datetime, timezone
 import ctypes
 import hashlib
 import io
 import json
+import math
 import os
 import posixpath
+import random
 import re
 import shutil
 import selectors
@@ -22,6 +25,7 @@ import sys
 import tarfile
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from urllib.parse import quote, urlparse
 import importlib.util
@@ -38,6 +42,27 @@ _status_report_mod = importlib.util.module_from_spec(_status_report_spec)
 _sys.modules['screentra_client_status_report_admission'] = _status_report_mod
 _status_report_spec.loader.exec_module(_status_report_mod)
 validate_status_report = _status_report_mod.validate_status_report
+_watchdog_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-watchdog.py')
+_watchdog = None
+if os.path.isfile(_watchdog_path):
+    _watchdog_spec = importlib.util.spec_from_file_location('screentra_player_watchdog', _watchdog_path)
+    _watchdog = importlib.util.module_from_spec(_watchdog_spec)
+    _sys.modules['screentra_player_watchdog'] = _watchdog
+    _watchdog_spec.loader.exec_module(_watchdog)
+_emergency_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-emergency.py')
+_emergency = None
+if os.path.isfile(_emergency_path):
+    _emergency_spec = importlib.util.spec_from_file_location('screentra_player_emergency', _emergency_path)
+    _emergency = importlib.util.module_from_spec(_emergency_spec)
+    _sys.modules['screentra_player_emergency'] = _emergency
+    _emergency_spec.loader.exec_module(_emergency)
+_prefetch_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-prefetch.py')
+_prefetch = None
+if os.path.isfile(_prefetch_path):
+    _prefetch_spec = importlib.util.spec_from_file_location('screentra_player_prefetch', _prefetch_path)
+    _prefetch = importlib.util.module_from_spec(_prefetch_spec)
+    _sys.modules['screentra_player_prefetch'] = _prefetch
+    _prefetch_spec.loader.exec_module(_prefetch)
 
 from pathlib import Path
 
@@ -51,6 +76,24 @@ MAX_PROC_METRICS_BYTES = 64 * 1024
 # assignment still replaces the cached layout normally; restore an explicit
 # unassignment policy here when operators want that behavior again.
 PRESERVE_CACHED_LAYOUT_ON_UNASSIGNED = True
+# Fleet remote actions delivered to the actor, including diagnostics.
+SUPPORTED_REMOTE_ACTIONS = (
+    'restart_renderer', 'restart_kiosk', 'restart_kiosk_display',
+    'reload_layout', 'refresh_cache', 'pull_logs', 'clear_cache', 'update_client',
+    'set_display_count', 'set_touch_binding', 'bluetooth_scan',
+    'bluetooth_connect', 'audio_list', 'audio_set_default',
+    'audio_set_volume', 'restart_client', 'start_display_preview',
+    'stop_display_preview', 'ddc_set', 'display_settings', 'display_power', 'cec_send',
+    'ir_send', 'client_service_status', 'client_service_rollback_request',
+    'client_service_transcribe_request',
+)
+_diagnostics_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-diagnostics.py')
+_diagnostics = None
+if os.path.isfile(_diagnostics_path):
+    _diagnostics_spec = importlib.util.spec_from_file_location('screentra_player_diagnostics', _diagnostics_path)
+    _diagnostics = importlib.util.module_from_spec(_diagnostics_spec)
+    _sys.modules['screentra_player_diagnostics'] = _diagnostics
+    _diagnostics_spec.loader.exec_module(_diagnostics)
 # Retained for compatibility with diagnostics/tests that report the old
 # confirmation interval; the temporary preserve policy above takes precedence.
 LAYOUT_UNASSIGNED_GRACE_SECONDS = 120
@@ -356,7 +399,7 @@ def payload(args):
     last_command_result = None
     last_command_at = None
     if result:
-        last_command_result = result
+        last_command_result = preserve_command_id(result)
         last_command_at = result.get('finished_at') or result.get('started_at')
     displays = detect_displays(max_displays=getattr(args, 'max_displays', 4))
     active_layout_id = args.active_layout_id
@@ -381,7 +424,7 @@ def payload(args):
         except Exception:
             display['active_layout_id'] = active_layout_id
             display['active_layout_revision'] = active_layout_revision
-    return {
+    data = {
         'client_agent': True,
         'client_installed': True,
         'identity_source': 'persistent_client_id',
@@ -411,7 +454,144 @@ def payload(args):
         'max_displays': _display_governance_count('override'),
         'touch_binding': _touch_binding(),
         'theme': _read_theme(),
+        'emergency': True,
     }
+    watchdog_report = _watchdog_payload(args.cache_dir)
+    if watchdog_report is not None:
+        data['watchdog'] = watchdog_report
+    update_result = _last_update_result()
+    if update_result is not None:
+        data['last_update_result'] = update_result
+    prefetch_status = _prefetch_status(args.cache_dir)
+    if prefetch_status is not None:
+        data['prefetch'] = prefetch_status
+    return data
+
+
+def _prefetch_status(cache_dir):
+    if _prefetch is None:
+        return None
+    try:
+        return _prefetch.read_status(cache_dir)
+    except Exception:
+        return None
+
+
+def _update_result_path():
+    override = os.environ.get('SCREENTRA_UPDATE_RESULT_FILE', '').strip()
+    if override:
+        return Path(override)
+    root = os.environ.get('SCREENTRA_UPDATE_ROOT', '').rstrip('/')
+    if root:
+        return Path(root + '/var/lib/screentra-cast/update/result.json')
+    return Path('/var/lib/screentra-cast/update/result.json')
+
+
+def _last_update_result():
+    path = _update_result_path()
+    if not path.is_file():
+        return None
+    try:
+        data = _read_json_file(path, None)
+    except Exception:
+        return None
+    if not isinstance(data, dict):
+        return None
+    allowed = (
+        'ok', 'updated', 'verified', 'rolled_back', 'pending', 'from_version',
+        'attempted_version', 'reason', 'error', 'sha256', 'command_id',
+        'started_at', 'finished_at', 'verified_at', 'rolled_back_at',
+        'checked_at', 'updated_at', 'loop_guard', 'restored_healthy',
+    )
+    bounded = {}
+    for key in allowed:
+        if key not in data:
+            continue
+        value = data[key]
+        if isinstance(value, str):
+            bounded[key] = value[:400]
+        elif isinstance(value, (bool, int, float)):
+            bounded[key] = value
+    return bounded or None
+
+
+def mark_update_heartbeat_ok(cache_dir, version):
+    """Record a successful register so the root updater can finish verification."""
+    try:
+        marker = Path(cache_dir) / 'update-heartbeat-ok.json'
+        _ensure_real_directory(marker.parent, create=True)
+        payload = {
+            'version': str(version or '')[:64],
+            'registered_at': time.time(),
+        }
+        _atomic_write_text(marker, json.dumps(payload, separators=(',', ':')))
+    except Exception as exc:
+        print(f'update heartbeat marker skipped: {exc}', flush=True)
+
+
+def _watchdog_payload(cache_dir):
+    if _watchdog is None:
+        return None
+    try:
+        return _watchdog.load_watchdog_report(cache_dir)
+    except Exception:
+        return None
+
+
+def _watchdog_state_is_fresh(cache_dir):
+    if _watchdog is None:
+        return False
+    try:
+        return _watchdog.load_watchdog_report(cache_dir) is not None
+    except Exception:
+        return False
+
+
+def maybe_run_watchdog_fallback(args):
+    """Sample displays when the watching actor has not written fresh state."""
+    if _watchdog is None or _watchdog_state_is_fresh(args.cache_dir):
+        return
+    cache_dir = Path(args.cache_dir)
+    actor = None
+    actor_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-actor.py')
+    installed_actor = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-client-actor.py')
+    for candidate in (actor_path, installed_actor):
+        if os.path.isfile(candidate):
+            spec = importlib.util.spec_from_file_location('screentra_player_actor_watchdog', candidate)
+            actor = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(actor)
+            break
+
+    def recover(display_index):
+        if actor is None:
+            return False, 'actor is unavailable for tier 1 recovery'
+        result = actor.execute(
+            'restart_renderer',
+            {'display_index': display_index},
+            {'server': args.server, 'client_id': args.client_id or '', 'cache_dir': str(cache_dir)},
+        )
+        return bool(result.get('ok')), str(result.get('message') or '')
+
+    def preview_alive(display_index):
+        if actor is None:
+            return False
+        return actor._preview_process_alive(actor._preview_pid_path(cache_dir, display_index))
+
+    def power_state(connector):
+        if actor is None:
+            return None
+        return actor.current_display_power_state(connector, actor._preview_wayland_env())
+
+    try:
+        _watchdog.run_watchdog_tick(
+            cache_dir,
+            adopted=bool(args.server),
+            recover_fn=recover,
+            power_state_fn=power_state,
+            preview_alive_fn=preview_alive,
+        )
+    except Exception as exc:
+        print(f'watchdog fallback skipped: {exc}', flush=True)
 
 
 
@@ -436,6 +616,274 @@ def validate_server_url(server):
     if parsed.scheme == 'http' and parsed.hostname not in ('127.0.0.1', 'localhost', '::1'):
         raise ValueError('non-loopback server URLs must use HTTPS')
     return parsed
+
+
+CLIENT_INSTALL_DIRNAME = '.local/share/screentra-client'
+SERVERS_JSON_NAME = 'servers.json'
+CURRENT_SERVER_NAME = 'server'
+DEFAULT_FAILOVER_THRESHOLD = 3
+MAX_FAILOVER_THRESHOLD = 100
+MAX_SERVERS_LIST = 16
+
+
+def client_install_dir():
+    return Path.home() / CLIENT_INSTALL_DIRNAME
+
+
+def current_server_path(install_dir=None):
+    return Path(install_dir or client_install_dir()) / CURRENT_SERVER_NAME
+
+
+def servers_json_path(install_dir=None):
+    return Path(install_dir or client_install_dir()) / SERVERS_JSON_NAME
+
+
+def normalize_server_origin(server):
+    """Return a canonical origin after the existing URL/TLS policy check."""
+    parsed = validate_server_url(server)
+    host = parsed.hostname
+    if ':' in host and not host.startswith('['):
+        host = f'[{host}]'
+    origin = f'{parsed.scheme}://{host}'
+    if parsed.port:
+        origin = f'{origin}:{parsed.port}'
+    return origin
+
+
+def failover_threshold():
+    raw = os.environ.get('SCREENTRA_FAILOVER_THRESHOLD', str(DEFAULT_FAILOVER_THRESHOLD))
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return DEFAULT_FAILOVER_THRESHOLD
+    if value < 1:
+        return DEFAULT_FAILOVER_THRESHOLD
+    return min(value, MAX_FAILOVER_THRESHOLD)
+
+
+def read_current_server(install_dir=None, fallback=None):
+    path = current_server_path(install_dir)
+    try:
+        value = _read_real_file(path, max_bytes=4096).decode('utf-8').strip()
+        if value:
+            return normalize_server_origin(value)
+    except Exception:
+        pass
+    if fallback:
+        try:
+            return normalize_server_origin(fallback)
+        except Exception:
+            return str(fallback).strip().rstrip('/')
+    return None
+
+
+UNADOPTED_WAIT_POLL_SECONDS = 1.0
+
+
+def configured_server_url(cli_server=None, install_dir=None):
+    """Return a usable server URL from CLI, files, or environment, else None."""
+    candidates = []
+    if isinstance(cli_server, str) and cli_server.strip():
+        candidates.append(cli_server.strip())
+    shared = read_current_server(install_dir=install_dir, fallback=None)
+    if shared:
+        candidates.append(shared)
+    for env_name in ('RIPLEY_SERVER_URL', 'SCREENTRA_SERVER_URL'):
+        value = (os.environ.get(env_name) or '').strip()
+        if value:
+            candidates.append(value)
+    candidates.extend(read_servers_list(install_dir))
+    seen = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        try:
+            return normalize_server_origin(candidate)
+        except Exception:
+            continue
+    return None
+
+
+def wait_for_configured_server(cli_server=None, install_dir=None, poll_seconds=None, sleeper=None):
+    """Block until a server URL appears, then return it.
+
+    Unadopted clients start with no server file. Adoption (or a later manual
+    write) creates the file; this loop notices it without a service restart.
+    """
+    poll = UNADOPTED_WAIT_POLL_SECONDS if poll_seconds is None else max(0.05, float(poll_seconds))
+    sleep = time.sleep if sleeper is None else sleeper
+    announced = False
+    while True:
+        server = configured_server_url(cli_server=cli_server, install_dir=install_dir)
+        if server:
+            if announced:
+                print(f'server URL is now configured: {server}', flush=True)
+            return server
+        if not announced:
+            print('waiting for adoption: no server URL configured yet', flush=True)
+            announced = True
+        sleep(poll)
+
+
+def write_current_server(server, install_dir=None):
+    origin = normalize_server_origin(server)
+    path = current_server_path(install_dir)
+    _ensure_real_directory(path.parent, create=True)
+    _atomic_write_text_if_changed(path, origin + '\n', mode=0o600)
+    return origin
+
+
+def validated_servers_list(raw):
+    """Validate every advertised server URL. Reject the whole list on any bad entry."""
+    if not isinstance(raw, list) or not raw or len(raw) > MAX_SERVERS_LIST:
+        return None
+    servers = []
+    seen = set()
+    for item in raw:
+        if not isinstance(item, str):
+            return None
+        try:
+            origin = normalize_server_origin(item)
+        except Exception:
+            return None
+        if origin not in seen:
+            seen.add(origin)
+            servers.append(origin)
+    return servers or None
+
+
+def read_servers_list(install_dir=None):
+    path = servers_json_path(install_dir)
+    try:
+        payload = _parse_server_json(_read_real_file(path, max_bytes=MAX_JSON_FILE_BYTES).decode('utf-8'))
+    except Exception:
+        return []
+    if isinstance(payload, dict):
+        raw = payload.get('servers')
+    else:
+        raw = payload
+    return validated_servers_list(raw) or []
+
+
+def persist_servers_list(servers, install_dir=None):
+    validated = validated_servers_list(servers)
+    if not validated:
+        return []
+    path = servers_json_path(install_dir)
+    _ensure_real_directory(path.parent, create=True)
+    _atomic_write_text(path, json.dumps({'servers': validated}, indent=2) + '\n', mode=0o600)
+    return validated
+
+
+def apply_register_servers(response, current_server, install_dir=None):
+    """Persist a register response servers list and keep the working server valid."""
+    if not isinstance(response, dict) or 'servers' not in response:
+        return current_server, read_servers_list(install_dir)
+    servers = validated_servers_list(response.get('servers'))
+    if not servers:
+        return current_server, read_servers_list(install_dir)
+    persist_servers_list(servers, install_dir)
+    try:
+        current = normalize_server_origin(current_server) if current_server else None
+    except Exception:
+        current = None
+    if current not in servers:
+        current = servers[0]
+    write_current_server(current, install_dir)
+    return current, servers
+
+
+def next_failover_server(servers, current_server):
+    if not isinstance(servers, list) or len(servers) < 2:
+        return None
+    try:
+        current = normalize_server_origin(current_server) if current_server else None
+    except Exception:
+        current = None
+    try:
+        index = servers.index(current)
+    except ValueError:
+        return servers[0]
+    return servers[(index + 1) % len(servers)]
+
+
+def record_failed_server(failed_servers, server):
+    pending = list(failed_servers or [])
+    try:
+        origin = normalize_server_origin(server)
+    except Exception:
+        origin = str(server or '').strip().rstrip('/')
+    if origin and origin not in pending:
+        pending.append(origin)
+    return pending[:MAX_SERVERS_LIST]
+
+
+class CheckinFailoverState:
+    """In-memory failover bookkeeping for one heartbeat process."""
+
+    def __init__(self, current_server, install_dir=None):
+        self.install_dir = Path(install_dir) if install_dir is not None else client_install_dir()
+        self.current_server = read_current_server(self.install_dir, fallback=current_server) or current_server
+        self.servers = read_servers_list(self.install_dir)
+        self.consecutive_failures = 0
+        self.pending_failed_servers = []
+        self.reported_failed_servers = []
+
+    def refresh_current_server(self, fallback=None):
+        resolved = read_current_server(self.install_dir, fallback=fallback or self.current_server)
+        if resolved:
+            self.current_server = resolved
+        stored = read_servers_list(self.install_dir)
+        if stored:
+            self.servers = stored
+        return self.current_server
+
+    def attach_failed_servers(self, data):
+        payload = dict(data)
+        if self.pending_failed_servers:
+            payload['failed_servers'] = list(self.pending_failed_servers)
+            self.reported_failed_servers = list(self.pending_failed_servers)
+        else:
+            self.reported_failed_servers = []
+        return payload
+
+    def on_success(self, response):
+        self.consecutive_failures = 0
+        if self.reported_failed_servers:
+            self.pending_failed_servers = [
+                item for item in self.pending_failed_servers
+                if item not in self.reported_failed_servers
+            ]
+            self.reported_failed_servers = []
+        if isinstance(response, dict) and 'servers' in response:
+            current, servers = apply_register_servers(
+                response, self.current_server, self.install_dir
+            )
+            if current:
+                self.current_server = current
+            if servers:
+                self.servers = servers
+        return self.current_server
+
+    def on_failure(self):
+        self.consecutive_failures += 1
+        if self.consecutive_failures < failover_threshold():
+            return self.current_server
+        nxt = next_failover_server(self.servers, self.current_server)
+        if not nxt or nxt == self.current_server:
+            return self.current_server
+        self.pending_failed_servers = record_failed_server(
+            self.pending_failed_servers, self.current_server
+        )
+        self.current_server = write_current_server(nxt, self.install_dir)
+        self.consecutive_failures = 0
+        print(
+            f'heartbeat failover: switching to {self.current_server} after '
+            f'{failover_threshold()} consecutive check-in failures',
+            flush=True,
+        )
+        return self.current_server
 
 def urlopen_ripley(req, timeout=10):
     kw = {'timeout': timeout}
@@ -1251,10 +1699,36 @@ def ack_command(server, client_id):
         return None
 
 
+def preserve_command_id(result, command=None):
+    """Keep an optional command_id on the result so the server can correlate it."""
+    if not isinstance(result, dict):
+        return result
+    preserved = dict(result)
+    command_id = preserved.get('command_id')
+    if not command_id and isinstance(command, dict):
+        command_id = command.get('command_id')
+    if isinstance(command_id, str):
+        command_id = command_id.strip()
+        if command_id and len(command_id.encode('utf-8')) <= 128 and not any(
+                ord(char) < 32 or ord(char) == 127 for char in command_id):
+            preserved['command_id'] = command_id
+        else:
+            preserved.pop('command_id', None)
+    elif 'command_id' in preserved and command_id is not None:
+        preserved.pop('command_id', None)
+    return preserved
+
+
 def write_pending_command(command, cache_dir):
     pending_path = Path(cache_dir) / 'pending-command.json'
     _ensure_real_directory(pending_path.parent, create=True)
-    _atomic_write_text(pending_path, json.dumps(command, indent=2))
+    pending = dict(command) if isinstance(command, dict) else command
+    if isinstance(pending, dict):
+        pending = preserve_command_id(pending, command)
+        action = pending.get('action')
+        if action in ('pull_logs', 'clear_cache') and action not in SUPPORTED_REMOTE_ACTIONS:
+            raise ValueError(f'unsupported remote action: {action}')
+    _atomic_write_text(pending_path, json.dumps(pending, indent=2))
     print(f'pending command written: {command.get("action")}', flush=True)
     try:
         import subprocess, shutil
@@ -1316,12 +1790,76 @@ def _preserve_cached_layout_on_empty_config(cache_dir, config_path, data):
     return False
 
 
+def _config_cache_path(cache_dir, display_index):
+    return Path(cache_dir, 'client-config.json' if display_index == 0 else f'display-config-{display_index}.json')
+
+
+def _config_etag_path(cache_dir, display_index):
+    return Path(cache_dir, 'client-config.etag' if display_index == 0 else f'display-config-{display_index}.etag')
+
+
+def _read_cached_etag(cache_dir, display_index):
+    path = _config_etag_path(cache_dir, display_index)
+    try:
+        value = path.read_text(encoding='utf-8').strip()
+    except (OSError, UnicodeError):
+        return ''
+    return value if value and len(value) <= 128 and '\n' not in value else ''
+
+
+def _write_cached_etag(cache_dir, display_index, etag):
+    if not etag:
+        return
+    _ensure_real_directory(Path(cache_dir), create=True)
+    _atomic_write_text(_config_etag_path(cache_dir, display_index), etag.strip() + '\n')
+
+
+def _response_etag(response):
+    headers = getattr(response, 'headers', None)
+    if headers is None:
+        return ''
+    getter = getattr(headers, 'get', None)
+    if not callable(getter):
+        return ''
+    value = getter('ETag') or getter('Etag') or getter('etag') or ''
+    return str(value).strip()
+
+
+def _cached_config_body(cache_dir, display_index):
+    try:
+        cached = _read_cache_json(_config_cache_path(cache_dir, display_index), None)
+    except (OSError, UnicodeError, ValueError, json.JSONDecodeError):
+        return None
+    return cached if isinstance(cached, dict) else None
+
+
 def fetch_config(server, client_id, cache_dir, display_index=0, config_pattern='assigned-layout-display-{index}.json'):
     url = server.rstrip('/') + '/api/clients/' + quote(client_id, safe='') + '/displays/' + str(display_index) + '/config'
     try:
-        req = urllib.request.Request(url, headers=client_auth_headers())
-        with urlopen_ripley(req, timeout=10) as r:
-            data = _parse_server_json(_read_bounded_response(r, MAX_JSON_FILE_BYTES))
+        headers = dict(client_auth_headers())
+        cached_etag = _read_cached_etag(cache_dir, display_index)
+        cached_body = _cached_config_body(cache_dir, display_index)
+        if cached_etag and cached_body is not None:
+            headers['If-None-Match'] = cached_etag
+        req = urllib.request.Request(url, headers=headers)
+        data = None
+        response_etag = ''
+        try:
+            with urlopen_ripley(req, timeout=10) as r:
+                status = getattr(r, 'status', None) or getattr(r, 'code', 200)
+                response_etag = _response_etag(r)
+                if status == 304:
+                    data = cached_body
+                else:
+                    data = _parse_server_json(_read_bounded_response(r, MAX_JSON_FILE_BYTES))
+        except urllib.error.HTTPError as error:
+            if error.code == 304:
+                data = cached_body
+                response_etag = _response_etag(error)
+            else:
+                raise
+        if data is None:
+            raise ValueError('config cache is empty after 304')
         # Preserve theme (set by heartbeat from local config, sent to server)
         # so it survives across config sync cycles.
         prev_path = Path(cache_dir, 'client-config.json')
@@ -1349,6 +1887,15 @@ def fetch_config(server, client_id, cache_dir, display_index=0, config_pattern='
             pass
         if config_text is not None:
             _atomic_write_text_if_changed(config_path, config_text)
+        if _emergency is not None and isinstance(data, dict):
+            try:
+                _emergency.apply_config(cache_dir, data, display_index=display_index)
+            except Exception as emergency_error:
+                print(f'emergency cache update failed: {emergency_error}', flush=True)
+        if response_etag:
+            _write_cached_etag(cache_dir, display_index, response_etag)
+        elif cached_etag:
+            _write_cached_etag(cache_dir, display_index, cached_etag)
         target = config_pattern.format(index=display_index)
         if data.get('layout') is not None:
             # backwards-compat: also write the canonical index=0 name
@@ -1424,20 +1971,161 @@ def post(server, data):
         return r.status, _read_bounded_response(r, MAX_TEXT_RESPONSE_BYTES)
 
 
+CHECKIN_SLEEP_MIN_SECONDS = 5
+CHECKIN_SLEEP_MAX_SECONDS = 3600
+LOCAL_CHECKIN_JITTER_FRACTION = 0.15
+FAILURE_BACKOFF_JITTER_FRACTION = 0.20
+FAILURE_BACKOFF_MAX_SHIFT = 10
+
+
+def clamp_checkin_seconds(value, minimum=CHECKIN_SLEEP_MIN_SECONDS, maximum=CHECKIN_SLEEP_MAX_SECONDS):
+    try:
+        seconds = int(value)
+    except (TypeError, ValueError):
+        return None
+    if seconds < minimum:
+        return minimum
+    if seconds > maximum:
+        return maximum
+    return seconds
+
+
+def parse_next_checkin_seconds(payload):
+    """Return a clamped server interval, or None when the field is missing/invalid."""
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get('next_checkin_seconds')
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        number = float(raw)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(number) or number <= 0:
+        return None
+    return clamp_checkin_seconds(int(round(number)))
+
+
+def jittered_seconds(base, fraction, rng=None, minimum=1, maximum=CHECKIN_SLEEP_MAX_SECONDS):
+    rng = rng or random
+    try:
+        interval = float(base)
+    except (TypeError, ValueError):
+        interval = 30.0
+    if not math.isfinite(interval) or interval <= 0:
+        interval = 30.0
+    span = interval * float(fraction)
+    jittered = interval + rng.uniform(-span, span)
+    seconds = int(round(jittered))
+    if seconds < minimum:
+        seconds = minimum
+    if seconds > maximum:
+        seconds = maximum
+    return seconds
+
+
+def failure_backoff_seconds(base_interval, consecutive_failures, rng=None):
+    failures = max(1, int(consecutive_failures or 1))
+    try:
+        base = max(1, int(base_interval))
+    except (TypeError, ValueError):
+        base = 30
+    shift = min(failures - 1, FAILURE_BACKOFF_MAX_SHIFT)
+    raw = min(CHECKIN_SLEEP_MAX_SECONDS, base * (2 ** shift))
+    return jittered_seconds(
+        raw,
+        FAILURE_BACKOFF_JITTER_FRACTION,
+        rng=rng,
+        minimum=1,
+        maximum=CHECKIN_SLEEP_MAX_SECONDS,
+    )
+
+
+NEXT_CHANGE_WAKE_FLOOR_SECONDS = 5
+NEXT_CHANGE_WAKE_SKEW_SECONDS = 1
+
+
+def parse_next_change_at(payload):
+    """Return an aware UTC datetime from ``next_change_at``, or None."""
+    if not isinstance(payload, dict):
+        return None
+    raw = payload.get('next_change_at')
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    if text.endswith('Z'):
+        text = text[:-1] + '+00:00'
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed.astimezone(timezone.utc)
+
+
+def seconds_until_next_change(payload, now=None):
+    """Seconds until ``next_change_at``, or None when the field is absent/invalid."""
+    target = parse_next_change_at(payload)
+    if target is None:
+        return None
+    current = now or datetime.now(timezone.utc)
+    if current.tzinfo is None:
+        current = current.replace(tzinfo=timezone.utc)
+    delta = (target - current.astimezone(timezone.utc)).total_seconds() + NEXT_CHANGE_WAKE_SKEW_SECONDS
+    if delta < NEXT_CHANGE_WAKE_FLOOR_SECONDS:
+        return NEXT_CHANGE_WAKE_FLOOR_SECONDS
+    return int(delta) if delta == int(delta) else int(delta) + 1
+
+
+def next_heartbeat_sleep_seconds(
+    register_payload,
+    local_interval,
+    consecutive_failures,
+    checkin_ok,
+    rng=None,
+    config_payload=None,
+    now=None,
+):
+    """Choose the sleep until the next check-in.
+
+    Successful check-ins honor a valid server ``next_checkin_seconds``. Older
+    servers fall back to the local ``--interval`` with mild jitter. Repeated
+    failures use capped exponential backoff and reset on the next success.
+    When player config includes ``next_change_at``, wake at that instant if it
+    is sooner than the normal interval, with a floor so clock skew cannot
+    hot-loop.
+    """
+    if checkin_ok:
+        server_interval = parse_next_checkin_seconds(register_payload)
+        if server_interval is None and isinstance(config_payload, dict):
+            server_interval = parse_next_checkin_seconds(config_payload)
+        if server_interval is not None:
+            sleep_for = server_interval
+        else:
+            sleep_for = jittered_seconds(
+                local_interval,
+                LOCAL_CHECKIN_JITTER_FRACTION,
+                rng=rng,
+                minimum=1,
+                maximum=CHECKIN_SLEEP_MAX_SECONDS,
+            )
+        wake_in = seconds_until_next_change(config_payload, now=now)
+        if wake_in is None:
+            wake_in = seconds_until_next_change(register_payload, now=now)
+        if wake_in is not None and wake_in < sleep_for:
+            return max(NEXT_CHANGE_WAKE_FLOOR_SECONDS, wake_in)
+        return sleep_for
+    return failure_backoff_seconds(local_interval, consecutive_failures, rng=rng)
+
+
 def main():
     def _default_server():
-        env_url = os.environ.get('RIPLEY_SERVER_URL')
-        if env_url:
-            return env_url
-        # Fallback: read the persisted server URL the installer writes.
-        srv = Path.home() / '.local/share/screentra-client/server'
-        if srv.exists():
-            try:
-                v = _read_real_file(srv, max_bytes=4096).decode('utf-8').strip()
-                if v:
-                    return v
-            except Exception:
-                pass
+        # Prefer the shared current-server file so a failover survives restart
+        # even when systemd still has the original RIPLEY_SERVER_URL.
+        shared = read_current_server(fallback=os.environ.get('RIPLEY_SERVER_URL'))
+        if shared:
+            return shared
         return None
 
     ap = argparse.ArgumentParser()
@@ -1455,6 +2143,15 @@ def main():
     ap.add_argument('--display-config-pattern', default=os.environ.get('RIPLEY_DISPLAY_CONFIG_PATTERN', 'assigned-layout-display-{index}.json'))
 
     args = ap.parse_args()
+    cli_server = (args.server or '').strip() or None
+    if cli_server:
+        try:
+            validate_server_url(cli_server)
+        except Exception as error:
+            ap.error(str(error))
+    args.server = configured_server_url(cli_server=cli_server)
+    if not args.server:
+        args.server = wait_for_configured_server(cli_server=cli_server)
     try:
         parsed_server = validate_server_url(args.server)
         if parsed_server.scheme == 'https':
@@ -1462,18 +2159,41 @@ def main():
     except Exception as error:
         ap.error(str(error))
 
+    consecutive_failures = 0
+    failover = CheckinFailoverState(args.server)
+    args.server = failover.refresh_current_server(args.server)
+    if _prefetch is not None:
+        try:
+            _prefetch.start_prefetch_worker(
+                args.server,
+                args.cache_dir,
+                opener=urlopen_ripley,
+                headers_fn=client_auth_headers,
+            )
+        except Exception as error:
+            print(f'prefetch worker failed to start: {error}', flush=True)
     while True:
         previous_orientation = 'normal'
         try:
             previous_orientation = _read_json_file(Path(args.cache_dir) / 'client-config.json', {}).get('orientation', 'normal')
         except Exception:
             pass
+        args.server = failover.refresh_current_server(args.server)
+        maybe_run_watchdog_fallback(args)
         data = payload(args)
+        data = failover.attach_failed_servers(data)
+        register_response = None
         try:
             status, body = post(args.server, data)
             try:
                 response = _parse_server_json(body)
+                register_response = response
                 server_theme = response.get('theme')
+                if _emergency is not None and isinstance(response, dict) and 'emergency' in response:
+                    try:
+                        _emergency.apply_config(args.cache_dir, response, display_index=0)
+                    except Exception as emergency_error:
+                        print(f'emergency register update failed: {emergency_error}', flush=True)
                 if server_theme in ('midnight', 'light', 'classic'):
                     theme_path = Path(args.cache_dir) / 'client-config.json'
                     try:
@@ -1499,6 +2219,11 @@ def main():
             # A temporary server outage must not kill the heartbeat service.
             status, body = 0, ''
             print(f'heartbeat post failed: {e}', flush=True)
+        if status == 200:
+            args.server = failover.on_success(register_response)
+            mark_update_heartbeat_ok(args.cache_dir, data.get('version'))
+        else:
+            args.server = failover.on_failure()
         if status == 200 and data.get('last_command_result') is not None:
             rp = Path(args.cache_dir) / 'command-result.json'
             try:
@@ -1543,6 +2268,17 @@ def main():
             except Exception as e:
                 print(f'orientation restart failed: {e}', flush=True)
         fetch_all_displays(args.server, data['client_id'], args.cache_dir, len(data.get('displays') or []), args.display_config_pattern, start_index=1)
+        if _prefetch is not None:
+            try:
+                _prefetch.start_prefetch_worker(
+                    args.server,
+                    args.cache_dir,
+                    opener=urlopen_ripley,
+                    headers_fn=client_auth_headers,
+                )
+                _prefetch.notify_prefetch_worker()
+            except Exception as error:
+                print(f'prefetch worker notify failed: {error}', flush=True)
         fetch_admin_users(args.server, data['client_id'], args.cache_dir)
         addon_status = sync_client_addons(args.server, data['client_id'], args.cache_dir)
         try:
@@ -1599,7 +2335,18 @@ def main():
         if args.once:
             print(body)
             return 0
-        time.sleep(args.interval)
+        checkin_ok = status == 200
+        if checkin_ok:
+            consecutive_failures = 0
+        else:
+            consecutive_failures += 1
+        time.sleep(next_heartbeat_sleep_seconds(
+            register_response,
+            args.interval,
+            consecutive_failures,
+            checkin_ok,
+            config_payload=cfg if isinstance(cfg, dict) else None,
+        ))
 
 
 if __name__ == '__main__':

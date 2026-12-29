@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
+  <identifier>CAP-OK-TORNADO-1</identifier>
+  <sender>nws@example.gov</sender>
+  <sent>2026-12-28T12:00:00-00:00</sent>
+  <status>Actual</status>
+  <msgType>Alert</msgType>
+  <scope>Public</scope>
+  <info>
+    <event>Tornado Warning</event>
+    <urgency>Immediate</urgency>
+    <severity>Extreme</severity>
+    <certainty>Observed</certainty>
+    <effective>2026-12-28T12:00:00-00:00</effective>
+    <onset>2026-12-28T12:00:00-00:00</onset>
+    <expires>2026-12-28T18:00:00-00:00</expires>
+    <headline>Tornado Warning for Oklahoma County</headline>
+    <description>A tornado has been spotted near the site.</description>
+    <instruction>Move to an interior room.</instruction>
+    <area>
+      <areaDesc>Oklahoma County</areaDesc>
+      <polygon>35.4,-97.6 35.4,-97.4 35.6,-97.4 35.6,-97.6 35.4,-97.6</polygon>
+      <geocode>
+        <valueName>UGC</valueName>
+        <value>OKC109</value>
+      </geocode>
+      <geocode>
+        <valueName>SAME</valueName>
+        <value>040109</value>
+      </geocode>
+      <geocode>
+        <valueName>FIPS6</valueName>
+        <value>040109</value>
+      </geocode>
+    </area>
+  </info>
+</alert>

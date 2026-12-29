@@ -582,7 +582,19 @@ pub fn spawn_worker(repo: ClientRepository) {
         let mut errors = 0u32;
         loop {
             tokio::time::sleep(Duration::from_secs(worker_delay_secs(errors))).await;
-            match try_run_due(&repo, 25).await {
+            if crate::maintenance::writes_paused() {
+                continue;
+            }
+            let Some(result) = crate::advisory_lock::try_with_job_lock_for_repo(
+                &repo,
+                crate::advisory_lock::JOB_DESTINATION_WORKER,
+                || try_run_due(&repo, 25),
+            )
+            .await
+            else {
+                continue;
+            };
+            match result {
                 Ok(_) => errors = 0,
                 Err(error) => {
                     errors = errors.saturating_add(1);

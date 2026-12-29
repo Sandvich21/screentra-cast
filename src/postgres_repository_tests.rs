@@ -186,6 +186,44 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
     }
 
     #[tokio::test]
+    async fn client_addon_status_round_trip_and_client_delete_cleanup() {
+        let db = crate::test_db::store().await;
+        let payload = "{\"client_id\":\"status-client\",\"received_at\":\"2026-12-26T12:00:00Z\",\"report\":{\"at\":\"2026-12-26T12:00:00Z\",\"addons\":[],\"capabilities\":[],\"services\":[]}}";
+        db.put_client_addon_status("status-client", payload, "2026-12-26T12:00:00Z")
+            .await
+            .expect("insert client addon status");
+        assert_eq!(
+            db.get_client_addon_status("status-client").await.expect("read status"),
+            Some((payload.to_string(), "2026-12-26T12:00:00Z".to_string()))
+        );
+        assert!(!db
+            .insert_client_addon_status_if_absent(
+                "status-client",
+                "{\"client_id\":\"status-client\",\"received_at\":\"2026-12-26T13:00:00Z\",\"report\":{\"at\":\"2026-12-26T13:00:00Z\",\"addons\":[],\"capabilities\":[],\"services\":[]}}",
+                "2026-12-26T13:00:00Z",
+            )
+            .await
+            .expect("keep existing status"));
+        assert_eq!(
+            db.get_client_addon_status("status-client")
+                .await
+                .expect("read kept status")
+                .unwrap()
+                .1,
+            "2026-12-26T12:00:00Z"
+        );
+        let listed = db.list_client_addon_status().await.expect("list status");
+        assert_eq!(listed.len(), 1);
+        sql(&db, "INSERT INTO clients (id, name, address, last_seen) VALUES ('status-client', 'Status client', '127.0.0.1', '2026-12-26T12:00:00Z')").await;
+        assert!(db.delete_client("status-client").await.expect("delete client"));
+        assert!(db
+            .get_client_addon_status("status-client")
+            .await
+            .expect("status removed with client")
+            .is_none());
+    }
+
+    #[tokio::test]
     async fn delete_display_assignment_removes_targeted_row() {
         let db = crate::test_db::store().await;
         db.set_display_assignment("DP-1", Some("layout-A")).await
@@ -514,6 +552,8 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
                 position,
                 interval_secs: Some(30),
                 transition: None,
+                    publish_at: None,
+                    expires_at: None,
             })
             .collect();
         let error = db
@@ -531,6 +571,8 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             created_at: "2026-09-24T00:00:00Z".into(),
             file_path: "/tmp/backup-1.tar.gz".into(),
             size_bytes: 42,
+            consistency_mode: None,
+            consistent_read_only: None,
         };
         db.insert_backup(&backup).await.expect("insert backup");
         assert_eq!(
@@ -583,11 +625,8 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
                 Some("test"),
             ).await
             .unwrap_or_else(|error| panic!("command {index} should queue: {error}"));
-            // A client can have only one pending command. Remove the probe
-            // command before queuing the next burst member so this test
-            // exercises the cooldown counter rather than overwrite handling.
-            db.clear_client_command("client-1").await
-                .expect("clear probe command");
+            // Commands now queue in history; the burst counter is independent of
+            // how many unfinished commands a client already holds.
         }
         let blocked = db.queue_client_command("client-1", "restart_client", None, &now, Some("test")).await;
         assert!(blocked.is_err());
@@ -626,7 +665,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             updated_at: "2026-10-01T00:00:00Z".into(),
             data_capture: None,
             interactive_theme: None,
-            kind: "interactive".into(),
+            kind: "interactive".into(), publish_at: None, expires_at: None,
         };
         db.save_layout(&classic).await.expect("save classic");
         let stored = db.get_layout(&classic.id).await.expect("get classic").expect("classic row");
@@ -670,7 +709,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             items: vec![],
             created_at: "2026-10-01T00:00:00Z".into(),
             updated_at: "2026-10-01T00:00:00Z".into(),
-            data_capture: None, interactive_theme: None, kind: "signage".into(),
+            data_capture: None, interactive_theme: None, kind: "signage".into(), publish_at: None, expires_at: None,
         };
         let snapshot = serde_json::to_string(&layout).expect("encode snapshot");
         db.db().await.expect("test connection")
@@ -726,7 +765,140 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         let from_list = listed.iter().find(|row| row.0 == "two").expect("listed");
         assert_eq!((&two.0, &two.1, &two.2, &two.13), (&from_list.0, &from_list.1, &from_list.2, &from_list.13));
         assert_eq!(two.1, "Two");
+        assert!(two.22.is_none() && two.23.is_none(), "untagged clients stay NULL");
         assert!(db.get_registered_client("missing").await.expect("get").is_none());
+    }
+
+    #[tokio::test]
+    async fn migration_0032_adds_client_site_and_building_tags() {
+        let db = crate::test_db::store().await;
+        let columns: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = current_schema() AND table_name = 'clients' AND column_name IN ('site', 'building') ORDER BY column_name",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(columns, vec!["building".to_string(), "site".to_string()]);
+        let index: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_clients_site'",
+                &[],
+            )
+            .await
+            .expect("site index")
+            .get(0);
+        assert!(index.contains("site"), "{index}");
+        let versions: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(versions.iter().any(|version| version == "0032_client_site_tags"));
+        assert!(versions.iter().any(|version| version == "0033_client_command_history"));
+        assert!(versions.iter().any(|version| version == "0034_content_expiry"));
+        assert!(versions.iter().any(|version| version == "0035_client_display_health"));
+        assert!(versions.iter().any(|version| version == "0036_client_diagnostics_bundles"));
+        assert!(versions.iter().any(|version| version == "0037_client_update_rings"));
+        assert!(versions.iter().any(|version| version == "0038_client_update_results"));
+        assert!(versions.iter().any(|version| version == "0039_client_prefetch_status"));
+        assert!(versions.iter().any(|version| version == "0040_emergency_alerts"));
+        assert!(versions.iter().any(|version| version == "0041_emergency_webhooks"));
+        assert!(versions.iter().any(|version| version == "0042_user_scopes"));
+        assert!(versions.iter().any(|version| version == "0043_layout_approvals"));
+        assert!(versions.iter().any(|version| version == "0044_emergency_cap_feeds"));
+        let health_columns: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query(
+                "SELECT column_name FROM information_schema.columns WHERE table_name='client_displays' AND column_name IN ('health','health_since','watchdog_last_recovery','watchdog_static','watchdog_reason') ORDER BY column_name",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(
+            health_columns,
+            vec![
+                "health",
+                "health_since",
+                "watchdog_last_recovery",
+                "watchdog_reason",
+                "watchdog_static"
+            ]
+        );
+        let columns: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query(
+                "SELECT column_name FROM information_schema.columns WHERE table_name IN ('layouts','layout_set_entries') AND column_name IN ('publish_at','expires_at') ORDER BY table_name, column_name",
+                &[],
+            )
+            .await
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(columns, vec!["expires_at", "publish_at", "expires_at", "publish_at"]);
+    }
+
+    #[tokio::test]
+    async fn client_site_tags_can_be_set_cleared_and_hinted_without_overwrite() {
+        let db = crate::test_db::store().await;
+        sql(&db, "INSERT INTO clients (id, name, address, last_seen) VALUES ('kiosk-a', 'Lobby', '10.0.0.1', '2026-10-01T00:00:00Z'), ('kiosk-b', 'Hall', '10.0.0.2', '2026-10-01T00:00:00Z')").await;
+
+        assert!(db.set_client_site_tags("kiosk-a", Some("HQ"), Some("West")).await.unwrap());
+        assert_eq!(
+            db.get_client_site_tags("kiosk-a").await.unwrap(),
+            Some((Some("HQ".into()), Some("West".into())))
+        );
+        let listed = db.list_registered_clients().await.unwrap();
+        let row = listed.iter().find(|row| row.0 == "kiosk-a").unwrap();
+        assert_eq!(row.22.as_deref(), Some("HQ"));
+        assert_eq!(row.23.as_deref(), Some("West"));
+
+        assert!(db.apply_client_site_hint("kiosk-a", "Campus").await.unwrap() == false);
+        assert_eq!(
+            db.get_client_site_tags("kiosk-a").await.unwrap().unwrap().0.as_deref(),
+            Some("HQ"),
+            "heartbeat hint must not overwrite an admin-assigned site"
+        );
+
+        assert!(db.apply_client_site_hint("kiosk-b", "Campus").await.unwrap());
+        assert_eq!(
+            db.get_client_site_tags("kiosk-b").await.unwrap(),
+            Some((Some("Campus".into()), None))
+        );
+        assert!(!db.apply_client_site_hint("kiosk-b", "Other").await.unwrap());
+        assert_eq!(
+            db.get_client_site_tags("kiosk-b").await.unwrap().unwrap().0.as_deref(),
+            Some("Campus")
+        );
+
+        assert!(db.set_client_site_tags("kiosk-a", None, None).await.unwrap());
+        assert_eq!(
+            db.get_client_site_tags("kiosk-a").await.unwrap(),
+            Some((None, None))
+        );
+        assert!(!db.set_client_site_tags("missing", Some("HQ"), None).await.unwrap());
     }
 
     #[tokio::test]
@@ -980,6 +1152,124 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         }
         assert!(recovered, "store did not recover after its connections were terminated");
         assert_eq!(count(&db, "SELECT count(*) FROM users").await, 1);
+    }
+
+    #[tokio::test]
+    async fn client_command_history_migration_creates_indexes_and_keeps_legacy_slot() {
+        let db = crate::test_db::store().await;
+        let tables: i64 = db
+            .db()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'client_command_log'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(tables, 1);
+        let history_index: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_client_command_log_client_requested'",
+                &[],
+            )
+            .await
+            .expect("history index")
+            .get(0);
+        assert!(history_index.contains("client_id"), "{history_index}");
+        let pending_index: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = 'idx_client_command_log_pending'",
+                &[],
+            )
+            .await
+            .expect("pending index")
+            .get(0);
+        assert!(pending_index.contains("finished_at"), "{pending_index}");
+        sql(
+            &db,
+            "INSERT INTO clients (id, name, address, last_seen) VALUES ('cmd-mig', 'Cmd', '127.0.0.1', '2026-10-01T00:00:00Z')",
+        )
+        .await;
+        db.queue_client_command("cmd-mig", "reload_layout", None, &chrono::Utc::now().to_rfc3339(), Some("test"))
+            .await
+            .expect("queue");
+        assert!(db.get_client_command("cmd-mig").await.unwrap().is_some());
+        let history = db.list_client_command_history("cmd-mig", 10).await.unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].action, "reload_layout");
+    }
+
+    #[tokio::test]
+    async fn client_command_history_fifo_delivery_and_result_correlation() {
+        let db = crate::test_db::store().await;
+        sql(
+            &db,
+            "INSERT INTO clients (id, name, address, last_seen) VALUES ('cmd-fifo', 'Cmd', '127.0.0.1', '2026-10-01T00:00:00Z')",
+        )
+        .await;
+        let first_at = chrono::Utc::now().to_rfc3339();
+        let second_at = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+        let claim_at = (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+        let first_id = db
+            .queue_client_command_with_ttl("cmd-fifo", "reload_layout", None, &first_at, Some("admin"), 600)
+            .await
+            .unwrap();
+        let second_id = db
+            .queue_client_command_with_ttl("cmd-fifo", "refresh_cache", None, &second_at, Some("admin"), 600)
+            .await
+            .unwrap();
+        let slot = db.get_client_command("cmd-fifo").await.unwrap().unwrap();
+        assert_eq!(slot.1, "reload_layout");
+        let claimed = db
+            .claim_next_client_command("cmd-fifo", &claim_at)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed.id, first_id);
+        assert!(claimed.delivered_at.is_some());
+        db.ack_client_command("cmd-fifo").await.unwrap();
+        db.finish_client_command_result(
+            "cmd-fifo",
+            Some(&first_id),
+            true,
+            r#"{"action":"reload_layout","ok":true}"#,
+            &claim_at,
+        )
+        .await
+        .unwrap();
+        let claimed_second = db
+            .claim_next_client_command("cmd-fifo", &claim_at)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(claimed_second.id, second_id);
+        db.ack_client_command("cmd-fifo").await.unwrap();
+        db.finish_client_command_result(
+            "cmd-fifo",
+            None,
+            false,
+            r#"{"action":"refresh_cache","ok":false}"#,
+            &claim_at,
+        )
+        .await
+        .unwrap();
+        let history = db.list_client_command_history("cmd-fifo", 10).await.unwrap();
+        assert_eq!(history[0].id, second_id);
+        assert_eq!(history[0].ok, Some(false));
+        assert_eq!(history[1].id, first_id);
+        assert_eq!(history[1].ok, Some(true));
+        assert!(!db
+            .cancel_queued_client_command("cmd-fifo", &first_id, &claim_at)
+            .await
+            .unwrap());
     }
 
     #[test]

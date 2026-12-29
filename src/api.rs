@@ -12,7 +12,7 @@ use crate::system::get_system_status;
 use axum::{
     body::Body,
     extract::{DefaultBodyLimit, Extension, FromRef, Multipart, Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::{HeaderMap, StatusCode, Uri},
     response::{IntoResponse, Json as AxumJson, Response},
     routing::{get, post, patch, delete, put},
     Json, Router,
@@ -123,6 +123,9 @@ pub struct RuntimeState {
     auth_repository: crate::auth::AuthRepository,
     backup_repository: backup_api::BackupMetadataRepository,
     pub(crate) metrics: crate::observability::Metrics,
+    cluster_hooks: std::sync::Arc<dyn crate::cluster_hooks::ClusterHooks>,
+    discovered_clients: std::sync::Arc<crate::discovery::DiscoveredClients>,
+    adoption: crate::adoption::SharedAdoptionRuntime,
 }
 
 impl RuntimeState {
@@ -141,7 +144,24 @@ impl RuntimeState {
             auth_repository: crate::auth::AuthRepository::Postgres(store.clone()),
             backup_repository: backup_api::BackupMetadataRepository::Postgres(store),
             metrics: crate::observability::Metrics::new(),
+            cluster_hooks: crate::cluster_hooks::cluster_hooks(),
+            discovered_clients: std::sync::Arc::new(crate::discovery::DiscoveredClients::new()),
+            adoption: std::sync::Arc::new(crate::adoption::AdoptionRuntime::new()),
         }
+    }
+
+    pub(crate) fn cluster_hooks(&self) -> std::sync::Arc<dyn crate::cluster_hooks::ClusterHooks> {
+        self.cluster_hooks.clone()
+    }
+
+    /// Override hooks for one test process without mutating the global OnceLock.
+    #[cfg(test)]
+    pub(crate) fn with_cluster_hooks(
+        mut self,
+        hooks: std::sync::Arc<dyn crate::cluster_hooks::ClusterHooks>,
+    ) -> Self {
+        self.cluster_hooks = hooks;
+        self
     }
 
     pub(crate) fn client_repository(&self) -> ClientRepository {
@@ -150,6 +170,24 @@ impl RuntimeState {
 
     pub(crate) fn auth_repository(&self) -> crate::auth::AuthRepository {
         self.auth_repository.clone()
+    }
+
+    pub(crate) fn postgres_store(&self) -> Arc<crate::postgres::PostgresStore> {
+        match &self.client_repository {
+            ClientRepository::Postgres(store) => store.clone(),
+        }
+    }
+
+    pub(crate) fn discovered_clients(&self) -> std::sync::Arc<crate::discovery::DiscoveredClients> {
+        self.discovered_clients.clone()
+    }
+
+    pub(crate) fn adoption(&self) -> crate::adoption::SharedAdoptionRuntime {
+        self.adoption.clone()
+    }
+
+    pub fn configure_adoption(&self, config: crate::adoption::AdoptionServerConfig) {
+        self.adoption.configure(config);
     }
 }
 
@@ -171,19 +209,55 @@ impl FromRef<RuntimeState> for backup_api::BackupMetadataRepository {
     }
 }
 
+impl FromRef<RuntimeState> for std::sync::Arc<dyn crate::cluster_hooks::ClusterHooks> {
+    fn from_ref(state: &RuntimeState) -> Self {
+        state.cluster_hooks.clone()
+    }
+}
+
 type RegisteredClientRow = crate::postgres::RegisteredClientTuple;
 
 impl ClientRepository {
-    async fn list_registered_clients(&self) -> Result<Vec<RegisteredClientRow>, String> {
+    pub(crate) fn postgres_store(&self) -> Arc<crate::postgres::PostgresStore> {
+        match self {
+            Self::Postgres(store) => store.clone(),
+        }
+    }
+
+    /// Database URL for dedicated sessions such as scheduled-job advisory locks.
+    pub(crate) fn database_url(&self) -> &str {
+        match self {
+            Self::Postgres(store) => store.database_url(),
+        }
+    }
+
+    pub(crate) async fn list_registered_clients_from_db(&self) -> Result<Vec<RegisteredClientRow>, String> {
         match self {
             Self::Postgres(db) => db.list_registered_clients().await,
         }
     }
 
-    async fn get_registered_client(&self, id: &str) -> Result<Option<RegisteredClientRow>, String> {
+    async fn list_registered_clients(&self) -> Result<Vec<RegisteredClientRow>, String> {
+        let mut rows = self.list_registered_clients_from_db().await?;
+        crate::heartbeat_buffer::overlay_registered_rows(&mut rows);
+        Ok(rows)
+    }
+
+    pub(crate) async fn get_registered_client_from_db(
+        &self,
+        id: &str,
+    ) -> Result<Option<RegisteredClientRow>, String> {
         match self {
             Self::Postgres(db) => db.get_registered_client(id).await,
         }
+    }
+
+    async fn get_registered_client(&self, id: &str) -> Result<Option<RegisteredClientRow>, String> {
+        let mut row = self.get_registered_client_from_db(id).await?;
+        if let Some(row) = row.as_mut() {
+            crate::heartbeat_buffer::overlay_registered_row(row);
+        }
+        Ok(row)
     }
 
     async fn register_client(
@@ -193,13 +267,22 @@ impl ClientRepository {
     ) -> Result<(), String> {
         match self {
             Self::Postgres(db) => db.register_client(client, displays).await,
+        }?;
+        crate::pg_notify::invalidate_token(&client.id).await;
+        Ok(())
+    }
+
+    pub(crate) async fn get_client_auth_token_hash_from_db(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<String>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_auth_token_hash(client_id).await,
         }
     }
 
     async fn get_client_auth_token_hash(&self, client_id: &str) -> Result<Option<String>, String> {
-        match self {
-            Self::Postgres(db) => db.get_client_auth_token_hash(client_id).await,
-        }
+        crate::heartbeat_buffer::cached_token_hash(self, client_id).await
     }
 
     pub(crate) async fn get_display_assignment_and_last_seen(
@@ -207,12 +290,16 @@ impl ClientRepository {
         client_id: &str,
         display_index: i64,
     ) -> Result<Option<(Option<String>, String)>, String> {
-        match self {
+        let mut row = match self {
             Self::Postgres(db) => db
                 .get_display_assignment_and_last_seen(client_id, display_index)
                 .await
                 .map(Some),
+        }?;
+        if let Some((_, last_seen)) = row.as_mut() {
+            crate::heartbeat_buffer::overlay_display_last_seen_value(client_id, last_seen);
         }
+        Ok(row)
     }
 
     async fn get_display_state(&self) -> Result<DisplayState, String> {
@@ -279,14 +366,36 @@ impl ClientRepository {
     }
 
     pub(crate) async fn count_stale_clients(&self, threshold_secs: i64) -> Result<i64, String> {
-        match self {
-            Self::Postgres(db) => db.count_stale_clients(threshold_secs).await,
+        let rows = self.list_registered_clients().await?;
+        let threshold = chrono::Duration::seconds(threshold_secs.max(0));
+        let cutoff = Utc::now() - threshold;
+        let mut stale = 0i64;
+        for row in rows {
+            if row.21 != 0 {
+                continue;
+            }
+            let last_seen = row.13.trim();
+            if last_seen.is_empty() {
+                continue;
+            }
+            if let Ok(seen) = chrono::DateTime::parse_from_rfc3339(last_seen) {
+                if seen.with_timezone(&Utc) < cutoff {
+                    stale += 1;
+                }
+            }
         }
+        Ok(stale)
     }
-    async fn set_client_enrolled(&self, client_id: &str) -> Result<bool, String> {
-        match self {
+    pub(crate) async fn set_client_enrolled(&self, client_id: &str) -> Result<bool, String> {
+        let changed = match self {
             Self::Postgres(db) => db.set_client_enrolled(client_id).await,
+        }?;
+        if changed {
+            crate::heartbeat_buffer::invalidate_client(client_id);
+            crate::pg_notify::notify_invalidate(&crate::pg_notify::InvalidateScope::token(client_id))
+                .await;
         }
+        Ok(changed)
     }
 
     async fn get_client_virtual_flag(&self, client_id: &str) -> Result<Option<bool>, String> {
@@ -295,7 +404,7 @@ impl ClientRepository {
         }
     }
 
-    async fn get_client_assignment(&self, client_id: &str) -> Result<Option<String>, String> {
+    pub(crate) async fn get_client_assignment(&self, client_id: &str) -> Result<Option<String>, String> {
         match self {
             Self::Postgres(db) => db.get_client_assignment(client_id).await,
         }
@@ -332,6 +441,247 @@ impl ClientRepository {
     async fn set_client_theme(&self, client_id: &str, theme: &str) -> Result<bool, String> {
         match self {
             Self::Postgres(db) => db.set_client_theme(client_id, theme).await,
+        }
+    }
+
+    pub(crate) async fn get_client_site_tags(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<(Option<String>, Option<String>)>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_site_tags(client_id).await,
+        }
+    }
+
+    pub(crate) async fn set_client_site_tags(
+        &self,
+        client_id: &str,
+        site: Option<&str>,
+        building: Option<&str>,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.set_client_site_tags(client_id, site, building).await,
+        }
+    }
+
+    pub(crate) async fn apply_client_site_hint(
+        &self,
+        client_id: &str,
+        site: &str,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.apply_client_site_hint(client_id, site).await,
+        }
+    }
+
+    pub(crate) async fn get_client_update_ring(
+        &self,
+        client_id: &str,
+    ) -> Result<Option<String>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_update_ring(client_id).await,
+        }
+    }
+
+    pub(crate) async fn set_client_update_ring(
+        &self,
+        client_id: &str,
+        ring: &str,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.set_client_update_ring(client_id, ring).await,
+        }
+    }
+
+    pub(crate) async fn list_client_update_rings(&self) -> Result<Vec<(String, String)>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_update_rings().await,
+        }
+    }
+
+    pub(crate) async fn list_client_update_targets(
+        &self,
+    ) -> Result<Vec<crate::postgres::ClientUpdateTargetRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_update_targets().await,
+        }
+    }
+
+    pub(crate) async fn list_client_last_update_results(
+        &self,
+    ) -> Result<Vec<(String, Option<String>)>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_last_update_results().await,
+        }
+    }
+
+    pub(crate) async fn list_client_prefetch_status(
+        &self,
+    ) -> Result<Vec<(String, Option<String>)>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_prefetch_status().await,
+        }
+    }
+
+    pub(crate) async fn persist_client_prefetch_status(
+        &self,
+        client_id: &str,
+        status_json: &str,
+        reported_at: &str,
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(db) => {
+                db.persist_client_prefetch_status(client_id, status_json, reported_at)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn persist_client_update_result(
+        &self,
+        client_id: &str,
+        result_json: &str,
+        reported_at: &str,
+        attempt_id: &str,
+        rollout_id: Option<&str>,
+        release_id: Option<&str>,
+        command_id: Option<&str>,
+        ok: Option<bool>,
+        verified: Option<bool>,
+        rolled_back: bool,
+        from_version: Option<&str>,
+        attempted_version: Option<&str>,
+        reason: Option<&str>,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => {
+                db.persist_client_update_result(
+                    client_id,
+                    result_json,
+                    reported_at,
+                    attempt_id,
+                    rollout_id,
+                    release_id,
+                    command_id,
+                    ok,
+                    verified,
+                    rolled_back,
+                    from_version,
+                    attempted_version,
+                    reason,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(crate) async fn find_client_id_by_auth_token_hash(
+        &self,
+        token_hash: &str,
+    ) -> Result<Option<String>, String> {
+        match self {
+            Self::Postgres(db) => db.find_client_id_by_auth_token_hash(token_hash).await,
+        }
+    }
+
+    pub(crate) async fn insert_client_release(
+        &self,
+        row: &crate::postgres::ClientReleaseRow,
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(db) => db.insert_client_release(row).await,
+        }
+    }
+
+    pub(crate) async fn list_client_releases(
+        &self,
+    ) -> Result<Vec<crate::postgres::ClientReleaseRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_releases().await,
+        }
+    }
+
+    pub(crate) async fn get_client_release(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::postgres::ClientReleaseRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_release(id).await,
+        }
+    }
+
+    pub(crate) async fn get_client_release_by_sha256(
+        &self,
+        sha256: &str,
+    ) -> Result<Option<crate::postgres::ClientReleaseRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_release_by_sha256(sha256).await,
+        }
+    }
+
+    pub(crate) async fn delete_client_release(&self, id: &str) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.delete_client_release(id).await,
+        }
+    }
+
+    pub(crate) async fn release_referenced_by_active_rollout(
+        &self,
+        release_id: &str,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.release_referenced_by_active_rollout(release_id).await,
+        }
+    }
+
+    pub(crate) async fn insert_client_rollout(
+        &self,
+        row: &crate::postgres::ClientRolloutRow,
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(db) => db.insert_client_rollout(row).await,
+        }
+    }
+
+    pub(crate) async fn update_client_rollout(
+        &self,
+        row: &crate::postgres::ClientRolloutRow,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.update_client_rollout(row).await,
+        }
+    }
+
+    pub(crate) async fn list_client_rollouts(
+        &self,
+    ) -> Result<Vec<crate::postgres::ClientRolloutRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_rollouts().await,
+        }
+    }
+
+    pub(crate) async fn get_client_rollout(
+        &self,
+        id: &str,
+    ) -> Result<Option<crate::postgres::ClientRolloutRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_client_rollout(id).await,
+        }
+    }
+
+    pub(crate) async fn get_active_client_rollout(
+        &self,
+    ) -> Result<Option<crate::postgres::ClientRolloutRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_active_client_rollout().await,
+        }
+    }
+
+    pub(crate) async fn get_latest_completed_client_rollout(
+        &self,
+    ) -> Result<Option<crate::postgres::ClientRolloutRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_latest_completed_client_rollout().await,
         }
     }
 
@@ -384,9 +734,108 @@ impl ClientRepository {
         }
     }
 
-    async fn client_exists(&self, client_id: &str) -> Result<bool, String> {
+    pub(crate) async fn client_exists(&self, client_id: &str) -> Result<bool, String> {
         match self {
             Self::Postgres(db) => db.client_exists(client_id).await,
+        }
+    }
+
+    pub(crate) async fn insert_diagnostics_bundle(
+        &self,
+        bundle_id: &str,
+        client_id: &str,
+        command_id: Option<&str>,
+        filename: &str,
+        size_bytes: i64,
+        sha256: &str,
+        created_at: &str,
+        expires_at: &str,
+        requested_by: Option<&str>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(db) => {
+                db.insert_diagnostics_bundle(
+                    bundle_id,
+                    client_id,
+                    command_id,
+                    filename,
+                    size_bytes,
+                    sha256,
+                    created_at,
+                    expires_at,
+                    requested_by,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(crate) async fn list_diagnostics_bundles(
+        &self,
+        client_id: &str,
+        limit: i64,
+    ) -> Result<Vec<crate::postgres::ClientDiagnosticsBundleRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_diagnostics_bundles(client_id, limit).await,
+        }
+    }
+
+    pub(crate) async fn get_diagnostics_bundle(
+        &self,
+        client_id: &str,
+        bundle_id: &str,
+    ) -> Result<Option<crate::postgres::ClientDiagnosticsBundleRow>, String> {
+        match self {
+            Self::Postgres(db) => db.get_diagnostics_bundle(client_id, bundle_id).await,
+        }
+    }
+
+    pub(crate) async fn delete_diagnostics_bundle(
+        &self,
+        client_id: &str,
+        bundle_id: &str,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.delete_diagnostics_bundle(client_id, bundle_id).await,
+        }
+    }
+
+    pub(crate) async fn list_expired_diagnostics_bundles(
+        &self,
+        client_id: &str,
+        now: &str,
+    ) -> Result<Vec<crate::postgres::ClientDiagnosticsBundleRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_expired_diagnostics_bundles(client_id, now).await,
+        }
+    }
+
+    pub(crate) async fn list_all_expired_diagnostics_bundles(
+        &self,
+        now: &str,
+    ) -> Result<Vec<crate::postgres::ClientDiagnosticsBundleRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_all_expired_diagnostics_bundles(now).await,
+        }
+    }
+
+    pub(crate) async fn list_overflow_diagnostics_bundles(
+        &self,
+        client_id: &str,
+        keep: i64,
+    ) -> Result<Vec<crate::postgres::ClientDiagnosticsBundleRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_overflow_diagnostics_bundles(client_id, keep).await,
+        }
+    }
+
+    pub(crate) async fn diagnostics_command_requester(
+        &self,
+        client_id: &str,
+        command_id: &str,
+    ) -> Result<Option<String>, String> {
+        match self {
+            Self::Postgres(db) => db.diagnostics_command_requester(client_id, command_id).await,
         }
     }
 
@@ -827,13 +1276,22 @@ impl ClientRepository {
             }
         }
 
-    pub(crate) async fn list_client_displays(
+    pub(crate) async fn list_client_displays_from_db(
         &self,
         client_id: &str,
     ) -> Result<(bool, Option<String>, Vec<crate::records::ClientDisplayRecord>), String> {
         match self {
             Self::Postgres(db) => db.list_client_displays(client_id).await,
         }
+    }
+
+    pub(crate) async fn list_client_displays(
+        &self,
+        client_id: &str,
+    ) -> Result<(bool, Option<String>, Vec<crate::records::ClientDisplayRecord>), String> {
+        let (is_virtual, layout, mut displays) = self.list_client_displays_from_db(client_id).await?;
+        crate::heartbeat_buffer::overlay_display_last_seen(client_id, &mut displays);
+        Ok((is_virtual, layout, displays))
     }
 
     pub(crate) async fn get_layout_sets_for_layouts(
@@ -898,15 +1356,26 @@ impl ClientRepository {
     }
 
     async fn delete_virtual_client(&self, id: &str) -> Result<bool, String> {
-        match self {
+        let deleted = match self {
             Self::Postgres(db) => db.delete_virtual_client(id).await,
+        }?;
+        if deleted {
+            crate::heartbeat_buffer::invalidate_client(id);
+            crate::pg_notify::invalidate_client_auth(id).await;
         }
+        Ok(deleted)
     }
 
-    async fn delete_client(&self, id: &str) -> Result<bool, String> {
-        match self {
+    pub(crate) async fn delete_client(&self, id: &str) -> Result<bool, String> {
+        crate::client_diagnostics::delete_client_bundle_files(self, id).await;
+        let deleted = match self {
             Self::Postgres(db) => db.delete_client(id).await,
+        }?;
+        if deleted {
+            crate::heartbeat_buffer::invalidate_client(id);
+            crate::pg_notify::invalidate_client_auth(id).await;
         }
+        Ok(deleted)
     }
 
     pub(crate) async fn queue_client_command(
@@ -919,6 +1388,83 @@ impl ClientRepository {
     ) -> Result<(), String> {
         match self {
             Self::Postgres(db) => db.queue_client_command(client_id, action, payload, requested_at, requested_by).await,
+        }
+    }
+
+    pub(crate) async fn queue_client_command_with_ttl(
+        &self,
+        client_id: &str,
+        action: &str,
+        payload: Option<&str>,
+        requested_at: &str,
+        requested_by: Option<&str>,
+        ttl_seconds: i64,
+    ) -> Result<String, String> {
+        match self {
+            Self::Postgres(db) => {
+                db.queue_client_command_with_ttl(
+                    client_id,
+                    action,
+                    payload,
+                    requested_at,
+                    requested_by,
+                    ttl_seconds,
+                )
+                .await
+            }
+        }
+    }
+
+    pub(crate) async fn claim_next_client_command(
+        &self,
+        client_id: &str,
+        now: &str,
+    ) -> Result<Option<crate::postgres::ClientCommandLogRow>, String> {
+        match self {
+            Self::Postgres(db) => db.claim_next_client_command(client_id, now).await,
+        }
+    }
+
+    pub(crate) async fn finish_client_command_result(
+        &self,
+        client_id: &str,
+        command_id: Option<&str>,
+        ok: bool,
+        result_json: &str,
+        finished_at: &str,
+    ) -> Result<Option<String>, String> {
+        match self {
+            Self::Postgres(db) => {
+                db.finish_client_command_result(client_id, command_id, ok, result_json, finished_at)
+                    .await
+            }
+        }
+    }
+
+    pub(crate) async fn list_client_command_history(
+        &self,
+        client_id: &str,
+        limit: i64,
+    ) -> Result<Vec<crate::postgres::ClientCommandLogRow>, String> {
+        match self {
+            Self::Postgres(db) => db.list_client_command_history(client_id, limit).await,
+        }
+    }
+
+    pub(crate) async fn cancel_queued_client_command(
+        &self,
+        client_id: &str,
+        command_id: &str,
+        now: &str,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => db.cancel_queued_client_command(client_id, command_id, now).await,
+        }
+    }
+
+    async fn ack_client_command(&self, client_id: &str) -> Result<usize, String> {
+        match self {
+            Self::Postgres(db) => db.ack_client_command(client_id).await,
         }
     }
 
@@ -941,6 +1487,7 @@ impl ClientRepository {
         }
     }
 
+    #[allow(dead_code)]
     async fn delete_client_command_if_requested_at(
         &self,
         client_id: &str,
@@ -975,6 +1522,54 @@ impl ClientRepository {
     ) -> Result<usize, String> {
         match self {
             Self::Postgres(db) => db.set_display_control_method(client_id, display_index, method).await,
+        }
+    }
+
+    async fn persist_display_watchdog_health(
+        &self,
+        client_id: &str,
+        samples: &[crate::display_watchdog::WatchdogDisplayHealth],
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(db) => db.persist_display_watchdog_health(client_id, samples).await,
+        }
+    }
+
+    async fn get_display_watchdog_static(
+        &self,
+        client_id: &str,
+        display_index: i64,
+    ) -> Result<bool, String> {
+        match self {
+            Self::Postgres(db) => Ok(db
+                .get_display_watchdog_static(client_id, display_index)
+                .await?
+                .unwrap_or(false)),
+        }
+    }
+
+    async fn set_display_watchdog_static(
+        &self,
+        client_id: &str,
+        display_index: i64,
+        watchdog_static: bool,
+    ) -> Result<usize, String> {
+        match self {
+            Self::Postgres(db) => {
+                db.set_display_watchdog_static(client_id, display_index, watchdog_static)
+                    .await
+            }
+        }
+    }
+
+    async fn get_display_watchdog_state(
+        &self,
+        client_id: &str,
+        display_index: i64,
+    ) -> Result<Option<(Option<String>, Option<String>, Option<String>, bool, Option<String>)>, String>
+    {
+        match self {
+            Self::Postgres(db) => db.get_display_watchdog_state(client_id, display_index).await,
         }
     }
 
@@ -1043,7 +1638,99 @@ pub fn router(runtime_state: RuntimeState) -> Router {
     let metrics = runtime_state.metrics.clone();
 
     Router::new()
+        .route("/api/emergency/templates", get(crate::emergency::list_templates))
+        .route(
+            "/api/emergency/alerts",
+            get(crate::emergency::list_alerts)
+                .post(crate::emergency::trigger_alert)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/emergency/alerts/{id}/clear",
+            post(crate::emergency::clear_alert),
+        )
+        .route(
+            "/api/emergency/alerts/{id}/status",
+            get(crate::emergency::alert_status),
+        )
+        .route(
+            "/api/clients/{id}/emergency-ack",
+            post(crate::emergency::post_ack).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/emergency/webhook",
+            post(crate::emergency_webhook::ingest_webhook)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/emergency/webhook/{id}",
+            post(crate::emergency_webhook::ingest_webhook_with_id)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/emergency/webhooks",
+            get(crate::emergency_webhook::list_webhooks)
+                .post(crate::emergency_webhook::create_webhook)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/emergency/webhooks/{id}",
+            axum::routing::patch(crate::emergency_webhook::patch_webhook)
+                .delete(crate::emergency_webhook::delete_webhook)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/emergency/webhooks/{id}/rotate",
+            post(crate::emergency_webhook::rotate_webhook),
+        )
+        .route(
+            "/api/emergency/cap-feeds",
+            get(crate::emergency_cap::list_feeds)
+                .post(crate::emergency_cap::create_feed)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/emergency/cap-feeds/status",
+            get(crate::emergency_cap::feed_status),
+        )
+        .route(
+            "/api/emergency/cap-feeds/{id}",
+            get(crate::emergency_cap::get_feed)
+                .patch(crate::emergency_cap::patch_feed)
+                .delete(crate::emergency_cap::delete_feed)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route(
+            "/api/emergency/cap-feeds/{id}/test",
+            post(crate::emergency_cap::test_fetch),
+        )
         .route("/api/layouts", get(list_layouts).post(create_layout))
+        .route(
+            "/api/layouts/approvals",
+            get(crate::layout_approvals::list_approvals),
+        )
+        .route(
+            "/api/layouts/approvals/{id}",
+            get(crate::layout_approvals::get_approval),
+        )
+        .route(
+            "/api/layouts/approvals/{id}/approve",
+            post(crate::layout_approvals::approve_approval),
+        )
+        .route(
+            "/api/layouts/approvals/{id}/reject",
+            post(crate::layout_approvals::reject_approval),
+        )
+        .route(
+            "/api/layouts/approvals/{id}/withdraw",
+            post(crate::layout_approvals::withdraw_approval),
+        )
+        .route(
+            "/api/layouts/approval-settings",
+            get(crate::layout_approvals::get_approval_settings)
+                .put(crate::layout_approvals::put_approval_settings)
+                .layer(DefaultBodyLimit::max(64 * 1024)),
+        )
         .route(
             "/api/layout-folders",
             get(list_layout_folders)
@@ -1298,6 +1985,15 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/clients/register",
             post(register_client).layer(DefaultBodyLimit::max(256 * 1024)),
         )
+        .route("/api/clients/discovered", get(list_discovered_clients))
+        .route(
+            "/api/clients/discovered/{client_id}/dismiss",
+            post(dismiss_discovered_client),
+        )
+        .route(
+            "/api/clients/discovered/{client_id}/adopt",
+            post(adopt_discovered_client).layer(DefaultBodyLimit::max(4 * 1024)),
+        )
         .route("/api/clients/{id}/adopt", post(adopt_client))
         .route(
             "/api/clients/{id}/assignment",
@@ -1306,6 +2002,7 @@ pub fn router(runtime_state: RuntimeState) -> Router {
                 .layer(DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/clients/{id}/config", get(get_client_config))
+        .route("/api/clients/{id}/prefetch", get(get_client_prefetch_summary))
         .route("/api/clients/{id}/addons", get(get_client_addons))
         .route(
             "/api/clients/{id}/addons/status",
@@ -1318,6 +2015,25 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/clients/{id}/theme",
             patch(set_client_theme).layer(DefaultBodyLimit::max(16 * 1024)),
         )
+        .route(
+            "/api/clients/{id}/site-tags",
+            patch(set_client_site_tags).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/clients/{id}/update-ring",
+            patch(crate::client_updates::set_client_ring).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/clients/update-ring-bulk",
+            post(crate::client_updates::set_client_ring_bulk).layer(DefaultBodyLimit::max(64 * 1024)),
+        )
+        .route("/api/client-releases", get(crate::client_updates::list_releases).post(crate::client_updates::upload_release).layer(crate::client_updates::upload_body_limit()))
+        .route("/api/client-releases/{id}", delete(crate::client_updates::delete_release))
+        .route("/api/client-rollouts", get(crate::client_updates::list_rollouts).post(crate::client_updates::start_rollout).layer(DefaultBodyLimit::max(16 * 1024)))
+        .route("/api/client-rollouts/{id}/pause", post(crate::client_updates::pause_rollout_handler).layer(DefaultBodyLimit::max(16 * 1024)))
+        .route("/api/client-rollouts/{id}/resume", post(crate::client_updates::resume_rollout))
+        .route("/api/client-rollouts/{id}/promote", post(crate::client_updates::promote_rollout).layer(DefaultBodyLimit::max(16 * 1024)))
+        .route("/api/client-rollouts/{id}/cancel", post(crate::client_updates::cancel_rollout).layer(DefaultBodyLimit::max(16 * 1024)))
         .route(
             "/api/clients/{id}/display-count",
             post(set_client_display_count).layer(DefaultBodyLimit::max(16 * 1024)),
@@ -1344,6 +2060,23 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route(
             "/api/clients/diagnostics/{filename}",
             get(download_client_diagnostics),
+        )
+        .route(
+            "/api/clients/{id}/diagnostics-bundle",
+            post(crate::client_diagnostics::upload_diagnostics_bundle)
+                .layer(DefaultBodyLimit::max(crate::client_diagnostics::MAX_BUNDLE_BYTES)),
+        )
+        .route(
+            "/api/clients/{id}/diagnostics-bundles",
+            get(crate::client_diagnostics::list_diagnostics_bundles),
+        )
+        .route(
+            "/api/clients/{id}/diagnostics-bundles/{bundle_id}",
+            get(crate::client_diagnostics::download_diagnostics_bundle),
+        )
+        .route(
+            "/api/clients/{id}/diagnostics-bundles/{bundle_id}/download",
+            get(crate::client_diagnostics::download_diagnostics_bundle_alias),
         )
         .route("/api/clients/{id}/nudge", post(nudge_client))
         .route(
@@ -1374,6 +2107,14 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             "/api/clients/{id}/command/ack",
             post(acknowledge_client_command),
         )
+        .route(
+            "/api/clients/{id}/commands",
+            get(list_client_commands),
+        )
+        .route(
+            "/api/clients/{id}/commands/{command_id}",
+            delete(cancel_client_command),
+        )
         .route("/api/clients/{id}/displays", get(list_client_displays))
         .route(
             "/api/clients/{id}/player-capability/{index}",
@@ -1392,6 +2133,10 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route(
             "/api/clients/{id}/displays/{index}/orientation",
             patch(set_client_display_orientation).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/clients/{id}/displays/{index}/watchdog-static",
+            patch(set_client_display_watchdog_static).layer(DefaultBodyLimit::max(16 * 1024)),
         )
         .route(
             "/api/clients/{id}/displays/{index}/config",
@@ -1615,6 +2360,8 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             post(rollback_github_update_handler),
         )
         .route("/api/audit", get(list_audit_events_handler))
+        .route("/api/me", get(get_me))
+        .route("/api/scope-catalog", get(get_scope_catalog))
         // System time
         .route("/api/system/time", get(get_system_time))
         .route(
@@ -1629,6 +2376,17 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         .route("/api/system/health", get(get_system_health))
         .route("/api/system/liveness", get(get_system_liveness))
         .route("/api/system/readiness", get(get_system_readiness))
+        .route("/api/system/maintenance", get(get_maintenance_status))
+        .route(
+            "/api/system/maintenance/read-only",
+            post(set_maintenance_read_only).layer(DefaultBodyLimit::max(16 * 1024)),
+        )
+        .route(
+            "/api/system/prefetch-settings",
+            get(get_prefetch_settings)
+                .put(put_prefetch_settings)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/metrics", get(get_metrics))
         .route("/api/schedule-runs", get(list_schedule_runs))
         // User manager (admin-only handlers; still covered by global auth middleware)
@@ -1733,8 +2491,15 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             crate::api::rate_limit_files_layer,
         ))
         .layer(axum::middleware::from_fn_with_state(
+            runtime_state.client_repository(),
+            crate::scope::scope_guard,
+        ))
+        .layer(axum::middleware::from_fn_with_state(
             auth.clone(),
             crate::middleware::require_auth,
+        ))
+        .layer(axum::middleware::from_fn(
+            crate::maintenance::maintenance_guard,
         ))
         .layer(axum::Extension(auth.clone()))
         // Live player boot: GET is the static page; POST carries the player capability in the form body so it
@@ -1744,8 +2509,13 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             axum::routing::post(crate::player_boot::player_boot_handler)
                 .fallback_service(tower_http::services::ServeFile::new(crate::player_boot::PLAYER_HTML_PATH)),
         )
+        .route("/install/player-client.sh", get(crate::client_updates::serve_player_client))
+        .route("/install/player-client.sh.sig", get(crate::client_updates::serve_player_client_sig))
+        .route("/install/releases/{id}/player-client.sh", get(crate::client_updates::serve_release_artifact))
+        .route("/install/releases/{id}/player-client.sh.sig", get(crate::client_updates::serve_release_signature))
         .route("/uploads", get(serve_upload))
         .route("/uploads/{*path}", get(serve_upload))
+        .route("/media/by-hash/{sha256}", get(serve_media_by_hash))
         // Content-addressed, verified widget files (Phase 2a).  Open like static assets
         // (a null-origin iframe carries no credentials); 404 unless the runtime is enabled.
         .route(
@@ -1753,6 +2523,10 @@ pub fn router(runtime_state: RuntimeState) -> Router {
             get(crate::addon_runtime::http::asset_handler),
         )
         .fallback_service(static_files_service())
+        // Cover the open player boot, upload, and static routes that are registered after require_auth.
+        .layer(axum::middleware::from_fn(
+            crate::maintenance::maintenance_guard,
+        ))
         .layer(axum::middleware::from_fn(crate::api::csp_layer))
         .layer(axum::middleware::from_fn_with_state(
             metrics,
@@ -1895,12 +2669,26 @@ mod host_header_tests {
 
 async fn list_layout_folders(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
 ) -> Result<AxumJson<Vec<LayoutFolder>>, (StatusCode, String)> {
-    repository
+    let folders = repository
         .list_layout_folders()
         .await
-        .map(AxumJson)
-        .map_err(|_| internal_server_error())
+        .map_err(|_| internal_server_error())?;
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    if filter.is_unrestricted() {
+        return Ok(AxumJson(folders));
+    }
+    Ok(AxumJson(
+        folders
+            .into_iter()
+            .filter(|folder| filter.allows_folder(&folder.id))
+            .collect(),
+    ))
 }
 
 fn validate_layout_folder(folder: &LayoutFolder) -> Result<(), (StatusCode, String)> {
@@ -1978,17 +2766,29 @@ async fn delete_layout_folder(
 
 async fn list_layouts(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
 ) -> Result<AxumJson<Vec<Layout>>, (StatusCode, String)> {
-    let layouts = repository
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    let mut layouts = Vec::new();
+    for mut layout in repository
         .list_layouts()
         .await
         .map_err(|_| internal_server_error())?
-        .into_iter()
-        .map(|mut layout| {
+    {
+        let created_by = repository
+            .postgres_store()
+            .get_layout_created_by(&layout.id)
+            .await
+            .map_err(|_| internal_server_error())?;
+        if filter.allows_layout(&layout.id, layout.folder_id.as_deref(), created_by.as_deref()) {
             redact_calendar_sources(&mut layout);
-            layout
-        })
-        .collect();
+            layouts.push(layout);
+        }
+    }
     Ok(AxumJson(layouts))
 }
 
@@ -2008,9 +2808,16 @@ async fn get_layout(
 
 async fn get_edit_layout(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<Layout>, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
+    crate::scope::require_layout_in_scope(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+        &id,
+    )
+    .await?;
     repository
         .get_layout(&id)
         .await
@@ -2065,8 +2872,198 @@ fn validate_layout_payload(layout: &Layout) -> Result<(), (StatusCode, String)> 
     Ok(())
 }
 
+fn bad_request(message: impl Into<String>) -> (StatusCode, String) {
+    (StatusCode::BAD_REQUEST, message.into())
+}
+
+fn normalize_layout_expiry(layout: &mut Layout) -> Result<(), (StatusCode, String)> {
+    let (publish_at, expires_at) = crate::content_expiry::normalize_window(
+        layout.publish_at.as_deref(),
+        layout.expires_at.as_deref(),
+    )
+    .map_err(bad_request)?;
+    layout.publish_at = publish_at;
+    layout.expires_at = expires_at;
+    Ok(())
+}
+
+fn normalize_entry_expiry(
+    publish_at: Option<&str>,
+    expires_at: Option<&str>,
+) -> Result<(Option<String>, Option<String>), StatusCode> {
+    crate::content_expiry::normalize_window(publish_at, expires_at).map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+struct ResolvedPlayerContent {
+    layout_id: Option<String>,
+    layout: Option<Layout>,
+    layout_set: Option<LayoutSetWithItems>,
+    next_change_at: Option<String>,
+}
+
+async fn load_layout_for_player(
+    repository: &ClientRepository,
+    layout_id: &str,
+    prefer_published: bool,
+) -> Result<Option<Layout>, String> {
+    if prefer_published {
+        if let Some(layout) = repository.get_published_layout(layout_id).await? {
+            return Ok(Some(layout));
+        }
+    }
+    repository.get_layout(layout_id).await
+}
+
+async fn resolve_player_content(
+    repository: &ClientRepository,
+    client_id: &str,
+    display_index: Option<i64>,
+    prefer_published: bool,
+) -> Result<ResolvedPlayerContent, String> {
+    let now = Utc::now();
+    let assigned = if let Some(index) = display_index {
+        repository.get_display_config(client_id, index).await?.0
+    } else {
+        repository.get_client_assignment(client_id).await?
+    };
+    let default_layout = repository.get_client_assignment(client_id).await?;
+    let scheduled = if let Some(index) = display_index {
+        crate::schedule::scheduled_layout_for_display(
+            repository,
+            client_id,
+            index,
+            chrono::Local::now(),
+        )
+        .await?
+    } else {
+        crate::schedule::scheduled_layout_for_display(repository, client_id, 0, chrono::Local::now())
+            .await?
+    };
+
+    let mut layouts = std::collections::HashMap::<String, Layout>::new();
+    for candidate in [&assigned, &scheduled, &default_layout] {
+        if let Some(id) = candidate.as_deref().filter(|id| !id.is_empty()) {
+            if !layouts.contains_key(id) {
+                if let Some(layout) = repository.get_layout(id).await? {
+                    layouts.insert(id.to_string(), layout);
+                }
+            }
+        }
+    }
+
+    let layout_id = crate::content_expiry::first_active_layout_id(
+        &[assigned.clone(), scheduled.clone(), default_layout.clone()],
+        |id| {
+            layouts
+                .get(id)
+                .is_some_and(|layout| crate::content_expiry::layout_is_active(layout, now))
+        },
+    );
+
+    let mut unfiltered_set = None;
+    if let Some(id) = assigned.as_deref().or(layout_id.as_deref()) {
+        let sets = repository.get_layout_sets_for_layouts(&[id.to_string()]).await?;
+        unfiltered_set = sets.get(id).cloned();
+        if let Some(set) = unfiltered_set.as_ref() {
+            for entry in &set.items {
+                if !layouts.contains_key(&entry.layout_id) {
+                    if let Some(layout) = repository.get_layout(&entry.layout_id).await? {
+                        layouts.insert(entry.layout_id.clone(), layout);
+                    }
+                }
+            }
+        }
+    }
+
+    let layout = if let Some(ref id) = layout_id {
+        load_layout_for_player(repository, id, prefer_published).await?
+    } else {
+        None
+    };
+
+    let layout_set = if let Some(set) = unfiltered_set.as_ref() {
+        let filtered = crate::content_expiry::filter_active_set_entries(
+            set,
+            |entry_layout_id| {
+                layouts.get(entry_layout_id).is_some_and(|layout| {
+                    crate::content_expiry::layout_is_active(layout, now)
+                })
+            },
+            now,
+        );
+        if filtered.items.is_empty() {
+            None
+        } else {
+            Some(filtered)
+        }
+    } else {
+        None
+    };
+
+    let mut next_layouts: Vec<&Layout> = layouts.values().collect();
+    if let Some(layout) = layout.as_ref() {
+        next_layouts.push(layout);
+    }
+    let next_change_at = crate::content_expiry::collect_next_changes(
+        &next_layouts,
+        unfiltered_set.as_ref(),
+        now,
+    )
+    .map(crate::content_expiry::format_utc);
+
+    Ok(ResolvedPlayerContent {
+        layout_id,
+        layout,
+        layout_set,
+        next_change_at,
+    })
+}
+
+fn insert_next_change_at(payload: &mut serde_json::Value, next_change_at: Option<String>) {
+    if let (Some(object), Some(next)) = (payload.as_object_mut(), next_change_at) {
+        object.insert("next_change_at".to_string(), serde_json::Value::String(next));
+    }
+}
+
+async fn insert_watchdog_config_hints(
+    repository: &ClientRepository,
+    client_id: &str,
+    display_index: i64,
+    resolved: &ResolvedPlayerContent,
+    prefer_published: bool,
+    payload: &mut serde_json::Value,
+) -> Result<(), String> {
+    let watchdog_static = repository
+        .get_display_watchdog_static(client_id, display_index)
+        .await?;
+    let mut member_layouts = Vec::new();
+    if let Some(set) = resolved.layout_set.as_ref() {
+        if set.items.len() == 1 {
+            if let Some(layout) =
+                load_layout_for_player(repository, &set.items[0].layout_id, prefer_published).await?
+            {
+                member_layouts.push(layout);
+            }
+        }
+    }
+    let dynamic = crate::display_watchdog::player_content_is_dynamic(
+        resolved.layout.as_ref(),
+        resolved.layout_set.as_ref(),
+        &member_layouts,
+    );
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("dynamic".to_string(), serde_json::Value::Bool(dynamic));
+        object.insert(
+            "watchdog_static".to_string(),
+            serde_json::Value::Bool(watchdog_static),
+        );
+    }
+    Ok(())
+}
+
 async fn create_layout(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     AxumJson(mut layout): AxumJson<Layout>,
 ) -> Result<AxumJson<Layout>, (StatusCode, String)> {
     if layout.id.is_empty() {
@@ -2091,12 +3088,32 @@ async fn create_layout(
     }
     layout.updated_at = now;
     crate::layout_normalize::normalize_layout(&mut layout);
+    normalize_layout_expiry(&mut layout)?;
     validate_layout_payload(&layout)?;
 
+    if let Some(Extension(principal)) = principal.as_ref() {
+        let filter = crate::scope::load_filter(&repository, principal)
+            .await
+            .map_err(|_| internal_server_error())?;
+        if !filter.is_unrestricted() {
+            if let Some(folder_id) = layout.folder_id.as_deref() {
+                if !filter.allows_folder(folder_id) {
+                    return Err(crate::scope::deny_out_of_scope());
+                }
+            }
+        }
+    }
     repository
         .save_layout(&layout)
         .await
         .map_err(|_| internal_server_error())?;
+    if let Some(Extension(principal)) = principal.as_ref() {
+        repository
+            .postgres_store()
+            .set_layout_created_by_if_empty(&layout.id, &principal.username)
+            .await
+            .map_err(|_| internal_server_error())?;
+    }
     if let Err(error) = crate::interactive_data::sync_layout_bindings(&repository, &layout).await {
         log::warn!("could not index data field bindings for layout {}: {error}", layout.id);
     }
@@ -2115,16 +3132,33 @@ async fn create_layout(
 
 async fn update_layout(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
-    AxumJson(mut layout): AxumJson<Layout>,
+    body: axum::body::Bytes,
 ) -> Result<AxumJson<Layout>, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
+    crate::scope::require_layout_in_scope(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+        &id,
+    )
+    .await?;
+    let raw: serde_json::Value = serde_json::from_slice(&body)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid layout".to_string()))?;
+    let mut layout: Layout = serde_json::from_value(raw.clone())
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid layout".to_string()))?;
     let existing = repository
         .get_layout(&id)
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
     layout.id = id;
+    if raw.get("publish_at").is_none() {
+        layout.publish_at = existing.publish_at.clone();
+    }
+    if raw.get("expires_at").is_none() {
+        layout.expires_at = existing.expires_at.clone();
+    }
     preserve_calendar_sources(&existing, &mut layout);
     if layout.page_type.is_empty() {
         layout.page_type = "single".to_string();
@@ -2144,11 +3178,13 @@ async fn update_layout(
     }
     layout.updated_at = Utc::now().to_rfc3339();
     crate::layout_normalize::normalize_layout(&mut layout);
+    normalize_layout_expiry(&mut layout)?;
     validate_layout_payload(&layout)?;
     repository
         .save_layout(&layout)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_layout(&layout.id).await;
     if let Err(error) = crate::interactive_data::sync_layout_bindings(&repository, &layout).await {
         log::warn!("could not index data field bindings for layout {}: {error}", layout.id);
     }
@@ -2176,11 +3212,13 @@ async fn list_layout_revisions(
 struct PublishLayoutPayload {
     #[serde(default)]
     note: Option<String>,
+    #[serde(default)]
+    request_approval: bool,
 }
 
-fn publish_note(body: &[u8]) -> Result<Option<String>, (StatusCode, String)> {
+fn publish_payload(body: &[u8]) -> Result<(Option<String>, bool), (StatusCode, String)> {
     if body.iter().all(|b| b.is_ascii_whitespace()) {
-        return Ok(None);
+        return Ok((None, false));
     }
     let payload: PublishLayoutPayload = serde_json::from_slice(body)
         .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid publish request".to_string()))?;
@@ -2188,7 +3226,7 @@ fn publish_note(body: &[u8]) -> Result<Option<String>, (StatusCode, String)> {
     if note.as_ref().is_some_and(|n| n.len() > 500 || n.chars().any(|c| c.is_control())) {
         return Err((StatusCode::BAD_REQUEST, "Publish note must be 1-500 printable characters".to_string()));
     }
-    Ok(note)
+    Ok((note, payload.request_approval))
 }
 
 async fn publish_layout(
@@ -2198,7 +3236,13 @@ async fn publish_layout(
     body: axum::body::Bytes,
 ) -> Result<Response, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
-    let note = publish_note(&body)?;
+    crate::scope::require_layout_in_scope(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+        &id,
+    )
+    .await?;
+    let (note, request_approval) = publish_payload(&body)?;
     let layout = repository
         .get_layout(&id)
         .await
@@ -2216,6 +3260,20 @@ async fn publish_layout(
         Ok(warnings) => warnings,
         Err(error) => return Ok(error.into_response()),
     };
+    let principal_ref = principal.as_ref().map(|Extension(p)| p);
+    let role = principal_ref.map(|p| p.role.as_str()).unwrap_or("admin");
+    let required = crate::layout_approvals::approval_required_for_layout(&repository, &layout)
+        .await
+        .map_err(|_| internal_server_error())?;
+    if crate::layout_approvals::should_queue_publish(role, required, request_approval) {
+        return crate::layout_approvals::queue_publish(
+            &repository,
+            principal_ref,
+            &layout,
+            note.as_deref(),
+        )
+        .await;
+    }
     let by = principal.map(|Extension(p)| p.username);
     let mut result = publish_snapshot(&repository, &id, &layout, by.as_deref(), note.as_deref(), None).await?;
     result["warnings"] = serde_json::json!(warnings);
@@ -2259,7 +3317,7 @@ async fn rollback_layout(
     Ok(AxumJson(result).into_response())
 }
 
-async fn publish_snapshot(
+pub(crate) async fn publish_snapshot(
     repository: &ClientRepository,
     id: &str,
     layout: &Layout,
@@ -2315,6 +3373,7 @@ async fn publish_snapshot(
             reload_queued += 1;
         }
     }
+    crate::pg_notify::invalidate_layout(id).await;
     log::info!("layout published layout_id={} revision={} refresh_epoch={} reload_queued={} restored_from={:?}", id, revision.revision, epoch, reload_queued, restored_from);
     Ok(serde_json::json!({
         "layout_id": id,
@@ -2329,13 +3388,21 @@ async fn publish_snapshot(
 
 async fn delete_layout(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
+    crate::scope::require_layout_in_scope(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+        &id,
+    )
+    .await?;
     repository
         .delete_layout(&id)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_layout(&id).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -2438,6 +3505,7 @@ async fn set_display_state(
             .await
             .map_err(|_| internal_server_error())?;
     }
+    crate::pg_notify::invalidate_all().await;
     Ok(AxumJson(state))
 }
 
@@ -2457,6 +3525,7 @@ async fn delete_display_state(
         .delete_display_assignment(&display)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_all().await;
     Ok(AxumJson(
         serde_json::json!({"deleted": rows, "display": display}),
     ))
@@ -2536,10 +3605,11 @@ async fn audit_addon_event(
 async fn get_addon_data_channel(
     Path((addon_id, channel)): Path<(String, String)>,
     axum::extract::RawQuery(raw_query): axum::extract::RawQuery,
+    headers: HeaderMap,
 ) -> Result<axum::response::Response, (StatusCode, String)> {
     // Add-on widget runtime (Phase 2a); `None` unless SCREENTRA_CAST_ADDON_WIDGETS is set.
     if let Some(response) =
-        crate::addon_runtime::http::data_response(&addon_id, &channel, raw_query.as_deref()).await
+        crate::addon_runtime::http::data_response(&addon_id, &channel, raw_query.as_deref(), &headers).await
     {
         return Ok(response);
     }
@@ -2599,6 +3669,7 @@ async fn set_addon_storage(
             log::error!("addon storage write failed: {error}");
             internal_server_error()
         })?;
+    crate::pg_notify::invalidate_addon(&addon_id).await;
     Ok(AxumJson(value))
 }
 
@@ -2615,6 +3686,7 @@ async fn delete_addon_storage(
         log::error!("addon storage delete failed: {error}");
         internal_server_error()
     })?;
+    crate::pg_notify::invalidate_addon(&addon_id).await;
     Ok(AxumJson(serde_json::json!({ "deleted": deleted })))
 }
 
@@ -3129,6 +4201,7 @@ async fn set_addon_enabled_audited(
     let event_type = if enabled { "addon.enable" } else { "addon.disable" };
     match crate::addons::set_enabled(id, enabled) {
         Ok(record) => {
+            crate::pg_notify::invalidate_addon(id).await;
             audit_addon_event(state, principal, event_type, id, "success", &format!("version={}", record.manifest.version)).await;
             Ok(AxumJson(record))
         }
@@ -3173,6 +4246,7 @@ async fn delete_addon(
         audit_addon_event(&state, &principal, "addon.remove", &id, "failure", "rejected").await;
         return Err(addon_error_response(error));
     }
+    crate::pg_notify::invalidate_addon(&id).await;
     log::info!("removed addon id={} storage_rows={deleted_storage}", id);
     audit_addon_event(&state, &principal, "addon.remove", &id, "success", &format!("storage_rows={deleted_storage}")).await;
     Ok(StatusCode::NO_CONTENT)
@@ -3201,6 +4275,7 @@ async fn bump_refresh(
         .bump_refresh_epoch()
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_all().await;
     Ok(AxumJson(serde_json::json!({"epoch": epoch})))
 }
 
@@ -3718,6 +4793,10 @@ async fn set_override(
         .set_display_override(display, width, height)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::publish_override(crate::pg_notify::OverrideEvent::set(
+        display, width, height,
+    ))
+    .await;
     Ok(AxumJson(
         serde_json::json!({"display": display, "width": width, "height": height}),
     ))
@@ -3733,6 +4812,7 @@ async fn clear_override(
         .clear_display_override(&display)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::publish_override(crate::pg_notify::OverrideEvent::clear(&display)).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -3756,10 +4836,12 @@ fn is_active_upload_name(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn serve_upload(request: axum::extract::Request) -> Response {
-    let active = request
-        .uri()
-        .path()
+async fn serve_upload(
+    State(state): State<RuntimeState>,
+    request: axum::extract::Request,
+) -> Response {
+    let original_path = request.uri().path().to_string();
+    let active = original_path
         .rsplit('/')
         .next()
         .map(is_active_upload_name)
@@ -3769,16 +4851,54 @@ async fn serve_upload(request: axum::extract::Request) -> Response {
         .uri()
         .path_and_query()
         .map(|value| value.as_str())
-        .unwrap_or("/");
-    let stripped = path_and_query.strip_prefix("/uploads").unwrap_or("/");
-    *request.uri_mut() = stripped.parse().unwrap_or_else(|_| axum::http::Uri::from_static("/"));
-    let mut response = match tower_http::services::ServeDir::new("uploads")
-        .oneshot(request)
-        .await
-    {
-        Ok(response) => response.into_response(),
-        Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
-    };
+        .unwrap_or("/")
+        .to_string();
+    let query = request.uri().query().map(str::to_string);
+    let mut hashed_url = false;
+    if let Some((category, name)) = parse_upload_category_and_name(&original_path) {
+        if crate::media_catalog::is_hashed_category(&category) {
+            match crate::media_catalog::resolve_upload_name(
+                &state.postgres_store(),
+                &category,
+                &name,
+            )
+            .await
+            {
+                Ok(Some(resolved)) => {
+                    hashed_url = resolved.hashed_url;
+                    if resolved.stored_name != name {
+                        let mut rewritten = format!("/{category}/{}", resolved.stored_name);
+                        if let Some(query) = &query {
+                            rewritten.push('?');
+                            rewritten.push_str(query);
+                        }
+                        *request.uri_mut() = rewritten
+                            .parse()
+                            .unwrap_or_else(|_| axum::http::Uri::from_static("/"));
+                    } else {
+                        let stripped = path_and_query.strip_prefix("/uploads").unwrap_or("/");
+                        *request.uri_mut() = stripped
+                            .parse()
+                            .unwrap_or_else(|_| axum::http::Uri::from_static("/"));
+                    }
+                }
+                Ok(None) => {
+                    return StatusCode::NOT_FOUND.into_response();
+                }
+                Err(_) => {
+                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
+                }
+            }
+        } else {
+            let stripped = path_and_query.strip_prefix("/uploads").unwrap_or("/");
+            *request.uri_mut() =
+                stripped.parse().unwrap_or_else(|_| axum::http::Uri::from_static("/"));
+        }
+    } else {
+        let stripped = path_and_query.strip_prefix("/uploads").unwrap_or("/");
+        *request.uri_mut() = stripped.parse().unwrap_or_else(|_| axum::http::Uri::from_static("/"));
+    }
+    let mut response = crate::storage::default_storage().serve_uploads(request).await;
     // User uploads are public player assets. Prevent content sniffing for all
     // of them, and force potentially active formats to download instead of
     // being interpreted as same-origin documents/scripts.
@@ -3786,6 +4906,12 @@ async fn serve_upload(request: axum::extract::Request) -> Response {
         "x-content-type-options",
         axum::http::HeaderValue::from_static("nosniff"),
     );
+    if hashed_url {
+        response.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
+        );
+    }
     if active {
         response.headers_mut().insert(
             "content-type",
@@ -3797,6 +4923,185 @@ async fn serve_upload(request: axum::extract::Request) -> Response {
         );
     }
     response
+}
+
+fn parse_upload_category_and_name(path: &str) -> Option<(String, String)> {
+    let rest = path.strip_prefix("/uploads/")?;
+    let (category, name) = rest.split_once('/')?;
+    if category.is_empty() || name.is_empty() || name.contains('/') {
+        return None;
+    }
+    Some((category.to_string(), name.to_string()))
+}
+
+async fn serve_media_by_hash(
+    State(state): State<RuntimeState>,
+    headers: HeaderMap,
+    Path(sha256): Path<String>,
+) -> Response {
+    let Some(digest) = crate::prefetch::parse_sha256(&sha256) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let object =
+        match crate::prefetch::lookup_media_by_hash(&state.client_repository(), &digest).await {
+            Ok(Some(object)) => object,
+            Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+            Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    let size = object.size_bytes.max(0) as u64;
+    let range_header = headers
+        .get(axum::http::header::RANGE)
+        .and_then(|value| value.to_str().ok());
+    let range = match crate::prefetch::parse_byte_range(range_header, size) {
+        Ok(range) => range,
+        Err(crate::prefetch::RangeError::Unsatisfiable) => {
+            let mut response = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+            if let Ok(value) = axum::http::HeaderValue::from_str(&format!("bytes */{size}")) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::CONTENT_RANGE, value);
+            }
+            return response;
+        }
+    };
+    let opened = match crate::prefetch::open_hashed_media(&object, range) {
+        Ok(opened) => opened,
+        Err(crate::storage::StorageError::NotFound)
+        | Err(crate::storage::StorageError::NotAFile)
+        | Err(crate::storage::StorageError::SymlinkRejected)
+        | Err(crate::storage::StorageError::InvalidPath(_)) => {
+            return StatusCode::NOT_FOUND.into_response();
+        }
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    let mime = object
+        .content_type
+        .clone()
+        .or_else(|| {
+            crate::media_catalog::content_type_for_ext(crate::media_catalog::extension_of(
+                &object.stored_name,
+            ))
+            .map(str::to_string)
+        })
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let partial = range.is_some();
+    let body_len = opened.bytes.len();
+    let mut response = if partial {
+        (StatusCode::PARTIAL_CONTENT, opened.bytes).into_response()
+    } else {
+        (StatusCode::OK, opened.bytes).into_response()
+    };
+    let headers_mut = response.headers_mut();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&mime) {
+        headers_mut.insert(axum::http::header::CONTENT_TYPE, value);
+    }
+    headers_mut.insert(
+        axum::http::header::ACCEPT_RANGES,
+        axum::http::HeaderValue::from_static("bytes"),
+    );
+    headers_mut.insert(
+        axum::http::header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("public, max-age=31536000, immutable"),
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&format!("\"{}\"", object.sha256)) {
+        headers_mut.insert(axum::http::header::ETAG, value);
+    }
+    headers_mut.insert(
+        "x-content-type-options",
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&body_len.to_string()) {
+        headers_mut.insert(axum::http::header::CONTENT_LENGTH, value);
+    }
+    if let Some(range) = range {
+        let end = range.end_inclusive.unwrap_or(size.saturating_sub(1));
+        if let Ok(value) =
+            axum::http::HeaderValue::from_str(&format!("bytes {}-{}/{}", range.start, end, size))
+        {
+            headers_mut.insert(axum::http::header::CONTENT_RANGE, value);
+        }
+    }
+    response
+}
+
+async fn get_prefetch_settings(
+    State(repository): State<ClientRepository>,
+) -> AxumJson<crate::prefetch::PrefetchSettings> {
+    AxumJson(crate::prefetch::load_settings(&repository).await)
+}
+
+async fn put_prefetch_settings(
+    State(repository): State<ClientRepository>,
+    Json(payload): Json<crate::prefetch::PrefetchSettings>,
+) -> Result<AxumJson<crate::prefetch::PrefetchSettings>, (StatusCode, String)> {
+    let saved = crate::prefetch::save_settings(&repository, payload)
+        .await
+        .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_all().await;
+    Ok(AxumJson(saved))
+}
+
+async fn get_client_prefetch_summary(
+    State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
+    Path(id): Path<String>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_client_identifier(&id)?;
+    crate::scope::require_client_in_scope(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+        &id,
+    )
+    .await?;
+    let (_virtual, _layout, displays) = repository
+        .list_client_displays(&id)
+        .await
+        .map_err(|_| internal_server_error())?;
+    let mut summaries = Vec::new();
+    let mut total_assets = 0usize;
+    let mut total_bytes = 0u64;
+    let mut next_needed: Option<String> = None;
+    let reported = crate::prefetch::load_client_status(&repository, &id).await;
+    if displays.is_empty() {
+        let manifest = crate::prefetch::build_display_manifest(&repository, &id, 0)
+            .await
+            .map_err(|_| internal_server_error())?;
+        let summary = crate::prefetch::summarize_manifest_with_status(0, &manifest, reported.as_ref());
+        total_assets += summary.asset_count;
+        total_bytes += summary.total_bytes;
+        next_needed = summary.next_needed_at.clone();
+        summaries.push(summary);
+    } else {
+        for display in displays {
+            let manifest =
+                crate::prefetch::build_display_manifest(&repository, &id, display.display_index)
+                    .await
+                    .map_err(|_| internal_server_error())?;
+            let summary = crate::prefetch::summarize_manifest_with_status(
+                display.display_index,
+                &manifest,
+                reported.as_ref(),
+            );
+            total_assets += summary.asset_count;
+            total_bytes += summary.total_bytes;
+            if let Some(needed) = summary.next_needed_at.clone() {
+                next_needed = Some(match next_needed {
+                    Some(current) if current <= needed => current,
+                    _ => needed,
+                });
+            }
+            summaries.push(summary);
+        }
+    }
+    Ok(AxumJson(serde_json::json!({
+        "client_id": id,
+        "asset_count": total_assets,
+        "total_bytes": total_bytes,
+        "next_needed_at": next_needed,
+        "staged_status": crate::prefetch::staged_status_label(reported.as_ref(), total_assets),
+        "prefetch": reported,
+        "displays": summaries,
+    })))
 }
 
 fn uploads_dir(category: &str) -> Result<PathBuf, (StatusCode, String)> {
@@ -3818,17 +5123,9 @@ fn uploads_dir(category: &str) -> Result<PathBuf, (StatusCode, String)> {
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid category".to_string()));
     }
-    let root = std::env::current_dir()
-        .map_err(|_| internal_server_error())?
-        .join("uploads");
-    let dir = root.join(category);
-    // Final canonical containment check.
-    let canonical = std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
-    let canonical_root = std::fs::canonicalize(&root).unwrap_or_else(|_| root.clone());
-    if !canonical.starts_with(&canonical_root) {
-        return Err((StatusCode::BAD_REQUEST, "Invalid category".to_string()));
-    }
-    Ok(dir)
+    crate::storage::default_storage()
+        .contained_category_dir(category)
+        .map_err(|_| (StatusCode::BAD_REQUEST, "Invalid category".to_string()))
 }
 
 const MAX_UPLOAD_FILENAME_BYTES: usize = 256;
@@ -4012,34 +5309,82 @@ fn image_extension_from_upload(
 }
 
 async fn list_files(
+    State(state): State<RuntimeState>,
     Path(category): Path<String>,
 ) -> Result<AxumJson<Vec<FileEntry>>, (StatusCode, String)> {
     const MAX_FILE_LIST_ENTRIES: usize = 10_000;
-    let dir = uploads_dir(&category)?;
-    if !dir.exists() {
-        return Ok(AxumJson(vec![]));
-    }
+    let _ = uploads_dir(&category)?;
+    let storage = crate::storage::default_storage();
+    let store = state.postgres_store();
     let mut entries = Vec::new();
-    let mut scanned_entries = 0usize;
-    if let Ok(read_dir) = fs::read_dir(&dir) {
-        for entry in read_dir.flatten() {
-            scanned_entries = scanned_entries.saturating_add(1);
-            if scanned_entries > MAX_FILE_LIST_ENTRIES || entries.len() >= MAX_FILE_LIST_ENTRIES {
+    let mut seen = std::collections::HashSet::new();
+
+    if crate::media_catalog::is_hashed_category(&category) {
+        let aliases = store
+            .list_media_aliases(&category)
+            .await
+            .map_err(|_| internal_server_error())?;
+        let friendly_stored: std::collections::HashSet<String> = aliases
+            .iter()
+            .filter(|alias| alias.alias_name != alias.stored_name)
+            .map(|alias| alias.stored_name.clone())
+            .collect();
+        for alias in aliases {
+            if alias.alias_name == alias.stored_name && friendly_stored.contains(&alias.stored_name)
+            {
+                // Identity aliases exist so hashed URLs resolve; listings keep the familiar alias.
+                continue;
+            }
+            if entries.len() >= MAX_FILE_LIST_ENTRIES {
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "Too many uploaded files".to_string(),
                 ));
             }
-            if let Ok(meta) = entry.metadata() {
-                if meta.is_file() {
-                    let name = entry.file_name().to_string_lossy().to_string();
-                    let url = format!("/uploads/{}/{}", category, name);
-                    entries.push(FileEntry {
-                        name,
-                        url,
-                        size: meta.len(),
-                    });
+            let size = storage
+                .stat(&category, &alias.stored_name)
+                .map(|stat| stat.size)
+                .unwrap_or(0);
+            seen.insert(alias.alias_name.clone());
+            seen.insert(alias.stored_name.clone());
+            let url = format!("/uploads/{}/{}", category, alias.alias_name);
+            entries.push(FileEntry {
+                name: alias.alias_name,
+                url,
+                size,
+            });
+        }
+    }
+
+    if storage.category_exists(&category) {
+        let mut scanned_entries = 0usize;
+        if let Ok(dirents) = storage.scan_category(&category) {
+            for entry in dirents {
+                scanned_entries = scanned_entries.saturating_add(1);
+                if scanned_entries > MAX_FILE_LIST_ENTRIES || entries.len() >= MAX_FILE_LIST_ENTRIES
+                {
+                    return Err((
+                        StatusCode::PAYLOAD_TOO_LARGE,
+                        "Too many uploaded files".to_string(),
+                    ));
                 }
+                if !entry.is_file || entry.name.starts_with('.') {
+                    continue;
+                }
+                if seen.contains(&entry.name) {
+                    continue;
+                }
+                if crate::media_catalog::is_hashed_category(&category)
+                    && crate::media_catalog::is_hashed_stored_name(&entry.name)
+                {
+                    continue;
+                }
+                let url = format!("/uploads/{}/{}", category, entry.name);
+                entries.push(FileEntry {
+                    name: entry.name,
+                    url,
+                    size: entry.size,
+                });
             }
         }
     }
@@ -4048,11 +5393,15 @@ async fn list_files(
 }
 
 async fn upload_file(
+    State(state): State<RuntimeState>,
     Path(category): Path<String>,
     mut multipart: Multipart,
 ) -> Result<AxumJson<FileEntry>, (StatusCode, String)> {
-    let dir = uploads_dir(&category)?;
-    fs::create_dir_all(&dir).map_err(|_| internal_server_error())?;
+    let _ = uploads_dir(&category)?;
+    let storage = crate::storage::default_storage();
+    storage
+        .ensure_category(&category)
+        .map_err(|_| internal_server_error())?;
 
     if let Ok(Some(field)) = multipart.next_field().await {
         let filename = field.file_name().unwrap_or("unnamed").to_string();
@@ -4064,8 +5413,10 @@ async fn upload_file(
             ));
         }
         const MAX_UPLOAD_BYTES: u64 = 1024 * 1024 * 1024;
-        let tmp_path = dir.join(format!(".upload-{}", Uuid::new_v4()));
-        let mut tmp = fs::File::create(&tmp_path).map_err(|_| internal_server_error())?;
+        let tmp_name = format!(".upload-{}", Uuid::new_v4());
+        let mut tmp = storage
+            .begin_write(&category, &tmp_name)
+            .map_err(|_| internal_server_error())?;
         let mut total = 0u64;
         let mut field = field;
         loop {
@@ -4073,76 +5424,90 @@ async fn upload_file(
                 Ok(Some(chunk)) => chunk,
                 Ok(None) => break,
                 Err(_) => {
-                    let _ = fs::remove_file(&tmp_path);
+                    tmp.abort();
                     return Err((StatusCode::BAD_REQUEST, "Unable to read upload".to_string()));
                 }
             };
             total = total.saturating_add(chunk.len() as u64);
             if total > MAX_UPLOAD_BYTES {
-                let _ = fs::remove_file(&tmp_path);
+                tmp.abort();
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "Upload is too large".to_string(),
                 ));
             }
-            if tmp.write_all(&chunk).is_err() {
-                let _ = fs::remove_file(&tmp_path);
+            if tmp.write_chunk(&chunk).is_err() {
+                tmp.abort();
                 return Err(internal_server_error());
             }
         }
-        if tmp.flush().is_err() {
-            let _ = fs::remove_file(&tmp_path);
+        if tmp.flush_sink().is_err() {
+            tmp.abort();
             return Err(internal_server_error());
         }
-        drop(tmp);
+        if tmp.finish().is_err() {
+            let _ = storage.delete(&category, &tmp_name);
+            return Err(internal_server_error());
+        }
 
-        let mut image_data: Option<Vec<u8>> = None;
-        let safe_name = if category == "images" || category == "icons" {
+        let store = state.postgres_store();
+        let alias_name = if category == "images" || category == "icons" {
             const MAX_IMAGE_UPLOAD_BYTES: usize = 15 * 1024 * 1024;
             if total > MAX_IMAGE_UPLOAD_BYTES as u64 {
-                let _ = fs::remove_file(&tmp_path);
+                let _ = storage.delete(&category, &tmp_name);
                 return Err((
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "Image upload is too large".to_string(),
                 ));
             }
-            let data = match read_bounded_file(&tmp_path, MAX_IMAGE_UPLOAD_BYTES) {
+            let data = match storage.read_bounded(&category, &tmp_name, MAX_IMAGE_UPLOAD_BYTES) {
                 Ok(data) => data,
                 Err(_) => {
-                    let _ = fs::remove_file(&tmp_path);
+                    let _ = storage.delete(&category, &tmp_name);
                     return Err(internal_server_error());
                 }
             };
             let ext = match image_extension_from_upload(&original_name, &data) {
                 Ok(ext) => ext,
                 Err(error) => {
-                    let _ = fs::remove_file(&tmp_path);
+                    let _ = storage.delete(&category, &tmp_name);
                     return Err(error);
                 }
             };
-            if fs::remove_file(&tmp_path).is_err() {
+            if storage.delete(&category, &tmp_name).is_err() {
                 return Err(internal_server_error());
             }
-            image_data = Some(data);
-            format!("{}-{}.{}", Utc::now().timestamp(), Uuid::new_v4(), ext)
+            let alias_name = format!("{}-{}.{}", Utc::now().timestamp(), Uuid::new_v4(), ext);
+            crate::media_catalog::store_hashed_bytes(
+                &store,
+                &category,
+                &alias_name,
+                Some(&original_name),
+                ext,
+                &data,
+            )
+            .await
+            .map_err(|_| internal_server_error())?;
+            alias_name
         } else {
+            let ext = crate::media_catalog::extension_of(&original_name).to_string();
+            crate::media_catalog::store_hashed_temp_file(
+                &store,
+                &category,
+                &tmp_name,
+                &original_name,
+                Some(&original_name),
+                &ext,
+            )
+            .await
+            .map_err(|_| internal_server_error())?;
             original_name
         };
-        let dest = dir.join(&safe_name);
 
-        if category == "images" || category == "icons" {
-            fs::write(&dest, image_data.as_deref().unwrap_or_default())
-                .map_err(|_| internal_server_error())?;
-        } else {
-            if fs::rename(&tmp_path, &dest).is_err() {
-                let _ = fs::remove_file(&tmp_path);
-                return Err(internal_server_error());
-            }
-        }
-
-        let url = format!("/uploads/{}/{}", category, safe_name);
+        let url = format!("/uploads/{}/{}", category, alias_name);
+        crate::pg_notify::invalidate_all().await;
         return Ok(AxumJson(FileEntry {
-            name: safe_name,
+            name: alias_name,
             url,
             size: total,
         }));
@@ -4152,18 +5517,21 @@ async fn upload_file(
 }
 
 async fn delete_file(
+    State(state): State<RuntimeState>,
     Path((category, name)): Path<(String, String)>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let safe_name = safe_filename(&name)?;
-    let path = uploads_dir(&category)?.join(&safe_name);
-    if !path.exists() {
+    let _ = uploads_dir(&category)?;
+    let storage = crate::storage::default_storage();
+    let store = state.postgres_store();
+    let alias = store
+        .media_alias(&category, &safe_name)
+        .await
+        .map_err(|_| internal_server_error())?;
+    if alias.is_none() && !storage.exists(&category, &safe_name) {
         return Err((StatusCode::NOT_FOUND, "File not found".to_string()));
     }
     // Move to trash instead of deleting
-    let trash_dir = std::path::Path::new("trash");
-    if !trash_dir.exists() {
-        fs::create_dir_all(trash_dir).map_err(|_| internal_server_error())?;
-    }
     let ts = chrono::Utc::now().format("%Y%m%d_%H%M%S_%f").to_string();
     let ext = std::path::Path::new(&name)
         .extension()
@@ -4175,8 +5543,16 @@ async fn delete_file(
         let stem = &name[..name.len() - ext.len() - 1];
         format!("{}_{}.{}", ts, stem, ext)
     };
-    let final_trash_path = trash_dir.join(&trash_name);
-    fs::rename(&path, &final_trash_path).map_err(|_| internal_server_error())?;
+    crate::media_catalog::trash_alias_or_legacy_file(&store, &category, &safe_name, &trash_name)
+        .await
+        .map_err(|error| {
+            if error == "not found" {
+                (StatusCode::NOT_FOUND, "File not found".to_string())
+            } else {
+                internal_server_error()
+            }
+        })?;
+    crate::pg_notify::invalidate_all().await;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -4192,64 +5568,95 @@ struct TrashEntry {
     original_path: String,
 }
 
-async fn list_trash() -> Result<Json<Vec<TrashEntry>>, (StatusCode, String)> {
+async fn list_trash(
+    State(state): State<RuntimeState>,
+) -> Result<Json<Vec<TrashEntry>>, (StatusCode, String)> {
     const MAX_TRASH_ENTRIES: usize = 10_000;
-    let trash_dir = std::path::Path::new("trash");
-    if !trash_dir.exists() {
-        return Ok(Json(vec![]));
-    }
+    let storage = crate::storage::default_storage();
+    let store = state.postgres_store();
     let mut entries = Vec::new();
-    let mut scanned_entries = 0usize;
-    for entry in fs::read_dir(trash_dir).map_err(|_| internal_server_error())? {
-        scanned_entries = scanned_entries.saturating_add(1);
-        if scanned_entries > MAX_TRASH_ENTRIES {
+    let mut seen = std::collections::HashSet::new();
+    let catalog = store
+        .list_media_trash()
+        .await
+        .map_err(|_| internal_server_error())?;
+    for item in catalog {
+        if entries.len() >= MAX_TRASH_ENTRIES {
             return Err((
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "Too many trash entries".to_string(),
             ));
         }
-        let entry = entry.map_err(|_| internal_server_error())?;
-        let path = entry.path();
-        if !path.is_file() { continue; }
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-        let deleted_at;
-        let original_name;
-        if name.len() > 15 && name.chars().nth(8) == Some('_') {
-            let name_clone = name.clone();
-            let ts_str = &name_clone[..15];
-            deleted_at = chrono::NaiveDateTime::parse_from_str(ts_str, "%Y%m%d_%H%M%S")
-                .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-                .unwrap_or_else(|_| ts_str.to_string());
-            original_name = if name_clone.len() > 16 { name_clone[16..].to_string() } else { name_clone.clone() };
-        } else {
-            deleted_at = "unknown".to_string();
-            original_name = name.clone();
-        }
-        let size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let category: &'static str = if original_name.ends_with(".mp4") || original_name.ends_with(".webm") || original_name.ends_with(".mov") {
-            "videos"
-        } else if original_name.ends_with(".png") || original_name.ends_with(".jpg") || original_name.ends_with(".jpeg") || original_name.ends_with(".gif") || original_name.ends_with(".webp") {
-            "images"
-        } else if original_name.ends_with(".ttf") || original_name.ends_with(".otf") || original_name.ends_with(".woff") || original_name.ends_with(".woff2") {
-            "fonts"
-        } else {
-            "other"
-        };
-        let cat_owned = category.to_string();
+        let size = storage
+            .stat(&item.category, &item.stored_name)
+            .map(|stat| stat.size)
+            .unwrap_or(0);
+        seen.insert(item.trash_id.clone());
         entries.push(TrashEntry {
-            id: name.clone(),
-            name: original_name.clone(),
-            category: cat_owned.clone(),
-            deleted_at,
+            id: item.trash_id,
+            name: item.original_name.clone(),
+            category: item.category.clone(),
+            deleted_at: item.deleted_at,
             size_bytes: size,
-            original_path: format!("/uploads/{}/{}", cat_owned, original_name.clone()),
+            original_path: format!("/uploads/{}/{}", item.category, item.original_name),
         });
+    }
+    if storage.trash_exists() {
+        let mut scanned_entries = 0usize;
+        for entry in storage.scan_trash_dirents().map_err(|_| internal_server_error())? {
+            scanned_entries = scanned_entries.saturating_add(1);
+            if scanned_entries > MAX_TRASH_ENTRIES {
+                return Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "Too many trash entries".to_string(),
+                ));
+            }
+            if !entry.is_file || seen.contains(&entry.name) {
+                continue;
+            }
+            let name = entry.name;
+            let deleted_at;
+            let original_name;
+            if name.len() > 15 && name.chars().nth(8) == Some('_') {
+                let name_clone = name.clone();
+                let ts_str = &name_clone[..15];
+                deleted_at = chrono::NaiveDateTime::parse_from_str(ts_str, "%Y%m%d_%H%M%S")
+                    .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
+                    .unwrap_or_else(|_| ts_str.to_string());
+                original_name = if name_clone.len() > 16 { name_clone[16..].to_string() } else { name_clone.clone() };
+            } else {
+                deleted_at = "unknown".to_string();
+                original_name = name.clone();
+            }
+            let size = entry.size;
+            let category: &'static str = if original_name.ends_with(".mp4") || original_name.ends_with(".webm") || original_name.ends_with(".mov") {
+                "videos"
+            } else if original_name.ends_with(".png") || original_name.ends_with(".jpg") || original_name.ends_with(".jpeg") || original_name.ends_with(".gif") || original_name.ends_with(".webp") {
+                "images"
+            } else if original_name.ends_with(".ttf") || original_name.ends_with(".otf") || original_name.ends_with(".woff") || original_name.ends_with(".woff2") {
+                "fonts"
+            } else {
+                "other"
+            };
+            let cat_owned = category.to_string();
+            entries.push(TrashEntry {
+                id: name.clone(),
+                name: original_name.clone(),
+                category: cat_owned.clone(),
+                deleted_at,
+                size_bytes: size,
+                original_path: format!("/uploads/{}/{}", cat_owned, original_name.clone()),
+            });
+        }
     }
     entries.sort_by(|a, b| b.deleted_at.cmp(&a.deleted_at));
     Ok(Json(entries))
 }
 
-async fn restore_trash(Path(id): Path<String>) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+async fn restore_trash(
+    State(state): State<RuntimeState>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
     if id.is_empty()
         || id.len() > MAX_UPLOAD_FILENAME_BYTES
         || id.contains("..")
@@ -4257,9 +5664,16 @@ async fn restore_trash(Path(id): Path<String>) -> Result<Json<serde_json::Value>
     {
         return Err((StatusCode::BAD_REQUEST, "Invalid trash entry".to_string()));
     }
-    let trash_dir = std::path::Path::new("trash");
-    let trash_path = trash_dir.join(&id);
-    if !trash_path.exists() {
+    let store = state.postgres_store();
+    if let Some((category, original_name)) = crate::media_catalog::restore_catalog_trash(&store, &id)
+        .await
+        .map_err(|_| internal_server_error())?
+    {
+        let restored_json = serde_json::json!({"restored": true, "name": original_name, "category": category});
+        return Ok(Json(restored_json));
+    }
+    let storage = crate::storage::default_storage();
+    if !storage.trash_entry_exists(&id) {
         return Err((StatusCode::NOT_FOUND, "File not found in trash".to_string()));
     }
     let original_name = id
@@ -4277,10 +5691,10 @@ async fn restore_trash(Path(id): Path<String>) -> Result<Json<serde_json::Value>
     } else {
         "other"
     };
-    let uploads_dir = std::path::Path::new("uploads").join(category);
-    fs::create_dir_all(&uploads_dir).map_err(|_| internal_server_error())?;
-    let dest = uploads_dir.join(&original_name);
-    fs::rename(&trash_path, &dest).map_err(|_| internal_server_error())?;
+    storage
+        .restore_from_trash(&id, category, &original_name)
+        .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_all().await;
     let restored_json = serde_json::json!({"restored": true, "name": original_name.clone(), "category": category});
     Ok(Json(restored_json))
 }
@@ -4668,18 +6082,41 @@ fn validate_layout_set_values(set: &LayoutSetWithItems) -> Result<(), StatusCode
         {
             return Err(StatusCode::BAD_REQUEST);
         }
+        if crate::content_expiry::normalize_window(
+            item.publish_at.as_deref(),
+            item.expires_at.as_deref(),
+        )
+        .is_err()
+        {
+            return Err(StatusCode::BAD_REQUEST);
+        }
     }
     Ok(())
 }
 
 async fn list_schedules(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
 ) -> Result<AxumJson<Vec<ScheduleEntry>>, (StatusCode, String)> {
-    repository
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    let entries = repository
         .list_schedules()
         .await
-        .map(AxumJson)
-        .map_err(|_| internal_server_error())
+        .map_err(|_| internal_server_error())?;
+    if filter.is_unrestricted() {
+        return Ok(AxumJson(entries));
+    }
+    let mut visible = Vec::new();
+    for entry in entries {
+        if crate::scope::schedule_entry_in_scope(&repository, &filter, &entry).await? {
+            visible.push(entry);
+        }
+    }
+    Ok(AxumJson(visible))
 }
 
 fn validate_schedule_id(id: &str) -> Result<(), (StatusCode, String)> {
@@ -4720,8 +6157,17 @@ async fn validate_schedule_references(
 
 async fn create_schedule(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     AxumJson(mut entry): AxumJson<ScheduleEntry>,
 ) -> Result<AxumJson<ScheduleEntry>, (StatusCode, String)> {
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    if !crate::scope::schedule_entry_in_scope(&repository, &filter, &entry).await? {
+        return Err(crate::scope::deny_out_of_scope());
+    }
     if entry.id.is_empty() {
         entry.id = Uuid::new_v4().to_string();
     }
@@ -4734,46 +6180,83 @@ async fn create_schedule(
         .create_schedule(&entry)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_all().await;
     Ok(AxumJson(entry))
 }
 
 async fn get_schedule(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<AxumJson<ScheduleEntry>, (StatusCode, String)> {
     validate_schedule_id(&id)?;
-    repository
+    let entry = repository
         .get_schedule(&id)
         .await
         .map_err(|_| internal_server_error())?
-        .map(AxumJson)
-        .ok_or((StatusCode::NOT_FOUND, "Schedule not found".to_string()))
+        .ok_or((StatusCode::NOT_FOUND, "Schedule not found".to_string()))?;
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    if !crate::scope::schedule_entry_in_scope(&repository, &filter, &entry).await? {
+        return Err(crate::scope::deny_out_of_scope());
+    }
+    Ok(AxumJson(entry))
 }
 
 async fn update_schedule(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
     AxumJson(mut entry): AxumJson<ScheduleEntry>,
 ) -> Result<AxumJson<ScheduleEntry>, (StatusCode, String)> {
-    entry.id = id;
+    entry.id = id.clone();
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    if let Ok(Some(existing)) = repository.get_schedule(&id).await {
+        if !crate::scope::schedule_entry_in_scope(&repository, &filter, &existing).await? {
+            return Err(crate::scope::deny_out_of_scope());
+        }
+    }
+    if !crate::scope::schedule_entry_in_scope(&repository, &filter, &entry).await? {
+        return Err(crate::scope::deny_out_of_scope());
+    }
     validate_schedule_entry(&entry)?;
     validate_schedule_references(&repository, &entry).await?;
     repository
         .update_schedule(&entry)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_all().await;
     Ok(AxumJson(entry))
 }
 
 async fn delete_schedule(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     validate_schedule_id(&id)?;
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    if let Ok(Some(existing)) = repository.get_schedule(&id).await {
+        if !crate::scope::schedule_entry_in_scope(&repository, &filter, &existing).await? {
+            return Err(crate::scope::deny_out_of_scope());
+        }
+    }
     repository
         .delete_schedule(&id)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_all().await;
     Ok(StatusCode::NO_CONTENT)
 }
 // ── Layout Set handlers ─────────────────────────────────────
@@ -4804,15 +6287,21 @@ async fn create_layout_set(
     let items: Vec<LayoutSetEntry> = payload
         .items
         .into_iter()
-        .map(|li| LayoutSetEntry {
-            id: uuid::Uuid::new_v4().to_string(),
-            layout_set_id: payload.id.clone(),
-            layout_id: li.layout_id,
-            position: li.position,
-            interval_secs: li.interval_secs,
-            transition: None,
+        .map(|li| {
+            let (publish_at, expires_at) =
+                normalize_entry_expiry(li.publish_at.as_deref(), li.expires_at.as_deref())?;
+            Ok(LayoutSetEntry {
+                id: uuid::Uuid::new_v4().to_string(),
+                layout_set_id: payload.id.clone(),
+                layout_id: li.layout_id,
+                position: li.position,
+                interval_secs: li.interval_secs,
+                transition: None,
+                publish_at,
+                expires_at,
+            })
         })
-        .collect();
+        .collect::<Result<Vec<_>, StatusCode>>()?;
     let set = LayoutSetWithItems {
         id: payload.id.clone(),
         name: payload.name.clone(),
@@ -4830,6 +6319,7 @@ async fn create_layout_set(
             eprintln!("create_layout_set error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    crate::pg_notify::invalidate_all().await;
     match repository.get_layout_set(&payload.id).await {
         Ok(Some(s)) => Ok(Json(s)),
         Ok(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -4878,6 +6368,7 @@ async fn update_layout_set(
             eprintln!("update_layout_set error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    crate::pg_notify::invalidate_all().await;
     match repository.get_layout_set(&id).await {
         Ok(Some(s)) => Ok(Json(s)),
         Ok(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -4896,6 +6387,7 @@ async fn delete_layout_set(
         return StatusCode::BAD_REQUEST;
     }
     if repository.delete_layout_set(&id).await.is_ok() {
+        crate::pg_notify::invalidate_all().await;
         StatusCode::NO_CONTENT
     } else {
         StatusCode::NOT_FOUND
@@ -4918,6 +6410,8 @@ async fn replace_layout_set_entries(
             {
                 return Err(StatusCode::BAD_REQUEST);
             }
+            let (publish_at, expires_at) =
+                normalize_entry_expiry(e.publish_at.as_deref(), e.expires_at.as_deref())?;
             Ok(LayoutSetEntry {
             id: uuid::Uuid::new_v4().to_string(),
             layout_set_id: layout_set_id.clone(),
@@ -4925,6 +6419,8 @@ async fn replace_layout_set_entries(
             position: e.position,
             interval_secs: e.interval_secs,
             transition: None,
+            publish_at,
+            expires_at,
             })
         })
         .collect::<Result<_, _>>()?;
@@ -4935,6 +6431,7 @@ async fn replace_layout_set_entries(
             eprintln!("replace_layout_set_entries error: {e}");
             StatusCode::INTERNAL_SERVER_ERROR
         })?;
+    crate::pg_notify::invalidate_all().await;
     match repository.get_layout_set(&layout_set_id).await {
         Ok(Some(s)) => Ok(Json(s)),
         Ok(None) => Err(StatusCode::INTERNAL_SERVER_ERROR),
@@ -5318,14 +6815,12 @@ async fn get_version() -> Result<AxumJson<crate::version::VersionInfo>, (StatusC
     use std::path::PathBuf;
 
     let exe = std::env::current_exe().unwrap_or_default();
-    let data_dir = std::env::var("SIGNAGE_DATA_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/home/board/data"));
+    let data_dir = crate::storage::signage_data_dir();
     let static_dir = std::env::var("SIGNAGE_STATIC_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| crate::version::static_dir_path());
     let backups_dir = data_dir.join("backups");
-    let uploads_dir = data_dir.join("uploads");
+    let uploads_dir = crate::storage::media_uploads_dir();
     let install_dir = static_dir.parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("/home/board/server"));
@@ -5985,6 +7480,67 @@ async fn purge_sessions(
     Ok(AxumJson(serde_json::json!({"deleted": rows})))
 }
 
+#[derive(Debug, Deserialize)]
+struct MaintenanceReadOnlyRequest {
+    enabled: bool,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+/// GET /api/system/maintenance
+async fn get_maintenance_status() -> AxumJson<crate::maintenance::MaintenanceStatus> {
+    AxumJson(crate::maintenance::status())
+}
+
+/// POST /api/system/maintenance/read-only
+async fn set_maintenance_read_only(
+    State(state): State<RuntimeState>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
+    Json(payload): Json<MaintenanceReadOnlyRequest>,
+) -> Result<AxumJson<crate::maintenance::MaintenanceStatus>, (StatusCode, String)> {
+    let store = crate::state_store::StateStore::new(state.postgres_store());
+    let actor = principal
+        .as_ref()
+        .map(|Extension(principal)| principal.username.as_str());
+    let role = principal
+        .as_ref()
+        .map(|Extension(principal)| principal.role.as_str());
+    let status = crate::maintenance::set_read_only(
+        &store,
+        payload.enabled,
+        payload.reason.as_deref(),
+        actor,
+    )
+    .await
+    .map_err(|error| {
+        log::error!("failed to persist read-only maintenance state: {error}");
+        internal_server_error()
+    })?;
+    let detail = serde_json::json!({
+        "enabled": status.enabled,
+        "reason": status.reason,
+        "since": status.since,
+    });
+    let _ = state
+        .client_repository()
+        .record_audit_event(
+            actor,
+            role,
+            "maintenance_read_only",
+            Some("server"),
+            "success",
+            Some(&detail.to_string()),
+            &Utc::now().to_rfc3339(),
+        )
+        .await;
+    log::info!(
+        "read-only maintenance {} by {}",
+        if status.enabled { "enabled" } else { "disabled" },
+        actor.unwrap_or("unknown")
+    );
+    Ok(AxumJson(status))
+}
+
 /// GET /api/system/health
 ///
 /// Lightweight health probe for monitoring (Uptime Kuma, Prometheus
@@ -6000,7 +7556,7 @@ async fn get_system_health(
     State(repository): State<ClientRepository>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     let stale = repository
-        .count_stale_clients(5 * 60)
+        .count_stale_clients(crate::checkin::stale_threshold_secs())
         .await
         .map_err(|_| internal_server_error())?;
     Ok(AxumJson(serde_json::json!({
@@ -6024,12 +7580,17 @@ async fn get_system_liveness() -> AxumJson<serde_json::Value> {
 async fn get_system_readiness(
     State(state): State<RuntimeState>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, AxumJson<serde_json::Value>)> {
-    match state.client_repository.count_stale_clients(5 * 60).await {
+    match state
+        .client_repository
+        .count_stale_clients(crate::checkin::stale_threshold_secs())
+        .await
+    {
         Ok(_) => {
             state.metrics.record_readiness(true);
             Ok(AxumJson(serde_json::json!({
                 "status": "ready",
                 "db_ok": true,
+                "read_only": crate::maintenance::is_read_only(),
                 "server_time": chrono::Utc::now().to_rfc3339(),
                 "version": crate::version::VERSION,
             })))
@@ -6041,6 +7602,7 @@ async fn get_system_readiness(
                 AxumJson(serde_json::json!({
                     "status": "not_ready",
                     "db_ok": false,
+                    "read_only": crate::maintenance::is_read_only(),
                     "server_time": chrono::Utc::now().to_rfc3339(),
                 })),
             ))
@@ -6280,6 +7842,8 @@ struct UserInfo {
     created_at: String,
     updated_at: String,
     last_login_at: Option<String>,
+    #[serde(default)]
+    scopes: Vec<crate::scope::UserScope>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6291,6 +7855,8 @@ struct CreateUserRequest {
     password: String,
     #[serde(default = "default_true")]
     active: bool,
+    #[serde(default)]
+    scopes: Vec<crate::scope::UserScope>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -6305,6 +7871,8 @@ struct UpdateUserRequest {
     password: Option<String>,
     #[serde(default)]
     active: Option<bool>,
+    #[serde(default)]
+    scopes: Option<Vec<crate::scope::UserScope>>,
 }
 
 fn default_true() -> bool {
@@ -6365,10 +7933,10 @@ fn normalize_username(username: &str) -> Result<String, (StatusCode, String)> {
 fn normalize_role(role: &str) -> Result<String, (StatusCode, String)> {
     let r = role.trim().to_lowercase();
     match r.as_str() {
-        "admin" | "layout-manager" | "operator" | "viewer" => Ok(r),
+        "admin" | "layout-manager" | "operator" | "viewer" | "contributor" => Ok(r),
         _ => Err((
             StatusCode::BAD_REQUEST,
-            "Role must be admin, layout-manager, operator, or viewer".to_string(),
+            "Role must be admin, layout-manager, operator, viewer, or contributor".to_string(),
         )),
     }
 }
@@ -6383,7 +7951,52 @@ fn user_from_record(record: crate::records::UserRecord) -> UserInfo {
         created_at: record.created_at,
         updated_at: record.updated_at,
         last_login_at: record.last_login_at,
+        scopes: Vec::new(),
     }
+}
+
+async fn user_from_record_with_scopes(
+    repository: &crate::auth::AuthRepository,
+    record: crate::records::UserRecord,
+) -> Result<UserInfo, (StatusCode, String)> {
+    let mut info = user_from_record(record);
+    info.scopes = repository
+        .list_user_scopes(&info.username)
+        .await
+        .map_err(|_| internal_server_error())?;
+    Ok(info)
+}
+
+async fn get_me(
+    State(repository): State<ClientRepository>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    let filter = crate::scope::load_filter(&repository, &principal)
+        .await
+        .map_err(|_| internal_server_error())?;
+    Ok(AxumJson(serde_json::json!({
+        "username": principal.username,
+        "role": principal.role,
+        "scopes": filter.scopes,
+        "capabilities": filter.capabilities(),
+        "unrestricted": filter.is_unrestricted(),
+    })))
+}
+
+async fn get_scope_catalog(
+    State(repository): State<ClientRepository>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    let (sites, buildings, clients, folders) = repository
+        .postgres_store()
+        .list_scope_catalog()
+        .await
+        .map_err(|_| internal_server_error())?;
+    Ok(AxumJson(serde_json::json!({
+        "sites": sites,
+        "buildings": buildings,
+        "clients": clients,
+        "folders": folders.into_iter().map(|(id, name)| serde_json::json!({"id": id, "name": name})).collect::<Vec<_>>(),
+    })))
 }
 
 async fn require_admin_user_manager(
@@ -6416,7 +8029,25 @@ async fn list_users(
         .list_users()
         .await
         .map_err(|_| internal_server_error())?;
-    Ok(AxumJson(users.into_iter().map(user_from_record).collect()))
+    let all_scopes = state
+        .repository
+        .list_all_user_scopes()
+        .await
+        .map_err(|_| internal_server_error())?;
+    let mut by_user: HashMap<String, Vec<crate::scope::UserScope>> = HashMap::new();
+    for (username, scope) in all_scopes {
+        by_user.entry(username).or_default().push(scope);
+    }
+    Ok(AxumJson(
+        users
+            .into_iter()
+            .map(|record| {
+                let mut info = user_from_record(record);
+                info.scopes = by_user.remove(&info.username).unwrap_or_default();
+                info
+            })
+            .collect(),
+    ))
 }
 
 async fn get_user(
@@ -6432,7 +8063,7 @@ async fn get_user(
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "User not found".to_string()))?;
-    Ok(AxumJson(user_from_record(user)))
+    Ok(AxumJson(user_from_record_with_scopes(&state.repository, user).await?))
 }
 
 async fn create_user(
@@ -6471,13 +8102,23 @@ async fn create_user(
                 internal_server_error()
             }
         })?;
+    let scopes = crate::scope::normalize_scopes(&payload.scopes)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+    if !scopes.is_empty() {
+        state
+            .repository
+            .replace_user_scopes(&username, &scopes)
+            .await
+            .map_err(|_| internal_server_error())?;
+        audit_scope_change(&state, &headers, &username, &scopes).await;
+    }
     let user = state
         .repository
         .get_user(&id)
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "User insert failed".to_string()))?;
-    Ok(AxumJson(user_from_record(user)))
+    Ok(AxumJson(user_from_record_with_scopes(&state.repository, user).await?))
 }
 
 async fn update_user(
@@ -6552,13 +8193,65 @@ async fn update_user(
     if !updated {
         return Err((StatusCode::NOT_FOUND, "User not found".to_string()));
     }
+    if let Some(raw_scopes) = payload.scopes {
+        let scopes = crate::scope::normalize_scopes(&raw_scopes)
+            .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+        let previous = state
+            .repository
+            .list_user_scopes(&username)
+            .await
+            .map_err(|_| internal_server_error())?;
+        state
+            .repository
+            .replace_user_scopes(&username, &scopes)
+            .await
+            .map_err(|_| internal_server_error())?;
+        if previous != scopes {
+            audit_scope_change(&state, &headers, &username, &scopes).await;
+        }
+    }
     let user = state
         .repository
         .get_user(&id)
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::INTERNAL_SERVER_ERROR, "User update failed".to_string()))?;
-    Ok(AxumJson(user_from_record(user)))
+    Ok(AxumJson(user_from_record_with_scopes(&state.repository, user).await?))
+}
+
+async fn audit_scope_change(
+    state: &crate::auth::AuthAppState,
+    headers: &HeaderMap,
+    username: &str,
+    scopes: &[crate::scope::UserScope],
+) {
+    let payload = match crate::auth::extract_token(headers).as_deref() {
+        Some(token) => state.auth.token_payload(token).await,
+        None => None,
+    };
+    let actor = payload
+        .as_ref()
+        .and_then(|value| value.get("sub"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("admin");
+    let role = payload
+        .as_ref()
+        .and_then(|value| value.get("role"))
+        .and_then(|value| value.as_str())
+        .unwrap_or("admin");
+    let detail = serde_json::json!({ "scopes": scopes }).to_string();
+    let _ = state
+        .repository
+        .record_audit_event(
+            actor,
+            role,
+            "user.scopes",
+            username,
+            "ok",
+            &detail,
+            &Utc::now().to_rfc3339(),
+        )
+        .await;
 }
 
 async fn delete_user(
@@ -6598,25 +8291,25 @@ async fn delete_user(
     ))
 }
 
-#[derive(Debug, Serialize)]
-struct ConnectedClientInfo {
-    id: String,
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct ConnectedClientInfo {
+    pub(crate) id: String,
     pairing_code: String,
     name: String,
     address: String,
     role: String,
-    status: String,
+    pub(crate) status: String,
     enrolled: bool,
     version: Option<String>,
     uptime_seconds: Option<u64>,
-    cpu_usage: Option<f32>,
+    pub(crate) cpu_usage: Option<f32>,
     memory_used: Option<u64>,
     memory_total: Option<u64>,
     disk_used: Option<u64>,
     disk_total: Option<u64>,
     active_layout_id: Option<String>,
     assigned_layout_id: Option<String>,
-    last_seen: String,
+    pub(crate) last_seen: String,
     last_command_result: Option<serde_json::Value>,
     last_command_at: Option<String>,
     max_displays: Option<i64>,
@@ -6624,6 +8317,26 @@ struct ConnectedClientInfo {
     touch_binding: Option<serde_json::Value>,
     theme: Option<String>,
     is_virtual: bool,
+    next_checkin_seconds: u64,
+    #[serde(default)]
+    site: Option<String>,
+    #[serde(default)]
+    building: Option<String>,
+    #[serde(default)]
+    pub(crate) update_ring: Option<String>,
+    #[serde(default)]
+    pub(crate) last_update_result: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) prefetch: Option<serde_json::Value>,
+}
+
+async fn refresh_checkin_policy(repository: &ClientRepository) -> crate::checkin::CheckinPolicy {
+    let store = crate::state_store::StateStore::new(repository.postgres_store());
+    crate::checkin::refresh_from_store(&store).await
+}
+
+fn advertised_checkin_seconds() -> u64 {
+    crate::checkin::effective_interval_seconds_cached()
 }
 
 /// Short physical-confirmation code shared by the server card and the client
@@ -6651,7 +8364,7 @@ struct VirtualClientResponse {
 #[derive(Debug, Deserialize)]struct SetVirtualClientLayoutRequest {    layout_id: Option<String>,}
 
 #[derive(Debug, Deserialize)]
-struct ClientRegisterRequest {
+pub(crate) struct ClientRegisterRequest {
     client_id: Option<String>,
     hostname: Option<String>,
     address: Option<String>,
@@ -6700,6 +8413,28 @@ struct ClientRegisterRequest {
     /// the server hashes it immediately and never persists or logs it.
     #[serde(default)]
     client_auth_token: Option<String>,
+    /// Optional list of servers this client could not reach. Older clients omit
+    /// the field; empty or missing values are ignored.
+    #[serde(default)]
+    pub(crate) failed_servers: Vec<String>,
+    /// Optional site hint from the player. Applied only when `clients.site`
+    /// is still NULL, so an admin-assigned tag is never overwritten.
+    #[serde(default)]
+    site: Option<String>,
+    /// Optional per-display watchdog report from current clients. Older clients
+    /// omit the field. Malformed entries are ignored rather than rejecting the
+    /// heartbeat.
+    #[serde(default)]
+    watchdog: Option<serde_json::Value>,
+    /// Optional latest player update/rollback result. Older clients omit it.
+    #[serde(default)]
+    last_update_result: Option<serde_json::Value>,
+    /// Optional media-prefetch staging report. Older clients omit it.
+    #[serde(default)]
+    prefetch: Option<serde_json::Value>,
+    /// True when this player can show emergency overlays. Older clients omit it.
+    #[serde(default)]
+    pub(crate) emergency: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Clone)]
@@ -6759,16 +8494,376 @@ async fn adopt_client(
     Ok(AxumJson(serde_json::json!({"id": id, "enrolled": true})))
 }
 
-async fn connected_clients(State(repository): State<ClientRepository>) -> AxumJson<Vec<ConnectedClientInfo>> {
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct ClientListQuery {
+    #[serde(default)]
+    site: Option<String>,
+    #[serde(default)]
+    building: Option<String>,
+}
+
+pub(crate) async fn connected_clients(
+    State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
+    Query(query): Query<ClientListQuery>,
+) -> Result<AxumJson<Vec<ConnectedClientInfo>>, (StatusCode, String)> {
+    let _ = refresh_checkin_policy(&repository).await;
     let rows = repository.list_registered_clients().await.unwrap_or_default();
-    AxumJson(collect_connected_clients_from_rows(rows, false))
+    let mut clients = collect_connected_clients_from_rows(rows, false);
+    crate::client_updates::attach_update_rings(&repository, &mut clients).await;
+    crate::client_updates::attach_last_update_results(&repository, &mut clients).await;
+    crate::prefetch::attach_prefetch_status(&repository, &mut clients).await;
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    clients.retain(|client| {
+        filter.allows_client(&client.id, client.site.as_deref(), client.building.as_deref())
+    });
+    Ok(AxumJson(filter_connected_clients(clients, &query)?))
+}
+
+fn validate_discovered_client_id(client_id: &str) -> Result<(), (StatusCode, String)> {
+    let chars = client_id.chars().count();
+    if chars == 0 || chars > 256 || client_id.chars().any(|ch| ch.is_control()) {
+        return Err((StatusCode::BAD_REQUEST, "invalid client identifier".to_string()));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Serialize)]
+pub(crate) struct DiscoveredClientsResponse {
+    clients: Vec<crate::discovery::DiscoveredClientInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    ca_sha256: Option<String>,
+}
+
+/// Active unadopted players heard on UDP 3911. Requires `manage_clients`.
+pub(crate) async fn list_discovered_clients(
+    State(state): State<RuntimeState>,
+) -> Result<AxumJson<DiscoveredClientsResponse>, (StatusCode, String)> {
+    let repository = state.client_repository();
+    let mut visible = Vec::new();
+    for client in state.discovered_clients().list_visible() {
+        match repository.client_exists(&client.client_id).await {
+            Ok(true) => continue,
+            Ok(false) => visible.push(client),
+            Err(_) => return Err(internal_server_error()),
+        }
+    }
+    Ok(AxumJson(DiscoveredClientsResponse {
+        clients: visible,
+        ca_sha256: state.adoption().ca_sha256(),
+    }))
+}
+
+/// Hide a discovered player until its announcement entry expires.
+pub(crate) async fn dismiss_discovered_client(
+    State(state): State<RuntimeState>,
+    Path(client_id): Path<String>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_discovered_client_id(&client_id)?;
+    if !state.discovered_clients().dismiss(&client_id) {
+        return Err((StatusCode::NOT_FOUND, "discovered client not found".to_string()));
+    }
+    Ok(AxumJson(serde_json::json!({
+        "ok": true,
+        "client_id": client_id,
+        "dismissed": true
+    })))
+}
+
+#[derive(Debug, Deserialize)]
+pub(crate) struct DiscoveredAdoptRequest {
+    pairing_code: String,
+    #[serde(default)]
+    site: Option<String>,
+    #[serde(default)]
+    building: Option<String>,
+}
+
+fn adopt_error_status(error: &crate::adoption::AdoptionError) -> StatusCode {
+    match error {
+        crate::adoption::AdoptionError::InvalidCode
+        | crate::adoption::AdoptionError::ConfirmFailed
+        | crate::adoption::AdoptionError::InvalidPayload(_)
+        | crate::adoption::AdoptionError::BadShare
+        | crate::adoption::AdoptionError::Protocol(_)
+        | crate::adoption::AdoptionError::ClientIdMismatch
+        | crate::adoption::AdoptionError::FingerprintMismatch
+        | crate::adoption::AdoptionError::NoServerUrl
+        | crate::adoption::AdoptionError::MissingCa => StatusCode::BAD_REQUEST,
+        crate::adoption::AdoptionError::Busy | crate::adoption::AdoptionError::AlreadyAdopted => {
+            StatusCode::CONFLICT
+        }
+        crate::adoption::AdoptionError::Paused => StatusCode::LOCKED,
+        crate::adoption::AdoptionError::Unreachable(_) => StatusCode::BAD_GATEWAY,
+    }
+}
+
+fn adopt_audit_detail(
+    detail: &str,
+    site: Option<&str>,
+    building: Option<&str>,
+) -> String {
+    let mut parts = vec![detail.to_string()];
+    if let Some(site) = site.filter(|value| !value.is_empty()) {
+        parts.push(format!("site={site}"));
+    }
+    if let Some(building) = building.filter(|value| !value.is_empty()) {
+        parts.push(format!("building={building}"));
+    }
+    parts.join(" ")
+}
+
+async fn record_adopt_audit(
+    repository: &ClientRepository,
+    principal: &crate::middleware::AuthenticatedPrincipal,
+    client_id: &str,
+    outcome: &str,
+    detail: &str,
+) {
+    record_adopt_audit_with_tags(repository, principal, client_id, outcome, detail, None, None)
+        .await;
+}
+
+async fn record_adopt_audit_with_tags(
+    repository: &ClientRepository,
+    principal: &crate::middleware::AuthenticatedPrincipal,
+    client_id: &str,
+    outcome: &str,
+    detail: &str,
+    site: Option<&str>,
+    building: Option<&str>,
+) {
+    let detail = adopt_audit_detail(detail, site, building);
+    let _ = repository
+        .record_audit_event(
+            Some(&principal.username),
+            Some(&principal.role),
+            "discovered_client_adopt",
+            Some(client_id),
+            outcome,
+            Some(&detail),
+            &Utc::now().to_rfc3339(),
+        )
+        .await;
+}
+
+/// Server-initiated PAKE adoption of a discovered player. Requires `manage_clients`.
+pub(crate) async fn adopt_discovered_client(
+    State(state): State<RuntimeState>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+    Path(client_id): Path<String>,
+    Json(payload): Json<DiscoveredAdoptRequest>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_discovered_client_id(&client_id)?;
+    if crate::maintenance::is_read_only() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance_read_only".to_string(),
+        ));
+    }
+    let repository = state.client_repository();
+    if !crate::adoption::valid_pairing_code(&payload.pairing_code) {
+        record_adopt_audit(
+            &repository,
+            &principal,
+            &client_id,
+            "failure",
+            "invalid_code",
+        )
+        .await;
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "pairing code must be 6 digits".to_string(),
+        ));
+    }
+    let site = match normalize_client_site_tag(payload.site.as_deref(), "site") {
+        Ok(value) => value,
+        Err(error) => {
+            record_adopt_audit(
+                &repository,
+                &principal,
+                &client_id,
+                "failure",
+                "invalid_site",
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    let building = match normalize_client_site_tag(payload.building.as_deref(), "building") {
+        Ok(value) => value,
+        Err(error) => {
+            record_adopt_audit(
+                &repository,
+                &principal,
+                &client_id,
+                "failure",
+                "invalid_building",
+            )
+            .await;
+            return Err(error);
+        }
+    };
+    if let Err(retry_after) = state
+        .adoption()
+        .limiter
+        .check(&principal.username, &client_id)
+    {
+        record_adopt_audit(
+            &repository,
+            &principal,
+            &client_id,
+            "failure",
+            "rate_limited",
+        )
+        .await;
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            format!("adoption rate limit exceeded; retry after {retry_after}s"),
+        ));
+    }
+    match repository.client_exists(&client_id).await {
+        Ok(true) => {
+            record_adopt_audit(
+                &repository,
+                &principal,
+                &client_id,
+                "failure",
+                "already_registered",
+            )
+            .await;
+            return Err((
+                StatusCode::CONFLICT,
+                "client is already registered".to_string(),
+            ));
+        }
+        Ok(false) => {}
+        Err(_) => return Err(internal_server_error()),
+    }
+    let Some(discovered) = state.discovered_clients().get(&client_id) else {
+        record_adopt_audit(
+            &repository,
+            &principal,
+            &client_id,
+            "failure",
+            "not_found",
+        )
+        .await;
+        return Err((
+            StatusCode::NOT_FOUND,
+            "discovered client not found".to_string(),
+        ));
+    };
+    let player_ip: std::net::IpAddr = discovered.ip.parse().map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "discovered client address is invalid".to_string(),
+        )
+    })?;
+    let mut adoption_payload = match crate::adoption::build_adoption_payload(
+        &state.adoption().config(),
+        player_ip,
+    ) {
+        Ok(value) => value,
+        Err(error) => {
+            record_adopt_audit(
+                &repository,
+                &principal,
+                &client_id,
+                "failure",
+                error.code(),
+            )
+            .await;
+            return Err((adopt_error_status(&error), error.message()));
+        }
+    };
+    let hook_servers = state.cluster_hooks().adoption_servers(
+        &client_id,
+        site.as_deref(),
+        building.as_deref(),
+        &adoption_payload.servers,
+    );
+    adoption_payload.servers = crate::adoption::derive_adoption_servers(
+        &adoption_payload.server_url,
+        &[],
+        hook_servers,
+    );
+    adoption_payload.site = site.clone();
+    adoption_payload.building = building.clone();
+    let target = crate::adoption::AdoptionTarget {
+        client_id: discovered.client_id.clone(),
+        ip: player_ip,
+        adoption_port: discovered.adoption_port,
+        pubkey_fingerprint: discovered.pubkey_fingerprint.clone(),
+    };
+    match crate::adoption::adopt_player(&target, &payload.pairing_code, &adoption_payload).await {
+        Ok(success) => {
+            state.adoption().pending.record_with_tags(
+                &success.client_id,
+                crate::adoption::PendingAdoption {
+                    site: site.clone(),
+                    building: building.clone(),
+                },
+            );
+            let _ = state.discovered_clients().dismiss(&success.client_id);
+            record_adopt_audit_with_tags(
+                &repository,
+                &principal,
+                &success.client_id,
+                "success",
+                "adopted",
+                site.as_deref(),
+                building.as_deref(),
+            )
+            .await;
+            Ok(AxumJson(serde_json::json!({
+                "ok": true,
+                "client_id": success.client_id,
+                "status": "waiting_for_checkin",
+                "server_url": adoption_payload.server_url,
+                "servers": adoption_payload.servers,
+                "site": site,
+                "building": building,
+            })))
+        }
+        Err(error) => {
+            record_adopt_audit(
+                &repository,
+                &principal,
+                &client_id,
+                "failure",
+                error.code(),
+            )
+            .await;
+            Err((adopt_error_status(&error), error.message()))
+        }
+    }
 }
 
 async fn search_connected_clients(
     State(repository): State<ClientRepository>,
-) -> AxumJson<Vec<ConnectedClientInfo>> {
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
+    Query(query): Query<ClientListQuery>,
+) -> Result<AxumJson<Vec<ConnectedClientInfo>>, (StatusCode, String)> {
+    let _ = refresh_checkin_policy(&repository).await;
     let rows = repository.list_registered_clients().await.unwrap_or_default();
-    AxumJson(collect_connected_clients_from_rows(rows, true))
+    let mut clients = collect_connected_clients_from_rows(rows, true);
+    crate::client_updates::attach_update_rings(&repository, &mut clients).await;
+    crate::client_updates::attach_last_update_results(&repository, &mut clients).await;
+    crate::prefetch::attach_prefetch_status(&repository, &mut clients).await;
+    let filter = crate::scope::filter_from_principal(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+    )
+    .await?;
+    clients.retain(|client| {
+        filter.allows_client(&client.id, client.site.as_deref(), client.building.as_deref())
+    });
+    Ok(AxumJson(filter_connected_clients(clients, &query)?))
 }
 
 #[derive(Debug, Deserialize)]
@@ -6792,15 +8887,23 @@ async fn get_client_assignment(
 
 async fn set_client_assignment(
     State(repository): State<ClientRepository>,
+    principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
     Path(id): Path<String>,
     Json(payload): Json<ClientAssignmentRequest>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     validate_client_identifier(&id)?;
+    crate::scope::require_client_in_scope(
+        &repository,
+        principal.as_ref().map(|Extension(p)| p),
+        &id,
+    )
+    .await?;
     validate_optional_layout_id(payload.layout_id.as_deref())?;
     repository
         .set_client_assignment(&id, payload.layout_id.as_deref())
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_client(&id).await;
     let layout_id = repository
         .get_client_assignment(&id)
         .await
@@ -6960,6 +9063,167 @@ fn validate_client_theme(theme: &str) -> Result<(), (StatusCode, String)> {
     }
 }
 
+/// Maximum length of a client `site` or `building` tag after trimming.
+pub(crate) const MAX_CLIENT_SITE_TAG_CHARS: usize = 64;
+
+/// Trim a tag, treat blank as unset, and reject control characters or overlong values.
+pub(crate) fn normalize_client_site_tag(
+    value: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, (StatusCode, String)> {
+    let Some(raw) = value else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().any(|ch| ch.is_control()) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{field} cannot contain control characters"),
+        ));
+    }
+    if trimmed.chars().count() > MAX_CLIENT_SITE_TAG_CHARS {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!("{field} must be at most {MAX_CLIENT_SITE_TAG_CHARS} characters"),
+        ));
+    }
+    Ok(Some(trimmed.to_string()))
+}
+
+/// Heartbeat site hints that fail validation are ignored so check-in stays up.
+fn normalize_optional_client_site_hint(value: Option<&str>) -> Option<String> {
+    normalize_client_site_tag(value, "site").ok().flatten()
+}
+
+fn query_site_filter(
+    value: Option<&str>,
+    field: &str,
+) -> Result<Option<String>, (StatusCode, String)> {
+    match value {
+        None => Ok(None),
+        Some(raw) if raw.trim().is_empty() => Ok(None),
+        Some(raw) => normalize_client_site_tag(Some(raw), field),
+    }
+}
+
+fn filter_connected_clients(
+    clients: Vec<ConnectedClientInfo>,
+    query: &ClientListQuery,
+) -> Result<Vec<ConnectedClientInfo>, (StatusCode, String)> {
+    let site = query_site_filter(query.site.as_deref(), "site")?;
+    let building = query_site_filter(query.building.as_deref(), "building")?;
+    if site.is_none() && building.is_none() {
+        return Ok(clients);
+    }
+    Ok(clients
+        .into_iter()
+        .filter(|client| {
+            site.as_ref()
+                .map(|wanted| client.site.as_deref() == Some(wanted.as_str()))
+                .unwrap_or(true)
+                && building
+                    .as_ref()
+                    .map(|wanted| client.building.as_deref() == Some(wanted.as_str()))
+                    .unwrap_or(true)
+        })
+        .collect())
+}
+
+fn deserialize_present_json_value<'de, D>(
+    deserializer: D,
+) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Debug, Deserialize)]
+struct ClientSiteTagsRequest {
+    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    site: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_present_json_value")]
+    building: Option<serde_json::Value>,
+}
+
+fn site_tag_from_json(
+    value: Option<&serde_json::Value>,
+    field: &str,
+) -> Result<Option<Option<String>>, (StatusCode, String)> {
+    match value {
+        None => Ok(None),
+        Some(serde_json::Value::Null) => Ok(Some(None)),
+        Some(serde_json::Value::String(text)) => {
+            Ok(Some(normalize_client_site_tag(Some(text), field)?))
+        }
+        Some(_) => Err((
+            StatusCode::BAD_REQUEST,
+            format!("{field} must be a string or null"),
+        )),
+    }
+}
+
+async fn set_client_site_tags(
+    State(repository): State<ClientRepository>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+    Path(id): Path<String>,
+    Json(payload): Json<ClientSiteTagsRequest>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_client_identifier(&id)?;
+    if payload.site.is_none() && payload.building.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "site or building is required".to_string(),
+        ));
+    }
+    let current = repository
+        .get_client_site_tags(&id)
+        .await
+        .map_err(|_| internal_server_error())?
+        .ok_or((StatusCode::NOT_FOUND, "client not found".to_string()))?;
+    let site = match site_tag_from_json(payload.site.as_ref(), "site")? {
+        Some(value) => value,
+        None => current.0,
+    };
+    let building = match site_tag_from_json(payload.building.as_ref(), "building")? {
+        Some(value) => value,
+        None => current.1,
+    };
+    let updated = repository
+        .set_client_site_tags(&id, site.as_deref(), building.as_deref())
+        .await
+        .map_err(|_| internal_server_error())?;
+    if !updated {
+        return Err((StatusCode::NOT_FOUND, "client not found".to_string()));
+    }
+    let now = Utc::now().to_rfc3339();
+    let detail = format!(
+        "site={} building={}",
+        site.as_deref().unwrap_or(""),
+        building.as_deref().unwrap_or("")
+    );
+    let _ = repository
+        .record_audit_event(
+            Some(&principal.username),
+            Some(&principal.role),
+            "client_site_tags",
+            Some(&id),
+            "success",
+            Some(&detail),
+            &now,
+        )
+        .await;
+    crate::pg_notify::invalidate_client(&id).await;
+    Ok(AxumJson(serde_json::json!({
+        "client_id": id,
+        "site": site,
+        "building": building,
+    })))
+}
+
 async fn set_client_theme(
     State(repository): State<ClientRepository>,
     Path(id): Path<String>,
@@ -6974,6 +9238,7 @@ async fn set_client_theme(
     if !updated {
         return Err((StatusCode::NOT_FOUND, "client not found".to_string()));
     }
+    crate::pg_notify::invalidate_client(&id).await;
     Ok(AxumJson(serde_json::json!({
         "client_id": id,
         "theme": payload.theme,
@@ -7023,7 +9288,10 @@ async fn get_client_addons(
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     require_client_or_admin(&repository, &auth, &id, &headers).await?;
     let addons = crate::addons::enabled_client_extensions().map_err(addon_error_response)?;
-    let status = crate::addons::load_client_status(&id).map_err(addon_error_response)?;
+    let store = crate::state_store::StateStore::new(repository.postgres_store());
+    let status = crate::addons::load_client_status(&store, &id)
+        .await
+        .map_err(addon_error_response)?;
     Ok(AxumJson(serde_json::json!({
         "client_id": id,
         "client_api_version": "1",
@@ -7040,7 +9308,9 @@ async fn post_client_addon_status(
     Json(report): Json<ClientAddonStatusReport>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     require_client_or_admin(&repository, &auth, &id, &headers).await?;
-    crate::addons::save_client_status(&id, report)
+    let store = crate::state_store::StateStore::new(repository.postgres_store());
+    crate::addons::save_client_status(&store, &id, report)
+        .await
         .map_err(addon_error_response)?;
     Ok(AxumJson(serde_json::json!({"client_id": id, "saved": true})))
 }
@@ -7065,40 +9335,88 @@ async fn get_client_addon_package(
     Ok(response)
 }
 
+fn cached_config_http_response(
+    headers: &HeaderMap,
+    entry: &crate::response_cache::CachedResponse,
+    policy: &crate::checkin::CheckinPolicy,
+) -> Result<Response, (StatusCode, String)> {
+    if crate::response_cache::request_matches(headers, &entry.etag) {
+        return Ok(crate::response_cache::not_modified(&entry.etag));
+    }
+    let emergency_active = crate::emergency::payload_emergency_active(&entry.canonical_bytes);
+    let body = crate::response_cache::config_body_from_canonical(
+        &entry.canonical_bytes,
+        &Utc::now().to_rfc3339(),
+        crate::emergency::next_checkin_for_emergency(policy, emergency_active),
+    )
+    .map_err(|_| internal_server_error())?;
+    Ok(crate::response_cache::json_bytes_response(body, &entry.etag))
+}
+
 async fn get_client_config(
     State(repository): State<ClientRepository>,
     Extension(auth): Extension<crate::auth::AuthState>,
     headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     require_client_or_admin(&repository, &auth, &id, &headers).await?;
-    let layout_id = repository
-        .get_client_assignment(&id)
+    let cache_key = crate::response_cache::CacheKey::ClientConfig {
+        client_id: id.clone(),
+    };
+    if let Some(entry) = crate::response_cache::lookup(&cache_key) {
+        return cached_config_http_response(&headers, &entry, &crate::checkin::cached_policy());
+    }
+    let resolved = resolve_player_content(&repository, &id, None, false)
         .await
         .map_err(|_| internal_server_error())?;
+    let layout_id = resolved.layout_id.clone();
     let theme = repository
         .get_client_theme(&id)
         .await
         .map_err(|_| internal_server_error())?;
-    let layout = if let Some(ref lid) = layout_id {
-        repository
-            .get_layout(lid)
-            .await
-            .map_err(|_| internal_server_error())?
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|_| internal_server_error())?
-    } else {
-        None
-    };
-    Ok(AxumJson(serde_json::json!({
+    let policy = refresh_checkin_policy(&repository).await;
+    let mut payload = serde_json::json!({
         "client_id": id,
         "assigned_layout_id": layout_id,
         "theme": theme,
-        "layout": layout,
+        "layout": serde_json::Value::Null,
         "sync_interval_seconds": 30,
+        "next_checkin_seconds": policy.next_checkin_seconds(),
         "server_time": Utc::now().to_rfc3339(),
-    })))
+    });
+    insert_next_change_at(&mut payload, resolved.next_change_at.clone());
+    insert_watchdog_config_hints(&repository, &id, 0, &resolved, false, &mut payload)
+        .await
+        .map_err(|_| internal_server_error())?;
+    if let Err(error) = crate::prefetch::insert_prefetch_fields(&repository, &id, 0, &mut payload).await
+    {
+        log::warn!("prefetch manifest for client {id} display 0 failed: {error}");
+    }
+    if let Err(error) = crate::emergency::insert_emergency_field(&repository, &id, None, &mut payload).await
+    {
+        log::warn!("emergency payload for client {id} failed: {error}");
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("emergency".to_string(), serde_json::Value::Null);
+        }
+    }
+    let layout = resolved
+        .layout
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| internal_server_error())?;
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("layout".to_string(), layout.unwrap_or(serde_json::Value::Null));
+    }
+    let canonical = crate::response_cache::canonical_config_bytes(&payload)
+        .map_err(|_| internal_server_error())?;
+    let entry = crate::response_cache::store_canonical(
+        cache_key,
+        canonical,
+        Some(id.clone()),
+        layout_id.clone(),
+        None,
+    );
+    cached_config_http_response(&headers, &entry, &policy)
 }
 
 async fn get_client_update_check(
@@ -7121,40 +9439,14 @@ async fn get_client_update_check(
         return Err((StatusCode::BAD_REQUEST, "current_sha256 must be a 64-character hexadecimal digest".to_string()));
     }
 
-    let static_dir = crate::version::static_dir_path();
-    let installer = static_dir.join("install/player-client.sh");
-    let installer_size = tokio::fs::metadata(&installer).await.map_err(|_| {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            "client update artifact is unavailable".to_string(),
-        )
-    })?.len();
-    if installer_size > MAX_STATE_BUNDLE_BYTES {
-        return Err((
-            StatusCode::PAYLOAD_TOO_LARGE,
-            "client update artifact is too large".to_string(),
-        ));
-    }
-    let bytes = read_bounded_async_file(&installer, MAX_STATE_BUNDLE_BYTES)
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::SERVICE_UNAVAILABLE,
-                "client update artifact is unavailable".to_string(),
-            )
-        })?;
-    let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let digest = format!("{:x}", hasher.finalize());
-    Ok(AxumJson(serde_json::json!({
-        "client_id": id,
-        "update_required": client_update_required(current, &digest, client_version, crate::version::release_tag()),
-        "version": crate::version::VERSION,
-        "release_tag": crate::version::release_tag(),
-        "sha256": digest,
-        "artifact_url": "/install/player-client.sh",
-        "signature_url": "/install/player-client.sh.sig",
-    })))
+    let payload = crate::client_updates::update_check_payload(
+        &repository,
+        &id,
+        current,
+        client_version,
+    )
+    .await?;
+    Ok(AxumJson(payload))
 }
 
 #[derive(Debug, Deserialize)]
@@ -7206,6 +9498,9 @@ async fn bulk_assign_clients(
         .bulk_set_client_assignment(&payload.client_ids, payload.layout_id.as_deref())
         .await
         .map_err(|_| internal_server_error())?;
+    for client_id in &payload.client_ids {
+        crate::pg_notify::invalidate_client(client_id).await;
+    }
     Ok(AxumJson(BulkAssignResult {
         updated,
         client_ids: payload.client_ids,
@@ -7241,6 +9536,9 @@ struct CommandRequest {
     action: String,
     #[serde(default)]
     payload: Option<serde_json::Value>,
+    /// Optional lifetime in seconds. Immediate actions default to 180s; `update_client` defaults to 7 days.
+    #[serde(default)]
+    ttl_seconds: Option<i64>,
     /// Accepted for compatibility with older UIs and ignored: the server records the authenticated user.
     #[serde(default, rename = "requested_by")]
     _requested_by: Option<String>,
@@ -7253,6 +9551,10 @@ pub(crate) struct CommandRecord {
     payload: Option<serde_json::Value>,
     requested_at: String,
     requested_by: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    command_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expires_at: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -7265,7 +9567,7 @@ struct ClientUpdateCheckQuery {
 /// Does a client need the installer this server serves?  The digest is the exact test (any difference means a
 /// different build), but a client that already runs a *newer* release than the server's must not be walked back
 /// by a server that is behind it; the comparison is full SemVer, so `0.1.13-rc.2 < 0.1.13-rc.3 < 0.1.13`.
-fn client_update_required(current_sha256: &str, served_sha256: &str, client_version: Option<&str>, server_release: &str) -> bool {
+pub(crate) fn client_update_required(current_sha256: &str, served_sha256: &str, client_version: Option<&str>, server_release: &str) -> bool {
     if current_sha256 == served_sha256 {
         return false;
     }
@@ -7276,7 +9578,10 @@ fn client_update_required(current_sha256: &str, served_sha256: &str, client_vers
 }
 
 const CLIENT_COMMAND_TTL_SECS: i64 = 180;
+const UPDATE_CLIENT_COMMAND_TTL_SECS: i64 = 7 * 24 * 3600;
+const MAX_CLIENT_COMMAND_TTL_SECS: i64 = 7 * 24 * 3600;
 const MAX_CLIENT_COMMAND_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_CLIENT_COMMAND_HISTORY: i64 = 50;
 
 const ALLOWED_CLIENT_COMMAND_ACTIONS: &[&str] = &[
     "restart_renderer",
@@ -7284,6 +9589,8 @@ const ALLOWED_CLIENT_COMMAND_ACTIONS: &[&str] = &[
     "restart_kiosk_display",
     "reload_layout",
     "refresh_cache",
+    "pull_logs",
+    "clear_cache",
     "update_client",
     "set_display_count",
     "set_touch_binding",
@@ -7545,6 +9852,7 @@ fn validate_client_command(
     validate_client_service_payload(action, payload)
 }
 
+#[allow(dead_code)]
 fn command_is_stale(requested_at: &str) -> bool {
     chrono::DateTime::parse_from_rfc3339(requested_at)
         .map(|ts| {
@@ -7556,12 +9864,57 @@ fn command_is_stale(requested_at: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn default_client_command_ttl_seconds(action: &str) -> i64 {
+    if action == "update_client" {
+        UPDATE_CLIENT_COMMAND_TTL_SECS
+    } else {
+        CLIENT_COMMAND_TTL_SECS
+    }
+}
+
+fn resolve_client_command_ttl(action: &str, ttl_seconds: Option<i64>) -> Result<i64, String> {
+    match ttl_seconds {
+        Some(value) if (1..=MAX_CLIENT_COMMAND_TTL_SECS).contains(&value) => Ok(value),
+        Some(_) => Err(format!(
+            "ttl_seconds must be between 1 and {MAX_CLIENT_COMMAND_TTL_SECS}"
+        )),
+        None => Ok(default_client_command_ttl_seconds(action)),
+    }
+}
+
+fn command_history_status(row: &crate::postgres::ClientCommandLogRow, now: &chrono::DateTime<Utc>) -> &'static str {
+    if row.finished_at.is_some() {
+        return if row.ok == Some(true) { "succeeded" } else { "failed" };
+    }
+    let expired = chrono::DateTime::parse_from_rfc3339(&row.expires_at)
+        .map(|ts| ts.with_timezone(&Utc) <= *now)
+        .unwrap_or(false);
+    if expired {
+        "expired"
+    } else if row.delivered_at.is_some() {
+        "delivered"
+    } else {
+        "queued"
+    }
+}
+
 async fn queue_repository_command(
     repository: &ClientRepository,
     client_id: &str,
     action: &str,
     payload: Option<&serde_json::Value>,
     requested_by: Option<&str>,
+) -> Result<CommandRecord, String> {
+    queue_repository_command_with_ttl(repository, client_id, action, payload, requested_by, None).await
+}
+
+async fn queue_repository_command_with_ttl(
+    repository: &ClientRepository,
+    client_id: &str,
+    action: &str,
+    payload: Option<&serde_json::Value>,
+    requested_by: Option<&str>,
+    ttl_seconds: Option<i64>,
 ) -> Result<CommandRecord, String> {
     let now = Utc::now().to_rfc3339();
     if let Err(error) = validate_client_command_for_client(client_id, action, payload) {
@@ -7578,17 +9931,37 @@ async fn queue_repository_command(
             .await;
         return Err(error);
     }
+    let ttl_seconds = match resolve_client_command_ttl(action, ttl_seconds) {
+        Ok(value) => value,
+        Err(error) => {
+            let _ = repository
+                .record_audit_event(
+                    requested_by,
+                    None,
+                    "client_command_create",
+                    Some(client_id),
+                    "failure",
+                    Some("command rejected by server policy"),
+                    &now,
+                )
+                .await;
+            return Err(error);
+        }
+    };
     let payload_str = payload.and_then(|v| serde_json::to_string(v).ok());
-    if let Err(error) = repository
-        .queue_client_command(
+    let command_id = match repository
+        .queue_client_command_with_ttl(
             client_id,
             action,
             payload_str.as_deref(),
             &now,
             requested_by,
+            ttl_seconds,
         )
         .await
     {
+        Ok(command_id) => command_id,
+        Err(error) => {
         if error.strip_prefix("cooldown:").is_some() {
             let _ = repository
                 .record_audit_event(
@@ -7614,8 +9987,9 @@ async fn queue_repository_command(
                 )
                 .await;
         }
-        return Err(error);
-    }
+            return Err(error);
+        }
+    };
     if action == "start_display_preview" {
         let display = payload
             .and_then(|value| value.get("display_index"))
@@ -7646,18 +10020,51 @@ async fn queue_repository_command(
             &now,
         )
         .await;
+    if matches!(action, "pull_logs" | "clear_cache" | "restart_renderer" | "restart_client") {
+        let event_type = match action {
+            "pull_logs" => "client_pull_logs",
+            "clear_cache" => "client_clear_cache",
+            "restart_renderer" => "client_restart_renderer",
+            _ => "client_restart_client",
+        };
+        let _ = repository
+            .record_audit_event(
+                requested_by,
+                None,
+                event_type,
+                Some(client_id),
+                "success",
+                Some(&detail),
+                &now,
+            )
+            .await;
+    }
+    let expires_at = chrono::DateTime::parse_from_rfc3339(&now)
+        .map(|ts| (ts.with_timezone(&Utc) + chrono::Duration::seconds(ttl_seconds)).to_rfc3339())
+        .ok();
     Ok(CommandRecord {
         client_id: client_id.to_string(),
         action: action.to_string(),
         payload: payload.cloned(),
         requested_at: now,
         requested_by: requested_by.map(|s| s.to_string()),
+        command_id: Some(command_id),
+        expires_at,
     })
 }
 
 fn command_queue_http_error(error: String) -> (StatusCode, String) {
     if error == "command_pending" {
         return (StatusCode::CONFLICT, "A client command is already pending".to_string());
+    }
+    if error == "command_queue_full" {
+        return (
+            StatusCode::CONFLICT,
+            "A client already has too many unfinished commands".to_string(),
+        );
+    }
+    if error.starts_with("ttl_seconds must be between") {
+        return (StatusCode::BAD_REQUEST, error);
     }
     if let Some(raw) = error.strip_prefix("cooldown:") {
         let retry_after = raw.parse::<u64>().unwrap_or(1).clamp(1, 86_400);
@@ -7670,9 +10077,7 @@ fn command_queue_http_error(error: String) -> (StatusCode, String) {
 }
 
 fn hash_client_auth_token(token: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(token.as_bytes());
-    format!("{:x}", hasher.finalize())
+    crate::heartbeat_buffer::hash_client_auth_token(token)
 }
 
 fn client_auth_token_matches(expected_hash: &str, supplied: &str) -> bool {
@@ -7787,12 +10192,14 @@ async fn set_client_command(
     Path(id): Path<String>,
     Json(payload): Json<CommandRequest>,
 ) -> Result<AxumJson<CommandRecord>, (StatusCode, String)> {
-    let rec = queue_repository_command(
+    crate::scope::require_client_in_scope(&repository, Some(&principal), &id).await?;
+    let rec = queue_repository_command_with_ttl(
         &repository,
         &id,
         &payload.action,
         payload.payload.as_ref(),
         Some(&principal.username),
+        payload.ttl_seconds,
     )
     .await
     .map_err(command_queue_http_error)?;
@@ -7810,24 +10217,39 @@ async fn get_client_command(
         &headers,
     )
     .await?;
-    let row = repository
-        .get_client_command(&id)
-        .await
-        .map_err(|_| internal_server_error())?;
-
-    let record = row.map(|(client_id, action, payload_str, requested_at, requested_by)| {
-        let payload = payload_str
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
-        CommandRecord {
-            client_id,
-            action,
-            payload,
-            requested_at,
-            requested_by,
+    let now = Utc::now().to_rfc3339();
+    let claimed = match repository.claim_next_client_command(&id, &now).await {
+        Ok(claimed) => claimed,
+        Err(_error) => {
+            let _ = repository
+                .record_audit_event(
+                    Some(&id),
+                    Some("client"),
+                    "client_command_expire",
+                    Some(&id),
+                    "failure",
+                    Some("expired command could not be cleared"),
+                    &now,
+                )
+                .await;
+            return Err(internal_server_error());
         }
-    });
+    };
 
-    if let Some(record) = record {
+    if let Some(command) = claimed {
+        let payload = command
+            .payload
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok());
+        let record = CommandRecord {
+            client_id: command.client_id,
+            action: command.action,
+            payload,
+            requested_at: command.requested_at,
+            requested_by: command.requested_by,
+            command_id: Some(command.id),
+            expires_at: Some(command.expires_at),
+        };
         let poll_detail = format!("action={}", record.action);
         let _ = repository
             .record_audit_event(
@@ -7837,40 +10259,9 @@ async fn get_client_command(
                 Some(&record.client_id),
                 "success",
                 Some(&poll_detail),
-                &Utc::now().to_rfc3339(),
+                &now,
             )
             .await;
-        if command_is_stale(&record.requested_at) {
-            if let Err(_error) = repository
-                .delete_client_command_if_requested_at(&record.client_id, &record.requested_at)
-                .await
-            {
-                let _ = repository
-                    .record_audit_event(
-                        Some(&record.client_id),
-                        Some("client"),
-                        "client_command_expire",
-                        Some(&record.client_id),
-                        "failure",
-                        Some("expired command could not be cleared"),
-                        &Utc::now().to_rfc3339(),
-                    )
-                    .await;
-                return Err(internal_server_error());
-            }
-            let _ = repository
-                .record_audit_event(
-                    Some(&record.client_id),
-                    Some("client"),
-                    "client_command_expire",
-                    Some(&record.client_id),
-                    "success",
-                    Some(&format!("action={}", record.action)),
-                    &Utc::now().to_rfc3339(),
-                )
-                .await;
-            return Ok(AxumJson(None));
-        }
         let _ = repository
             .record_audit_event(
                 Some(&record.client_id),
@@ -7879,7 +10270,7 @@ async fn get_client_command(
                 Some(&record.client_id),
                 "success",
                 Some(&poll_detail),
-                &Utc::now().to_rfc3339(),
+                &now,
             )
             .await;
         Ok(AxumJson(Some(record)))
@@ -7934,7 +10325,7 @@ async fn acknowledge_client_command(
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     require_client_command_token(&repository, &id, &headers).await?;
     let now = Utc::now().to_rfc3339();
-    let rows = match repository.clear_client_command(&id).await {
+    let rows = match repository.ack_client_command(&id).await {
         Ok(rows) => rows,
         Err(_error) => {
             let _ = repository
@@ -7965,6 +10356,141 @@ async fn acknowledge_client_command(
     Ok(AxumJson(
         serde_json::json!({"cleared": rows, "client_id": id}),
     ))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct ClientCommandHistoryQuery {
+    #[serde(default)]
+    limit: Option<i64>,
+}
+
+async fn list_client_commands(
+    State(repository): State<ClientRepository>,
+    Path(id): Path<String>,
+    Query(query): Query<ClientCommandHistoryQuery>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_client_identifier(&id)?;
+    if !repository
+        .client_exists(&id)
+        .await
+        .map_err(|_| internal_server_error())?
+    {
+        return Err((StatusCode::NOT_FOUND, "client not found".to_string()));
+    }
+    let limit = query.limit.unwrap_or(MAX_CLIENT_COMMAND_HISTORY).clamp(1, 200);
+    let rows = repository
+        .list_client_command_history(&id, limit)
+        .await
+        .map_err(|_| internal_server_error())?;
+    let now = Utc::now();
+    let commands = rows
+        .into_iter()
+        .map(|row| {
+            let status = command_history_status(&row, &now);
+            let payload = row
+                .payload
+                .as_deref()
+                .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok());
+            let result = row
+                .result_json
+                .as_deref()
+                .and_then(|value| serde_json::from_str::<serde_json::Value>(value).ok());
+            serde_json::json!({
+                "id": row.id,
+                "client_id": row.client_id,
+                "action": row.action,
+                "payload": payload,
+                "requested_by": row.requested_by,
+                "requested_at": row.requested_at,
+                "expires_at": row.expires_at,
+                "delivered_at": row.delivered_at,
+                "finished_at": row.finished_at,
+                "ok": row.ok,
+                "status": status,
+                "result": result,
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(AxumJson(serde_json::json!({
+        "client_id": id,
+        "count": commands.len(),
+        "commands": commands,
+    })))
+}
+
+async fn cancel_client_command(
+    State(repository): State<ClientRepository>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+    Path((id, command_id)): Path<(String, String)>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_client_identifier(&id)?;
+    if command_id.trim().is_empty() || command_id.len() > 128 {
+        return Err((StatusCode::BAD_REQUEST, "invalid command identifier".to_string()));
+    }
+    if crate::maintenance::is_read_only() {
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "maintenance_read_only".to_string(),
+        ));
+    }
+    if !crate::middleware::role_has_capability(&principal.role, "manage_clients") {
+        return Err((StatusCode::FORBIDDEN, "manage_clients required".to_string()));
+    }
+    let now = Utc::now().to_rfc3339();
+    match repository
+        .cancel_queued_client_command(&id, &command_id, &now)
+        .await
+    {
+        Ok(true) => {
+            let _ = repository
+                .record_audit_event(
+                    Some(&principal.username),
+                    Some(&principal.role),
+                    "client_command_cancel",
+                    Some(&id),
+                    "success",
+                    Some("queued command cancelled"),
+                    &now,
+                )
+                .await;
+            Ok(AxumJson(serde_json::json!({
+                "cancelled": true,
+                "client_id": id,
+                "command_id": command_id,
+            })))
+        }
+        Ok(false) => {
+            let _ = repository
+                .record_audit_event(
+                    Some(&principal.username),
+                    Some(&principal.role),
+                    "client_command_cancel",
+                    Some(&id),
+                    "failure",
+                    Some("queued command was not cancellable"),
+                    &now,
+                )
+                .await;
+            Err((
+                StatusCode::CONFLICT,
+                "command is not a cancellable queued command".to_string(),
+            ))
+        }
+        Err(_error) => {
+            let _ = repository
+                .record_audit_event(
+                    Some(&principal.username),
+                    Some(&principal.role),
+                    "client_command_cancel",
+                    Some(&id),
+                    "failure",
+                    Some("command cancel failed"),
+                    &now,
+                )
+                .await;
+            Err(internal_server_error())
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -8231,6 +10757,7 @@ async fn publish_scene_to_client(
         .publish_scene_assignments(&client_id, &assignment_rows)
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_client(&client_id).await;
     let indexes: Vec<i64> = scene.assignments.iter().map(|a| a.display_index).collect();
     let command_payload = serde_json::json!({
         "scene_id": id,
@@ -8257,7 +10784,7 @@ async fn publish_scene_to_client(
 }
 
 #[derive(Debug, Serialize, Clone)]
-struct ClientDisplayInfo {
+pub(crate) struct ClientDisplayInfo {
     client_id: String,
     display_index: i64,
     connector: Option<String>,
@@ -8268,9 +10795,9 @@ struct ClientDisplayInfo {
     enabled: bool,
     assigned_layout_id: Option<String>,
     active_layout_id: Option<String>,
-    last_seen: String,
+    pub(crate) last_seen: String,
     last_error: Option<String>,
-    status: String,
+    pub(crate) status: String,
     port: i64,
     orientation: String,
     control_method: String,
@@ -8282,21 +10809,15 @@ struct ClientDisplayInfo {
     /// Present when the assigned layout is a set page
     #[serde(skip_serializing_if = "Option::is_none")]
     layout_set: Option<LayoutSetWithItems>,
+    health: Option<String>,
+    health_since: Option<String>,
+    watchdog_last_recovery: Option<String>,
+    watchdog_static: bool,
+    watchdog_reason: Option<String>,
 }
 
 fn client_display_status(last_seen: &str) -> String {
-    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(last_seen) {
-        let dt = dt.with_timezone(&Utc);
-        let age = (Utc::now() - dt).num_seconds();
-        if age <= 90 {
-            return "online".to_string();
-        }
-        if age <= 300 {
-            return "stale".to_string();
-        }
-        return "offline".to_string();
-    }
-    "unknown".to_string()
+    client_status_from_last_seen(last_seen)
 }
 
 /// Virtual clients are server-rendered preview targets. They do not emit a
@@ -8330,6 +10851,7 @@ async fn layout_propagation_status(
     State(repository): State<ClientRepository>,
     Path(layout_id): Path<String>,
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    let _ = refresh_checkin_policy(&repository).await;
     let target_revision = repository
         .list_layout_revisions(&layout_id)
         .await
@@ -8450,13 +10972,14 @@ async fn layout_propagation_status(
     })))
 }
 
-async fn list_client_displays(
+pub(crate) async fn list_client_displays(
     State(repository): State<ClientRepository>,
     Extension(auth): Extension<crate::auth::AuthState>,
     headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<AxumJson<Vec<ClientDisplayInfo>>, (StatusCode, String)> {
     require_client_or_admin_or_player(&repository, &auth, &id, None, &headers).await?;
+    let _ = refresh_checkin_policy(&repository).await;
     let player_display_index = headers
         .get("X-SCREENTRA-PLAYER-CAPABILITY")
         .and_then(|value| value.to_str().ok())
@@ -8481,7 +11004,10 @@ async fn list_client_displays(
             .is_some_and(|key| blacklisted_keys.iter().any(|item| item == key));
         let enabled = record.enabled;
         let last_seen = record.last_seen.clone();
-        let assigned_layout_id = record.assigned_layout_id.clone();
+        let assigned_layout_id = match resolve_player_content(&repository, &id, Some(display_index as i64), true).await {
+            Ok(resolved) => resolved.layout_id,
+            Err(_) => record.assigned_layout_id.clone(),
+        };
         out.push(ClientDisplayInfo {
             client_id: record.client_id,
             display_index,
@@ -8505,6 +11031,11 @@ async fn list_client_displays(
             drm_device: record.drm_device,
             blacklisted,
             layout_set: None,
+            health: record.health,
+            health_since: record.health_since,
+            watchdog_last_recovery: record.watchdog_last_recovery,
+            watchdog_static: record.watchdog_static,
+            watchdog_reason: record.watchdog_reason,
         });
     }
 
@@ -8517,9 +11048,30 @@ async fn list_client_displays(
             let sets_map = repository.get_layout_sets_for_layouts(&layout_ids)
             .await
             .map_err(|_| internal_server_error())?;
+            let now = Utc::now();
+            let mut layout_windows = std::collections::HashMap::<String, Layout>::new();
+            for set in sets_map.values() {
+                for entry in &set.items {
+                    if !layout_windows.contains_key(&entry.layout_id) {
+                        if let Ok(Some(layout)) = repository.get_layout(&entry.layout_id).await {
+                            layout_windows.insert(entry.layout_id.clone(), layout);
+                        }
+                    }
+                }
+            }
             for disp in out.iter_mut() {
                 if let Some(ref lid) = disp.assigned_layout_id {
-                    disp.layout_set = sets_map.get(lid).cloned();
+                    disp.layout_set = sets_map.get(lid).map(|set| {
+                        crate::content_expiry::filter_active_set_entries(
+                            set,
+                            |layout_id| {
+                                layout_windows.get(layout_id).is_some_and(|layout| {
+                                    crate::content_expiry::layout_is_active(layout, now)
+                                })
+                            },
+                            now,
+                        )
+                    }).filter(|set| !set.items.is_empty());
                 }
             }
         }
@@ -8566,6 +11118,7 @@ async fn bulk_assign_displays(
         .bulk_set_display_layout(&id, payload.layout_id.as_deref())
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_client(&id).await;
     Ok(AxumJson(BulkAssignDisplaysResult {
         updated,
         client_id: id,
@@ -8577,28 +11130,24 @@ async fn get_client_display_config(
     Extension(auth): Extension<crate::auth::AuthState>,
     headers: HeaderMap,
     Path((id, index)): Path<(String, i64)>,
-) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     validate_client_display_index(index)?;
     require_client_or_admin_or_player(&repository, &auth, &id, Some(index), &headers).await?;
-    let (layout_id, orientation) = repository
+    let cache_key = crate::response_cache::CacheKey::DisplayConfig {
+        client_id: id.clone(),
+        display_index: index,
+    };
+    if let Some(entry) = crate::response_cache::lookup(&cache_key) {
+        return cached_config_http_response(&headers, &entry, &crate::checkin::cached_policy());
+    }
+    let (_assigned_layout_id, orientation) = repository
         .get_display_config(&id, index)
         .await
         .map_err(|_| internal_server_error())?;
-    let layout = if let Some(ref lid) = layout_id {
-        repository
-            .get_published_layout(lid)
-            .await
-            .map_err(|_| internal_server_error())?
-            .or(repository
-                .get_layout(lid)
-                .await
-                .map_err(|_| internal_server_error())?)
-            .map(serde_json::to_value)
-            .transpose()
-            .map_err(|_| internal_server_error())?
-    } else {
-        None
-    };
+    let resolved = resolve_player_content(&repository, &id, Some(index), true)
+        .await
+        .map_err(|_| internal_server_error())?;
+    let layout_id = resolved.layout_id.clone();
     let published_revision = if let Some(ref lid) = layout_id {
         repository
             .list_layout_revisions(lid)
@@ -8610,17 +11159,60 @@ async fn get_client_display_config(
     } else {
         None
     };
-    Ok(AxumJson(serde_json::json!({
+    let policy = refresh_checkin_policy(&repository).await;
+    let mut payload = serde_json::json!({
         "client_id": id,
         "display_index": index,
         "assigned_layout_id": layout_id,
         "active_layout_revision": published_revision,
-        "layout": layout,
+        "layout": serde_json::Value::Null,
         "port": 3900 + index,
         "server_time": Utc::now().to_rfc3339(),
         "sync_interval_seconds": 30,
+        "next_checkin_seconds": policy.next_checkin_seconds(),
         "orientation": orientation,
-    })))
+    });
+    insert_next_change_at(&mut payload, resolved.next_change_at.clone());
+    insert_watchdog_config_hints(&repository, &id, index, &resolved, true, &mut payload)
+        .await
+        .map_err(|_| internal_server_error())?;
+    if let Err(error) =
+        crate::prefetch::insert_prefetch_fields(&repository, &id, index, &mut payload).await
+    {
+        log::warn!("prefetch manifest for client {id} display {index} failed: {error}");
+    }
+    if let Err(error) =
+        crate::emergency::insert_emergency_field(&repository, &id, Some(index), &mut payload).await
+    {
+        log::warn!("emergency payload for client {id} display {index} failed: {error}");
+        if let Some(object) = payload.as_object_mut() {
+            object.insert("emergency".to_string(), serde_json::Value::Null);
+        }
+    }
+    let layout = resolved
+        .layout
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(|_| internal_server_error())?;
+    if let Some(object) = payload.as_object_mut() {
+        object.insert("layout".to_string(), layout.unwrap_or(serde_json::Value::Null));
+        if let Some(layout_set) = resolved.layout_set {
+            object.insert(
+                "layout_set".to_string(),
+                serde_json::to_value(layout_set).map_err(|_| internal_server_error())?,
+            );
+        }
+    }
+    let canonical = crate::response_cache::canonical_config_bytes(&payload)
+        .map_err(|_| internal_server_error())?;
+    let entry = crate::response_cache::store_canonical(
+        cache_key,
+        canonical,
+        Some(id.clone()),
+        layout_id.clone(),
+        None,
+    );
+    cached_config_http_response(&headers, &entry, &policy)
 }
 
 #[derive(Debug, Deserialize)]
@@ -8667,7 +11259,7 @@ async fn set_client_display_command(
                             let age_secs = Utc::now()
                                 .signed_duration_since(last_dt.with_timezone(&Utc))
                                 .num_seconds();
-                            age_secs <= 90
+                            age_secs <= crate::checkin::online_threshold_secs()
                         } else {
                             false
                         }
@@ -8706,6 +11298,7 @@ async fn set_client_display_layout(
         .set_display_layout(&id, index, payload.layout_id.as_deref())
         .await
         .map_err(|_| internal_server_error())?;
+    crate::pg_notify::invalidate_client(&id).await;
     let command_payload = serde_json::json!({
         "display_index": index,
         "assigned_layout_id": payload.layout_id,
@@ -8795,6 +11388,121 @@ async fn set_client_display_control_method(
     })))
 }
 
+async fn persist_register_update_result(
+    repository: &ClientRepository,
+    client_id: &str,
+    result: Option<&serde_json::Value>,
+    now: &str,
+) {
+    let Some(result) = result else {
+        return;
+    };
+    if let Err(error) =
+        crate::client_updates::ingest_client_update_result(repository, client_id, result, now).await
+    {
+        log::warn!("failed to persist client update result for {client_id}: {error}");
+    }
+}
+
+async fn persist_register_prefetch(
+    repository: &ClientRepository,
+    client_id: &str,
+    prefetch: Option<&serde_json::Value>,
+    now: &str,
+) {
+    let Some(prefetch) = prefetch else {
+        return;
+    };
+    if let Err(error) =
+        crate::prefetch::ingest_client_status(repository, client_id, prefetch, now).await
+    {
+        log::warn!("failed to persist client prefetch status for {client_id}: {error}");
+    }
+}
+
+async fn persist_register_emergency(
+    repository: &ClientRepository,
+    client_id: &str,
+    emergency: Option<bool>,
+) {
+    let Some(capable) = emergency else {
+        return;
+    };
+    if let Err(error) =
+        crate::emergency::persist_emergency_capable(repository, client_id, capable).await
+    {
+        log::warn!("failed to persist emergency capability for {client_id}: {error}");
+    }
+}
+
+async fn persist_register_watchdog(
+    repository: &ClientRepository,
+    client_id: &str,
+    watchdog: Option<&serde_json::Value>,
+) {
+    let samples = crate::display_watchdog::parse_watchdog_report(watchdog);
+    if samples.is_empty() {
+        return;
+    }
+    if let Err(error) = repository
+        .persist_display_watchdog_health(client_id, &samples)
+        .await
+    {
+        log::warn!("failed to persist display watchdog health for {client_id}: {error}");
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct DisplayWatchdogStaticRequest {
+    watchdog_static: bool,
+}
+
+async fn set_client_display_watchdog_static(
+    State(repository): State<ClientRepository>,
+    Extension(principal): Extension<crate::middleware::AuthenticatedPrincipal>,
+    Path((id, index)): Path<(String, i64)>,
+    Json(payload): Json<DisplayWatchdogStaticRequest>,
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    validate_client_identifier(&id)?;
+    validate_client_display_index(index)?;
+    let updated = repository
+        .set_display_watchdog_static(&id, index, payload.watchdog_static)
+        .await
+        .map_err(|_| internal_server_error())?;
+    if updated == 0 {
+        return Err((StatusCode::NOT_FOUND, "Display not found".to_string()));
+    }
+    let now = Utc::now().to_rfc3339();
+    let detail = format!("display={index} watchdog_static={}", payload.watchdog_static);
+    let _ = repository
+        .record_audit_event(
+            Some(&principal.username),
+            Some(&principal.role),
+            "client_display_watchdog_static",
+            Some(&id),
+            "success",
+            Some(&detail),
+            &now,
+        )
+        .await;
+    crate::pg_notify::invalidate_client(&id).await;
+    let state = repository
+        .get_display_watchdog_state(&id, index)
+        .await
+        .map_err(|_| internal_server_error())?
+        .ok_or((StatusCode::NOT_FOUND, "Display not found".to_string()))?;
+    Ok(AxumJson(serde_json::json!({
+        "updated": updated,
+        "client_id": id,
+        "display_index": index,
+        "health": state.0,
+        "health_since": state.1,
+        "watchdog_last_recovery": state.2,
+        "watchdog_static": state.3,
+        "watchdog_reason": state.4,
+    })))
+}
+
 async fn set_client_display_orientation(
     State(repository): State<ClientRepository>,
     Path((id, index)): Path<(String, i64)>,
@@ -8820,6 +11528,7 @@ async fn set_client_display_orientation(
     if updated == 0 {
         return Err((StatusCode::NOT_FOUND, "Display not found".to_string()));
     }
+    crate::pg_notify::invalidate_client(&id).await;
     let command_payload = serde_json::json!({
         "display_index": index,
         "orientation": orientation,
@@ -8928,6 +11637,7 @@ async fn delete_client(
         .map_err(|_| internal_server_error())?;
     nudge_registry().last_nudge.lock().unwrap().remove(&id);
     nudge_registry().observed_layouts.lock().unwrap().retain(|key, _| key != &id && !key.starts_with(&format!("{}:", id)));
+    crate::pg_notify::invalidate_client(&id).await;
     Ok(AxumJson(DeleteClientResponse {
         deleted,
         client_id: id,
@@ -9067,15 +11777,29 @@ fn preserve_calendar_sources(existing: &Layout, incoming: &mut Layout) {
 
 async fn get_player_layout(
     State(repository): State<ClientRepository>,
+    headers: HeaderMap,
     Path(id): Path<String>,
-) -> Result<AxumJson<Layout>, (StatusCode, String)> {
+) -> Result<Response, (StatusCode, String)> {
     validate_optional_layout_id(Some(&id))?;
+    let cache_key = crate::response_cache::CacheKey::LayoutPlayer {
+        layout_id: id.clone(),
+    };
+    if let Some(entry) = crate::response_cache::lookup(&cache_key) {
+        return Ok(crate::response_cache::conditional_json_response(
+            &headers,
+            entry.canonical_bytes,
+            &entry.etag,
+        ));
+    }
     let mut layout = repository
         .get_layout(&id)
         .await
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
     if layout.kind == "label" {
+        return Err((StatusCode::NOT_FOUND, "Layout not found".to_string()));
+    }
+    if !crate::content_expiry::layout_is_active(&layout, Utc::now()) {
         return Err((StatusCode::NOT_FOUND, "Layout not found".to_string()));
     }
     redact_calendar_sources(&mut layout);
@@ -9096,7 +11820,19 @@ async fn get_player_layout(
         Ok(None) => {}
         Err(error) => log::warn!("could not read published data pin for layout {id}: {error}"),
     }
-    Ok(AxumJson(layout))
+    let bytes = serde_json::to_vec(&layout).map_err(|_| internal_server_error())?;
+    let entry = crate::response_cache::store_canonical(
+        cache_key,
+        bytes,
+        None,
+        Some(id),
+        None,
+    );
+    Ok(crate::response_cache::conditional_json_response(
+        &headers,
+        entry.canonical_bytes,
+        &entry.etag,
+    ))
 }
 
 /// Phase 6 (0.1.12): converts legacy camera widgets once, before the server listens.  Public layout reads no longer
@@ -9209,7 +11945,7 @@ fn command_result_metadata(value: &serde_json::Value) -> (String, bool) {
 
 fn sanitized_command_result(value: &serde_json::Value) -> serde_json::Value {
     let mut result = serde_json::Map::new();
-    for key in ["action", "display_index", "ok", "started_at", "finished_at", "requested_at"] {
+    for key in ["action", "display_index", "ok", "started_at", "finished_at", "requested_at", "command_id"] {
         if let Some(field) = value.get(key) {
             match field {
                 serde_json::Value::String(text) => {
@@ -9228,6 +11964,39 @@ fn sanitized_command_result(value: &serde_json::Value) -> serde_json::Value {
             "message".to_string(),
             serde_json::Value::String(message.chars().take(256).collect()),
         );
+    }
+    for key in ["bundle_id", "sha256"] {
+        if let Some(text) = value.get(key).and_then(serde_json::Value::as_str) {
+            result.insert(
+                key.to_string(),
+                serde_json::Value::String(text.chars().take(128).collect()),
+            );
+        }
+    }
+    for key in ["size_bytes", "redaction_count", "files_removed", "bytes_removed"] {
+        if let Some(number) = value.get(key).and_then(serde_json::Value::as_u64) {
+            result.insert(key.to_string(), serde_json::Value::Number(number.into()));
+        } else if let Some(number) = value.get(key).and_then(serde_json::Value::as_i64) {
+            result.insert(key.to_string(), serde_json::json!(number));
+        }
+    }
+    if let Some(sources) = value.get("included_sources").and_then(serde_json::Value::as_array) {
+        let bounded = sources
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .take(32)
+            .map(|item| serde_json::Value::String(item.chars().take(64).collect()))
+            .collect::<Vec<_>>();
+        result.insert("included_sources".to_string(), serde_json::Value::Array(bounded));
+    }
+    if let Some(warnings) = value.get("warnings").and_then(serde_json::Value::as_array) {
+        let bounded = warnings
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .take(16)
+            .map(|item| serde_json::Value::String(item.chars().take(128).collect()))
+            .collect::<Vec<_>>();
+        result.insert("warnings".to_string(), serde_json::Value::Array(bounded));
     }
     serde_json::Value::Object(result)
 }
@@ -9293,10 +12062,114 @@ fn validate_client_registration_payload(
     Ok(())
 }
 
-async fn register_client(
-    State(repository): State<ClientRepository>,
+/// Normalize a candidate player-facing server URL to `scheme://host[:port]`.
+/// HTTPS is required except for loopback HTTP, matching the player client's
+/// `validate_server_url` check.
+pub(crate) fn normalize_advertised_server_url(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return None;
+    }
+    let parsed = url::Url::parse(trimmed).ok()?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return None;
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return None;
+    }
+    if parsed.path() != "/" && !parsed.path().is_empty() {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    if host.is_empty() {
+        return None;
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if host.is_empty() {
+        return None;
+    }
+    let scheme = parsed.scheme();
+    let loopback = matches!(host, "127.0.0.1" | "localhost" | "::1");
+    if scheme == "http" {
+        if !loopback {
+            return None;
+        }
+    } else if scheme != "https" {
+        return None;
+    }
+    let host_for_origin = if host.contains(':') {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    };
+    let mut origin = format!("{scheme}://{host_for_origin}");
+    if let Some(port) = parsed.port() {
+        origin.push(':');
+        origin.push_str(&port.to_string());
+    }
+    Some(origin)
+}
+
+fn request_origin_scheme(headers: &HeaderMap, uri: &Uri) -> &'static str {
+    if let Some(scheme) = uri.scheme_str() {
+        if scheme.eq_ignore_ascii_case("https") {
+            return "https";
+        }
+        if scheme.eq_ignore_ascii_case("http") {
+            return "http";
+        }
+    }
+    if let Some(proto) = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.split(',').next().unwrap_or(value).trim())
+    {
+        if proto.eq_ignore_ascii_case("https") {
+            return "https";
+        }
+        if proto.eq_ignore_ascii_case("http") {
+            return "http";
+        }
+    }
+    if std::env::var("SIGNAGE_TLS").as_deref() == Ok("0") {
+        "http"
+    } else {
+        "https"
+    }
+}
+
+fn request_origin_server_url(headers: &HeaderMap, uri: &Uri) -> Option<String> {
+    let host = headers
+        .get(axum::http::header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())?;
+    if host.contains('/') || host.contains('@') || host.contains(' ') {
+        return None;
+    }
+    let scheme = request_origin_scheme(headers, uri);
+    normalize_advertised_server_url(&format!("{scheme}://{host}"))
+}
+
+/// Standalone check-in advertisement: `SIGNAGE_PUBLIC_URL` when valid, otherwise
+/// the request origin. Returns `None` when neither source yields a usable URL.
+pub(crate) fn standalone_checkin_servers(headers: &HeaderMap, uri: &Uri) -> Option<Vec<String>> {
+    if let Ok(raw) = std::env::var("SIGNAGE_PUBLIC_URL") {
+        if let Some(url) = normalize_advertised_server_url(&raw) {
+            return Some(vec![url]);
+        }
+    }
+    request_origin_server_url(headers, uri).map(|url| vec![url])
+}
+
+pub(crate) async fn register_client(
+    State(state): State<RuntimeState>,
+    headers: HeaderMap,
+    uri: Uri,
     Json(payload): Json<ClientRegisterRequest>,
-) -> Result<AxumJson<ConnectedClientInfo>, (StatusCode, String)> {
+) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
+    let repository = state.client_repository();
+    let hooks = state.cluster_hooks();
     validate_client_registration_display_count(payload.displays.len())?;
     validate_client_registration_payload(&payload)?;
     let client_auth_token = payload.client_auth_token.as_deref();
@@ -9308,7 +12181,9 @@ async fn register_client(
             ));
         }
     }
-    let now = Utc::now().to_rfc3339();
+    let received_at = Utc::now();
+    let now = received_at.to_rfc3339();
+    let failed_servers = crate::cluster_hooks::normalize_failed_servers(&payload.failed_servers);
     let address = payload
         .address
         .or_else(request_peer_ip)
@@ -9321,19 +12196,14 @@ async fn register_client(
         .client_id
         .filter(|v| !v.trim().is_empty())
         .unwrap_or_else(|| format!("player-{}", address.replace('.', "-")));
-    let stored_hash = repository
-        .get_client_auth_token_hash(&id)
+    let cached_auth = crate::heartbeat_buffer::lookup_client_auth(&repository, &id)
         .await
         .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "client authentication lookup failed".to_string()))?;
-    let existing_client = repository
-        .list_registered_clients()
-        .await
-        .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "client registration lookup failed".to_string()))?
-        .into_iter()
-        .find(|row| row.0 == id);
-    let was_enrolled = existing_client.as_ref().map(|row| row.14 != 0).unwrap_or(false);
+    let stored_hash = cached_auth.token_hash.clone();
+    let existing_client = cached_auth.exists;
+    let was_enrolled = cached_auth.enrolled;
     let client_auth_token_hash = client_auth_token.map(hash_client_auth_token);
-    if existing_client.is_some() && stored_hash.is_none() {
+    if existing_client && stored_hash.is_none() {
         // Existing legacy rows without a token must be claimed through the
         // authenticated admin enrollment flow. Otherwise anyone who learns a
         // client ID can win the first-registration race and set its token.
@@ -9353,8 +12223,25 @@ async fn register_client(
         }
         None => {}
     }
-    let role = payload.role.unwrap_or_else(|| "player".to_string());
+    let role = payload.role.clone().unwrap_or_else(|| "player".to_string());
     let client_agent = payload.client_agent;
+    let heartbeat_report = crate::cluster_hooks::HeartbeatReport {
+        hostname: Some(name.clone()),
+        address: Some(address.clone()),
+        role: Some(role.clone()),
+        version: payload.version.clone(),
+        uptime_seconds: payload.uptime_seconds,
+        cpu_usage: payload.cpu_usage,
+        cpu_temp: payload.cpu_temp,
+        memory_used: payload.memory_used,
+        memory_total: payload.memory_total,
+        disk_used: payload.disk_used,
+        disk_total: payload.disk_total,
+        active_layout_id: payload.active_layout_id.clone(),
+        display_count: payload.displays.len(),
+        client_agent,
+        failed_servers: failed_servers.clone(),
+    };
     let identity_source = payload
         .identity_source
         .as_deref()
@@ -9416,36 +12303,55 @@ async fn register_client(
                 gpu_driver: disp.gpu_driver.clone(),
                 drm_device: disp.drm_device.clone(),
             }).collect::<Vec<_>>();
-    if let Err(_error) = repository
-        .register_client(&client_record, &display_records)
-        .await
-    {
-        if let Some((action, _ok)) = command_result.as_ref() {
-            let _ = repository
-                .record_audit_event(
-                    Some(&id),
-                    Some("client"),
-                    "client_command_result",
-                    Some(&id),
-                    "failure",
-                    Some("heartbeat result persistence failed"),
-                    &now,
-                )
-                .await;
-            let _ = repository
-                .record_audit_event(
-                    Some(&id),
-                    Some("client"),
-                    "client_command_ack",
-                    Some(&id),
-                    "failure",
-                    Some(&format!("action={action}")),
-                    &now,
-                )
-                .await;
+    let write_through = crate::heartbeat_buffer::requires_write_through(
+        &cached_auth,
+        &client_record,
+        &display_records,
+        payload.last_command_result.is_some(),
+    );
+    crate::heartbeat_buffer::record_heartbeat(&client_record, &display_records, write_through);
+    if write_through {
+        if let Err(_error) = repository
+            .register_client(&client_record, &display_records)
+            .await
+        {
+            if let Some((action, _ok)) = command_result.as_ref() {
+                let _ = repository
+                    .record_audit_event(
+                        Some(&id),
+                        Some("client"),
+                        "client_command_result",
+                        Some(&id),
+                        "failure",
+                        Some("heartbeat result persistence failed"),
+                        &now,
+                    )
+                    .await;
+                let _ = repository
+                    .record_audit_event(
+                        Some(&id),
+                        Some("client"),
+                        "client_command_ack",
+                        Some(&id),
+                        "failure",
+                        Some(&format!("action={action}")),
+                        &now,
+                    )
+                    .await;
+            }
+            crate::heartbeat_buffer::invalidate_client(&id);
+            return Err(internal_server_error());
         }
-        return Err(internal_server_error());
+        crate::heartbeat_buffer::remember_auth_after_write(
+            &client_record,
+            &display_records,
+            was_enrolled,
+        );
     }
+    persist_register_watchdog(&repository, &id, payload.watchdog.as_ref()).await;
+    persist_register_update_result(&repository, &id, payload.last_update_result.as_ref(), &now).await;
+    persist_register_prefetch(&repository, &id, payload.prefetch.as_ref(), &now).await;
+    persist_register_emergency(&repository, &id, payload.emergency).await;
     if let Some((action, ok)) = command_result.as_ref() {
         let outcome = if *ok { "success" } else { "failure" };
         let detail = format!("action={action}");
@@ -9482,6 +12388,29 @@ async fn register_client(
                 &now,
             )
             .await;
+        if let Some(result) = payload.last_command_result.as_ref() {
+            let command_id = result
+                .get("command_id")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty() && value.len() <= 128);
+            let finished_at = result
+                .get("finished_at")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or(now.as_str());
+            let sanitized = sanitized_command_result(result);
+            if let Ok(result_json) = serde_json::to_string(&sanitized) {
+                let _ = repository
+                    .finish_client_command_result(
+                        &id,
+                        command_id,
+                        *ok,
+                        &result_json,
+                        finished_at,
+                    )
+                    .await;
+            }
+        }
     }
     if was_enrolled {
         let mut observations = nudge_registry().observed_layouts.lock().unwrap();
@@ -9526,18 +12455,92 @@ async fn register_client(
         }
     }
 
+    hooks.on_heartbeat(&id, received_at, &heartbeat_report);
+    if !failed_servers.is_empty() {
+        hooks.on_primary_unreachable_report(&id, received_at, &failed_servers);
+    }
+
+    let policy = refresh_checkin_policy(&repository).await;
+    if let Some(pending) = state.adoption().pending.consume(&id) {
+        match repository.set_client_enrolled(&id).await {
+            Ok(_) => {
+                crate::heartbeat_buffer::invalidate_client(&id);
+                crate::pg_notify::invalidate_client_auth(&id).await;
+            }
+            Err(error) => {
+                log::error!("failed to auto-enroll adopted client {id}: {error}");
+            }
+        }
+        if pending.site.is_some() || pending.building.is_some() {
+            match repository
+                .set_client_site_tags(&id, pending.site.as_deref(), pending.building.as_deref())
+                .await
+            {
+                Ok(_) => {
+                    crate::pg_notify::invalidate_client(&id).await;
+                }
+                Err(error) => {
+                    log::error!("failed to persist adopted client site tags for {id}: {error}");
+                }
+            }
+        }
+    }
+    if let Some(site_hint) = normalize_optional_client_site_hint(payload.site.as_deref()) {
+        match repository.apply_client_site_hint(&id, &site_hint).await {
+            Ok(true) => {
+                crate::pg_notify::invalidate_client(&id).await;
+            }
+            Ok(false) => {}
+            Err(error) => {
+                log::error!("failed to apply client site hint for {id}: {error}");
+            }
+        }
+    }
     let row = repository
         .get_registered_client(&id)
         .await
         .map_err(|_| internal_server_error())?;
-    load_registered_clients_from_rows(row.into_iter().collect())
+    let info = load_registered_clients_from_rows(row.into_iter().collect())
         .into_iter()
         .next()
-        .map(AxumJson)
+        .map(|mut info| {
+            info.next_checkin_seconds = policy.next_checkin_seconds();
+            info
+        })
         .ok_or((
             StatusCode::INTERNAL_SERVER_ERROR,
             "registered client not found".to_string(),
-        ))
+        ))?;
+    let mut info = info;
+    crate::client_updates::attach_update_rings(&repository, std::slice::from_mut(&mut info)).await;
+    crate::client_updates::attach_last_update_results(&repository, std::slice::from_mut(&mut info)).await;
+    crate::prefetch::attach_prefetch_status(&repository, std::slice::from_mut(&mut info)).await;
+    let mut response = serde_json::to_value(&info).map_err(|_| internal_server_error())?;
+    if let Some(servers) = standalone_checkin_servers(&headers, &uri) {
+        response["servers"] = serde_json::json!(servers);
+    }
+    match crate::emergency::insert_emergency_field(&repository, &id, None, &mut response).await {
+        Ok(true) => {
+            response["next_checkin_seconds"] =
+                serde_json::json!(crate::emergency::emergency_checkin_seconds());
+        }
+        Ok(false) => {}
+        Err(error) => {
+            log::warn!("emergency payload for register {id} failed: {error}");
+            response["emergency"] = serde_json::Value::Null;
+        }
+    }
+    hooks.on_checkin_response(
+        &crate::cluster_hooks::CheckinClientContext {
+            client_id: id,
+            enrolled: was_enrolled,
+            client_agent,
+            site: info.site.clone(),
+            building: info.building.clone(),
+        },
+        &mut response,
+    );
+    Ok(AxumJson(response))
 }
 
 fn collect_connected_clients_from_rows(rows: Vec<RegisteredClientRow>, run_search: bool) -> Vec<ConnectedClientInfo> {
@@ -9572,6 +12575,12 @@ fn collect_connected_clients_from_rows(rows: Vec<RegisteredClientRow>, run_searc
             assigned_layout_id: None,
             last_seen: now.clone(),
             is_virtual: false,
+            next_checkin_seconds: advertised_checkin_seconds(),
+            site: None,
+            building: None,
+            update_ring: None,
+            last_update_result: None,
+            prefetch: None,
         }]
     } else {
         Vec::new()
@@ -9628,6 +12637,8 @@ fn load_registered_clients_from_rows(rows: Vec<RegisteredClientRow>) -> Vec<Conn
             touch_binding,
             theme,
             is_virtual,
+            site,
+            building,
         )| ConnectedClientInfo {
             status: if is_virtual != 0 {
                 "online".to_string()
@@ -9658,6 +12669,12 @@ fn load_registered_clients_from_rows(rows: Vec<RegisteredClientRow>) -> Vec<Conn
             touch_binding: touch_binding.and_then(|s| serde_json::from_str(&s).ok()),
             theme,
             is_virtual: is_virtual != 0,
+            next_checkin_seconds: advertised_checkin_seconds(),
+            site,
+            building,
+            update_ring: Some("stable".to_string()),
+            last_update_result: None,
+            prefetch: None,
         })
         .collect()
 }
@@ -9666,9 +12683,11 @@ fn client_status_from_last_seen(last_seen: &str) -> String {
     let parsed = chrono::DateTime::parse_from_rfc3339(last_seen).map(|dt| dt.with_timezone(&Utc));
     if let Ok(seen) = parsed {
         let age = Utc::now().signed_duration_since(seen).num_seconds();
-        if age <= 90 {
+        let online = crate::checkin::online_threshold_secs();
+        let stale = crate::checkin::stale_threshold_secs();
+        if age <= online {
             "online".to_string()
-        } else if age <= 300 {
+        } else if age <= stale {
             "stale".to_string()
         } else {
             "offline".to_string()
@@ -9789,6 +12808,12 @@ fn discover_ripley_client_candidates() -> Vec<ConnectedClientInfo> {
                         .map(|v| v.to_string())
                         .unwrap_or_else(|| now.clone()),
                     is_virtual: false,
+                    next_checkin_seconds: advertised_checkin_seconds(),
+                    site: None,
+                    building: None,
+                    update_ring: None,
+                    last_update_result: None,
+                    prefetch: None,
                 });
                 break;
             }
@@ -9861,6 +12886,48 @@ mod tests {
     use crate::models::{Widget, WidgetType};
 
     #[test]
+    fn client_register_payload_accepts_optional_watchdog_and_legacy_omission() {
+        let with_watchdog: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": "watchdog-client",
+            "hostname": "watchdog-client",
+            "client_agent": true,
+            "watchdog": {
+                "displays": [{
+                    "display": 0,
+                    "health": "blank",
+                    "since": "2026-12-27T06:00:00Z",
+                    "last_recovery_at": "2026-12-27T06:03:00Z",
+                    "recoveries_last_hour": 1,
+                    "reason": "near-uniform frame"
+                }],
+                "updated_at": "2026-12-27T06:03:00Z"
+            }
+        }))
+        .expect("register payload with watchdog");
+        assert!(with_watchdog.watchdog.is_some());
+
+        let legacy: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": "legacy-client",
+            "hostname": "legacy-client",
+            "client_agent": true
+        }))
+        .expect("legacy register payload");
+        assert!(legacy.watchdog.is_none());
+    }
+
+    #[test]
+    fn client_site_tags_trim_blank_and_reject_overlong_values() {
+        assert_eq!(
+            normalize_client_site_tag(Some("  HQ  "), "site").unwrap(),
+            Some("HQ".into())
+        );
+        assert_eq!(normalize_client_site_tag(Some("   "), "site").unwrap(), None);
+        assert_eq!(normalize_client_site_tag(None, "building").unwrap(), None);
+        assert!(normalize_client_site_tag(Some(&"x".repeat(65)), "site").is_err());
+        assert!(normalize_client_site_tag(Some("HQ\nWest"), "site").is_err());
+    }
+
+    #[test]
     fn client_update_check_compares_full_semver_and_never_downgrades() {
         let (old, new) = ("a".repeat(64), "b".repeat(64));
         // Same digest: current.  Different digest: update, unless the client is already newer than the server.
@@ -9900,7 +12967,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None, interactive_theme: None, kind: "signage".into(),
+            data_capture: None, interactive_theme: None, kind: "signage".into(), publish_at: None, expires_at: None,
         };
 
         assert_eq!(
@@ -9941,7 +13008,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None, interactive_theme: None, kind: "signage".into(),
+            data_capture: None, interactive_theme: None, kind: "signage".into(), publish_at: None, expires_at: None,
         };
         let mut redacted = existing.clone();
         redact_calendar_sources(&mut redacted);
@@ -10020,7 +13087,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None, interactive_theme: None, kind: "signage".into(),
+            data_capture: None, interactive_theme: None, kind: "signage".into(), publish_at: None, expires_at: None,
         };
         assert!(validate_layout_payload(&valid).is_ok());
         let mut oversized = valid;
@@ -10054,7 +13121,7 @@ mod tests {
             items: Vec::new(),
             created_at: String::new(),
             updated_at: String::new(),
-            data_capture: None, interactive_theme: None, kind: "signage".into(),
+            data_capture: None, interactive_theme: None, kind: "signage".into(), publish_at: None, expires_at: None,
         };
         let err = validate_layout_payload(&layout).unwrap_err();
         assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
@@ -10658,6 +13725,8 @@ mod tests {
     fn client_command_policy_rejects_unknown_actions_and_oversized_payloads() {
         assert!(validate_client_command("reload_layout", None).is_ok());
         assert!(validate_client_command("restart_client", None).is_ok());
+        assert!(validate_client_command("pull_logs", None).is_ok());
+        assert!(validate_client_command("clear_cache", None).is_ok());
         assert!(validate_client_command("start_display_preview", Some(&serde_json::json!({"display_index": 0, "duration_seconds": 30}))).is_ok());
         assert!(validate_client_command("stop_display_preview", Some(&serde_json::json!({"display_index": 0}))).is_ok());
         assert!(validate_client_command("run_shell", None).is_err());
@@ -10834,6 +13903,138 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn client_addon_status_http_round_trip_uses_postgres() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "screentra-client-addon-status-http-{}",
+            Uuid::new_v4()
+        ));
+        let data_root = root.join("data");
+        std::fs::create_dir_all(&data_root).unwrap();
+        let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
+        let old_allow_default = std::env::var_os("SIGNAGE_ALLOW_DEFAULT_PASSWORD");
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_root);
+            std::env::set_var("SIGNAGE_ALLOW_DEFAULT_PASSWORD", "1");
+        }
+
+        let repository = crate::test_db::repo().await;
+        let token = "a".repeat(32);
+        repository
+            .register_client(
+                &ClientRegistration {
+                    id: "status-client".into(),
+                    name: "Status client".into(),
+                    address: "127.0.0.1".into(),
+                    role: "player".into(),
+                    version: None,
+                    uptime_seconds: None,
+                    cpu_usage: None,
+                    cpu_temp: None,
+                    memory_used: None,
+                    memory_total: None,
+                    disk_used: None,
+                    disk_total: None,
+                    active_layout_id: None,
+                    last_seen: "2026-12-26T00:00:00Z".into(),
+                    last_command_result: None,
+                    last_command_at: None,
+                    installer_detected_max_displays: None,
+                    touch_binding: None,
+                    theme: None,
+                    max_displays: None,
+                    client_auth_token_hash: Some(hash_client_auth_token(&token)),
+                },
+                &[],
+            )
+            .await
+            .expect("register client");
+
+        let auth = crate::auth::AuthState::from_env();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-SCREENTRA-CLIENT-TOKEN",
+            token.parse().expect("client token header"),
+        );
+        let report = ClientAddonStatusReport {
+            at: Some("2026-12-26T12:00:00Z".to_string()),
+            addons: vec![crate::addons::ClientAddonStatus {
+                id: "example.weather".to_string(),
+                version: Some("1.0.0".to_string()),
+                state: "verified".to_string(),
+                entrypoint: Some("client/index.js".to_string()),
+                error: None,
+            }],
+            capabilities: Vec::new(),
+            services: Vec::new(),
+            error: None,
+        };
+
+        let saved = post_client_addon_status(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path("status-client".to_string()),
+            Json(report),
+        )
+        .await
+        .expect("client should save addon status");
+        assert_eq!(saved.0["saved"], true);
+        assert!(!data_root.join("addon-client-status").exists());
+
+        let listed = get_client_addons(
+            State(repository.clone()),
+            Extension(auth),
+            headers,
+            Path("status-client".to_string()),
+        )
+        .await
+        .expect("client should read addon inventory");
+        assert_eq!(listed.0["client_id"], "status-client");
+        assert_eq!(listed.0["status"]["report"]["addons"][0]["state"], "verified");
+
+        let store = crate::state_store::StateStore::new(repository.postgres_store());
+        assert!(store
+            .get_client_addon_status("status-client")
+            .await
+            .unwrap()
+            .is_some());
+
+        repository
+            .delete_client("status-client")
+            .await
+            .expect("delete client");
+        assert!(store
+            .get_client_addon_status("status-client")
+            .await
+            .unwrap()
+            .is_none());
+
+        if let Some(value) = old_data_dir {
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
+        } else {
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
+        }
+        if let Some(value) = old_allow_default {
+            unsafe {
+                std::env::set_var("SIGNAGE_ALLOW_DEFAULT_PASSWORD", value);
+            }
+        } else {
+            unsafe {
+                std::env::remove_var("SIGNAGE_ALLOW_DEFAULT_PASSWORD");
+            }
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
     async fn trusted_service_compat_shims_are_admin_only_and_report_unavailable() {
         let viewer = crate::middleware::AuthenticatedPrincipal {
             username: "stage-viewer".to_string(),
@@ -10947,6 +14148,88 @@ mod tests {
             let d = uploads_dir(c).expect("should accept");
             assert!(d.ends_with(c), "category {} should yield {:?}", c, d);
         }
+    }
+
+    #[tokio::test]
+    async fn hashed_upload_urls_are_immutable_and_aliases_keep_current_caching() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        let data_root = std::env::temp_dir().join(format!("screentra-serve-hash-{}", Uuid::new_v4()));
+        let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_root);
+        }
+        std::fs::create_dir_all(data_root.join("uploads/images")).unwrap();
+        std::fs::create_dir_all(data_root.join("trash")).unwrap();
+        let state = crate::test_db::runtime_state().await;
+        crate::media_catalog::store_hashed_bytes(
+            &state.postgres_store(),
+            "images",
+            "alias.png",
+            Some("photo.png"),
+            "png",
+            b"serve-bytes",
+        )
+        .await
+        .unwrap();
+        let stored = format!(
+            "{}.png",
+            crate::media_catalog::sha256_bytes(b"serve-bytes")
+        );
+
+        let hashed_request = axum::http::Request::builder()
+            .uri(format!("/uploads/images/{stored}"))
+            .body(Body::empty())
+            .unwrap();
+        let hashed = serve_upload(State(state.clone()), hashed_request).await;
+        assert_eq!(hashed.status(), StatusCode::OK);
+        assert_eq!(
+            hashed
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+
+        let alias_request = axum::http::Request::builder()
+            .uri("/uploads/images/alias.png")
+            .body(Body::empty())
+            .unwrap();
+        let alias = serve_upload(State(state.clone()), alias_request).await;
+        assert_eq!(alias.status(), StatusCode::OK);
+        assert_ne!(
+            alias
+                .headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        let alias_bytes = axum::body::to_bytes(alias.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&alias_bytes[..], b"serve-bytes");
+
+        std::fs::create_dir_all(data_root.join("uploads/fonts")).unwrap();
+        std::fs::write(data_root.join("uploads/fonts/roboto-400.woff2"), b"font").unwrap();
+        let font_request = axum::http::Request::builder()
+            .uri("/uploads/fonts/roboto-400.woff2")
+            .body(Body::empty())
+            .unwrap();
+        let font = serve_upload(State(state), font_request).await;
+        assert_eq!(font.status(), StatusCode::OK);
+
+        if let Some(value) = old_data_dir {
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
+        } else {
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
+        }
+        let _ = std::fs::remove_dir_all(data_root);
     }
 
     #[test]
@@ -11144,6 +14427,2022 @@ mod tests {
         assert!(validate_interactive_submission_ids(&[1, 2]).is_ok());
         assert!(validate_interactive_submission_ids(&[0]).is_err());
         assert!(validate_interactive_submission_ids(&[-1]).is_err());
+    }
+
+    struct CheckinEnvGuard {
+        previous: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    impl CheckinEnvGuard {
+        fn clear() -> Self {
+            let names = [
+                crate::checkin::ENV_BASE_SECONDS,
+                crate::checkin::ENV_MIN_SECONDS,
+                crate::checkin::ENV_MAX_SECONDS,
+                crate::checkin::ENV_BACKOFF_MULTIPLIER,
+                crate::checkin::ENV_BACKOFF,
+                "SIGNAGE_ALLOW_DEFAULT_PASSWORD",
+            ];
+            let previous = names
+                .iter()
+                .copied()
+                .map(|name| (name, std::env::var_os(name)))
+                .collect::<Vec<_>>();
+            for name in names {
+                unsafe {
+                    std::env::remove_var(name);
+                }
+            }
+            unsafe {
+                std::env::set_var("SIGNAGE_ALLOW_DEFAULT_PASSWORD", "1");
+            }
+            crate::checkin::replace_cached_policy_for_test(
+                crate::checkin::CheckinPolicy::from_env(),
+            );
+            Self { previous }
+        }
+    }
+
+    impl Drop for CheckinEnvGuard {
+        fn drop(&mut self) {
+            for (name, value) in &self.previous {
+                unsafe {
+                    match value {
+                        Some(old) => std::env::set_var(name, old),
+                        None => std::env::remove_var(name),
+                    }
+                }
+            }
+            crate::checkin::replace_cached_policy_for_test(
+                crate::checkin::CheckinPolicy::from_env(),
+            );
+        }
+    }
+
+    async fn json_from_handler_response(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read handler body");
+        serde_json::from_slice(&bytes).expect("handler JSON")
+    }
+
+    fn assert_next_checkin_in_bounds(value: &serde_json::Value, base: u64, min: u64, max: u64) {
+        let seconds = value
+            .as_u64()
+            .unwrap_or_else(|| panic!("next_checkin_seconds missing or not u64: {value}"));
+        let (low, high) = crate::checkin::jitter_bounds(base, min, max);
+        assert!(
+            (low..=high).contains(&seconds),
+            "next_checkin_seconds {seconds} outside [{low}, {high}] for base {base}"
+        );
+    }
+
+    async fn register_checkin_client(
+        repository: &ClientRepository,
+        client_id: &str,
+        token: &str,
+    ) -> ConnectedClientInfo {
+        let payload: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+        }))
+        .expect("register payload");
+        let state = RuntimeState::postgres(repository.postgres_store());
+        let value = register_client(State(state), HeaderMap::new(), Uri::from_static("/api/clients/register"), Json(payload))
+            .await
+            .expect("register")
+            .0;
+        serde_json::from_value(value).expect("register response")
+    }
+
+    #[tokio::test]
+    async fn next_checkin_seconds_is_present_and_jittered_on_register_and_config() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+
+        let repository = crate::test_db::repo().await;
+        let token = "c".repeat(32);
+        let client_id = "checkin-jitter-client";
+        let mut seen = std::collections::BTreeSet::new();
+        for _ in 0..24 {
+            let info = register_checkin_client(&repository, client_id, &token).await;
+            let encoded = serde_json::to_value(&info).expect("serialize register");
+            assert_eq!(encoded["sync_interval_seconds"], serde_json::Value::Null);
+            assert_next_checkin_in_bounds(&encoded["next_checkin_seconds"], 30, 5, 3600);
+            seen.insert(info.next_checkin_seconds);
+        }
+        assert!(
+            seen.len() > 1,
+            "register next_checkin_seconds should jitter across responses, got {seen:?}"
+        );
+
+        let auth = crate::auth::AuthState::from_env();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-SCREENTRA-CLIENT-TOKEN",
+            token.parse().expect("client token header"),
+        );
+        for _ in 0..12 {
+            let config = json_from_handler_response(
+                get_client_config(
+                    State(repository.clone()),
+                    Extension(auth.clone()),
+                    headers.clone(),
+                    Path(client_id.to_string()),
+                )
+                .await
+                .expect("client config"),
+            )
+            .await;
+            assert_eq!(config["sync_interval_seconds"], 30);
+            assert_next_checkin_in_bounds(&config["next_checkin_seconds"], 30, 5, 3600);
+
+            let display = json_from_handler_response(
+                get_client_display_config(
+                    State(repository.clone()),
+                    Extension(auth.clone()),
+                    headers.clone(),
+                    Path((client_id.to_string(), 0)),
+                )
+                .await
+                .expect("display config"),
+            )
+            .await;
+            assert_eq!(display["sync_interval_seconds"], 30);
+            assert_next_checkin_in_bounds(&display["next_checkin_seconds"], 30, 5, 3600);
+        }
+    }
+
+    #[tokio::test]
+    async fn checkin_policy_honors_env_and_runtime_state_overrides() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+
+        unsafe {
+            std::env::set_var(crate::checkin::ENV_BASE_SECONDS, "50");
+            std::env::set_var(crate::checkin::ENV_MIN_SECONDS, "10");
+            std::env::set_var(crate::checkin::ENV_MAX_SECONDS, "80");
+        }
+        let repository = crate::test_db::repo().await;
+        let token = "d".repeat(32);
+        let info = register_checkin_client(&repository, "checkin-env-client", &token).await;
+        assert_next_checkin_in_bounds(&serde_json::json!(info.next_checkin_seconds), 50, 10, 80);
+
+        let store = crate::state_store::StateStore::new(repository.postgres_store());
+        store
+            .put_runtime_state(
+                crate::checkin::RUNTIME_STATE_KEY,
+                r#"{"base_seconds":70,"min_seconds":20,"max_seconds":90}"#,
+                &Utc::now().to_rfc3339(),
+            )
+            .await
+            .expect("store checkin policy");
+        let overridden = register_checkin_client(&repository, "checkin-env-client", &token).await;
+        assert_next_checkin_in_bounds(
+            &serde_json::json!(overridden.next_checkin_seconds),
+            70,
+            20,
+            90,
+        );
+
+        let auth = crate::auth::AuthState::from_env();
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-SCREENTRA-CLIENT-TOKEN",
+            token.parse().expect("client token header"),
+        );
+        let config = json_from_handler_response(
+            get_client_config(
+                State(repository.clone()),
+                Extension(auth.clone()),
+                headers.clone(),
+                Path("checkin-env-client".to_string()),
+            )
+            .await
+            .expect("config after runtime override"),
+        )
+        .await;
+        assert_eq!(config["sync_interval_seconds"], 30);
+        assert_next_checkin_in_bounds(&config["next_checkin_seconds"], 70, 20, 90);
+        let display = json_from_handler_response(
+            get_client_display_config(
+                State(repository),
+                Extension(auth),
+                headers,
+                Path(("checkin-env-client".to_string(), 0)),
+            )
+            .await
+            .expect("display config after runtime override"),
+        )
+        .await;
+        assert_next_checkin_in_bounds(&display["next_checkin_seconds"], 70, 20, 90);
+    }
+
+    #[tokio::test]
+    async fn read_only_maintenance_applies_checkin_backoff_multiplier() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let maint = crate::maintenance::TestGuard::activate();
+
+        let repository = crate::test_db::repo().await;
+        let token = "e".repeat(32);
+        let normal = register_checkin_client(&repository, "checkin-maint-client", &token).await;
+        assert_next_checkin_in_bounds(&serde_json::json!(normal.next_checkin_seconds), 30, 5, 3600);
+
+        maint.enable(Some("check-in backoff"));
+        let backed_off = register_checkin_client(&repository, "checkin-maint-client", &token).await;
+        assert_next_checkin_in_bounds(
+            &serde_json::json!(backed_off.next_checkin_seconds),
+            60,
+            5,
+            3600,
+        );
+
+        unsafe {
+            std::env::set_var(crate::checkin::ENV_BACKOFF_MULTIPLIER, "3");
+        }
+        let custom = register_checkin_client(&repository, "checkin-maint-client", &token).await;
+        assert_next_checkin_in_bounds(&serde_json::json!(custom.next_checkin_seconds), 90, 5, 3600);
+    }
+
+    #[tokio::test]
+    async fn online_and_stale_thresholds_scale_when_checkin_interval_exceeds_45s() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+
+        let repository = crate::test_db::repo().await;
+        let seen_100 = (Utc::now() - chrono::Duration::seconds(100)).to_rfc3339();
+        repository
+            .register_client(
+                &ClientRegistration {
+                    id: "checkin-threshold-client".into(),
+                    name: "Threshold".into(),
+                    address: "127.0.0.1".into(),
+                    role: "player".into(),
+                    version: None,
+                    uptime_seconds: None,
+                    cpu_usage: None,
+                    cpu_temp: None,
+                    memory_used: None,
+                    memory_total: None,
+                    disk_used: None,
+                    disk_total: None,
+                    active_layout_id: None,
+                    last_seen: seen_100.clone(),
+                    last_command_result: None,
+                    last_command_at: None,
+                    installer_detected_max_displays: None,
+                    touch_binding: None,
+                    theme: None,
+                    max_displays: None,
+                    client_auth_token_hash: None,
+                },
+                &[],
+            )
+            .await
+            .expect("seed client");
+
+        crate::checkin::replace_cached_policy_for_test(crate::checkin::CheckinPolicy::from_env());
+        assert_eq!(client_status_from_last_seen(&seen_100), "stale");
+
+        unsafe {
+            std::env::set_var(crate::checkin::ENV_BASE_SECONDS, "60");
+        }
+        let listed = connected_clients(
+            State(repository.clone()),
+            None,
+            Query(ClientListQuery::default()),
+        )
+        .await
+        .expect("list clients");
+        let client = listed
+            .0
+            .iter()
+            .find(|row| row.id == "checkin-threshold-client")
+            .expect("listed client");
+        assert_eq!(
+            client.status, "online",
+            "100s-old heartbeat must stay online when the 60s interval scales the 90s floor"
+        );
+        assert_eq!(crate::checkin::online_threshold_secs(), 180);
+        assert_eq!(crate::checkin::stale_threshold_secs(), 600);
+
+        let seen_200 = (Utc::now() - chrono::Duration::seconds(200)).to_rfc3339();
+        assert_eq!(client_status_from_last_seen(&seen_200), "stale");
+        let seen_700 = (Utc::now() - chrono::Duration::seconds(700)).to_rfc3339();
+        assert_eq!(client_status_from_last_seen(&seen_700), "offline");
+        assert_eq!(
+            effective_client_display_status(false, true, &seen_200),
+            "stale"
+        );
+    }
+
+    fn sample_layout(id: &str, name: &str) -> Layout {
+        Layout {
+            id: id.to_string(),
+            name: name.to_string(),
+            widgets: vec![],
+            interactive: false,
+            canvas_orientation: "landscape".to_string(),
+            folder_id: None,
+            page_type: "single".to_string(),
+            timing_mode: "global".to_string(),
+            duration: 15,
+            shuffle: false,
+            items: vec![],
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+            data_capture: None,
+            interactive_theme: None,
+            kind: "signage".to_string(),
+            publish_at: None,
+            expires_at: None,
+        }
+    }
+
+    async fn handler_json_and_etag(
+        response: Response,
+    ) -> (StatusCode, Option<String>, serde_json::Value) {
+        let status = response.status();
+        let etag = response
+            .headers()
+            .get(axum::http::header::ETAG)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read handler body");
+        let json = if bytes.is_empty() {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_slice(&bytes).expect("handler JSON")
+        };
+        (status, etag, json)
+    }
+
+    fn client_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-SCREENTRA-CLIENT-TOKEN",
+            token.parse().expect("client token header"),
+        );
+        headers
+    }
+
+    fn inm_headers(token: Option<&str>, etag: &str) -> HeaderMap {
+        let mut headers = token.map(client_headers).unwrap_or_default();
+        headers.insert(
+            axum::http::header::IF_NONE_MATCH,
+            etag.parse().expect("etag header"),
+        );
+        headers
+    }
+
+    #[tokio::test]
+    async fn config_and_layout_player_etag_304_even_when_server_time_advances() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _cache_lock = crate::response_cache::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::response_cache::reset_for_test();
+
+        let repository = crate::test_db::repo().await;
+        let token = "f".repeat(32);
+        let client_id = "etag-config-client";
+        register_checkin_client(&repository, client_id, &token).await;
+        let layout = sample_layout("etag-layout-1", "ETag Layout");
+        repository.save_layout(&layout).await.expect("save layout");
+        repository
+            .set_client_assignment(client_id, Some(&layout.id))
+            .await
+            .expect("assign layout");
+
+        let auth = crate::auth::AuthState::from_env();
+        let headers = client_headers(&token);
+
+        let first_config = get_client_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("client config");
+        let (status, etag, body) = handler_json_and_etag(first_config).await;
+        assert_eq!(status, StatusCode::OK);
+        let etag = etag.expect("config ETag");
+        assert!(etag.starts_with('"') && etag.len() == 66);
+        let first_server_time = body["server_time"].as_str().unwrap().to_string();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let matched = get_client_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            inm_headers(Some(&token), &etag),
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("conditional client config");
+        let (status, matched_etag, matched_body) = handler_json_and_etag(matched).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert_eq!(matched_etag.as_deref(), Some(etag.as_str()));
+        assert!(matched_body.is_null());
+
+        let refreshed = get_client_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("uncached-header client config");
+        let (status, refreshed_etag, refreshed_body) = handler_json_and_etag(refreshed).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(refreshed_etag.as_deref(), Some(etag.as_str()));
+        assert_ne!(
+            refreshed_body["server_time"].as_str().unwrap(),
+            first_server_time,
+            "200 responses still carry a fresh server_time"
+        );
+
+        let first_display = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("display config");
+        let (status, display_etag, _) = handler_json_and_etag(first_display).await;
+        assert_eq!(status, StatusCode::OK);
+        let display_etag = display_etag.expect("display ETag");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let display_304 = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            inm_headers(Some(&token), &format!("W/{display_etag}")),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("conditional display config");
+        let (status, _, body) = handler_json_and_etag(display_304).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_null());
+
+        let first_layout = get_player_layout(
+            State(repository.clone()),
+            HeaderMap::new(),
+            Path(layout.id.clone()),
+        )
+        .await
+        .expect("player layout");
+        let (status, layout_etag, layout_body) = handler_json_and_etag(first_layout).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(layout_body["id"], layout.id);
+        let layout_etag = layout_etag.expect("layout ETag");
+        let layout_304 = get_player_layout(
+            State(repository.clone()),
+            inm_headers(None, &format!("\"other\", {layout_etag}")),
+            Path(layout.id.clone()),
+        )
+        .await
+        .expect("conditional player layout");
+        let (status, _, body) = handler_json_and_etag(layout_304).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_null());
+
+        let star = get_player_layout(State(repository), inm_headers(None, "*"), Path(layout.id))
+            .await
+            .expect("star player layout");
+        assert_eq!(star.status(), StatusCode::NOT_MODIFIED);
+        crate::response_cache::reset_for_test();
+    }
+
+    #[tokio::test]
+    async fn layout_expiry_timestamps_are_validated_normalized_and_cleared() {
+        let repository = crate::test_db::repo().await;
+        let mut layout = sample_layout("expiry-validate", "Expiry Validate");
+        layout.publish_at = Some("2026-12-27T08:00:00-05:00".into());
+        layout.expires_at = Some("2026-12-28T00:00:00Z".into());
+        let created = create_layout(State(repository.clone()), None, AxumJson(layout))
+            .await
+            .expect("create layout with window");
+        assert_eq!(created.0.publish_at.as_deref(), Some("2026-12-27T13:00:00Z"));
+        assert_eq!(created.0.expires_at.as_deref(), Some("2026-12-28T00:00:00Z"));
+
+        let mut invalid = sample_layout("expiry-invalid", "Bad Window");
+        invalid.publish_at = Some("not-a-timestamp".into());
+        let err = create_layout(State(repository.clone()), None, AxumJson(invalid))
+            .await
+            .expect_err("invalid timestamp");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let mut inverted = sample_layout("expiry-inverted", "Inverted");
+        inverted.publish_at = Some("2026-12-28T00:00:00Z".into());
+        inverted.expires_at = Some("2026-12-27T00:00:00Z".into());
+        let err = create_layout(State(repository.clone()), None, AxumJson(inverted))
+            .await
+            .expect_err("inverted window");
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+
+        let omitted = serde_json::json!({
+            "id": "expiry-validate",
+            "name": "Expiry Validate",
+            "widgets": [],
+            "kind": "signage",
+            "page_type": "single",
+            "timing_mode": "global",
+            "canvas_orientation": "landscape"
+        });
+        let preserved = update_layout(
+            State(repository.clone()),
+            None,
+            Path("expiry-validate".into()),
+            axum::body::Bytes::from(serde_json::to_vec(&omitted).unwrap()),
+        )
+        .await
+        .expect("omitted expiry fields stay");
+        assert_eq!(preserved.0.publish_at.as_deref(), Some("2026-12-27T13:00:00Z"));
+
+        let cleared = serde_json::json!({
+            "id": "expiry-validate",
+            "name": "Expiry Validate",
+            "widgets": [],
+            "kind": "signage",
+            "page_type": "single",
+            "timing_mode": "global",
+            "canvas_orientation": "landscape",
+            "publish_at": "",
+            "expires_at": null
+        });
+        let cleared = update_layout(
+            State(repository),
+            None,
+            Path("expiry-validate".into()),
+            axum::body::Bytes::from(serde_json::to_vec(&cleared).unwrap()),
+        )
+        .await
+        .expect("clear expiry");
+        assert!(cleared.0.publish_at.is_none());
+        assert!(cleared.0.expires_at.is_none());
+    }
+
+    #[tokio::test]
+    async fn player_config_filters_set_entries_falls_back_and_sets_next_change_at() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _cache_lock = crate::response_cache::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::response_cache::reset_for_test();
+
+        let repository = crate::test_db::repo().await;
+        let token = "e".repeat(32);
+        let client_id = "expiry-player";
+        register_checkin_client(&repository, client_id, &token).await;
+
+        let mut default_layout = sample_layout("expiry-default", "Default");
+        let mut assigned = sample_layout("expiry-assigned", "Assigned");
+        assigned.expires_at = Some((Utc::now() - chrono::Duration::minutes(1)).to_rfc3339());
+        let mut future_slide = sample_layout("expiry-future-slide", "Future Slide");
+        future_slide.publish_at = Some((Utc::now() + chrono::Duration::hours(3)).to_rfc3339());
+        let live_slide = sample_layout("expiry-live-slide", "Live Slide");
+        default_layout.expires_at = Some((Utc::now() + chrono::Duration::hours(6)).to_rfc3339());
+        for layout in [&default_layout, &assigned, &future_slide, &live_slide] {
+            repository.save_layout(layout).await.expect("save layout");
+        }
+        repository
+            .set_client_assignment(client_id, Some(&default_layout.id))
+            .await
+            .expect("default assignment");
+        repository
+            .set_display_layout(client_id, 0, Some(&assigned.id))
+            .await
+            .expect("display assignment");
+
+        let set = LayoutSetWithItems {
+            id: "expiry-set".into(),
+            name: "Expiry set".into(),
+            shuffle: false,
+            dwell_secs: 15,
+            items: vec![
+                LayoutSetEntry {
+                    id: "expiry-set-default".into(),
+                    layout_set_id: "expiry-set".into(),
+                    layout_id: default_layout.id.clone(),
+                    position: 0,
+                    interval_secs: Some(15),
+                    transition: None,
+                    publish_at: None,
+                    expires_at: None,
+                },
+                LayoutSetEntry {
+                    id: "expiry-set-live".into(),
+                    layout_set_id: "expiry-set".into(),
+                    layout_id: live_slide.id.clone(),
+                    position: 1,
+                    interval_secs: Some(15),
+                    transition: None,
+                    publish_at: None,
+                    expires_at: None,
+                },
+                LayoutSetEntry {
+                    id: "expiry-set-future".into(),
+                    layout_set_id: "expiry-set".into(),
+                    layout_id: future_slide.id.clone(),
+                    position: 2,
+                    interval_secs: Some(15),
+                    transition: None,
+                    publish_at: Some((Utc::now() + chrono::Duration::hours(2)).to_rfc3339()),
+                    expires_at: None,
+                },
+            ],
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        repository.create_layout_set(&set).await.expect("create set");
+
+        let auth = crate::auth::AuthState::from_env();
+        let response = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            client_headers(&token),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("display config");
+        let (status, etag, body) = handler_json_and_etag(response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["assigned_layout_id"], default_layout.id);
+        let next_change = body["next_change_at"].as_str().expect("next_change_at");
+        assert!(crate::content_expiry::parse_timestamp_utc(next_change).unwrap() > Utc::now());
+        if let Some(items) = body.pointer("/layout_set/items").and_then(|value| value.as_array()) {
+            let ids: Vec<_> = items.iter().filter_map(|item| item["layout_id"].as_str()).collect();
+            assert!(ids.contains(&live_slide.id.as_str()) || ids.contains(&default_layout.id.as_str()));
+            assert!(!ids.contains(&future_slide.id.as_str()));
+        }
+
+        crate::response_cache::set_ttl_for_test(Duration::from_secs(30));
+        let etag = etag.expect("etag");
+        let matched = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            inm_headers(Some(&token), &etag),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("cached config");
+        assert_eq!(matched.status(), StatusCode::NOT_MODIFIED);
+
+        let mut soon = default_layout.clone();
+        soon.expires_at = Some((Utc::now() + chrono::Duration::seconds(1)).to_rfc3339());
+        repository.save_layout(&soon).await.expect("short expiry");
+        crate::response_cache::invalidate_all();
+        let first = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            client_headers(&token),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("config before expiry");
+        let (_, first_etag, first_body) = handler_json_and_etag(first).await;
+        assert_eq!(first_body["assigned_layout_id"], default_layout.id);
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let after = get_client_display_config(
+            State(repository),
+            Extension(auth),
+            inm_headers(Some(&token), first_etag.as_deref().unwrap_or("")),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("config after next_change_at");
+        assert_ne!(after.status(), StatusCode::NOT_MODIFIED);
+        let (_, _, after_body) = handler_json_and_etag(after).await;
+        assert_ne!(after_body["assigned_layout_id"], default_layout.id);
+        crate::response_cache::reset_for_test();
+    }
+
+    #[tokio::test]
+    async fn response_cache_invalidation_and_ttl_refresh_layout_and_assignment() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _cache_lock = crate::response_cache::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::response_cache::reset_for_test();
+
+        let repository = crate::test_db::repo().await;
+        let token = "g".repeat(32);
+        let client_id = "etag-invalidate-client";
+        register_checkin_client(&repository, client_id, &token).await;
+        let layout = sample_layout("etag-layout-2", "Original");
+        repository.save_layout(&layout).await.expect("save layout");
+        repository
+            .set_client_assignment(client_id, Some(&layout.id))
+            .await
+            .expect("assign layout");
+
+        let auth = crate::auth::AuthState::from_env();
+        let headers = client_headers(&token);
+        let first = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("display config");
+        let (_, etag, body) = handler_json_and_etag(first).await;
+        let etag = etag.expect("etag");
+        assert_eq!(body["layout"]["name"], "Original");
+
+        repository
+            .set_client_assignment(client_id, None)
+            .await
+            .expect("unassign in database");
+        let stale = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("cached display config");
+        let (_, _, stale_body) = handler_json_and_etag(stale).await;
+        assert_eq!(
+            stale_body["assigned_layout_id"], layout.id,
+            "cache hit must serve the cached assignment without rebuilding from Postgres"
+        );
+
+        crate::response_cache::invalidate_client(client_id);
+        let after_assignment = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            inm_headers(Some(&token), &etag),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("display config after assignment invalidation");
+        let (status, new_etag, body) = handler_json_and_etag(after_assignment).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(new_etag.as_deref(), Some(etag.as_str()));
+        assert!(body["assigned_layout_id"].is_null());
+
+        repository
+            .set_client_assignment(client_id, Some(&layout.id))
+            .await
+            .expect("reassign");
+        crate::response_cache::invalidate_client(client_id);
+        let assigned = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("reassigned display config");
+        let (_, assigned_etag, _) = handler_json_and_etag(assigned).await;
+        let assigned_etag = assigned_etag.expect("assigned etag");
+
+        let mut published = layout.clone();
+        published.name = "Published".to_string();
+        repository
+            .save_layout(&published)
+            .await
+            .expect("save published layout");
+        publish_snapshot(
+            &repository,
+            &published.id,
+            &published,
+            Some("tester"),
+            None,
+            None,
+        )
+        .await
+        .expect("publish");
+        let after_publish = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            inm_headers(Some(&token), &assigned_etag),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("display config after publish");
+        let (status, _, body) = handler_json_and_etag(after_publish).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["layout"]["name"], "Published");
+
+        let player = get_player_layout(
+            State(repository.clone()),
+            HeaderMap::new(),
+            Path(published.id.clone()),
+        )
+        .await
+        .expect("player layout after publish");
+        let (_, player_etag, player_body) = handler_json_and_etag(player).await;
+        assert_eq!(player_body["name"], "Published");
+        let player_etag = player_etag.expect("player etag");
+
+        let mut renamed = published.clone();
+        renamed.name = "Edited".to_string();
+        repository.save_layout(&renamed).await.expect("edit layout");
+        crate::response_cache::invalidate_layout(&renamed.id);
+        let after_edit = get_player_layout(
+            State(repository.clone()),
+            inm_headers(None, &player_etag),
+            Path(renamed.id.clone()),
+        )
+        .await
+        .expect("player layout after edit");
+        let (status, _, body) = handler_json_and_etag(after_edit).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["name"], "Edited");
+
+        crate::response_cache::set_ttl_for_test(Duration::from_millis(40));
+        let primed = get_player_layout(
+            State(repository.clone()),
+            HeaderMap::new(),
+            Path(renamed.id.clone()),
+        )
+        .await
+        .expect("prime layout cache");
+        let (_, ttl_etag, _) = handler_json_and_etag(primed).await;
+        let ttl_etag = ttl_etag.expect("ttl etag");
+        let mut expired_edit = renamed.clone();
+        expired_edit.name = "After TTL".to_string();
+        repository
+            .save_layout(&expired_edit)
+            .await
+            .expect("edit without invalidation");
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let after_ttl = get_player_layout(
+            State(repository),
+            inm_headers(None, &ttl_etag),
+            Path(expired_edit.id),
+        )
+        .await
+        .expect("player layout after ttl");
+        let (status, _, body) = handler_json_and_etag(after_ttl).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["name"], "After TTL");
+        crate::response_cache::reset_for_test();
+    }
+
+    fn command_admin() -> crate::middleware::AuthenticatedPrincipal {
+        crate::middleware::AuthenticatedPrincipal {
+            username: "fleet-admin".to_string(),
+            role: "admin".to_string(),
+        }
+    }
+
+    fn command_operator() -> crate::middleware::AuthenticatedPrincipal {
+        crate::middleware::AuthenticatedPrincipal {
+            username: "fleet-operator".to_string(),
+            role: "operator".to_string(),
+        }
+    }
+
+    async fn register_command_client(repository: &ClientRepository, client_id: &str, token: &str) {
+        register_checkin_client(repository, client_id, token).await;
+    }
+
+    fn command_token_headers(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "X-SCREENTRA-CLIENT-TOKEN",
+            token.parse().expect("client token header"),
+        );
+        headers
+    }
+
+    #[test]
+    fn client_command_ttl_defaults_and_bounds() {
+        assert_eq!(resolve_client_command_ttl("reload_layout", None).unwrap(), 180);
+        assert_eq!(
+            resolve_client_command_ttl("update_client", None).unwrap(),
+            7 * 24 * 3600
+        );
+        assert_eq!(resolve_client_command_ttl("reload_layout", Some(3600)).unwrap(), 3600);
+        assert!(resolve_client_command_ttl("reload_layout", Some(0)).is_err());
+        assert!(resolve_client_command_ttl("reload_layout", Some(7 * 24 * 3600 + 1)).is_err());
+    }
+
+    #[tokio::test]
+    async fn client_command_history_queues_fifo_correlates_results_and_cancels() {
+        let repository = crate::test_db::repo().await;
+        let token = "e".repeat(32);
+        let client_id = "command-history-client";
+        register_command_client(&repository, client_id, &token).await;
+
+        let first = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "reload_layout".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue first")
+        .0;
+        let second = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "refresh_cache".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue second")
+        .0;
+        assert!(first.command_id.is_some());
+        assert_ne!(first.command_id, second.command_id);
+
+        let history = list_client_commands(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(ClientCommandHistoryQuery { limit: Some(10) }),
+        )
+        .await
+        .expect("history")
+        .0;
+        assert_eq!(history["count"], 2);
+        assert_eq!(history["commands"][0]["action"], "refresh_cache");
+        assert_eq!(history["commands"][1]["action"], "reload_layout");
+        assert_eq!(history["commands"][1]["status"], "queued");
+        assert_eq!(history["commands"][1]["requested_by"], "fleet-admin");
+
+        let delivered = get_client_command(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("poll")
+        .0
+        .expect("first command");
+        assert_eq!(delivered.action, "reload_layout");
+        assert_eq!(delivered.command_id, first.command_id);
+
+        let _ = acknowledge_client_command(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("ack first");
+
+        let payload: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+            "last_command_result": {
+                "action": "reload_layout",
+                "ok": true,
+                "command_id": first.command_id,
+                "finished_at": Utc::now().to_rfc3339(),
+                "message": "reloaded"
+            }
+        }))
+        .expect("result payload");
+        let state = RuntimeState::postgres(repository.postgres_store());
+        let _ = register_client(
+            State(state),
+            HeaderMap::new(),
+            Uri::from_static("/api/clients/register"),
+            Json(payload),
+        )
+        .await
+        .expect("report result");
+
+        let after_result = list_client_commands(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(ClientCommandHistoryQuery { limit: Some(10) }),
+        )
+        .await
+        .expect("history after result")
+        .0;
+        let first_row = after_result["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == first.command_id.clone().unwrap())
+            .expect("first history row");
+        assert_eq!(first_row["status"], "succeeded");
+        assert_eq!(first_row["result"]["ok"], true);
+
+        let delivered_second = get_client_command(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("poll second")
+        .0
+        .expect("second command");
+        assert_eq!(delivered_second.action, "refresh_cache");
+        let _ = acknowledge_client_command(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("ack second");
+
+        let legacy_payload: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+            "last_command_result": {
+                "action": "refresh_cache",
+                "ok": false,
+                "finished_at": Utc::now().to_rfc3339(),
+                "message": "legacy client omitted command_id"
+            }
+        }))
+        .expect("legacy result payload");
+        let state = RuntimeState::postgres(repository.postgres_store());
+        let _ = register_client(
+            State(state),
+            HeaderMap::new(),
+            Uri::from_static("/api/clients/register"),
+            Json(legacy_payload),
+        )
+        .await
+        .expect("legacy result");
+        let after_legacy = list_client_commands(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(ClientCommandHistoryQuery { limit: Some(10) }),
+        )
+        .await
+        .expect("history after legacy")
+        .0;
+        let second_row = after_legacy["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == second.command_id.clone().unwrap())
+            .expect("second history row");
+        assert_eq!(second_row["status"], "failed");
+
+        let queued = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "restart_renderer".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue cancel target")
+        .0;
+        let cancelled = cancel_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path((client_id.to_string(), queued.command_id.clone().unwrap())),
+        )
+        .await
+        .expect("cancel queued")
+        .0;
+        assert_eq!(cancelled["cancelled"], true);
+
+        let forbidden = cancel_client_command(
+            State(repository.clone()),
+            Extension(command_operator()),
+            Path((client_id.to_string(), queued.command_id.clone().unwrap())),
+        )
+        .await
+        .expect_err("operator cannot cancel");
+        assert_eq!(forbidden.0, StatusCode::FORBIDDEN);
+
+        let queued_ro = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "restart_kiosk".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue read-only cancel target")
+        .0;
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let maint = crate::maintenance::TestGuard::activate();
+        maint.enable(Some("command cancel"));
+        let blocked = cancel_client_command(
+            State(repository),
+            Extension(command_admin()),
+            Path((client_id.to_string(), queued_ro.command_id.unwrap())),
+        )
+        .await
+        .expect_err("read-only blocks cancel");
+        assert_eq!(blocked.0, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn longer_lived_update_client_survives_legacy_ttl_and_expires_after_deadline() {
+        let repository = crate::test_db::repo().await;
+        let token = "f".repeat(32);
+        let client_id = "command-ttl-client";
+        register_command_client(&repository, client_id, &token).await;
+        let queued = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "update_client".into(),
+                payload: None,
+                ttl_seconds: None,
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue update")
+        .0;
+        let expires = chrono::DateTime::parse_from_rfc3339(queued.expires_at.as_deref().unwrap())
+            .unwrap()
+            .with_timezone(&Utc);
+        let requested = chrono::DateTime::parse_from_rfc3339(&queued.requested_at)
+            .unwrap()
+            .with_timezone(&Utc);
+        assert!(expires.signed_duration_since(requested).num_seconds() > 180);
+
+        repository
+            .postgres_store()
+            .client_for_tests()
+            .await
+            .execute(
+                "UPDATE client_command_log SET expires_at=$2 WHERE id=$1",
+                &[&queued.command_id.clone().unwrap(), &"2020-01-01T00:00:00Z"],
+            )
+            .await
+            .expect("force expiry");
+        let delivered = get_client_command(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            command_token_headers(&token),
+        )
+        .await
+        .expect("poll expired")
+        .0;
+        assert!(delivered.is_none());
+        let history = list_client_commands(
+            State(repository),
+            Path(client_id.to_string()),
+            Query(ClientCommandHistoryQuery { limit: Some(5) }),
+        )
+        .await
+        .expect("expired history")
+        .0;
+        assert_eq!(history["commands"][0]["status"], "expired");
+    }
+
+    async fn register_watchdog_client(
+        repository: &ClientRepository,
+        client_id: &str,
+        token: &str,
+        watchdog: Option<serde_json::Value>,
+    ) {
+        let mut payload = serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+            "displays": [{
+                "display_index": 0,
+                "connector": "HDMI-A-1",
+                "label": "Main",
+                "width": 1920,
+                "height": 1080,
+                "enabled": true
+            }]
+        });
+        if let Some(watchdog) = watchdog {
+            payload
+                .as_object_mut()
+                .unwrap()
+                .insert("watchdog".to_string(), watchdog);
+        }
+        let parsed: ClientRegisterRequest =
+            serde_json::from_value(payload).expect("register payload");
+        let state = RuntimeState::postgres(repository.postgres_store());
+        let _ = register_client(
+            State(state),
+            HeaderMap::new(),
+            Uri::from_static("/api/clients/register"),
+            Json(parsed),
+        )
+        .await
+        .expect("register");
+    }
+
+    #[tokio::test]
+    async fn register_persists_watchdog_health_and_ignores_invalid_entries() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+        let _buffer = crate::heartbeat_buffer::TEST_LOCK.lock().await;
+
+        let repository = crate::test_db::repo().await;
+        let token = "w".repeat(32);
+        let client_id = "watchdog-health-client";
+        register_watchdog_client(&repository, client_id, &token, None).await;
+        let (_, _, displays) = repository
+            .list_client_displays(client_id)
+            .await
+            .expect("legacy displays");
+        assert_eq!(displays.len(), 1);
+        assert!(displays[0].health.is_none());
+        assert!(!displays[0].watchdog_static);
+
+        register_watchdog_client(
+            &repository,
+            client_id,
+            &token,
+            Some(serde_json::json!({
+                "displays": [
+                    {
+                        "display": 0,
+                        "health": "blank",
+                        "since": "2026-12-27T06:00:00Z",
+                        "last_recovery_at": "2026-12-27T06:03:00Z",
+                        "recoveries_last_hour": 1,
+                        "reason": "near-uniform frame"
+                    },
+                    { "display": 0, "health": "sparkling" }
+                ],
+                "updated_at": "2026-12-27T06:03:00Z"
+            })),
+        )
+        .await;
+        let listed = list_client_displays(
+            State(repository.clone()),
+            Extension(crate::auth::AuthState::from_env()),
+            {
+                let mut headers = HeaderMap::new();
+                headers.insert(
+                    "X-SCREENTRA-CLIENT-TOKEN",
+                    token.parse().expect("token header"),
+                );
+                headers
+            },
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("list displays")
+        .0;
+        assert_eq!(listed[0].health.as_deref(), Some("blank"));
+        assert_eq!(listed[0].health_since.as_deref(), Some("2026-12-27T06:00:00Z"));
+        assert_eq!(
+            listed[0].watchdog_last_recovery.as_deref(),
+            Some("2026-12-27T06:03:00Z")
+        );
+        assert_eq!(listed[0].watchdog_reason.as_deref(), Some("near-uniform frame"));
+        assert!(!listed[0].watchdog_static);
+
+        repository
+            .set_display_watchdog_static(client_id, 0, true)
+            .await
+            .expect("set static");
+        register_watchdog_client(
+            &repository,
+            client_id,
+            &token,
+            Some(serde_json::json!({
+                "displays": [{
+                    "display": 0,
+                    "health": "ok",
+                    "since": null,
+                    "last_recovery_at": "2026-12-27T06:03:00Z"
+                }],
+                "updated_at": "2026-12-27T06:04:00Z"
+            })),
+        )
+        .await;
+        let (_, _, displays) = repository
+            .list_client_displays(client_id)
+            .await
+            .expect("after ok");
+        assert_eq!(displays[0].health.as_deref(), Some("ok"));
+        assert!(displays[0].watchdog_static, "heartbeats must not clear watchdog_static");
+    }
+
+    #[tokio::test]
+    async fn player_config_sets_dynamic_and_watchdog_static_hints() {
+        let _env_lock = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _cache_lock = crate::response_cache::TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        crate::response_cache::reset_for_test();
+        let _env = CheckinEnvGuard::clear();
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        let _maint = crate::maintenance::TestGuard::activate();
+        let _buffer = crate::heartbeat_buffer::TEST_LOCK.lock().await;
+
+        let repository = crate::test_db::repo().await;
+        let token = "d".repeat(32);
+        let client_id = "watchdog-dynamic-client";
+        register_watchdog_client(&repository, client_id, &token, None).await;
+
+        let mut static_layout = sample_layout("watchdog-static-layout", "Static");
+        static_layout.widgets = vec![Widget {
+            id: "text-1".into(),
+            widget_type: WidgetType::Text,
+            x: 0.0,
+            y: 0.0,
+            w: 50.0,
+            h: 20.0,
+            z: 0,
+            props: serde_json::json!({"text": "Lobby"}),
+        }];
+        let mut video_layout = sample_layout("watchdog-video-layout", "Video");
+        video_layout.widgets = vec![Widget {
+            id: "video-1".into(),
+            widget_type: WidgetType::Video,
+            x: 0.0,
+            y: 0.0,
+            w: 100.0,
+            h: 100.0,
+            z: 0,
+            props: serde_json::json!({"url": "/uploads/videos/clip.mp4"}),
+        }];
+        let mut slide_a = sample_layout("watchdog-slide-a", "Slide A");
+        slide_a.widgets = vec![Widget {
+            id: "slide-a-text".into(),
+            widget_type: WidgetType::Text,
+            x: 0.0,
+            y: 0.0,
+            w: 50.0,
+            h: 20.0,
+            z: 0,
+            props: serde_json::json!({"text": "A"}),
+        }];
+        let mut slide_b = sample_layout("watchdog-slide-b", "Slide B");
+        slide_b.widgets = vec![Widget {
+            id: "slide-b-text".into(),
+            widget_type: WidgetType::Text,
+            x: 0.0,
+            y: 0.0,
+            w: 50.0,
+            h: 20.0,
+            z: 0,
+            props: serde_json::json!({"text": "B"}),
+        }];
+        for layout in [&static_layout, &video_layout, &slide_a, &slide_b] {
+            repository.save_layout(layout).await.expect("save layout");
+        }
+        repository
+            .set_display_layout(client_id, 0, Some(&static_layout.id))
+            .await
+            .expect("assign static");
+
+        let auth = crate::auth::AuthState::from_env();
+        let headers = client_headers(&token);
+        let static_config = json_from_handler_response(
+            get_client_display_config(
+                State(repository.clone()),
+                Extension(auth.clone()),
+                headers.clone(),
+                Path((client_id.to_string(), 0)),
+            )
+            .await
+            .expect("static config"),
+        )
+        .await;
+        assert_eq!(static_config["dynamic"], false);
+        assert_eq!(static_config["watchdog_static"], false);
+
+        repository
+            .set_display_layout(client_id, 0, Some(&video_layout.id))
+            .await
+            .expect("assign video");
+        crate::response_cache::reset_for_test();
+        let video_config = json_from_handler_response(
+            get_client_display_config(
+                State(repository.clone()),
+                Extension(auth.clone()),
+                headers.clone(),
+                Path((client_id.to_string(), 0)),
+            )
+            .await
+            .expect("video config"),
+        )
+        .await;
+        assert_eq!(video_config["dynamic"], true);
+
+        let set = LayoutSetWithItems {
+            id: "watchdog-set".into(),
+            name: "Watchdog set".into(),
+            shuffle: false,
+            dwell_secs: 15,
+            items: vec![
+                LayoutSetEntry {
+                    id: "watchdog-set-a".into(),
+                    layout_set_id: "watchdog-set".into(),
+                    layout_id: slide_a.id.clone(),
+                    position: 0,
+                    interval_secs: Some(15),
+                    transition: None,
+                    publish_at: None,
+                    expires_at: None,
+                },
+                LayoutSetEntry {
+                    id: "watchdog-set-b".into(),
+                    layout_set_id: "watchdog-set".into(),
+                    layout_id: slide_b.id.clone(),
+                    position: 1,
+                    interval_secs: Some(15),
+                    transition: None,
+                    publish_at: None,
+                    expires_at: None,
+                },
+            ],
+            created_at: Utc::now().to_rfc3339(),
+            updated_at: Utc::now().to_rfc3339(),
+        };
+        repository.create_layout_set(&set).await.expect("create set");
+        repository
+            .set_display_layout(client_id, 0, Some(&slide_a.id))
+            .await
+            .expect("assign set page");
+        crate::response_cache::reset_for_test();
+        let set_config = json_from_handler_response(
+            get_client_display_config(
+                State(repository.clone()),
+                Extension(auth.clone()),
+                headers.clone(),
+                Path((client_id.to_string(), 0)),
+            )
+            .await
+            .expect("set config"),
+        )
+        .await;
+        assert_eq!(set_config["dynamic"], true);
+
+        let first = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("cached config");
+        let (_, etag, _) = handler_json_and_etag(first).await;
+        let etag = etag.expect("etag");
+
+        let toggled = set_client_display_watchdog_static(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path((client_id.to_string(), 0)),
+            Json(DisplayWatchdogStaticRequest {
+                watchdog_static: true,
+            }),
+        )
+        .await
+        .expect("toggle static")
+        .0;
+        assert_eq!(toggled["watchdog_static"], true);
+
+        let after = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            inm_headers(Some(&token), &etag),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("config after toggle");
+        let (status, new_etag, body) = handler_json_and_etag(after).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(new_etag.as_deref(), Some(etag.as_str()));
+        assert_eq!(body["watchdog_static"], true);
+        crate::response_cache::reset_for_test();
+    }
+
+    fn gzip_diagnostics_bytes(payload: &[u8]) -> Vec<u8> {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        use std::io::Write;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
+    #[test]
+    fn sanitized_command_result_keeps_diagnostics_bundle_fields() {
+        let sanitized = sanitized_command_result(&serde_json::json!({
+            "action": "pull_logs",
+            "ok": true,
+            "message": "uploaded",
+            "bundle_id": "bundle-1",
+            "size_bytes": 1234,
+            "redaction_count": 4,
+            "included_sources": ["heartbeat-journal", "actor-journal"],
+            "warnings": ["kiosk-log unavailable"],
+            "secret": "should-drop"
+        }));
+        assert_eq!(sanitized["bundle_id"], "bundle-1");
+        assert_eq!(sanitized["size_bytes"], 1234);
+        assert_eq!(sanitized["redaction_count"], 4);
+        assert_eq!(sanitized["included_sources"][0], "heartbeat-journal");
+        assert!(sanitized.get("secret").is_none());
+    }
+
+    #[tokio::test]
+    async fn pull_logs_and_clear_cache_commands_are_queued_and_audited() {
+        let repository = crate::test_db::repo().await;
+        let token = "d".repeat(32);
+        let client_id = "diagnostics-command-client";
+        register_command_client(&repository, client_id, &token).await;
+
+        let pulled = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "pull_logs".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue pull_logs")
+        .0;
+        assert_eq!(pulled.action, "pull_logs");
+
+        let cleared = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "clear_cache".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue clear_cache")
+        .0;
+        assert_eq!(cleared.action, "clear_cache");
+
+        let events = repository.list_audit_events(50).await.expect("audit");
+        assert!(events.iter().any(|event| event.event_type == "client_pull_logs" && event.outcome == "success"));
+        assert!(events.iter().any(|event| event.event_type == "client_clear_cache" && event.outcome == "success"));
+        assert!(events.iter().any(|event| event.event_type == "client_command_create"));
+    }
+
+    #[tokio::test]
+    async fn diagnostics_bundle_upload_list_download_retention_and_auth() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        let data_root = std::env::temp_dir().join(format!("screentra-diag-bundles-{}", Uuid::new_v4()));
+        let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
+        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &data_root); }
+
+        let repository = crate::test_db::repo().await;
+        let token = "e".repeat(32);
+        let other = "f".repeat(32);
+        let client_id = "diagnostics-bundle-client";
+        register_command_client(&repository, client_id, &token).await;
+        register_command_client(&repository, "diagnostics-bundle-other", &other).await;
+
+        let queued = set_client_command(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path(client_id.to_string()),
+            Json(CommandRequest {
+                action: "pull_logs".into(),
+                payload: None,
+                ttl_seconds: Some(600),
+                _requested_by: None,
+            }),
+        )
+        .await
+        .expect("queue pull_logs")
+        .0;
+
+        let unauthorized = crate::client_diagnostics::upload_diagnostics_bundle(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(crate::client_diagnostics::DiagnosticsBundleQuery { command_id: queued.command_id.clone() }),
+            HeaderMap::new(),
+            axum::body::Bytes::from(gzip_diagnostics_bytes(b"hello")),
+        )
+        .await
+        .expect_err("missing token");
+        assert_eq!(unauthorized.0, StatusCode::UNAUTHORIZED);
+
+        let wrong = crate::client_diagnostics::upload_diagnostics_bundle(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(crate::client_diagnostics::DiagnosticsBundleQuery { command_id: queued.command_id.clone() }),
+            command_token_headers(&other),
+            axum::body::Bytes::from(gzip_diagnostics_bytes(b"hello")),
+        )
+        .await
+        .expect_err("other client token");
+        assert_eq!(wrong.0, StatusCode::UNAUTHORIZED);
+
+        let plain = crate::client_diagnostics::upload_diagnostics_bundle(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(crate::client_diagnostics::DiagnosticsBundleQuery { command_id: None }),
+            command_token_headers(&token),
+            axum::body::Bytes::from_static(b"not-gzip"),
+        )
+        .await
+        .expect_err("plain body");
+        assert_eq!(plain.0, StatusCode::BAD_REQUEST);
+
+        let oversized = vec![0x1f, 0x8b];
+        let mut huge = oversized;
+        huge.extend(std::iter::repeat(0u8).take(crate::client_diagnostics::MAX_BUNDLE_BYTES));
+        let too_big = crate::client_diagnostics::upload_diagnostics_bundle(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(crate::client_diagnostics::DiagnosticsBundleQuery { command_id: None }),
+            command_token_headers(&token),
+            axum::body::Bytes::from(huge),
+        )
+        .await
+        .expect_err("oversized");
+        assert_eq!(too_big.0, StatusCode::PAYLOAD_TOO_LARGE);
+
+        let uploaded = crate::client_diagnostics::upload_diagnostics_bundle(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+            Query(crate::client_diagnostics::DiagnosticsBundleQuery { command_id: queued.command_id.clone() }),
+            command_token_headers(&token),
+            axum::body::Bytes::from(gzip_diagnostics_bytes(b"redacted logs")),
+        )
+        .await
+        .expect("upload")
+        .0;
+        let bundle_id = uploaded["bundle_id"].as_str().unwrap().to_string();
+        assert_eq!(uploaded["command_id"], queued.command_id.clone().unwrap());
+        assert!(uploaded["size_bytes"].as_u64().unwrap() > 0);
+
+        let listed = crate::client_diagnostics::list_diagnostics_bundles(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("list")
+        .0;
+        assert_eq!(listed["count"], 1);
+        assert_eq!(listed["bundles"][0]["bundle_id"], bundle_id);
+        assert_eq!(listed["bundles"][0]["requested_by"], "fleet-admin");
+
+        let download = crate::client_diagnostics::download_diagnostics_bundle(
+            State(repository.clone()),
+            Extension(command_admin()),
+            Path((client_id.to_string(), bundle_id.clone())),
+        )
+        .await
+        .expect("download");
+        assert_eq!(
+            download.headers().get(axum::http::header::CONTENT_DISPOSITION).and_then(|v| v.to_str().ok()).unwrap_or(""),
+            format!("attachment; filename=\"{bundle_id}.tar.gz\"")
+        );
+
+        let events = repository.list_audit_events(50).await.expect("audit");
+        assert!(events.iter().any(|event| event.event_type == "client_diagnostics_download" && event.outcome == "success"));
+
+        repository
+            .insert_diagnostics_bundle(
+                "expired-bundle",
+                client_id,
+                None,
+                "expired-bundle.tar.gz",
+                12,
+                "abc",
+                "2020-01-01T00:00:00Z",
+                "2020-01-02T00:00:00Z",
+                Some("fleet-admin"),
+            )
+            .await
+            .expect("insert expired");
+        let expired_path = data_root.join("client-diagnostics").join(client_id).join("expired-bundle.tar.gz");
+        std::fs::create_dir_all(expired_path.parent().unwrap()).unwrap();
+        std::fs::write(&expired_path, gzip_diagnostics_bytes(b"old")).unwrap();
+        let listed_after = crate::client_diagnostics::list_diagnostics_bundles(
+            State(repository.clone()),
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("list after prune")
+        .0;
+        assert_eq!(listed_after["count"], 1);
+        assert!(!expired_path.exists());
+
+        if let Some(value) = old_data_dir {
+            unsafe { std::env::set_var("SIGNAGE_DATA_DIR", value); }
+        } else {
+            unsafe { std::env::remove_var("SIGNAGE_DATA_DIR"); }
+        }
+        let _ = std::fs::remove_dir_all(&data_root);
+    }
+
+    #[tokio::test]
+    async fn prefetch_manifest_is_optional_on_config_and_by_hash_supports_range() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        let _env = CheckinEnvGuard::clear();
+        let data_root = std::env::temp_dir().join(format!("screentra-prefetch-{}", Uuid::new_v4()));
+        let old_data_dir = std::env::var_os("SIGNAGE_DATA_DIR");
+        unsafe {
+            std::env::set_var("SIGNAGE_DATA_DIR", &data_root);
+        }
+        std::fs::create_dir_all(data_root.join("uploads/images")).unwrap();
+        std::fs::create_dir_all(data_root.join("trash")).unwrap();
+
+        let state = crate::test_db::runtime_state().await;
+        let repository = state.client_repository();
+        let token = "p".repeat(32);
+        let client_id = "prefetch-client";
+        register_checkin_client(&repository, client_id, &token).await;
+        let payload: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+            "displays": [{
+                "display_index": 0,
+                "connector": "HDMI-A-1",
+                "label": "Main",
+                "width": 1920,
+                "height": 1080,
+                "enabled": true
+            }]
+        }))
+        .unwrap();
+        let _ = register_client(
+            State(state.clone()),
+            HeaderMap::new(),
+            Uri::from_static("/api/clients/register"),
+            Json(payload),
+        )
+        .await;
+
+        crate::media_catalog::store_hashed_bytes(
+            &state.postgres_store(),
+            "images",
+            "prefetch.png",
+            Some("prefetch.png"),
+            "png",
+            b"prefetch-bytes",
+        )
+        .await
+        .unwrap();
+        let digest = crate::media_catalog::sha256_bytes(b"prefetch-bytes");
+        let mut layout = sample_layout("prefetch-layout", "Prefetch Layout");
+        layout.widgets = vec![Widget {
+            id: "img-1".to_string(),
+            widget_type: WidgetType::Image,
+            x: 0.0,
+            y: 0.0,
+            w: 50.0,
+            h: 50.0,
+            z: 1,
+            props: serde_json::json!({"url": "/uploads/images/prefetch.png"}),
+        }];
+        repository.save_layout(&layout).await.unwrap();
+        repository
+            .set_display_layout(client_id, 0, Some(&layout.id))
+            .await
+            .unwrap();
+        repository
+            .set_client_assignment(client_id, Some(&layout.id))
+            .await
+            .unwrap();
+
+        crate::response_cache::reset_for_test();
+        let auth = crate::auth::AuthState::from_env();
+        let headers = client_headers(&token);
+        let config = get_client_display_config(
+            State(repository.clone()),
+            Extension(auth.clone()),
+            headers.clone(),
+            Path((client_id.to_string(), 0)),
+        )
+        .await
+        .expect("display config");
+        let (status, _, body) = handler_json_and_etag(config).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["client_id"], client_id);
+        assert!(body.get("layout").is_some());
+        assert!(body.get("next_checkin_seconds").is_some());
+        let assets = body["prefetch_assets"].as_array().expect("prefetch_assets");
+        assert_eq!(assets.len(), 1);
+        assert_eq!(assets[0]["sha256"], digest);
+        assert_eq!(assets[0]["url"], format!("/media/by-hash/{digest}"));
+        assert!(body["prefetch_manifest_version"].as_str().unwrap().len() == 64);
+        assert_eq!(body["prefetch_lookahead_hours"], 24);
+        assert_eq!(body["prefetch_quiet_window"]["quiet_mbps"], 8.0);
+        assert_eq!(body["prefetch_quiet_window"]["normal_mbps"], 2.0);
+
+        let client_config = get_client_config(
+            State(repository.clone()),
+            Extension(auth),
+            headers,
+            Path(client_id.to_string()),
+        )
+        .await
+        .expect("client config");
+        let (_, _, client_body) = handler_json_and_etag(client_config).await;
+        assert!(client_body.get("prefetch_assets").is_some());
+        assert!(client_body.get("assigned_layout_id").is_some());
+
+        let full =
+            serve_media_by_hash(State(state.clone()), HeaderMap::new(), Path(digest.clone())).await;
+        assert_eq!(full.status(), StatusCode::OK);
+        assert_eq!(
+            full.headers()
+                .get(axum::http::header::ETAG)
+                .and_then(|value| value.to_str().ok()),
+            Some(format!("\"{digest}\"").as_str())
+        );
+        assert_eq!(
+            full.headers()
+                .get(axum::http::header::CACHE_CONTROL)
+                .and_then(|value| value.to_str().ok()),
+            Some("public, max-age=31536000, immutable")
+        );
+        let full_len = full
+            .headers()
+            .get(axum::http::header::CONTENT_LENGTH)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_string);
+        let full_bytes = axum::body::to_bytes(full.into_body(), 1024).await.unwrap();
+        assert_eq!(&full_bytes[..], b"prefetch-bytes");
+        assert_eq!(full_len.as_deref(), Some("14"));
+
+        let mut range_headers = HeaderMap::new();
+        range_headers.insert(axum::http::header::RANGE, "bytes=0-3".parse().unwrap());
+        let partial =
+            serve_media_by_hash(State(state.clone()), range_headers, Path(digest.clone())).await;
+        assert_eq!(partial.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(
+            partial
+                .headers()
+                .get(axum::http::header::CONTENT_RANGE)
+                .and_then(|value| value.to_str().ok()),
+            Some("bytes 0-3/14")
+        );
+        let partial_bytes = axum::body::to_bytes(partial.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(&partial_bytes[..], b"pref");
+
+        let missing = serve_media_by_hash(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("ab".repeat(32)),
+        )
+        .await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        let traversal = serve_media_by_hash(
+            State(state.clone()),
+            HeaderMap::new(),
+            Path("../etc/passwd".to_string()),
+        )
+        .await;
+        assert_eq!(traversal.status(), StatusCode::NOT_FOUND);
+
+        let settings = get_prefetch_settings(State(repository.clone())).await;
+        assert_eq!(settings.0.lookahead_hours, 24);
+        let saved = put_prefetch_settings(
+            State(repository.clone()),
+            Json(crate::prefetch::PrefetchSettings {
+                lookahead_hours: 12,
+                quiet_start: Some("22:00".into()),
+                quiet_end: Some("06:00".into()),
+                quiet_mbps: 8.0,
+                normal_mbps: 2.0,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved.0.lookahead_hours, 12);
+
+        let summary = get_client_prefetch_summary(State(repository.clone()), None, Path(client_id.to_string()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(summary["asset_count"], 1);
+        assert_eq!(summary["staged_status"], "not reported yet");
+
+        let staged: ClientRegisterRequest = serde_json::from_value(serde_json::json!({
+            "client_id": client_id,
+            "hostname": client_id,
+            "client_agent": true,
+            "client_auth_token": token,
+            "prefetch": {
+                "ready": 1,
+                "total": 1,
+                "bytes_ready": 14,
+                "bytes_total": 14,
+                "last_error": null,
+                "cache_bytes": 14,
+                "quota_bytes": 2147483648u64
+            }
+        }))
+        .unwrap();
+        let _ = register_client(
+            State(state.clone()),
+            HeaderMap::new(),
+            Uri::from_static("/api/clients/register"),
+            Json(staged),
+        )
+        .await;
+        let listed = connected_clients(
+            State(repository.clone()),
+            None,
+            Query(ClientListQuery::default()),
+        )
+        .await
+        .unwrap()
+        .0;
+        let listed_client = listed.iter().find(|client| client.id == client_id).unwrap();
+        assert_eq!(listed_client.prefetch.as_ref().unwrap()["ready"], 1);
+        let summary = get_client_prefetch_summary(State(repository), None, Path(client_id.to_string()))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(summary["staged_status"], "1 of 1 staged");
+        assert_eq!(summary["prefetch"]["cache_bytes"], 14);
+
+        if let Some(value) = old_data_dir {
+            unsafe {
+                std::env::set_var("SIGNAGE_DATA_DIR", value);
+            }
+        } else {
+            unsafe {
+                std::env::remove_var("SIGNAGE_DATA_DIR");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&data_root);
     }
 }
 
@@ -12322,6 +17621,8 @@ mod audit_validation_tests {
                 position: 0,
                 interval_secs: Some(0),
                 transition: None,
+                    publish_at: None,
+                    expires_at: None,
             }],
         };
         assert_eq!(validate_layout_set_values(&set), Err(StatusCode::BAD_REQUEST));
@@ -12417,6 +17718,7 @@ mod audit_validation_tests {
         }
         let _ = std::fs::remove_dir_all(root);
     }
+
 }
 
 #[derive(Clone)]
@@ -12432,7 +17734,8 @@ struct RateLimitLayerState {
 /// Returns 429 with `Retry-After: <secs>` when the bucket is exhausted.
 /// Buckets:
 /// - /api/files/*: 60 requests / 60 seconds / IP
-/// - client registration/polling traffic: 120 requests / 60 seconds / IP
+/// - client registration/polling traffic: 120 requests / 60 seconds / authenticated client id
+///   (source IP when the caller is unauthenticated)
 /// - authenticated client-control mutations: 30 requests / 60 seconds / IP
 /// - /api/interactive/submit, /api/data/submit: 60 requests / 60 seconds / IP each
 /// - /api/ics-proxy: 30 requests / 300 seconds / IP
@@ -12466,10 +17769,12 @@ async fn rate_limit_files_layer(
         return next.run(req).await;
     };
     let ip = crate::auth::client_ip(req.headers(), crate::auth::peer_addr(req.extensions()));
-    match layer_state
-        .limiter
-        .check(&format!("{}:{}", bucket, ip), policy)
-    {
+    let (req, key) = if bucket == "clients" {
+        clients_rate_limit_key(req, &layer_state, &ip).await
+    } else {
+        (req, format!("{}:{}", bucket, ip))
+    };
+    match layer_state.limiter.check(&key, policy) {
         crate::rate_limit::Decision::Allow => next.run(req).await,
         crate::rate_limit::Decision::Deny { retry_after_secs } => {
             if bucket == "client_control" {
@@ -12501,6 +17806,87 @@ async fn rate_limit_files_layer(
                 .into_response()
         }
     }
+}
+
+fn client_id_from_clients_path(path: &str) -> Option<String> {
+    let rest = path.strip_prefix("/api/clients/")?;
+    let id = rest.split('/').next().unwrap_or("");
+    if id.is_empty()
+        || matches!(
+            id,
+            "register" | "search" | "assign-bulk" | "command-bulk" | "diagnostics" | "virtual"
+        )
+    {
+        None
+    } else {
+        Some(id.to_string())
+    }
+}
+
+fn client_token_from_request(headers: &HeaderMap, body: Option<&[u8]>) -> Option<String> {
+    if let Some(token) = headers
+        .get("X-SCREENTRA-CLIENT-TOKEN")
+        .and_then(|value| value.to_str().ok())
+        .filter(|value| (32..=256).contains(&value.len()) && value.is_ascii())
+    {
+        return Some(token.to_string());
+    }
+    let body = body?;
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    value
+        .get("client_auth_token")
+        .and_then(|token| token.as_str())
+        .filter(|token| (32..=256).contains(&token.len()) && token.is_ascii())
+        .map(str::to_string)
+}
+
+async fn clients_rate_limit_key(
+    req: axum::extract::Request,
+    layer_state: &RateLimitLayerState,
+    ip: &str,
+) -> (axum::extract::Request, String) {
+    let path = req.uri().path().to_string();
+    let mut client_id = client_id_from_clients_path(&path);
+    let mut body_bytes = None;
+    let req = if path == "/api/clients/register" {
+        let (parts, body) = req.into_parts();
+        match axum::body::to_bytes(body, 256 * 1024).await {
+            Ok(bytes) => {
+                if client_id.is_none() {
+                    client_id = serde_json::from_slice::<serde_json::Value>(&bytes)
+                        .ok()
+                        .and_then(|value| {
+                            value
+                                .get("client_id")
+                                .and_then(|id| id.as_str())
+                                .map(str::trim)
+                                .filter(|id| !id.is_empty())
+                                .map(str::to_string)
+                        });
+                }
+                body_bytes = Some(bytes.clone());
+                axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes))
+            }
+            Err(_) => axum::extract::Request::from_parts(parts, axum::body::Body::empty()),
+        }
+    } else {
+        req
+    };
+    if let (Some(client_id), Some(token)) = (
+        client_id,
+        client_token_from_request(req.headers(), body_bytes.as_deref()),
+    ) {
+        if crate::heartbeat_buffer::authenticated_client_id(
+            &layer_state.runtime_state.client_repository(),
+            &client_id,
+            &token,
+        )
+        .await
+        {
+            return (req, format!("clients:id:{client_id}"));
+        }
+    }
+    (req, format!("clients:{ip}"))
 }
 
 /// Tower layer that sets a Content-Security-Policy header on every response.
@@ -13765,6 +19151,7 @@ async fn set_virtual_client_layout(
     if updated == 0 {
         return Err((StatusCode::NOT_FOUND, "Virtual client not found".to_string()));
     }
+    crate::pg_notify::invalidate_client(&id).await;
     Ok(AxumJson(serde_json::json!({
         "client_id": id,
         "assigned_layout_id": req.layout_id,

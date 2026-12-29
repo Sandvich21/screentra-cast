@@ -19,6 +19,7 @@ import select
 import selectors
 import signal
 import shutil
+import threading
 import ssl
 import stat
 import subprocess
@@ -77,6 +78,36 @@ _TRANSCRIPTION_REQUEST_ADMISSION = _load_transcription_request_admission()
 _ROLLBACK_REQUEST_ADMISSION = _load_rollback_request_admission()
 _STATUS_REQUEST_ADMISSION = _load_status_request_admission()
 
+
+def _load_watchdog():
+    module_path = Path(__file__).with_name('screentra-player-watchdog.py')
+    if not module_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('screentra_player_watchdog', module_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_WATCHDOG = _load_watchdog()
+
+
+def _load_diagnostics():
+    module_path = Path(__file__).with_name('screentra-player-diagnostics.py')
+    if not module_path.is_file():
+        return None
+    spec = importlib.util.spec_from_file_location('screentra_player_diagnostics', module_path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_DIAGNOSTICS = _load_diagnostics()
+
 MAX_PENDING_BYTES = 1 << 20
 MAX_JSON_FILE_BYTES = 1 << 20
 MAX_SERVER_RESPONSE_BYTES = 1 << 20
@@ -91,7 +122,7 @@ CLIENT_SERVICE_REASON_MAX_BYTES = 256
 
 ALLOWED_CLIENT_COMMAND_ACTIONS = (
     'restart_renderer', 'restart_kiosk', 'restart_kiosk_display',
-    'reload_layout', 'refresh_cache', 'update_client',
+    'reload_layout', 'refresh_cache', 'pull_logs', 'clear_cache', 'update_client',
     'set_display_count', 'set_touch_binding', 'bluetooth_scan',
     'bluetooth_connect', 'audio_list', 'audio_set_default',
     'audio_set_volume', 'restart_client', 'start_display_preview',
@@ -100,10 +131,12 @@ ALLOWED_CLIENT_COMMAND_ACTIONS = (
     'client_service_transcribe_request',
 )
 _ALLOWED_PENDING_COMMAND_FIELDS = frozenset({
-    'client_id', 'action', 'payload', 'requested_at', 'requested_by',
+    'client_id', 'action', 'payload', 'requested_at', 'requested_by', 'command_id',
+    'expires_at',
 })
 MAX_REQUESTED_AT_BYTES = 64
 MAX_REQUESTED_BY_BYTES = 128
+MAX_COMMAND_ID_BYTES = 128
 
 
 def _validate_client_service_identifier(value, field):
@@ -171,6 +204,20 @@ def validate_pending_command(spec, expected_client_id):
                 len(requested_by.encode('utf-8')) > MAX_REQUESTED_BY_BYTES or
                 any(ord(char) < 32 or ord(char) == 127 for char in requested_by)):
             raise ValueError('pending command requested_by is invalid')
+    if 'command_id' in spec:
+        command_id = spec['command_id']
+        if command_id is not None and (
+                not isinstance(command_id, str) or not command_id or
+                len(command_id.encode('utf-8')) > MAX_COMMAND_ID_BYTES or
+                any(ord(char) < 32 or ord(char) == 127 for char in command_id)):
+            raise ValueError('pending command command_id is invalid')
+    if 'expires_at' in spec:
+        expires_at = spec['expires_at']
+        if expires_at is not None and (
+                not isinstance(expires_at, str) or not expires_at or
+                len(expires_at.encode('utf-8')) > MAX_REQUESTED_AT_BYTES or
+                any(ord(char) < 32 or ord(char) == 127 for char in expires_at)):
+            raise ValueError('pending command expires_at is invalid')
     action = spec.get('action')
     if action not in ALLOWED_CLIENT_COMMAND_ACTIONS:
         raise ValueError(f'unsupported client command action: {action}')
@@ -279,6 +326,20 @@ def _server_origin(server: str) -> str:
     if parsed.scheme == 'http' and parsed.hostname not in {'127.0.0.1', '::1', 'localhost'} and os.environ.get('RIPLEY_ALLOW_INSECURE_HTTP', '').lower() not in ('1', 'true', 'yes'):
         raise ValueError('non-loopback HTTP server URLs require explicit RIPLEY_ALLOW_INSECURE_HTTP=1')
     return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, parsed.path.rstrip('/'), '', ''))
+
+
+def _shared_current_server_url(fallback: str | None = None) -> str:
+    """Prefer the shared current-server file so failover is visible without restart."""
+    path = Path.home() / '.local/share/screentra-client/server'
+    try:
+        value = _read_bounded_text(path, 4096).strip()
+        if value:
+            return _server_origin(value)
+    except Exception:
+        pass
+    if fallback:
+        return _server_origin(fallback)
+    raise ValueError('configured server URL must be an HTTP(S) origin without credentials or query parameters')
 
 
 def _ensure_real_directory(path: Path, create: bool = False) -> bool:
@@ -1756,9 +1817,15 @@ def run_preview_loop(server: str, client_id: str, cache_dir: Path, display_index
         while time.time() - started < duration:
             command = ['grim', '-o', connector, '-']
             try:
-                returncode, frame = _bounded_capture_stdout(
-                    command, MAX_PREVIEW_FRAME_BYTES, 20, env=_preview_wayland_env()
-                )
+                if _WATCHDOG is not None:
+                    with _WATCHDOG.capture_lock(cache_dir, display_index, timeout=5.0):
+                        returncode, frame = _bounded_capture_stdout(
+                            command, MAX_PREVIEW_FRAME_BYTES, 20, env=_preview_wayland_env()
+                        )
+                else:
+                    returncode, frame = _bounded_capture_stdout(
+                        command, MAX_PREVIEW_FRAME_BYTES, 20, env=_preview_wayland_env()
+                    )
             except ValueError:
                 _write_preview_state(cache_dir, display_index, {'status': 'unavailable', 'connector': connector, 'message': 'grim capture exceeded the preview frame bound'})
                 time.sleep(interval)
@@ -1777,7 +1844,14 @@ def run_preview_loop(server: str, client_id: str, cache_dir: Path, display_index
                 _write_preview_state(cache_dir, display_index, {'status': 'unavailable', 'connector': connector, 'message': 'grim could not capture the display'})
                 time.sleep(interval)
                 continue
-            ok, message = _upload_preview_frame(server, client_id, display_index, frame, cache_dir)
+            if _WATCHDOG is not None:
+                try:
+                    _WATCHDOG.write_preview_frame(cache_dir, display_index, frame)
+                except Exception:
+                    pass
+            ok, message = _upload_preview_frame(
+                _shared_current_server_url(server), client_id, display_index, frame, cache_dir
+            )
             if ok:
                 _write_preview_state(cache_dir, display_index, {
                     'status': 'streaming', 'connector': connector, 'started_at': started,
@@ -1846,7 +1920,7 @@ def start_display_preview(ctx: dict, display_index: int, payload: dict) -> tuple
         return False, 'preview interval and duration must be numeric', {}
     command = [
         sys.executable, str(Path(__file__).resolve()), '--preview-loop',
-        '--server', ctx['server'], '--client-id', ctx['client_id'],
+        '--server', _shared_current_server_url(ctx['server']), '--client-id', ctx['client_id'],
         '--cache-dir', str(cache_dir), '--display-index', str(display_index),
         '--preview-interval', str(interval), '--preview-duration', str(duration),
     ]
@@ -2065,6 +2139,9 @@ def update_client(server: str, client_id: str, cache_dir: Path, payload: dict | 
         'client_id': client_id or '',
         'reason': 'server-command',
     }
+    command_id = payload.get('command_id') if isinstance(payload, dict) else None
+    if isinstance(command_id, str) and command_id and len(command_id) <= 128:
+        marker['command_id'] = command_id
     try:
         _write_update_request_marker(request_path, marker)
         return True, 'verified root client updater requested', details
@@ -2236,8 +2313,61 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
         ok = fetch_config(ctx['server'], ctx['client_id'], Path(ctx['cache_dir']), display_index=display_index)
         return {'action': action, 'display_index': display_index, 'ok': ok, 'message': 'cache refreshed' if ok else 'cache refresh failed', 'started_at': started}
 
+    if action == 'pull_logs':
+        if _DIAGNOSTICS is None:
+            return {'action': action, 'ok': False, 'message': 'diagnostics helper is unavailable', 'started_at': started}
+        try:
+            details = _DIAGNOSTICS.pull_logs(ctx, command_id=ctx.get('command_id'))
+            return {
+                'action': action,
+                'ok': True,
+                'message': details.get('message') or 'diagnostics bundle uploaded',
+                'bundle_id': details.get('bundle_id'),
+                'size_bytes': details.get('size_bytes'),
+                'included_sources': details.get('included_sources') or [],
+                'redaction_count': details.get('redaction_count') or 0,
+                'warnings': details.get('warnings') or [],
+                'sha256': details.get('sha256'),
+                'started_at': started,
+            }
+        except Exception as exc:
+            return {'action': action, 'ok': False, 'message': f'pull_logs failed: {exc}', 'started_at': started}
+
+    if action == 'clear_cache':
+        if _DIAGNOSTICS is None:
+            return {'action': action, 'ok': False, 'message': 'diagnostics helper is unavailable', 'started_at': started}
+
+        def _reload_after_clear():
+            ok = fetch_all_display_configs(ctx['server'], ctx['client_id'], Path(ctx['cache_dir']))
+            restarted = True
+            for index in range(0, 8):
+                rc, _out, _err = _restart_kiosk(index)
+                if rc != 0 and index == 0:
+                    restarted = False
+            if has_systemctl_user():
+                sys_ok, _msg = systemctl_user('restart', 'screentra-client-renderer@0.service')
+                restarted = restarted and sys_ok
+            return ok and restarted
+
+        try:
+            details = _DIAGNOSTICS.clear_cache(ctx, reload_fn=_reload_after_clear)
+            return {
+                'action': action,
+                'ok': bool(details.get('ok')),
+                'message': details.get('message') or 'cache cleared',
+                'files_removed': details.get('files_removed') or 0,
+                'bytes_removed': details.get('bytes_removed') or 0,
+                'warnings': details.get('warnings') or [],
+                'started_at': started,
+            }
+        except Exception as exc:
+            return {'action': action, 'ok': False, 'message': f'clear_cache failed: {exc}', 'started_at': started}
+
     if action == 'update_client':
-        ok, msg, details = update_client(ctx['server'], ctx['client_id'], Path(ctx['cache_dir']), payload)
+        update_payload = dict(payload or {})
+        if ctx.get('command_id') and 'command_id' not in update_payload:
+            update_payload['command_id'] = ctx.get('command_id')
+        ok, msg, details = update_client(ctx['server'], ctx['client_id'], Path(ctx['cache_dir']), update_payload)
         return {'action': action, 'display_index': display_index, 'ok': ok, 'message': msg, 'details': details, 'started_at': started}
 
     if action == 'set_display_count':
@@ -2310,6 +2440,11 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
     if action == 'display_power':
         state = payload.get('state')
         ok, message, details = apply_display_power(Path(ctx['cache_dir']), display_index, state)
+        if ok and _WATCHDOG is not None and display_index is not None and state in {'on', 'off'}:
+            try:
+                _WATCHDOG.record_display_power_intent(Path(ctx['cache_dir']), display_index, state, 'display_power')
+            except Exception:
+                pass
         return {'action': action, 'display_index': display_index, 'ok': ok, 'message': message, 'details': details, 'started_at': started}
 
     # ── Display control (DDC/CI + CEC) ────────────────────────────────────────
@@ -2338,6 +2473,13 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
             render_ok, render_message, render_details = sync_display_renderer_power_state(display_index, render_state)
             details.update(render_details)
             details['render_state'] = render_state
+            if ok and _WATCHDOG is not None and display_index is not None:
+                try:
+                    _WATCHDOG.record_display_power_intent(
+                        Path(ctx['cache_dir']), display_index, render_state, 'ddc_set'
+                    )
+                except Exception:
+                    pass
             if not render_ok:
                 return {
                     'action': action, 'display_index': display_index, 'ok': False,
@@ -2362,6 +2504,15 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
             render_ok, render_message, render_details = sync_display_renderer_power_state(display_index, render_state)
             details.update(render_details)
             details['render_state'] = render_state
+            if ok and _WATCHDOG is not None and display_index is not None:
+                try:
+                    _WATCHDOG.record_display_power_intent(
+                        Path(ctx['cache_dir']), display_index,
+                        'sleep' if render_state == 'off' else 'on',
+                        'cec_send',
+                    )
+                except Exception:
+                    pass
             if not render_ok:
                 return {
                     'action': action, 'display_index': display_index, 'ok': False,
@@ -2382,6 +2533,53 @@ def execute(action: str, payload: dict | None, ctx: dict) -> dict:
             'message': f'unknown action: {action}', 'started_at': started}
 
 
+def _watchdog_adopted(server: str | None) -> bool:
+    try:
+        _shared_current_server_url(server)
+        return True
+    except ValueError:
+        return False
+
+
+def run_watchdog_tick(ctx: dict) -> dict | None:
+    if _WATCHDOG is None:
+        return None
+    cache_dir = Path(ctx['cache_dir'])
+
+    def recover(display_index: int):
+        result = execute('restart_renderer', {'display_index': display_index}, ctx)
+        return bool(result.get('ok')), str(result.get('message') or '')
+
+    def preview_alive(display_index: int) -> bool:
+        return _preview_process_alive(_preview_pid_path(cache_dir, display_index))
+
+    def power_state(connector: str):
+        return current_display_power_state(connector, _preview_wayland_env())
+
+    return _WATCHDOG.run_watchdog_tick(
+        cache_dir,
+        adopted=_watchdog_adopted(ctx.get('server')),
+        recover_fn=recover,
+        power_state_fn=power_state,
+        preview_alive_fn=preview_alive,
+    )
+
+
+def _watchdog_loop(ctx: dict, stop_event: threading.Event) -> None:
+    interval = getattr(_WATCHDOG, 'WATCHDOG_INTERVAL_SECONDS', 60) if _WATCHDOG is not None else 60
+    while not stop_event.is_set():
+        try:
+            ctx['server'] = _shared_current_server_url(ctx.get('server'))
+        except ValueError:
+            stop_event.wait(1.0)
+            continue
+        try:
+            run_watchdog_tick(ctx)
+        except Exception as exc:
+            print(f'watchdog tick failed: {exc}', flush=True)
+        stop_event.wait(interval)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument('--pending-file', default=os.environ.get('RIPLEY_PENDING_FILE'))
@@ -2398,9 +2596,20 @@ def main() -> int:
     args = ap.parse_args()
 
     try:
-        args.server = _server_origin(args.server)
+        args.server = _shared_current_server_url(args.server)
     except ValueError as exc:
-        ap.error(str(exc))
+        if args.watch:
+            print('actor waiting for adoption: no server URL configured yet', flush=True)
+            while True:
+                time.sleep(1.0)
+                try:
+                    args.server = _shared_current_server_url(args.server)
+                    print(f'actor server URL is now configured: {args.server}', flush=True)
+                    break
+                except ValueError:
+                    continue
+        else:
+            ap.error(str(exc))
 
     if args.preview_loop:
         if not args.client_id or not args.cache_dir or args.display_index is None:
@@ -2424,6 +2633,10 @@ def main() -> int:
     }
 
     def process_one():
+        try:
+            ctx['server'] = _shared_current_server_url(ctx['server'])
+        except ValueError:
+            pass
         if not pending_path.exists():
             return False
         try:
@@ -2447,15 +2660,20 @@ def main() -> int:
                 'client_id': ctx['client_id'] or None,
                 'requested_at': spec.get('requested_at') if isinstance(spec, dict) else None,
             }
+            if isinstance(spec, dict) and spec.get('command_id'):
+                result['command_id'] = spec.get('command_id')
             _atomic_write_text(result_path, json.dumps(result, indent=2))
             try: pending_path.unlink()
             except Exception: pass
             return True
         action = spec.get('action', 'unknown')
+        ctx['command_id'] = spec.get('command_id')
         result = execute(action, spec.get('payload'), ctx)
         result['finished_at'] = datetime.datetime.now(datetime.timezone.utc).replace(tzinfo=None).isoformat() + 'Z'
         result['client_id'] = ctx['client_id'] or None
         result['requested_at'] = spec.get('requested_at')
+        if spec.get('command_id'):
+            result['command_id'] = spec.get('command_id')
         _atomic_write_text(result_path, json.dumps(result, indent=2))
         try: pending_path.unlink()
         except Exception: pass
@@ -2463,10 +2681,21 @@ def main() -> int:
         return True
 
     if args.watch:
-        while True:
-            if process_one():
-                continue
-            time.sleep(args.watch_interval)
+        stop_event = threading.Event()
+        watchdog_thread = None
+        if _WATCHDOG is not None:
+            watchdog_thread = threading.Thread(
+                target=_watchdog_loop, args=(ctx, stop_event),
+                name='screentra-watchdog', daemon=True,
+            )
+            watchdog_thread.start()
+        try:
+            while True:
+                if process_one():
+                    continue
+                time.sleep(args.watch_interval)
+        finally:
+            stop_event.set()
     else:
         processed = process_one()
         return 0 if processed else 0

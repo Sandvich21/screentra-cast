@@ -84,4 +84,9 @@ pub struct ClientDisplayRecord {
     pub gpu: Option<String>,
     pub gpu_driver: Option<String>,
     pub drm_device: Option<String>,
+    pub health: Option<String>,
+    pub health_since: Option<String>,
+    pub watchdog_last_recovery: Option<String>,
+    pub watchdog_static: bool,
+    pub watchdog_reason: Option<String>,
 }

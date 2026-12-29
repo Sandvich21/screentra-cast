@@ -181,6 +181,14 @@ async function waitForServerRestart(setStatus, opts = {}) {
                     return;
                 }
                 hideOverlay();
+                if (window.ScreentraPermissions && typeof ScreentraPermissions.load === 'function') {
+                    const me = await ScreentraPermissions.load();
+                    const nameEl = document.getElementById('account-menu-name');
+                    const roleEl = document.getElementById('account-menu-role');
+                    if (nameEl && me && me.username) nameEl.textContent = me.username;
+                    if (roleEl && me && me.role) roleEl.textContent = me.role;
+                }
+                if (typeof App !== 'undefined' && App.refreshMaintenanceBanner) App.refreshMaintenanceBanner();
                 if (window.HallPassAdmin) window.HallPassAdmin.refreshStatus();
                 if (window.TemplatesPage && TemplatesPage.refreshList) TemplatesPage.refreshList();
                 // Refresh only the page the user is currently viewing. Hidden
@@ -189,6 +197,9 @@ async function waitForServerRestart(setStatus, opts = {}) {
                 const activePage = document.querySelector('.page.active')?.id;
                 if (activePage === 'page-displays' && typeof App !== 'undefined' && App.loadConnectedClientsPage) await App.loadConnectedClientsPage();
                 if (activePage === 'page-system' && typeof App !== 'undefined' && App.loadSystemPage) await App.loadSystemPage();
+                // Deep links such as #google-directory may have opened System
+                // before sign-in finished; apply them again now that APIs work.
+                if (typeof App !== 'undefined' && typeof App.applyLegacyDashboardRoutes === 'function') App.applyLegacyDashboardRoutes();
                 if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.resetZoomToFit === 'function') Editor.resetZoomToFit();
                 if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.refresh === 'function') await Editor.refresh();
                 if (activePage === 'page-editor' && typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') Editor.onEditorShown();
@@ -234,6 +245,35 @@ async function waitForServerRestart(setStatus, opts = {}) {
 
 // Global HTML escape helper. Prefer this over inline regex substitutions.
 window.esc = window.esc || function (v) { return String(v == null ? "" : v).replace(/[&<>"'`]/g, function (c) { return ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;", "'":"&#39;", "`":"&#96;" })[c]; }); };
+
+window.utcIsoToLocalInput = window.utcIsoToLocalInput || function (iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  if (!Number.isFinite(date.getTime())) return '';
+  const pad = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+};
+window.localInputToUtcIso = window.localInputToUtcIso || function (value) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return null;
+  return date.toISOString().replace(/\.\d{3}Z$/, 'Z');
+};
+window.contentExpiryStatus = window.contentExpiryStatus || function (publishAt, expiresAt, nowMs) {
+  const now = Number.isFinite(nowMs) ? nowMs : Date.now();
+  const expires = expiresAt ? Date.parse(expiresAt) : NaN;
+  const publish = publishAt ? Date.parse(publishAt) : NaN;
+  if (Number.isFinite(expires) && expires <= now) return 'Expired';
+  if (Number.isFinite(publish) && publish > now) return 'Scheduled';
+  if (Number.isFinite(expires) && (expires - now) <= 48 * 60 * 60 * 1000) return 'Expiring soon';
+  return '';
+};
+window.contentExpiryBadgeHtml = window.contentExpiryBadgeHtml || function (publishAt, expiresAt) {
+  const status = window.contentExpiryStatus(publishAt, expiresAt);
+  if (!status) return '';
+  const tone = status === 'Expired' ? '#fca5a5' : (status === 'Scheduled' ? '#93c5fd' : '#fbbf24');
+  return `<span class="content-expiry-badge" data-expiry-status="${window.esc(status)}" style="display:inline-block;margin-left:.35rem;padding:.05rem .4rem;border-radius:999px;border:1px solid ${tone};color:${tone};font-size:.7rem;font-weight:700;">${window.esc(status)}</span>`;
+};
 
 function scheduleTimeToMinutes(value) {
     const parts = String(value || '').split(':');
@@ -568,11 +608,27 @@ const App = {
         this.bindNav();
         this.bindLegacyTemplateRoutes();
         Editor.init();
+        if (window.ScreentraPermissions && typeof ScreentraPermissions.load === 'function') {
+            ScreentraPermissions.load().then(() => {
+                if (window.ScreentraApprovals) {
+                    ScreentraApprovals.applyNav();
+                    ScreentraApprovals.refreshBadge();
+                }
+            });
+        }
+        const approvalFilter = document.getElementById('approvals-status-filter');
+        if (approvalFilter) approvalFilter.onchange = () => window.ScreentraApprovals && ScreentraApprovals.loadPage();
+        const approvalRefresh = document.getElementById('btn-approvals-refresh');
+        if (approvalRefresh) approvalRefresh.onclick = () => window.ScreentraApprovals && ScreentraApprovals.loadPage();
         this.refreshAddonPages();
         // Apply persisted system variables (theme, etc.) before any UI renders.
         let _savedVars = null;
         try { _savedVars = JSON.parse(localStorage.getItem('signage.systemVars') || 'null'); } catch (e) {}
         this.applySystemVars(_savedVars);
+        this.refreshMaintenanceBanner();
+        setInterval(() => this.refreshMaintenanceBanner(), 10000);
+        this.refreshEmergencyBanner();
+        setInterval(() => this.refreshEmergencyBanner(), 5000);
         // Only the active page should start data loading. Hidden pages are
         // fetched when opened, so the dashboard can become interactive without
         // waiting on clients, displays, system status, or backups.
@@ -643,6 +699,43 @@ const App = {
     },
 
 
+    isGoogleWorkspaceRoute(hash, page) {
+        const keys = ['google-directory', 'google-workspace', 'google_directory', 'google_workspace'];
+        return keys.includes(hash) || keys.includes(page);
+    },
+
+    openGoogleWorkspaceSettings() {
+        this._pendingGoogleWorkspace = true;
+        const link = document.querySelector('.nav-link[data-page="system"]');
+        if (link) link.click();
+        else this.revealGoogleWorkspaceSection();
+    },
+
+    revealGoogleWorkspaceSection() {
+        const section = document.getElementById('vars-google-workspace');
+        if (!section) return;
+        section.open = true;
+        if (window.GoogleDirectoryAdmin) window.GoogleDirectoryAdmin.load();
+        const scroll = () => {
+            if (typeof section.scrollIntoView === 'function') section.scrollIntoView({ block: 'start' });
+        };
+        scroll();
+        if (typeof requestAnimationFrame === 'function') requestAnimationFrame(scroll);
+        setTimeout(scroll, 80);
+    },
+
+    wireGoogleWorkspaceSection() {
+        const section = document.getElementById('vars-google-workspace');
+        if (!section) return;
+        if (!section.dataset.googleWorkspaceWired) {
+            section.dataset.googleWorkspaceWired = '1';
+            section.addEventListener('toggle', () => {
+                if (section.open && window.GoogleDirectoryAdmin) window.GoogleDirectoryAdmin.load();
+            });
+        }
+        if (section.open && window.GoogleDirectoryAdmin) window.GoogleDirectoryAdmin.load();
+    },
+
     bindLegacyTemplateRoutes() {
         const go = () => {
             const hash = String(location.hash || '').replace(/^#/, '').toLowerCase();
@@ -653,7 +746,9 @@ const App = {
                 const link = document.querySelector('.nav-link[data-page="widget-templates"]');
                 if (link) link.click();
             }
+            if (this.isGoogleWorkspaceRoute(hash, page)) this.openGoogleWorkspaceSettings();
         };
+        this.applyLegacyDashboardRoutes = go;
         window.addEventListener('hashchange', go);
         go();
     },
@@ -666,8 +761,16 @@ const App = {
                     page = 'widget-templates';
                     if (window.TemplatesPage) TemplatesPage._pendingTab = 'label';
                 }
+                if (page === 'google-directory' || page === 'google-workspace') {
+                    page = 'system';
+                    this._pendingGoogleWorkspace = true;
+                }
                 document.querySelectorAll('.nav-link').forEach(l => l.classList.remove('active'));
-                const active = page === 'widget-templates' ? document.querySelector('.nav-link[data-page="widget-templates"]') : link;
+                const active = page === 'widget-templates'
+                    ? document.querySelector('.nav-link[data-page="widget-templates"]')
+                    : page === 'system'
+                        ? document.querySelector('.nav-link[data-page="system"]')
+                        : link;
                 if (active) active.classList.add('active');
                 document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
                 const pane = document.getElementById(`page-${page}`);
@@ -679,15 +782,23 @@ const App = {
                     if (typeof Editor !== 'undefined' && typeof Editor.onEditorShown === 'function') Editor.onEditorShown();
                 }
                 if (page === 'displays') this.loadConnectedClientsPage ? this.loadConnectedClientsPage() : this.loadDisplaysPage();
+                else if (typeof this.stopDiscoveredClientsRefresh === 'function') this.stopDiscoveredClientsRefresh();
+                if (page === 'emergency' && window.EmergencyAdmin) EmergencyAdmin.load();
+                if (page === 'approvals' && window.ScreentraApprovals) ScreentraApprovals.loadPage();
                 if (page === 'schedules') this.loadSchedulesPage();
                 if (page === 'widget-templates') {
                     const tab = (window.TemplatesPage && TemplatesPage._pendingTab) || undefined;
                     if (window.TemplatesPage) { TemplatesPage._pendingTab = null; TemplatesPage.load(tab); }
                     else this.loadWidgetTemplatesPage();
                 }
-                if (page === 'system') this.loadSystemPage();
+                if (page === 'system') {
+                    this.loadSystemPage();
+                    if (this._pendingGoogleWorkspace) {
+                        this._pendingGoogleWorkspace = false;
+                        this.revealGoogleWorkspaceSection();
+                    }
+                }
                 if (page === 'interactive-data' && window.DataTables) window.DataTables.load();
-                if (page === 'google-directory' && window.GoogleDirectoryAdmin) window.GoogleDirectoryAdmin.load();
                 if (page === 'printers' && window.PrintersAdmin) window.PrintersAdmin.load();
                 if (page === 'hall-pass' && window.HallPassAdmin) window.HallPassAdmin.load();
                 if (page === 'labels' && window.TemplatesPage) TemplatesPage.openLabelTab();
@@ -971,6 +1082,130 @@ const App = {
             };
         });
     },
+    async refreshEmergencyBanner() {
+        try {
+            const data = await API.listEmergencyAlerts();
+            if (window.EmergencyAdmin) EmergencyAdmin.renderBanner(data.winning);
+            else {
+                const banner = document.getElementById('emergency-active-banner');
+                if (banner) banner.hidden = !(data && data.winning);
+            }
+        } catch (_e) { /* signed out or unavailable */ }
+    },
+    updateMaintenanceBanner(status) {
+        const banner = document.getElementById('maintenance-read-only-banner');
+        const text = document.getElementById('maintenance-read-only-banner-text');
+        if (!banner) return;
+        const on = !!(status && (status.read_only || status.enabled));
+        banner.hidden = !on;
+        if (text && on) {
+            const reason = status.reason ? ' Reason: ' + status.reason + '.' : '';
+            const since = status.since ? ' Since ' + status.since + '.' : '';
+            text.textContent = 'The server is in read-only maintenance. Displays keep playing; admin changes and kiosk submissions are paused.' + reason + since;
+        }
+    },
+    async refreshMaintenanceBanner() {
+        try {
+            const auth = await fetch('/api/auth/status');
+            if (!auth.ok) {
+                this.updateMaintenanceBanner({ read_only: false });
+                return;
+            }
+            const session = await readAppJsonBounded(auth, 64 * 1024);
+            if (!session || !session.authenticated) {
+                this.updateMaintenanceBanner({ read_only: false });
+                return;
+            }
+            const res = await fetch('/api/system/readiness');
+            if (!res.ok) return;
+            const body = await readAppJsonBounded(res, 64 * 1024);
+            this.updateMaintenanceBanner(body);
+        } catch (_) {
+            this.updateMaintenanceBanner({ read_only: false });
+        }
+    },
+    async loadPrefetchSettings() {
+        const card = document.getElementById('prefetch-settings-card');
+        const statusEl = document.getElementById('prefetch-settings-status');
+        const save = document.getElementById('btn-prefetch-settings-save');
+        if (!card || !statusEl || !save) return;
+        try {
+            const settings = await API.getPrefetchSettings();
+            const lookahead = document.getElementById('prefetch-lookahead-hours');
+            const quietStart = document.getElementById('prefetch-quiet-start');
+            const quietEnd = document.getElementById('prefetch-quiet-end');
+            const quietMbps = document.getElementById('prefetch-quiet-mbps');
+            const normalMbps = document.getElementById('prefetch-normal-mbps');
+            if (lookahead) lookahead.value = settings.lookahead_hours ?? 24;
+            if (quietStart) quietStart.value = settings.quiet_start || '';
+            if (quietEnd) quietEnd.value = settings.quiet_end || '';
+            if (quietMbps) quietMbps.value = settings.quiet_mbps ?? 8;
+            if (normalMbps) normalMbps.value = settings.normal_mbps ?? 2;
+            statusEl.textContent = 'Lookahead ' + (settings.lookahead_hours ?? 24) + 'h.';
+            card.hidden = false;
+        } catch (e) {
+            statusEl.textContent = 'Prefetch settings unavailable.';
+            return;
+        }
+        if (save.dataset.wired === '1') return;
+        save.dataset.wired = '1';
+        save.onclick = async () => {
+            save.disabled = true;
+            try {
+                const saved = await API.setPrefetchSettings({
+                    lookahead_hours: Number(document.getElementById('prefetch-lookahead-hours')?.value || 24),
+                    quiet_start: document.getElementById('prefetch-quiet-start')?.value || null,
+                    quiet_end: document.getElementById('prefetch-quiet-end')?.value || null,
+                    quiet_mbps: Number(document.getElementById('prefetch-quiet-mbps')?.value || 8),
+                    normal_mbps: Number(document.getElementById('prefetch-normal-mbps')?.value || 2),
+                });
+                statusEl.textContent = 'Saved lookahead ' + saved.lookahead_hours + 'h.';
+            } catch (e) {
+                statusEl.textContent = 'Save failed: ' + e.message;
+            } finally {
+                save.disabled = false;
+            }
+        };
+    },
+    async loadMaintenanceControls() {
+        const toggle = document.getElementById('maintenance-read-only-toggle');
+        const reason = document.getElementById('maintenance-read-only-reason');
+        const save = document.getElementById('btn-maintenance-read-only-save');
+        const statusEl = document.getElementById('maintenance-read-only-status');
+        const card = document.getElementById('maintenance-read-only-card');
+        if (!toggle || !save || !statusEl) return;
+        try {
+            const status = await API.getMaintenanceStatus();
+            toggle.checked = !!status.enabled;
+            if (reason && status.reason && !reason.value) reason.value = status.reason;
+            const since = status.since ? ' since ' + status.since : '';
+            statusEl.textContent = status.enabled
+                ? 'Read-only maintenance is on' + since + '.'
+                : 'Read-only maintenance is off.';
+            this.updateMaintenanceBanner(status);
+            if (card) card.hidden = false;
+        } catch (e) {
+            if (card) card.hidden = true;
+            return;
+        }
+        if (save.dataset.wired === '1') return;
+        save.dataset.wired = '1';
+        save.onclick = async () => {
+            save.disabled = true;
+            try {
+                const status = await API.setMaintenanceReadOnly(toggle.checked, reason ? reason.value : '');
+                const since = status.since ? ' since ' + status.since : '';
+                statusEl.textContent = status.enabled
+                    ? 'Read-only maintenance is on' + since + '.'
+                    : 'Read-only maintenance is off.';
+                this.updateMaintenanceBanner(status);
+            } catch (e) {
+                statusEl.textContent = 'Could not update read-only maintenance: ' + e.message;
+            } finally {
+                save.disabled = false;
+            }
+        };
+    },
     async loadSystemPage() {
         try {
             const status = await API.getSystemStatus();
@@ -988,11 +1223,18 @@ const App = {
         this.wireSoundSettings();
         this.wireSystemVars();
         this.wireUserManager();
+        this.wireGoogleWorkspaceSection();
         this.wireSystemGoogleOAuth();
         this.wireVersionManager();
         this.wireAddonManager();
         this.wireSystemTime();
         this.wireExternalMonitoring();
+        this.loadMaintenanceControls();
+        this.loadPrefetchSettings();
+        if (window.ScreentraApprovals) {
+            ScreentraApprovals.loadSettings();
+            ScreentraApprovals.refreshBadge();
+        }
         // If an import completed just before the service restarted, verify the
         // newly serving process reports the signed build identity.
         this.verifyPendingUpdate();
@@ -2038,7 +2280,41 @@ const App = {
         const status = document.getElementById('user-manager-status');
         const setStatus = (msg, bad=false) => { if (status) { status.textContent = msg || ''; status.style.color = bad ? 'var(--danger,#ef4444)' : 'var(--text-dim,#888)'; } };
         const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
-        const roleOptions = (role) => ['admin','layout-manager','operator','viewer'].map(r => `<option value="${r}" ${r===role?'selected':''}>${r}</option>`).join('');
+        const roleOptions = (role) => ['admin','layout-manager','operator','viewer','contributor'].map(r => `<option value="${r}" ${r===role?'selected':''}>${r}</option>`).join('');
+        const catalog = { sites: [], buildings: [], clients: [], folders: [] };
+        const selectedValues = (select) => Array.from(select.selectedOptions || []).map(opt => opt.value).filter(Boolean);
+        const scopePickerHtml = (scopes, prefix) => {
+            const selected = new Set((scopes || []).map(s => `${s.type || s.scope_type}:${s.value}`));
+            const options = (type, values, labelFn) => (values || []).map(item => {
+                const value = typeof item === 'string' ? item : item.id;
+                const label = labelFn ? labelFn(item) : value;
+                const key = `${type}:${value}`;
+                return `<option value="${esc(value)}" ${selected.has(key)?'selected':''}>${esc(label)}</option>`;
+            }).join('');
+            return `<div class="user-scope-picker" data-scope-picker="${esc(prefix)}">
+                <div style="font-size:.75rem;color:var(--text-dim,#888);">Scopes limit this user to matching sites, buildings, clients, or layout folders. Leave empty for global access. Admin ignores scopes.</div>
+                <label>Sites<select class="select" multiple data-scope-type="site">${options('site', catalog.sites)}</select></label>
+                <label>Buildings<select class="select" multiple data-scope-type="building">${options('building', catalog.buildings)}</select></label>
+                <label>Clients<select class="select" multiple data-scope-type="client">${options('client', catalog.clients)}</select></label>
+                <label>Layout folders<select class="select" multiple data-scope-type="layout_folder">${options('layout_folder', catalog.folders, f => f.name || f.id)}</select></label>
+            </div>`;
+        };
+        const readScopes = (root) => {
+            const scopes = [];
+            (root || document).querySelectorAll('[data-scope-type]').forEach(select => {
+                selectedValues(select).forEach(value => scopes.push({ type: select.dataset.scopeType, value }));
+            });
+            return scopes;
+        };
+        try {
+            const loaded = await API.getScopeCatalog();
+            catalog.sites = loaded.sites || [];
+            catalog.buildings = loaded.buildings || [];
+            catalog.clients = loaded.clients || [];
+            catalog.folders = loaded.folders || [];
+        } catch (_e) { /* catalog is admin-only */ }
+        const newScopes = document.getElementById('user-new-scopes');
+        if (newScopes) newScopes.innerHTML = scopePickerHtml([], 'new');
         const load = async () => {
             try {
                 const users = await API.listUsers();
@@ -2057,7 +2333,8 @@ const App = {
                             <button class="btn btn-secondary btn-sm user-password">Password</button>
                             <button class="btn btn-danger btn-sm user-delete">Delete</button>
                         </div>
-                        <div style="grid-column:1/-1;font-size:.72rem;color:var(--text-dim,#888);">Role: ${esc(u.role)} · Created ${esc(u.created_at || '—')} · Last login ${esc(u.last_login_at || 'never')}</div>
+                        <div style="grid-column:1/-1;">${scopePickerHtml(u.scopes || [], u.id)}</div>
+                        <div style="grid-column:1/-1;font-size:.72rem;color:var(--text-dim,#888);">Role: ${esc(u.role)} · Created ${esc(u.created_at || '—')} · Last login ${esc(u.last_login_at || 'never')}${(window.ScreentraPermissions && ScreentraPermissions.scopeBadge(u.scopes)) || ((u.scopes && u.scopes.length) ? ' · Scoped: ' + u.scopes.map(s => (s.type||'') + ':' + (s.value||'')).join(', ') : '')}</div>
                     </div>`).join('');
                 list.querySelectorAll('.user-row').forEach(row => {
                     const id = row.dataset.id;
@@ -2068,6 +2345,7 @@ const App = {
                                 display_name: row.querySelector('.user-display').value.trim(),
                                 role: row.querySelector('.user-role').value,
                                 active: row.querySelector('.user-active').checked,
+                                scopes: readScopes(row),
                             });
                             setStatus('✓ User saved');
                             await load();
@@ -2098,7 +2376,7 @@ const App = {
                 const role = document.getElementById('user-new-role').value;
                 const password = document.getElementById('user-new-password').value;
                 try {
-                    await API.createUser({ username, display_name: display || username, role, password, active: true });
+                    await API.createUser({ username, display_name: display || username, role, password, active: true, scopes: readScopes(document.getElementById('user-new-scopes')) });
                     document.getElementById('user-new-username').value = '';
                     document.getElementById('user-new-display').value = '';
                     document.getElementById('user-new-password').value = '';
@@ -3838,7 +4116,7 @@ ${targetSection}
         openG.dataset.wired = '1';
         openG.onclick = (e) => {
           e.preventDefault();
-          document.querySelector('.nav-link[data-page="system"]')?.click();
+          this.openGoogleWorkspaceSettings();
         };
       }
     },
@@ -5744,14 +6022,270 @@ document.addEventListener('DOMContentLoaded', () => App.init());
 (function extendConnectedClientsPanel(){
   if (typeof App === 'undefined' || typeof API === 'undefined') return;
   API.getConnectedClients = async function(search=false) {
-    const res = await fetch(search ? '/api/clients/search' : '/api/clients');
+    const params = new URLSearchParams();
+    const filters = (typeof App !== 'undefined' && App._clientFilters) ? App._clientFilters : {};
+    const site = String(filters.site || '').trim();
+    const building = String(filters.building || '').trim();
+    if (site) params.set('site', site);
+    if (building) params.set('building', building);
+    const query = params.toString();
+    const path = search ? '/api/clients/search' : '/api/clients';
+    const res = await fetch(query ? `${path}?${query}` : path);
     if (!res.ok) throw new Error('Failed to fetch connected clients');
     return readAppJsonBounded(res);
   };
 
+  API.setClientSiteTags = async function(clientId, site, building) {
+    const res = await fetch(`/api/clients/${encodeURIComponent(clientId)}/site-tags`, {
+      method: 'PATCH',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({ site: site ?? '', building: building ?? '' }),
+    });
+    const body = await readAppJsonBounded(res).catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || body || `HTTP ${res.status}`);
+    return body;
+  };
+
   App.loadConnectedClientsPage = async function(){
     this.wireConnectedClientsPanel();
+    if (typeof this.wireClientReleasesPanel === 'function') this.wireClientReleasesPanel();
     await this.loadConnectedClients(false);
+    if (typeof this.loadClientReleasesPanel === 'function') await this.loadClientReleasesPanel();
+    this.startDiscoveredClientsRefresh();
+  };
+
+  App.discoveredClientsPanelVisible = function(){
+    const page = document.getElementById('page-displays');
+    return !!(page && page.classList.contains('active'));
+  };
+
+  App.stopDiscoveredClientsRefresh = function(){
+    if (this._discoveredClientsTimer) {
+      clearInterval(this._discoveredClientsTimer);
+      this._discoveredClientsTimer = null;
+    }
+  };
+
+  App.startDiscoveredClientsRefresh = function(){
+    this.stopDiscoveredClientsRefresh();
+    if (!this.discoveredClientsPanelVisible()) return;
+    this.refreshDiscoveredClients();
+    this._discoveredClientsTimer = setInterval(() => {
+      if (!this.discoveredClientsPanelVisible()) {
+        this.stopDiscoveredClientsRefresh();
+        return;
+      }
+      this.refreshDiscoveredClients();
+    }, 3000);
+  };
+
+  App.formatDiscoveredAge = function(seconds){
+    const age = Number(seconds);
+    if (!Number.isFinite(age) || age < 0) return 'just now';
+    if (age < 5) return 'just now';
+    if (age < 60) return `${Math.floor(age)}s ago`;
+    const minutes = Math.floor(age / 60);
+    return `${minutes}m ago`;
+  };
+
+  App.renderDiscoveredClients = function(clients){
+    const list = document.getElementById('discovered-clients-list');
+    if (!list) return;
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    if (!clients || !clients.length) {
+      list.innerHTML = '<div class="client-empty">No unadopted players are announcing right now.</div>';
+      return;
+    }
+    list.innerHTML = clients.map(client => {
+      const age = client.last_seen_age_seconds != null
+        ? client.last_seen_age_seconds
+        : 0;
+      return `<div class="discovered-client-row" data-client-id="${esc(client.client_id)}">
+        <div>
+          <div class="discovered-client-name">${esc(client.hostname || client.client_id)}</div>
+          <div class="discovered-client-meta">${esc(client.client_id)} · v${esc(client.client_version || 'unknown')}</div>
+        </div>
+        <div>
+          <div class="discovered-client-meta">${esc(client.ip || '—')}</div>
+          <div class="discovered-client-age">Last seen: ${esc(this.formatDiscoveredAge(age))}</div>
+        </div>
+        <div class="discovered-client-actions">
+          <button type="button" class="btn btn-primary btn-sm discovered-client-adopt" data-client-id="${esc(client.client_id)}" data-hostname="${esc(client.hostname || '')}" data-ip="${esc(client.ip || '')}">Adopt</button>
+          <button type="button" class="btn btn-secondary btn-sm discovered-client-dismiss" data-client-id="${esc(client.client_id)}">Dismiss</button>
+        </div>
+      </div>`;
+    }).join('');
+    list.querySelectorAll('.discovered-client-dismiss').forEach(btn => {
+      btn.addEventListener('click', async (event) => {
+        event.preventDefault();
+        const clientId = btn.getAttribute('data-client-id');
+        if (!clientId) return;
+        btn.disabled = true;
+        try {
+          await API.dismissDiscoveredClient(clientId);
+          await this.refreshDiscoveredClients();
+        } catch (error) {
+          btn.disabled = false;
+          list.insertAdjacentHTML('afterbegin', `<div class="client-empty">Could not dismiss client: ${esc(error && error.message ? error.message : error)}</div>`);
+        }
+      });
+    });
+    list.querySelectorAll('.discovered-client-adopt').forEach(btn => {
+      btn.addEventListener('click', (event) => {
+        event.preventDefault();
+        this.openDiscoveredAdoptDialog({
+          client_id: btn.getAttribute('data-client-id'),
+          hostname: btn.getAttribute('data-hostname'),
+          ip: btn.getAttribute('data-ip'),
+        });
+      });
+    });
+  };
+
+  App.setDiscoveredAdoptStatus = function(message, kind){
+    const status = document.getElementById('discovered-adopt-status');
+    if (!status) return;
+    if (!message) {
+      status.hidden = true;
+      status.textContent = '';
+      status.className = 'discovered-adopt-status';
+      return;
+    }
+    status.hidden = false;
+    status.textContent = message;
+    status.className = `discovered-adopt-status ${kind === 'ok' ? 'ok' : 'err'}`;
+  };
+
+  App.closeDiscoveredAdoptDialog = function(){
+    const modal = document.getElementById('discovered-adopt-modal');
+    if (modal) modal.hidden = true;
+    this._discoveredAdoptClient = null;
+    this.setDiscoveredAdoptStatus('', '');
+  };
+
+  App.openDiscoveredAdoptDialog = function(client){
+    const modal = document.getElementById('discovered-adopt-modal');
+    if (!modal || !client || !client.client_id) return;
+    this._discoveredAdoptClient = client;
+    const setText = (id, value) => {
+      const el = document.getElementById(id);
+      if (el) el.textContent = value || '—';
+    };
+    setText('discovered-adopt-hostname', client.hostname);
+    setText('discovered-adopt-ip', client.ip);
+    setText('discovered-adopt-client-id', client.client_id);
+    setText('discovered-adopt-ca', this._discoveredCaSha256 || 'Not available');
+    const input = document.getElementById('discovered-adopt-code');
+    if (input) input.value = '';
+    const siteInput = document.getElementById('discovered-adopt-site');
+    const buildingInput = document.getElementById('discovered-adopt-building');
+    if (siteInput) siteInput.value = '';
+    if (buildingInput) buildingInput.value = '';
+    this.setDiscoveredAdoptStatus('', '');
+    modal.hidden = false;
+    if (input) input.focus();
+    if (!modal.dataset.wired) {
+      modal.dataset.wired = '1';
+      const close = () => this.closeDiscoveredAdoptDialog();
+      document.getElementById('discovered-adopt-close')?.addEventListener('click', close);
+      document.getElementById('discovered-adopt-cancel')?.addEventListener('click', close);
+      document.getElementById('discovered-adopt-submit')?.addEventListener('click', () => this.submitDiscoveredAdopt());
+      input?.addEventListener('keydown', (event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          this.submitDiscoveredAdopt();
+        }
+      });
+    }
+  };
+
+  App.discoveredAdoptTagError = function(value, field){
+    const text = String(value || '');
+    if ([...text].some(ch => ch.charCodeAt(0) < 32 || ch.charCodeAt(0) === 127)) {
+      return `${field} cannot contain control characters.`;
+    }
+    if ([...text].length > 64) return `${field} must be at most 64 characters.`;
+    return '';
+  };
+
+  App.discoveredAdoptErrorMessage = function(error){
+    const status = error && error.status;
+    const text = String((error && error.message) || error || '');
+    if (status === 429 || /rate limit/i.test(text)) return 'Too many adoption attempts. Wait and try again.';
+    if (status === 423 || /locked out/i.test(text)) return 'The player is locked out after repeated wrong codes. Wait for the on-screen code to rotate.';
+    if (status === 409 || /busy/i.test(text)) return 'The player is busy with another adoption session.';
+    if (/wrong pairing code|confirm_failed|key confirmation/i.test(text)) return 'Wrong pairing code. Check the 6-digit code on the player screen.';
+    if (status === 502 || /unreachable/i.test(text)) return 'Could not reach the player. Confirm it is still announcing on the LAN.';
+    if (status === 503 || /maintenance_read_only/i.test(text)) return 'The server is in read-only maintenance. Adoption is paused.';
+    if (/6 digits/i.test(text)) return 'Enter the 6-digit pairing code shown on the player.';
+    if (/site cannot contain|building cannot contain|site must be at most|building must be at most/i.test(text)) {
+      return text;
+    }
+    return text || 'Adoption failed.';
+  };
+
+  App.submitDiscoveredAdopt = async function(){
+    const client = this._discoveredAdoptClient;
+    const input = document.getElementById('discovered-adopt-code');
+    const submit = document.getElementById('discovered-adopt-submit');
+    if (!client || !client.client_id) return;
+    const code = String(input && input.value ? input.value : '').trim();
+    if (!/^\d{6}$/.test(code)) {
+      this.setDiscoveredAdoptStatus('Enter the 6-digit pairing code shown on the player.', 'err');
+      return;
+    }
+    const site = String(document.getElementById('discovered-adopt-site')?.value || '').trim();
+    const building = String(document.getElementById('discovered-adopt-building')?.value || '').trim();
+    const tagError = this.discoveredAdoptTagError(site, 'Site') || this.discoveredAdoptTagError(building, 'Building');
+    if (tagError) {
+      this.setDiscoveredAdoptStatus(tagError, 'err');
+      return;
+    }
+    if (submit) submit.disabled = true;
+    this.setDiscoveredAdoptStatus('Adopting…', 'ok');
+    try {
+      await API.adoptDiscoveredClient(client.client_id, code, { site, building });
+      this.setDiscoveredAdoptStatus('Adoption succeeded. Waiting for the player to check in.', 'ok');
+      await this.refreshDiscoveredClients();
+    } catch (error) {
+      this.setDiscoveredAdoptStatus(this.discoveredAdoptErrorMessage(error), 'err');
+    } finally {
+      if (submit) submit.disabled = false;
+    }
+  };
+
+  App.refreshDiscoveredClients = async function(){
+    const panel = document.getElementById('discovered-clients-panel');
+    const list = document.getElementById('discovered-clients-list');
+    if (!panel || !list) return;
+    if (!this.discoveredClientsPanelVisible()) {
+      this.stopDiscoveredClientsRefresh();
+      return;
+    }
+    try {
+      const status = await fetch('/api/auth/status');
+      const session = status.ok ? await readAppJsonBounded(status, 64 * 1024) : null;
+      if (!session || session.role !== 'admin') {
+        panel.hidden = true;
+        this.stopDiscoveredClientsRefresh();
+        return;
+      }
+      panel.hidden = false;
+      const payload = await API.getDiscoveredClients();
+      if (!this.discoveredClientsPanelVisible()) return;
+      const clients = Array.isArray(payload) ? payload : (payload && Array.isArray(payload.clients) ? payload.clients : []);
+      this._discoveredCaSha256 = payload && !Array.isArray(payload) ? (payload.ca_sha256 || '') : '';
+      this.renderDiscoveredClients(clients);
+    } catch (error) {
+      if (error && error.status === 403) {
+        panel.hidden = true;
+        this.stopDiscoveredClientsRefresh();
+        return;
+      }
+      const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+      panel.hidden = false;
+      list.innerHTML = `<div class="client-empty">Failed to load discovered clients: ${esc(error && error.message ? error.message : error)}</div>`;
+    }
   };
 
   App.wireConnectedClientsPanel = function(){
@@ -5760,6 +6294,331 @@ document.addEventListener('DOMContentLoaded', () => App.init());
       btn.dataset.wired = '1';
       btn.onclick = () => this.loadConnectedClients(true);
     }
+    this.wireClientSiteFilters();
+  };
+
+  App.clientSiteTagLabel = function(value){
+    const text = String(value ?? '').trim();
+    return text || 'Untagged';
+  };
+
+  App.clientSiteTagsHtml = function(client){
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const site = String(client && client.site || '').trim();
+    const building = String(client && client.building || '').trim();
+    return `<div class="client-site-tags">
+        <span class="client-site-tag${site ? '' : ' is-empty'}"><span>Site</span>${esc(site || 'Untagged')}</span>
+        <span class="client-site-tag${building ? '' : ' is-empty'}"><span>Building</span>${esc(building || 'Untagged')}</span>
+      </div>
+      <div class="client-site-edit">
+        <label>Site<input type="text" class="client-site-input" maxlength="64" value="${esc(site)}" placeholder="Site"></label>
+        <label>Building<input type="text" class="client-building-input" maxlength="64" value="${esc(building)}" placeholder="Building"></label>
+        <button type="button" class="btn btn-secondary btn-sm client-site-save">Save tags</button>
+      </div>`;
+  };
+
+  App.wireClientSiteTagEditors = function(clients){
+    const list = document.getElementById('connected-clients-list');
+    if (!list) return;
+    list.querySelectorAll('.client-card').forEach(card => {
+      const save = card.querySelector('.client-site-save');
+      if (!save || save.dataset.wired === '1') return;
+      save.dataset.wired = '1';
+      save.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        const clientId = card.dataset.clientId;
+        if (!clientId) return;
+        const site = card.querySelector('.client-site-input')?.value ?? '';
+        const building = card.querySelector('.client-building-input')?.value ?? '';
+        save.disabled = true;
+        try {
+          await API.setClientSiteTags(clientId, site, building);
+          await App.loadConnectedClients(false);
+        } catch (error) {
+          save.disabled = false;
+          if (typeof App.setStatus === 'function') App.setStatus('Saving site tags failed: ' + error.message, true);
+          else alert('Saving site tags failed: ' + error.message);
+        }
+      });
+    });
+    this.refreshClientSiteFilterOptions(clients);
+  };
+
+  App.refreshClientSiteFilterOptions = function(clients){
+    const sites = new Set();
+    const buildings = new Set();
+    (clients || []).forEach(client => {
+      const site = String(client.site || '').trim();
+      const building = String(client.building || '').trim();
+      if (site) sites.add(site);
+      if (building) buildings.add(building);
+    });
+    const fill = (id, values) => {
+      const list = document.getElementById(id);
+      if (!list) return;
+      list.innerHTML = Array.from(values).sort((a,b) => a.localeCompare(b)).map(value => `<option value="${String(value).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))}"></option>`).join('');
+    };
+    fill('client-site-options', sites);
+    fill('client-building-options', buildings);
+  };
+
+  App.clientUpdateRingHtml = function(client){
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const ring = String(client && client.update_ring || 'stable');
+    return `<div class="client-update-ring">
+        <span class="client-update-ring-pill">${esc(ring)}</span>
+        <label>Update ring
+          <select class="client-ring-select">
+            <option value="canary" ${ring==='canary'?'selected':''}>Canary</option>
+            <option value="stable" ${ring==='stable'?'selected':''}>Stable</option>
+            <option value="pinned" ${ring==='pinned'?'selected':''}>Pinned</option>
+          </select>
+        </label>
+        <button type="button" class="btn btn-secondary btn-sm client-ring-save">Save ring</button>
+      </div>`;
+  };
+
+  App.wireClientUpdateRingEditors = function(){
+    const list = document.getElementById('connected-clients-list');
+    if (!list) return;
+    list.querySelectorAll('.client-card').forEach(card => {
+      const save = card.querySelector('.client-ring-save');
+      if (!save || save.dataset.wired === '1') return;
+      save.dataset.wired = '1';
+      save.addEventListener('click', async (event) => {
+        event.stopPropagation();
+        const clientId = card.dataset.clientId;
+        const ring = card.querySelector('.client-ring-select')?.value || 'stable';
+        if (!clientId) return;
+        save.disabled = true;
+        try {
+          await API.setClientUpdateRing(clientId, ring);
+          await App.loadConnectedClients(false);
+        } catch (error) {
+          save.disabled = false;
+          if (typeof App.setStatus === 'function') App.setStatus('Saving update ring failed: ' + error.message, true);
+          else alert('Saving update ring failed: ' + error.message);
+        }
+      });
+    });
+  };
+
+  App.setClientReleasesStatus = function(message, isError){
+    const status = document.getElementById('client-releases-status');
+    if (!status) return;
+    status.hidden = !message;
+    status.textContent = message || '';
+    status.style.color = isError ? 'var(--danger,#f85149)' : 'var(--text-muted,#9ca3af)';
+  };
+
+  App.clientUpdateResultSummary = function(client){
+    const result = client && client.last_update_result;
+    if (!result || typeof result !== 'object') return '';
+    const when = result.finished_at || result.verified_at || result.rolled_back_at || result.started_at || '';
+    const versions = [result.from_version, result.attempted_version].filter(Boolean).join(' → ');
+    let status = 'failed';
+    if (result.rolled_back) status = 'rolled back';
+    else if (result.verified) status = 'verified';
+    else if (result.pending) status = 'pending';
+    else if (result.ok && result.updated === false) status = 'checked';
+    return [status, versions, when].filter(Boolean).join(' · ');
+  };
+
+  App.renderClientReleasesPanel = function(releasesPayload, rolloutsPayload){
+    const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    const releases = (releasesPayload && releasesPayload.releases) || [];
+    const rollouts = (rolloutsPayload && rolloutsPayload.rollouts) || [];
+    const list = document.getElementById('client-releases-list');
+    const rolloutList = document.getElementById('client-rollouts-list');
+    const select = document.getElementById('client-rollout-release');
+    if (list) {
+      list.innerHTML = releases.length ? releases.map(release => `<div class="client-release-row" data-release-id="${esc(release.id)}">
+          <div class="client-release-row-title">${esc(release.version)} · ${esc(release.release_tag)}</div>
+          <div class="client-release-row-meta">${esc(release.sha256)} · ${esc(release.uploaded_at || '')}</div>
+          <div class="client-rollout-actions">
+            <button type="button" class="btn btn-ghost btn-sm client-release-delete">Delete</button>
+          </div>
+        </div>`).join('') : '<div class="client-empty">No stored client releases yet.</div>';
+    }
+    if (select) {
+      select.innerHTML = releases.map(release => `<option value="${esc(release.id)}">${esc(release.version)} (${esc(release.release_tag)})</option>`).join('');
+    }
+    if (rolloutList) {
+      rolloutList.innerHTML = rollouts.length ? rollouts.map(rollout => {
+        const remaining = rollout.bake_remaining_seconds == null ? '—' : `${Math.max(0, Math.floor(rollout.bake_remaining_seconds / 60))} min`;
+        const progress = rollout.progress || {};
+        const ringLine = ['canary','stable','pinned'].map(ring => {
+          const row = progress[ring] || {};
+          return `${ring}: ${row.updated||0} updated / ${row.pending||0} pending / ${row.unhealthy||0} unhealthy / ${row.rolled_back||0} rolled back`;
+        }).join(' · ');
+        return `<div class="client-rollout-row" data-rollout-id="${esc(rollout.id)}">
+          <div class="client-rollout-row-title">${esc(rollout.state)} · batch ${esc(rollout.batch_percent)}%</div>
+          <div class="client-rollout-row-meta">Bake remaining: ${esc(remaining)}${rollout.paused_reason ? ' · ' + esc(rollout.paused_reason) : ''}</div>
+          ${rollout.state === 'paused' && rollout.paused_reason ? `<div class="client-rollout-pause-reason">Paused: ${esc(rollout.paused_reason)}</div>` : ''}
+          <div class="client-rollout-row-meta">${esc(ringLine)}</div>
+          <div class="client-rollout-actions">
+            <button type="button" class="btn btn-secondary btn-sm client-rollout-pause">Pause</button>
+            <button type="button" class="btn btn-secondary btn-sm client-rollout-resume">Resume</button>
+            <button type="button" class="btn btn-primary btn-sm client-rollout-promote">Promote</button>
+            <button type="button" class="btn btn-danger btn-sm client-rollout-cancel">Cancel</button>
+          </div>
+        </div>`;
+      }).join('') : '<div class="client-empty">No rollouts yet.</div>';
+    }
+    App.wireClientReleasesPanel();
+  };
+
+  App.loadClientReleasesPanel = async function(){
+    try {
+      const [releases, rollouts] = await Promise.all([API.listClientReleases(), API.listClientRollouts()]);
+      App.renderClientReleasesPanel(releases, rollouts);
+    } catch (error) {
+      App.setClientReleasesStatus('Failed to load releases: ' + error.message, true);
+    }
+  };
+
+  App.wireClientReleasesPanel = function(){
+    const form = document.getElementById('client-release-upload-form');
+    if (form && !form.dataset.wired) {
+      form.dataset.wired = '1';
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const installer = document.getElementById('client-release-installer')?.files?.[0];
+        const signature = document.getElementById('client-release-signature')?.files?.[0];
+        if (!installer || !signature) {
+          App.setClientReleasesStatus('Installer and signature files are required.', true);
+          return;
+        }
+        const data = new FormData();
+        data.append('installer', installer);
+        data.append('signature', signature);
+        const notes = document.getElementById('client-release-notes')?.value || '';
+        if (notes) data.append('notes', notes);
+        try {
+          await API.uploadClientRelease(data);
+          App.setClientReleasesStatus('Release uploaded.', false);
+          await App.loadClientReleasesPanel();
+        } catch (error) {
+          App.setClientReleasesStatus('Upload failed: ' + error.message, true);
+        }
+      });
+    }
+    const start = document.getElementById('btn-start-client-rollout');
+    if (start && !start.dataset.wired) {
+      start.dataset.wired = '1';
+      start.addEventListener('click', async () => {
+        const releaseId = document.getElementById('client-rollout-release')?.value;
+        if (!releaseId) {
+          App.setClientReleasesStatus('Upload a release before starting a rollout.', true);
+          return;
+        }
+        try {
+          await API.startClientRollout({
+            release_id: releaseId,
+            bake_hours: Number(document.getElementById('client-rollout-bake-hours')?.value || 24),
+            site: document.getElementById('client-rollout-site')?.value || '',
+            building: document.getElementById('client-rollout-building')?.value || '',
+          });
+          App.setClientReleasesStatus('Canary rollout started.', false);
+          await App.loadClientReleasesPanel();
+        } catch (error) {
+          App.setClientReleasesStatus('Start rollout failed: ' + error.message, true);
+        }
+      });
+    }
+    document.querySelectorAll('.client-release-delete').forEach(btn => {
+      if (btn.dataset.wired === '1') return;
+      btn.dataset.wired = '1';
+      btn.addEventListener('click', async () => {
+        const id = btn.closest('.client-release-row')?.dataset.releaseId;
+        if (!id) return;
+        try {
+          await API.deleteClientRelease(id);
+          await App.loadClientReleasesPanel();
+        } catch (error) {
+          App.setClientReleasesStatus('Delete failed: ' + error.message, true);
+        }
+      });
+    });
+    document.querySelectorAll('.client-rollout-row').forEach(row => {
+      const id = row.dataset.rolloutId;
+      const bind = (selector, action) => {
+        const btn = row.querySelector(selector);
+        if (!btn || btn.dataset.wired === '1') return;
+        btn.dataset.wired = '1';
+        btn.addEventListener('click', async () => {
+          try {
+            const payload = action === 'pause' || action === 'cancel'
+              ? { reason: window.prompt('Reason', action === 'pause' ? 'paused by admin' : 'cancelled by admin') || '' }
+              : {};
+            await API.clientRolloutAction(id, action, payload);
+            await App.loadClientReleasesPanel();
+          } catch (error) {
+            App.setClientReleasesStatus(action + ' failed: ' + error.message, true);
+          }
+        });
+      };
+      bind('.client-rollout-pause', 'pause');
+      bind('.client-rollout-resume', 'resume');
+      bind('.client-rollout-promote', 'promote');
+      bind('.client-rollout-cancel', 'cancel');
+    });
+    const bulk = document.getElementById('btn-apply-bulk-ring');
+    if (bulk && !bulk.dataset.wired) {
+      bulk.dataset.wired = '1';
+      bulk.addEventListener('click', async () => {
+        const ids = Array.from(document.querySelectorAll('.client-bulk-check:checked')).map(input => input.closest('.client-card')?.dataset.clientId).filter(Boolean);
+        const ring = document.getElementById('client-bulk-ring')?.value || 'stable';
+        if (!ids.length) {
+          App.setClientReleasesStatus('Select one or more clients first.', true);
+          return;
+        }
+        try {
+          await API.setClientUpdateRingBulk(ids, ring);
+          await App.loadConnectedClients(false);
+        } catch (error) {
+          App.setClientReleasesStatus('Bulk ring update failed: ' + error.message, true);
+        }
+      });
+    }
+  };
+
+  App.wireClientSiteFilters = function(){
+    const site = document.getElementById('client-filter-site');
+    const building = document.getElementById('client-filter-building');
+    const clear = document.getElementById('btn-clear-site-filters');
+    if (!App._clientFilters) App._clientFilters = {};
+    if (site && !site.dataset.wired) {
+      site.dataset.wired = '1';
+      site.value = App._clientFilters.site || '';
+      const applySite = () => {
+        App._clientFilters.site = site.value.trim();
+        App.loadConnectedClients(false);
+      };
+      site.addEventListener('change', applySite);
+      site.addEventListener('keydown', (event) => { if (event.key === 'Enter') applySite(); });
+    }
+    if (building && !building.dataset.wired) {
+      building.dataset.wired = '1';
+      building.value = App._clientFilters.building || '';
+      const applyBuilding = () => {
+        App._clientFilters.building = building.value.trim();
+        App.loadConnectedClients(false);
+      };
+      building.addEventListener('change', applyBuilding);
+      building.addEventListener('keydown', (event) => { if (event.key === 'Enter') applyBuilding(); });
+    }
+    if (clear && !clear.dataset.wired) {
+      clear.dataset.wired = '1';
+      clear.onclick = () => {
+        App._clientFilters.site = '';
+        App._clientFilters.building = '';
+        if (site) site.value = '';
+        if (building) building.value = '';
+        App.loadConnectedClients(false);
+      };
+      clear.onmousedown = (event) => { event.preventDefault(); };
+    }
   };
 
   App.loadConnectedClients = async function(search){
@@ -5767,6 +6626,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
     const status = document.getElementById('client-search-status');
     const btn = document.getElementById('btn-client-search');
     if (!list) return;
+    const loadSeq = (App._clientsLoadSeq = (App._clientsLoadSeq || 0) + 1);
     const t0 = Date.now();
     if (search) {
       if (btn) { btn.disabled = true; btn.textContent = 'Searching…'; }
@@ -5778,6 +6638,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
         API.getConnectedClients(search),
         API.getVersion().catch(() => null),
       ]);
+      if (loadSeq !== App._clientsLoadSeq) return;
       this._serverVersion = serverVersion && typeof serverVersion.version === 'string'
         ? serverVersion
         : null;
@@ -5788,6 +6649,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
       App.clientDiagnostics.log(search ? 'clients:search:ok' : 'clients:list:ok', 'info',
         `${Array.isArray(clients) ? clients.length : 0} client(s)`, { durationMs: dur });
     } catch (e) {
+      if (loadSeq !== App._clientsLoadSeq) return;
       const dur = Date.now() - t0;
       list.innerHTML = `<div class="client-empty">Failed to load clients: ${esc(e.message)}</div>`;
       if (status) status.textContent = 'Client detection failed.';
@@ -5886,6 +6748,7 @@ document.addEventListener('DOMContentLoaded', () => App.init());
               <div class="client-sub">Virtual Client</div>
             </div></div>
           </div>
+          ${typeof App.clientSiteTagsHtml === 'function' ? App.clientSiteTagsHtml(c) : ''}
           <div class="virtual-client-card-content">
             <label>URL</label>
             <div class="virtual-client-url-row">
@@ -5901,9 +6764,11 @@ document.addEventListener('DOMContentLoaded', () => App.init());
         <div class="client-main">
           <div class="client-identity"><div>
             <div class="client-name">${esc(c.name)}</div>
-            <div class="client-sub">${esc(c.address)} ${c.version ? '· v'+esc(c.version) : ''}</div>
+            <div class="client-sub">${esc(c.address)} ${c.version ? '· v'+esc(c.version) : ''}${c.update_ring ? ' · '+esc(c.update_ring) : ''}${typeof App.clientUpdateResultSummary === 'function' && App.clientUpdateResultSummary(c) ? ' · '+esc(App.clientUpdateResultSummary(c)) : ''}${c.prefetch && c.prefetch.total != null ? ' · '+esc(String(c.prefetch.ready||0)+'/'+String(c.prefetch.total)+' staged') : ''}</div>
           </div></div>
         </div>
+        ${typeof App.clientSiteTagsHtml === 'function' ? App.clientSiteTagsHtml(c) : ''}
+        ${enrolled && typeof App.clientUpdateRingHtml === 'function' ? App.clientUpdateRingHtml(c) : ''}
         ${!enrolled ? `<div class="client-pairing-code"><span>PAIRING CODE</span><strong>${esc(c.pairing_code || '—')}</strong><small>Confirm this matches the code shown on the device.</small></div>` : ''}
         <div class="client-last-seen">Last seen: ${esc(c.last_seen)}</div>
         ${enrolled ? '<div class="client-card-footer"><span>DEVICE DETAILS</span><span>Click card to inspect displays and controls →</span></div>' : `<div class="client-action-row"><button type="button" class="btn btn-primary btn-sm client-adopt" data-client-id="${esc(c.id)}">Adopt Client</button><button type="button" class="btn btn-danger btn-sm client-reject" data-client-id="${esc(c.id)}">Reject</button></div><div class="client-action-hint">Confirm the pairing code on the device before adopting it.</div>`}
@@ -5973,6 +6838,8 @@ document.addEventListener('DOMContentLoaded', () => App.init());
         }
       });
     });
+    if (typeof App.wireClientSiteTagEditors === 'function') App.wireClientSiteTagEditors(clients);
+    if (typeof App.wireClientUpdateRingEditors === 'function') App.wireClientUpdateRingEditors();
   };
 })();
 
@@ -6190,11 +7057,13 @@ const btn = document.createElement('button');
       head?.insertAdjacentElement('afterbegin', toggle);
       const actions = document.createElement('div');
       actions.className = 'client-actions';
-      actions.innerHTML = `<button class="btn btn-secondary btn-sm client-nudge">Nudge</button><button class="btn btn-ghost btn-sm client-preview">Preview</button><button class="btn btn-accent btn-sm client-live-preview">Open Live Preview</button><button class="btn btn-danger btn-sm client-restart" title="Restart the client device">Restart Client</button>`;
+      actions.innerHTML = `<button class="btn btn-secondary btn-sm client-nudge">Nudge</button><button class="btn btn-ghost btn-sm client-preview">Preview</button><button class="btn btn-accent btn-sm client-live-preview">Open Live Preview</button><button class="btn btn-ghost btn-sm client-pull-logs">Pull Logs</button><button class="btn btn-ghost btn-sm client-clear-cache">Clear Cache</button><button class="btn btn-danger btn-sm client-restart" title="Restart the client device">Restart Client</button>`;
       const actionAnchor = card.querySelector('.client-card-footer') || card.querySelector('.client-last-seen');
       if (actionAnchor) actionAnchor.insertAdjacentElement('beforebegin', actions); else card.appendChild(actions);
       const nudgeBtn = actions.querySelector('.client-nudge');
       const restartBtn = actions.querySelector('.client-restart');
+      const pullLogsBtn = actions.querySelector('.client-pull-logs');
+      const clearCacheBtn = actions.querySelector('.client-clear-cache');
       const previewBtn = actions.querySelector('.client-preview');
       const livePreviewBtn = actions.querySelector('.client-live-preview');
       const status = card.querySelector('.client-assignment-status');
@@ -6206,6 +7075,39 @@ const btn = document.createElement('button');
           try { const r = await API.nudgeClient(clientObj.id); nudgeBtn.textContent = 'Nudged ✓'; if (status) status.textContent = `Nudged client ${clientObj.id} (assigned: ${r.layout_id || 'none'}). It will pull on next heartbeat.`; }
           catch(e) { nudgeBtn.textContent = 'Nudge failed'; if (status) status.textContent = 'Nudge failed: '+e.message; }
           finally { setTimeout(() => { nudgeBtn.textContent = prev; nudgeBtn.disabled = false; }, 3000); }
+        };
+        if (pullLogsBtn) pullLogsBtn.onclick = async (event) => {
+          event.stopPropagation();
+          pullLogsBtn.disabled = true;
+          const prev = pullLogsBtn.textContent;
+          pullLogsBtn.textContent = 'Pulling…';
+          try {
+            const r = await API.sendClientCommand(clientObj.id, 'pull_logs');
+            pullLogsBtn.textContent = 'Pull queued ✓';
+            if (status) status.textContent = r.message || `Log pull queued for ${clientObj.id}.`;
+          } catch (e) {
+            pullLogsBtn.textContent = 'Pull failed';
+            if (status) status.textContent = 'Pull Logs failed: ' + e.message;
+          } finally {
+            setTimeout(() => { pullLogsBtn.textContent = prev; pullLogsBtn.disabled = false; }, 4000);
+          }
+        };
+        if (clearCacheBtn) clearCacheBtn.onclick = async (event) => {
+          event.stopPropagation();
+          if (!await App.confirm(`Clear cache on "${clientObj.name || clientObj.id}"?`, 'This removes cached media and browser caches, then reloads the player. Client identity, tokens, and server configuration are kept.')) return;
+          clearCacheBtn.disabled = true;
+          const prev = clearCacheBtn.textContent;
+          clearCacheBtn.textContent = 'Clearing…';
+          try {
+            const r = await API.sendClientCommand(clientObj.id, 'clear_cache');
+            clearCacheBtn.textContent = 'Clear queued ✓';
+            if (status) status.textContent = r.message || `Cache clear queued for ${clientObj.id}.`;
+          } catch (e) {
+            clearCacheBtn.textContent = 'Clear failed';
+            if (status) status.textContent = 'Clear Cache failed: ' + e.message;
+            clearCacheBtn.disabled = false;
+          }
+          setTimeout(() => { clearCacheBtn.textContent = prev; clearCacheBtn.disabled = false; }, 5000);
         };
         restartBtn.onclick = async (event) => {
           event.stopPropagation();
@@ -6385,7 +7287,30 @@ ${_cmds.oneLiner}`;
         </header>
         <section class="client-detail-grid">
           <div><span>Version</span><b>${esc(c.version||'-')}</b></div>
+          <div><span>Update ring</span><b>${esc(c.update_ring||'stable')}</b></div>
+          <div><span>Last update</span><b>${esc((typeof App.clientUpdateResultSummary === 'function' && App.clientUpdateResultSummary(c)) || '—')}</b></div>
           <div class="client-detail-activity-card"><span>Activity</span><b>Uptime: ${esc(fmtUptime(c.uptime_seconds))}</b><b>Last seen: ${esc(c.last_seen||'-')}</b></div>
+        </section>
+        <section class="client-detail-section">
+          <h4>Update ring</h4>
+          <div class="client-detail-update-ring">
+            <label for="client-detail-update-ring">Ring
+              <select id="client-detail-update-ring" class="select">
+                <option value="canary" ${c.update_ring==='canary'?'selected':''}>Canary</option>
+                <option value="stable" ${!c.update_ring||c.update_ring==='stable'?'selected':''}>Stable</option>
+                <option value="pinned" ${c.update_ring==='pinned'?'selected':''}>Pinned</option>
+              </select>
+            </label>
+            <button class="btn btn-primary btn-sm client-detail-save-update-ring" type="button">Save ring</button>
+          </div>
+        </section>
+        <section class="client-detail-section">
+          <h4>Site tags</h4>
+          <div class="client-detail-site-tags">
+            <label for="client-detail-site">Site<input id="client-detail-site" class="input" type="text" maxlength="64" value="${esc(c.site || '')}" placeholder="Site"></label>
+            <label for="client-detail-building">Building<input id="client-detail-building" class="input" type="text" maxlength="64" value="${esc(c.building || '')}" placeholder="Building"></label>
+            <button class="btn btn-primary btn-sm client-detail-save-site-tags" type="button">Save tags</button>
+          </div>
         </section>
         <section class="client-detail-section">
           <h4>Controls</h4>
@@ -6514,6 +7439,40 @@ ${_cmds.oneLiner}`;
         try { const r = await API.nudgeClient(client.id); setStatus(`Nudged ${client.id} (assigned: ${r.layout_id || 'none'}).`); }
         catch(e){ setStatus('Nudge failed: '+e.message); }
       };
+      const saveRing = modal.querySelector('.client-detail-save-update-ring');
+      if (saveRing) {
+        saveRing.onclick = async () => {
+          const status = modal.querySelector('.client-detail-status');
+          const ring = document.getElementById('client-detail-update-ring')?.value || 'stable';
+          if (status) status.textContent = 'Saving ring...';
+          try {
+            const saved = await API.setClientUpdateRing(client.id, ring);
+            client.update_ring = saved.update_ring || ring;
+            if (status) status.textContent = 'Update ring saved.';
+            if (typeof App.loadConnectedClients === 'function') await App.loadConnectedClients(false);
+          } catch (e) {
+            if (status) status.textContent = 'Save failed: ' + e.message;
+          }
+        };
+      }
+      const saveSiteTags = modal.querySelector('.client-detail-save-site-tags');
+      if (saveSiteTags) {
+        saveSiteTags.onclick = async () => {
+          const status = modal.querySelector('.client-detail-status');
+          const site = document.getElementById('client-detail-site')?.value ?? '';
+          const building = document.getElementById('client-detail-building')?.value ?? '';
+          if (status) status.textContent = 'Saving tags...';
+          try {
+            const saved = await API.setClientSiteTags(client.id, site, building);
+            client.site = saved.site || null;
+            client.building = saved.building || null;
+            if (status) status.textContent = 'Site tags saved.';
+            if (typeof App.loadConnectedClients === 'function') await App.loadConnectedClients(false);
+          } catch (e) {
+            if (status) status.textContent = 'Save failed: ' + e.message;
+          }
+        };
+      }
       modal.querySelector('.client-detail-save-theme').onclick = async () => {
         const sel = document.getElementById('client-detail-theme-select');
         const themeVal = sel ? sel.value : (client.theme || 'default');
@@ -6840,6 +7799,8 @@ ${_cmds.oneLiner}`;
     role: 'all',
     enrollment: 'all',
     sort: 'last_seen',
+    site: '',
+    building: '',
   }, JSON.parse(localStorage.getItem(STORAGE_KEY) || '{}'));
   function saveFilters(){ localStorage.setItem(STORAGE_KEY, JSON.stringify(App._clientFilters)); }
 
@@ -6854,8 +7815,10 @@ ${_cmds.oneLiner}`;
     if (f.role !== 'all' && (client.role || '').toLowerCase() !== f.role) return false;
     if (f.enrollment === 'enrolled' && !client.enrolled) return false;
     if (f.enrollment === 'candidate' && client.enrolled) return false;
+    if (f.site && String(client.site || '').trim() !== String(f.site).trim()) return false;
+    if (f.building && String(client.building || '').trim() !== String(f.building).trim()) return false;
     if (f.text) {
-      const haystack = [client.name, client.hostname, client.id, client.address, client.role, client.status].join(' ').toLowerCase();
+      const haystack = [client.name, client.hostname, client.id, client.address, client.role, client.status, client.site, client.building].join(' ').toLowerCase();
       if (!haystack.includes(f.text.toLowerCase())) return false;
     }
     return true;
@@ -6924,8 +7887,14 @@ ${_cmds.oneLiner}`;
     bar.querySelector('#client-filter-enrollment').onchange = (e) => { App._clientFilters.enrollment = e.target.value; saveFilters(); rerender(); };
     bar.querySelector('#client-filter-sort').onchange = (e) => { App._clientFilters.sort = e.target.value; saveFilters(); rerender(); };
     bar.querySelector('.client-filter-clear').onclick = () => {
-      App._clientFilters = { text:'', status:'all', role:'all', enrollment:'all', sort:'last_seen' };
-      saveFilters(); rerender();
+      App._clientFilters = { text:'', status:'all', role:'all', enrollment:'all', sort:'last_seen', site:'', building:'' };
+      const sitePage = document.getElementById('client-filter-site');
+      const buildingPage = document.getElementById('client-filter-building');
+      if (sitePage) sitePage.value = '';
+      if (buildingPage) buildingPage.value = '';
+      saveFilters();
+      if (typeof App.loadConnectedClients === 'function') App.loadConnectedClients(false);
+      else rerender();
     };
     return bar;
   }
@@ -7222,6 +8191,8 @@ ${_cmds.oneLiner}`;
     {key:'reload_layout',    label:'Reload Layout'},
     {key:'restart_kiosk',    label:'Restart Kiosk Browser'},
     {key:'refresh_cache',    label:'Refresh Cache'},
+    {key:'pull_logs',        label:'Pull Logs'},
+    {key:'clear_cache',      label:'Clear Cache'},
     {key:'update_client',    label:'Update/Reinstall Client'},
   ];
 
@@ -7407,6 +8378,228 @@ ${_cmds.oneLiner}`;
         status(`Queued "${action}" for ${r.queued}/${ids.length} clients.`);
       } catch(e){ status('Failed: '+e.message, false); }
     };
+  };
+})();
+// Connected Clients command history UI
+(function extendClientCommandHistoryUi(){
+  if (typeof App === 'undefined' || typeof API === 'undefined') return;
+  if (App._commandHistoryMounted) return;
+  App._commandHistoryMounted = true;
+
+  function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+  function statusBadge(status){
+    const value = String(status || 'queued');
+    return `<span class="client-cmdhist-badge client-cmdhist-${esc(value)}">${esc(value)}</span>`;
+  }
+
+  function resultDetail(row){
+    const result = row && row.result;
+    if (!result) return row && row.status === 'queued' ? 'Waiting for the player to pick this up.' : '';
+    const message = result.message || result.action || '';
+    if (result.ok === true) return message ? `Succeeded: ${message}` : 'Succeeded';
+    if (result.ok === false) return message ? `Failed: ${message}` : 'Failed';
+    return message;
+  }
+
+  function renderRows(commands){
+    if (!commands.length) {
+      return '<p class="client-cmdhist-empty">No commands have been issued for this client yet.</p>';
+    }
+    return `<div class="client-cmdhist-list">${commands.map(row => {
+      const canCancel = row.status === 'queued';
+      return `<article class="client-cmdhist-row" data-command-id="${esc(row.id || '')}">
+        <div class="client-cmdhist-main">
+          <strong class="client-cmdhist-action">${esc(row.action || 'command')}</strong>
+          ${statusBadge(row.status)}
+        </div>
+        <div class="client-cmdhist-meta">
+          <span>Requested by ${esc(row.requested_by || 'unknown')}</span>
+          <span>Requested ${esc(row.requested_at || '—')}</span>
+          <span>Delivered ${esc(row.delivered_at || '—')}</span>
+          <span>Finished ${esc(row.finished_at || '—')}</span>
+          <span>Expires ${esc(row.expires_at || '—')}</span>
+        </div>
+        <div class="client-cmdhist-result">${esc(resultDetail(row))}</div>
+        ${canCancel ? `<button type="button" class="btn btn-ghost btn-sm client-cmdhist-cancel" data-command-id="${esc(row.id || '')}">Cancel</button>` : ''}
+      </article>`;
+    }).join('')}</div>`;
+  }
+
+  async function loadHistory(section, client){
+    const body = section.querySelector('.client-cmdhist-body');
+    const status = section.querySelector('.client-cmdhist-status');
+    if (!body) return;
+    body.innerHTML = '<p class="client-cmdhist-empty">Loading command history…</p>';
+    try {
+      const data = await API.getClientCommandHistory(client.id, 50);
+      const commands = Array.isArray(data && data.commands) ? data.commands : [];
+      body.innerHTML = renderRows(commands);
+      if (status) status.textContent = commands.length ? `${commands.length} recent command(s).` : '';
+      body.querySelectorAll('.client-cmdhist-cancel').forEach(button => {
+        button.onclick = async () => {
+          const commandId = button.getAttribute('data-command-id') || '';
+          if (!commandId) return;
+          button.disabled = true;
+          try {
+            await API.cancelClientCommand(client.id, commandId);
+            await loadHistory(section, client);
+          } catch (error) {
+            if (status) {
+              status.textContent = 'Cancel failed: ' + (error && error.message ? error.message : 'unknown error');
+              status.style.color = '#fca5a5';
+            }
+            button.disabled = false;
+          }
+        };
+      });
+    } catch (error) {
+      body.innerHTML = `<p class="client-cmdhist-empty">${esc(error && error.message ? error.message : 'Failed to load command history')}</p>`;
+    }
+  }
+
+  const previousOpen = App.openClientDetail;
+  App.openClientDetail = function(client){
+    if (client && client.is_virtual) return previousOpen.call(this, client);
+    previousOpen.call(this, client);
+    const modal = document.querySelector('.client-detail-modal');
+    if (!modal || !client) return;
+    if (modal.querySelector('.client-command-history-panel')) return;
+    const section = document.createElement('section');
+    section.className = 'client-detail-section client-command-history-panel';
+    section.innerHTML = `
+      <h4>Command History</h4>
+      <div class="client-command-row">
+        <button type="button" class="btn btn-ghost btn-sm client-cmdhist-refresh">Refresh</button>
+      </div>
+      <p class="client-command-status client-cmdhist-status"></p>
+      <div class="client-cmdhist-body"></div>
+    `;
+    const cmdPanel = modal.querySelector('.client-command-panel');
+    if (cmdPanel && cmdPanel.nextSibling) modal.insertBefore(section, cmdPanel.nextSibling);
+    else modal.appendChild(section);
+    section.querySelector('.client-cmdhist-refresh').onclick = () => loadHistory(section, client);
+    loadHistory(section, client);
+  };
+})();
+// Connected Clients diagnostics bundle UI
+(function extendClientDiagnosticsBundlesUi(){
+  if (typeof App === 'undefined' || typeof API === 'undefined') return;
+  if (App._diagnosticsBundlesMounted) return;
+  App._diagnosticsBundlesMounted = true;
+
+  function esc(v){return String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+  function formatBytes(value){
+    const size = Number(value || 0);
+    if (!Number.isFinite(size) || size < 0) return '0 B';
+    if (size < 1024) return `${size} B`;
+    if (size < 1024 * 1024) return `${(size / 1024).toFixed(1)} KiB`;
+    return `${(size / (1024 * 1024)).toFixed(2)} MiB`;
+  }
+
+  function renderBundles(bundles){
+    if (!bundles.length) {
+      return '<p class="client-diagbundle-empty">No diagnostics bundles have been uploaded for this client yet.</p>';
+    }
+    return `<div class="client-diagbundle-list">${bundles.map(row => `
+      <article class="client-diagbundle-row" data-bundle-id="${esc(row.bundle_id || '')}">
+        <div class="client-diagbundle-main">
+          <strong>${esc(row.created_at || 'unknown time')}</strong>
+          <span>${esc(formatBytes(row.size_bytes))}</span>
+        </div>
+        <div class="client-diagbundle-meta">
+          <span>Bundle ${esc(row.bundle_id || '—')}</span>
+          <span>Requested by ${esc(row.requested_by || 'unknown')}</span>
+          <span>Expires ${esc(row.expires_at || '—')}</span>
+        </div>
+        <button type="button" class="btn btn-ghost btn-sm client-diagbundle-download" data-bundle-id="${esc(row.bundle_id || '')}">Download</button>
+      </article>`).join('')}</div>`;
+  }
+
+  async function loadBundles(section, client){
+    const body = section.querySelector('.client-diagbundle-body');
+    const status = section.querySelector('.client-diagbundle-status');
+    if (!body) return;
+    body.innerHTML = '<p class="client-diagbundle-empty">Loading diagnostics bundles…</p>';
+    try {
+      const data = await API.getClientDiagnosticsBundles(client.id);
+      const bundles = Array.isArray(data && data.bundles) ? data.bundles : [];
+      body.innerHTML = renderBundles(bundles);
+      if (status) status.textContent = bundles.length ? `${bundles.length} bundle(s) available.` : '';
+      body.querySelectorAll('.client-diagbundle-download').forEach(button => {
+        button.onclick = async () => {
+          const bundleId = button.getAttribute('data-bundle-id') || '';
+          if (!bundleId) return;
+          button.disabled = true;
+          try {
+            const file = await API.downloadClientDiagnosticsBundle(client.id, bundleId);
+            const url = URL.createObjectURL(file.blob);
+            const link = document.createElement('a');
+            link.href = url;
+            link.download = file.filename || `${bundleId}.tar.gz`;
+            document.body.appendChild(link);
+            link.click();
+            link.remove();
+            URL.revokeObjectURL(url);
+            if (status) status.textContent = `Downloaded ${bundleId}.`;
+          } catch (error) {
+            if (status) {
+              status.textContent = 'Download failed: ' + (error && error.message ? error.message : 'unknown error');
+              status.style.color = '#fca5a5';
+            }
+          } finally {
+            button.disabled = false;
+          }
+        };
+      });
+    } catch (error) {
+      body.innerHTML = `<p class="client-diagbundle-empty">${esc(error && error.message ? error.message : 'Failed to load diagnostics bundles')}</p>`;
+    }
+  }
+
+  const previousOpen = App.openClientDetail;
+  App.openClientDetail = function(client){
+    if (client && client.is_virtual) return previousOpen.call(this, client);
+    previousOpen.call(this, client);
+    const modal = document.querySelector('.client-detail-modal');
+    if (!modal || !client) return;
+    if (modal.querySelector('.client-diagnostics-bundles-panel')) return;
+    const section = document.createElement('section');
+    section.className = 'client-detail-section client-diagnostics-bundles-panel';
+    section.innerHTML = `
+      <h4>Diagnostics Bundles</h4>
+      <div class="client-command-row">
+        <button type="button" class="btn btn-secondary btn-sm client-detail-pull-logs">Pull Logs</button>
+        <button type="button" class="btn btn-ghost btn-sm client-detail-clear-cache">Clear Cache</button>
+        <button type="button" class="btn btn-ghost btn-sm client-diagbundle-refresh">Refresh</button>
+      </div>
+      <p class="client-command-status client-diagbundle-status"></p>
+      <div class="client-diagbundle-body"></div>
+    `;
+    const historyPanel = modal.querySelector('.client-command-history-panel');
+    if (historyPanel && historyPanel.nextSibling) modal.insertBefore(section, historyPanel.nextSibling);
+    else modal.appendChild(section);
+    const status = section.querySelector('.client-diagbundle-status');
+    section.querySelector('.client-diagbundle-refresh').onclick = () => loadBundles(section, client);
+    section.querySelector('.client-detail-pull-logs').onclick = async () => {
+      try {
+        await API.sendClientCommand(client.id, 'pull_logs');
+        if (status) { status.style.color = '#86efac'; status.textContent = 'Pull Logs queued. Refresh after the player uploads the bundle.'; }
+      } catch (error) {
+        if (status) { status.style.color = '#fca5a5'; status.textContent = 'Pull Logs failed: ' + (error && error.message ? error.message : 'unknown error'); }
+      }
+    };
+    section.querySelector('.client-detail-clear-cache').onclick = async () => {
+      if (!await App.confirm(`Clear cache on "${client.name || client.id}"?`, 'This removes cached media and browser caches, then reloads the player. Client identity, tokens, and server configuration are kept.')) return;
+      try {
+        await API.sendClientCommand(client.id, 'clear_cache');
+        if (status) { status.style.color = '#86efac'; status.textContent = 'Clear Cache queued.'; }
+      } catch (error) {
+        if (status) { status.style.color = '#fca5a5'; status.textContent = 'Clear Cache failed: ' + (error && error.message ? error.message : 'unknown error'); }
+      }
+    };
+    loadBundles(section, client);
   };
 })();
 // Connected Clients last command result UI v10
@@ -7605,19 +8798,58 @@ ${_cmds.oneLiner}`;
     const s = d.status || 'unknown';
     return String(s).toLowerCase().replace(/[^a-z0-9_-]+/g,'-').replace(/^-+|-+$/g,'').slice(0,40) || 'unknown';
   }
+  function displayHealthValue(d){
+    const health = String(d && d.health || '').toLowerCase();
+    return ['ok', 'blank', 'frozen', 'sleeping'].includes(health) ? health : '';
+  }
+  function displayHealthLabel(health){
+    return ({ ok: 'Healthy', blank: 'Blank', frozen: 'Frozen', sleeping: 'Sleeping' })[health] || '';
+  }
+  function formatWatchdogWhen(value){
+    if (!value) return '';
+    const date = new Date(value);
+    if (Number.isNaN(date.getTime())) return String(value);
+    const delta = Date.now() - date.getTime();
+    if (delta >= 0 && delta < 90 * 1000) return 'just now';
+    if (delta >= 0 && delta < 90 * 60 * 1000) return `${Math.max(1, Math.round(delta / 60000))} min ago`;
+    return date.toLocaleString();
+  }
+  function displayHealthMeta(d){
+    const parts = [];
+    if (d && d.health_since) parts.push(`since ${formatWatchdogWhen(d.health_since)}`);
+    if (d && d.watchdog_last_recovery) parts.push(`last recovery ${formatWatchdogWhen(d.watchdog_last_recovery)}`);
+    if (d && d.watchdog_reason) parts.push(String(d.watchdog_reason));
+    return parts.join(' · ');
+  }
+  function displayHealthPillHtml(d){
+    const health = displayHealthValue(d);
+    if (!health) return '';
+    const meta = displayHealthMeta(d);
+    const title = meta ? `${displayHealthLabel(health)} · ${meta}` : displayHealthLabel(health);
+    return `<span class="client-display-health-pill client-display-health-${esc(health)}" title="${esc(title)}">${esc(displayHealthLabel(health))}</span>`;
+  }
+  function clientHasUnhealthyDisplay(displays){
+    return (displays || []).some(d => ['blank', 'frozen'].includes(displayHealthValue(d)));
+  }
+  window.displayHealthValue = displayHealthValue;
+  window.displayHealthPillHtml = displayHealthPillHtml;
+  window.displayHealthMeta = displayHealthMeta;
+  window.clientHasUnhealthyDisplay = clientHasUnhealthyDisplay;
   function tileHtml(d, compact=false){
     const assigned = !!d.assigned_layout_id;
     const title = d.label || d.connector || `Display ${d.display_index}`;
     const preview = assigned
       ? `<iframe class="client-display-tile-frame" src="/preview.html?layout=${encodeURIComponent(d.assigned_layout_id)}&display=${encodeURIComponent(d.display_index)}" loading="lazy" sandbox="allow-scripts allow-same-origin"></iframe>`
       : `<div class="client-display-tile-empty"><strong>No layout</strong><span>Waiting for publish</span></div>`;
+    const healthMeta = displayHealthMeta(d);
     return `<article class="client-display-tile ${compact?'compact':''} status-${esc(statusClass(d))}" data-display-index="${esc(d.display_index)}">
       <div class="client-display-tile-preview">${preview}</div>
       <div class="client-display-live-controls"><button class="btn btn-ghost btn-sm client-display-live-button" type="button">Live View</button><span class="client-display-live-status"></span></div>
       <div class="client-display-tile-meta">
-        <div class="client-display-tile-title"><span>${esc(d.display_index)}</span><b>${esc(title)}</b></div>
+        <div class="client-display-tile-title"><span>${esc(d.display_index)}</span><b>${esc(title)}</b>${displayHealthPillHtml(d)}</div>
         <div class="client-display-tile-sub">:${esc(d.port)} · ${esc(modeText(d))}</div>
         <div class="client-display-tile-row"><span class="client-display-status client-display-status-${esc(statusClass(d))}">${esc(d.status || 'unknown')}</span><em>${esc(layoutName(d.assigned_layout_id))}</em></div>
+        ${healthMeta ? `<div class="client-display-health-meta">${esc(healthMeta)}</div>` : ''}
       </div>
     </article>`;
   }
@@ -7719,6 +8951,19 @@ ${_cmds.oneLiner}`;
         : '';
       root.classList.toggle('client-card-display-focus', active.length === 1 && inactive.length > 0);
       root.innerHTML = activeVisible.map(d => tileHtml(d, true)).join('') + activeOverflow + inactiveHtml;
+      let badge = card.querySelector('.client-display-unhealthy-badge');
+      if (clientHasUnhealthyDisplay(displays)) {
+        if (!badge) {
+          badge = document.createElement('span');
+          badge.className = 'client-display-unhealthy-badge';
+          const identity = card.querySelector('.client-name') || card.querySelector('.client-card-kicker');
+          identity?.insertAdjacentElement('afterend', badge);
+        }
+        badge.textContent = 'Display alert';
+        badge.title = 'One or more displays reported a blank or frozen screen';
+      } else if (badge) {
+        badge.remove();
+      }
       wireLiveView(root, client);
     } catch(e) {
       root.innerHTML = `<span class="client-card-display-loading">Display load failed</span>`;
@@ -7761,6 +9006,7 @@ ${_cmds.oneLiner}`;
           <button class="btn btn-primary btn-sm client-display-tile-assign">Publish</button>
         </div>
         <div class="client-display-tile-actions">
+          <label class="client-display-static-sign"><input type="checkbox" class="client-display-static-toggle" ${d.watchdog_static ? 'checked' : ''}> Static sign</label>
           <button class="btn btn-ghost btn-sm" data-action="reload_layout">Reload</button>
           <button class="btn btn-ghost btn-sm" data-action="restart_renderer">Renderer</button>
           <button class="btn btn-ghost btn-sm client-display-tile-open" ${d.assigned_layout_id?'':'disabled'}>Open Preview</button>
@@ -7790,6 +9036,24 @@ ${_cmds.oneLiner}`;
           const st = wrap.querySelector('.client-display-tile-action-status');
           try { await API.sendDisplayCommand(client.id, idx, btn.dataset.action); st.textContent = `Queued ${btn.dataset.action} for display ${idx}.`; st.style.color = '#86efac'; }
           catch(e){ st.textContent = 'Command failed: '+e.message; st.style.color = '#fca5a5'; }
+        };
+      });
+      grid.querySelectorAll('.client-display-static-toggle').forEach(input => {
+        input.onchange = async () => {
+          const wrap = input.closest('.client-display-tile-wrap');
+          const idx = Number(wrap.dataset.displayIndex);
+          const st = wrap.querySelector('.client-display-tile-action-status');
+          const next = !!input.checked;
+          try {
+            const result = await API.setDisplayWatchdogStatic(client.id, idx, next);
+            input.checked = !!result.watchdog_static;
+            st.textContent = result.watchdog_static ? 'Static sign enabled.' : 'Static sign disabled.';
+            st.style.color = '#86efac';
+          } catch(e) {
+            input.checked = !next;
+            st.textContent = 'Static sign update failed: '+e.message;
+            st.style.color = '#fca5a5';
+          }
         };
       });
       grid.querySelectorAll('.client-display-tile-open').forEach(btn => {
@@ -8230,6 +9494,7 @@ ${_cmds.oneLiner}`;
             ['audio', 'Audio', sectionWithHeading(modal, 'audio')],
             ['theme', 'Theme', themeSection],
             ['command', 'Send Command', modal.querySelector('.client-command-panel')],
+            ['command-history', 'Command History', modal.querySelector('.client-command-history-panel')],
             ['active-displays', 'Active Displays', modal.querySelector('.client-display-count-panel')],
             ['touch', 'Touchscreen Binding', modal.querySelector('.client-touch-binding-panel')],
         ].filter(([, , section]) => section);
@@ -8502,5 +9767,47 @@ ${_cmds.oneLiner}`;
         previousOpen.call(this, client);
         mount(document.querySelector('.client-detail-modal'), client);
     };
+})();
+// Prefetch manifest summary on client details (F8). Staging counts come from the player in F9.
+(function extendPrefetchClientDetail(){
+  if (typeof App === 'undefined' || typeof API === 'undefined') return;
+  if (App._prefetchDetailMounted) return;
+  App._prefetchDetailMounted = true;
+  const previousOpen = App.openClientDetail;
+  App.openClientDetail = function(client){
+    previousOpen.call(this, client);
+    if (!client || client.is_virtual) return;
+    const modal = document.querySelector('.client-detail-modal');
+    if (!modal || modal.querySelector('.client-prefetch-summary')) return;
+    const details = modal.querySelector('.client-detail-grid') || modal;
+    const card = document.createElement('div');
+    card.className = 'client-prefetch-summary';
+    card.style.cssText = 'margin-top:0.75rem;padding:0.75rem;border:1px solid var(--border,#30363d);border-radius:8px;grid-column:1 / -1;width:100%;box-sizing:border-box;';
+    card.innerHTML = '<h4 style="margin:0 0 0.35rem 0;">Prefetch manifest</h4><div class="client-prefetch-summary-text" style="font-size:0.85rem;color:var(--text-dim,#888);">Loading…</div>';
+    details.appendChild(card);
+    const text = card.querySelector('.client-prefetch-summary-text');
+    API.getClientPrefetch(client.id).then((summary) => {
+      const count = Number(summary.asset_count || 0);
+      const bytes = Number(summary.total_bytes || 0);
+      const sizeLabel = bytes >= 1024 * 1024
+        ? (bytes / (1024 * 1024)).toFixed(2) + ' MB'
+        : (bytes / 1024).toFixed(1) + ' KB';
+      const next = summary.next_needed_at ? new Date(summary.next_needed_at).toLocaleString() : 'none';
+      const staged = summary.staged_status || 'not reported yet';
+      const cache = summary.prefetch || {};
+      const cacheBytes = Number(cache.cache_bytes || 0);
+      const quotaBytes = Number(cache.quota_bytes || 0);
+      const cacheLabel = cacheBytes >= 1024 * 1024
+        ? (cacheBytes / (1024 * 1024)).toFixed(2) + ' MB'
+        : (cacheBytes / 1024).toFixed(1) + ' KB';
+      const quotaLabel = quotaBytes >= 1024 * 1024
+        ? (quotaBytes / (1024 * 1024)).toFixed(0) + ' MB'
+        : (quotaBytes ? (quotaBytes / 1024).toFixed(1) + ' KB' : '—');
+      const usage = cache.cache_bytes == null ? '' : ' Cache: ' + cacheLabel + ' of ' + quotaLabel + '.';
+      text.textContent = 'Prefetch manifest: ' + count + ' assets, ' + sizeLabel + ', next needed at ' + next + '. Staging: ' + staged + '.' + usage;
+    }).catch((error) => {
+      text.textContent = 'Prefetch manifest unavailable: ' + error.message;
+    });
+  };
 })();
 

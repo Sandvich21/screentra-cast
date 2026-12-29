@@ -5,9 +5,11 @@ Serves a local browser renderer from cached heartbeat config/layout files.
 This lets a player continue displaying its assigned layout when the server or LAN is unavailable.
 """
 import argparse
+import html
 import json
 import mimetypes
 import os
+import re
 import sys
 import urllib.error
 import urllib.parse
@@ -29,12 +31,14 @@ import shutil
 import signal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import importlib.util
 
 MAX_REQUEST_BODY_BYTES = 1 << 20
 MAX_JSON_FILE_BYTES = 1 << 20
 MAX_DATA_PROXY_BYTES = 4 * 1024 * 1024
 MAX_BACKUP_DOWNLOAD_BYTES = 256 * 1024 * 1024
 MAX_CACHED_ASSET_BYTES = 16 * 1024 * 1024
+MAX_MEDIA_CACHE_BYTES = 512 * 1024 * 1024
 MAX_INPUT_DEVICE_FILE_BYTES = 256 * 1024
 MAX_TOUCH_DEVICES = 128
 MAX_DISPLAY_OUTPUTS = 32
@@ -376,16 +380,12 @@ def _lan_ip_for_admin(server_url: str | None) -> str | None:
     return None
 
 def _nl_status():
-    cid_path = Path.home() / '.local/share/screentra-client/client-id'
-    srv_path = Path.home() / '.local/share/screentra-client/server'
+    cid_path = _client_install_dir() / 'client-id'
     try:
         client_id = _read_real_file(cid_path, 4096).decode('utf-8').strip() if cid_path.exists() else None
     except Exception:
         client_id = None
-    try:
-        server_url = _read_real_file(srv_path, 4096).decode('utf-8').strip() if srv_path.exists() else 'unknown'
-    except Exception:
-        server_url = 'unknown'
+    server_url = _shared_current_server_url() or 'unknown'
     last_path = Handler.cache_dir / 'last-heartbeat.json'
     last_seen = connection = last_layout = None
     if last_path.exists():
@@ -456,6 +456,8 @@ def _nl_status():
         'touch_device': touch_dev,
         'touch_path': selected,
         'build': os.environ.get('RIPLEY_BUILD', 'dev'),
+        'pairing_code': _status_pairing_code(client_id),
+        'unadopted': _is_unadopted(),
     }
 
 
@@ -775,11 +777,7 @@ def _sha256_file(path: Path) -> str | None:
         return None
 
 def _cert_info() -> dict:
-    srv_path = Path.home() / '.local/share/screentra-client/server'
-    try:
-        server_url = _read_real_file(srv_path, 4096).decode('utf-8').strip().rstrip('/')
-    except Exception:
-        server_url = ''
+    server_url = _shared_current_server_url() or ''
     ca = _ca_file()
     try:
         ca_data = _read_real_file(ca, maximum=256 * 1024)
@@ -804,12 +802,8 @@ def _cert_info() -> dict:
     return {'server_url': server_url, 'ca_path': str(ca), 'ca_exists': ca_exists, 'ca_size': len(ca_data), 'ca_sha256': _sha256_file(ca), 'verify': verify, 'published_ca_url': (server_url + '/install/screentra-cast-signage-ca.crt') if server_url else ''}
 
 def _refresh_ca_from_server() -> dict:
-    srv_path = Path.home() / '.local/share/screentra-client/server'
-    try:
-        server_url = _read_real_file(srv_path, 4096).decode('utf-8').strip().rstrip('/')
-    except Exception:
-        return {'ok': False, 'error': 'server file missing'}
-    if not server_url: return {'ok': False, 'error': 'server URL empty'}
+    server_url = _shared_current_server_url() or ''
+    if not server_url: return {'ok': False, 'error': 'server file missing'}
     url = server_url + '/install/screentra-cast-signage-ca.crt'; out = _ca_file()
     try:
         ca_path = _ca_file()
@@ -1258,7 +1252,8 @@ async function readTextBounded(response,maximum){const reader=response.body&&res
 function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
 function normWidgetType(w){return (w.widget_type || w.type || '').toLowerCase().replace(/_/g,'-');}
 function props(w){return w.props || w.properties || {};}
-function cachedAssetUrl(u){const value=String(u||'');return value.startsWith('/uploads/')&&cachedServerUrl?cachedServerUrl+value:value;}
+const cachedMediaIndex=(typeof __SCREENTRA_MEDIA_INDEX__==='undefined'||!__SCREENTRA_MEDIA_INDEX__)?{}:__SCREENTRA_MEDIA_INDEX__;
+function cachedAssetUrl(u){const value=String(u||'');const sha=cachedMediaIndex[value]||(value.startsWith('/media/by-hash/')?value.slice(15):'');if(sha&&/^[0-9a-f]{64}$/.test(sha))return '/media-cache/'+sha;return value.startsWith('/uploads/')&&cachedServerUrl?cachedServerUrl+value:value;}
 function isYouTubeUrl(u){return /(?:youtube\.com|youtu\.be)/i.test(String(u||''));}
 function youtubeId(u){const s=String(u||'');let m=s.match(/[?&]v=([^&]+)/); if(m) return m[1]; m=s.match(/youtu\.be\/([^?&/]+)/); if(m) return m[1]; m=s.match(/youtube\.com\/(?:embed|shorts)\/([^?&/]+)/); return m?m[1]:'';}
 function youtubeEmbedUrl(u,p){const id=youtubeId(u); const params=new URLSearchParams({autoplay:'1',mute:(p.mute||p.muted)?'1':'0',loop:'1',playsinline:'1',rel:'0'}); if(id) params.set('playlist',id); return id ? ('https://www.youtube.com/embed/'+encodeURIComponent(id)+'?'+params.toString()) : String(u||'');}
@@ -1382,18 +1377,198 @@ ENABLE_LIVE_PLAYER_REDIRECT = os.environ.get('SCREENTRA_LIVE_PLAYER_REDIRECT', '
 LOCAL_ADMIN_ENABLED = False
 SHOW_NO_LAYOUT_SCREEN = False
 
+_prefetch = None
+_prefetch_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-prefetch.py')
+if os.path.isfile(_prefetch_path):
+    _prefetch_spec = importlib.util.spec_from_file_location('screentra_player_prefetch', _prefetch_path)
+    _prefetch = importlib.util.module_from_spec(_prefetch_spec)
+    sys.modules['screentra_player_prefetch'] = _prefetch
+    _prefetch_spec.loader.exec_module(_prefetch)
+
+_emergency = None
+_emergency_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'screentra-player-emergency.py')
+if os.path.isfile(_emergency_path):
+    _emergency_spec = importlib.util.spec_from_file_location('screentra_player_emergency', _emergency_path)
+    _emergency = importlib.util.module_from_spec(_emergency_spec)
+    sys.modules['screentra_player_emergency'] = _emergency
+    _emergency_spec.loader.exec_module(_emergency)
+
+
+def resolve_cached_asset_url(url, cache_dir, server_url=''):
+    if _prefetch is None:
+        value = str(url or '')
+        return value if not (value.startswith('/uploads/') and server_url) else str(server_url).rstrip('/') + value
+    return _prefetch.renderer_asset_url(url, cache_dir, server_url)
+
+
+def _client_install_dir() -> Path:
+    env = os.environ.get('RIPLEY_CLIENT_DIR', '').strip()
+    if env:
+        return Path(env)
+    return Path.home() / '.local/share/screentra-client'
+
+
+def _shared_current_server_url() -> str | None:
+    """Read the shared current-server file written by the heartbeat agent."""
+    try:
+        server_path = _client_install_dir() / 'server'
+        if server_path.exists():
+            server = _read_real_file(server_path, 4096).decode('utf-8').strip().rstrip('/')
+            if server:
+                return server
+    except Exception:
+        pass
+    return None
+
+
+def _servers_json_has_url() -> bool:
+    try:
+        path = _client_install_dir() / 'servers.json'
+        if not path.exists():
+            return False
+        payload = json.loads(_read_real_file(path, MAX_JSON_FILE_BYTES).decode('utf-8'))
+    except Exception:
+        return False
+    raw = payload.get('servers') if isinstance(payload, dict) else payload
+    if not isinstance(raw, list):
+        return False
+    return any(isinstance(item, str) and item.strip() for item in raw)
+
+
+def _is_unadopted() -> bool:
+    """True when this player has no configured server URL yet."""
+    return _shared_current_server_url() is None and not _servers_json_has_url()
+
+
+def _adoption_state_code() -> str | None:
+    try:
+        path = _client_install_dir() / 'adoption-state.json'
+        if not path.exists():
+            return None
+        payload = json.loads(_read_real_file(path, 4096).decode('utf-8'))
+    except Exception:
+        return None
+    code = payload.get('code') if isinstance(payload, dict) else None
+    if isinstance(code, str) and re.fullmatch(r'\d{6}', code):
+        return code
+    return None
+
+
+def _legacy_or_heartbeat_pairing_code(client_id: str | None) -> str | None:
+    last_path = Handler.cache_dir / 'last-heartbeat.json' if getattr(Handler, 'cache_dir', None) else None
+    if last_path is not None and last_path.exists():
+        try:
+            last = _read_json_file(last_path, {})
+            code = last.get('pairing_code')
+            if isinstance(code, str) and code.strip():
+                return code.strip()
+        except Exception:
+            pass
+    if client_id:
+        try:
+            return client_pairing_code(client_id)
+        except Exception:
+            return None
+    return None
+
+
+def _status_pairing_code(client_id: str | None) -> str | None:
+    if _is_unadopted():
+        return _adoption_state_code()
+    return _legacy_or_heartbeat_pairing_code(client_id)
+
+
+def _waiting_for_adoption_html() -> str:
+    status = {}
+    try:
+        status = _nl_status()
+    except Exception:
+        status = {}
+    hostname = html.escape(str(status.get('hostname') or socket.gethostname() or 'unknown'))
+    client_id = html.escape(str(status.get('client_id') or _client_id_from_env() or _client_id_from_cache() or 'unknown'))
+    code = status.get('pairing_code') or _adoption_state_code() or '------'
+    code = html.escape(str(code))
+    display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
+    return f'''<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<meta http-equiv="refresh" content="2" />
+<title>Waiting for adoption · display {display_index}</title>
+<style>
+  html, body {{
+    margin: 0; height: 100%;
+    background: #0b1220; color: #e2e8f0;
+    font-family: ui-sans-serif, system-ui, -apple-system, Segoe UI, sans-serif;
+  }}
+  main {{
+    min-height: 100%;
+    display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    text-align: center; padding: 4vh 4vw; box-sizing: border-box;
+  }}
+  h1 {{
+    margin: 0 0 1.2rem; font-size: clamp(2rem, 5vw, 3.4rem); font-weight: 700;
+    letter-spacing: .02em;
+  }}
+  .label {{
+    margin-top: 1.4rem; color: #94a3b8; font-size: clamp(1rem, 2vw, 1.3rem);
+    text-transform: uppercase; letter-spacing: .16em;
+  }}
+  .value {{
+    margin-top: .35rem; font-size: clamp(1.4rem, 3.4vw, 2.2rem); font-weight: 600;
+    word-break: break-all;
+  }}
+  .code {{
+    margin-top: .4rem;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: clamp(3.4rem, 12vw, 7.5rem);
+    font-weight: 700; letter-spacing: .28em;
+    color: #38bdf8;
+  }}
+  .hint {{
+    margin-top: 2rem; color: #94a3b8; font-size: clamp(1rem, 2vw, 1.25rem);
+    max-width: 42rem; line-height: 1.45;
+  }}
+</style>
+</head>
+<body>
+<main>
+  <h1>Waiting for adoption</h1>
+  <div class="label">Hostname</div>
+  <div class="value" id="hostname">{hostname}</div>
+  <div class="label">Client ID</div>
+  <div class="value" id="clientId">{client_id}</div>
+  <div class="label">Adoption code</div>
+  <div class="code" id="adoptionCode">{code}</div>
+  <p class="hint">Confirm this code on the Screentra Cast server to adopt this display. The code rotates automatically.</p>
+</main>
+<script>
+  async function refreshAdoption() {{
+    try {{
+      const response = await fetch('/api/status.json', {{ cache: 'no-store' }});
+      if (!response.ok) return;
+      const status = await response.json();
+      if (!status.unadopted) {{
+        window.location.reload();
+        return;
+      }}
+      if (status.hostname) document.getElementById('hostname').textContent = status.hostname;
+      if (status.client_id) document.getElementById('clientId').textContent = status.client_id;
+      if (status.pairing_code) document.getElementById('adoptionCode').textContent = status.pairing_code;
+    }} catch (error) {{}}
+  }}
+  setInterval(refreshAdoption, 2000);
+</script>
+</body>
+</html>'''
+
 
 def _live_player_url() -> str | None:
     """Return the server URL the kiosk should redirect to, or None if offline."""
-    server = os.environ.get('RIPLEY_SERVER_URL', '').strip()
-    if not server:
-        try:
-            server_path = Path.home() / '.local/share/screentra-client/server'
-            if server_path.exists():
-                server = _read_real_file(server_path, 4096).decode('utf-8').strip()
-        except Exception:
-            pass
-    server = server.rstrip('/')
+    server = _shared_current_server_url() or os.environ.get('RIPLEY_SERVER_URL', '').strip()
+    server = (server or '').rstrip('/')
     if not server or not (server.startswith('http://') or server.startswith('https://')):
         return None
     return server
@@ -1505,6 +1680,65 @@ def _server_reachable(server_url: str, timeout: float) -> bool:
         return 200 <= exc.code < 500
     except Exception:
         return False
+
+
+def _post_emergency_ack(cache_dir: Path, payload: dict) -> dict:
+    """POST the overlay ack to the server with the enrolled client token."""
+    if _emergency is None:
+        return {'ok': False, 'error': 'emergency support unavailable'}
+    display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
+    model = _emergency.overlay_model(cache_dir, display_index)
+    state = str(payload.get('state') or '')
+    alert = model.get('alert') or {}
+    alert_id = str(payload.get('alert_id') or alert.get('id') or '')
+    try:
+        version = int(payload.get('version') or alert.get('version') or 1)
+    except (TypeError, ValueError):
+        version = 1
+    if state not in ('received', 'displayed', 'cleared') or not alert_id:
+        return {'ok': False, 'error': 'invalid ack'}
+    if _emergency.already_acked(cache_dir, alert_id, version, display_index, state):
+        return {'ok': True, 'duplicate': True}
+    if state == 'displayed' and not _emergency.already_acked(cache_dir, alert_id, version, display_index, 'received'):
+        received = dict(payload)
+        received['state'] = 'received'
+        nested = _post_emergency_ack(cache_dir, received)
+        if not nested.get('ok'):
+            return nested
+    server = _live_player_url()
+    client_id = _client_id_from_env() or _client_id_from_cache()
+    token = _client_auth_token(cache_dir)
+    if not server or not client_id or not token:
+        # Keep the overlay; retry on the next paint/poll.
+        return {'ok': False, 'error': 'server unavailable'}
+    body = json.dumps(_emergency.ack_payload({'id': alert_id, 'version': version}, display_index, state)).encode()
+    req = urllib.request.Request(
+        server.rstrip('/') + '/api/clients/' + urllib.parse.quote(client_id, safe='') + '/emergency-ack',
+        data=body,
+        headers={'Content-Type': 'application/json', 'X-SCREENTRA-CLIENT-TOKEN': token},
+        method='POST',
+    )
+    try:
+        parsed = urllib.parse.urlparse(server)
+        context = None
+        if parsed.scheme == 'https':
+            for cafile in (
+                os.environ.get('RIPLEY_CA_CERT', ''),
+                str(Path.home() / '.local/share/screentra-client/screentra-cast-signage-ca.crt'),
+            ):
+                if cafile and Path(cafile).exists():
+                    try:
+                        context = ssl.create_default_context(cafile=cafile)
+                        break
+                    except Exception:
+                        continue
+        with urllib.request.urlopen(req, timeout=8, context=context) as response:
+            if getattr(response, 'status', 200) >= 400:
+                return {'ok': False, 'error': 'ack rejected'}
+        _emergency.mark_acked(cache_dir, alert_id, version, display_index, state)
+        return {'ok': True}
+    except Exception as error:
+        return {'ok': False, 'error': _bound_text(str(error), MAX_ERROR_BYTES)}
 
 
 def _client_auth_token(cache_dir: Path) -> str:
@@ -2242,6 +2476,105 @@ def _unwrap_channel_answer(channel: str, body: bytes) -> bytes:
 
 LIVE_DATA_CACHE_DIRNAME = 'live-data-cache'
 LIVE_DATA_CACHE_MAX_AGE_SECONDS = 14 * 24 * 3600
+# Bundled weather/traffic channels declare cache_s, so players may reuse the last answer.
+_DEFAULT_PLAYER_CACHE = {
+    '/api/weather/forecast': 'cacheable',
+    '/api/traffic/events': 'cacheable',
+}
+_ADDON_PUBLIC_DESCRIPTORS = {
+    '/api/weather/forecast': ('screentra.weather', 'forecast'),
+    '/api/traffic/events': ('screentra.traffic', 'events'),
+}
+
+
+def _player_cache_policy_path(cache_dir: Path) -> Path:
+    return Path(cache_dir) / LIVE_DATA_CACHE_DIRNAME / 'player-cache-policy.json'
+
+
+def _read_player_cache_policies(cache_dir: Path) -> dict:
+    try:
+        data = json.loads(_read_real_file(_player_cache_policy_path(cache_dir), 16 * 1024))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _write_player_cache_policy(cache_dir: Path, path: str, policy: str) -> None:
+    if policy not in ('cacheable', 'live-only'):
+        return
+    try:
+        target = _player_cache_policy_path(cache_dir)
+        if not _ensure_real_directory(target.parent, create=True):
+            return
+        policies = _read_player_cache_policies(cache_dir)
+        policies[path] = policy
+        _atomic_write_text(target, json.dumps(policies))
+    except Exception:
+        pass
+
+
+def _player_cache_from_descriptor(descriptor: dict, channel: str) -> str:
+    if not isinstance(descriptor, dict):
+        return ''
+    channels = descriptor.get('channels') if isinstance(descriptor.get('channels'), list) else []
+    for item in channels:
+        if isinstance(item, dict) and item.get('name') == channel:
+            value = item.get('player_cache') or descriptor.get('player_cache') or ''
+            return value if value in ('cacheable', 'live-only') else ''
+    value = descriptor.get('player_cache') or ''
+    return value if value in ('cacheable', 'live-only') else ''
+
+
+def _refresh_player_cache_policy(path: str, cache_dir: Path) -> None:
+    """Best-effort: remember the add-on's player_cache from its public descriptor."""
+    mapping = _ADDON_PUBLIC_DESCRIPTORS.get(path)
+    if mapping is None:
+        return
+    addon_id, channel = mapping
+    server = _live_player_url()
+    if not server:
+        return
+    parsed = urllib.parse.urlparse(server)
+    if parsed.scheme not in ('http', 'https') or not parsed.hostname:
+        return
+    endpoint = server.rstrip('/') + '/api/addons/' + urllib.parse.quote(addon_id) + '/public'
+    headers = {'Cache-Control': 'no-cache'}
+    token = _client_auth_token(cache_dir)
+    if token:
+        headers['X-SCREENTRA-CLIENT-TOKEN'] = token
+    request = urllib.request.Request(endpoint, headers=headers, method='GET')
+    context = None
+    if parsed.scheme == 'https':
+        for cafile in (
+            os.environ.get('RIPLEY_CA_CERT', ''),
+            str(Path.home() / '.local/share/screentra-client/screentra-cast-signage-ca.crt'),
+        ):
+            if cafile and Path(cafile).exists():
+                try:
+                    context = ssl.create_default_context(cafile=cafile)
+                    break
+                except Exception:
+                    context = None
+        if context is None:
+            return
+    try:
+        with urllib.request.urlopen(request, timeout=10, context=context) as response:
+            body = response.read(64 * 1024 + 1)
+            if len(body) > 64 * 1024:
+                return
+            descriptor = json.loads(body.decode('utf-8'))
+    except Exception:
+        return
+    policy = _player_cache_from_descriptor(descriptor, channel)
+    if policy:
+        _write_player_cache_policy(cache_dir, path, policy)
+
+
+def _player_cache_policy(path: str, cache_dir: Path) -> str:
+    remembered = _read_player_cache_policies(cache_dir).get(path)
+    if remembered in ('cacheable', 'live-only'):
+        return remembered
+    return _DEFAULT_PLAYER_CACHE.get(path, '')
 
 
 def _live_data_cache_key(path: str, query: str) -> str:
@@ -2272,7 +2605,7 @@ def _store_live_data(cache_dir: Path, path: str, query: str, content_type: str, 
         pass
 
 
-def _mark_offline_payload(path: str, body: bytes, saved_at: float) -> bytes:
+def _mark_offline_payload(path: str, body: bytes, saved_at: float, live_only: bool = False) -> bytes:
     """Tag a cached answer so widgets can show a subtle "last updated" note instead of an error."""
     try:
         data = json.loads(body)
@@ -2281,6 +2614,10 @@ def _mark_offline_payload(path: str, body: bytes, saved_at: float) -> bytes:
     stamp = _dt.fromtimestamp(saved_at, _tz.utc).isoformat()
     if isinstance(data, dict):
         data['offline_cache'] = {'cached': True, 'saved_at': stamp}
+        if live_only:
+            data['offline_cache']['stale_marker'] = True
+            data['stale'] = True
+            data['stale_marker'] = 'Live data unavailable; showing last update'
         if path == '/api/weather/forecast':
             meta = data.get('weather_meta') if isinstance(data.get('weather_meta'), dict) else {}
             meta = dict(meta, stale=True, stale_reason='Server unreachable; showing last update', last_updated=stamp)
@@ -2288,7 +2625,7 @@ def _mark_offline_payload(path: str, body: bytes, saved_at: float) -> bytes:
     return json.dumps(data).encode()
 
 
-def _cached_live_data(cache_dir: Path, path: str, query: str):
+def _cached_live_data(cache_dir: Path, path: str, query: str, live_only: bool = False):
     try:
         target = _live_data_cache_file(cache_dir, path, query)
         record = json.loads(_read_real_file(target, MAX_DATA_PROXY_BYTES * 2))
@@ -2296,21 +2633,37 @@ def _cached_live_data(cache_dir: Path, path: str, query: str):
         if time.time() - saved_at > LIVE_DATA_CACHE_MAX_AGE_SECONDS:
             return None
         body = str(record.get('body') or '').encode('utf-8')
-        return 200, record.get('content_type') or 'application/json', _mark_offline_payload(path, body, saved_at)
+        return 200, record.get('content_type') or 'application/json', _mark_offline_payload(path, body, saved_at, live_only=live_only)
     except Exception:
         return None
 
 
 def _proxy_live_data_request_cached(path: str, query: str, cache_dir: Path):
-    """Live answer when the server answers; otherwise the last good answer from disk (offline-first)."""
+    """Live answer when the server answers; otherwise the last good answer from disk (offline-first).
+
+    cacheable (weather/traffic default): reuse the last good answer while the server is down.
+    live-only: never silently serve that cache; a reused answer carries a visible stale marker.
+    An older server that omits player_cache keeps the previous cacheable weather/traffic fallback.
+    """
     try:
         live = _proxy_live_data_request(path, query, cache_dir)
     except Exception:
         live = None
+    policy = _player_cache_policy(path, cache_dir)
     if live is not None and live[0] == 200:
-        _store_live_data(cache_dir, path, query, live[1], live[2])
+        if policy != 'live-only':
+            _store_live_data(cache_dir, path, query, live[1], live[2])
+        try:
+            _refresh_player_cache_policy(path, cache_dir)
+        except Exception:
+            pass
         return live
     if live is not None and live[0] == 400:
+        return live
+    if policy == 'live-only':
+        cached = _cached_live_data(cache_dir, path, query, live_only=True)
+        if cached is not None:
+            return cached
         return live
     cached = _cached_live_data(cache_dir, path, query)
     return cached if cached is not None else live
@@ -2582,6 +2935,13 @@ class Handler(BaseHTTPRequestHandler):
                 print(f'offline spool write failed: {_bound_text(str(exc), MAX_ERROR_BYTES)}', flush=True)
                 return self.send_text(507, json.dumps({'error': 'This device could not store the form. Please try again.'}), 'application/json')
             return self.send_text(status, json.dumps(response), 'application/json')
+        if path == '/api/emergency-painted':
+            try:
+                payload = json.loads(body) if body and body.strip() else {}
+            except Exception:
+                return self.send_text(400, json.dumps({'error': 'invalid json'}), 'application/json')
+            result = _post_emergency_ack(self.cache_dir, payload if isinstance(payload, dict) else {})
+            return self.send_text(200 if result.get('ok') else 502, json.dumps(result), 'application/json')
         if path == '/api/admin/auth/login':
             try:
                 payload = _parse_request_json(body) if body and body.strip() else {}
@@ -2723,6 +3083,78 @@ class Handler(BaseHTTPRequestHandler):
         return self.send_text(404, json.dumps({'error': 'not found'}), 'application/json')
     def log_message(self, fmt, *args):
         pass
+    def _serve_media_cache(self, path):
+        digest = path[len('/media-cache/'):]
+        if _prefetch is None or _prefetch.parse_sha256(digest) is None:
+            return self.send_text(404, 'not found')
+        digest = _prefetch.parse_sha256(digest)
+        target = _prefetch.cached_file_for_url('/media/by-hash/' + digest, self.cache_dir)
+        if target is None:
+            server = _live_player_url()
+            if server:
+                self.send_response(302)
+                self.send_header('Location', server.rstrip('/') + '/media/by-hash/' + digest)
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                return
+            return self.send_text(404, 'not found')
+        try:
+            size = target.stat().st_size
+        except OSError:
+            return self.send_text(404, 'not found')
+        if size > MAX_MEDIA_CACHE_BYTES:
+            return self.send_text(413, 'asset too large')
+        start = 0
+        end = size - 1 if size else 0
+        status = 200
+        range_header = self.headers.get('Range')
+        if range_header and range_header.startswith('bytes=') and size:
+            spec = range_header.split('=', 1)[1]
+            left, _, right = spec.partition('-')
+            try:
+                if left:
+                    start = int(left)
+                    end = int(right) if right else size - 1
+                elif right:
+                    suffix = int(right)
+                    start = max(0, size - suffix)
+                    end = size - 1
+            except ValueError:
+                start, end = 0, size - 1
+            if start >= size or start < 0 or end < start:
+                self.send_response(416)
+                self.send_header('Content-Range', 'bytes */%d' % size)
+                self.end_headers()
+                return
+            end = min(end, size - 1)
+            status = 206
+        length = 0 if size == 0 else (end - start + 1)
+        mime = mimetypes.guess_type(str(target))[0] or 'application/octet-stream'
+        index = _prefetch._read_json(_prefetch.index_path(_prefetch.media_cache_dir(self.cache_dir)), {})
+        if isinstance(index, dict):
+            for asset in index.get('assets') or []:
+                if isinstance(asset, dict) and asset.get('sha256') == digest and asset.get('mime'):
+                    mime = str(asset.get('mime'))
+                    break
+        self.send_response(status)
+        self.send_header('Content-Type', mime)
+        self.send_header('Content-Length', str(length))
+        self.send_header('Accept-Ranges', 'bytes')
+        self.send_header('Cache-Control', 'public, max-age=31536000, immutable')
+        self.send_header('ETag', '"%s"' % digest)
+        if status == 206:
+            self.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, size))
+        self.end_headers()
+        with open(target, 'rb') as handle:
+            handle.seek(start)
+            remaining = length
+            while remaining > 0:
+                chunk = handle.read(min(64 * 1024, remaining))
+                if not chunk:
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+        return
     def send_text(self, status, text, ctype='text/plain'):
         data = text.encode()
         self.send_response(status)
@@ -2736,8 +3168,17 @@ class Handler(BaseHTTPRequestHandler):
         html = PLAYER_HTML.replace('<title>Screentra Cast Cached Player</title>', f'<title>Screentra Cast Display {display_index}</title>')
         html = html.replace('__SCREENTRA_SERVER_URL__', json.dumps(_live_player_url() or ''))
         html = html.replace('__SCREENTRA_CLIENT_ID__', json.dumps(_client_id_from_env() or _client_id_from_cache() or '').replace('<', '\\u003c'))
+        media_index = {}
+        if _prefetch is not None:
+            try:
+                media_index = _prefetch.media_index_for_renderer(self.cache_dir)
+            except Exception:
+                media_index = {}
+        html = html.replace('__SCREENTRA_MEDIA_INDEX__', json.dumps(media_index).replace('<', '\\u003c'))
         synced = _synced_fonts(self.cache_dir)
         html = html.replace('</head>', '<style id="synced-fonts">' + _synced_font_css(self.cache_dir) + '</style><script>window.__SYNCED_FONT_FAMILIES=' + json.dumps(sorted({f['family'] for f in synced})).replace('<', '\\u003c') + ';</script></head>', 1)
+        if _emergency is not None:
+            html = html.replace('</body>', '<script>' + _emergency.overlay_script() + '</script></body>', 1)
         return html
 
     def do_GET(self):
@@ -2748,6 +3189,8 @@ class Handler(BaseHTTPRequestHandler):
             # Phase 6 (0.1.12): the local ffmpeg relay is gone; camera widgets are screentra.camera add-on widgets
             # and play in the live server player.
             return self.send_text(410, 'camera stream removed; cameras play in the live player (screentra.camera)')
+        if path.startswith('/media-cache/'):
+            return self._serve_media_cache(path)
         if path.startswith('/assets/synced-fonts/'):
             name = path[len('/assets/synced-fonts/'):]
             if not SYNCED_FONT_FILENAME_RE.match(name) or name not in {f['filename'] for f in _synced_fonts(self.cache_dir)}:
@@ -2824,6 +3267,8 @@ class Handler(BaseHTTPRequestHandler):
         if path == '/cached':
             return self.send_text(200, self._cached_player_html(), 'text/html; charset=utf-8')
         if path in ('/', '/player.html'):
+            if _is_unadopted():
+                return self.send_text(200, _waiting_for_adoption_html(), 'text/html; charset=utf-8')
             display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
             layout_target = Handler.cache_dir / f'assigned-layout-display-{display_index}.json'
             # Legacy fallback belongs to display 0 only. Other displays must not render
@@ -2922,6 +3367,21 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_text(200, html, 'text/html; charset=utf-8')
             except FileNotFoundError:
                 return self.send_text(404, 'calibration page not installed', 'text/plain')
+        if path == '/api/emergency.json':
+            display_index = int(os.environ.get('RIPLEY_DISPLAY_INDEX', '0'))
+            if _emergency is None:
+                return self.send_text(200, json.dumps({'active': False, 'alert': None}), 'application/json')
+            try:
+                cfg_name = 'client-config.json' if display_index == 0 else f'display-config-{display_index}.json'
+                cfg_path = Handler.cache_dir / cfg_name
+                if cfg_path.exists():
+                    cfg = _read_json_file(cfg_path, {})
+                    if isinstance(cfg, dict) and 'emergency' in cfg:
+                        _emergency.apply_config(Handler.cache_dir, cfg, display_index=display_index)
+            except Exception:
+                pass
+            model = _emergency.overlay_model(Handler.cache_dir, display_index)
+            return self.send_text(200, json.dumps(model), 'application/json')
         if path == '/api/live-available':
             # Offline-first (0.1.13): the cached page polls this and goes back to the live player once the
             # server answers again, so the display catches up on its own after an outage.

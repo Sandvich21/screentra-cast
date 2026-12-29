@@ -29,7 +29,7 @@ fn camera_layout(widgets: Vec<Widget>) -> Layout {
         items: vec![],
         created_at: String::new(),
         updated_at: String::new(),
-        data_capture: None, interactive_theme: None, kind: "signage".into(),
+        data_capture: None, interactive_theme: None, kind: "signage".into(), publish_at: None, expires_at: None,
     }
 }
 
@@ -109,11 +109,11 @@ async fn golden_widget_type_wire_strings_and_layout_round_trip() {
 async fn addon_data_channel_scaffold_has_no_channels_yet() {
     use axum::extract::Path;
     use axum::http::StatusCode;
-    let (status, _) = super::get_addon_data_channel(Path(("weather".to_string(), "forecast".to_string())), axum::extract::RawQuery(None))
+    let (status, _) = super::get_addon_data_channel(Path(("weather".to_string(), "forecast".to_string())), axum::extract::RawQuery(None), axum::http::HeaderMap::new())
         .await
         .unwrap_err();
     assert_eq!(status, StatusCode::NOT_FOUND);
-    let (status, _) = super::get_addon_data_channel(Path(("bad id!".to_string(), "forecast".to_string())), axum::extract::RawQuery(None))
+    let (status, _) = super::get_addon_data_channel(Path(("bad id!".to_string(), "forecast".to_string())), axum::extract::RawQuery(None), axum::http::HeaderMap::new())
         .await
         .unwrap_err();
     assert_eq!(status, StatusCode::BAD_REQUEST);

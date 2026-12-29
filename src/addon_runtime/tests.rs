@@ -4,7 +4,10 @@
 
 use super::assets::{permissions_policy, AddonLoader, StaticTrust, WIDGET_CSP};
 use super::gateway::{Gateway, GatewayConfig};
-use super::http::{serve_asset, serve_data, serve_descriptor, Runtime};
+use super::http::{
+    channel_response_for_test, serve_asset, serve_data, serve_data_with_headers, serve_descriptor,
+    serve_public_data_with_headers, Runtime,
+};
 use super::net::*;
 use super::secrets::{FileSecrets, MemorySecrets, SecretStore};
 use crate::addon_pkg::builder::build_signed_package;
@@ -485,6 +488,50 @@ fn descriptor_lists_components_and_channel_names_but_no_hosts_or_secret_slots() 
         assert!(!text.contains(leak), "descriptor must not contain {leak:?}");
     }
     assert_eq!(json["limits"]["max_message_bytes"], 16384);
+    assert_eq!(json["player_cache"], "cacheable");
+    let weather = json["channels"].as_array().unwrap().iter().find(|c| c["name"] == "weather").unwrap();
+    assert_eq!(weather["player_cache"], "cacheable");
+    let calendar = json["channels"].as_array().unwrap().iter().find(|c| c["name"] == "calendar").unwrap();
+    assert_eq!(calendar["player_cache"], "live-only", "internal channels have no cache_s");
+}
+
+#[test]
+fn descriptor_player_cache_channel_override_beats_addon_default() {
+    let caps = serde_json::json!([
+        {
+            "kind": "network_egress",
+            "channels": [
+                { "name": "weather", "url": format!("https://{HOST}/v1/forecast?city={{city}}"),
+                  "params": { "city": { "type": "string", "max_len": 40 } }, "cache_s": 30, "min_interval_s": 1,
+                  "player_cache": "live-only" }
+            ]
+        }
+    ]);
+    let w = world_with(caps, GatewayConfig::default());
+    let r = serve_descriptor(&w.rt, ID);
+    assert_eq!(r.status(), StatusCode::OK);
+    let body = futures_block(axum::body::to_bytes(r.into_body(), 1 << 20)).unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["player_cache"], "cacheable", "add-on default still follows cache_s");
+    assert_eq!(json["channels"][0]["player_cache"], "live-only");
+}
+
+#[test]
+fn descriptor_player_cache_addon_override_applies_when_channel_omits_it() {
+    let key = key();
+    let trust = Arc::new(store_with(vec![trust_key(&key, Tier::Local, &["acme"])]));
+    let store = TestStore::new("rt-pcache");
+    let mut manifest = widget_manifest(ID, "1.0.0", channels_json());
+    manifest.player_cache = Some(crate::addon_pkg::manifest::PlayerCachePolicy::LiveOnly);
+    let bytes = build_signed_package(manifest, &widget_files(), &key, signed_at()).unwrap();
+    let opts = InstallOptions { server_version: SERVER, now: now(), allowed_tiers: &Tier::ALL, allow_downgrade: false, source: "upload", seed: false };
+    store.install(&raw(&bytes), &trust, &opts).map_err(|f| f.error).unwrap();
+    store.set_enabled(ID, true, now()).map_err(|f| f.error).unwrap();
+    let loader = AddonLoader::new(PackageStore::new(store.root().to_path_buf()), Arc::new(StaticTrust(trust)));
+    let addon = loader.load_active(ID, now()).unwrap();
+    let d = addon.descriptor();
+    assert_eq!(d["player_cache"], "live-only");
+    assert!(d["channels"].as_array().unwrap().iter().all(|c| c["player_cache"] == "live-only"));
 }
 
 #[test]
@@ -919,6 +966,87 @@ async fn disabled_add_on_gets_no_data_and_the_http_layer_unloads_it() {
     assert_eq!(serve_data(&w.rt, ID, "weather", Some(&format!("city={}", "x".repeat(3000)))).await.status(), 400);
 }
 
+#[tokio::test]
+async fn addon_channel_etag_304_and_invalidation() {
+    let _cache_lock = crate::response_cache::TEST_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    crate::response_cache::reset_for_test();
+
+    let w = world();
+    w.transport.ok_json(r#"{"temp":72}"#);
+    let first = serve_data_with_headers(&w.rt, ID, "weather", Some("city=x"), &HeaderMap::new()).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let etag = first.headers()[header::ETAG].to_str().unwrap().to_string();
+    assert!(etag.starts_with('"') && etag.len() == 66);
+    let body = axum::body::to_bytes(first.into_body(), usize::MAX).await.unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["payload"]["temp"], 72);
+
+    let mut cond = HeaderMap::new();
+    cond.insert(header::IF_NONE_MATCH, format!("W/{etag}").parse().unwrap());
+    let matched = serve_data_with_headers(&w.rt, ID, "weather", Some("city=x"), &cond).await;
+    assert_eq!(matched.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(matched.headers()[header::ETAG], etag);
+    let empty = axum::body::to_bytes(matched.into_body(), usize::MAX).await.unwrap();
+    assert!(empty.is_empty());
+
+    let public_first = channel_response_for_test(
+        "screentra.weather",
+        "forecast",
+        true,
+        "lat=1&lon=2",
+        &HeaderMap::new(),
+        serde_json::json!({"temp": 70}),
+        "2026-12-26T00:00:00Z",
+    );
+    assert_eq!(public_first.status(), StatusCode::OK);
+    let public_etag = public_first.headers()[header::ETAG].to_str().unwrap().to_string();
+    let mut public_cond = HeaderMap::new();
+    public_cond.insert(header::IF_NONE_MATCH, public_etag.parse().unwrap());
+    let public_304 = channel_response_for_test(
+        "screentra.weather",
+        "forecast",
+        true,
+        "lat=1&lon=2",
+        &public_cond,
+        serde_json::json!({"temp": 70}),
+        "2026-12-26T00:00:00Z",
+    );
+    assert_eq!(public_304.status(), StatusCode::NOT_MODIFIED);
+    assert_eq!(public_304.headers()[header::ETAG], public_etag);
+
+    crate::response_cache::invalidate_addon("screentra.weather");
+    let public_after = channel_response_for_test(
+        "screentra.weather",
+        "forecast",
+        true,
+        "lat=1&lon=2",
+        &public_cond,
+        serde_json::json!({"temp": 71}),
+        "2026-12-26T00:01:00Z",
+    );
+    assert_eq!(public_after.status(), StatusCode::OK);
+    let new_public_etag = public_after.headers()[header::ETAG].to_str().unwrap().to_string();
+    assert_ne!(new_public_etag, public_etag);
+
+    crate::response_cache::invalidate_addon(ID);
+    w.store.set_enabled(ID, false, now()).map_err(|f| f.error).unwrap();
+    let disabled = serve_data_with_headers(&w.rt, ID, "weather", Some("city=x"), &cond).await;
+    assert_eq!(disabled.status(), StatusCode::GONE);
+
+    let public_missing = serve_public_data_with_headers(
+        &w.rt,
+        ID,
+        "weather",
+        Some("city=x"),
+        &public_cond,
+    )
+    .await;
+    assert_ne!(public_missing.status(), StatusCode::NOT_MODIFIED);
+    crate::response_cache::reset_for_test();
+}
+
 // ---- secrets store, limits ----------------------------------------------------
 
 #[cfg(unix)]
@@ -1049,7 +1177,7 @@ async fn with_the_flag_off_every_new_route_answers_404_and_touches_nothing() {
     assert!(r.headers().get(header::CONTENT_SECURITY_POLICY).is_none(), "no widget headers leak onto the 404");
     let r = super::http::descriptor_handler(axum::extract::Path(ID.to_string())).await;
     assert_eq!(r.status(), StatusCode::NOT_FOUND);
-    assert!(super::http::data_response(ID, "weather", Some("city=x")).await.is_none(), "caller keeps its old behaviour");
+    assert!(super::http::data_response(ID, "weather", Some("city=x"), &HeaderMap::new()).await.is_none(), "caller keeps its old behaviour");
 }
 
 // Phase 2b: WASM providers, the channel bus, hostile cases.

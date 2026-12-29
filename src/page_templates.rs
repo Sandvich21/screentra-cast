@@ -262,7 +262,7 @@ mod tests {
             updated_at: "2026-12-23T00:00:00Z".into(),
             data_capture: Some(json!({"table_id":"table-live"})),
             interactive_theme: Some(json!({"version":1,"preset":"dark"})),
-            kind: "interactive".into(),
+            kind: "interactive".into(), publish_at: None, expires_at: None,
         }
     }
 
