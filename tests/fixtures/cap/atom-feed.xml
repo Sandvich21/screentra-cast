@@ -8,7 +8,7 @@
       <cap:alert>
         <cap:identifier>CAP-OK-TORNADO-1</cap:identifier>
         <cap:sender>nws@example.gov</cap:sender>
-        <cap:sent>2026-12-28T12:00:00-00:00</cap:sent>
+        <cap:sent>__CAP_SENT__</cap:sent>
         <cap:status>Actual</cap:status>
         <cap:msgType>Alert</cap:msgType>
         <cap:scope>Public</cap:scope>
@@ -17,7 +17,7 @@
           <cap:urgency>Immediate</cap:urgency>
           <cap:severity>Extreme</cap:severity>
           <cap:certainty>Observed</cap:certainty>
-          <cap:expires>2026-12-28T18:00:00-00:00</cap:expires>
+          <cap:expires>__CAP_EXPIRES__</cap:expires>
           <cap:headline>Tornado Warning for Oklahoma County</cap:headline>
           <cap:instruction>Move to an interior room.</cap:instruction>
           <cap:area>

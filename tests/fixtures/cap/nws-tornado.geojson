@@ -25,10 +25,10 @@
         "headline": "Tornado Warning for Oklahoma County",
         "description": "A tornado has been spotted.",
         "instruction": "Take shelter now.",
-        "sent": "2026-12-28T12:00:00-00:00",
-        "effective": "2026-12-28T12:00:00-00:00",
-        "onset": "2026-12-28T12:00:00-00:00",
-        "expires": "2026-12-28T18:00:00-00:00",
+        "sent": "__CAP_SENT__",
+        "effective": "__CAP_SENT__",
+        "onset": "__CAP_SENT__",
+        "expires": "__CAP_EXPIRES__",
         "geocode": {
           "UGC": ["OKC109", "OKZ025"],
           "SAME": ["040109"]

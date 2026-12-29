@@ -2,7 +2,7 @@
 <alert xmlns="urn:oasis:names:tc:emergency:cap:1.2">
   <identifier>CAP-MINOR-1</identifier>
   <sender>nws@example.gov</sender>
-  <sent>2026-12-28T12:00:00-00:00</sent>
+  <sent>__CAP_SENT__</sent>
   <status>Actual</status>
   <msgType>Alert</msgType>
   <scope>Public</scope>
@@ -11,7 +11,7 @@
     <urgency>Expected</urgency>
     <severity>Minor</severity>
     <certainty>Possible</certainty>
-    <expires>2026-12-28T18:00:00-00:00</expires>
+    <expires>__CAP_EXPIRES__</expires>
     <headline>Minor weather statement</headline>
     <description>Breezy conditions.</description>
     <area>
