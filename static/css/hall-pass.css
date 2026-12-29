@@ -1,0 +1,17 @@
+.hall-pass-note { font-size:.85rem; color:var(--text-dim,#9aa); margin:.25rem 0 1rem; }
+.hall-pass-grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(180px,1fr)); gap:.75rem; margin-bottom:1rem; }
+.hall-pass-card { background:rgba(255,255,255,.04); border:1px solid var(--border,#333); border-radius:8px; padding:.75rem; }
+.hall-pass-card.full { border-color:#f59e0b; }
+.hall-pass-card h4 { margin:0 0 .35rem; }
+.hall-pass-badge { display:inline-block; font-size:.72rem; padding:.1rem .4rem; border-radius:999px; background:#334155; }
+.hall-pass-badge.overdue, .hall-pass-row.overdue { background:rgba(220,38,38,.18); }
+.hall-pass-badge.full { background:#b45309; }
+.hall-pass-table { width:100%; border-collapse:collapse; font-size:.9rem; }
+.hall-pass-table th, .hall-pass-table td { text-align:left; padding:.4rem .45rem; border-bottom:1px solid var(--border,#333); vertical-align:middle; }
+.hall-pass-actions { display:flex; flex-wrap:wrap; gap:.3rem; }
+.hall-pass-panel { margin:1rem 0; padding:1rem; border:1px solid var(--border,#333); border-radius:8px; }
+.hall-pass-form { display:flex; flex-wrap:wrap; gap:.5rem; align-items:end; }
+.hall-pass-form label { display:flex; flex-direction:column; gap:.2rem; font-size:.8rem; }
+.hall-pass-preview { display:flex; gap:1rem; flex-wrap:wrap; margin-top:.75rem; }
+.hall-pass-preview img { image-rendering:pixelated; background:#fff; border:1px solid #444; max-width:400px; }
+#nav-hall-pass[hidden] { display:none !important; }

@@ -264,6 +264,7 @@ const LAYOUT_APPROVALS_MIGRATION: &str =
     include_str!("../migrations/postgres/0043_layout_approvals.sql");
 const EMERGENCY_CAP_FEEDS_MIGRATION: &str =
     include_str!("../migrations/postgres/0044_emergency_cap_feeds.sql");
+const HALL_PASS_MIGRATION: &str = include_str!("../migrations/postgres/0045_hall_pass.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -5373,6 +5374,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0042_user_scopes", USER_SCOPES_MIGRATION),
         ("0043_layout_approvals", LAYOUT_APPROVALS_MIGRATION),
         ("0044_emergency_cap_feeds", EMERGENCY_CAP_FEEDS_MIGRATION),
+        ("0045_hall_pass", HALL_PASS_MIGRATION),
     ]
 }
 

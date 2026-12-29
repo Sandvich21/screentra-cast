@@ -13,6 +13,7 @@ mod db_tls;
 mod destinations;
 mod display;
 mod esign_bridge;
+mod hall_pass;
 mod adoption;
 mod discovery;
 mod fonts;

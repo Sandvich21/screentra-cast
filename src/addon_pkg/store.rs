@@ -120,8 +120,8 @@ pub enum InstallKind {
 }
 
 /// First-party packages that are seeded (installed and granted) but left **disabled**: the e-sign
-/// bridge must not compete with the built-in e-sign add-on until an administrator chooses it.
-pub const SEED_DISABLED: &[&str] = &["screentra.esign-bridge"];
+/// bridge and hall pass stay off until an administrator chooses them.
+pub const SEED_DISABLED: &[&str] = &["screentra.esign-bridge", "screentra.hall-pass"];
 
 pub struct InstallOptions<'a> {
     pub server_version: &'a str,
