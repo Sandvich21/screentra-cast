@@ -110,7 +110,7 @@ pub(super) async fn camera_put_v2(
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     require_admin(&principal)?;
     // `flatten` and `deny_unknown_fields` do not combine in serde; check the keys by hand.
-    const KEYS: [&str; 8] = ["scheme", "host", "port", "path", "fps", "width", "clients", "credential"];
+    const KEYS: [&str; 9] = ["scheme", "host", "port", "path", "fps", "width", "transport", "clients", "credential"];
     if let Some(obj) = body.as_object() {
         if let Some(k) = obj.keys().find(|k| !KEYS.contains(&k.as_str())) {
             return Err((StatusCode::BAD_REQUEST, format!("unknown field {k}")));
@@ -165,6 +165,7 @@ async fn stop_relay(camera_id: &str) {
             sup.stop_key(&k).await;
         }
     }
+    udp_hubs().lock().unwrap_or_else(|e| e.into_inner()).remove(camera_id);
 }
 
 #[derive(Deserialize)]
@@ -180,8 +181,86 @@ async fn deny(state: &RuntimeState, who: &str, camera_id: &str, code: StatusCode
     (code, why.to_string())
 }
 
+static UDP_HUBS: OnceLock<Mutex<std::collections::HashMap<String, Arc<FrameHub>>>> = OnceLock::new();
+
+fn udp_hubs() -> &'static Mutex<std::collections::HashMap<String, Arc<FrameHub>>> {
+    UDP_HUBS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+fn require_camera_addon() -> Result<(), (StatusCode, String)> {
+    let rt = crate::addon_runtime::http::global().ok_or((StatusCode::SERVICE_UNAVAILABLE, "add-on runtime off".to_string()))?;
+    rt.loader().load_active(CAMERA_ADDON, chrono::Utc::now()).map_err(|_| (StatusCode::NOT_FOUND, "camera add-on not active".to_string()))?;
+    Ok(())
+}
+
+/// UDP cannot traverse the sandboxed TCP relay, so the host runs ffmpeg and
+/// publishes MJPEG frames. The camera add-on must still be active.
+fn udp_relay_hub(camera_id: &str, def: &CameraDef) -> Result<Arc<FrameHub>, (StatusCode, String)> {
+    require_camera_addon()?;
+    let mut hubs = udp_hubs().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hub) = hubs.get(camera_id) {
+        return Ok(hub.clone());
+    }
+    let hub = Arc::new(FrameHub::default());
+    hubs.insert(camera_id.to_string(), hub.clone());
+    drop(hubs);
+    let camera_id = camera_id.to_string();
+    let def = def.clone();
+    let watch_hub = hub.clone();
+    tokio::spawn(async move {
+        let mut backoff = 1u64;
+        loop {
+            if watch_hub.viewers.load(Ordering::Relaxed) == 0 && watch_hub.frames.load(Ordering::Relaxed) > 0 {
+                tokio::time::sleep(IDLE_STOP).await;
+                if watch_hub.viewers.load(Ordering::Relaxed) == 0 {
+                    udp_hubs().lock().unwrap_or_else(|e| e.into_inner()).remove(&camera_id);
+                    return;
+                }
+            }
+            let credential = registry().credential(&camera_id);
+            let argv = camera::ffmpeg_argv_direct(&def, credential.as_deref());
+            let mut child = match tokio::process::Command::new(&argv[0])
+                .args(&argv[1..])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+            {
+                Ok(child) => child,
+                Err(_) => {
+                    tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+                    backoff = (backoff * 2).min(30);
+                    continue;
+                }
+            };
+            let Some(mut stdout) = child.stdout.take() else { break };
+            let mut splitter = camera::MjpegSplitter::default();
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                match tokio::io::AsyncReadExt::read(&mut stdout, &mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        for frame in splitter.push(&buf[..n]) {
+                            watch_hub.publish(frame);
+                            backoff = 1;
+                        }
+                    }
+                }
+            }
+            let _ = child.kill().await;
+            tokio::time::sleep(std::time::Duration::from_secs(backoff)).await;
+            backoff = (backoff * 2).min(30);
+        }
+    });
+    Ok(hub)
+}
+
 /// Starts (or reuses) the relay of `camera_id` and returns its frame hub.
 fn relay_hub(camera_id: &str, def: &CameraDef) -> Result<Arc<FrameHub>, (StatusCode, String)> {
+    if def.transport == "udp" {
+        return udp_relay_hub(camera_id, def);
+    }
     let rt = crate::addon_runtime::http::global().ok_or((StatusCode::SERVICE_UNAVAILABLE, "add-on runtime off".to_string()))?;
     let sup = rt.services().ok_or((StatusCode::SERVICE_UNAVAILABLE, "add-on services are off".to_string()))?;
     let addon = rt.loader().load_active(CAMERA_ADDON, chrono::Utc::now()).map_err(|_| (StatusCode::NOT_FOUND, "camera add-on not active".to_string()))?;
@@ -287,7 +366,9 @@ pub(super) async fn media_ticket_handler(
     if registry().get(&camera_id).is_none() {
         return Err((StatusCode::NOT_FOUND, "no such camera".into()));
     }
-    if !registry().can_view(&camera_id, Some(&client), false) {
+    if !registry().can_view(&camera_id, Some(&client), false)
+        && !crate::camera_rtsp::client_may_view_widget_camera(&state.client_repository(), &client, &camera_id).await
+    {
         return Err(deny(&state, &format!("client:{client}"), &camera_id, StatusCode::FORBIDDEN, "camera.view not granted to this client").await);
     }
     let t = issue_ticket(&camera_id, &client, now_s());
@@ -302,7 +383,11 @@ async fn serve(state: &RuntimeState, camera_id: &str, who: String, admin: bool, 
     let state = state.clone();
     let camera_id = camera_id.to_string();
     let Some(def) = registry().get(&camera_id) else { return Err((StatusCode::NOT_FOUND, "no such camera".into())) };
-    if !registry().can_view(&camera_id, client.as_deref(), admin) {
+    let widget_grant = match client.as_deref() {
+        Some(c) => crate::camera_rtsp::client_may_view_widget_camera(&state.client_repository(), c, &camera_id).await,
+        None => false,
+    };
+    if !registry().can_view(&camera_id, client.as_deref(), admin) && !widget_grant {
         return Err(deny(&state, &who, &camera_id, StatusCode::FORBIDDEN, "camera.view not granted to this client").await);
     }
     let permit = viewers().try_acquire_owned().map_err(|_| (StatusCode::TOO_MANY_REQUESTS, "camera stream capacity exhausted".to_string()))?;

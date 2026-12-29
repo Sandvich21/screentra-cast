@@ -1949,8 +1949,11 @@ function buildWidgetHTML(w) {
     }));
     html += '<div class="' + ripleySheetClassName('sc-sheet-status') + '" data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '"' + (p.editable === true ? ' data-table-display-editable="1"' : '') + ' data-sheet-datetime="' + sheetDatetime + '" style="' + ripleyTplEsc(ripleySheetStyleAttr(p)) + '">Table data requires a server connection</div>';
   } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
-    // Phase 5: a camera of the screentra.camera add-on.
+    // Phase 5: a camera of the screentra.camera add-on. Widget-level RTSP sources
+    // also play through this path; the layout never carries the password.
     html += ripleyAddonSlots.slotHTML('screentra.camera', 'view', Object.assign(ripleyAddonSlots.props(p, 'camera'), { camera: p.addon_camera }));
+  } else if (w.widget_type === 'camera' && p.source_type === 'rtsp') {
+    html += '<div data-camera-rtsp-placeholder="' + ripleyTplEsc(w.id) + '" style="width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;padding:1em;text-align:center;background:#020617;border:1px dashed #334155;color:#94a3b8;font:600 clamp(12px,2cqmin,22px) system-ui,sans-serif;">Camera unavailable</div>';
   } else if (w.widget_type === 'weather') {
     // Phase 3: weather is the bundled first-party add-on screentra.weather.  Its sandboxed frame renders both
     // presets (template_elements) and the classic templates and reads its own data channel.

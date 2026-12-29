@@ -152,6 +152,12 @@ fn layouts_with_a_camera_stream_url_are_refused() {
     // Only camera widgets: a text widget may hold any string.
     let text = camera_layout(vec![widget("t", WidgetType::Text, json!({"stream_url": "rtsp://x"}))]);
     assert!(validate_layout_payload(&text).is_ok());
+    let usb = camera_layout(vec![widget("cam", WidgetType::Camera, json!({"capture_enabled": false}))]);
+    assert!(validate_layout_payload(&usb).is_ok(), "existing USB widgets stay valid");
+    let bad_rtsp = camera_layout(vec![widget("cam", WidgetType::Camera, json!({"source_type": "rtsp", "rtsp_url": "http://cam/live"}))]);
+    assert!(validate_layout_payload(&bad_rtsp).is_err());
+    let ok_rtsp = camera_layout(vec![widget("cam", WidgetType::Camera, json!({"source_type": "rtsp", "rtsp_url": "rtsp://cam.lan/live", "rtsp_transport": "tcp"}))]);
+    assert!(validate_layout_payload(&ok_rtsp).is_ok());
 }
 
 #[test]
@@ -248,6 +254,50 @@ async fn startup_migration_normalizes_mixed_layout_geometry_text_and_clock() {
     assert_eq!((weather.x, weather.y, weather.w), (0.63, 0.83, 41.52), "percent widgets are left alone");
     assert_eq!(by_id("w-traffic").w, 57.85);
     assert_eq!(super::migrate_layout_representation(&repository).await.unwrap(), 0, "idempotent");
+}
+
+#[tokio::test]
+async fn rtsp_widget_password_is_sealed_and_never_returned() {
+    use crate::addon_runtime::camera::CameraRegistry;
+    let data = std::env::temp_dir().join(format!("rtsp-widget-{}-{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()));
+    std::fs::create_dir_all(&data).unwrap();
+    std::env::set_var("SCREENTRA_CAMERA_RTSP_KEY_FILE", data.join("camera-rtsp.key"));
+    let db = crate::test_db::store().await;
+    let repository = ClientRepository::Postgres(db);
+    let mut layout = camera_layout(vec![widget("cam", WidgetType::Camera, json!({
+        "source_type": "rtsp",
+        "rtsp_url": "rtsp://cam.lan:554/live",
+        "rtsp_username": "admin",
+        "rtsp_password": "TOPSECRET-rtsp",
+        "rtsp_transport": "tcp",
+        "rtsp_muted": true
+    }))]);
+    layout.id = "layout-rtsp-secret".into();
+    let registry = CameraRegistry::open(&data);
+    crate::camera_rtsp::prepare_layout_for_save_into(&repository, &mut layout, &registry).await.unwrap();
+    repository.save_layout(&layout).await.unwrap();
+    let stored = repository.get_layout("layout-rtsp-secret").await.unwrap().unwrap();
+    let dumped = serde_json::to_string(&stored).unwrap();
+    assert!(!dumped.contains("TOPSECRET-rtsp"), "{dumped}");
+    assert!(stored.widgets[0].props.get("rtsp_password").is_none());
+    assert_eq!(stored.widgets[0].props["rtsp_password_set"], json!(true));
+    assert_eq!(stored.widgets[0].props["source_type"], json!("rtsp"));
+    let camera_id = stored.widgets[0].props["addon_camera"].as_str().unwrap().to_string();
+    assert_eq!(registry.credential(&camera_id).as_deref(), Some("admin:TOPSECRET-rtsp"));
+
+    let mut public = stored.clone();
+    crate::camera_rtsp::redact_public(&mut public);
+    let public_json = serde_json::to_string(&public).unwrap();
+    assert!(!public_json.contains("TOPSECRET-rtsp"));
+    assert!(!public_json.contains("cam.lan"));
+    assert!(public.widgets[0].props.get("rtsp_url").is_none());
+
+    let mut editor = stored.clone();
+    crate::camera_rtsp::annotate_editor_secrets(&repository, &mut editor).await.unwrap();
+    assert_eq!(editor.widgets[0].props["rtsp_url"], json!("rtsp://cam.lan:554/live"));
+    assert!(editor.widgets[0].props.get("rtsp_password").is_none());
+    assert_eq!(editor.widgets[0].props["rtsp_password_set"], json!(true));
+    let _ = std::fs::remove_dir_all(&data);
 }
 
 #[test]
