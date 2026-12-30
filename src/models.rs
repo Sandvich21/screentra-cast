@@ -87,6 +87,8 @@ pub enum WidgetType {
     Line,
     /// QR code on a label template.
     Qr,
+    /// Code 128 barcode. Generic: labels, layouts, and widget templates.
+    Barcode,
 }
 
 fn default_canvas_orientation() -> String { "landscape".to_string() }

@@ -82,11 +82,7 @@
       <div class="label-side">
         <div class="sys-card" style="padding:.75rem;">
           <div style="font-weight:600;">Palette</div>
-          ${['text', 'image', 'qr', 'rectangle', 'line'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join(' ')}
-        </div>
-        <div class="sys-card" style="padding:.75rem;margin-top:.5rem;">
-          <div style="font-weight:600;">Data table fields</div>
-          <div id="lb-fields">${S.fields.map((f) => `<div class="lb-field" draggable="true" data-field-id="${esc(f.id)}" data-field-key="${esc(f.key || f.field_key)}">${esc(f.label)}</div>`).join('') || 'Link a table to pull fields.'}</div>
+          ${(window.ElementRegistry ? ElementRegistry.forMode('label').map((el) => el.widgetType) : ['text', 'image', 'qr', 'barcode', 'rectangle', 'line', 'datetime']).map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join(' ')}
         </div>
         <div class="sys-card" style="padding:.75rem;margin-top:.5rem;" id="lb-props">${propsHtml()}</div>
         ${autoHtml()}
@@ -193,24 +189,7 @@
         render();
       };
     });
-    document.querySelectorAll('.lb-field').forEach((el) => {
-      el.ondragstart = (e) => e.dataTransfer.setData('text/plain', JSON.stringify({ field_id: el.dataset.fieldId, field_key: el.dataset.fieldKey, label: el.textContent }));
-    });
     const canvas = document.getElementById('lb-canvas');
-    canvas.ondragover = (e) => e.preventDefault();
-    canvas.ondrop = (e) => {
-      e.preventDefault();
-      const data = JSON.parse(e.dataTransfer.getData('text/plain') || '{}');
-      if (!data.field_id) return;
-      const rect = canvas.getBoundingClientRect();
-      const id = 'f' + Date.now();
-      const widget = { id, widget_type: 'text', x: ((e.clientX - rect.left) / rect.width) * 100, y: ((e.clientY - rect.top) / rect.height) * 100, w: 80, h: 10, z: (S.current.widgets || []).length + 1, props: { source: 'field', field_key: data.field_key, prefix: data.label + ': ', autofit: true, font_size: 16 } };
-      S.current.widgets.push(widget);
-      S.current.bindings = S.current.bindings || [];
-      S.current.bindings.push({ widget_id: id, source: 'field', field_id: data.field_id, prefix: data.label + ': ' });
-      S.selected = widget;
-      render();
-    };
     canvas.querySelectorAll('.label-widget').forEach((node) => {
       node.onmousedown = (e) => startDrag(e, node, canvas);
       node.onclick = (e) => { e.stopPropagation(); S.selected = S.current.widgets.find((w) => w.id === node.dataset.id); render(); };

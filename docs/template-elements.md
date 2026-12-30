@@ -1,0 +1,49 @@
+# Shared template elements
+
+Layout widgets, widget templates, layout-page templates, Brother QL labels, and hall-pass badges share one element catalog.
+
+## Registry
+
+The browser catalog is `static/js/element-registry.js`. Each element declares capabilities:
+
+| Capability | Meaning |
+| --- | --- |
+| `printable` / `labelSafe` | Static 1-bit output (text, line, rectangle, image, QR, barcode, date/time) |
+| `dataBind` | Content can be static text or a data-table field / built-in, with prefix, suffix, and format |
+| `layout` / `page` / `widgetTemplate` / `hallPass` | Which editors may offer the element |
+| `live` | Video, camera, weather, and other non-printable feeds |
+| `interactive` | Kiosk form controls |
+
+Palettes call `ElementRegistry.forMode(mode)`. Label mode hides live and interactive widgets. Widget-template mode keeps the native visual builder and adds generic QR and barcode elements. Layout mode keeps the existing display widgets and adds line, QR, and barcode.
+
+The server widget-type list stays in `src/widget_registry.rs`. Wire strings are never renamed.
+
+## Data binding
+
+Display and print binding is a property of the element (`props.source`, `field_id`, `field_key`, `builtin_key`, `prefix`, `suffix`, `format`). Kiosk **Saves to field** (`data_field_id` and the Data tab) is unchanged.
+
+The old label field menu is gone. Linking a table still loads that table’s fields into the inspector.
+
+`label_bindings` is still written on save so older print jobs keep resolving. Render prefers props and fills any missing keys from the bindings table.
+
+## New generic elements
+
+- **QR code** — payload from static text or a binding. Labels already printed QR; layouts and widget templates can use the same element.
+- **Barcode** — Code 128, same binding model.
+- **Text autofit** — `autofit` shrinks text to the box. Label rendering already defaulted this on.
+
+## Label compatibility
+
+`GET /api/label-templates/{id}` converts stored templates in memory:
+
+- Alias types (`border`, `divider`, `header`, `qrcode`, …) become the shared wire strings.
+- Bindings copy onto widget props when those props are not already bound.
+- Conversion is idempotent and does not overwrite later inspector edits.
+
+The first save stores the original widgets and bindings in `options.legacy_label_snapshot`. **Restore original** on the label toolbar PATCHes `{ "rollback_legacy": true }`.
+
+The server 1-bit pipeline is unchanged: printable-dot canvas, optional 90° rotation, threshold to 1-bit PNG.
+
+## Older players
+
+New layout widgets (`line`, `qr`, `barcode`) and optional props (`source`, `autofit`, …) are extra JSON. Older players ignore unknown widget types and unknown properties, so existing layouts keep playing.

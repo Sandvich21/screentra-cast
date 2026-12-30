@@ -1148,6 +1148,9 @@ const Editor = {
       { type: 'calendar', icon: '📆', label: 'Calendar' },
       { type: 'news', icon: '📰', label: 'News Ticker' },
       { type: 'rectangle', icon: '🟦', label: 'Shape' },
+      { type: 'line', icon: '―', label: 'Line' },
+      { type: 'qr', icon: '▦', label: 'QR code' },
+      { type: 'barcode', icon: '║', label: 'Barcode' },
       dataTableDisplay,
       { type: 'field-lookup', icon: '🔎', label: 'Field lookup' },
     ];
@@ -3383,6 +3386,9 @@ const Editor = {
     // `w.widget_type === 'rectangle'` branch): color, shape_mode,
     // radius, radius_tl/tr/br/bl, opacity, line_thickness.
     if (type === 'rectangle') return { ...base, w: 30, h: 20, props: { color: '#e94560', shape_mode: 'rectangle', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0, opacity: 100, line_thickness: 6 } };
+    if (type === 'line') return { ...base, w: 40, h: 4, props: { color: '#ffffff' } };
+    if (type === 'qr') return { ...base, w: 16, h: 16, props: { text: 'SCREENTRA', source: 'static', color: '#000000' } };
+    if (type === 'barcode') return { ...base, w: 36, h: 12, props: { text: 'ABC-123', source: 'static', symbology: 'code128', color: '#000000' } };
     // Interactive widgets
     if (type === 'button') return { ...base, w: 24, h: 10, props: { label: 'Go to layout', targetPageId: '', style: 'primary', action: 'page_switch', opacity: 100 } };
     if (type === 'dropdown') return { ...base, w: 28, h: 9, props: { label: 'Choose option', options: ['Option A', 'Option B', 'Option C'] } };
@@ -4789,6 +4795,14 @@ const Editor = {
         <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#ffffff')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
         <div class="prop-group"><label>Font size (px)</label><input type="number" data-prop="font_size" value="${this.esc(String(p.font_size || 24))}" min="6" max="400" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Font Family</label><div style="display:flex;gap:6px;"><select data-prop="font_family" class="font-family-select select" data-select-id="${this.esc(w.id)}" style="flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="sans-serif" selected>Loading…</option></select><input data-prop="font_family_custom" value="${this.esc(p.font_family || p.fontFamily || '')}" placeholder="CSS font-family, e.g. Arial, Helvetica, sans-serif" class="text-input font-family-custom-input" style="${'display:none;'}flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><button type="button" data-action="browse-font" class="text-input" style="padding:6px 10px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg-elev,#21262d);color:var(--text,#e6edf3);cursor:pointer;">Browse…</button></div></div>
+        <div class="prop-group"><label>Display binding</label><select data-prop="source" class="select" style="width:100%;"><option value="static" ${!p.source || p.source === 'static' ? 'selected' : ''}>Static text</option><option value="field" ${p.source === 'field' ? 'selected' : ''}>Data table field</option><option value="builtin" ${p.source === 'builtin' ? 'selected' : ''}>Built-in</option></select><small class="tpl-field-help">This is display/print binding. Kiosk “Saves to field” stays on the Data tab.</small></div>
+        <div class="prop-group"><label>Field key</label><input data-prop="field_key" value="${this.esc(p.field_key || '')}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Field id</label><input data-prop="field_id" value="${this.esc(p.field_id || '')}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Built-in key</label><input data-prop="builtin_key" value="${this.esc(p.builtin_key || '')}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Prefix</label><input data-prop="prefix" value="${this.esc(p.prefix || '')}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Suffix</label><input data-prop="suffix" value="${this.esc(p.suffix || '')}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Format</label><input data-prop="format" value="${this.esc(p.format || '')}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label><input type="checkbox" data-prop="autofit" ${p.autofit ? 'checked' : ''}> Shrink text to fit</label></div>
       `;
     } else if (w.type === 'image') {
       defaultsHtml = `
@@ -4926,6 +4940,22 @@ const Editor = {
             <option value="fast" ${p.speed === 'fast' ? 'selected' : ''}>Fast</option>
           </select>
         </div>
+      `;
+    } else if (w.type === 'line') {
+      defaultsHtml = `
+        <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#ffffff')}" style="width:60px;height:32px;"></div>
+      `;
+    } else if (w.type === 'qr' || w.type === 'barcode') {
+      defaultsHtml = `
+        <div class="prop-group"><label>Payload</label><input data-prop="text" value="${this.esc(p.text || p.content || '')}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#000000')}" style="width:60px;height:32px;"></div>
+        <div class="prop-group"><label>Display binding</label><select data-prop="source" class="select" style="width:100%;"><option value="static" ${!p.source || p.source === 'static' ? 'selected' : ''}>Static text</option><option value="field" ${p.source === 'field' ? 'selected' : ''}>Data table field</option><option value="builtin" ${p.source === 'builtin' ? 'selected' : ''}>Built-in</option></select></div>
+        <div class="prop-group"><label>Field key</label><input data-prop="field_key" value="${this.esc(p.field_key || '')}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Field id</label><input data-prop="field_id" value="${this.esc(p.field_id || '')}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Built-in key</label><input data-prop="builtin_key" value="${this.esc(p.builtin_key || '')}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Prefix</label><input data-prop="prefix" value="${this.esc(p.prefix || '')}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Suffix</label><input data-prop="suffix" value="${this.esc(p.suffix || '')}" class="text-input" style="width:100%;"></div>
+        ${w.type === 'barcode' ? `<div class="prop-group"><label>Symbology</label><input data-prop="symbology" value="${this.esc(p.symbology || 'code128')}" class="text-input" style="width:100%;"></div>` : ''}
       `;
     } else if (w.type === 'rectangle') {
       // Shape widget editor. Mirrors the player runtime's

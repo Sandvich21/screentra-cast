@@ -396,19 +396,60 @@ async fn delete_template(State(repo): State<ClientRepository>, Path(id): Path<St
 
 async fn save_template(repo: &ClientRepository, id: Option<String>, body: Value, actor: Option<&str>) -> Result<Value, String> {
     store::ensure_ready(repo).await?;
-    let layout_id = id.unwrap_or_else(store::new_id);
+    let layout_id = id.clone().unwrap_or_else(store::new_id);
     let stamp = now();
+    let mut body = body;
+    if body.get("rollback_legacy").and_then(Value::as_bool) == Some(true) {
+        if let Ok(current) = jobs::load_template_raw(repo, &layout_id).await {
+            let mut restored = current;
+            if crate::printing::convert::rollback_legacy_snapshot(&mut restored) {
+                body = restored;
+            } else {
+                return Err("No original label snapshot is stored for this template".into());
+            }
+        }
+    }
+    let existing_raw = jobs::load_template_raw(repo, &layout_id).await.ok();
+    if body.get("options").is_none() {
+        if let Some(existing) = existing_raw.as_ref() {
+            body["options"] = existing.get("options").cloned().unwrap_or(json!({}));
+        }
+    }
+    if body.get("options").and_then(|o| o.get("legacy_label_snapshot")).is_none() {
+        if let Some(existing) = existing_raw.as_ref() {
+            if existing.get("options").and_then(|o| o.get("legacy_label_snapshot")).is_some() {
+                body["options"]["legacy_label_snapshot"] = existing["options"]["legacy_label_snapshot"].clone();
+            } else {
+                let mut snapshot_src = existing.clone();
+                crate::printing::convert::ensure_legacy_snapshot(&mut snapshot_src);
+                if body.get("options").is_none() {
+                    body["options"] = json!({});
+                }
+                body["options"]["legacy_label_snapshot"] = snapshot_src["options"]["legacy_label_snapshot"].clone();
+            }
+        } else {
+            crate::printing::convert::ensure_legacy_snapshot(&mut body);
+        }
+    }
+    let mut field_keys = std::collections::HashMap::new();
+    if let Some(tid) = body.get("table_id").and_then(Value::as_str) {
+        if let Ok(rows) = q(repo, "SELECT id, field_key FROM data_fields WHERE table_id = ?1", &[DVal::t(tid)]).await {
+            for row in rows {
+                field_keys.insert(row[0].s(), row[1].s());
+            }
+        }
+    }
+    crate::printing::convert::convert_legacy_label(&mut body, &field_keys);
     let name = body.get("name").and_then(Value::as_str).unwrap_or("Label").to_string();
     let widgets_json = body.get("widgets").cloned().unwrap_or(json!([]));
     let mut widgets = Vec::new();
     if let Some(list) = widgets_json.as_array() {
         for w in list {
-            let widget_type = match w.get("widget_type").or(w.get("type")).and_then(Value::as_str).unwrap_or("text") {
-                "image" => crate::models::WidgetType::Image,
-                "rectangle" => crate::models::WidgetType::Rectangle,
-                "line" => crate::models::WidgetType::Line,
-                "qr" => crate::models::WidgetType::Qr,
-                _ => crate::models::WidgetType::Text,
+            let raw_type = w.get("widget_type").or(w.get("type")).and_then(Value::as_str).unwrap_or("text");
+            let canonical = crate::printing::convert::canonical_label_type(raw_type);
+            let widget_type = match crate::widget_registry::resolve(canonical) {
+                Some(info) => info.widget_type.clone(),
+                None => crate::models::WidgetType::Text,
             };
             widgets.push(crate::models::Widget {
                 id: w.get("id").and_then(Value::as_str).unwrap_or("w").to_string(),
@@ -444,15 +485,16 @@ async fn save_template(repo: &ClientRepository, id: Option<String>, body: Value,
         DVal::t(if monochrome { "true" } else { "false" }),
     ]).await?;
     x(repo, "DELETE FROM label_bindings WHERE layout_id=?1", &[DVal::t(&layout_id)]).await?;
-    if let Some(bindings) = body.get("bindings").and_then(Value::as_array) {
-        for b in bindings {
-            x(repo, "INSERT INTO label_bindings (layout_id, widget_id, source, field_id, builtin_key, format, prefix) VALUES (?1,?2,?3,?4,?5,?6,?7)", &[
-                DVal::t(&layout_id), DVal::t(b.get("widget_id").and_then(Value::as_str).unwrap_or("")),
-                DVal::t(b.get("source").and_then(Value::as_str).unwrap_or("field")),
-                DVal::ot(b.get("field_id").and_then(Value::as_str)), DVal::ot(b.get("builtin_key").and_then(Value::as_str)),
-                DVal::ot(b.get("format").and_then(Value::as_str)), DVal::ot(b.get("prefix").and_then(Value::as_str)),
-            ]).await?;
-        }
+    let derived = crate::printing::convert::bindings_from_widgets(body.get("widgets").unwrap_or(&json!([])));
+    let bindings = body.get("bindings").and_then(Value::as_array).cloned().unwrap_or_else(|| derived.as_array().cloned().unwrap_or_default());
+    let bindings = if bindings.is_empty() { derived.as_array().cloned().unwrap_or_default() } else { bindings };
+    for b in &bindings {
+        x(repo, "INSERT INTO label_bindings (layout_id, widget_id, source, field_id, builtin_key, format, prefix) VALUES (?1,?2,?3,?4,?5,?6,?7)", &[
+            DVal::t(&layout_id), DVal::t(b.get("widget_id").and_then(Value::as_str).unwrap_or("")),
+            DVal::t(b.get("source").and_then(Value::as_str).unwrap_or("field")),
+            DVal::ot(b.get("field_id").and_then(Value::as_str)), DVal::ot(b.get("builtin_key").and_then(Value::as_str)),
+            DVal::ot(b.get("format").and_then(Value::as_str)), DVal::ot(b.get("prefix").and_then(Value::as_str)),
+        ]).await?;
     }
     let _ = actor;
     jobs::load_template(repo, &layout_id).await

@@ -2038,8 +2038,17 @@ function buildWidgetHTML(w) {
   } else if (w.widget_type === 'text') {
     var ffEsc = ripleyTplEsc(ripleyCssFontFamily(p.font_family || p.fontFamily || ''));
     var ffStyle = ffEsc ? 'font-family:' + ffEsc + ';' : '';
-    var textContent = p.content != null ? p.content : (p.text != null ? p.text : '');
-    html += '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:' + ripleyCssColor(p.color, '#fff') + ';font-size:' + ripleyResponsiveFontCss(Number(p.font_size || 24)) + ';' + ffStyle + 'text-align:' + ripleyCssAlign(p.align, 'center') + ';' + ripleyTextShadowStyle(p) + ripleyTextOutlineStyle(p) + '">' + ripleyTplEsc(textContent) + '</div>';
+    var textContent = ripleyDisplayBindText(p);
+    var fitStyle = p.autofit ? 'overflow:hidden;' : '';
+    html += '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:' + ripleyCssColor(p.color, '#fff') + ';font-size:' + ripleyResponsiveFontCss(Number(p.font_size || 24)) + ';' + ffStyle + 'text-align:' + ripleyCssAlign(p.align, 'center') + ';' + fitStyle + ripleyTextShadowStyle(p) + ripleyTextOutlineStyle(p) + '">' + ripleyTplEsc(textContent) + '</div>';
+  } else if (w.widget_type === 'line') {
+    html += '<div style="width:100%;height:100%;display:flex;align-items:center;"><div style="width:100%;height:3px;background:' + ripleyCssColor(p.color, '#fff') + ';"></div></div>';
+  } else if (w.widget_type === 'qr') {
+    var qrPayload = ripleyDisplayBindText(p) || 'SCREENTRA';
+    html += (window.ScreentraCodeDraw ? ScreentraCodeDraw.qrSvg(qrPayload, ripleyCssColor(p.color, '#000')) : '<div>' + ripleyTplEsc(qrPayload) + '</div>');
+  } else if (w.widget_type === 'barcode') {
+    var bcPayload = ripleyDisplayBindText(p) || '0';
+    html += (window.ScreentraCodeDraw ? ScreentraCodeDraw.barcodeSvg(bcPayload, ripleyCssColor(p.color, '#000')) : '<div>' + ripleyTplEsc(bcPayload) + '</div>');
   } else if (w.widget_type === 'datetime') {
     var dtFFEsc = ripleyTplEsc(ripleyCssFontFamily(p.font_family || p.fontFamily || ''));
     var dtFFStyle = dtFFEsc ? 'font-family:' + dtFFEsc + ';' : '';
@@ -2144,6 +2153,17 @@ function buildWidgetHTML(w) {
   return html;
 }
 
+
+function ripleyDisplayBindText(p) {
+  p = p || {};
+  var source = p.source || 'static';
+  var raw = '';
+  if (source === 'field' || source === 'column' || source === 'record') raw = p._bound_value != null ? p._bound_value : (p.field_key || '');
+  else if (source === 'builtin') raw = p._bound_value != null ? p._bound_value : (p.builtin_key || '');
+  else raw = p.content != null ? p.content : (p.text != null ? p.text : '');
+  if (p.format && source !== 'static') raw = String(raw);
+  return String(p.prefix || '') + String(raw) + String(p.suffix || '');
+}
 
 function directoryFieldValue(input) {
   if (!input || input.dataset.directoryLookup !== '1') return null;

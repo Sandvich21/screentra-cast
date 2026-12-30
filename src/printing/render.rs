@@ -74,7 +74,7 @@ fn draw_widget(
     let y = pct(widget.y, height);
     let w = pct(widget.w, width).max(1);
     let h = pct(widget.h, height).max(1);
-    let kind = widget.widget_type.as_str();
+    let kind = super::convert::canonical_label_type(widget.widget_type.as_str());
     match kind {
         "rectangle" | "rect" => {
             let fill = widget.props.get("fill").and_then(Value::as_bool).unwrap_or(false);
@@ -92,6 +92,18 @@ fn draw_widget(
             let payload = resolve_text(widget, req);
             draw_qr(canvas, width, height, x, y, w, h, &payload)?;
         }
+        "barcode" => {
+            let payload = resolve_text(widget, req);
+            draw_barcode(canvas, width, height, x, y, w, h, &payload);
+        }
+        "datetime" | "clock" => {
+            let mut text = resolve_text(widget, req);
+            if text.is_empty() {
+                let now = chrono::Utc::now().to_rfc3339();
+                text = format_value(&now, widget.props.get("format").and_then(Value::as_str).or(Some("short_datetime")));
+            }
+            draw_text(canvas, width, height, x, y, w, h, &text, widget)?;
+        }
         _ => {
             let text = resolve_text(widget, req);
             draw_text(canvas, width, height, x, y, w, h, &text, widget)?;
@@ -103,8 +115,9 @@ fn draw_widget(
 fn resolve_text(widget: &RenderWidget, req: &RenderRequest<'_>) -> String {
     let source = widget.props.get("source").and_then(Value::as_str).unwrap_or("static");
     let prefix = widget.props.get("prefix").and_then(Value::as_str).unwrap_or("");
+    let suffix = widget.props.get("suffix").and_then(Value::as_str).unwrap_or("");
     let raw = match source {
-        "field" => {
+        "field" | "column" | "record" => {
             let key = widget.props.get("field_key").and_then(Value::as_str).unwrap_or("");
             req.values.get(key).cloned().unwrap_or_default()
         }
@@ -112,10 +125,10 @@ fn resolve_text(widget: &RenderWidget, req: &RenderRequest<'_>) -> String {
             let key = widget.props.get("builtin_key").and_then(Value::as_str).unwrap_or("");
             req.builtins.get(key).cloned().unwrap_or_default()
         }
-        _ => widget.props.get("text").and_then(Value::as_str).unwrap_or("").to_string(),
+        _ => widget.props.get("text").or_else(|| widget.props.get("content")).and_then(Value::as_str).unwrap_or("").to_string(),
     };
     let formatted = format_value(&raw, widget.props.get("format").and_then(Value::as_str));
-    if prefix.is_empty() { formatted } else { format!("{prefix}{formatted}") }
+    format!("{prefix}{formatted}{suffix}")
 }
 
 fn format_value(raw: &str, format: Option<&str>) -> String {
@@ -261,6 +274,70 @@ fn blit_image(
     Ok(())
 }
 
+/// Code 128B patterns: 11 modules each, values 0–106.
+const CODE128: [&str; 107] = [
+    "11011001100", "11001101100", "11001100110", "10010011000", "10010001100", "10001001100",
+    "10011001000", "10011000100", "10001100100", "11001001000", "11001000100", "11000100100",
+    "10110011100", "10011011100", "10011001110", "10111001100", "10011101100", "10011100110",
+    "11001110010", "11001011100", "11001001110", "11011100100", "11001110100", "11101101110",
+    "11101001100", "11100101100", "11100100110", "11101100100", "11100110100", "11100110010",
+    "11011011000", "11011000110", "11000110110", "10100011000", "10001011000", "10001000110",
+    "10110001000", "10001101000", "10001100010", "11010001000", "11000101000", "11000100010",
+    "10110111000", "10110001110", "10001101110", "10111011000", "10111000110", "10001110110",
+    "11101110110", "11010001110", "11000101110", "11011101000", "11011100010", "11011101110",
+    "11101011000", "11101000110", "11100010110", "11101101000", "11101100010", "11100011010",
+    "11101111010", "11001000010", "11110001010", "10100110000", "10100001100", "10010110000",
+    "10010000110", "10000101100", "10000100110", "10110010000", "10110000100", "10011010000",
+    "10011000010", "10000110100", "10000110010", "11000010010", "11001010000", "11110111010",
+    "11000010100", "10001111010", "10100111100", "10010111100", "10010011110", "10111100100",
+    "10011110100", "10011110010", "11110100100", "11110010100", "11110010010", "11011011110",
+    "11011110110", "11110110110", "10101111000", "10100011110", "10001011110", "10111101000",
+    "10111100010", "11110101000", "11110100010", "10111011110", "10111101110", "11101011110",
+    "11110101110", "11010000100", "11010010000", "11010011100", "11000111010",
+];
+
+fn code128_values(payload: &str) -> Vec<usize> {
+    let data = if payload.is_empty() { "0" } else { payload };
+    let mut values = vec![104]; // Start B
+    let mut checksum = 104usize;
+    for (i, ch) in data.chars().enumerate() {
+        let code = ch as u32;
+        let value = if (32..=126).contains(&code) { (code - 32) as usize } else { 0 };
+        values.push(value);
+        checksum += value * (i + 1);
+    }
+    values.push(checksum % 103);
+    values.push(106); // Stop
+    values
+}
+
+fn draw_barcode(canvas: &mut [u8], cw: u32, ch: u32, x: i32, y: i32, w: i32, h: i32, payload: &str) {
+    let values = code128_values(payload);
+    let mut modules = String::new();
+    for value in values {
+        modules.push_str(CODE128[value.min(106)]);
+    }
+    modules.push_str("11"); // stop bar
+    let quiet = 10;
+    let total = modules.len() as i32 + quiet * 2;
+    let scale = (w / total.max(1)).max(1);
+    let bar_w = total * scale;
+    let ox = x + ((w - bar_w) / 2).max(0);
+    let top = y + 1;
+    let bar_h = (h - 2).max(1);
+    for (i, bit) in modules.chars().enumerate() {
+        if bit != '1' {
+            continue;
+        }
+        let bx = ox + (quiet + i as i32) * scale;
+        for dy in 0..bar_h {
+            for dx in 0..scale {
+                set_black(canvas, cw, ch, bx + dx, top + dy);
+            }
+        }
+    }
+}
+
 fn draw_qr(canvas: &mut [u8], cw: u32, ch: u32, x: i32, y: i32, w: i32, h: i32, payload: &str) -> Result<(), String> {
     let data = if payload.is_empty() { "SCREENTRA" } else { payload };
     let code = QrCode::new(data.as_bytes()).map_err(|e| format!("qr: {e}"))?;
@@ -389,5 +466,148 @@ mod tests {
         };
         let (w, h, _) = render_label(&req).unwrap();
         assert_eq!((w, h), (306, 991));
+    }
+
+    fn raster(widgets: &[RenderWidget], values: &HashMap<String, String>, builtins: &HashMap<String, String>) -> Vec<u8> {
+        let req = RenderRequest {
+            size: RenderSize { printable_w: 306, printable_l: 991, kind: "die_cut".into(), rotation: 0 },
+            widgets,
+            values,
+            builtins,
+            images: &HashMap::new(),
+        };
+        render_label(&req).unwrap().2
+    }
+
+    fn widget(id: &str, kind: &str, x: f32, y: f32, w: f32, h: f32, z: i32, props: serde_json::Value) -> RenderWidget {
+        RenderWidget { id: id.into(), widget_type: kind.into(), x, y, w, h, z, props }
+    }
+
+    #[test]
+    fn code128_table_has_107_patterns() {
+        assert_eq!(CODE128.len(), 107);
+        assert!(CODE128.iter().all(|p| p.len() == 11));
+    }
+
+    #[test]
+    fn legacy_label_elements_match_converted_raster() {
+        let mut builtins = HashMap::new();
+        builtins.insert("submitted_at".into(), "2026-12-30T15:00:00Z".into());
+        builtins.insert("client_name".into(), "Kiosk".into());
+        builtins.insert("record_id".into(), "TESTPRNT".into());
+        let mut values = HashMap::new();
+        values.insert("guest_name".into(), "Sample Guest".into());
+
+        let cases: Vec<(&str, Vec<RenderWidget>, Vec<RenderWidget>)> = vec![
+            (
+                "text",
+                vec![widget("t", "text", 5.0, 5.0, 90.0, 12.0, 1, serde_json::json!({"text":"VISITOR","font_size":22,"align":"center","bold":true}))],
+                vec![widget("t", "text", 5.0, 5.0, 90.0, 12.0, 1, serde_json::json!({"text":"VISITOR","font_size":22,"align":"center","bold":true}))],
+            ),
+            (
+                "header-alias",
+                vec![widget("h", "header", 5.0, 5.0, 90.0, 12.0, 1, serde_json::json!({"text":"VISITOR","font_size":22,"align":"center"}))],
+                vec![widget("h", "text", 5.0, 5.0, 90.0, 12.0, 1, serde_json::json!({"text":"VISITOR","font_size":22,"align":"center"}))],
+            ),
+            (
+                "rectangle-border",
+                vec![widget("b", "border", 2.0, 2.0, 96.0, 96.0, 1, serde_json::json!({"fill": false}))],
+                vec![widget("b", "rectangle", 2.0, 2.0, 96.0, 96.0, 1, serde_json::json!({"fill": false}))],
+            ),
+            (
+                "line-divider",
+                vec![widget("d", "divider", 8.0, 20.0, 84.0, 2.0, 1, serde_json::json!({}))],
+                vec![widget("d", "line", 8.0, 20.0, 84.0, 2.0, 1, serde_json::json!({}))],
+            ),
+            (
+                "qr",
+                vec![widget("q", "qrcode", 70.0, 70.0, 22.0, 22.0, 1, serde_json::json!({"source":"builtin","builtin_key":"record_id"}))],
+                vec![widget("q", "qr", 70.0, 70.0, 22.0, 22.0, 1, serde_json::json!({"source":"builtin","builtin_key":"record_id"}))],
+            ),
+            (
+                "field-text",
+                vec![widget("n", "text", 8.0, 30.0, 84.0, 10.0, 1, serde_json::json!({"source":"field","field_key":"guest_name","prefix":"Name: ","font_size":16,"autofit":true}))],
+                vec![widget("n", "text", 8.0, 30.0, 84.0, 10.0, 1, serde_json::json!({"source":"field","field_key":"guest_name","prefix":"Name: ","font_size":16,"autofit":true}))],
+            ),
+            (
+                "builtin-timestamp",
+                vec![widget("w", "text", 8.0, 42.0, 84.0, 8.0, 1, serde_json::json!({"source":"builtin","builtin_key":"submitted_at","format":"short_datetime","font_size":14}))],
+                vec![widget("w", "text", 8.0, 42.0, 84.0, 8.0, 1, serde_json::json!({"source":"builtin","builtin_key":"submitted_at","format":"short_datetime","font_size":14}))],
+            ),
+            (
+                "builtin-client",
+                vec![widget("c", "text", 8.0, 52.0, 84.0, 8.0, 1, serde_json::json!({"source":"builtin","builtin_key":"client_name","font_size":14}))],
+                vec![widget("c", "text", 8.0, 52.0, 84.0, 8.0, 1, serde_json::json!({"source":"builtin","builtin_key":"client_name","font_size":14}))],
+            ),
+            (
+                "image-empty",
+                vec![widget("i", "image", 4.0, 4.0, 20.0, 10.0, 1, serde_json::json!({"dither": true}))],
+                vec![widget("i", "image", 4.0, 4.0, 20.0, 10.0, 1, serde_json::json!({"dither": true}))],
+            ),
+        ];
+
+        for (name, before, after) in cases {
+            let a = raster(&before, &values, &builtins);
+            let b = raster(&after, &values, &builtins);
+            assert_eq!(a, b, "legacy {name} raster must match converted shared element");
+        }
+    }
+
+    #[test]
+    fn ql800_fixture_and_visitor_badge_convert_identically() {
+        let mut builtins = HashMap::new();
+        builtins.insert("submitted_at".into(), "2026-12-30T15:00:00Z".into());
+        builtins.insert("client_name".into(), "Front desk".into());
+        builtins.insert("record_id".into(), "TESTPRNT".into());
+        let values = HashMap::new();
+
+        let ql_before = vec![
+            widget("border", "rectangle", 2.0, 2.0, 96.0, 96.0, 1, serde_json::json!({"fill": false})),
+            widget("header", "text", 8.0, 8.0, 84.0, 12.0, 2, serde_json::json!({"text":"QL-800 TEST","font_size":20,"align":"center","bold":true})),
+            widget("div", "line", 8.0, 22.0, 84.0, 2.0, 3, serde_json::json!({})),
+            widget("spec", "text", 8.0, 26.0, 84.0, 10.0, 4, serde_json::json!({"text":"DK-1201 29x90","font_size":14})),
+            widget("when", "text", 8.0, 40.0, 84.0, 8.0, 5, serde_json::json!({"source":"builtin","builtin_key":"submitted_at","format":"short_datetime","font_size":14})),
+            widget("who", "text", 8.0, 50.0, 84.0, 8.0, 6, serde_json::json!({"source":"builtin","builtin_key":"client_name","font_size":14})),
+            widget("char", "text", 8.0, 60.0, 84.0, 8.0, 7, serde_json::json!({"text":"ABC-123","font_size":16,"align":"center"})),
+            widget("qr", "qr", 70.0, 72.0, 22.0, 22.0, 8, serde_json::json!({"source":"builtin","builtin_key":"record_id"})),
+        ];
+        let visitor_before = vec![
+            widget("title", "text", 5.0, 5.0, 90.0, 12.0, 1, serde_json::json!({"text":"VISITOR","font_size":22,"align":"center"})),
+            widget("name", "text", 8.0, 22.0, 84.0, 14.0, 2, serde_json::json!({"text":"Guest name","font_size":18})),
+        ];
+
+        let mut ql_tpl = serde_json::json!({
+            "widgets": ql_before.iter().map(|w| serde_json::json!({"id": w.id, "widget_type": w.widget_type, "x": w.x, "y": w.y, "w": w.w, "h": w.h, "z": w.z, "props": w.props})).collect::<Vec<_>>(),
+            "bindings": [
+                {"widget_id":"when","source":"builtin","builtin_key":"submitted_at","format":"short_datetime"},
+                {"widget_id":"who","source":"builtin","builtin_key":"client_name"},
+                {"widget_id":"qr","source":"builtin","builtin_key":"record_id"}
+            ],
+            "options": {}
+        });
+        crate::printing::convert::convert_legacy_label(&mut ql_tpl, &HashMap::new());
+        let ql_after: Vec<RenderWidget> = ql_tpl["widgets"].as_array().unwrap().iter().map(|w| {
+            widget(w["id"].as_str().unwrap(), w["widget_type"].as_str().unwrap(), w["x"].as_f64().unwrap() as f32, w["y"].as_f64().unwrap() as f32, w["w"].as_f64().unwrap() as f32, w["h"].as_f64().unwrap() as f32, w["z"].as_i64().unwrap() as i32, w["props"].clone())
+        }).collect();
+        assert_eq!(raster(&ql_before, &values, &builtins), raster(&ql_after, &values, &builtins), "QL-800 Test Label");
+
+        let mut vis_tpl = serde_json::json!({
+            "widgets": visitor_before.iter().map(|w| serde_json::json!({"id": w.id, "widget_type": w.widget_type, "x": w.x, "y": w.y, "w": w.w, "h": w.h, "z": w.z, "props": w.props})).collect::<Vec<_>>(),
+            "bindings": [],
+            "options": {}
+        });
+        crate::printing::convert::convert_legacy_label(&mut vis_tpl, &HashMap::new());
+        let vis_after: Vec<RenderWidget> = vis_tpl["widgets"].as_array().unwrap().iter().map(|w| {
+            widget(w["id"].as_str().unwrap(), w["widget_type"].as_str().unwrap(), w["x"].as_f64().unwrap() as f32, w["y"].as_f64().unwrap() as f32, w["w"].as_f64().unwrap() as f32, w["h"].as_f64().unwrap() as f32, w["z"].as_i64().unwrap() as i32, w["props"].clone())
+        }).collect();
+        assert_eq!(raster(&visitor_before, &values, &builtins), raster(&vis_after, &values, &builtins), "Visitor badge");
+    }
+
+    #[test]
+    fn barcode_marks_black_pixels() {
+        let widgets = [widget("bc", "barcode", 8.0, 40.0, 84.0, 16.0, 1, serde_json::json!({"text":"ABC-123","source":"static"}))];
+        let png = raster(&widgets, &HashMap::new(), &HashMap::new());
+        let (_w, _h, pixels) = decode_png_luma(&png).unwrap();
+        assert!(pixels.iter().any(|p| *p == 0), "barcode should mark black pixels");
     }
 }
