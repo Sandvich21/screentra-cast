@@ -50,6 +50,8 @@
 
 ### Fixed
 
+- **QL-800 raster orientation and pin placement.** The player raster encoder now mirrors each line so image x=0 lands on the last printable pin and the first transmitted bit is the head's right margin, matching the QL-800 raster command reference. DK-1201 pixels occupy transmitted pins 6..311. The media table covers every catalog roll's printable width and right-margin pins. The unsupported `M` compression-mode command is omitted. Players need a client update to pick up `screentra-ql-raster.py`.
+- **Label text stored as `content`.** Server preview and print read static widget text from `text`, then `content`, so older saved label widgets still render their words.
 - **Templates page editors.** Widget templates keep the native visual builder (pixel canvas, icons, repeats, and snap grid) instead of being replaced by the generic shared canvas. Layout-page and label canvases keep their aspect ratio and fit the stage. Label templates use a printable-dot scaled canvas, keep DK size catalog labels such as DK-1201, apply rotation and size changes immediately, and show text/field inspector controls. Hall-pass template tools stay gated on the disabled-by-default add-on.
 - **Legacy `update_client` compatibility.** Pending `update_client` commands omit `command_id` and `expires_at` for players older than `0.1.22-rc.25` so they can still accept a remote upgrade. Remove this one-release bridge in `0.1.23`.
 - **CAP poller tests.** Fixture `sent`/`expires` timestamps are computed from `Utc::now()` so the emergency CAP tests stay valid after the original hardcoded `2026-12-28T18:00:00Z` expiry.

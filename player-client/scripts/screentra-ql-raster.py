@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Compact Brother QL-800 raster encoder and status parser.
 
-QL-800 does not support TIFF compression or the Z zero-raster command, so every
-line is sent uncompressed as 90 bytes covering the 720-pin head.
+QL-800 does not support TIFF compression, the M compression-mode command, or
+the Z zero-raster command, so every line is sent uncompressed as 90 bytes
+covering the 720-pin head. The first transmitted bit is the head's right-hand
+pin, so each image row is mirrored onto the printable pins.
 """
 
 from __future__ import annotations
@@ -11,7 +13,11 @@ HEAD_PINS = 720
 LINE_BYTES = 90
 INVALIDATE = b"\x00" * 400
 
-# Printable pin counts and right offsets from the QL-800 raster guide.
+# Printable pin counts and right-margin pin offsets from the QL-800/810W/820NWB
+# raster command reference (section 2.3.5). offset_r is the number of pins for
+# the right margin: transmitted pins offset_r .. offset_r+printable_w-1.
+# brother_ql uses the same right-margin pins for these rolls, except 60x86 mm
+# where brother_ql lists 18 and the QL-800 guide lists 24.
 MEDIA = {
     "dk-1201": {"kind": "die_cut", "width_mm": 29, "length_mm": 90, "printable_w": 306, "offset_r": 6, "feed": 0},
     "dk-1209": {"kind": "die_cut", "width_mm": 29, "length_mm": 62, "printable_w": 306, "offset_r": 6, "feed": 0},
@@ -20,12 +26,27 @@ MEDIA = {
     "dk-1204": {"kind": "die_cut", "width_mm": 17, "length_mm": 54, "printable_w": 165, "offset_r": 0, "feed": 0},
     "dk-1203": {"kind": "die_cut", "width_mm": 17, "length_mm": 87, "printable_w": 165, "offset_r": 0, "feed": 0},
     "dk-1221": {"kind": "die_cut", "width_mm": 23, "length_mm": 23, "printable_w": 236, "offset_r": 42, "feed": 0},
+    "die-29x42": {"kind": "die_cut", "width_mm": 29, "length_mm": 42, "printable_w": 306, "offset_r": 6, "feed": 0},
+    "die-39x48": {"kind": "die_cut", "width_mm": 39, "length_mm": 48, "printable_w": 425, "offset_r": 6, "feed": 0},
+    "die-52x29": {"kind": "die_cut", "width_mm": 52, "length_mm": 29, "printable_w": 578, "offset_r": 0, "feed": 0},
+    "die-54x29": {"kind": "die_cut", "width_mm": 54, "length_mm": 29, "printable_w": 602, "offset_r": 59, "feed": 0},
+    "die-60x86": {"kind": "die_cut", "width_mm": 60, "length_mm": 86, "printable_w": 672, "offset_r": 24, "feed": 0},
+    "die-62x29": {"kind": "die_cut", "width_mm": 62, "length_mm": 29, "printable_w": 696, "offset_r": 12, "feed": 0},
+    "die-62x60": {"kind": "die_cut", "width_mm": 62, "length_mm": 60, "printable_w": 696, "offset_r": 12, "feed": 0},
+    "die-62x75": {"kind": "die_cut", "width_mm": 62, "length_mm": 75, "printable_w": 696, "offset_r": 12, "feed": 0},
     "dk-1218": {"kind": "round", "width_mm": 24, "length_mm": 24, "printable_w": 236, "offset_r": 42, "feed": 0},
     "dk-1219": {"kind": "round", "width_mm": 12, "length_mm": 12, "printable_w": 94, "offset_r": 113, "feed": 35},
     "dk-1207": {"kind": "round", "width_mm": 58, "length_mm": 58, "printable_w": 618, "offset_r": 51, "feed": 0},
     "dk-2210": {"kind": "continuous", "width_mm": 29, "length_mm": 0, "printable_w": 306, "offset_r": 6, "feed": 35},
+    "dk-2211": {"kind": "continuous", "width_mm": 29, "length_mm": 0, "printable_w": 306, "offset_r": 6, "feed": 35},
     "dk-2205": {"kind": "continuous", "width_mm": 62, "length_mm": 0, "printable_w": 696, "offset_r": 12, "feed": 35},
+    "dk-2212": {"kind": "continuous", "width_mm": 62, "length_mm": 0, "printable_w": 696, "offset_r": 12, "feed": 35},
+    "dk-2113": {"kind": "continuous", "width_mm": 62, "length_mm": 0, "printable_w": 696, "offset_r": 12, "feed": 35},
+    "dk-2251": {"kind": "continuous", "width_mm": 62, "length_mm": 0, "printable_w": 696, "offset_r": 12, "feed": 35},
     "dk-2214": {"kind": "continuous", "width_mm": 12, "length_mm": 0, "printable_w": 106, "offset_r": 29, "feed": 35},
+    "dk-2225": {"kind": "continuous", "width_mm": 38, "length_mm": 0, "printable_w": 413, "offset_r": 12, "feed": 35},
+    "dk-2223": {"kind": "continuous", "width_mm": 50, "length_mm": 0, "printable_w": 554, "offset_r": 12, "feed": 35},
+    "cont-54": {"kind": "continuous", "width_mm": 54, "length_mm": 0, "printable_w": 590, "offset_r": 0, "feed": 35},
 }
 
 
@@ -37,7 +58,7 @@ def media_for(size_id, size=None):
     width = int(round(float(size.get("width_mm") or 29)))
     length = 0 if kind == "continuous" else int(round(float(size.get("length_mm") or 90)))
     printable = int(size.get("printable_w") or 306)
-    offset_r = max(0, HEAD_PINS - printable - max(0, (HEAD_PINS - printable) // 2))
+    offset_r = max(0, (HEAD_PINS - printable) // 2)
     # Prefer known offsets when the printable width matches a catalog roll.
     for spec in MEDIA.values():
         if spec["printable_w"] == printable:
@@ -90,11 +111,16 @@ def decode_png_1bit(data: bytes):
 
 
 def pack_line(pixels_row, printable_w, offset_r):
+    """Pack one image row onto the 720-pin head.
+
+    QL-800 raster bytes are transmitted from the right margin: pin 0 is the
+    first bit of the first byte. Image x=0 (left) maps to the last printable
+    pin, matching brother_ql's left-right flip before packing.
+    """
     bits = [0] * HEAD_PINS
-    left = HEAD_PINS - printable_w - offset_r
     for x in range(min(printable_w, len(pixels_row))):
         if pixels_row[x] < 128:
-            pin = left + x
+            pin = offset_r + (printable_w - 1 - x)
             if 0 <= pin < HEAD_PINS:
                 bits[pin] = 1
     out = bytearray(LINE_BYTES)
@@ -140,7 +166,8 @@ def build_raster(png_bytes, size_id="dk-1201", size=None, auto_cut=True, cut_eve
         out += bytes([0x1B, 0x69, 0x4B, 0x08])  # cut at end
         feed = spec["feed"] if spec["kind"] == "continuous" else 0
         out += bytes([0x1B, 0x69, 0x64, feed & 0xFF, (feed >> 8) & 0xFF])
-        out += b"\x4d\x00"  # uncompressed; QL-800 does not support TIFF
+        # QL-800 does not support the M compression-mode command; brother_ql
+        # omits it for this model. Lines are always 90 uncompressed bytes.
         for row in pixels:
             packed = pack_line(row, spec["printable_w"], spec["offset_r"])
             out += b"\x67\x00\x5a" + packed

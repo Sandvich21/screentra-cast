@@ -125,7 +125,13 @@ fn resolve_text(widget: &RenderWidget, req: &RenderRequest<'_>) -> String {
             let key = widget.props.get("builtin_key").and_then(Value::as_str).unwrap_or("");
             req.builtins.get(key).cloned().unwrap_or_default()
         }
-        _ => widget.props.get("text").or_else(|| widget.props.get("content")).and_then(Value::as_str).unwrap_or("").to_string(),
+        _ => widget
+            .props
+            .get("text")
+            .and_then(Value::as_str)
+            .or_else(|| widget.props.get("content").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string(),
     };
     let formatted = format_value(&raw, widget.props.get("format").and_then(Value::as_str));
     format!("{prefix}{formatted}{suffix}")
@@ -479,6 +485,23 @@ mod tests {
         render_label(&req).unwrap().2
     }
 
+    fn render_static_text(props: serde_json::Value) -> Vec<u8> {
+        let widgets = [RenderWidget {
+            id: "t1".into(),
+            widget_type: "text".into(),
+            x: 5.0, y: 5.0, w: 90.0, h: 20.0, z: 1,
+            props,
+        }];
+        let req = RenderRequest {
+            size: RenderSize { printable_w: 306, printable_l: 991, kind: "die_cut".into(), rotation: 0 },
+            widgets: &widgets,
+            values: &HashMap::new(),
+            builtins: &HashMap::new(),
+            images: &HashMap::new(),
+        };
+        render_label(&req).unwrap().2
+    }
+
     fn widget(id: &str, kind: &str, x: f32, y: f32, w: f32, h: f32, z: i32, props: serde_json::Value) -> RenderWidget {
         RenderWidget { id: id.into(), widget_type: kind.into(), x, y, w, h, z, props }
     }
@@ -609,5 +632,49 @@ mod tests {
         let png = raster(&widgets, &HashMap::new(), &HashMap::new());
         let (_w, _h, pixels) = decode_png_luma(&png).unwrap();
         assert!(pixels.iter().any(|p| *p == 0), "barcode should mark black pixels");
+    }
+
+    #[test]
+    fn static_text_reads_content_when_text_is_absent() {
+        let from_content = render_static_text(serde_json::json!({"content": "VISITOR", "font_size": 24, "align": "center"}));
+        let from_text = render_static_text(serde_json::json!({"text": "VISITOR", "font_size": 24, "align": "center"}));
+        let (_, _, content_pixels) = decode_png_luma(&from_content).unwrap();
+        assert!(content_pixels.iter().any(|p| *p == 0), "content fallback should mark black pixels");
+        assert_eq!(from_content, from_text);
+    }
+
+    #[test]
+    fn static_text_prefers_text_over_content() {
+        let preferred = render_static_text(serde_json::json!({"text": "VISITOR", "content": "OTHER", "font_size": 24, "align": "center"}));
+        let from_text = render_static_text(serde_json::json!({"text": "VISITOR", "font_size": 24, "align": "center"}));
+        assert_eq!(preferred, from_text);
+    }
+
+    #[test]
+    fn printer_test_label_marks_black_pixels_on_dk1201() {
+        let widgets = [
+            RenderWidget {
+                id: "t-title".into(), widget_type: "text".into(),
+                x: 4.0, y: 6.0, w: 92.0, h: 18.0, z: 1,
+                props: serde_json::json!({"text":"SCREENTRA TEST","font_size":22,"align":"center","bold":true}),
+            },
+            RenderWidget {
+                id: "t-note".into(), widget_type: "text".into(),
+                x: 4.0, y: 30.0, w: 92.0, h: 40.0, z: 2,
+                props: serde_json::json!({"text":"No visitor data","font_size":16,"align":"center"}),
+            },
+        ];
+        let req = RenderRequest {
+            size: RenderSize { printable_w: 306, printable_l: 991, kind: "die_cut".into(), rotation: 0 },
+            widgets: &widgets,
+            values: &HashMap::new(),
+            builtins: &HashMap::new(),
+            images: &HashMap::new(),
+        };
+        let (w, h, png) = render_label(&req).unwrap();
+        assert_eq!((w, h), (306, 991));
+        let (_, _, pixels) = decode_png_luma(&png).unwrap();
+        let black = pixels.iter().filter(|p| **p == 0).count();
+        assert!(black > 500, "test label should mark a visible amount of black, got {black}");
     }
 }
