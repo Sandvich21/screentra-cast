@@ -47,6 +47,7 @@
 
 ### Fixed
 
+- **Templates page editors.** Widget templates keep the native visual builder (pixel canvas, icons, repeats, and snap grid) instead of being replaced by the generic shared canvas. Layout-page and label canvases keep their aspect ratio and fit the stage. Label templates use a printable-dot scaled canvas, keep DK size catalog labels such as DK-1201, apply rotation and size changes immediately, and show text/field inspector controls. Hall-pass template tools stay gated on the disabled-by-default add-on.
 - **Legacy `update_client` compatibility.** Pending `update_client` commands omit `command_id` and `expires_at` for players older than `0.1.22-rc.25` so they can still accept a remote upgrade. Remove this one-release bridge in `0.1.23`.
 - **CAP poller tests.** Fixture `sent`/`expires` timestamps are computed from `Utc::now()` so the emergency CAP tests stay valid after the original hardcoded `2026-12-28T18:00:00Z` expiry.
 

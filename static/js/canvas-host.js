@@ -41,7 +41,39 @@
     this.selectedId = this.widgets[0] ? this.widgets[0].id : null;
     this.history = { undo: [], redo: [], base: clone(this.widgets) };
     this.render();
+    this.onSelect(this.selected());
     this._status('Saved');
+  };
+
+  CanvasHost.prototype._fitBoard = function (board) {
+    const stage = this.stage;
+    const cw = Math.max(1, num(this.canvas.width, 100));
+    const ch = Math.max(1, num(this.canvas.height, 100));
+    const aspect = cw / ch;
+    const stageW = Math.max(120, (stage && stage.clientWidth) || 640);
+    const stageH = Math.max(120, (stage && stage.clientHeight) || 480);
+    let width;
+    let height;
+    if (this.mode === 'label') {
+      // Match the earlier label maker: scale printable dots, prefer ~520px
+      // width, and let the stage scroll for tall die-cut stock such as DK-1201.
+      const scale = Math.min(2, Math.max(0.4, Math.min(520 / cw, Math.max(240, stageW - 16) / cw)));
+      width = cw * scale;
+      height = ch * scale;
+    } else {
+      const maxW = Math.max(120, stageW - 8);
+      const maxH = Math.max(120, Math.min(stageH - 8, Math.min(window.innerHeight * 0.68, 760)));
+      if (maxW / maxH > aspect) {
+        height = maxH;
+        width = height * aspect;
+      } else {
+        width = maxW;
+        height = width / aspect;
+      }
+    }
+    board.style.width = Math.round(width) + 'px';
+    board.style.height = Math.round(height) + 'px';
+    board.style.aspectRatio = String(aspect);
   };
 
   CanvasHost.prototype.getWidgets = function () { return clone(this.widgets); };
@@ -168,12 +200,12 @@
   CanvasHost.prototype.render = function () {
     if (!this.stage) return;
     const self = this;
-    const aspect = (this.canvas.width || 100) / (this.canvas.height || 100);
     this.stage.innerHTML = '';
     this.stage.classList.add('canvas-host-stage');
+    this.stage.classList.toggle('canvas-host-stage-label', this.mode === 'label');
     const board = document.createElement('div');
-    board.className = 'canvas-host-board' + (this.mode === 'hall_pass' ? ' canvas-host-board-panel' : '');
-    board.style.aspectRatio = String(aspect);
+    board.className = 'canvas-host-board' + (this.mode === 'hall_pass' ? ' canvas-host-board-panel' : '') + (this.mode === 'label' ? ' canvas-host-board-label' : '');
+    this._fitBoard(board);
     if (this.safeArea) {
       const safe = document.createElement('div');
       safe.className = 'canvas-host-safe';
