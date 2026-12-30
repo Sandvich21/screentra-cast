@@ -199,47 +199,16 @@
   }
 
   function mountWidgetCanvas() {
+    // Widget templates keep the native visual builder (pixel canvas, icons,
+    // repeats, snap grid). CanvasHost is only for layout-page, label, and
+    // hall-pass documents. Drop a leftover host if a previous shared edit
+    // left one attached to the widget preview stage.
+    if (S.host && S.host.stage && S.host.stage.id === 'tpl-preview') {
+      S.host.destroy();
+      S.host = null;
+    }
     const stage = document.getElementById('tpl-preview');
-    if (!stage || !window.CanvasHost || !app()) return;
-    const AppRef = app();
-    const size = AppRef._normalTemplateCanvasSize ? AppRef._normalTemplateCanvasSize() : { width: 400, height: 240 };
-    const widgets = (AppRef._tplElements || []).map((el) => ({
-      id: el.id,
-      widget_type: el.type,
-      x: ((Number(el.x) || 0) / size.width) * 100,
-      y: ((Number(el.y) || 0) / size.height) * 100,
-      w: ((Number(el.width) || 120) / size.width) * 100,
-      h: ((Number(el.height) || 80) / size.height) * 100,
-      z: Number(el.z) || 0,
-      props: el.props || {},
-      _src: el,
-    }));
-    if (S.host) S.host.destroy();
-    S.host = new CanvasHost({
-      stage,
-      mode: 'widget',
-      canvas: size,
-      statusEl: document.getElementById('templates-save-status'),
-      renderWidget: (w) => {
-        const p = (w._src && w._src.props) || w.props || {};
-        return '<span>' + esc(p.text || p.label || p.default_text || w.widget_type) + '</span>';
-      },
-      onSelect: (w) => { AppRef._tplSelectedElementId = w ? w.id : null; AppRef._renderTemplateElementProps && AppRef._renderTemplateElementProps(); },
-      onChange: (next) => {
-        AppRef._tplElements = next.map((w) => {
-          const src = (AppRef._tplElements || []).find((e) => e.id === w.id) || w._src || {};
-          return Object.assign({}, src, {
-            id: w.id, type: w.widget_type || src.type,
-            x: (w.x / 100) * size.width, y: (w.y / 100) * size.height,
-            width: (w.w / 100) * size.width, height: (w.h / 100) * size.height,
-            z: w.z, props: w.props || src.props || {},
-          });
-        });
-        AppRef._updateRawPropsView && AppRef._updateRawPropsView();
-        S.dirty = true;
-      },
-    });
-    S.host.setDocument({ mode: 'widget', canvas: size, widgets });
+    if (stage) stage.classList.remove('canvas-host-stage');
   }
 
   function ensureHost(mode, canvas, widgets, extra) {
@@ -307,16 +276,33 @@
     tableSel.innerHTML = '<option value="">None</option>' + S.tables.map((t) => `<option value="${esc(t.id)}" ${tpl.table_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
     document.getElementById('templates-label-rot').value = Number(tpl.rotation) === 90 ? '90' : '0';
     document.getElementById('templates-label-mono').checked = tpl.monochrome_preview !== false;
-    const size = S.sizes.find((s) => s.id === tpl.size_id) || { printable_w: 306, printable_l: 991, width_mm: 29, length_mm: 90.3 };
-    let w = size.printable_w || 306, h = size.printable_l || 991;
-    if (Number(tpl.rotation) === 90) { const t = w; w = h; h = t; }
-    document.getElementById('templates-rulers').textContent = `${size.width_mm} mm × ${size.length_mm || size.default_length_mm || ''} mm · ${w} × ${h} dots · 300 dpi`;
     document.getElementById('templates-palette').innerHTML = ['text', 'image', 'qr', 'rectangle', 'line'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('') +
       '<div id="templates-label-fields" style="margin-top:.4rem;">' + (S.fields.map((f) => `<div class="lb-field" draggable="true" data-field-id="${esc(f.id)}" data-field-key="${esc(f.key || f.field_key)}">${esc(f.label)}</div>`).join('') || 'Link a table to pull fields.') + '</div>';
-    ensureHost('label', { width: w, height: h }, (tpl.widgets || []).map((wd) => Object.assign({}, wd)));
+    applyLabelCanvas((tpl.widgets || []).map((wd) => Object.assign({}, wd)));
     bindSharedChrome();
     bindPalette();
     bindLabelTools();
+  }
+
+  function currentLabelSize() {
+    const sizeId = (document.getElementById('templates-label-size') && document.getElementById('templates-label-size').value)
+      || (S.current && S.current.label && S.current.label.size_id)
+      || 'dk-1201';
+    return S.sizes.find((s) => s.id === sizeId) || { printable_w: 306, printable_l: 991, width_mm: 29, length_mm: 90.3 };
+  }
+
+  function applyLabelCanvas(widgets) {
+    if (!S.current || S.current.type !== 'label') return;
+    const size = currentLabelSize();
+    const rotation = Number((document.getElementById('templates-label-rot') && document.getElementById('templates-label-rot').value) || S.current.label.rotation) === 90 ? 90 : 0;
+    S.current.label.size_id = size.id || S.current.label.size_id;
+    S.current.label.rotation = rotation;
+    let w = size.printable_w || 306, h = size.printable_l || 991;
+    if (rotation === 90) { const t = w; w = h; h = t; }
+    document.getElementById('templates-rulers').textContent = `${size.width_mm} mm × ${size.length_mm || size.default_length_mm || ''} mm · ${w} × ${h} dots · 300 dpi`;
+    const nextWidgets = widgets || (S.host ? S.host.getWidgets() : ((S.current.label.widgets || []).map((wd) => Object.assign({}, wd))));
+    ensureHost('label', { width: w, height: h }, nextWidgets);
+    renderModeInspector();
   }
 
   async function openHallPass(id) {
@@ -523,11 +509,11 @@
 
   function bindLabelTools() {
     const size = document.getElementById('templates-label-size');
-    if (size) size.onchange = () => { S.current.label.size_id = size.value; S.dirty = true; openLabel(S.current.id); };
+    if (size) size.onchange = () => { S.current.label.size_id = size.value; S.dirty = true; applyLabelCanvas(); };
     const table = document.getElementById('templates-label-table');
     if (table) table.onchange = async () => { S.current.label.table_id = table.value; await saveCurrent(); await openLabel(S.current.id); };
     const rot = document.getElementById('templates-label-rot');
-    if (rot) rot.onchange = () => { S.current.label.rotation = Number(rot.value); S.dirty = true; openLabel(S.current.id); };
+    if (rot) rot.onchange = () => { S.current.label.rotation = Number(rot.value); S.dirty = true; applyLabelCanvas(); };
     const mono = document.getElementById('templates-label-mono');
     if (mono) mono.onchange = () => { S.current.label.monochrome_preview = mono.checked; S.dirty = true; };
     const preview = document.getElementById('templates-label-preview');

@@ -18,6 +18,13 @@ assert(read('static/js/hall-pass-admin.js').includes('Issue Test Pass'), 'test p
 assert(read('static/js/templates-page.js').includes('templates-search'), 'search');
 assert(read('static/js/templates-page.js').includes('+ New') || index.includes('+ New'), 'new menu');
 assert(read('static/js/canvas-host.js').includes('LayoutModel.snapPosition'), 'shared snapping');
+assert(read('static/js/templates-page.js').includes('native visual builder'), 'widget templates keep the native visual builder');
+assert(!/function mountWidgetCanvas\(\) \{[\s\S]*?\n  \}/.exec(read('static/js/templates-page.js'))[0].includes('new CanvasHost'), 'widget preview is not replaced by CanvasHost');
+assert(read('static/js/templates-page.js').includes('applyLabelCanvas'), 'label size and rotation remount the canvas');
+assert(read('static/js/canvas-host.js').includes('_fitBoard'), 'shared canvas fits the stage');
+assert(read('static/js/canvas-host.js').includes("this.mode === 'label'"), 'label canvas uses printable-dot scaling');
+assert(read('static/index.html').includes('templates-page.js?v=20261230-templates-fix'), 'templates page cache bust');
+assert(read('static/index.html').includes('canvas-host.js?v=20261230-templates-fix'), 'canvas host cache bust');
 assert(read('static/js/templates-page.js').includes('submitted_at'), 'built-in values');
 assert(read('static/js/templates-page.js').includes('insp-fill'), 'rectangle fill');
 assert(read('static/js/templates-page.js').includes('insp-src'), 'image source');
