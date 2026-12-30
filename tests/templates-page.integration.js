@@ -23,7 +23,10 @@ assert(!/function mountWidgetCanvas\(\) \{[\s\S]*?\n  \}/.exec(read('static/js/t
 assert(read('static/js/templates-page.js').includes('applyLabelCanvas'), 'label size and rotation remount the canvas');
 assert(read('static/js/canvas-host.js').includes('_fitBoard'), 'shared canvas fits the stage');
 assert(read('static/js/canvas-host.js').includes("this.mode === 'label'"), 'label canvas uses printable-dot scaling');
-assert(read('static/index.html').includes('templates-page.js?v=20261230-label-elements'), 'templates page cache bust');
+assert(read('static/index.html').includes('templates-page.js?v=20261230-label-text-defaults'), 'templates page cache bust');
+assert(read('static/index.html').includes('element-registry.js?v=20261230-label-text-defaults'), 'element registry cache bust');
+assert(read('static/js/templates-page.js').includes('labelFontSize'), 'label canvas falls back to the shared label font size');
+assert(read('static/js/element-registry.js').includes('font_size: 21'), 'label text default is 21 printer dots');
 assert(read('static/index.html').includes('canvas-host.js?v=20261230-label-print-match'), 'canvas host cache bust');
 assert(read('static/js/templates-page.js').includes('font_size') && read('static/js/templates-page.js').includes('dotScale'), 'label editor scales saved font_size dots onto the canvas');
 assert(read('static/js/canvas-host.js').includes('this.dotScale = scale'), 'label canvas records the printable-dot scale');
