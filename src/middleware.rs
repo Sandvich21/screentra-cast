@@ -168,6 +168,8 @@ mod metrics_access_tests {
         assert!(is_open_path("/api/data/display/lookup", "GET"));
         assert!(!is_open_path("/api/data/display/lookup", "POST"));
         assert!(!is_open_path("/api/data/display/lookup/preview", "GET"));
+        assert!(is_open_path("/api/data/display/triggers", "GET"));
+        assert!(!is_open_path("/api/data/trigger-catalog", "GET"));
     }
 
     #[test]
@@ -195,6 +197,9 @@ fn is_open_path(path: &str, method: &str) -> bool {
     }
     if path == "/api/data/display/lookup" && method == "GET" {
         return true; // The handler authenticates and scopes the lookup to the assigned display's published widget.
+    }
+    if path == "/api/data/display/triggers" && method == "GET" {
+        return true; // The handler authenticates and scopes the trigger snapshot to the assigned display.
     }
     // The static fallback serves the login page, player pages, stylesheets,
     // scripts, and bundled assets before a session exists. Keep API, client,

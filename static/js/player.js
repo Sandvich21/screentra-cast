@@ -4341,6 +4341,7 @@ async function init() {
       var html = '';
       for (var j = 0; j < ws.length; j++) { html += buildWidgetHTML(Object.assign({}, ws[j], {_layout_id: ly.id, _interactiveLayout: ly})); }
       layer.innerHTML = html;
+      if (window.ShowOnTrigger) window.ShowOnTrigger.applyToRoot(layer, ly, window.__screentraTriggerSnapshot || null, ly.timezone || '');
       ripleyRefreshDataTables(layer, 'player', clientId);
       bindFieldLookup(layer, ly, clientId, 'player');
       ripleyPaintLayoutBackground(layer.parentElement || layer, ly);
@@ -4755,6 +4756,25 @@ async function init() {
     }, 20000);
   }
   setInterval(function() { ripleyRefreshDataTables(document, 'player', clientId); }, 30000);
+  async function refreshShowOnTrigger() {
+    var prefix = 'layout:';
+    var layoutId = currentContentKey && currentContentKey.indexOf(prefix) === 0 ? currentContentKey.slice(prefix.length).split(':revision:')[0] : '';
+    var layout = layoutId ? layoutCache[layoutId] : null;
+    if (!layout || !window.ShowOnTrigger || !window.ShowOnTrigger.layoutHasTrigger(layout)) return;
+    if (window.ShowOnTrigger.layoutHasDataTrigger(layout) && clientId && playerDisplayIndex != null) {
+      try {
+        var query = new URLSearchParams({ layout_id: layout.id, client_id: clientId, display_index: String(playerDisplayIndex) });
+        var resp = await playerFetch('/api/data/display/triggers?' + query.toString());
+        if (resp.ok) window.__screentraTriggerSnapshot = await readPlayerJsonBounded(resp);
+      } catch (e) { /* keep last snapshot when the player is offline */ }
+    }
+    var layers = document.querySelectorAll('#player .ly, #stage');
+    for (var i = 0; i < layers.length; i++) {
+      window.ShowOnTrigger.applyToRoot(layers[i], layout, window.__screentraTriggerSnapshot || null, (window.__screentraTriggerSnapshot && window.__screentraTriggerSnapshot.timezone) || layout.timezone || '');
+    }
+  }
+  refreshShowOnTrigger();
+  setInterval(function() { refreshShowOnTrigger(); }, 5000);
   // Refresh only weather/calendar template contents. Do not clear the active
   // layer or rebuild the whole layout: a slow external feed must never turn
   // the physical display black.

@@ -918,6 +918,7 @@ pub async fn commit_import(repo: &ClientRepository, table_id: &str, payload: &Im
     if writes_rows || plan.mode == "replace" {
         write_plan(repo, &table, version, &plan.schema_fields, &plan, actor).await?;
     }
+    crate::show_on_trigger::notify_table_changed(repo, table_id).await;
     Ok(plan_json(&plan, &plan.schema_fields, false, true))
 }
 
@@ -1069,6 +1070,7 @@ pub async fn save_directory_record(
     }
     let rows = q(repo, &format!("SELECT {RECORD_COLUMNS} FROM data_records WHERE id = ?1"), &[DVal::t(&id)]).await?;
     let record = rows.into_iter().next().ok_or_else(|| OpError::Internal("record vanished".into()))?;
+    crate::show_on_trigger::notify_table_changed(repo, table_id).await;
     Ok(super::record_from_row(&record))
 }
 
@@ -1735,6 +1737,7 @@ pub async fn apply_kiosk_update(
                     ).await;
                 }
             }
+            crate::show_on_trigger::notify_table_changed(repo, &table.id).await;
             Ok(SubmitOutcome::Saved(json!({"status": "saved", "id": payload.id, "table_id": table.id, "record_id": record_id, "schema_version": table.schema_version, "layout_revision": revision})))
         }
         "duplicate" => Ok(SubmitOutcome::Duplicate(json!({"status": "duplicate", "id": payload.id, "table_id": table.id}))),

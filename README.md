@@ -3,7 +3,8 @@
 Screentra Cast is a self-hosted digital-signage platform built for physical
 displays. It combines a Rust management server with Linux player clients so
 teams can design, schedule, publish, and monitor signage layouts across a fleet
-of screens. The platform supports reusable widgets, media, weather, news,
+of screens. Widget visibility can also follow a time trigger or data-table
+condition; see [`docs/show-on-trigger.md`](docs/show-on-trigger.md). The platform supports reusable widgets, media, weather, news,
 traffic, calendars, scheduling, remote client management, and signed client
 updates.
 
