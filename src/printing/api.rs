@@ -286,12 +286,9 @@ async fn delete_printer(State(repo): State<ClientRepository>, Path(id): Path<Str
 
 async fn test_print(State(repo): State<ClientRepository>, Path(id): Path<String>, principal: Option<Extension<AuthenticatedPrincipal>>) -> Response {
     let Some(printer) = jobs::get_printer(&repo, &id).await.ok().flatten() else { return err(StatusCode::NOT_FOUND, "Printer not found"); };
-    let template_id = printer["default_template_id"].as_str().map(str::to_string);
-    let template_id = if let Some(t) = template_id { t } else {
-        match ensure_test_template(&repo).await {
-            Ok(id) => id,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
-        }
+    let template_id = match crate::printing::test_label::template_for_test_print(&repo, &printer).await {
+        Ok(id) => id,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     match jobs::enqueue(&repo, Enqueue {
         template_id, table_id: None, record_id: None, trigger: "test".into(), reprint_of: None, copies: 1,
@@ -304,26 +301,6 @@ async fn test_print(State(repo): State<ClientRepository>, Path(id): Path<String>
         }
         Err(e) => err(StatusCode::BAD_REQUEST, e),
     }
-}
-
-async fn ensure_test_template(repo: &ClientRepository) -> Result<String, String> {
-    let id = "label-test-print";
-    if repo.get_layout(id).await?.is_some() {
-        return Ok(id.into());
-    }
-    let stamp = now();
-    let layout = crate::models::Layout {
-        id: id.into(), name: "Printer test label".into(), widgets: vec![
-            crate::models::Widget { id: "t-title".into(), widget_type: crate::models::WidgetType::Text, x: 4.0, y: 6.0, w: 92.0, h: 18.0, z: 1, props: json!({"text":"SCREENTRA TEST","font_size":22,"align":"center","bold":true}) },
-            crate::models::Widget { id: "t-note".into(), widget_type: crate::models::WidgetType::Text, x: 4.0, y: 30.0, w: 92.0, h: 40.0, z: 2, props: json!({"text":"No visitor data","font_size":16,"align":"center"}) },
-        ],
-        interactive: false, canvas_orientation: "portrait".into(), folder_id: None, page_type: "single".into(),
-        timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![], created_at: stamp.clone(), updated_at: stamp.clone(),
-        data_capture: None, interactive_theme: None, kind: "label".into(), publish_at: None, expires_at: None,
-    };
-    repo.save_layout(&layout).await?;
-    x(repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at) VALUES (?1,NULL,'dk-1201',0,'fixed',true,'{}',?2,?2) ON CONFLICT (layout_id) DO NOTHING", &[DVal::t(id), DVal::t(&stamp)]).await?;
-    Ok(id.into())
 }
 
 async fn list_templates(State(repo): State<ClientRepository>) -> Response {

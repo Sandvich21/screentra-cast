@@ -11,7 +11,7 @@ assert(index.includes('data-page="printers"'), 'Printers nav missing');
 assert(!index.includes('data-page="labels"'), 'Labels sidebar item should be removed');
 assert(index.includes('>Templates<'), 'Templates nav rename');
 assert(index.includes('data-page="widget-templates"'), 'Templates keeps widget-templates routing key');
-assert(index.includes('printers-admin.js?v=20261226-label-sizes'), 'printers cache bust');
+assert(index.includes('printers-admin.js?v=20261230-printer-template-autosave'), 'printers cache bust');
 assert(index.includes('templates-page.js?v=20261230-label-text-defaults'), 'templates page cache bust');
 assert(index.includes('element-registry.js?v=20261230-label-text-defaults'), 'element registry cache bust');
 assert(index.includes('label-editor.js?v=20261230-label-elements'), 'retired labels editor cache bust');
@@ -33,6 +33,8 @@ assert(printers.includes('id="pr-sizes"'), 'label sizes collapsible menu');
 assert(printers.includes('class="sys-collapsible" id="pr-sizes"'), 'label sizes uses the admin collapsible pattern');
 assert(printers.includes('sizesOpen: false'), 'label sizes start collapsed');
 assert(printers.includes('Add custom size'), 'custom size controls remain in the sizes menu');
+assert(printers.includes('pr-template-status'), 'default template save status');
+assert(printers.includes("{ default_template_id: next || null }"), 'default template auto-saves on change');
 
 const templates = read('static/js/templates-page.js');
 assert(templates.includes('Layout Page'), 'layout page tab');

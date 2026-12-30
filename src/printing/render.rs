@@ -4,7 +4,7 @@
 use super::catalog::mm_to_dots;
 use super::png1::{decode_png_luma, encode_1bit_png};
 use ab_glyph::{Font, FontRef, PxScale, ScaleFont};
-use chrono::{DateTime, Datelike, Timelike, Utc};
+use chrono::{DateTime, Datelike, Local, TimeZone, Timelike, Utc};
 use qrcode::QrCode;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -147,10 +147,29 @@ fn resolve_text(widget: &RenderWidget, req: &RenderRequest<'_>) -> String {
     format!("{prefix}{formatted}{suffix}")
 }
 
+/// Convert a stored UTC instant into the server's local zone for label text.
+/// `TZ` / `/etc/timezone` name the configured zone; conversion uses the
+/// process local clock (`chrono::Local`), which follows `TZ` and
+/// `/etc/localtime` — the same clock layout schedules already use.
+fn localize_label_datetime(dt: DateTime<chrono::FixedOffset>) -> DateTime<Local> {
+    dt.with_timezone(&Local)
+}
+
 fn format_value(raw: &str, format: Option<&str>) -> String {
+    format_value_in(raw, format, None)
+}
+
+fn format_value_in(raw: &str, format: Option<&str>, offset: Option<chrono::FixedOffset>) -> String {
     let Some(fmt) = format.filter(|s| !s.is_empty() && *s != "raw") else { return raw.to_string(); };
-    let parsed = DateTime::parse_from_rfc3339(raw).ok().map(|d| d.with_timezone(&Utc));
-    let Some(dt) = parsed else { return raw.to_string(); };
+    let parsed = DateTime::parse_from_rfc3339(raw).ok();
+    let Some(parsed) = parsed else { return raw.to_string(); };
+    if let Some(offset) = offset {
+        return format_datetime(&parsed.with_timezone(&Utc).with_timezone(&offset), fmt, raw);
+    }
+    format_datetime(&localize_label_datetime(parsed), fmt, raw)
+}
+
+fn format_datetime<Tz: TimeZone>(dt: &DateTime<Tz>, fmt: &str, raw: &str) -> String {
     match fmt {
         "date_only" | "date_iso" => format!("{:04}-{:02}-{:02}", dt.year(), dt.month(), dt.day()),
         "time_24" => format!("{:02}:{:02}", dt.hour(), dt.minute()),
@@ -850,28 +869,50 @@ mod tests {
     }
 
     #[test]
+    fn builtin_timestamp_formats_in_eastern_offset_not_utc() {
+        let eastern = chrono::FixedOffset::west_opt(5 * 3600).unwrap();
+        let formatted = format_value_in("2026-12-30T19:15:00Z", Some("short_datetime"), Some(eastern));
+        assert_eq!(formatted, "2026-12-30 14:15", "19:15 UTC must print as 14:15 in US Eastern standard time");
+        let utc = format_value_in("2026-12-30T19:15:00Z", Some("short_datetime"), Some(chrono::FixedOffset::east_opt(0).unwrap()));
+        assert_eq!(utc, "2026-12-30 19:15");
+        assert_ne!(formatted, utc);
+    }
+
+    #[test]
+    fn builtin_timestamp_uses_server_local_zone() {
+        let raw = "2026-12-30T19:15:00Z";
+        let formatted = format_value(raw, Some("short_datetime"));
+        let local = DateTime::parse_from_rfc3339(raw).unwrap().with_timezone(&Local);
+        let expect = format!(
+            "{:04}-{:02}-{:02} {:02}:{:02}",
+            local.year(),
+            local.month(),
+            local.day(),
+            local.hour(),
+            local.minute()
+        );
+        assert_eq!(formatted, expect, "built-in timestamp must follow the server local zone");
+        let offset = *local.offset();
+        assert_eq!(
+            format_value_in(raw, Some("short_datetime"), Some(offset)),
+            formatted
+        );
+    }
+
+    #[test]
     fn printer_test_label_marks_black_pixels_on_dk1201() {
-        let widgets = [
-            RenderWidget {
-                id: "t-title".into(), widget_type: "text".into(),
-                x: 4.0, y: 6.0, w: 92.0, h: 18.0, z: 1,
-                props: serde_json::json!({"text":"SCREENTRA TEST","font_size":22,"align":"center","bold":true}),
-            },
-            RenderWidget {
-                id: "t-note".into(), widget_type: "text".into(),
-                x: 4.0, y: 30.0, w: 92.0, h: 40.0, z: 2,
-                props: serde_json::json!({"text":"No visitor data","font_size":16,"align":"center"}),
-            },
-        ];
-        let req = RenderRequest {
-            size: RenderSize { printable_w: 306, printable_l: 991, kind: "die_cut".into(), rotation: 0 },
-            widgets: &widgets,
-            values: &HashMap::new(),
-            builtins: &HashMap::new(),
-            images: &HashMap::new(),
-        };
-        let (w, h, png) = render_label(&req).unwrap();
-        assert_eq!((w, h), (306, 991));
+        let printer = serde_json::json!({
+            "model": "QL-800",
+            "client_name": "Front desk",
+            "detected_width_mm": 29,
+            "detected_length_mm": 90,
+            "detected_media_type": "die_cut",
+        });
+        let size = crate::printing::catalog::builtin_by_id("dk-1201").unwrap();
+        let mut builtins = HashMap::new();
+        builtins.insert("submitted_at".into(), "2026-12-30T19:15:00Z".into());
+        let (w, h, png) = crate::printing::test_label::preview_png(size, &printer, &builtins).unwrap();
+        assert_eq!((w, h), (991, 306), "DK-1201 test label preview is landscape");
         let (_, _, pixels) = decode_png_luma(&png).unwrap();
         let black = pixels.iter().filter(|p| **p == 0).count();
         assert!(black > 500, "test label should mark a visible amount of black, got {black}");
