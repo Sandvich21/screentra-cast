@@ -9,7 +9,7 @@
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
-pub const LABEL_ELEMENTS_VERSION: i64 = 2;
+pub const LABEL_ELEMENTS_VERSION: i64 = 3;
 
 /// Map a stored label widget type (including aliases) onto a shared wire string.
 pub fn canonical_label_type(raw: &str) -> &str {
@@ -125,6 +125,9 @@ pub fn convert_legacy_label(template: &mut Value, field_keys: &HashMap<String, S
                         changed = true;
                     }
                 }
+            }
+            if crate::code_symbol::convert_widget(widget) {
+                changed = true;
             }
         }
     }
@@ -268,7 +271,8 @@ mod tests {
         assert_eq!(widgets[0]["widget_type"], "rectangle");
         assert_eq!(widgets[1]["widget_type"], "text");
         assert_eq!(widgets[2]["widget_type"], "line");
-        assert_eq!(widgets[6]["widget_type"], "qr");
+        assert_eq!(widgets[6]["widget_type"], "code");
+        assert_eq!(widgets[6]["props"]["symbology"], "qr");
         assert_eq!(widgets[4]["props"]["source"], "builtin");
         assert_eq!(widgets[4]["props"]["builtin_key"], "submitted_at");
         assert_eq!(widgets[5]["props"]["builtin_key"], "client_name");

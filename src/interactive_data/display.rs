@@ -316,9 +316,9 @@ async fn read(repo: &ClientRepository, layout: &Layout, widget_id: &str) -> Resu
     }).collect();
     let rows: Vec<Vec<String>> = raw_rows.iter().map(|row| row.iter().map(display_cell).collect()).collect();
     if editable {
-        Ok(Json(json!({"columns": columns, "column_keys": column_keys, "column_types": column_types, "rows": rows, "raw_rows": raw_rows, "record_ids": record_ids, "row_versions": row_versions, "edit_fields": fields, "editable_columns": editable_columns, "required_columns": required_columns})))
+        Ok(Json(json!({"columns": columns, "column_keys": column_keys, "column_types": column_types, "rows": rows, "raw_rows": raw_rows, "record_ids": record_ids, "row_versions": row_versions, "edit_fields": fields, "editable_columns": editable_columns, "required_columns": required_columns, "table_id": cfg.display_table_id})))
     } else {
-        Ok(Json(json!({"columns": columns, "column_keys": column_keys, "column_types": column_types, "rows": rows})))
+        Ok(Json(json!({"columns": columns, "column_keys": column_keys, "column_types": column_types, "rows": rows, "record_ids": record_ids, "table_id": cfg.display_table_id})))
     }
 }
 

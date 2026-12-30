@@ -142,7 +142,7 @@
       <label>Roll override <select id="pr-override"><option value="">Detected roll</option>${sizeOpts}</select></label>
       <label><input type="checkbox" id="pr-cut" ${p.auto_cut ? 'checked' : ''}> Auto-cut</label>
       <label>Cut every <input id="pr-cut-every" type="number" min="1" max="255" value="${esc(p.cut_every || 1)}" style="width:5rem;"> labels (continuous)</label>
-      <label>Default template <select id="pr-template"><option value="">Test label</option>${tmplOpts}</select></label>
+      <label>Default template <select id="pr-template"><option value="">Test label</option>${tmplOpts}</select> <span id="pr-template-status" role="status" style="margin-left:.4rem;font-size:.85rem;"></span></label>
       <label><input type="checkbox" id="pr-scale" ${p.scale_to_fit ? 'checked' : ''}> Scale to fit on mismatch</label>
       <label><input type="checkbox" id="pr-enabled" ${p.enabled ? 'checked' : ''}> Enabled</label>
       <div style="display:flex;gap:.4rem;flex-wrap:wrap;margin:.6rem 0;">
@@ -155,6 +155,31 @@
       <table class="dt-grid"><thead><tr><th>Time</th><th>Status</th><th>Trigger</th><th>Error</th><th></th></tr></thead>
       <tbody>${(p.recent_jobs || []).map((j) => `<tr><td>${esc(j.created_at)}</td><td>${esc(j.status)}</td><td>${esc(j.trigger)}</td><td>${esc(j.error_code || j.error_text || '')}</td><td><button type="button" class="btn btn-secondary btn-sm" data-reprint="${esc(j.id)}">Reprint</button></td></tr>`).join('') || '<tr><td colspan="5">No jobs yet.</td></tr>'}</tbody></table>
     </div>`;
+    let savedTemplateId = p.default_template_id || '';
+    let templateSaveSeq = 0;
+    const templateSelect = document.getElementById('pr-template');
+    const templateStatus = document.getElementById('pr-template-status');
+    function setTemplateStatus(msg, bad) {
+      if (!templateStatus) return;
+      templateStatus.textContent = msg || '';
+      templateStatus.style.color = bad ? '#fca5a5' : '#86efac';
+    }
+    templateSelect.onchange = async () => {
+      const next = templateSelect.value || '';
+      const seq = ++templateSaveSeq;
+      setTemplateStatus('Saving…', false);
+      try {
+        await api('PATCH', '/api/printers/' + id, { default_template_id: next || null });
+        if (seq !== templateSaveSeq) return;
+        savedTemplateId = next;
+        if (S.selected && S.selected.id === id) S.selected.default_template_id = next || null;
+        setTemplateStatus('Saved', false);
+      } catch (e) {
+        if (seq !== templateSaveSeq) return;
+        templateSelect.value = savedTemplateId;
+        setTemplateStatus(e.message || 'Could not save', true);
+      }
+    };
     document.getElementById('pr-save').onclick = async () => {
       try {
         await api('PATCH', '/api/printers/' + id, {
@@ -165,6 +190,7 @@
           scale_to_fit: document.getElementById('pr-scale').checked,
           enabled: document.getElementById('pr-enabled').checked,
         });
+        savedTemplateId = document.getElementById('pr-template').value || '';
         flash('Printer saved');
         load();
       } catch (e) { flash(e.message, true); }

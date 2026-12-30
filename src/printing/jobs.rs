@@ -39,32 +39,48 @@ pub async fn after_submit(
             return None;
         }
     };
-    let trigger = triggers.first()?;
-    let template_id = trigger[1].s();
-    let target = trigger[2].s();
-    let printer_id = trigger[3].text();
-    let copies = trigger[4].int().unwrap_or(1).clamp(1, 5);
-    match enqueue(
-        repo,
-        Enqueue {
-            template_id,
-            table_id: Some(table_id.to_string()),
-            record_id: Some(record_id.to_string()),
-            trigger: "submit".into(),
-            reprint_of: None,
-            copies,
-            requested_by: None,
-            submitting_client: Some(client_id.to_string()),
-            printer_id: if target == "same_client" { None } else { printer_id },
-            sample: false,
-        },
-    ).await {
-        Ok(job) => Some(job),
-        Err(error) => {
-            log::warn!("print enqueue after submit failed: {error}");
-            Some(json!({"status": "failed", "error": "print_unavailable", "message": "Your badge could not be printed. Please see the front desk."}))
+    if triggers.is_empty() {
+        return None;
+    }
+    // Honor every enabled submit trigger. The kiosk overlay still reads the
+    // first job (job_id + token); extra jobs print on their own printers.
+    let mut jobs = Vec::new();
+    for trigger in &triggers {
+        let template_id = trigger[1].s();
+        let target = trigger[2].s();
+        let printer_id = trigger[3].text();
+        let copies = trigger[4].int().unwrap_or(1).clamp(1, 5);
+        match enqueue(
+            repo,
+            Enqueue {
+                template_id,
+                table_id: Some(table_id.to_string()),
+                record_id: Some(record_id.to_string()),
+                trigger: "submit".into(),
+                reprint_of: None,
+                copies,
+                requested_by: None,
+                submitting_client: Some(client_id.to_string()),
+                printer_id: if target == "same_client" { None } else { printer_id },
+                sample: false,
+            },
+        ).await {
+            Ok(job) => jobs.push(job),
+            Err(error) => {
+                log::warn!("print enqueue after submit failed: {error}");
+                jobs.push(json!({"status": "failed", "error": "print_unavailable", "message": "Your badge could not be printed. Please see the front desk."}));
+            }
         }
     }
+    let mut first = jobs.iter().find(|job| job.get("job_id").is_some()).cloned().unwrap_or_else(|| jobs[0].clone());
+    if let Some(obj) = first.as_object_mut() {
+        obj.insert("prints".into(), json!(jobs));
+    }
+    Some(first)
+}
+
+pub fn clamp_copies(copies: i64) -> i64 {
+    copies.clamp(1, 5)
 }
 
 pub struct Enqueue {
@@ -82,6 +98,7 @@ pub struct Enqueue {
 
 pub async fn enqueue(repo: &ClientRepository, req: Enqueue) -> Result<Value, String> {
     store::ensure_ready(repo).await?;
+    let copies = clamp_copies(req.copies);
     let printer = resolve_printer(repo, req.printer_id.as_deref(), req.submitting_client.as_deref()).await?;
     let Some(printer) = printer else {
         return Err("no printer available".into());
@@ -115,7 +132,7 @@ pub async fn enqueue(repo: &ClientRepository, req: Enqueue) -> Result<Value, Str
             DVal::ot(req.record_id.as_deref()),
             DVal::t(&req.trigger),
             DVal::ot(req.reprint_of.as_deref()),
-            DVal::i(req.copies),
+            DVal::i(copies),
             DVal::t(status),
             DVal::ot(error_code.as_deref()),
             DVal::ot(hold.as_ref().map(|_| "The loaded roll does not match this label. Ask staff to check the printer.")),
@@ -352,6 +369,7 @@ pub async fn render_template(
         let mm = template["continuous_length_mm"].as_f64().or_else(|| size["default_length_mm"].as_f64()).unwrap_or(90.0);
         printable_l = crate::printing::catalog::mm_to_dots(mm) as i64;
     }
+    let images = crate::code_symbol::collect_logo_images(converted["widgets"].as_array().map(Vec::as_slice).unwrap_or(&[]));
     let req = RenderRequest {
         size: RenderSize {
             printable_w: size["printable_w"].as_i64().unwrap_or(306) as i32,
@@ -362,7 +380,7 @@ pub async fn render_template(
         widgets: &widgets,
         values: &values,
         builtins: &builtins,
-        images: &HashMap::new(),
+        images: &images,
     };
     let (_w, _h, png) = render::render_label(&req)?;
     Ok(png)

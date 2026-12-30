@@ -687,6 +687,12 @@ const Editor = {
           const normalizedType = String(serverType).trim().toLowerCase();
           w.type = normalizedType === 'datetime' ? 'date' : (normalizedType === 'webpage' ? 'embed' : normalizedType);
         }
+        if (window.ElementRegistry && ElementRegistry.convertCodeWidget) {
+          const converted = ElementRegistry.convertCodeWidget(w);
+          w.type = converted.widget_type || converted.type || w.type;
+          w.widget_type = converted.widget_type || w.widget_type;
+          w.props = converted.props || w.props;
+        }
       }
       return w;
     });
@@ -1216,8 +1222,7 @@ const Editor = {
       { type: 'news', icon: '📰', label: 'News Ticker' },
       { type: 'rectangle', icon: '🟦', label: 'Shape' },
       { type: 'line', icon: '―', label: 'Line' },
-      { type: 'qr', icon: '▦', label: 'QR code' },
-      { type: 'barcode', icon: '║', label: 'Barcode' },
+      { type: 'code', icon: '▦', label: '2D/3D code' },
       dataTableDisplay,
       { type: 'field-lookup', icon: '🔎', label: 'Field lookup' },
     ];
@@ -2846,6 +2851,11 @@ const Editor = {
       return this._calendarEditorPreviewHtml(w);
     }
     if (w.type === 'news') return `<div style="font-size:12px;color:#888;text-align:center;padding:4px;overflow:hidden;">📰 News Ticker</div>`;
+    if (w.type === 'code' || w.type === 'qr' || w.type === 'barcode') {
+      const payload = window.ElementRegistry ? ElementRegistry.displayText(p) : (p.text || 'SCREENTRA');
+      const html = window.ScreentraCodeDraw ? ScreentraCodeDraw.renderSvg(payload || p.text || 'SCREENTRA', p, { widgetType: w.type }) : this.esc(payload);
+      return `<div style="width:100%;height:100%;background:${p.transparent_bg ? 'transparent' : this.esc(p.background || '#ffffff')};">${html}</div>`;
+    }
     if (w.type === 'rectangle') {
       // Mirror the player's `w.widget_type === 'rectangle'` branch so the
       // editor canvas shows a faithful preview of what the runtime
@@ -3454,8 +3464,7 @@ const Editor = {
     // radius, radius_tl/tr/br/bl, opacity, line_thickness.
     if (type === 'rectangle') return { ...base, w: 30, h: 20, props: { color: '#e94560', shape_mode: 'rectangle', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0, opacity: 100, line_thickness: 6 } };
     if (type === 'line') return { ...base, w: 40, h: 4, props: { color: '#ffffff' } };
-    if (type === 'qr') return { ...base, w: 16, h: 16, props: { text: 'SCREENTRA', source: 'static', color: '#000000' } };
-    if (type === 'barcode') return { ...base, w: 36, h: 12, props: { text: 'ABC-123', source: 'static', symbology: 'code128', color: '#000000' } };
+    if (type === 'code' || type === 'qr' || type === 'barcode') return { ...base, w: 16, h: 16, props: { text: 'SCREENTRA', source: 'static', symbology: type === 'barcode' ? 'code128' : 'qr', color: '#000000', background: '#ffffff', ecc: 'M' } };
     // Interactive widgets
     if (type === 'button') return { ...base, w: 24, h: 10, props: { label: 'Go to layout', targetPageId: '', style: 'primary', action: 'page_switch', opacity: 100 } };
     if (type === 'dropdown') return { ...base, w: 28, h: 9, props: { label: 'Choose option', options: ['Option A', 'Option B', 'Option C'] } };
@@ -5012,17 +5021,21 @@ const Editor = {
       defaultsHtml = `
         <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#ffffff')}" style="width:60px;height:32px;"></div>
       `;
-    } else if (w.type === 'qr' || w.type === 'barcode') {
+    } else if (w.type === 'code' || w.type === 'qr' || w.type === 'barcode') {
+      const payload = p.text || p.content || '';
+      const err = window.ScreentraCodeDraw ? ScreentraCodeDraw.validateProps(p, payload, w.type) : '';
+      const invert = window.ScreentraCodeDraw && ScreentraCodeDraw.invertedWarning(p, w.type);
       defaultsHtml = `
-        <div class="prop-group"><label>Payload</label><input data-prop="text" value="${this.esc(p.text || p.content || '')}" class="text-input" style="width:100%;"></div>
-        <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#000000')}" style="width:60px;height:32px;"></div>
+        <div class="prop-group"><label>Payload</label><input data-prop="text" value="${this.esc(payload)}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Foreground</label><input type="color" data-prop="color" value="${this.esc(p.color || '#000000')}" style="width:60px;height:32px;"></div>
         <div class="prop-group"><label>Display binding</label><select data-prop="source" class="select" style="width:100%;"><option value="static" ${!p.source || p.source === 'static' ? 'selected' : ''}>Static text</option><option value="field" ${p.source === 'field' ? 'selected' : ''}>Data table field</option><option value="builtin" ${p.source === 'builtin' ? 'selected' : ''}>Built-in</option></select></div>
         <div class="prop-group"><label>Field key</label><input data-prop="field_key" value="${this.esc(p.field_key || '')}" class="text-input" style="width:100%;"></div>
         <div class="prop-group"><label>Field id</label><input data-prop="field_id" value="${this.esc(p.field_id || '')}" class="text-input" style="width:100%;"></div>
         <div class="prop-group"><label>Built-in key</label><input data-prop="builtin_key" value="${this.esc(p.builtin_key || '')}" class="text-input" style="width:100%;"></div>
         <div class="prop-group"><label>Prefix</label><input data-prop="prefix" value="${this.esc(p.prefix || '')}" class="text-input" style="width:100%;"></div>
         <div class="prop-group"><label>Suffix</label><input data-prop="suffix" value="${this.esc(p.suffix || '')}" class="text-input" style="width:100%;"></div>
-        ${w.type === 'barcode' ? `<div class="prop-group"><label>Symbology</label><input data-prop="symbology" value="${this.esc(p.symbology || 'code128')}" class="text-input" style="width:100%;"></div>` : ''}
+        ${err ? `<p class="tpl-field-help" data-code-error style="color:#b91c1c;">${this.esc(err)}</p>` : ''}
+        ${invert ? '<p class="tpl-field-help" data-code-invert-warn style="color:#b45309;">Light-on-dark QR can fail on some scanners.</p>' : ''}
       `;
     } else if (w.type === 'rectangle') {
       // Shape widget editor. Mirrors the player runtime's
@@ -5074,7 +5087,34 @@ const Editor = {
             <option value="page_switch" ${(p.action || 'page_switch') === 'page_switch' ? 'selected' : ''}>Switch to another layout</option>
             <option value="submit_page" ${p.action === 'submit_page' ? 'selected' : ''}>Submit form values</option>
             <option value="play_sound" ${p.action === 'play_sound' ? 'selected' : ''}>Play sound</option>
+            <option value="print_label" ${p.action === 'print_label' ? 'selected' : ''}>Print label</option>
           </select>
+        </div>
+        <div class="prop-group" data-print-label-fields ${p.action === 'print_label' ? '' : 'hidden'}>
+          <label>Label template</label>
+          <select data-prop="print_template_id" class="select" data-print-template-select style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
+            <option value="">— Choose a label template —</option>
+            ${p.print_template_id ? `<option value="${this.esc(p.print_template_id)}" selected>${this.esc(p.print_template_id)}</option>` : ''}
+          </select>
+          <small class="tpl-field-help" data-print-template-warn style="display:block;margin-top:.35rem;color:#888;">Prints the record currently on this page. Static labels can print with no record.</small>
+        </div>
+        <div class="prop-group" data-print-label-fields ${p.action === 'print_label' ? '' : 'hidden'}>
+          <label>Printer</label>
+          <select data-prop="print_target" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
+            <option value="same_client" ${(p.print_target || 'same_client') === 'same_client' ? 'selected' : ''}>This kiosk's printer</option>
+            <option value="printer" ${p.print_target === 'printer' ? 'selected' : ''}>A specific printer</option>
+          </select>
+        </div>
+        <div class="prop-group" data-print-label-fields ${p.action === 'print_label' && p.print_target === 'printer' ? '' : 'hidden'}>
+          <label>Specific printer</label>
+          <select data-prop="print_printer_id" class="select" data-print-printer-select style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
+            <option value="">— Choose a printer —</option>
+            ${p.print_printer_id ? `<option value="${this.esc(p.print_printer_id)}" selected>${this.esc(p.print_printer_id)}</option>` : ''}
+          </select>
+        </div>
+        <div class="prop-group" data-print-label-fields ${p.action === 'print_label' ? '' : 'hidden'}>
+          <label>Copies</label>
+          <input type="number" data-prop="print_copies" min="1" max="5" value="${this.esc(String(Math.max(1, Math.min(5, Number(p.print_copies) || 1))))}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
         </div>
         <div class="prop-group"><label>Target Layout</label>
           <select data-prop="targetPageId" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
@@ -5547,6 +5587,9 @@ const Editor = {
           const parsed = Number(i.value);
           live.props[k] = Number.isFinite(parsed) ? Math.max(-180, Math.min(180, parsed)) : 0;
           i.value = String(live.props[k]);
+        } else if (k === 'print_copies') {
+          live.props.print_copies = Math.max(1, Math.min(5, Number(i.value) || 1));
+          i.value = String(live.props.print_copies);
         } else if (k === 'font_size') {
           if (live.type === 'data-table-display' && String(i.value).trim() === '') {
             delete live.props.font_size;
@@ -5588,7 +5631,7 @@ const Editor = {
         this.selectedWidget = live;
         this.saveCurrent();
         this.renderCanvas();
-        if ({ action: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1, options_from: 1, options_table_id: 1, options_filter_mode: 1, options_filled_key: 1, options_hide_filled: 1, options_filter_op: 1, options_filter_value: 1, options_filter_invert: 1, lookup_filter_key: 1, lookup_filter_op: 1, lookup_filter_value: 1, lookup_filter_invert: 1, source_type: 1 }[k]) this.renderProps();
+        if ({ action: 1, print_target: 1, print_template_id: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1, options_from: 1, options_table_id: 1, options_filter_mode: 1, options_filled_key: 1, options_hide_filled: 1, options_filter_op: 1, options_filter_value: 1, options_filter_invert: 1, lookup_filter_key: 1, lookup_filter_op: 1, lookup_filter_value: 1, lookup_filter_invert: 1, source_type: 1 }[k]) this.renderProps();
       };
     });
     E.props.querySelectorAll('[data-goto-widget]').forEach((btn) => {
@@ -5891,6 +5934,20 @@ const Editor = {
       };
       if (appearance) appearance.addEventListener('change', () => { syncLook(); this.renderCanvas(); });
       syncLook();
+      const browseLogo = E.props.querySelector('[data-action="browse-code-logo"]');
+      if (browseLogo) browseLogo.onclick = () => {
+        if (typeof FileBrowser === 'undefined') return;
+        FileBrowser.open('images', (url) => {
+          const live = this.currentLayout.widgets.find((x) => x.id === w.id) || w;
+          live.props = live.props || {};
+          live.props.logo_url = url;
+          live.props.ecc = 'H';
+          this.selectedWidget = live;
+          this.saveCurrent();
+          this.renderCanvas();
+          this.renderProps();
+        });
+      };
       const browse = E.props.querySelector('[data-action="browse-button-image"]');
       if (browse) browse.onclick = () => {
         if (typeof FileBrowser === 'undefined') return;
@@ -6004,6 +6061,7 @@ const Editor = {
     // after the rest of the panel is set up so the change handler
     // wired by the [data-prop] loop above picks up our real options.
     this._populateFontFamilySelects(E, w);
+    this._fillPrintButtonOptions(w);
     // Custom font input: when the user types into the custom field,
     // copy its value to font_family (the select keeps its current
     // "Custom…" selection).
@@ -6099,6 +6157,20 @@ const Editor = {
 
   async saveCurrent(options = {}) {
     const silent = options.silent !== false;
+    if (window.ScreentraCodeDraw && this.currentLayout && Array.isArray(this.currentLayout.widgets)) {
+      for (const widget of this.currentLayout.widgets) {
+        const type = widget.type || widget.widget_type;
+        if (type !== 'code' && type !== 'qr' && type !== 'barcode') continue;
+        const props = widget.props || {};
+        const payload = window.ElementRegistry ? ElementRegistry.displayText(props) : (props.text || '');
+        const err = ScreentraCodeDraw.validateProps(props, payload, type);
+        if (err && (!silent || options.silent === false)) {
+          if (!silent) alert(err);
+          throw new Error(err);
+        }
+        if (err) throw new Error(err);
+      }
+    }
     // Every edit path (drag, resize, props, delete, nudge, duplicate…) ends in saveCurrent, so the undo history is
     // recorded here, before the autosave: an autosaved slip stays one Ctrl+Z away.
     if (!options.skipHistory) this._recordHistory();
@@ -7102,6 +7174,47 @@ const Editor = {
   // Walk the props panel and populate every font-family select.
   // Called by renderLayoutWidgetProps after the panel HTML is in
   // place. Async because installed fonts are fetched.
+  async _fillPrintButtonOptions(w) {
+    if (!w || (w.type || w.widget_type) !== 'button') return;
+    if ((w.props && w.props.action) !== 'print_label') return;
+    const templateSelect = this.el.props && this.el.props.querySelector('[data-print-template-select]');
+    const printerSelect = this.el.props && this.el.props.querySelector('[data-print-printer-select]');
+    const warn = this.el.props && this.el.props.querySelector('[data-print-template-warn]');
+    const captureTable = (this._ixDraft && this._ixDraft.table_id) || (this.currentLayout && this.currentLayout.data_capture && this.currentLayout.data_capture.table_id) || '';
+    try {
+      const [templatesRes, printersRes] = await Promise.all([
+        fetch('/api/label-templates').then((r) => r.ok ? r.json() : { templates: [] }),
+        fetch('/api/printers').then((r) => r.ok ? r.json() : { printers: [] }),
+      ]);
+      const templates = templatesRes.templates || [];
+      const printers = printersRes.printers || [];
+      if (templateSelect) {
+        const current = (w.props && w.props.print_template_id) || '';
+        templateSelect.innerHTML = '<option value="">— Choose a label template —</option>' + templates.map((t) => {
+          const id = t.layout_id || t.id;
+          return `<option value="${this.esc(id)}" ${id === current ? 'selected' : ''}>${this.esc(t.name || id)}</option>`;
+        }).join('');
+        const chosen = templates.find((t) => (t.layout_id || t.id) === current);
+        if (warn) {
+          if (chosen && chosen.table_id && captureTable && chosen.table_id !== captureTable) {
+            warn.style.color = '#fde68a';
+            warn.textContent = 'This template reads a different table than this layout saves to. The printed fields may be blank.';
+          } else {
+            warn.style.color = '#888';
+            warn.textContent = 'Prints the record currently on this page. Static labels can print with no record.';
+          }
+        }
+      }
+      if (printerSelect) {
+        const current = (w.props && w.props.print_printer_id) || '';
+        printerSelect.innerHTML = '<option value="">— Choose a printer —</option>' + printers.map((p) => {
+          const label = [p.client_name, p.model, p.serial].filter(Boolean).join(' · ');
+          return `<option value="${this.esc(p.id)}" ${p.id === current ? 'selected' : ''}>${this.esc(label || p.id)}</option>`;
+        }).join('');
+      }
+    } catch (_) {}
+  },
+
   async _populateFontFamilySelects(E, w) {
     if (!E || !E.props) return;
     var selects = E.props.querySelectorAll('select.font-family-select');

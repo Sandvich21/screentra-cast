@@ -2931,6 +2931,13 @@ fn validate_layout_payload(layout: &Layout) -> Result<(), (StatusCode, String)> 
         if props_bytes.len() > MAX_WIDGET_PROPS_BYTES {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "Layout widget properties are too large".to_string()));
         }
+        let wire = serde_json::to_value(&widget.widget_type)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        if let Err(message) = crate::code_symbol::validate_code_props(&wire, &widget.props, None) {
+            return Err((StatusCode::BAD_REQUEST, message));
+        }
     }
     for item in &layout.items {
         if item.layout_id.trim().is_empty()
@@ -18123,7 +18130,7 @@ struct RateLimitLayerState {
 /// - client registration/polling traffic: 120 requests / 60 seconds / authenticated client id
 ///   (source IP when the caller is unauthenticated)
 /// - authenticated client-control mutations: 30 requests / 60 seconds / IP
-/// - /api/interactive/submit, /api/data/submit: 60 requests / 60 seconds / IP each
+/// - /api/interactive/submit, /api/data/submit, /api/data/print-label: 60 requests / 60 seconds / IP each
 /// - /api/ics-proxy: 30 requests / 300 seconds / IP
 async fn rate_limit_files_layer(
     State(layer_state): State<RateLimitLayerState>,
@@ -18147,6 +18154,8 @@ async fn rate_limit_files_layer(
         ("interactive_submit", crate::rate_limit::POLICY_INTERACTIVE_SUBMIT)
     } else if path == "/api/data/submit" {
         ("data_submit", crate::rate_limit::POLICY_INTERACTIVE_SUBMIT)
+    } else if path == "/api/data/print-label" {
+        ("print_label", crate::rate_limit::POLICY_INTERACTIVE_SUBMIT)
     } else if path == "/api/ics-proxy" {
         ("ics_proxy", crate::rate_limit::POLICY_ICS_PROXY)
     } else if path == "/api/log" {

@@ -34,6 +34,7 @@ where
         .route("/api/label-templates/{id}/duplicate", post(duplicate_template))
         .route("/api/label-templates/{id}/preview", post(preview_template))
         .route("/api/layouts/{id}/print-triggers", get(get_triggers).put(put_triggers))
+        .route("/api/data/print-label", post(kiosk_print_label))
         .route("/api/print-jobs", get(list_jobs).post(create_job))
         .route("/api/print-jobs/{id}/reprint", post(reprint_job))
         .route("/api/print-settings", get(get_settings).put(put_settings))
@@ -286,12 +287,9 @@ async fn delete_printer(State(repo): State<ClientRepository>, Path(id): Path<Str
 
 async fn test_print(State(repo): State<ClientRepository>, Path(id): Path<String>, principal: Option<Extension<AuthenticatedPrincipal>>) -> Response {
     let Some(printer) = jobs::get_printer(&repo, &id).await.ok().flatten() else { return err(StatusCode::NOT_FOUND, "Printer not found"); };
-    let template_id = printer["default_template_id"].as_str().map(str::to_string);
-    let template_id = if let Some(t) = template_id { t } else {
-        match ensure_test_template(&repo).await {
-            Ok(id) => id,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
-        }
+    let template_id = match crate::printing::test_label::template_for_test_print(&repo, &printer).await {
+        Ok(id) => id,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
     };
     match jobs::enqueue(&repo, Enqueue {
         template_id, table_id: None, record_id: None, trigger: "test".into(), reprint_of: None, copies: 1,
@@ -304,26 +302,6 @@ async fn test_print(State(repo): State<ClientRepository>, Path(id): Path<String>
         }
         Err(e) => err(StatusCode::BAD_REQUEST, e),
     }
-}
-
-async fn ensure_test_template(repo: &ClientRepository) -> Result<String, String> {
-    let id = "label-test-print";
-    if repo.get_layout(id).await?.is_some() {
-        return Ok(id.into());
-    }
-    let stamp = now();
-    let layout = crate::models::Layout {
-        id: id.into(), name: "Printer test label".into(), widgets: vec![
-            crate::models::Widget { id: "t-title".into(), widget_type: crate::models::WidgetType::Text, x: 4.0, y: 6.0, w: 92.0, h: 18.0, z: 1, props: json!({"text":"SCREENTRA TEST","font_size":22,"align":"center","bold":true}) },
-            crate::models::Widget { id: "t-note".into(), widget_type: crate::models::WidgetType::Text, x: 4.0, y: 30.0, w: 92.0, h: 40.0, z: 2, props: json!({"text":"No visitor data","font_size":16,"align":"center"}) },
-        ],
-        interactive: false, canvas_orientation: "portrait".into(), folder_id: None, page_type: "single".into(),
-        timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![], created_at: stamp.clone(), updated_at: stamp.clone(),
-        data_capture: None, interactive_theme: None, kind: "label".into(), publish_at: None, expires_at: None,
-    };
-    repo.save_layout(&layout).await?;
-    x(repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at) VALUES (?1,NULL,'dk-1201',0,'fixed',true,'{}',?2,?2) ON CONFLICT (layout_id) DO NOTHING", &[DVal::t(id), DVal::t(&stamp)]).await?;
-    Ok(id.into())
 }
 
 async fn list_templates(State(repo): State<ClientRepository>) -> Response {
@@ -451,6 +429,10 @@ async fn save_template(repo: &ClientRepository, id: Option<String>, body: Value,
                 Some(info) => info.widget_type.clone(),
                 None => crate::models::WidgetType::Text,
             };
+            let props = w.get("props").cloned().unwrap_or(json!({}));
+            if let Err(message) = crate::code_symbol::validate_code_props(canonical, &props, None) {
+                return Err(message);
+            }
             widgets.push(crate::models::Widget {
                 id: w.get("id").and_then(Value::as_str).unwrap_or("w").to_string(),
                 widget_type,
@@ -459,7 +441,7 @@ async fn save_template(repo: &ClientRepository, id: Option<String>, body: Value,
                 w: w.get("w").and_then(Value::as_f64).unwrap_or(10.0) as f32,
                 h: w.get("h").and_then(Value::as_f64).unwrap_or(10.0) as f32,
                 z: w.get("z").and_then(Value::as_i64).unwrap_or(1) as i32,
-                props: w.get("props").cloned().unwrap_or(json!({})),
+                props,
             });
         }
     }
@@ -581,31 +563,177 @@ async fn preview_template(State(repo): State<ClientRepository>, Path(id): Path<S
 }
 
 async fn get_triggers(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Response {
-    let rows = q(&repo, "SELECT id, template_id, event, target, printer_id, copies, enabled::int FROM print_triggers WHERE layout_id=?1", &[DVal::t(&id)]).await.unwrap_or_default();
+    let rows = q(&repo, "SELECT id, template_id, event, target, printer_id, copies, enabled::int FROM print_triggers WHERE layout_id=?1 ORDER BY created_at, id", &[DVal::t(&id)]).await.unwrap_or_default();
     Json(json!({"triggers": rows.iter().map(|r| json!({
         "id": r[0].s(), "template_id": r[1].s(), "event": r[2].s(), "target": r[3].s(),
         "printer_id": r[4].text(), "copies": r[5].int(), "enabled": store::truthy(&r[6]),
     })).collect::<Vec<_>>() })).into_response()
 }
 
+fn normalize_trigger(t: &Value) -> Option<(String, String, String, Option<String>, i64, bool)> {
+    let template_id = t.get("template_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if template_id.is_empty() {
+        return None;
+    }
+    let event = t.get("event").and_then(Value::as_str).unwrap_or("submit");
+    if event != "submit" {
+        return None;
+    }
+    let target = match t.get("target").and_then(Value::as_str).unwrap_or("same_client") {
+        "printer" => "printer",
+        _ => "same_client",
+    };
+    let printer_id = t.get("printer_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if target == "printer" && printer_id.is_none() {
+        return None;
+    }
+    let copies = jobs::clamp_copies(t.get("copies").and_then(Value::as_i64).unwrap_or(1));
+    let enabled = t.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+    Some((template_id, event.to_string(), target.to_string(), if target == "printer" { printer_id } else { None }, copies, enabled))
+}
+
 async fn put_triggers(State(repo): State<ClientRepository>, Path(id): Path<String>, principal: Option<Extension<AuthenticatedPrincipal>>, Json(body): Json<Value>) -> Response {
+    if repo.get_layout(&id).await.ok().flatten().is_none() {
+        return err(StatusCode::NOT_FOUND, "Layout not found");
+    }
     let _ = x(&repo, "DELETE FROM print_triggers WHERE layout_id=?1", &[DVal::t(&id)]).await;
     if let Some(list) = body.get("triggers").and_then(Value::as_array) {
         for t in list {
+            let Some((template_id, event, target, printer_id, copies, enabled)) = normalize_trigger(t) else { continue };
             let stamp = now();
             let _ = x(&repo, "INSERT INTO print_triggers (id, layout_id, template_id, event, target, printer_id, copies, enabled, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,?6,?7,(?8='true'),?9,?9)", &[
-                DVal::t(store::new_id()), DVal::t(&id), DVal::t(t.get("template_id").and_then(Value::as_str).unwrap_or("")),
-                DVal::t(t.get("event").and_then(Value::as_str).unwrap_or("submit")),
-                DVal::t(t.get("target").and_then(Value::as_str).unwrap_or("same_client")),
-                DVal::ot(t.get("printer_id").and_then(Value::as_str)),
-                DVal::i(t.get("copies").and_then(Value::as_i64).unwrap_or(1).clamp(1, 5)),
-                DVal::t(if t.get("enabled").and_then(Value::as_bool).unwrap_or(true) {"true"} else {"false"}),
+                DVal::t(store::new_id()), DVal::t(&id), DVal::t(&template_id),
+                DVal::t(&event), DVal::t(&target),
+                DVal::ot(printer_id.as_deref()),
+                DVal::i(copies),
+                DVal::t(if enabled {"true"} else {"false"}),
                 DVal::t(&stamp),
             ]).await;
         }
     }
     audit(&repo, principal.as_ref().map(|p| &p.0), "print_trigger.update", Some(&id), json!({})).await;
     get_triggers(State(repo), Path(id)).await
+}
+
+static PRINT_LABEL_DEBOUNCE: std::sync::Mutex<std::collections::BTreeMap<String, std::time::Instant>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn print_label_debounced(key: &str) -> bool {
+    let now = std::time::Instant::now();
+    let Ok(mut map) = PRINT_LABEL_DEBOUNCE.lock() else { return false };
+    map.retain(|_, at| now.duration_since(*at) < std::time::Duration::from_secs(30));
+    if let Some(prev) = map.get(key) {
+        if now.duration_since(*prev) < std::time::Duration::from_millis(1500) {
+            return true;
+        }
+    }
+    map.insert(key.to_string(), now);
+    false
+}
+
+#[derive(Deserialize)]
+struct KioskPrintBody {
+    client_id: String,
+    #[serde(default)]
+    display_index: Option<i64>,
+    layout_id: String,
+    widget_id: String,
+    #[serde(default)]
+    record_id: Option<String>,
+    #[serde(default)]
+    table_id: Option<String>,
+}
+
+async fn kiosk_print_label(
+    State(repo): State<ClientRepository>,
+    Extension(auth): Extension<crate::auth::AuthState>,
+    headers: HeaderMap,
+    Json(body): Json<KioskPrintBody>,
+) -> Response {
+    if body.client_id.is_empty() || body.client_id.len() > 128 || body.client_id.chars().any(char::is_control) {
+        return err(StatusCode::BAD_REQUEST, "invalid client_id");
+    }
+    if body.layout_id.is_empty() || body.layout_id.len() > 128 || body.widget_id.is_empty() || body.widget_id.len() > 128 {
+        return err(StatusCode::BAD_REQUEST, "invalid layout or widget");
+    }
+    if let Err((code, msg)) = crate::api::require_client_or_admin_or_player(&repo, &auth, &body.client_id, body.display_index, &headers).await {
+        return err(code, msg);
+    }
+    let Some(index) = body.display_index else {
+        return err(StatusCode::BAD_REQUEST, "display_index required");
+    };
+    match crate::interactive_data::access::display_allows_layout(&repo, &body.client_id, index, &body.layout_id).await {
+        Ok(true) => {}
+        Ok(false) => return err(StatusCode::FORBIDDEN, "Layout is not assigned to this display"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    let layout = match repo.get_published_layout(&body.layout_id).await {
+        Ok(Some(layout)) => layout,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "Published layout not found"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    };
+    let Some(widget) = layout.widgets.iter().find(|w| w.id == body.widget_id) else {
+        return err(StatusCode::NOT_FOUND, "Print button not found");
+    };
+    if widget.widget_type != crate::models::WidgetType::Button {
+        return err(StatusCode::BAD_REQUEST, "Widget is not a print button");
+    }
+    let action = widget.props.get("action").and_then(Value::as_str).unwrap_or("");
+    if action != "print_label" {
+        return err(StatusCode::BAD_REQUEST, "Button is not a Print label action");
+    }
+    let template_id = widget.props.get("print_template_id").and_then(Value::as_str).unwrap_or("").trim().to_string();
+    if template_id.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "Print button has no label template");
+    }
+    let target = widget.props.get("print_target").and_then(Value::as_str).unwrap_or("same_client");
+    let printer_id = widget.props.get("print_printer_id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if target == "printer" && printer_id.is_none() {
+        return err(StatusCode::BAD_REQUEST, "Print button has no printer");
+    }
+    let copies = jobs::clamp_copies(
+        widget.props.get("print_copies").and_then(Value::as_i64)
+            .or_else(|| widget.props.get("print_copies").and_then(Value::as_str).and_then(|s| s.parse().ok()))
+            .unwrap_or(1),
+    );
+    let template = match jobs::load_template(&repo, &template_id).await {
+        Ok(t) => t,
+        Err(_) => return err(StatusCode::BAD_REQUEST, "Label template not found"),
+    };
+    let template_table = template["table_id"].as_str().map(str::to_string).filter(|s| !s.is_empty());
+    let record_id = body.record_id.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    if let Some(table_id) = template_table.as_deref() {
+        let Some(rid) = record_id.as_deref() else {
+            return err(StatusCode::BAD_REQUEST, "No record is selected to print");
+        };
+        if let Some(sent) = body.table_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if sent != table_id {
+                return err(StatusCode::BAD_REQUEST, "Selected record is not from this label's table");
+            }
+        }
+        let rows = q(&repo, "SELECT id FROM data_records WHERE id=?1 AND table_id=?2 AND deleted_at IS NULL", &[DVal::t(rid), DVal::t(table_id)]).await.unwrap_or_default();
+        if rows.is_empty() {
+            return err(StatusCode::BAD_REQUEST, "Record not found");
+        }
+    }
+    let debounce_key = format!("{}:{}:{}", body.client_id, body.layout_id, body.widget_id);
+    if print_label_debounced(&debounce_key) {
+        return err(StatusCode::TOO_MANY_REQUESTS, "Please wait before printing again");
+    }
+    match jobs::enqueue(&repo, Enqueue {
+        template_id,
+        table_id: template_table.clone().or(body.table_id.clone()),
+        record_id: if template_table.is_some() { record_id } else { None },
+        trigger: "button".into(),
+        reprint_of: None,
+        copies,
+        requested_by: Some(body.client_id.clone()),
+        submitting_client: Some(body.client_id.clone()),
+        printer_id: if target == "same_client" { None } else { printer_id },
+        sample: template_table.is_none(),
+    }).await {
+        Ok(job) => Json(job).into_response(),
+        Err(e) => err(StatusCode::BAD_REQUEST, e),
+    }
 }
 
 async fn list_jobs(State(repo): State<ClientRepository>, Query(qmap): Query<HashMap<String, String>>) -> Response {
@@ -836,3 +964,229 @@ async fn client_print_requests(State(repo): State<ClientRepository>, Path(id): P
 }
 
 use std::collections::HashMap;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::interactive_data::{create_table, FieldInput, NewTable};
+    use crate::models::{Layout, Widget, WidgetType};
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use ring::rand::SecureRandom;
+    use tower::ServiceExt;
+
+    fn pin_test_auth() {
+        static PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let path = PATH.get_or_init(|| {
+            let path = std::env::temp_dir().join(format!("screentra-print-label-signing-{}.key", std::process::id()));
+            if !path.exists() {
+                let mut bytes = [0u8; 32];
+                ring::rand::SystemRandom::new().fill(&mut bytes).unwrap();
+                std::fs::write(&path, format!("{}\n", base64::Engine::encode(&base64::engine::general_purpose::URL_SAFE_NO_PAD, bytes))).unwrap();
+            }
+            path
+        });
+        std::env::set_var("SIGNAGE_SIGNING_KEY_FILE", path);
+        std::env::set_var("SIGNAGE_ALLOW_DEFAULT_PASSWORD", "1");
+    }
+
+    async fn session(repo: &ClientRepository, username: &str, role: &str) -> String {
+        let auth = crate::auth::AuthState::from_env();
+        let token = auth.issue_for(username, role);
+        let now = chrono::Utc::now().to_rfc3339();
+        x(repo, "INSERT INTO users (id, username, display_name, role, password_hash, active, created_at, updated_at) VALUES (?1, ?2, ?2, ?3, 'x', true, ?4, ?4)", &[
+            DVal::t(username), DVal::t(username), DVal::t(role), DVal::t(&now),
+        ]).await.unwrap();
+        x(repo, "INSERT INTO sessions (token, username, expires_at, revoked) VALUES (?1, ?2, ?3, false)", &[
+            DVal::t(&token), DVal::t(username), DVal::i(chrono::Utc::now().timestamp() + 3600),
+        ]).await.unwrap();
+        token
+    }
+
+    async fn http(app: &axum::Router, method: &str, uri: &str, token: Option<&str>, body: Option<&str>, capability: Option<&str>) -> (StatusCode, Value, String) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if token.is_some() || body.is_some() || capability.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        if let Some(token) = token {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        if let Some(capability) = capability {
+            req = req.header("X-SCREENTRA-PLAYER-CAPABILITY", capability);
+        }
+        let res = app.clone().oneshot(req.body(Body::from(body.unwrap_or("").to_string())).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value, text)
+    }
+
+    fn stamp() -> String { chrono::Utc::now().to_rfc3339() }
+
+    fn pin_data_dir() -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("screentra-print-label-data-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("uploads")).unwrap();
+        std::env::set_var("SIGNAGE_DATA_DIR", &dir);
+        dir
+    }
+
+    fn interactive_layout(id: &str, widgets: Vec<Widget>) -> Layout {
+        Layout {
+            id: id.into(), name: "Print kiosk".into(), widgets, interactive: true,
+            canvas_orientation: "landscape".into(), folder_id: None, page_type: "single".into(),
+            timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![],
+            created_at: stamp(), updated_at: stamp(), data_capture: None, interactive_theme: None,
+            kind: "interactive".into(), publish_at: None, expires_at: None,
+        }
+    }
+
+    fn label_layout(id: &str) -> Layout {
+        Layout {
+            id: id.into(), name: "Visitor badge".into(),
+            widgets: vec![Widget { id: format!("{id}-title"), widget_type: WidgetType::Text, x: 8.0, y: 10.0, w: 84.0, h: 18.0, z: 1, props: json!({"text":"VISITOR","font_size":22}) }],
+            interactive: false, canvas_orientation: "portrait".into(), folder_id: None, page_type: "single".into(),
+            timing_mode: "global".into(), duration: 15, shuffle: false, items: vec![],
+            created_at: stamp(), updated_at: stamp(), data_capture: None, interactive_theme: None,
+            kind: "label".into(), publish_at: None, expires_at: None,
+        }
+    }
+
+    async fn seed_print_world(repo: &ClientRepository, layout_id: &str, widget_id: &str, copies: i64, table_id: &str, template_id: &str, record_id: &str) {
+        store::ensure_ready(repo).await.unwrap();
+        let (table, _) = create_table(repo, NewTable {
+            name: "Visitors", description: None,
+            fields: vec![FieldInput { label: Some("Name".into()), field_type: Some("text".into()), ..Default::default() }],
+            source: "test", template_id: None, pii_level: None, slug: None, id: Some(table_id.into()), kind: "submissions", key_field: None,
+        }, None).await.unwrap();
+        x(repo, "INSERT INTO data_records (id, table_id, schema_version, values_json, collected_at, received_at, source, verified) VALUES (?1,?2,1,?3,?4,?4,'player',1)", &[
+            DVal::t(record_id), DVal::t(&table.id), DVal::t(r#"{"name":"Ada"}"#), DVal::t(stamp()),
+        ]).await.unwrap();
+        repo.save_layout(&label_layout(template_id)).await.unwrap();
+        x(repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at) VALUES (?1,?2,'dk-1201',0,'fixed',true,'{}',?3,?3)", &[
+            DVal::t(template_id), DVal::t(table_id), DVal::t(stamp()),
+        ]).await.unwrap();
+        let layout = interactive_layout(layout_id, vec![Widget {
+            id: widget_id.into(), widget_type: WidgetType::Button, x: 10.0, y: 10.0, w: 20.0, h: 10.0, z: 1,
+            props: json!({"label":"Print label","action":"print_label","print_template_id": template_id, "print_target":"same_client", "print_copies": copies}),
+        }]);
+        repo.save_layout(&layout).await.unwrap();
+        repo.publish_layout_revision(&layout, Some("tester")).await.unwrap();
+        x(repo, "INSERT INTO clients (id, name, address, last_seen, enrolled, assigned_layout_id) VALUES (?1,'Print kiosk','127.0.0.1',?2,true,?3)", &[
+            DVal::t("kiosk-print"), DVal::t(stamp()), DVal::t(layout_id),
+        ]).await.unwrap();
+        x(repo, "INSERT INTO client_displays (client_id, display_index, connector, enabled, last_seen, assigned_layout_id) VALUES ('kiosk-print',0,'HDMI-A-1',true,?1,?2)", &[
+            DVal::t(stamp()), DVal::t(layout_id),
+        ]).await.unwrap();
+        x(repo, "INSERT INTO printers (id, client_id, connection, vendor_id, product_id, model, serial, status, auto_cut, cut_every, enabled, created_at, updated_at) VALUES ('printer-kiosk','kiosk-print','usb','04f9','209d','QL-800','TESTSERIAL','ready',true,1,true,?1,?1)", &[
+            DVal::t(stamp()),
+        ]).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn print_triggers_save_load_and_clamp_copies() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let repo = state.client_repository();
+        store::ensure_ready(&repo).await.unwrap();
+        repo.save_layout(&interactive_layout("layout-print-triggers", vec![])).await.unwrap();
+        repo.save_layout(&label_layout("label-one")).await.unwrap();
+        repo.save_layout(&label_layout("label-two")).await.unwrap();
+        x(&repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at) VALUES ('label-one',NULL,'dk-1201',0,'fixed',true,'{}',?1,?1)", &[DVal::t(stamp())]).await.unwrap();
+        x(&repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at) VALUES ('label-two',NULL,'dk-1201',0,'fixed',true,'{}',?1,?1)", &[DVal::t(stamp())]).await.unwrap();
+        let token = session(&repo, "print-admin", "admin").await;
+        let app = crate::api::router(state);
+        let body = json!({"triggers":[
+            {"template_id":"label-one","event":"submit","target":"same_client","copies":9,"enabled":true},
+            {"template_id":"label-two","event":"submit","target":"same_client","copies":0,"enabled":true},
+            {"template_id":"","event":"submit","target":"same_client","copies":1,"enabled":true}
+        ]}).to_string();
+        let (status, saved, text) = http(&app, "PUT", "/api/layouts/layout-print-triggers/print-triggers", Some(&token), Some(&body), None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let triggers = saved["triggers"].as_array().unwrap();
+        assert_eq!(triggers.len(), 2, "{saved}");
+        assert_eq!(triggers[0]["copies"], json!(5));
+        assert_eq!(triggers[1]["copies"], json!(1));
+        let (status, loaded, text) = http(&app, "GET", "/api/layouts/layout-print-triggers/print-triggers", Some(&token), None, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(loaded["triggers"].as_array().unwrap().len(), 2);
+        let viewer = session(&repo, "print-viewer", "viewer").await;
+        let (status, _, _) = http(&app, "PUT", "/api/layouts/layout-print-triggers/print-triggers", Some(&viewer), Some(&body), None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn after_submit_honors_every_enabled_trigger() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        let _data = pin_data_dir();
+        let repo = crate::test_db::repo().await;
+        store::ensure_ready(&repo).await.unwrap();
+        repo.save_layout(&interactive_layout("layout-multi-print", vec![])).await.unwrap();
+        repo.save_layout(&label_layout("label-a")).await.unwrap();
+        repo.save_layout(&label_layout("label-b")).await.unwrap();
+        x(&repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at) VALUES ('label-a',NULL,'dk-1201',0,'fixed',true,'{}',?1,?1)", &[DVal::t(stamp())]).await.unwrap();
+        x(&repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at) VALUES ('label-b',NULL,'dk-1201',0,'fixed',true,'{}',?1,?1)", &[DVal::t(stamp())]).await.unwrap();
+        x(&repo, "INSERT INTO clients (id, name, address, last_seen, enrolled) VALUES ('kiosk-multi','Multi','127.0.0.1',?1,true)", &[DVal::t(stamp())]).await.unwrap();
+        x(&repo, "INSERT INTO printers (id, client_id, connection, vendor_id, product_id, model, serial, status, auto_cut, cut_every, enabled, created_at, updated_at) VALUES ('printer-multi','kiosk-multi','usb','04f9','209d','QL-800','MULTI','ready',true,1,true,?1,?1)", &[DVal::t(stamp())]).await.unwrap();
+        x(&repo, "INSERT INTO print_triggers (id, layout_id, template_id, event, target, copies, enabled, created_at, updated_at) VALUES ('t1','layout-multi-print','label-a','submit','same_client',1,true,?1,?1)", &[DVal::t(stamp())]).await.unwrap();
+        x(&repo, "INSERT INTO print_triggers (id, layout_id, template_id, event, target, copies, enabled, created_at, updated_at) VALUES ('t2','layout-multi-print','label-b','submit','same_client',2,true,?1,?1)", &[DVal::t(stamp())]).await.unwrap();
+        x(&repo, "INSERT INTO print_triggers (id, layout_id, template_id, event, target, copies, enabled, created_at, updated_at) VALUES ('t3','layout-multi-print','label-a','submit','same_client',1,false,?1,?1)", &[DVal::t(stamp())]).await.unwrap();
+        let probe = jobs::enqueue(&repo, jobs::Enqueue {
+            template_id: "label-a".into(), table_id: None, record_id: None, trigger: "test".into(),
+            reprint_of: None, copies: 1, requested_by: None, submitting_client: Some("kiosk-multi".into()),
+            printer_id: None, sample: true,
+        }).await;
+        assert!(probe.is_ok(), "enqueue probe: {probe:?}");
+        let result = jobs::after_submit(&repo, "layout-multi-print", "rec-1", "table-1", "kiosk-multi").await.expect("print");
+        assert!(result["job_id"].as_str().is_some(), "{result}");
+        assert_eq!(result["prints"].as_array().unwrap().len(), 2);
+        let jobs = q(&repo, "SELECT COUNT(*) FROM print_jobs WHERE trigger='submit'", &[]).await.unwrap();
+        assert_eq!(jobs[0][0].int(), Some(2));
+    }
+
+    #[tokio::test]
+    async fn button_print_requires_kiosk_auth_record_and_clamps_copies() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        pin_test_auth();
+        let _data = pin_data_dir();
+        let state = crate::test_db::runtime_state().await;
+        let repo = state.client_repository();
+        seed_print_world(&repo, "layout-btn-print", "btn-print", 99, "table-print", "label-print", "rec-print").await;
+        let app = crate::api::router(state);
+        let payload = json!({
+            "client_id":"kiosk-print","display_index":0,"layout_id":"layout-btn-print","widget_id":"btn-print",
+            "record_id":"rec-print","table_id":"table-print"
+        }).to_string();
+        let (status, _, text) = http(&app, "POST", "/api/data/print-label", None, Some(&payload), None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{text}");
+
+        let auth = crate::auth::AuthState::from_env();
+        let capability = auth.issue_player_capability("kiosk-print", 0);
+        let missing = json!({
+            "client_id":"kiosk-print","display_index":0,"layout_id":"layout-btn-print","widget_id":"btn-print"
+        }).to_string();
+        let (status, _, text) = http(&app, "POST", "/api/data/print-label", None, Some(&missing), Some(&capability)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("No record"), "{text}");
+
+        let wrong = json!({
+            "client_id":"kiosk-print","display_index":0,"layout_id":"layout-btn-print","widget_id":"btn-print",
+            "record_id":"rec-print","table_id":"other-table"
+        }).to_string();
+        let (status, _, text) = http(&app, "POST", "/api/data/print-label", None, Some(&wrong), Some(&capability)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+
+        let (status, job, text) = http(&app, "POST", "/api/data/print-label", None, Some(&payload), Some(&capability)).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert!(job["job_id"].as_str().is_some(), "{job}");
+        assert!(job["token"].as_str().is_some(), "{job}");
+        let copies = q(&repo, "SELECT copies, record_id, trigger FROM print_jobs WHERE id=?1", &[DVal::t(job["job_id"].as_str().unwrap())]).await.unwrap();
+        assert_eq!(copies[0][0].int(), Some(5));
+        assert_eq!(copies[0][1].s(), "rec-print");
+        assert_eq!(copies[0][2].s(), "button");
+
+        let (status, _, text) = http(&app, "POST", "/api/data/print-label", None, Some(&payload), Some(&capability)).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+    }
+}

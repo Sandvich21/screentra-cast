@@ -8,13 +8,13 @@ The browser catalog is `static/js/element-registry.js`. Each element declares ca
 
 | Capability | Meaning |
 | --- | --- |
-| `printable` / `labelSafe` | Static 1-bit output (text, line, rectangle, image, QR, barcode, date/time) |
+| `printable` / `labelSafe` | Static 1-bit output (text, line, rectangle, image, 2D/3D code, date/time) |
 | `dataBind` | Content can be static text or a data-table field / built-in, with prefix, suffix, and format |
 | `layout` / `page` / `widgetTemplate` / `hallPass` | Which editors may offer the element |
 | `live` | Video, camera, weather, and other non-printable feeds |
 | `interactive` | Kiosk form controls |
 
-Palettes call `ElementRegistry.forMode(mode)`. Label mode hides live and interactive widgets. When a label is open, the Templates sidebar palette lists only those label elements and uses the same visual builder as widget templates, locked to the printable paper size. Widget-template mode keeps the native visual builder and adds generic QR and barcode elements. Layout mode keeps the existing display widgets and adds line, QR, and barcode. The legacy Labels page is retired; `#labels` and `?page=labels` open Templates → Label. Auto-generate is no longer a UI path; `POST /api/label-templates/auto-generate` remains for API clients.
+Palettes call `ElementRegistry.forMode(mode)`. Label mode hides live and interactive widgets. When a label is open, the Templates sidebar palette lists only those label elements and uses the same visual builder as widget templates, locked to the printable paper size. Widget-template mode keeps the native visual builder and adds the **2D/3D code** element. Layout mode keeps the existing display widgets and adds line and 2D/3D code. The legacy Labels page is retired; `#labels` and `?page=labels` open Templates → Label. Auto-generate is no longer a UI path; `POST /api/label-templates/auto-generate` remains for API clients.
 
 The server widget-type list stays in `src/widget_registry.rs`. Wire strings are never renamed.
 
@@ -22,14 +22,22 @@ The server widget-type list stays in `src/widget_registry.rs`. Wire strings are 
 
 Display and print binding is a property of the element (`props.source`, `field_id`, `field_key`, `builtin_key`, `prefix`, `suffix`, `format`). Kiosk **Saves to field** (`data_field_id` and the Data tab) is unchanged.
 
-The old label field menu is gone. The label toolbar **Data source** selector chooses the table; a Text, QR, Barcode, or Date/time element then binds to one of that table’s fields from the inspector. Fields are not palette items.
+The old label field menu is gone. The label toolbar **Data source** selector chooses the table; a Text, 2D/3D code, or Date/time element then binds to one of that table’s fields from the inspector. Fields are not palette items.
 
 `label_bindings` is still written on save so older print jobs keep resolving. Render prefers props and fills any missing keys from the bindings table.
 
-## New generic elements
+## 2D/3D code
 
-- **QR code** — payload from static text or a binding. Labels already printed QR; layouts and widget templates can use the same element.
-- **Barcode** — Code 128, same binding model.
+One printable element named **2D/3D code** (`widget_type: code`) replaces the old QR code and Barcode palette items. It is available on labels, layouts, layout pages, widget templates, and hall-pass badges. Payload uses the same `props.source` binding as text: static, a data-table field, or a built-in.
+
+The inspector picks a symbology: QR, Data Matrix, Aztec, PDF417, Code 128, Code 39, EAN-13, UPC-A, or ITF-14. Micro QR is omitted because the server encoder (`rxing`) can decode it but cannot write it. Content is validated per symbology (digit length and check digit for EAN/UPC/ITF-14, Code 39 charset, length limits). Invalid payloads show an inline error and are not drawn.
+
+Personalization: foreground and background colors, optional transparent background, QR error-correction level, quiet zone, and a center logo from the media library on QR, Aztec, and Data Matrix. A logo forces QR error correction to H and is capped at 22% of the symbol width, with a quiet pad. 1D codes cannot take a logo.
+
+Scanners need contrast. The editor and the API reject a foreground/background pair whose WCAG contrast is below 4:1, and they reject identical colors. Light-on-dark QR is allowed with a warning, because some scanners fail on inverted symbols. Label mode on 1-bit printers always draws the code in black and white; the monochrome preview matches that. The QL raster/pin mapping is unchanged.
+
+On load, stored `qr` and `barcode` widgets convert to `code` with symbology QR or Code 128 (or the barcode’s stored symbology). Conversion is idempotent and keeps bindings, size, and position. The server still renders the old `qr` and `barcode` types, so unsaved legacy labels print the same 1-bit raster. After conversion, default QR and Code 128 output stays raster-identical to the previous drawers.
+
 - **Text autofit** — `autofit` shrinks text to the box. Label rendering already defaulted this on.
 
 ## Label compatibility
@@ -44,6 +52,8 @@ The first save stores the original widgets and bindings in `options.legacy_label
 
 The label canvas is sized in printable dots (DK-1201 is 306×991, swapped to 991×306 at rotation 90). Widget `x/y/w/h` are percentages of that canvas. `font_size` is printer dots; the editor multiplies it by the board scale so on-screen text matches the 1-bit render. The server draws on the same canvas, rotates once onto the printer PNG when rotation is 90, and "Preview with sample" returns the editor orientation. Print jobs stay printer-oriented for the QL raster encoder.
 
+Label-mode defaults for missing text props: Text 21 printer dots and bold, Date/time 19 printer dots and bold. The editor, server preview, and print use the same fallbacks. A saved `font_size` or weight (`bold` / `font_weight` / `fontWeight`) is left unchanged. Elements that never stored those props pick up the new defaults; existing templates are not rewritten.
+
 ## Older players
 
-New layout widgets (`line`, `qr`, `barcode`) and optional props (`source`, `autofit`, …) are extra JSON. Older players ignore unknown widget types and unknown properties, so existing layouts keep playing.
+New layout widgets (`line`, `code`) and optional props (`source`, `symbology`, `autofit`, …) are extra JSON. Older players ignore unknown widget types, so a layout that has been re-saved with `code` needs the updated player page from this server. Unsaved layouts that still store `qr` or `barcode` keep playing on older player pages. The player scripts themselves do not need a client-package update: displays load `player.html` from the server.

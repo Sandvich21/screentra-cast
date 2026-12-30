@@ -135,7 +135,7 @@ async function withPage(origin, fn) {
         scale: App._tplDotScale,
       }))()`);
 
-      assert.deepStrictEqual(opened.palette, ['text', 'image', 'rectangle', 'line', 'qr', 'barcode', 'datetime']);
+      assert.deepStrictEqual(opened.palette, ['text', 'image', 'rectangle', 'line', 'code', 'datetime']);
       assert.strictEqual(opened.live, false, 'live and interactive elements stay hidden');
       assert.deepStrictEqual(opened.canvas, { width: 306, height: 991 });
       assert.deepStrictEqual(opened.locked, { width: 306, height: 991 });

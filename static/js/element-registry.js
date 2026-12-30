@@ -33,10 +33,8 @@
       defaults: { fill: false, color: '#000000', shape_mode: 'rectangle' } },
     { id: 'line', label: 'Line', icon: '―', widgetType: 'line', capabilities: caps(['printable', 'labelSafe', 'layout', 'page', 'hallPass']),
       defaults: { color: '#000000' } },
-    { id: 'qr', label: 'QR code', icon: '▦', widgetType: 'qr', capabilities: caps(['printable', 'labelSafe', 'dataBind', 'layout', 'page', 'widgetTemplate', 'hallPass']),
-      defaults: { text: 'SCREENTRA', source: 'static' } },
-    { id: 'barcode', label: 'Barcode', icon: '║', widgetType: 'barcode', capabilities: caps(['printable', 'labelSafe', 'dataBind', 'layout', 'page', 'widgetTemplate', 'hallPass']),
-      defaults: { text: 'ABC-123', source: 'static', symbology: 'code128' } },
+    { id: 'code', label: '2D/3D code', icon: '▦', widgetType: 'code', capabilities: caps(['printable', 'labelSafe', 'dataBind', 'layout', 'page', 'widgetTemplate', 'hallPass']),
+      defaults: { text: 'SCREENTRA', source: 'static', symbology: 'qr', color: '#000000', background: '#ffffff', ecc: 'M', quiet_zone: true, quiet_zone_size: 4 } },
     { id: 'datetime', label: 'Date/time', icon: '📅', widgetType: 'datetime', capabilities: caps(['printable', 'labelSafe', 'dataBind', 'layout', 'page']),
       defaults: { format: 'short_datetime', font_size: 16, source: 'static' } },
     { id: 'clock', label: 'Clock', icon: '🕐', widgetType: 'clock', capabilities: caps(['layout', 'page', 'live']),
@@ -66,8 +64,8 @@
     divider: 'line', rule: 'line', separator: 'line',
     header: 'text', title: 'text', spec: 'text', spec_line: 'text', character: 'text',
     character_line: 'text', field: 'text', label_text: 'text',
-    qrcode: 'qr', qr_code: 'qr',
-    code128: 'barcode', 'code-128': 'barcode',
+    qrcode: 'code', qr_code: 'code', qr: 'code',
+    barcode: 'code', code128: 'code', 'code-128': 'code',
     date: 'datetime',
   };
 
@@ -100,9 +98,40 @@
     return forMode(mode).map((el) => `<button type="button" class="${cls}" data-add="${el.widgetType}">${el.label}</button>`).join('');
   }
 
-  function defaultProps(type) {
+  // Label-mode text defaults. Printer dots; +3 over the previous registry
+  // sizes (text 18, date/time 16). Missing weight draws DejaVu Sans Bold.
+  const LABEL_TEXT_DEFAULTS = {
+    text: { font_size: 21, bold: true },
+    datetime: { font_size: 19, bold: true },
+    qr: { font_size: 21, bold: true },
+    barcode: { font_size: 21, bold: true },
+    code: { font_size: 21, bold: true },
+  };
+
+  function labelFontSize(type) {
+    const id = canonical(type);
+    if (id === 'datetime') return LABEL_TEXT_DEFAULTS.datetime.font_size;
+    return LABEL_TEXT_DEFAULTS.text.font_size;
+  }
+
+  function labelBold(props) {
+    const p = props || {};
+    if (p.bold === true) return true;
+    if (p.bold === false) return false;
+    if (p.font_weight === 'bold') return true;
+    if (p.font_weight === 'normal' || p.font_weight === 'regular') return false;
+    if (p.fontWeight != null && p.fontWeight !== '') return Number(p.fontWeight) >= 600;
+    return true;
+  }
+
+  function defaultProps(type, mode) {
     const el = get(type);
-    return Object.assign({}, (el && el.defaults) || {});
+    const props = Object.assign({}, (el && el.defaults) || {});
+    if (mode === 'label') {
+      const extra = LABEL_TEXT_DEFAULTS[canonical(type)];
+      if (extra) Object.assign(props, extra);
+    }
+    return props;
   }
 
   function supportsDataBind(type) {
@@ -147,6 +176,24 @@
     return next;
   }
 
+  function convertCodeWidget(widget) {
+    const next = Object.assign({}, widget, { props: Object.assign({}, (widget && widget.props) || {}) });
+    const raw = String((widget && (widget.widget_type || widget.type)) || '');
+    const aliased = raw === 'qrcode' || raw === 'qr_code' || raw === 'qr' ? 'qr'
+      : (raw === 'barcode' || raw === 'code128' || raw === 'code-128' ? 'barcode' : raw);
+    if (aliased === 'qr' || aliased === 'barcode' || raw === 'code' || next.widget_type === 'code') {
+      next.widget_type = 'code';
+      if (next.type) next.type = 'code';
+      if (!next.props.symbology) next.props.symbology = aliased === 'barcode' ? (next.props.symbology || 'code128') : 'qr';
+      if (aliased === 'barcode' && (!widget.props || !widget.props.symbology)) next.props.symbology = 'code128';
+    }
+    return next;
+  }
+
+  function convertCodeWidgets(widgets) {
+    return (widgets || []).map(convertCodeWidget);
+  }
+
   function convertLegacyLabel(template, fields) {
     const src = template || {};
     const fieldById = {};
@@ -155,8 +202,9 @@
     const byId = {};
     bindings.forEach((b) => { if (b && b.widget_id) byId[b.widget_id] = b; });
     const widgets = (src.widgets || []).map((w) => {
-      const next = Object.assign({}, w, { props: Object.assign({}, w.props || {}) });
-      next.widget_type = canonical(w.widget_type || w.type || 'text');
+      const next = convertCodeWidget(Object.assign({}, w, { props: Object.assign({}, w.props || {}) }));
+      const raw = w.widget_type || w.type || 'text';
+      if (next.widget_type !== 'code') next.widget_type = canonical(raw);
       const binding = byId[w.id];
       if (binding) next.props = applyBinding(next.props, binding, binding.field_id ? fieldById[binding.field_id] : next.props.field_key);
       if (next.props.field_id && !next.props.field_key && fieldById[next.props.field_id]) {
@@ -164,7 +212,7 @@
       }
       return next;
     });
-    const options = Object.assign({}, src.options || {}, { label_elements_version: 2 });
+    const options = Object.assign({}, src.options || {}, { label_elements_version: 3 });
     return Object.assign({}, src, { widgets, bindings: bindingsFromWidgets(widgets), options });
   }
 
@@ -180,8 +228,9 @@
 
   const api = {
     CAP, ELEMENTS, ALIASES, canonical, get, forMode, paletteHtml, defaultProps,
+    LABEL_TEXT_DEFAULTS, labelFontSize, labelBold,
     supportsDataBind, isLabelSafe, bindingFromProps, bindingsFromWidgets,
-    applyBinding, convertLegacyLabel, displayText,
+    applyBinding, convertLegacyLabel, convertCodeWidget, convertCodeWidgets, displayText,
   };
   root.ElementRegistry = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
