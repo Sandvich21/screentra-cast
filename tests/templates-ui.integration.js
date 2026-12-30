@@ -223,12 +223,12 @@ async function withPage(origin, fn) {
       await session.evaluate(`document.querySelector('#tpl-page-list .templates-item[data-type="label"]').click()`);
       const waitLabel = Date.now();
       while (Date.now() - waitLabel < 8000) {
-        const ready = await session.evaluate(`!!document.querySelector('#templates-canvas .canvas-host-board-label')`);
+        const ready = await session.evaluate(`!!document.querySelector('#tpl-preview .tpl-visual-canvas.tpl-label-canvas')`);
         if (ready) break;
         await new Promise((r) => setTimeout(r, 100));
       }
       const label = await session.evaluate(`(() => {
-        const board = document.querySelector('#templates-canvas .canvas-host-board');
+        const board = document.querySelector('#tpl-preview .tpl-visual-canvas');
         const box = board && board.getBoundingClientRect();
         const size = document.getElementById('templates-label-size');
         const table = document.getElementById('templates-label-table');
@@ -249,8 +249,12 @@ async function withPage(origin, fn) {
           dataSourceLabel: table && table.closest('label') && table.closest('label').textContent,
           tableValue: table && table.value,
           widgetPaletteHidden: !widgetPalette || widgetPalette.hidden || widgetPalette.style.display === 'none',
-          palette: [...document.querySelectorAll('#templates-palette [data-add]')].map((b) => b.dataset.add),
-          paletteText: document.getElementById('templates-palette') && document.getElementById('templates-palette').textContent,
+          palette: [...document.querySelectorAll('#tpl-element-palette [data-tpl-add]')].map((b) => b.dataset.tplAdd),
+          paletteText: widgetPalette && widgetPalette.textContent,
+          visual: !!document.querySelector('#tpl-preview .tpl-visual-canvas.tpl-label-canvas'),
+          handles: document.querySelectorAll('#tpl-preview .tpl-resize-handle').length,
+          canvasResize: !!document.querySelector('#tpl-preview .tpl-canvas-resize-handle'),
+          safe: !!document.querySelector('#tpl-preview .tpl-label-safe'),
         };
       })()`);
 
@@ -264,7 +268,7 @@ async function withPage(origin, fn) {
       await session.evaluate(`(() => { const rot = document.getElementById('templates-label-rot'); rot.value = '90'; rot.dispatchEvent(new Event('change')); })()`);
       await new Promise((r) => setTimeout(r, 200));
       const rotated = await session.evaluate(`(() => {
-        const board = document.querySelector('#templates-canvas .canvas-host-board');
+        const board = document.querySelector('#tpl-preview .tpl-visual-canvas');
         const box = board && board.getBoundingClientRect();
         return {
           rot: document.getElementById('templates-label-rot').value,
@@ -284,10 +288,20 @@ async function withPage(origin, fn) {
       }
       const created = await session.evaluate(`(() => ({
         name: document.getElementById('templates-doc-name') && document.getElementById('templates-doc-name').value,
-        palette: [...document.querySelectorAll('#templates-palette [data-add]')].map((b) => b.dataset.add),
+        palette: [...document.querySelectorAll('#tpl-element-palette [data-tpl-add]')].map((b) => b.dataset.tplAdd),
         autoFields: document.querySelectorAll('[data-auto-field], #lb-auto-fields').length,
         fieldSelect: !!document.getElementById('insp-field'),
       }))()`);
+
+      await session.evaluate(`document.querySelector('#templates-tabs [data-tab="widget"]').click()`);
+      await session.evaluate(`document.querySelector('#tpl-page-list .templates-item[data-type="widget"]').click()`);
+      const waitWidgetAgain = Date.now();
+      while (Date.now() - waitWidgetAgain < 8000) {
+        const ready = await session.evaluate(`!!document.querySelector('#tpl-preview .tpl-visual-canvas') && !!document.querySelector('#tpl-element-palette [data-tpl-add="variable_text"]')`);
+        if (ready) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const widgetAgain = await session.evaluate(`([...document.querySelectorAll('#tpl-element-palette [data-tpl-add]')].map((b) => b.dataset.tplAdd))`);
 
       await session.evaluate(`location.hash = 'labels'`);
       const waitLegacy = Date.now();
@@ -303,7 +317,7 @@ async function withPage(origin, fn) {
         pageLabels: !!document.getElementById('page-labels') && document.getElementById('page-labels').classList.contains('active'),
       }))()`);
 
-      return { list, widget, page, label, bound, newMenu, created, legacy, rotated };
+      return { list, widget, page, label, bound, newMenu, created, widgetAgain, legacy, rotated };
     });
 
     assert.strictEqual(result.list.overlayHidden, true, 'signed-in dashboard');
@@ -315,6 +329,8 @@ async function withPage(origin, fn) {
     assert.ok(result.widget.elements >= 3, 'widget template elements render');
     assert.ok(result.widget.palette.includes('code'), 'widget templates can add 2D/3D code');
     assert.ok(!result.widget.palette.includes('qr') && !result.widget.palette.includes('barcode'), 'QR and Barcode left the widget palette');
+    assert.ok(result.widgetAgain.includes('code') && result.widgetAgain.includes('variable_text'), 'reopening a widget restores the widget palette');
+    assert.ok(!result.widgetAgain.includes('qr') && !result.widgetAgain.includes('barcode'), 'widget palette restore does not bring back QR or Barcode');
     assert.strictEqual(result.widget.form, 'flex');
     assert.ok(result.page.widgets >= 2, 'layout page widgets render');
     assert.ok(result.page.aspect > 1.5 && result.page.aspect < 2.0, 'layout page canvas stays landscape 16:9, got ' + result.page.aspect);
@@ -332,10 +348,15 @@ async function withPage(origin, fn) {
     assert.strictEqual(result.label.fieldSelect, false, 'static text does not list data-table fields');
     assert.match(result.label.dataSourceLabel || '', /Data source/);
     assert.strictEqual(result.label.tableValue, 'visitors');
-    assert.ok(result.label.widgetPaletteHidden, 'widget template palette is hidden while editing a label');
+    assert.ok(!result.label.widgetPaletteHidden, 'label editor uses the visual-builder sidebar palette');
     assert.deepStrictEqual(result.label.palette, ['text', 'image', 'rectangle', 'line', 'code', 'datetime']);
-    assert.match(result.label.paletteText || '', /Label elements/);
+    assert.match(result.label.paletteText || '', /Label Elements/);
+    assert.ok(result.label.visual, 'label editor uses the widget visual canvas');
+    assert.ok(result.label.handles >= 8, 'selected label element shows visual-builder resize handles');
+    assert.strictEqual(result.label.canvasResize, false, 'label canvas cannot be freely resized');
+    assert.ok(result.label.safe, 'printable safe area is shown');
     assert.ok(result.label.palette.includes('text') && result.label.palette.includes('code'), 'label palette uses shared printable elements');
+    assert.ok(!result.label.palette.includes('qr') && !result.label.palette.includes('barcode'), 'QR and Barcode are replaced by 2D/3D code');
     assert.ok(!result.label.palette.includes('video') && !result.label.palette.includes('camera'), 'live widgets stay off the label palette');
     assert.ok(result.bound.fieldSelect, 'choosing Data table field shows the field picker');
     assert.ok(result.bound.fieldLabels.includes('Full name') && result.bound.fieldLabels.includes('Company'), 'field picker lists the data source fields');

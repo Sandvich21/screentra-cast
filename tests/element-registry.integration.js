@@ -110,11 +110,12 @@ assert.ok(!templates.includes('templates-label-fields'), 'separate label field m
 assert.ok(!templates.includes('Data table fields'), 'label palette no longer lists a field menu');
 assert.ok(!templates.includes('Auto-generate label'), 'auto-generate is not a label add path');
 assert.ok(!templates.includes('data-auto-field'), 'no per-field auto-generate checkboxes');
-assert.ok(templates.includes('data-bind-inspector'), 'data binding lives on the inspector');
-assert.ok(templates.includes('insp-source'), 'content source control');
-assert.ok(templates.includes("source === 'field'"), 'field picker appears only for field binding');
-assert.ok(templates.includes("ElementRegistry.paletteHtml('label')"), 'label palette comes from the registry');
-assert.ok(templates.includes('Label elements'), 'label palette is labeled as elements');
+const appJs = fs.readFileSync(path.join(root, 'static/js/app.js'), 'utf8');
+assert.ok(appJs.includes('data-bind-inspector'), 'data binding lives on the inspector');
+assert.ok(appJs.includes('insp-source'), 'content source control');
+assert.ok(appJs.includes("source === 'field'"), 'field picker appears only for field binding');
+assert.ok(appJs.includes("ElementRegistry.forMode('label')"), 'label palette comes from the registry');
+assert.ok(appJs.includes('Label Elements'), 'label palette is labeled as elements');
 assert.ok(templates.includes('Data source'), 'table selector is the data source');
 assert.ok(templates.includes('insp-symbology'), 'label inspector has a symbology picker');
 
@@ -126,7 +127,7 @@ const index = fs.readFileSync(path.join(root, 'static/index.html'), 'utf8');
 assert.ok(index.includes('element-registry.js?v=20261230-2d3d-code'));
 assert.ok(index.includes('code-draw.js?v=20261230-2d3d-code'));
 assert.ok(index.includes('bwip-js-min.js'));
-assert.ok(index.includes('templates-page.js?v=20261230-2d3d-code'));
+assert.ok(index.includes('templates-page.js?v=20261230-label-visual'));
 assert.ok(templates.includes('ElementRegistry.labelFontSize'), 'label editor uses shared label font defaults');
 assert.ok(templates.includes('ElementRegistry.labelBold'), 'label editor uses shared label weight defaults');
 assert.ok(templates.includes('insp-bold'), 'label inspector exposes bold');
