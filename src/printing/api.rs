@@ -429,6 +429,10 @@ async fn save_template(repo: &ClientRepository, id: Option<String>, body: Value,
                 Some(info) => info.widget_type.clone(),
                 None => crate::models::WidgetType::Text,
             };
+            let props = w.get("props").cloned().unwrap_or(json!({}));
+            if let Err(message) = crate::code_symbol::validate_code_props(canonical, &props, None) {
+                return Err(message);
+            }
             widgets.push(crate::models::Widget {
                 id: w.get("id").and_then(Value::as_str).unwrap_or("w").to_string(),
                 widget_type,
@@ -437,7 +441,7 @@ async fn save_template(repo: &ClientRepository, id: Option<String>, body: Value,
                 w: w.get("w").and_then(Value::as_f64).unwrap_or(10.0) as f32,
                 h: w.get("h").and_then(Value::as_f64).unwrap_or(10.0) as f32,
                 z: w.get("z").and_then(Value::as_i64).unwrap_or(1) as i32,
-                props: w.get("props").cloned().unwrap_or(json!({})),
+                props,
             });
         }
     }

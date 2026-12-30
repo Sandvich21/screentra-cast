@@ -2931,6 +2931,13 @@ fn validate_layout_payload(layout: &Layout) -> Result<(), (StatusCode, String)> 
         if props_bytes.len() > MAX_WIDGET_PROPS_BYTES {
             return Err((StatusCode::PAYLOAD_TOO_LARGE, "Layout widget properties are too large".to_string()));
         }
+        let wire = serde_json::to_value(&widget.widget_type)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        if let Err(message) = crate::code_symbol::validate_code_props(&wire, &widget.props, None) {
+            return Err((StatusCode::BAD_REQUEST, message));
+        }
     }
     for item in &layout.items {
         if item.layout_id.trim().is_empty()

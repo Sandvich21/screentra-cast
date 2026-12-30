@@ -369,6 +369,7 @@ pub async fn render_template(
         let mm = template["continuous_length_mm"].as_f64().or_else(|| size["default_length_mm"].as_f64()).unwrap_or(90.0);
         printable_l = crate::printing::catalog::mm_to_dots(mm) as i64;
     }
+    let images = crate::code_symbol::collect_logo_images(converted["widgets"].as_array().map(Vec::as_slice).unwrap_or(&[]));
     let req = RenderRequest {
         size: RenderSize {
             printable_w: size["printable_w"].as_i64().unwrap_or(306) as i32,
@@ -379,7 +380,7 @@ pub async fn render_template(
         widgets: &widgets,
         values: &values,
         builtins: &builtins,
-        images: &HashMap::new(),
+        images: &images,
     };
     let (_w, _h, png) = render::render_label(&req)?;
     Ok(png)

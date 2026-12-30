@@ -687,6 +687,12 @@ const Editor = {
           const normalizedType = String(serverType).trim().toLowerCase();
           w.type = normalizedType === 'datetime' ? 'date' : (normalizedType === 'webpage' ? 'embed' : normalizedType);
         }
+        if (window.ElementRegistry && ElementRegistry.convertCodeWidget) {
+          const converted = ElementRegistry.convertCodeWidget(w);
+          w.type = converted.widget_type || converted.type || w.type;
+          w.widget_type = converted.widget_type || w.widget_type;
+          w.props = converted.props || w.props;
+        }
       }
       return w;
     });
@@ -1216,8 +1222,7 @@ const Editor = {
       { type: 'news', icon: '📰', label: 'News Ticker' },
       { type: 'rectangle', icon: '🟦', label: 'Shape' },
       { type: 'line', icon: '―', label: 'Line' },
-      { type: 'qr', icon: '▦', label: 'QR code' },
-      { type: 'barcode', icon: '║', label: 'Barcode' },
+      { type: 'code', icon: '▦', label: '2D/3D code' },
       dataTableDisplay,
       { type: 'field-lookup', icon: '🔎', label: 'Field lookup' },
     ];
@@ -2846,6 +2851,11 @@ const Editor = {
       return this._calendarEditorPreviewHtml(w);
     }
     if (w.type === 'news') return `<div style="font-size:12px;color:#888;text-align:center;padding:4px;overflow:hidden;">📰 News Ticker</div>`;
+    if (w.type === 'code' || w.type === 'qr' || w.type === 'barcode') {
+      const payload = window.ElementRegistry ? ElementRegistry.displayText(p) : (p.text || 'SCREENTRA');
+      const html = window.ScreentraCodeDraw ? ScreentraCodeDraw.renderSvg(payload || p.text || 'SCREENTRA', p, { widgetType: w.type }) : this.esc(payload);
+      return `<div style="width:100%;height:100%;background:${p.transparent_bg ? 'transparent' : this.esc(p.background || '#ffffff')};">${html}</div>`;
+    }
     if (w.type === 'rectangle') {
       // Mirror the player's `w.widget_type === 'rectangle'` branch so the
       // editor canvas shows a faithful preview of what the runtime
@@ -3454,8 +3464,7 @@ const Editor = {
     // radius, radius_tl/tr/br/bl, opacity, line_thickness.
     if (type === 'rectangle') return { ...base, w: 30, h: 20, props: { color: '#e94560', shape_mode: 'rectangle', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0, opacity: 100, line_thickness: 6 } };
     if (type === 'line') return { ...base, w: 40, h: 4, props: { color: '#ffffff' } };
-    if (type === 'qr') return { ...base, w: 16, h: 16, props: { text: 'SCREENTRA', source: 'static', color: '#000000' } };
-    if (type === 'barcode') return { ...base, w: 36, h: 12, props: { text: 'ABC-123', source: 'static', symbology: 'code128', color: '#000000' } };
+    if (type === 'code' || type === 'qr' || type === 'barcode') return { ...base, w: 16, h: 16, props: { text: 'SCREENTRA', source: 'static', symbology: type === 'barcode' ? 'code128' : 'qr', color: '#000000', background: '#ffffff', ecc: 'M' } };
     // Interactive widgets
     if (type === 'button') return { ...base, w: 24, h: 10, props: { label: 'Go to layout', targetPageId: '', style: 'primary', action: 'page_switch', opacity: 100 } };
     if (type === 'dropdown') return { ...base, w: 28, h: 9, props: { label: 'Choose option', options: ['Option A', 'Option B', 'Option C'] } };
@@ -5012,17 +5021,21 @@ const Editor = {
       defaultsHtml = `
         <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#ffffff')}" style="width:60px;height:32px;"></div>
       `;
-    } else if (w.type === 'qr' || w.type === 'barcode') {
+    } else if (w.type === 'code' || w.type === 'qr' || w.type === 'barcode') {
+      const payload = p.text || p.content || '';
+      const err = window.ScreentraCodeDraw ? ScreentraCodeDraw.validateProps(p, payload, w.type) : '';
+      const invert = window.ScreentraCodeDraw && ScreentraCodeDraw.invertedWarning(p, w.type);
       defaultsHtml = `
-        <div class="prop-group"><label>Payload</label><input data-prop="text" value="${this.esc(p.text || p.content || '')}" class="text-input" style="width:100%;"></div>
-        <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#000000')}" style="width:60px;height:32px;"></div>
+        <div class="prop-group"><label>Payload</label><input data-prop="text" value="${this.esc(payload)}" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Foreground</label><input type="color" data-prop="color" value="${this.esc(p.color || '#000000')}" style="width:60px;height:32px;"></div>
         <div class="prop-group"><label>Display binding</label><select data-prop="source" class="select" style="width:100%;"><option value="static" ${!p.source || p.source === 'static' ? 'selected' : ''}>Static text</option><option value="field" ${p.source === 'field' ? 'selected' : ''}>Data table field</option><option value="builtin" ${p.source === 'builtin' ? 'selected' : ''}>Built-in</option></select></div>
         <div class="prop-group"><label>Field key</label><input data-prop="field_key" value="${this.esc(p.field_key || '')}" class="text-input" style="width:100%;"></div>
         <div class="prop-group"><label>Field id</label><input data-prop="field_id" value="${this.esc(p.field_id || '')}" class="text-input" style="width:100%;"></div>
         <div class="prop-group"><label>Built-in key</label><input data-prop="builtin_key" value="${this.esc(p.builtin_key || '')}" class="text-input" style="width:100%;"></div>
         <div class="prop-group"><label>Prefix</label><input data-prop="prefix" value="${this.esc(p.prefix || '')}" class="text-input" style="width:100%;"></div>
         <div class="prop-group"><label>Suffix</label><input data-prop="suffix" value="${this.esc(p.suffix || '')}" class="text-input" style="width:100%;"></div>
-        ${w.type === 'barcode' ? `<div class="prop-group"><label>Symbology</label><input data-prop="symbology" value="${this.esc(p.symbology || 'code128')}" class="text-input" style="width:100%;"></div>` : ''}
+        ${err ? `<p class="tpl-field-help" data-code-error style="color:#b91c1c;">${this.esc(err)}</p>` : ''}
+        ${invert ? '<p class="tpl-field-help" data-code-invert-warn style="color:#b45309;">Light-on-dark QR can fail on some scanners.</p>' : ''}
       `;
     } else if (w.type === 'rectangle') {
       // Shape widget editor. Mirrors the player runtime's
@@ -5921,6 +5934,20 @@ const Editor = {
       };
       if (appearance) appearance.addEventListener('change', () => { syncLook(); this.renderCanvas(); });
       syncLook();
+      const browseLogo = E.props.querySelector('[data-action="browse-code-logo"]');
+      if (browseLogo) browseLogo.onclick = () => {
+        if (typeof FileBrowser === 'undefined') return;
+        FileBrowser.open('images', (url) => {
+          const live = this.currentLayout.widgets.find((x) => x.id === w.id) || w;
+          live.props = live.props || {};
+          live.props.logo_url = url;
+          live.props.ecc = 'H';
+          this.selectedWidget = live;
+          this.saveCurrent();
+          this.renderCanvas();
+          this.renderProps();
+        });
+      };
       const browse = E.props.querySelector('[data-action="browse-button-image"]');
       if (browse) browse.onclick = () => {
         if (typeof FileBrowser === 'undefined') return;
@@ -6130,6 +6157,20 @@ const Editor = {
 
   async saveCurrent(options = {}) {
     const silent = options.silent !== false;
+    if (window.ScreentraCodeDraw && this.currentLayout && Array.isArray(this.currentLayout.widgets)) {
+      for (const widget of this.currentLayout.widgets) {
+        const type = widget.type || widget.widget_type;
+        if (type !== 'code' && type !== 'qr' && type !== 'barcode') continue;
+        const props = widget.props || {};
+        const payload = window.ElementRegistry ? ElementRegistry.displayText(props) : (props.text || '');
+        const err = ScreentraCodeDraw.validateProps(props, payload, type);
+        if (err && (!silent || options.silent === false)) {
+          if (!silent) alert(err);
+          throw new Error(err);
+        }
+        if (err) throw new Error(err);
+      }
+    }
     // Every edit path (drag, resize, props, delete, nudge, duplicate…) ends in saveCurrent, so the undo history is
     // recorded here, before the autosave: an autosaved slip stays one Ctrl+Z away.
     if (!options.skipHistory) this._recordHistory();

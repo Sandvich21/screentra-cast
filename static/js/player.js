@@ -2059,12 +2059,11 @@ function buildWidgetHTML(w) {
     html += '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:' + ripleyCssColor(p.color, '#fff') + ';font-size:' + ripleyResponsiveFontCss(Number(p.font_size || 24)) + ';' + ffStyle + 'text-align:' + ripleyCssAlign(p.align, 'center') + ';' + fitStyle + ripleyTextShadowStyle(p) + ripleyTextOutlineStyle(p) + '">' + ripleyTplEsc(textContent) + '</div>';
   } else if (w.widget_type === 'line') {
     html += '<div style="width:100%;height:100%;display:flex;align-items:center;"><div style="width:100%;height:3px;background:' + ripleyCssColor(p.color, '#fff') + ';"></div></div>';
-  } else if (w.widget_type === 'qr') {
-    var qrPayload = ripleyDisplayBindText(p) || 'SCREENTRA';
-    html += (window.ScreentraCodeDraw ? ScreentraCodeDraw.qrSvg(qrPayload, ripleyCssColor(p.color, '#000')) : '<div>' + ripleyTplEsc(qrPayload) + '</div>');
-  } else if (w.widget_type === 'barcode') {
-    var bcPayload = ripleyDisplayBindText(p) || '0';
-    html += (window.ScreentraCodeDraw ? ScreentraCodeDraw.barcodeSvg(bcPayload, ripleyCssColor(p.color, '#000')) : '<div>' + ripleyTplEsc(bcPayload) + '</div>');
+  } else if (w.widget_type === 'qr' || w.widget_type === 'barcode' || w.widget_type === 'code') {
+    var codePayload = ripleyDisplayBindText(p) || (w.widget_type === 'barcode' ? 'ABC-123' : 'SCREENTRA');
+    var codeProps = Object.assign({}, p);
+    if (!codeProps.symbology) codeProps.symbology = w.widget_type === 'barcode' ? 'code128' : 'qr';
+    html += (window.ScreentraCodeDraw ? ScreentraCodeDraw.renderSvg(codePayload, codeProps, { widgetType: w.widget_type }) : '<div>' + ripleyTplEsc(codePayload) + '</div>');
   } else if (w.widget_type === 'datetime') {
     var dtFFEsc = ripleyTplEsc(ripleyCssFontFamily(p.font_family || p.fontFamily || ''));
     var dtFFStyle = dtFFEsc ? 'font-family:' + dtFFEsc + ';' : '';
