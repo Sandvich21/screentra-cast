@@ -1,0 +1,5 @@
+{
+  "name": "Screentra Cast",
+  "install": "[ ! -d '/agent/repos/screentra-cast' ] || cd '/agent/repos/screentra-cast' || exit $?\nbash .cursor/install.sh",
+  "start": "[ ! -d '/agent/repos/screentra-cast' ] || cd '/agent/repos/screentra-cast' || exit $?\nbash .cursor/start.sh"
+}
