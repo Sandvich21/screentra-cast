@@ -180,13 +180,9 @@ fn draw_text(
     if text.is_empty() {
         return Ok(());
     }
-    let bold = widget.props.get("bold").and_then(Value::as_bool).unwrap_or(false)
-        || widget.props.get("font_weight").and_then(Value::as_str) == Some("bold")
-        || widget.props.get("fontWeight").and_then(|v| v.as_i64()).unwrap_or(400) >= 600;
+    let bold = label_text_bold(&widget.props);
     let font = FontRef::try_from_slice(if bold { FONT_BOLD } else { FONT_REG }).map_err(|e| e.to_string())?;
-    let mut size = widget.props.get("font_size").and_then(Value::as_f64)
-        .or_else(|| widget.props.get("fontSize").and_then(Value::as_f64))
-        .unwrap_or(28.0) as f32;
+    let mut size = stored_font_size(&widget.props).unwrap_or_else(|| default_label_font_size(widget));
     let autofit = widget.props.get("autofit").and_then(Value::as_bool).unwrap_or(true);
     let align = widget.props.get("align").and_then(Value::as_str).unwrap_or("left");
     let max_lines = widget.props.get("max_lines").and_then(Value::as_u64).unwrap_or(4) as usize;
@@ -211,6 +207,43 @@ fn draw_text(
         size -= 1.0;
     }
     Ok(())
+}
+
+/// Saved `font_size` / `fontSize` wins. Missing values use the label defaults
+/// shared with the editor: 21 printer dots for text, 19 for date/time.
+fn stored_font_size(props: &Value) -> Option<f32> {
+    props
+        .get("font_size")
+        .and_then(Value::as_f64)
+        .or_else(|| props.get("fontSize").and_then(Value::as_f64))
+        .map(|n| n as f32)
+}
+
+fn default_label_font_size(widget: &RenderWidget) -> f32 {
+    match super::convert::canonical_label_type(widget.widget_type.as_str()) {
+        "datetime" | "clock" | "date" => 19.0,
+        _ => 21.0,
+    }
+}
+
+/// Explicit `bold`, `font_weight`, or `fontWeight` wins. When none is stored,
+/// label text draws with the bold face.
+fn label_text_bold(props: &Value) -> bool {
+    if let Some(bold) = props.get("bold").and_then(Value::as_bool) {
+        return bold;
+    }
+    if let Some(weight) = props.get("font_weight").and_then(Value::as_str) {
+        return matches!(weight, "bold" | "semibold" | "extrabold" | "black");
+    }
+    if let Some(weight) = props.get("fontWeight").and_then(|v| {
+        v.as_i64()
+            .or_else(|| v.as_u64().map(|n| n as i64))
+            .or_else(|| v.as_f64().map(|n| n as i64))
+            .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+    }) {
+        return weight >= 600;
+    }
+    true
 }
 
 fn wrap_text(font: &FontRef, size: f32, text: &str, max_w: f32, max_lines: usize) -> Vec<String> {
@@ -843,4 +876,50 @@ mod tests {
         let black = pixels.iter().filter(|p| **p == 0).count();
         assert!(black > 500, "test label should mark a visible amount of black, got {black}");
     }
+
+    fn ink_count(png: &[u8]) -> usize {
+        let (_, _, pixels) = decode_png_luma(png).unwrap();
+        pixels.iter().filter(|p| **p == 0).count()
+    }
+
+    #[test]
+    fn missing_label_text_defaults_are_larger_and_bold() {
+        let missing = render_static_text(serde_json::json!({"text": "VISITOR", "align": "center", "autofit": false}));
+        let explicit_default = render_static_text(serde_json::json!({"text": "VISITOR", "align": "center", "autofit": false, "font_size": 21, "bold": true}));
+        let old_editor_default = render_static_text(serde_json::json!({"text": "VISITOR", "align": "center", "autofit": false, "font_size": 18, "bold": false}));
+        let old_server_fallback = render_static_text(serde_json::json!({"text": "VISITOR", "align": "center", "autofit": false, "font_size": 28, "bold": false}));
+        assert_eq!(missing, explicit_default, "missing font_size/weight must match 21-dot bold");
+        assert_ne!(missing, old_editor_default, "new defaults must not keep 18-dot regular");
+        assert_ne!(missing, old_server_fallback, "server fallback must match the editor, not the old 28-dot regular face");
+        assert!(ink_count(&missing) > ink_count(&old_editor_default), "bold 21-dot text should mark more ink than 18-dot regular");
+
+        let datetime_missing = {
+            let widgets = [widget("when", "datetime", 8.0, 40.0, 84.0, 12.0, 1, serde_json::json!({"source":"builtin","builtin_key":"submitted_at","format":"short_datetime","autofit":false}))];
+            let mut builtins = HashMap::new();
+            builtins.insert("submitted_at".into(), "2026-12-30T15:00:00Z".into());
+            raster(&widgets, &HashMap::new(), &builtins)
+        };
+        let datetime_default = {
+            let widgets = [widget("when", "datetime", 8.0, 40.0, 84.0, 12.0, 1, serde_json::json!({"source":"builtin","builtin_key":"submitted_at","format":"short_datetime","autofit":false,"font_size":19,"bold":true}))];
+            let mut builtins = HashMap::new();
+            builtins.insert("submitted_at".into(), "2026-12-30T15:00:00Z".into());
+            raster(&widgets, &HashMap::new(), &builtins)
+        };
+        assert_eq!(datetime_missing, datetime_default, "missing date/time size/weight must match 19-dot bold");
+    }
+
+    #[test]
+    fn explicit_label_font_size_and_weight_override_defaults() {
+        let saved = render_static_text(serde_json::json!({"text": "VISITOR", "align": "center", "autofit": false, "font_size": 14, "bold": false}));
+        let defaulted = render_static_text(serde_json::json!({"text": "VISITOR", "align": "center", "autofit": false}));
+        let same_size_regular = render_static_text(serde_json::json!({"text": "VISITOR", "align": "center", "autofit": false, "font_size": 14}));
+        assert_ne!(saved, defaulted, "an explicit 14-dot regular save must not pick up the new defaults");
+        assert_ne!(saved, same_size_regular, "bold:false must keep the regular face even when size is stored");
+        let weight_normal = render_static_text(serde_json::json!({"text": "VISITOR", "align": "center", "autofit": false, "font_size": 14, "font_weight": "normal"}));
+        assert_eq!(saved, weight_normal, "font_weight normal must override the bold default");
+        let kept_size = render_static_text(serde_json::json!({"text": "VISITOR", "align": "center", "autofit": false, "font_size": 18, "bold": true}));
+        let default_size_bold = render_static_text(serde_json::json!({"text": "VISITOR", "align": "center", "autofit": false, "bold": true}));
+        assert_ne!(kept_size, default_size_bold, "a stored font_size of 18 must stay 18");
+    }
+
 }

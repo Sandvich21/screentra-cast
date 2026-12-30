@@ -249,8 +249,9 @@
           // Saved font_size is printer dots on the printable-dot canvas. Scale
           // with the board so the editor, preview, and print share one size.
           const scale = (S.host && S.host.dotScale) || 1;
-          const fontPx = Math.max(1, (Number(p.font_size) || 18) * scale);
-          const bold = p.bold || p.font_weight === 'bold' || Number(p.fontWeight || 400) >= 600;
+          const fallback = window.ElementRegistry ? ElementRegistry.labelFontSize(type) : (type === 'datetime' ? 19 : 21);
+          const fontPx = Math.max(1, (Number(p.font_size) || fallback) * scale);
+          const bold = window.ElementRegistry ? ElementRegistry.labelBold(p) : (p.bold !== false && (p.bold || p.font_weight === 'bold' || p.font_weight == null));
           const justify = align === 'center' ? 'center' : align === 'right' ? 'flex-end' : 'flex-start';
           return '<span style="display:flex;align-items:center;justify-content:' + justify + ';width:100%;height:100%;box-sizing:border-box;overflow:hidden;font-size:' + fontPx + 'px;font-weight:' + (bold ? '700' : '400') + ';line-height:1.2;text-align:' + esc(align) + ';">' + esc(shown) + '</span>';
         }
@@ -428,8 +429,8 @@
         ${source === 'field' ? `<label>Field <select id="insp-field"><option value="">None</option>${S.fields.map((f) => `<option value="${esc(f.id)}" data-key="${esc(f.key || f.field_key)}" ${p.field_id === f.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></label>${S.fields.length ? '' : '<p class="tpl-field-help">Choose a data source above to bind a field.</p>'}` : ''}
         ${source === 'builtin' ? `<label>Built-in <select id="insp-built"><option value="">None</option><option value="submitted_at" ${p.builtin_key === 'submitted_at' ? 'selected' : ''}>Submitted date/time</option><option value="record_id" ${p.builtin_key === 'record_id' ? 'selected' : ''}>Short record id</option><option value="client_name" ${p.builtin_key === 'client_name' ? 'selected' : ''}>Client/kiosk name</option></select></label>` : ''}
         <label>Date format <select id="insp-fmt"><option value="" ${!p.format ? 'selected' : ''}>raw</option><option value="short_datetime" ${p.format === 'short_datetime' ? 'selected' : ''}>short_datetime</option><option value="date_only" ${p.format === 'date_only' ? 'selected' : ''}>date_only</option><option value="time_24" ${p.format === 'time_24' ? 'selected' : ''}>time_24</option></select></label>` : ''}
-        <label>Font size <input id="insp-size" type="number" value="${esc(p.font_size || 18)}"></label>
-        <label><input id="insp-bold" type="checkbox" ${p.bold ? 'checked' : ''}> Bold</label>
+        <label>Font size <input id="insp-size" type="number" value="${esc(p.font_size || (window.ElementRegistry ? ElementRegistry.labelFontSize(w.widget_type) : 21))}"></label>
+        <label><input id="insp-bold" type="checkbox" ${(window.ElementRegistry ? ElementRegistry.labelBold(p) : p.bold !== false) ? 'checked' : ''}> Bold</label>
         <label><input id="insp-autofit" type="checkbox" ${p.autofit !== false ? 'checked' : ''}> Shrink text to fit</label>
         <label>Align <select id="insp-align"><option value="left" ${!p.align || p.align === 'left' ? 'selected' : ''}>left</option><option value="center" ${p.align === 'center' ? 'selected' : ''}>center</option><option value="right" ${p.align === 'right' ? 'selected' : ''}>right</option></select></label>
         ${w.widget_type === 'image' ? `<label>Image URL <input id="insp-src" value="${esc(p.url || p.src || '')}"></label>` : ''}
@@ -478,7 +479,7 @@
       if (text) { p.text = text.value; p.content = text.value; if (p.label != null || S.current.type === 'page') p.label = text.value; }
       const prefix = document.getElementById('insp-prefix'); if (prefix) p.prefix = prefix.value;
       const suffix = document.getElementById('insp-suffix'); if (suffix) p.suffix = suffix.value;
-      const size = document.getElementById('insp-size'); if (size) p.font_size = Number(size.value || 18);
+      const size = document.getElementById('insp-size'); if (size) p.font_size = Number(size.value || (S.current && S.current.type === 'label' && window.ElementRegistry ? ElementRegistry.labelFontSize(w.widget_type) : 18));
       const bold = document.getElementById('insp-bold'); if (bold) p.bold = bold.checked;
       const autofit = document.getElementById('insp-autofit'); if (autofit) p.autofit = autofit.checked;
       const align = document.getElementById('insp-align'); if (align) p.align = align.value;
@@ -527,8 +528,10 @@
     document.querySelectorAll('#templates-palette [data-add]').forEach((btn) => {
       btn.onclick = () => {
         const type = btn.dataset.add;
-        const defaults = window.ElementRegistry ? ElementRegistry.defaultProps(type) : { text: type === 'text' ? 'Text' : '', font_size: 18 };
-        S.host.addWidget({ id: 'w-' + Date.now(), widget_type: type, x: 8, y: 8, w: type === 'qr' || type === 'barcode' ? 28 : 30, h: type === 'line' ? 4 : (type === 'qr' ? 22 : 12), z: (S.host.widgets.length + 1), props: Object.assign({ label: type, font_size: 18 }, defaults) });
+        const labelMode = S.current && S.current.type === 'label';
+        const defaults = window.ElementRegistry ? ElementRegistry.defaultProps(type, labelMode ? 'label' : undefined) : { text: type === 'text' ? 'Text' : '', font_size: labelMode ? 21 : 18, bold: labelMode };
+        const base = labelMode ? { label: type } : { label: type, font_size: 18 };
+        S.host.addWidget({ id: 'w-' + Date.now(), widget_type: type, x: 8, y: 8, w: type === 'qr' || type === 'barcode' ? 28 : 30, h: type === 'line' ? 4 : (type === 'qr' ? 22 : 12), z: (S.host.widgets.length + 1), props: Object.assign(base, defaults) });
       };
     });
   }
@@ -659,7 +662,7 @@
       return;
     }
     if (kind === 'label') {
-      const t = await api('POST', '/api/label-templates', { name: 'New label', size_id: 'dk-1201', widgets: [{ id: 'title-' + Date.now(), widget_type: 'text', x: 5, y: 5, w: 90, h: 12, z: 1, props: { text: 'VISITOR', font_size: 22, align: 'center' } }] });
+      const t = await api('POST', '/api/label-templates', { name: 'New label', size_id: 'dk-1201', widgets: [{ id: 'title-' + Date.now(), widget_type: 'text', x: 5, y: 5, w: 90, h: 12, z: 1, props: { text: 'VISITOR', font_size: 25, align: 'center', bold: true } }] });
       await refreshList();
       await openItem('label', t.layout_id);
       return;
