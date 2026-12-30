@@ -11,8 +11,9 @@ assert(index.includes('data-page="printers"'), 'Printers nav missing');
 assert(!index.includes('data-page="labels"'), 'Labels sidebar item should be removed');
 assert(index.includes('>Templates<'), 'Templates nav rename');
 assert(index.includes('data-page="widget-templates"'), 'Templates keeps widget-templates routing key');
-assert(index.includes('printers-admin.js?v=20261226-label-sizes'), 'printers cache bust');
+assert(index.includes('printers-admin.js?v=20261230-printer-template-autosave'), 'printers cache bust');
 assert(index.includes('templates-page.js?v=20261230-2d3d-code'), 'templates page cache bust');
+assert(index.includes('element-registry.js?v=20261230-2d3d-code'), 'element registry cache bust');
 assert(index.includes('label-editor.js?v=20261230-label-elements'), 'retired labels editor cache bust');
 assert(index.includes('canvas-host.js?v=20261230-label-print-match'), 'canvas host cache bust');
 assert(index.includes('templates.css?v=20261230-label-elements'), 'templates css cache bust');
@@ -32,6 +33,8 @@ assert(printers.includes('id="pr-sizes"'), 'label sizes collapsible menu');
 assert(printers.includes('class="sys-collapsible" id="pr-sizes"'), 'label sizes uses the admin collapsible pattern');
 assert(printers.includes('sizesOpen: false'), 'label sizes start collapsed');
 assert(printers.includes('Add custom size'), 'custom size controls remain in the sizes menu');
+assert(printers.includes('pr-template-status'), 'default template save status');
+assert(printers.includes("{ default_template_id: next || null }"), 'default template auto-saves on change');
 
 const templates = read('static/js/templates-page.js');
 assert(templates.includes('Layout Page'), 'layout page tab');
@@ -67,6 +70,9 @@ assert(editor.includes('/save-as-template'), 'save as template API');
 
 const playerJs = read('static/js/player.js');
 assert(playerJs.includes('Printing your badge'), 'kiosk printing status');
+assert(playerJs.includes('/api/data/print-label'), 'kiosk button print endpoint');
+assert(read('static/js/editor-data.js').includes('When submitted, print a label'), 'print on submit settings');
+assert(read('static/js/editor.js').includes('Print label'), 'button print action');
 assert(playerJs.includes('Please take your badge'), 'kiosk success');
 assert(playerJs.includes('Please see the front desk'), 'kiosk failure');
 

@@ -52,6 +52,23 @@ assert.ok(R.supportsDataBind('text') && R.supportsDataBind('code') && R.supports
 assert.ok(!R.supportsDataBind('rectangle') && !R.supportsDataBind('video'));
 assert.ok(R.isLabelSafe('text') && R.isLabelSafe('code') && !R.isLabelSafe('camera'));
 
+assert.strictEqual(R.defaultProps('text').font_size, 18, 'layout/page text default stays 18');
+assert.strictEqual(R.defaultProps('datetime').font_size, 16, 'layout/page date/time default stays 16');
+assert.strictEqual(R.defaultProps('text', 'label').font_size, 21, 'label text default is 21 dots');
+assert.strictEqual(R.defaultProps('text', 'label').bold, true, 'label text default is bold');
+assert.strictEqual(R.defaultProps('datetime', 'label').font_size, 19, 'label date/time default is 19 dots');
+assert.strictEqual(R.defaultProps('datetime', 'label').bold, true, 'label date/time default is bold');
+assert.strictEqual(R.defaultProps('qr', 'label').font_size, 21);
+assert.strictEqual(R.defaultProps('barcode', 'label').bold, true);
+assert.strictEqual(R.defaultProps('code', 'label').font_size, 21, 'label 2D/3D code caption default is 21 dots');
+assert.strictEqual(R.defaultProps('code', 'label').bold, true, 'label 2D/3D code caption default is bold');
+assert.strictEqual(R.labelFontSize('text'), 21);
+assert.strictEqual(R.labelFontSize('datetime'), 19);
+assert.strictEqual(R.labelBold({}), true, 'missing weight defaults to bold');
+assert.strictEqual(R.labelBold({ bold: false }), false, 'explicit bold:false wins');
+assert.strictEqual(R.labelBold({ font_weight: 'normal' }), false, 'explicit normal weight wins');
+assert.strictEqual(R.labelBold({ font_size: 14, bold: false }), false);
+
 const converted = R.convertLegacyLabel({
   widgets: [
     { id: 'b', widget_type: 'border', props: { fill: false } },
@@ -110,6 +127,9 @@ assert.ok(index.includes('element-registry.js?v=20261230-2d3d-code'));
 assert.ok(index.includes('code-draw.js?v=20261230-2d3d-code'));
 assert.ok(index.includes('bwip-js-min.js'));
 assert.ok(index.includes('templates-page.js?v=20261230-2d3d-code'));
+assert.ok(templates.includes('ElementRegistry.labelFontSize'), 'label editor uses shared label font defaults');
+assert.ok(templates.includes('ElementRegistry.labelBold'), 'label editor uses shared label weight defaults');
+assert.ok(templates.includes('insp-bold'), 'label inspector exposes bold');
 assert.ok(index.includes('data-tpl-add="code"'));
 assert.ok(!index.includes('data-tpl-add="qr"') && !index.includes('data-tpl-add="barcode"'));
 assert.ok(!index.includes('id="labels-root"'), 'legacy labels editor mount is gone');

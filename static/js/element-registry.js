@@ -98,9 +98,40 @@
     return forMode(mode).map((el) => `<button type="button" class="${cls}" data-add="${el.widgetType}">${el.label}</button>`).join('');
   }
 
-  function defaultProps(type) {
+  // Label-mode text defaults. Printer dots; +3 over the previous registry
+  // sizes (text 18, date/time 16). Missing weight draws DejaVu Sans Bold.
+  const LABEL_TEXT_DEFAULTS = {
+    text: { font_size: 21, bold: true },
+    datetime: { font_size: 19, bold: true },
+    qr: { font_size: 21, bold: true },
+    barcode: { font_size: 21, bold: true },
+    code: { font_size: 21, bold: true },
+  };
+
+  function labelFontSize(type) {
+    const id = canonical(type);
+    if (id === 'datetime') return LABEL_TEXT_DEFAULTS.datetime.font_size;
+    return LABEL_TEXT_DEFAULTS.text.font_size;
+  }
+
+  function labelBold(props) {
+    const p = props || {};
+    if (p.bold === true) return true;
+    if (p.bold === false) return false;
+    if (p.font_weight === 'bold') return true;
+    if (p.font_weight === 'normal' || p.font_weight === 'regular') return false;
+    if (p.fontWeight != null && p.fontWeight !== '') return Number(p.fontWeight) >= 600;
+    return true;
+  }
+
+  function defaultProps(type, mode) {
     const el = get(type);
-    return Object.assign({}, (el && el.defaults) || {});
+    const props = Object.assign({}, (el && el.defaults) || {});
+    if (mode === 'label') {
+      const extra = LABEL_TEXT_DEFAULTS[canonical(type)];
+      if (extra) Object.assign(props, extra);
+    }
+    return props;
   }
 
   function supportsDataBind(type) {
@@ -197,6 +228,7 @@
 
   const api = {
     CAP, ELEMENTS, ALIASES, canonical, get, forMode, paletteHtml, defaultProps,
+    LABEL_TEXT_DEFAULTS, labelFontSize, labelBold,
     supportsDataBind, isLabelSafe, bindingFromProps, bindingsFromWidgets,
     applyBinding, convertLegacyLabel, convertCodeWidget, convertCodeWidgets, displayText,
   };
