@@ -50,6 +50,8 @@
 
 ### Fixed
 
+- **Label templates stay out of layout lists.** `GET /api/layouts` omits `kind=label` unless `?include_labels=1` is set. The layout editor no longer auto-opens a recently saved label, lists labels in layout pickers, or opens a label id from the URL or storage. Displays, schedules, and layout sets reject label ids. Label templates remain on `/api/label-templates`.
+
 - **QL-800 raster orientation and pin placement.** The player raster encoder now mirrors each line so image x=0 lands on the last printable pin and the first transmitted bit is the head's right margin, matching the QL-800 raster command reference. DK-1201 pixels occupy transmitted pins 6..311. The media table covers every catalog roll's printable width and right-margin pins. The unsupported `M` compression-mode command is omitted. Players need a client update to pick up `screentra-ql-raster.py`.
 - **Label text stored as `content`.** Server preview and print read static widget text from `text`, then `content`, so older saved label widgets still render their words.
 - **Templates page editors.** Widget templates keep the native visual builder (pixel canvas, icons, repeats, and snap grid) instead of being replaced by the generic shared canvas. Layout-page and label canvases keep their aspect ratio and fit the stage. Label templates use a printable-dot scaled canvas, keep DK size catalog labels such as DK-1201, apply rotation and size changes immediately, and show text/field inspector controls. Hall-pass template tools stay gated on the disabled-by-default add-on.
