@@ -368,6 +368,34 @@ pub async fn render_template(
     Ok(png)
 }
 
+/// Preview PNG in the same orientation as the Templates label canvas.
+pub async fn render_template_preview(
+    repo: &ClientRepository,
+    template: &Value,
+    size: &Value,
+    table_id: Option<&str>,
+    record_id: Option<&str>,
+    sample: bool,
+) -> Result<Vec<u8>, String> {
+    render_template_oriented(repo, template, size, table_id, record_id, sample, false).await
+}
+
+async fn render_template_oriented(
+    repo: &ClientRepository,
+    template: &Value,
+    size: &Value,
+    table_id: Option<&str>,
+    record_id: Option<&str>,
+    sample: bool,
+    printer_oriented: bool,
+) -> Result<Vec<u8>, String> {
+    let png = render_template(repo, template, size, table_id, record_id, sample).await?;
+    if printer_oriented || template["rotation"].as_i64().unwrap_or(0) != 90 {
+        return Ok(png);
+    }
+    render::printer_png_to_editor(&png)
+}
+
 fn value_text(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
