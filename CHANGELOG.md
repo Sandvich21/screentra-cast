@@ -51,6 +51,10 @@
 - **Legacy `update_client` compatibility.** Pending `update_client` commands omit `command_id` and `expires_at` for players older than `0.1.22-rc.25` so they can still accept a remote upgrade. Remove this one-release bridge in `0.1.23`.
 - **CAP poller tests.** Fixture `sent`/`expires` timestamps are computed from `Utc::now()` so the emergency CAP tests stay valid after the original hardcoded `2026-12-28T18:00:00Z` expiry.
 
+## [v0.1.22-rc.28] — 2026-12-30 (pre-release)
+
+Notes: [`docs/release-notes/2026-12-30-0.1.22-rc.28.md`](docs/release-notes/2026-12-30-0.1.22-rc.28.md). Not the latest stable release; `v0.1.20` is.
+
 ## [v0.1.22-rc.27] — 2026-12-29 (pre-release)
 
 Notes: [`docs/release-notes/2026-12-29-0.1.22-rc.27.md`](docs/release-notes/2026-12-29-0.1.22-rc.27.md). Not the latest stable release; `v0.1.20` is.
