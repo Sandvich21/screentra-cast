@@ -23,6 +23,7 @@
     this.onChange = options.onChange || function () {};
     this.onSelect = options.onSelect || function () {};
     this.minSize = options.minSize || 2;
+    this.dotScale = 1;
     this._drag = null;
     this._bindKeys = this._onKey.bind(this);
     window.addEventListener('keydown', this._bindKeys);
@@ -58,6 +59,7 @@
       // Match the earlier label maker: scale printable dots, prefer ~520px
       // width, and let the stage scroll for tall die-cut stock such as DK-1201.
       const scale = Math.min(2, Math.max(0.4, Math.min(520 / cw, Math.max(240, stageW - 16) / cw)));
+      this.dotScale = scale;
       width = cw * scale;
       height = ch * scale;
     } else {

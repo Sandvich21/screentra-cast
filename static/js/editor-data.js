@@ -1399,7 +1399,7 @@
     } else if (type === 'button') {
       const p = selected.props || {};
       const action = p.action || 'page_switch';
-      const otherLayouts = (this.layouts || []).filter((item) => item.id !== this.currentLayoutId);
+      const otherLayouts = ((this._signageLayouts && this._signageLayouts()) || this.layouts || []).filter((item) => item.id !== this.currentLayoutId && item.kind !== 'label');
       const soundWidgets = ((layout.widgets) || []).filter((item) => widgetTypeOf(item) === 'sound');
       const tableName = tableNameOf(tables, D.table_id) || (D.table_id || '');
       const modeLabel = ru.mode === 'update' ? 'Update the matching row' : 'Add a new row';
@@ -2281,7 +2281,7 @@
     if (type === 'button') {
       const p = w.props || {};
       const action = p.action || 'page_switch';
-      const otherLayouts = (editor.layouts || []).filter((item) => item.id !== editor.currentLayoutId);
+      const otherLayouts = ((editor._signageLayouts && editor._signageLayouts()) || editor.layouts || []).filter((item) => item.id !== editor.currentLayoutId && item.kind !== 'label');
       const soundWidgets = ((editor.currentLayout && editor.currentLayout.widgets) || []).filter((item) => (item.type || item.widget_type) === 'sound');
       pop.innerHTML = `
         <h3>${esc(typeLabel)}</h3>

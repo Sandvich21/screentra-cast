@@ -22,7 +22,7 @@ assert.match(playerHtml, /interactive-widgets\.js\?v=20261223-required-fields/);
 assert.match(playerHtml, /player\.js\?v=20261230-shared-elements/);
 assert.match(previewHtml, /preview\.js\?v=20261228-approvals/);
 assert.match(indexHtml, /inspector-schema\.js\?v=20261230-shared-elements/);
-assert.match(indexHtml, /editor\.js\?v=20261230-shared-elements/);
+assert.match(indexHtml, /editor\.js\?v=20261230-label-layouts/);
 
 const sandbox = { window: {}, console };
 sandbox.globalThis = sandbox;

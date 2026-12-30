@@ -2767,10 +2767,69 @@ async fn delete_layout_folder(
     Ok(StatusCode::NO_CONTENT)
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct ListLayoutsQuery {
+    #[serde(default)]
+    include_labels: Option<String>,
+}
+
+fn include_labels_requested(query: &ListLayoutsQuery) -> bool {
+    matches!(
+        query
+            .include_labels
+            .as_deref()
+            .map(str::trim)
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
+        Some("1" | "true" | "yes")
+    )
+}
+
+fn layout_kind_is_label(kind: &str) -> bool {
+    kind.eq_ignore_ascii_case("label")
+}
+
+async fn reject_label_layout_id(
+    repository: &ClientRepository,
+    layout_id: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
+    let Some(id) = layout_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return Ok(());
+    };
+    match repository.get_layout(id).await {
+        Ok(Some(layout)) if layout_kind_is_label(&layout.kind) => Err((
+            StatusCode::BAD_REQUEST,
+            "Label templates cannot be assigned to displays or schedules".to_string(),
+        )),
+        Ok(_) => Ok(()),
+        Err(_) => Err(internal_server_error()),
+    }
+}
+
+async fn reject_label_layout_ids(
+    repository: &ClientRepository,
+    ids: &[String],
+) -> Result<(), (StatusCode, String)> {
+    for id in ids {
+        reject_label_layout_id(repository, Some(id)).await?;
+    }
+    Ok(())
+}
+
+fn layout_item_ids(items: &[crate::models::SetScheduleItem]) -> Vec<String> {
+    items.iter().map(|item| item.layout_id.clone()).collect()
+}
+
+fn layout_set_item_ids(items: &[crate::models::LayoutSetEntry]) -> Vec<String> {
+    items.iter().map(|item| item.layout_id.clone()).collect()
+}
+
 async fn list_layouts(
     State(repository): State<ClientRepository>,
     principal: Option<Extension<crate::middleware::AuthenticatedPrincipal>>,
+    Query(query): Query<ListLayoutsQuery>,
 ) -> Result<AxumJson<Vec<Layout>>, (StatusCode, String)> {
+    let include_labels = include_labels_requested(&query);
     let filter = crate::scope::filter_from_principal(
         &repository,
         principal.as_ref().map(|Extension(p)| p),
@@ -2782,6 +2841,9 @@ async fn list_layouts(
         .await
         .map_err(|_| internal_server_error())?
     {
+        if !include_labels && layout_kind_is_label(&layout.kind) {
+            continue;
+        }
         let created_by = repository
             .postgres_store()
             .get_layout_created_by(&layout.id)
@@ -3107,6 +3169,7 @@ async fn create_layout(
         principal.as_ref().map(|Extension(p)| p.role.as_str()),
     )
     .map_err(|message| (StatusCode::FORBIDDEN, message))?;
+    reject_label_layout_ids(&repository, &layout_item_ids(&layout.items)).await?;
     crate::camera_rtsp::prepare_layout_for_save(&repository, &mut layout)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -3211,6 +3274,7 @@ async fn update_layout(
         principal.as_ref().map(|Extension(p)| p.role.as_str()),
     )
     .map_err(|message| (StatusCode::FORBIDDEN, message))?;
+    reject_label_layout_ids(&repository, &layout_item_ids(&layout.items)).await?;
     crate::camera_rtsp::prepare_layout_for_save(&repository, &mut layout)
         .await
         .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
@@ -3548,6 +3612,7 @@ async fn set_display_state(
 ) -> Result<AxumJson<DisplayState>, (StatusCode, String)> {
     validate_display_state(&state).map_err(|status| (status, "Invalid display state".to_string()))?;
     for assignment in &state.assignments {
+        reject_label_layout_id(&repository, assignment.layout_id.as_deref()).await?;
         repository
             .set_display_assignment(&assignment.display, assignment.layout_id.as_deref())
             .await
@@ -6182,13 +6247,21 @@ async fn validate_schedule_references(
         return Ok(());
     }
     if !entry.layout_id.trim().is_empty() {
-        let exists = repository
+        let layout = repository
             .get_layout(&entry.layout_id)
             .await
-            .map_err(|_| internal_server_error())?
-            .is_some();
-        if !exists {
-            return Err((StatusCode::BAD_REQUEST, "Scheduled layout does not exist".to_string()));
+            .map_err(|_| internal_server_error())?;
+        match layout {
+            Some(layout) if layout_kind_is_label(&layout.kind) => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Label templates cannot be assigned to displays or schedules".to_string(),
+                ));
+            }
+            Some(_) => {}
+            None => {
+                return Err((StatusCode::BAD_REQUEST, "Scheduled layout does not exist".to_string()));
+            }
         }
     } else if let Some(layout_set_id) = entry.layout_set_id.as_deref() {
         let exists = repository
@@ -6360,6 +6433,9 @@ async fn create_layout_set(
         items,
     };
     validate_layout_set_values(&set)?;
+    reject_label_layout_ids(&repository, &layout_set_item_ids(&set.items))
+        .await
+        .map_err(|(status, _)| status)?;
     repository
         .create_layout_set(&set)
         .await
@@ -6409,6 +6485,9 @@ async fn update_layout_set(
     };
     let updated = payload.apply_to(existing);
     validate_layout_set_values(&updated)?;
+    reject_label_layout_ids(&repository, &layout_set_item_ids(&updated.items))
+        .await
+        .map_err(|(status, _)| status)?;
     repository
         .update_layout_set(&updated)
         .await
@@ -6472,6 +6551,9 @@ async fn replace_layout_set_entries(
             })
         })
         .collect::<Result<_, _>>()?;
+    reject_label_layout_ids(&repository, &layout_set_item_ids(&entries))
+    .await
+    .map_err(|(status, _)| status)?;
     repository
         .replace_layout_set_entries(&layout_set_id, entries)
         .await
@@ -8947,6 +9029,7 @@ async fn set_client_assignment(
     )
     .await?;
     validate_optional_layout_id(payload.layout_id.as_deref())?;
+    reject_label_layout_id(&repository, payload.layout_id.as_deref()).await?;
     repository
         .set_client_assignment(&id, payload.layout_id.as_deref())
         .await
@@ -9542,6 +9625,7 @@ async fn bulk_assign_clients(
 ) -> Result<AxumJson<BulkAssignResult>, (StatusCode, String)> {
     validate_bulk_command_client_ids(&payload.client_ids)?;
     validate_optional_layout_id(payload.layout_id.as_deref())?;
+    reject_label_layout_id(&repository, payload.layout_id.as_deref()).await?;
     let updated = repository
         .bulk_set_client_assignment(&payload.client_ids, payload.layout_id.as_deref())
         .await
@@ -11191,6 +11275,7 @@ async fn bulk_assign_displays(
 ) -> Result<AxumJson<BulkAssignDisplaysResult>, (StatusCode, String)> {
     validate_client_identifier(&id)?;
     validate_optional_layout_id(payload.layout_id.as_deref())?;
+    reject_label_layout_id(&repository, payload.layout_id.as_deref()).await?;
     let updated = repository
         .bulk_set_display_layout(&id, payload.layout_id.as_deref())
         .await
@@ -11371,6 +11456,7 @@ async fn set_client_display_layout(
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     validate_client_display_index(index)?;
     validate_optional_layout_id(payload.layout_id.as_deref())?;
+    reject_label_layout_id(&repository, payload.layout_id.as_deref()).await?;
     let updated = repository
         .set_display_layout(&id, index, payload.layout_id.as_deref())
         .await
@@ -19436,6 +19522,7 @@ async fn set_virtual_client_layout(
 ) -> Result<AxumJson<serde_json::Value>, (StatusCode, String)> {
     validate_client_identifier(&id)?;
     validate_optional_layout_id(req.layout_id.as_deref())?;
+    reject_label_layout_id(&repository, req.layout_id.as_deref()).await?;
     let is_virtual = repository
         .is_virtual_client(&id)
         .await
@@ -19456,6 +19543,263 @@ async fn set_virtual_client_layout(
         "client_id": id,
         "assigned_layout_id": req.layout_id,
     })))
+}
+
+#[cfg(test)]
+mod label_layout_list_tests {
+    use super::*;
+    use axum::body::{to_bytes, Body};
+    use axum::http::{Request, StatusCode};
+    use ring::rand::SecureRandom;
+    use serde_json::{json, Value};
+    use tower::ServiceExt;
+
+    fn pin_test_auth() {
+        static PATH: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+        let path = PATH.get_or_init(|| {
+            let path = std::env::temp_dir().join(format!(
+                "screentra-label-list-signing-{}.key",
+                std::process::id()
+            ));
+            if !path.exists() {
+                let mut bytes = [0u8; 32];
+                ring::rand::SystemRandom::new().fill(&mut bytes).unwrap();
+                std::fs::write(
+                    &path,
+                    format!(
+                        "{}\n",
+                        base64::Engine::encode(
+                            &base64::engine::general_purpose::URL_SAFE_NO_PAD,
+                            bytes
+                        )
+                    ),
+                )
+                .unwrap();
+            }
+            path
+        });
+        std::env::set_var("SIGNAGE_SIGNING_KEY_FILE", path);
+        std::env::set_var("SIGNAGE_ALLOW_DEFAULT_PASSWORD", "1");
+    }
+
+    async fn session(repo: &ClientRepository, username: &str, role: &str) -> String {
+        let auth = crate::auth::AuthState::from_env();
+        let token = auth.issue_for(username, role);
+        let now = chrono::Utc::now().to_rfc3339();
+        crate::interactive_data::x(
+            repo,
+            "INSERT INTO users (id, username, display_name, role, password_hash, active, created_at, updated_at) VALUES (?1, ?2, ?2, ?3, 'x', true, ?4, ?4)",
+            &[
+                crate::interactive_data::DVal::t(username),
+                crate::interactive_data::DVal::t(username),
+                crate::interactive_data::DVal::t(role),
+                crate::interactive_data::DVal::t(&now),
+            ],
+        )
+        .await
+        .unwrap();
+        crate::interactive_data::x(
+            repo,
+            "INSERT INTO sessions (token, username, expires_at, revoked) VALUES (?1, ?2, ?3, false)",
+            &[
+                crate::interactive_data::DVal::t(&token),
+                crate::interactive_data::DVal::t(username),
+                crate::interactive_data::DVal::i(chrono::Utc::now().timestamp() + 3600),
+            ],
+        )
+        .await
+        .unwrap();
+        token
+    }
+
+    async fn http(
+        app: &axum::Router,
+        method: &str,
+        uri: &str,
+        token: Option<&str>,
+        body: Option<&str>,
+    ) -> (StatusCode, Value, String) {
+        let mut req = Request::builder().method(method).uri(uri);
+        if token.is_some() || body.is_some() {
+            req = req.header("content-type", "application/json");
+        }
+        if let Some(token) = token {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        let res = app
+            .clone()
+            .oneshot(req.body(Body::from(body.unwrap_or("").to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+        let text = String::from_utf8_lossy(&bytes).to_string();
+        let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+        (status, value, text)
+    }
+
+    fn sample_layout(id: &str, name: &str, kind: &str, updated_at: &str) -> Layout {
+        Layout {
+            id: id.into(),
+            name: name.into(),
+            widgets: vec![],
+            interactive: false,
+            canvas_orientation: "landscape".into(),
+            folder_id: None,
+            page_type: "single".into(),
+            timing_mode: "global".into(),
+            duration: 15,
+            shuffle: false,
+            items: vec![],
+            created_at: updated_at.into(),
+            updated_at: updated_at.into(),
+            data_capture: None,
+            interactive_theme: None,
+            kind: kind.into(),
+            publish_at: None,
+            expires_at: None,
+        }
+    }
+
+    fn layout_ids(value: &Value) -> Vec<String> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|item| item.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn layouts_list_hides_labels_unless_opted_in() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let repo = state.client_repository();
+        let now = chrono::Utc::now();
+        repo.save_layout(&sample_layout(
+            "layout-signage",
+            "Lobby Board",
+            "signage",
+            &(now - chrono::Duration::minutes(5)).to_rfc3339(),
+        ))
+        .await
+        .unwrap();
+        repo.save_layout(&sample_layout(
+            "label-ql800",
+            "QL-800 Test Label",
+            "label",
+            &now.to_rfc3339(),
+        ))
+        .await
+        .unwrap();
+
+        let token = session(&repo, "label-list-admin", "admin").await;
+        let app = router(state);
+
+        let (status, listed, _) = http(&app, "GET", "/api/layouts", Some(&token), None).await;
+        assert_eq!(status, StatusCode::OK);
+        let ids = layout_ids(&listed);
+        assert!(ids.contains(&"layout-signage".into()), "{listed}");
+        assert!(!ids.contains(&"label-ql800".into()), "{listed}");
+
+        let (status, listed, _) = http(
+            &app,
+            "GET",
+            "/api/layouts?include_labels=1",
+            Some(&token),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let ids = layout_ids(&listed);
+        assert!(ids.contains(&"layout-signage".into()), "{listed}");
+        assert!(ids.contains(&"label-ql800".into()), "{listed}");
+        assert_eq!(ids.first().map(String::as_str), Some("label-ql800"));
+    }
+
+    #[tokio::test]
+    async fn labels_cannot_be_assigned_or_scheduled() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap();
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let repo = state.client_repository();
+        let stamp = chrono::Utc::now().to_rfc3339();
+        repo.save_layout(&sample_layout(
+            "layout-signage",
+            "Lobby Board",
+            "signage",
+            &stamp,
+        ))
+        .await
+        .unwrap();
+        repo.save_layout(&sample_layout(
+            "label-ql800",
+            "QL-800 Test Label",
+            "label",
+            &stamp,
+        ))
+        .await
+        .unwrap();
+
+        let token = session(&repo, "label-assign-admin", "admin").await;
+        let app = router(state);
+
+        let (status, _, body) = http(
+            &app,
+            "PUT",
+            "/api/clients/kiosk-label/assignment",
+            Some(&token),
+            Some(r#"{"layout_id":"label-ql800"}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Label templates cannot be assigned"), "{body}");
+
+        let schedule = json!({
+            "id": "sched-label",
+            "display": "HDMI-A-1",
+            "layout_id": "label-ql800",
+            "day_of_week": 127,
+            "start_time": "08:00",
+            "end_time": "17:00",
+            "created_at": stamp,
+            "action": "switch_layout"
+        });
+        let (status, _, body) = http(
+            &app,
+            "POST",
+            "/api/schedules",
+            Some(&token),
+            Some(&schedule.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(body.contains("Label templates cannot be assigned"), "{body}");
+
+        let set = json!({
+            "id": "set-label",
+            "name": "Label set",
+            "shuffle": false,
+            "dwell_secs": 15,
+            "items": [{"layout_id": "label-ql800", "position": 0}]
+        });
+        let (status, _, body) = http(
+            &app,
+            "POST",
+            "/api/layout-sets",
+            Some(&token),
+            Some(&set.to_string()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
 }
 
 

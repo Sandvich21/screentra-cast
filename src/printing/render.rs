@@ -41,6 +41,16 @@ pub struct RenderRequest<'a> {
 }
 
 pub fn render_label(req: &RenderRequest<'_>) -> Result<(u32, u32, Vec<u8>), String> {
+    render_label_oriented(req, true)
+}
+
+/// Same pixels as [`render_label`], kept in the editor's reading orientation.
+/// Rotation 90 stays landscape so "Preview with sample" matches the label canvas.
+pub fn render_label_preview(req: &RenderRequest<'_>) -> Result<(u32, u32, Vec<u8>), String> {
+    render_label_oriented(req, false)
+}
+
+fn render_label_oriented(req: &RenderRequest<'_>, printer_oriented: bool) -> Result<(u32, u32, Vec<u8>), String> {
     let mut width = req.size.printable_w.max(1) as u32;
     let mut height = req.size.printable_l.max(1) as u32;
     if req.size.kind == "continuous" && height < 150 {
@@ -55,7 +65,7 @@ pub fn render_label(req: &RenderRequest<'_>) -> Result<(u32, u32, Vec<u8>), Stri
     for widget in &widgets {
         draw_widget(&mut canvas, width, height, widget, req)?;
     }
-    if req.size.rotation == 90 {
+    if printer_oriented && req.size.rotation == 90 {
         canvas = rotate_90(&canvas, width, height);
         std::mem::swap(&mut width, &mut height);
     }
@@ -415,6 +425,21 @@ fn rotate_90(src: &[u8], width: u32, height: u32) -> Vec<u8> {
     out
 }
 
+/// Undo [`rotate_90`] so a printer PNG (printable_w × printable_l) returns to
+/// the editor canvas (printable_l × printable_w).
+pub fn printer_png_to_editor(png: &[u8]) -> Result<Vec<u8>, String> {
+    let (width, height, pixels) = decode_png_luma(png)?;
+    let mut editor = vec![255u8; pixels.len()];
+    for y in 0..height {
+        for x in 0..width {
+            let ex = y;
+            let ey = width - 1 - x;
+            editor[(ey * height + ex) as usize] = pixels[(y * width + x) as usize];
+        }
+    }
+    encode_1bit_png(height, width, &editor)
+}
+
 pub fn scale_to_fit(src_png: &[u8], dest_w: u32, dest_h: u32) -> Result<Vec<u8>, String> {
     let (sw, sh, luma) = decode_png_luma(src_png)?;
     let mut out = vec![255u8; (dest_w * dest_h) as usize];
@@ -648,6 +673,147 @@ mod tests {
         let preferred = render_static_text(serde_json::json!({"text": "VISITOR", "content": "OTHER", "font_size": 24, "align": "center"}));
         let from_text = render_static_text(serde_json::json!({"text": "VISITOR", "font_size": 24, "align": "center"}));
         assert_eq!(preferred, from_text);
+    }
+
+    fn ink_bbox(pixels: &[u8], width: u32, height: u32) -> Option<(u32, u32, u32, u32)> {
+        let mut min_x = width;
+        let mut min_y = height;
+        let mut max_x = 0;
+        let mut max_y = 0;
+        let mut any = false;
+        for y in 0..height {
+            for x in 0..width {
+                if pixels[(y * width + x) as usize] == 0 {
+                    any = true;
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        any.then_some((min_x, min_y, max_x, max_y))
+    }
+
+    fn text_ink_height(pixels: &[u8], width: u32, height: u32, x0: u32, y0: u32, x1: u32, y1: u32) -> u32 {
+        let mut min_y = height;
+        let mut max_y = 0;
+        let mut any = false;
+        for y in y0..y1.min(height) {
+            for x in x0..x1.min(width) {
+                if pixels[(y * width + x) as usize] == 0 {
+                    any = true;
+                    min_y = min_y.min(y);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        if any { max_y - min_y + 1 } else { 0 }
+    }
+
+    fn editor_oriented(png: &[u8], rotation: i32) -> (u32, u32, Vec<u8>) {
+        let oriented = if rotation == 90 { printer_png_to_editor(png).unwrap() } else { png.to_vec() };
+        decode_png_luma(&oriented).unwrap()
+    }
+
+    fn render_dk1201(widgets: &[RenderWidget], rotation: i32, builtins: &HashMap<String, String>) -> Vec<u8> {
+        let req = RenderRequest {
+            size: RenderSize { printable_w: 306, printable_l: 991, kind: "die_cut".into(), rotation },
+            widgets,
+            values: &HashMap::new(),
+            builtins,
+            images: &HashMap::new(),
+        };
+        let (w, h, png) = render_label(&req).unwrap();
+        assert_eq!((w, h), (306, 991), "printer PNG must stay DK-1201 printable dots");
+        png
+    }
+
+    #[test]
+    fn editor_layout_matches_printer_output_at_rotation_0_and_90() {
+        // Saved the way the label editor stores widgets: percent geometry and
+        // font_size in printable dots. Large text sits near the top-left with
+        // an asymmetric filled marker so a wrong corner or scale is obvious.
+        let widgets = [
+            widget("mark", "rectangle", 2.0, 2.0, 10.0, 8.0, 1, serde_json::json!({"fill": true})),
+            widget("title", "text", 16.0, 3.0, 70.0, 16.0, 2, serde_json::json!({"text":"TOPLEFT","font_size":48,"align":"left","bold":true,"autofit":false})),
+        ];
+        for rotation in [0, 90] {
+            let png = render_dk1201(&widgets, rotation, &HashMap::new());
+            let (w, h, pixels) = editor_oriented(&png, rotation);
+            let expect = if rotation == 90 { (991, 306) } else { (306, 991) };
+            assert_eq!((w, h), expect, "editor orientation at rotation {rotation}");
+            let (min_x, min_y, _, _) = ink_bbox(&pixels, w, h).expect("label should have ink");
+            assert!(min_x < w / 5, "marker/text should stay near the editor left edge at rotation {rotation}, min_x={min_x}");
+            assert!(min_y < h / 5, "marker/text should stay near the editor top edge at rotation {rotation}, min_y={min_y}");
+            // Marker is the top-left filled block. Its ink must occupy that corner.
+            let marker_x = ((2.0 / 100.0) * w as f32).round() as u32;
+            let marker_y = ((2.0 / 100.0) * h as f32).round() as u32;
+            assert_eq!(pixels[(marker_y * w + marker_x) as usize], 0, "asymmetric marker missing from the editor top-left at rotation {rotation}");
+            let text_x0 = ((16.0 / 100.0) * w as f32).round() as u32;
+            let text_y0 = ((3.0 / 100.0) * h as f32).round() as u32;
+            let text_x1 = text_x0 + ((70.0 / 100.0) * w as f32).round() as u32;
+            let text_y1 = text_y0 + ((16.0 / 100.0) * h as f32).round() as u32;
+            let ink_h = text_ink_height(&pixels, w, h, text_x0, text_y0, text_x1, text_y1);
+            // Editor draws font_size printer dots. DejaVu cap height is about
+            // 0.7 em, so 48 px text should land near 30–40 dots, not the old
+            // 12 CSS-px editor size and not a collapsed autofit speck.
+            assert!(ink_h >= 28 && ink_h <= 48, "text height {ink_h} should stay near the editor 48-dot font at rotation {rotation}");
+            let preview = render_label_preview(&RenderRequest {
+                size: RenderSize { printable_w: 306, printable_l: 991, kind: "die_cut".into(), rotation },
+                widgets: &widgets,
+                values: &HashMap::new(),
+                builtins: &HashMap::new(),
+                images: &HashMap::new(),
+            }).unwrap();
+            assert_eq!((preview.0, preview.1), expect, "preview orientation at rotation {rotation}");
+            if rotation == 90 {
+                assert_eq!(printer_png_to_editor(&png).unwrap(), preview.2, "preview must match printer output rotated back to the editor");
+            } else {
+                assert_eq!(png, preview.2);
+            }
+        }
+    }
+
+    #[test]
+    fn ql800_and_visitor_fixtures_render_in_editor_orientation() {
+        let mut builtins = HashMap::new();
+        builtins.insert("submitted_at".into(), "2026-12-30T15:00:00Z".into());
+        builtins.insert("client_name".into(), "Front desk".into());
+        builtins.insert("record_id".into(), "TESTPRNT".into());
+        let ql = [
+            widget("border", "rectangle", 2.0, 2.0, 96.0, 96.0, 1, serde_json::json!({"fill": false})),
+            widget("header", "text", 8.0, 8.0, 84.0, 12.0, 2, serde_json::json!({"text":"QL-800 TEST","font_size":20,"align":"center","bold":true})),
+            widget("div", "line", 8.0, 22.0, 84.0, 2.0, 3, serde_json::json!({})),
+            widget("spec", "text", 8.0, 26.0, 84.0, 10.0, 4, serde_json::json!({"text":"DK-1201 29x90","font_size":14})),
+            widget("when", "text", 8.0, 40.0, 84.0, 8.0, 5, serde_json::json!({"source":"builtin","builtin_key":"submitted_at","format":"short_datetime","font_size":14})),
+            widget("who", "text", 8.0, 50.0, 84.0, 8.0, 6, serde_json::json!({"source":"builtin","builtin_key":"client_name","font_size":14})),
+            widget("char", "text", 8.0, 60.0, 84.0, 8.0, 7, serde_json::json!({"text":"ABC-123","font_size":16,"align":"center"})),
+            widget("qr", "qr", 70.0, 72.0, 22.0, 22.0, 8, serde_json::json!({"source":"builtin","builtin_key":"record_id"})),
+        ];
+        let visitor = [
+            widget("title", "text", 5.0, 5.0, 90.0, 12.0, 1, serde_json::json!({"text":"VISITOR","font_size":22,"align":"center"})),
+            widget("name", "text", 8.0, 22.0, 84.0, 14.0, 2, serde_json::json!({"text":"Guest name","font_size":18})),
+        ];
+        for (name, widgets, font) in [("QL-800 Test Label", ql.as_slice(), 20.0), ("Visitor badge", visitor.as_slice(), 22.0)] {
+            for rotation in [0, 90] {
+                let png = render_dk1201(widgets, rotation, &builtins);
+                let (w, h, pixels) = editor_oriented(&png, rotation);
+                let expect = if rotation == 90 { (991, 306) } else { (306, 991) };
+                assert_eq!((w, h), expect, "{name} rotation {rotation}");
+                let ink = pixels.iter().filter(|p| **p == 0).count();
+                assert!(ink > 200, "{name} rotation {rotation} should mark visible ink, got {ink}");
+                let header_y_pct = if name == "Visitor badge" { 5.0 } else { 8.0 };
+                let header_h_pct = 12.0;
+                let header_y = ((header_y_pct / 100.0) * h as f32).round() as u32;
+                let header_h = ((header_h_pct / 100.0) * h as f32).round() as u32;
+                // Stay inside the QL-800 border so the frame is not counted as text.
+                let inset = if name == "Visitor badge" { 0 } else { ((4.0 / 100.0) * w as f32).round() as u32 };
+                let ink_h = text_ink_height(&pixels, w, h, inset, header_y, w.saturating_sub(inset), header_y + header_h + 4);
+                assert!(ink_h + 2 >= (font * 0.45) as u32, "{name} rotation {rotation} header height {ink_h} is too small for font {font}");
+                assert!(ink_h <= font as u32 + 4, "{name} rotation {rotation} header height {ink_h} exceeds font {font}");
+            }
+        }
     }
 
     #[test]

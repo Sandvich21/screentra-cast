@@ -42,7 +42,7 @@ The old label field menu is gone. The label toolbar **Data source** selector cho
 
 The first save stores the original widgets and bindings in `options.legacy_label_snapshot`. **Restore original** on the label toolbar PATCHes `{ "rollback_legacy": true }`.
 
-The server 1-bit pipeline is unchanged: printable-dot canvas, optional 90° rotation, threshold to 1-bit PNG.
+The label canvas is sized in printable dots (DK-1201 is 306×991, swapped to 991×306 at rotation 90). Widget `x/y/w/h` are percentages of that canvas. `font_size` is printer dots; the editor multiplies it by the board scale so on-screen text matches the 1-bit render. The server draws on the same canvas, rotates once onto the printer PNG when rotation is 90, and "Preview with sample" returns the editor orientation. Print jobs stay printer-oriented for the QL raster encoder.
 
 ## Older players
 
