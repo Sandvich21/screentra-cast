@@ -574,7 +574,7 @@ async fn preview_template(State(repo): State<ClientRepository>, Path(id): Path<S
     let size_id = template["size_id"].as_str().unwrap_or("dk-1201");
     let size = match store::get_size(&repo, size_id).await { Ok(Some(s)) => s, _ => return err(StatusCode::BAD_REQUEST, "Label size missing") };
     let sample = body.get("sample").and_then(Value::as_bool).unwrap_or(body.get("record_id").is_none());
-    match jobs::render_template(&repo, &template, &size, template["table_id"].as_str(), body.get("record_id").and_then(Value::as_str), sample).await {
+    match jobs::render_template_preview(&repo, &template, &size, template["table_id"].as_str(), body.get("record_id").and_then(Value::as_str), sample).await {
         Ok(png) => Response::builder().status(200).header(header::CONTENT_TYPE, "image/png").header(header::CACHE_CONTROL, "no-store").body(Body::from(png)).unwrap(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }

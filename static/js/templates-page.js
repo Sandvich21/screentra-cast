@@ -229,9 +229,18 @@
         if (type === 'qr' && window.ScreentraCodeDraw) return ScreentraCodeDraw.qrSvg(window.ElementRegistry ? ElementRegistry.displayText(p) : (p.text || p.builtin_key || 'QR'));
         if (type === 'barcode' && window.ScreentraCodeDraw) return ScreentraCodeDraw.barcodeSvg(window.ElementRegistry ? ElementRegistry.displayText(p) : (p.text || 'ABC-123'));
         if (type === 'line') return '<span style="display:block;width:100%;height:2px;background:#000;margin-top:45%;"></span>';
-        if (type === 'rectangle') return '<span style="display:block;width:100%;height:100%;box-sizing:border-box;border:2px solid #000;"></span>';
+        if (type === 'rectangle') return '<span style="display:block;width:100%;height:100%;box-sizing:border-box;border:2px solid #000;' + (p.fill ? 'background:#000;' : '') + '"></span>';
         const align = p.align || 'left';
         const shown = window.ElementRegistry ? ElementRegistry.displayText(p) : (p.text || p.content || p.label || p.field_key || w.widget_type);
+        if (mode === 'label') {
+          // Saved font_size is printer dots on the printable-dot canvas. Scale
+          // with the board so the editor, preview, and print share one size.
+          const scale = (S.host && S.host.dotScale) || 1;
+          const fontPx = Math.max(1, (Number(p.font_size) || 18) * scale);
+          const bold = p.bold || p.font_weight === 'bold' || Number(p.fontWeight || 400) >= 600;
+          const justify = align === 'center' ? 'center' : align === 'right' ? 'flex-end' : 'flex-start';
+          return '<span style="display:flex;align-items:center;justify-content:' + justify + ';width:100%;height:100%;box-sizing:border-box;overflow:hidden;font-size:' + fontPx + 'px;font-weight:' + (bold ? '700' : '400') + ';line-height:1.2;text-align:' + esc(align) + ';">' + esc(shown) + '</span>';
+        }
         return '<span style="display:block;width:100%;text-align:' + esc(align) + ';">' + esc(shown) + '</span>';
       },
       onChange: () => { S.dirty = true; },
@@ -613,7 +622,7 @@
     const url = URL.createObjectURL(blob);
     const box = document.getElementById('templates-preview-box');
     const mono = document.getElementById('templates-label-mono').checked;
-    box.innerHTML = `<div>Server 1-bit preview</div><img alt="Label preview" src="${url}" style="image-rendering:pixelated;max-width:100%;max-height:40vh;background:#fff;${mono ? 'filter:grayscale(1) contrast(1.2);' : ''}">`;
+    box.innerHTML = `<div>Server 1-bit preview</div><img alt="Label preview" src="${url}" style="image-rendering:pixelated;max-width:100%;max-height:70vh;background:#fff;${mono ? 'filter:grayscale(1) contrast(1.2);' : ''}">`;
     box.scrollIntoView({ block: 'nearest' });
   }
 
