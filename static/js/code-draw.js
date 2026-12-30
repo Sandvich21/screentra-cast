@@ -1,192 +1,202 @@
-/* Compact Code 128B and QR (byte, ECC M) drawing for layouts and templates. */
+/* 2D/3D code drawing for layouts, templates, labels, and the player.
+ * Uses the vendored bwip-js encoder (MIT). Invalid payloads render an error
+ * instead of a symbol. */
 (function (root) {
   'use strict';
 
-  const CODE128 = [
-    '11011001100','11001101100','11001100110','10010011000','10010001100','10001001100',
-    '10011001000','10011000100','10001100100','11001001000','11001000100','11000100100',
-    '10110011100','10011011100','10011001110','10111001100','10011101100','10011100110',
-    '11001110010','11001011100','11001001110','11011100100','11001110100','11101101110',
-    '11101001100','11100101100','11100100110','11101100100','11100110100','11100110010',
-    '11011011000','11011000110','11000110110','10100011000','10001011000','10001000110',
-    '10110001000','10001101000','10001100010','11010001000','11000101000','11000100010',
-    '10110111000','10110001110','10001101110','10111011000','10111000110','10001110110',
-    '11101110110','11010001110','11000101110','11011101000','11011100010','11011101110',
-    '11101011000','11101000110','11100010110','11101101000','11101100010','11100011010',
-    '11101111010','11001000010','11110001010','10100110000','10100001100','10010110000',
-    '10010000110','10000101100','10000100110','10110010000','10110000100','10011010000',
-    '10011000010','10000110100','10000110010','11000010010','11001010000','11110111010',
-    '11000010100','10001111010','10100111100','10010111100','10010011110','10111100100',
-    '10011110100','10011110010','11110100100','11110010100','11110010010','11011011110',
-    '11011110110','11110110110','10101111000','10100011110','10001011110','10111101000',
-    '10111100010','11110101000','11110100010','10111011110','10111101110','11101011110',
-    '11110101110','11010000100','11010010000','11010011100','11000111010'
-  ];
+  const SYMS = {
+    qr: { bcid: 'qrcode', label: 'QR' },
+    datamatrix: { bcid: 'datamatrix', label: 'Data Matrix' },
+    aztec: { bcid: 'azteccode', label: 'Aztec' },
+    pdf417: { bcid: 'pdf417', label: 'PDF417' },
+    code128: { bcid: 'code128', label: 'Code 128' },
+    code39: { bcid: 'code39', label: 'Code 39' },
+    ean13: { bcid: 'ean13', label: 'EAN-13' },
+    upca: { bcid: 'upca', label: 'UPC-A' },
+    itf14: { bcid: 'itf14', label: 'ITF-14' },
+  };
 
-  function barcodeModules(text) {
-    const data = String(text || '0');
-    const values = [104];
-    let checksum = 104;
-    for (let i = 0; i < data.length; i++) {
-      const code = data.charCodeAt(i);
-      const value = (code >= 32 && code <= 126) ? code - 32 : 0;
-      values.push(value);
-      checksum += value * (i + 1);
-    }
-    values.push(checksum % 103);
-    values.push(106);
-    return values.map((v) => CODE128[v] || CODE128[0]).join('') + '11';
+  function hex(color, fallback) {
+    const raw = String(color || fallback || '#000000').replace('#', '');
+    if (/^[0-9a-fA-F]{6}$/.test(raw)) return raw.toUpperCase();
+    if (/^[0-9a-fA-F]{3}$/.test(raw)) return raw.split('').map((c) => c + c).join('').toUpperCase();
+    return String(fallback || '000000').replace('#', '').toUpperCase();
   }
 
-  function barcodeSvg(text, color) {
-    const bits = barcodeModules(text);
-    const quiet = 10;
-    const w = bits.length + quiet * 2;
-    let x = quiet;
-    let rects = '';
-    for (let i = 0; i < bits.length; i++) {
-      if (bits[i] === '1') rects += '<rect x="' + x + '" y="0" width="1" height="40"/>';
-      x += 1;
-    }
-    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + w + ' 40" preserveAspectRatio="none" width="100%" height="100%" fill="' + (color || '#000') + '">' + rects + '</svg>';
+  function parseRgb(color) {
+    const h = hex(color, '#000000');
+    return [parseInt(h.slice(0, 2), 16), parseInt(h.slice(2, 4), 16), parseInt(h.slice(4, 6), 16)];
   }
 
-  // Minimal QR: versions 1-4, ECC M, byte mode. Enough for record ids and short field values.
-  const EXP = new Array(512);
-  const LOG = new Array(256);
-  (function initGf() {
-    let x = 1;
-    for (let i = 0; i < 255; i++) {
-      EXP[i] = x;
-      LOG[x] = i;
-      x <<= 1;
-      if (x & 0x100) x ^= 0x11d;
-    }
-    for (let i = 255; i < 512; i++) EXP[i] = EXP[i - 255];
-  })();
-  function gfMul(a, b) { return (!a || !b) ? 0 : EXP[LOG[a] + LOG[b]]; }
-
-  function rsGenerator(ecLen) {
-    let poly = [1];
-    for (let i = 0; i < ecLen; i++) {
-      const next = new Array(poly.length + 1).fill(0);
-      for (let j = 0; j < poly.length; j++) {
-        next[j] ^= poly[j];
-        next[j + 1] ^= gfMul(poly[j], EXP[i]);
-      }
-      poly = next;
-    }
-    return poly;
+  function lin(c) {
+    const s = c / 255;
+    return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
   }
 
-  function rsEncode(data, ecLen) {
-    const gen = rsGenerator(ecLen);
-    const res = data.concat(new Array(ecLen).fill(0));
-    for (let i = 0; i < data.length; i++) {
-      const factor = res[i];
-      if (!factor) continue;
-      for (let j = 0; j < gen.length; j++) res[i + j] ^= gfMul(gen[j], factor);
-    }
-    return res.slice(data.length);
+  function luminance(color) {
+    const [r, g, b] = parseRgb(color);
+    return 0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b);
   }
 
-  const VERSIONS = [
-    null,
-    { size: 21, data: 16, ec: 10, align: [] },
-    { size: 25, data: 28, ec: 16, align: [18] },
-    { size: 29, data: 44, ec: 26, align: [22] },
-    { size: 33, data: 64, ec: 18, align: [26] },
-  ];
-
-  function pickVersion(len) {
-    for (let v = 1; v <= 4; v++) {
-      if (len + 2 <= VERSIONS[v].data) return v;
-    }
-    return 4;
+  function contrastRatio(a, b) {
+    const l1 = luminance(a);
+    const l2 = luminance(b);
+    const hi = Math.max(l1, l2);
+    const lo = Math.min(l1, l2);
+    return (hi + 0.05) / (lo + 0.05);
   }
 
-  function qrMatrix(text) {
-    const bytes = [];
-    const raw = String(text || 'SCREENTRA');
-    for (let i = 0; i < raw.length; i++) bytes.push(raw.charCodeAt(i) & 0xff);
-    const version = pickVersion(bytes.length);
-    const spec = VERSIONS[version];
-    const bits = [];
-    function put(val, n) { for (let i = n - 1; i >= 0; i--) bits.push((val >> i) & 1); }
-    put(0x4, 4);
-    put(bytes.length, 8);
-    bytes.forEach((b) => put(b, 8));
-    const capacity = spec.data * 8;
-    put(0, Math.min(4, capacity - bits.length));
-    while (bits.length % 8) bits.push(0);
-    const data = [];
-    for (let i = 0; i < bits.length; i += 8) {
-      let v = 0;
-      for (let j = 0; j < 8; j++) v = (v << 1) | (bits[i + j] || 0);
-      data.push(v);
+  function gs1Check(digits) {
+    let sum = 0;
+    const rev = digits.split('').reverse();
+    for (let i = 0; i < rev.length; i++) sum += Number(rev[i]) * (i % 2 === 0 ? 3 : 1);
+    return String((10 - (sum % 10)) % 10);
+  }
+
+  function normalizeGs1(payload, bodyLen) {
+    const digits = String(payload || '').replace(/\s+/g, '');
+    if (!/^\d+$/.test(digits)) return { error: 'EAN/UPC/ITF codes accept digits only' };
+    if (digits.length === bodyLen) return { text: digits + gs1Check(digits) };
+    if (digits.length === bodyLen + 1) {
+      const body = digits.slice(0, bodyLen);
+      const expect = gs1Check(body);
+      if (digits.slice(bodyLen) !== expect) return { error: 'Check digit should be ' + expect };
+      return { text: digits };
     }
-    const pad = [0xec, 0x11];
-    let p = 0;
-    while (data.length < spec.data) data.push(pad[p++ % 2]);
-    const ec = rsEncode(data, spec.ec);
-    const codewords = data.concat(ec);
-    const size = spec.size;
-    const modules = Array.from({ length: size }, () => Array(size).fill(null));
-    function finder(r, c) {
-      for (let y = -1; y <= 7; y++) for (let x = -1; x <= 7; x++) {
-        const rr = r + y, cc = c + x;
-        if (rr < 0 || cc < 0 || rr >= size || cc >= size) continue;
-        const on = (x >= 0 && x <= 6 && (y === 0 || y === 6)) || (y >= 0 && y <= 6 && (x === 0 || x === 6)) || (x >= 2 && x <= 4 && y >= 2 && y <= 4);
-        modules[rr][cc] = on ? 1 : 0;
-      }
+    return { error: 'Need ' + bodyLen + ' digits, or ' + (bodyLen + 1) + ' digits with a check digit' };
+  }
+
+  function symbologyOf(props, widgetType) {
+    const raw = String((props && props.symbology) || '').toLowerCase();
+    if (SYMS[raw]) return raw;
+    if (widgetType === 'barcode' || raw === 'code-128') return 'code128';
+    return 'qr';
+  }
+
+  function validatePayload(symbology, payload) {
+    const text = String(payload || '').trim();
+    if (!text) return { error: 'Enter a value to encode' };
+    if (symbology === 'qr' && text.length > 1200) return { error: 'QR payload is too long' };
+    if (symbology === 'datamatrix' && text.length > 1556) return { error: 'Data Matrix payload is too long' };
+    if (symbology === 'aztec' && text.length > 1800) return { error: 'Aztec payload is too long' };
+    if (symbology === 'pdf417' && text.length > 1100) return { error: 'PDF417 payload is too long' };
+    if (symbology === 'code128') {
+      if (text.length > 80) return { error: 'Code 128 payload is too long' };
+      if (![...text].every((c) => c.charCodeAt(0) >= 32 && c.charCodeAt(0) <= 126)) return { error: 'Code 128 accepts printable ASCII' };
+      return { text };
     }
-    finder(0, 0); finder(0, size - 7); finder(size - 7, 0);
-    for (let i = 8; i < size - 8; i++) {
-      modules[6][i] = i % 2 === 0 ? 1 : 0;
-      modules[i][6] = i % 2 === 0 ? 1 : 0;
+    if (symbology === 'code39') {
+      if (text.length > 48) return { error: 'Code 39 payload is too long' };
+      const up = text.toUpperCase();
+      if (!/^[0-9A-Z \-\.\$\/\+\%]+$/.test(up)) return { error: 'Code 39 accepts A–Z, 0–9, space, and - . $ / + %' };
+      return { text: up };
     }
-    spec.align.forEach((a) => {
-      for (let y = -2; y <= 2; y++) for (let x = -2; x <= 2; x++) {
-        modules[a + y][a + x] = (Math.max(Math.abs(x), Math.abs(y)) !== 1) ? 1 : 0;
-      }
-    });
-    modules[size - 8][8] = 1;
-    const reserved = modules.map((row) => row.map((v) => v !== null));
-    const stream = [];
-    codewords.forEach((cw) => { for (let i = 7; i >= 0; i--) stream.push((cw >> i) & 1); });
-    let bit = 0;
-    let dir = -1;
-    let col = size - 1;
-    while (col > 0) {
-      if (col === 6) col--;
-      for (let i = 0; i < size; i++) {
-        const row = dir < 0 ? size - 1 - i : i;
-        for (let dx = 0; dx < 2; dx++) {
-          const c = col - dx;
-          if (reserved[row][c]) continue;
-          let v = stream[bit++] || 0;
-          if ((row + c) % 2 === 0) v ^= 1;
-          modules[row][c] = v;
-        }
-      }
-      dir = -dir;
-      col -= 2;
+    if (symbology === 'ean13') return normalizeGs1(text, 12);
+    if (symbology === 'upca') return normalizeGs1(text, 11);
+    if (symbology === 'itf14') {
+      const digits = text.replace(/\s+/g, '');
+      if (digits.length === 13 || digits.length === 14) return normalizeGs1(digits, 13);
+      return { error: 'ITF-14 needs 13 digits, or 14 digits with a check digit' };
     }
-    for (let r = 0; r < size; r++) for (let c = 0; c < size; c++) if (modules[r][c] == null) modules[r][c] = 0;
-    return modules;
+    return { text };
+  }
+
+  function validateProps(props, payload, widgetType) {
+    const p = props || {};
+    const symbology = symbologyOf(p, widgetType);
+    const fg = p.color || '#000000';
+    const bg = p.transparent_bg ? '#ffffff' : (p.background || '#ffffff');
+    if (!p.transparent_bg && hex(fg) === hex(bg)) return 'Foreground and background colors must be different';
+    if (contrastRatio(fg, bg) + 1e-9 < 4) return 'Foreground and background contrast must be at least 4:1 for scanners';
+    const logo = p.logo_url || p.logo || '';
+    const oneD = ['code128', 'code39', 'ean13', 'upca', 'itf14'].indexOf(symbology) >= 0;
+    if (logo && oneD) return '1D barcodes cannot include a center logo';
+    if (logo && ['qr', 'aztec', 'datamatrix'].indexOf(symbology) < 0) return 'This symbology cannot include a center logo';
+    if (logo && Number(p.logo_size || 0.18) > 0.22) return 'Logo is larger than the safe center area';
+    const source = p.source || 'static';
+    if ((source === 'static' || !source) && payload != null && String(payload).trim()) {
+      const checked = validatePayload(symbology, payload);
+      if (checked.error) return checked.error;
+    }
+    return '';
+  }
+
+  function invertedWarning(props, widgetType) {
+    const symbology = symbologyOf(props || {}, widgetType);
+    if (symbology !== 'qr') return false;
+    const fg = (props && props.color) || '#000000';
+    const bg = (props && props.transparent_bg) ? '#ffffff' : ((props && props.background) || '#ffffff');
+    return luminance(fg) > luminance(bg);
+  }
+
+  function encoder() {
+    return root.bwipjs || (typeof bwipjs !== 'undefined' ? bwipjs : null);
+  }
+
+  function renderSvg(payload, props, options) {
+    const opts = options || {};
+    const p = props || {};
+    const widgetType = opts.widgetType || 'code';
+    const symbology = symbologyOf(p, widgetType);
+    const checked = validatePayload(symbology, payload);
+    if (checked.error) {
+      return '<div class="code-error" style="color:#b91c1c;font-size:12px;padding:4px;">' + checked.error + '</div>';
+    }
+    const propError = validateProps(p, checked.text, widgetType);
+    if (propError) {
+      return '<div class="code-error" style="color:#b91c1c;font-size:12px;padding:4px;">' + propError + '</div>';
+    }
+    const mono = !!opts.monochrome;
+    const fg = mono ? '000000' : hex(p.color, '#000000');
+    const bg = mono || p.transparent_bg ? (p.transparent_bg && !mono ? '' : 'FFFFFF') : hex(p.background, '#FFFFFF');
+    const spec = SYMS[symbology];
+    const bwip = encoder();
+    if (!bwip || !bwip.toSVG) {
+      return '<div class="code-error" style="color:#b91c1c;font-size:12px;">Code encoder is not loaded</div>';
+    }
+    const hints = {
+      bcid: spec.bcid,
+      text: checked.text,
+      scale: 3,
+      includetext: false,
+      barcolor: fg,
+    };
+    if (bg) hints.backgroundcolor = bg;
+    if (symbology === 'qr') {
+      const logo = p.logo_url || p.logo;
+      hints.eclevel = logo ? 'H' : (p.ecc || 'M');
+    }
+    if (p.quiet_zone === false) hints.padding = 0;
+    else if (p.quiet_zone_size != null) hints.padding = Number(p.quiet_zone_size) || 0;
+    let svg;
+    try {
+      svg = bwip.toSVG(hints);
+    } catch (err) {
+      return '<div class="code-error" style="color:#b91c1c;font-size:12px;padding:4px;">' + String(err && err.message || err) + '</div>';
+    }
+    const logo = (!mono || opts.keepLogo) && (p.logo_url || p.logo) && ['qr', 'aztec', 'datamatrix'].indexOf(symbology) >= 0
+      ? (p.logo_url || p.logo) : '';
+    if (!logo) return svg;
+    const size = Math.max(8, Math.min(22, Math.round((Number(p.logo_size) || 0.18) * 100)));
+    const pad = 2;
+    return '<div style="position:relative;width:100%;height:100%;">' + svg +
+      '<span style="position:absolute;left:50%;top:50%;width:' + (size + pad * 2) + '%;height:' + (size + pad * 2) +
+      '%;transform:translate(-50%,-50%);background:#fff;display:flex;align-items:center;justify-content:center;">' +
+      '<img src="' + String(logo).replace(/"/g, '') + '" alt="" style="width:' + size + '%;height:' + size +
+      '%;object-fit:contain;' + (mono ? 'filter:grayscale(1) contrast(2);' : '') + '"></span></div>';
   }
 
   function qrSvg(text, color) {
-    const matrix = qrMatrix(text);
-    const n = matrix.length;
-    let rects = '';
-    for (let r = 0; r < n; r++) for (let c = 0; c < n; c++) {
-      if (matrix[r][c]) rects += '<rect x="' + c + '" y="' + r + '" width="1" height="1"/>';
-    }
-    return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ' + n + ' ' + n + '" width="100%" height="100%" fill="' + (color || '#000') + '" shape-rendering="crispEdges">' + rects + '</svg>';
+    return renderSvg(text || 'SCREENTRA', { symbology: 'qr', color: color || '#000000', background: '#ffffff' });
+  }
+  function barcodeSvg(text, color) {
+    return renderSvg(text || 'ABC-123', { symbology: 'code128', color: color || '#000000', background: '#ffffff' });
   }
 
-  const api = { barcodeModules, barcodeSvg, qrMatrix, qrSvg };
+  const api = {
+    SYMS, symbologyOf, validatePayload, validateProps, invertedWarning, contrastRatio,
+    renderSvg, qrSvg, barcodeSvg,
+  };
   root.ScreentraCodeDraw = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

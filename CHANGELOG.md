@@ -2,9 +2,13 @@
 
 ## [Unreleased]
 
+### Added
+
+- **2D/3D code element.** One printable, label-safe, data-bound element named **2D/3D code** replaces the QR code and Barcode palette items on labels, layouts, layout pages, widget templates, and hall-pass badges. The inspector chooses QR, Data Matrix, Aztec, PDF417, Code 128, Code 39, EAN-13, UPC-A, or ITF-14, validates the payload, and can set foreground/background colors, a transparent background, QR error correction, quiet zone, and a center logo on QR, Aztec, and Data Matrix. Contrast below WCAG 4:1 or identical colors is blocked in the editor and by the API. Light-on-dark QR is allowed with a warning. Label print stays 1-bit black and white. Existing `qr` and `barcode` widgets convert to `code` on load; the server still renders the old types so unsaved labels keep the same raster. Docs: `docs/template-elements.md`.
+
 ### Changed
 
-- **Label maker uses template elements only.** Editing a label shows the shared printable palette (Text, Image, Rectangle, Line, QR code, Barcode, Date/time). Data-table fields are no longer listed as things to add: bind a field from the element inspector after choosing a **Data source**. Auto-generate is removed from the Templates UI (the API endpoint stays). The legacy Labels page editor is retired; old Labels links open Templates → Label. Existing labels still load, preview, and print through the same raster path.
+- **Label maker uses template elements only.** Editing a label shows the shared printable palette (Text, Image, Rectangle, Line, 2D/3D code, Date/time). Data-table fields are no longer listed as things to add: bind a field from the element inspector after choosing a **Data source**. Auto-generate is removed from the Templates UI (the API endpoint stays). The legacy Labels page editor is retired; old Labels links open Templates → Label. Existing labels still load, preview, and print through the same raster path.
 
 ### Added
 

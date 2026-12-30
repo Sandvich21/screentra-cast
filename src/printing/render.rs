@@ -98,13 +98,27 @@ fn draw_widget(
                 blit_image(canvas, width, height, x, y, w, h, bytes, widget)?;
             }
         }
-        "qr" => {
+        "qr" | "barcode" | "code" => {
             let payload = resolve_text(widget, req);
-            draw_qr(canvas, width, height, x, y, w, h, &payload)?;
-        }
-        "barcode" => {
-            let payload = resolve_text(widget, req);
-            draw_barcode(canvas, width, height, x, y, w, h, &payload);
+            let logo = widget
+                .props
+                .get("logo_url")
+                .or_else(|| widget.props.get("logo"))
+                .and_then(Value::as_str)
+                .and_then(|url| req.images.get(url).map(Vec::as_slice));
+            crate::code_symbol::draw_on_canvas(
+                canvas,
+                width,
+                height,
+                x,
+                y,
+                w,
+                h,
+                kind,
+                &widget.props,
+                &payload,
+                logo,
+            )?;
         }
         "datetime" | "clock" => {
             let mut text = resolve_text(widget, req);
@@ -570,7 +584,7 @@ mod tests {
             (
                 "qr",
                 vec![widget("q", "qrcode", 70.0, 70.0, 22.0, 22.0, 1, serde_json::json!({"source":"builtin","builtin_key":"record_id"}))],
-                vec![widget("q", "qr", 70.0, 70.0, 22.0, 22.0, 1, serde_json::json!({"source":"builtin","builtin_key":"record_id"}))],
+                vec![widget("q", "code", 70.0, 70.0, 22.0, 22.0, 1, serde_json::json!({"source":"builtin","builtin_key":"record_id","symbology":"qr"}))],
             ),
             (
                 "field-text",
@@ -657,6 +671,18 @@ mod tests {
         let png = raster(&widgets, &HashMap::new(), &HashMap::new());
         let (_w, _h, pixels) = decode_png_luma(&png).unwrap();
         assert!(pixels.iter().any(|p| *p == 0), "barcode should mark black pixels");
+    }
+
+    #[test]
+    fn converted_code_matches_legacy_qr_and_barcode_rasters() {
+        let mut builtins = HashMap::new();
+        builtins.insert("record_id".into(), "TESTPRNT".into());
+        let qr_legacy = [widget("q", "qr", 70.0, 70.0, 22.0, 22.0, 1, serde_json::json!({"source":"builtin","builtin_key":"record_id"}))];
+        let qr_code = [widget("q", "code", 70.0, 70.0, 22.0, 22.0, 1, serde_json::json!({"source":"builtin","builtin_key":"record_id","symbology":"qr"}))];
+        assert_eq!(raster(&qr_legacy, &HashMap::new(), &builtins), raster(&qr_code, &HashMap::new(), &builtins));
+        let bc_legacy = [widget("bc", "barcode", 8.0, 40.0, 84.0, 16.0, 1, serde_json::json!({"text":"ABC-123","source":"static"}))];
+        let bc_code = [widget("bc", "code", 8.0, 40.0, 84.0, 16.0, 1, serde_json::json!({"text":"ABC-123","source":"static","symbology":"code128"}))];
+        assert_eq!(raster(&bc_legacy, &HashMap::new(), &HashMap::new()), raster(&bc_code, &HashMap::new(), &HashMap::new()));
     }
 
     #[test]

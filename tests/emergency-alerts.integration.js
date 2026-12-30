@@ -33,7 +33,7 @@ assert(index.includes('id="emergency-cap-form"'), 'CAP feed form');
 assert(index.includes('OKC109'), 'NWS county helper example');
 assert(index.includes('id="emergency-cap-test-result"'), 'CAP test fetch result');
 assert(index.includes('Weather / CAP feeds'), 'CAP feeds heading');
-assert(index.includes('app.js?v=20261230-shared-elements'), 'app.js cache bust');
+assert(index.includes('app.js?v=20261230-2d3d-code'), 'app.js cache bust');
 assert(index.includes('emergency-admin.js?v=20261228-cap'), 'emergency admin script');
 assert(index.includes('api.js?v=20261228-cap'), 'api cache bust');
 assert.match(api, /listEmergencyAlerts/);
@@ -58,7 +58,7 @@ assert.match(css, /\.emergency-status-displayed/);
 assert.match(css, /\.emergency-webhook-secret-dialog/);
 assert.match(player, /applyEmergencyOverlay/);
 assert.match(player, /emergency-ack/);
-assert.match(playerHtml, /player.js\?v=20261230-shared-elements/);
+assert.match(playerHtml, /player.js\?v=20261230-2d3d-code/);
 assert.match(app, /EmergencyAdmin\.load/);
 assert.match(app, /refreshEmergencyBanner/);
 
