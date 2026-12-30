@@ -4880,6 +4880,8 @@ ${targetSection}
         if (type === 'date') { base.width = 210; base.height = 72; base.type = 'variable_text'; base.props = { label: 'Date Text', variable_source: 'date', variable_key: 'full_date', display_mode: 'text', default_text: 'Monday, Jan 1', day_offset: 0, weather_day_offset: 0, color: '#ffffff', font_size: 24, align: 'center' }; }
         if (type === 'image') { base.width = 160; base.height = 110; base.props = { url: '', alt: 'Image', fit: 'contain', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0 }; }
         if (type === 'rectangle') { base.width = 220; base.height = 120; base.props = { color: '#1e293b', opacity: 100, shape: 'rectangle', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0 }; }
+        if (type === 'qr') { base.width = 120; base.height = 120; base.props = { text: 'SCREENTRA', source: 'static', color: '#000000' }; }
+        if (type === 'barcode') { base.width = 220; base.height = 72; base.props = { text: 'ABC-123', source: 'static', symbology: 'code128', color: '#000000' }; }
         return base;
     },
 
@@ -5011,6 +5013,12 @@ ${targetSection}
             content = props.hide_if_empty && sampleHasNoData ? '' : (iconUrl ? `<img src="${esc(iconUrl)}" alt="" class="tpl-visual-output-img">` : (alertIconHtml || `<span class="tpl-visual-output-icon">${esc(splitIcon ? `${defaultWeatherIcon(morningCode)} → ${defaultWeatherIcon(code)}` : (source === 'weather' ? defaultWeatherIcon(code) : (props.default_text || '🌤️')))}</span>`));
         } else if (el.type === 'image') {
             content = props.url ? `<img src="${esc(props.url)}" alt="${esc(props.alt || '')}" class="tpl-visual-output-img" style="width:100%;height:100%;object-fit:${imageFit};border-radius:${imageRadiusCss};">` : '';
+        } else if (el.type === 'qr') {
+            const payload = window.ElementRegistry ? ElementRegistry.displayText(props) : (props.text || 'SCREENTRA');
+            content = window.ScreentraCodeDraw ? ScreentraCodeDraw.qrSvg(payload, props.color || '#000000') : esc(payload);
+        } else if (el.type === 'barcode') {
+            const payload = window.ElementRegistry ? ElementRegistry.displayText(props) : (props.text || 'ABC-123');
+            content = window.ScreentraCodeDraw ? ScreentraCodeDraw.barcodeSvg(payload, props.color || '#000000') : esc(payload);
         } else if (el.type === 'weather') {
             content = '';
         } else if (el.type === 'calendar') {
@@ -5170,7 +5178,7 @@ ${targetSection}
         const esc = (v) => String(v == null ? '' : v).replace(/[&<>"'`]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;",'`':'&#96;'}[c]));
         const topLabel = document.getElementById('tpl-el-top-label');
         if (topLabel) {
-            const typeLabels = { text: 'Text', variable_text: 'Variable Text', variable_icon: 'Variable Icon', variable: 'Variable Icon', date: 'Variable Text', image: 'Image', rectangle: 'Shape' };
+            const typeLabels = { text: 'Text', variable_text: 'Variable Text', variable_icon: 'Variable Icon', variable: 'Variable Icon', date: 'Variable Text', image: 'Image', rectangle: 'Shape', qr: 'QR code', barcode: 'Barcode' };
             const elementLabel = typeLabels[el.type] || 'Element';
             const valueLabel = props.variable_key ? String(props.variable_key).replace(/_/g, ' ') : '';
             topLabel.textContent = valueLabel ? `${elementLabel} · ${valueLabel}` : elementLabel;
@@ -5197,7 +5205,7 @@ ${targetSection}
 
         // ── Text fields ──
         const textBox = document.getElementById('tpl-text-props');
-        const isText = el.type === 'text';
+        const isText = el.type === 'text' || el.type === 'qr' || el.type === 'barcode';
         const isVariable = ['variable_text','variable_icon','variable','date'].includes(el.type);
         if (textBox) {
             if (isText) {
@@ -5205,13 +5213,19 @@ ${targetSection}
                   <div class="tpl-element-row full"><label>Text<input type="text" data-tpl-prop="text" value="${esc(props.text||'')}" placeholder="Enter text..."></label></div>
                   <div class="tpl-element-row"><label>Font Size<input type="number" min="1" data-tpl-prop="font_size" value="${Number(props.font_size)||24}"></label><label>Text Color<input type="color" data-tpl-prop="color" value="${esc(props.color||'#ffffff')}"></label></div>
                   <div class="tpl-element-row full"><label>Align<select data-tpl-prop="align"><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option></select></label></div>
+                  <div class="tpl-element-row full"><label>Display binding<select data-tpl-prop="source"><option value="static">Static text</option><option value="field">Data table field</option><option value="builtin">Built-in</option></select></label></div>
+                  <div class="tpl-element-row full"><label>Field key<input type="text" data-tpl-prop="field_key" value="${esc(props.field_key||'')}"></label></div>
+                  <div class="tpl-element-row"><label>Prefix<input type="text" data-tpl-prop="prefix" value="${esc(props.prefix||'')}"></label><label>Suffix<input type="text" data-tpl-prop="suffix" value="${esc(props.suffix||'')}"></label></div>
+                  <div class="tpl-element-row full"><label><input type="checkbox" data-tpl-prop="autofit" ${props.autofit ? 'checked' : ''}> Shrink text to fit</label></div>
                 `;
                 const alignSelect = textBox.querySelector('[data-tpl-prop="align"]');
                 if (alignSelect) alignSelect.value = props.align || 'center';
+                const sourceSelect = textBox.querySelector('[data-tpl-prop="source"]');
+                if (sourceSelect) sourceSelect.value = props.source || 'static';
                 textBox.querySelectorAll('[data-tpl-prop]').forEach(inp => {
                     const updateTextProp = () => {
                         const k = inp.dataset.tplProp;
-                        const v = inp.type === 'number' ? Number(inp.value)||0 : inp.value;
+                        const v = inp.type === 'checkbox' ? inp.checked : (inp.type === 'number' ? Number(inp.value)||0 : inp.value);
                         el.props[k] = v;
                         this._renderTemplateCanvas();
                         this._updateRawPropsView && this._updateRawPropsView();

@@ -397,6 +397,10 @@ fn draw_widget_bw(
             draw_qr(canvas, width, height, x, y, w, h, &payload)?;
         }
         "qr" => {}
+        "barcode" => {
+            let payload = resolve_text(&props, builtins);
+            draw_text(canvas, width, height, x, y, w, h, &payload, &props)?;
+        }
         _ => {
             let text = resolve_text(&props, builtins);
             draw_text(canvas, width, height, x, y, w, h, &text, &props)?;

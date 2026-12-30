@@ -185,6 +185,7 @@ async function withPage(origin, fn) {
         elements: document.querySelectorAll('#tpl-preview .tpl-visual-element').length,
         form: getComputedStyle(document.getElementById('tpl-page-form')).display,
         canvasWidth: document.querySelector('#tpl-preview .tpl-visual-canvas') && document.querySelector('#tpl-preview .tpl-visual-canvas').style.width,
+        palette: [...document.querySelectorAll('#tpl-element-palette [data-tpl-add]')].map((b) => b.dataset.tplAdd),
       }))()`);
 
       await session.evaluate(`document.querySelector('#templates-tabs [data-tab="page"]').click()`);
@@ -226,6 +227,10 @@ async function withPage(origin, fn) {
           width: box && box.width,
           text: !!document.getElementById('insp-text'),
           tools: document.getElementById('templates-label-tools') && !document.getElementById('templates-label-tools').hidden,
+          fieldMenu: !!document.getElementById('templates-label-fields'),
+          bind: !!document.querySelector('[data-bind-inspector]'),
+          source: !!document.getElementById('insp-source'),
+          palette: [...document.querySelectorAll('#templates-palette [data-add]')].map((b) => b.dataset.add),
         };
       })()`);
 
@@ -251,6 +256,7 @@ async function withPage(origin, fn) {
     assert.strictEqual(result.widget.visual, true, 'widget template uses native visual canvas');
     assert.strictEqual(result.widget.host, false, 'widget template is not replaced by CanvasHost');
     assert.ok(result.widget.elements >= 3, 'widget template elements render');
+    assert.ok(result.widget.palette.includes('qr') && result.widget.palette.includes('barcode'), 'widget templates can add QR and barcode');
     assert.strictEqual(result.widget.form, 'flex');
     assert.ok(result.page.widgets >= 2, 'layout page widgets render');
     assert.ok(result.page.aspect > 1.5 && result.page.aspect < 2.0, 'layout page canvas stays landscape 16:9, got ' + result.page.aspect);
@@ -262,6 +268,10 @@ async function withPage(origin, fn) {
     assert.ok(result.label.width >= 280, 'label canvas is wide enough to edit, got ' + result.label.width);
     assert.ok(result.label.text, 'label inspector shows text controls');
     assert.ok(result.label.tools, 'label tools visible');
+    assert.strictEqual(result.label.fieldMenu, false, 'label editor has no separate field menu');
+    assert.ok(result.label.bind && result.label.source, 'data binding is an inspector property');
+    assert.ok(result.label.palette.includes('text') && result.label.palette.includes('qr') && result.label.palette.includes('barcode'), 'label palette uses shared printable elements');
+    assert.ok(!result.label.palette.includes('video') && !result.label.palette.includes('camera'), 'live widgets stay off the label palette');
     assert.strictEqual(result.rotated.rot, '90', 'rotation control sticks');
     assert.match(result.rotated.rulers, /991 × 306 dots/);
     assert.ok(result.rotated.aspect > 2.5, 'rotated DK-1201 canvas is landscape, got ' + result.rotated.aspect);

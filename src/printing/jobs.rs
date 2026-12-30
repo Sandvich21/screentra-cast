@@ -203,7 +203,7 @@ fn parse_geom(v: &DVal) -> f32 {
     v.s().parse::<f32>().ok().or_else(|| v.int().map(|n| n as f32)).unwrap_or(0.0)
 }
 
-pub async fn load_template(repo: &ClientRepository, layout_id: &str) -> Result<Value, String> {
+pub async fn load_template_raw(repo: &ClientRepository, layout_id: &str) -> Result<Value, String> {
     let rows = q(
         repo,
         "SELECT t.layout_id, t.table_id, t.size_id, t.rotation, t.length_mode, t.continuous_length_mm::text, t.monochrome_preview::int, t.options_json, l.name, l.items
@@ -213,7 +213,7 @@ pub async fn load_template(repo: &ClientRepository, layout_id: &str) -> Result<V
     let r = rows.first().ok_or("label template not found")?;
     let widgets = q(repo, "SELECT id, widget_type, x::text, y::text, w::text, h::text, z, props FROM widgets WHERE layout_id = ?1 ORDER BY z, id", &[DVal::t(layout_id)]).await?;
     let bindings = q(repo, "SELECT widget_id, source, field_id, builtin_key, format, prefix FROM label_bindings WHERE layout_id = ?1", &[DVal::t(layout_id)]).await?;
-    Ok(json!({
+    let template = json!({
         "layout_id": r[0].s(),
         "table_id": r[1].text(),
         "size_id": r[2].text(),
@@ -236,7 +236,22 @@ pub async fn load_template(repo: &ClientRepository, layout_id: &str) -> Result<V
             "widget_id": b[0].s(), "source": b[1].s(), "field_id": b[2].text(),
             "builtin_key": b[3].text(), "format": b[4].text(), "prefix": b[5].text(),
         })).collect::<Vec<_>>(),
-    }))
+    });
+    Ok(template)
+}
+
+pub async fn load_template(repo: &ClientRepository, layout_id: &str) -> Result<Value, String> {
+    let mut template = load_template_raw(repo, layout_id).await?;
+    let mut field_keys = HashMap::new();
+    if let Some(tid) = template["table_id"].as_str() {
+        if let Ok(rows) = q(repo, "SELECT id, field_key FROM data_fields WHERE table_id = ?1", &[DVal::t(tid)]).await {
+            for row in rows {
+                field_keys.insert(row[0].s(), row[1].s());
+            }
+        }
+    }
+    crate::printing::convert::convert_legacy_label(&mut template, &field_keys);
+    Ok(template)
 }
 
 async fn render_for_printer(
@@ -303,23 +318,22 @@ pub async fn render_template(
         builtins.insert("client_name".into(), "Test print".into());
         builtins.insert("record_id".into(), "TESTPRNT".into());
     }
-    let field_keys = if let Some(tid) = table_id.or(template["table_id"].as_str()) {
+    let field_key_rows = if let Some(tid) = table_id.or(template["table_id"].as_str()) {
         q(repo, "SELECT id, field_key FROM data_fields WHERE table_id = ?1", &[DVal::t(tid)]).await.unwrap_or_default()
     } else { Vec::new() };
+    let field_keys: Vec<(String, String)> = field_key_rows.iter().map(|r| (r[0].s(), r[1].s())).collect();
+    let mut field_map = HashMap::new();
+    for (id, key) in &field_keys {
+        field_map.insert(id.clone(), key.clone());
+    }
+    let mut converted = template.clone();
+    crate::printing::convert::convert_legacy_label(&mut converted, &field_map);
     let mut widgets = Vec::new();
-    if let Some(list) = template["widgets"].as_array() {
+    if let Some(list) = converted["widgets"].as_array() {
         for w in list {
             let mut props = w["props"].clone();
-            if let Some(binding) = template["bindings"].as_array().and_then(|bs| bs.iter().find(|b| b["widget_id"] == w["id"])) {
-                props["source"] = binding["source"].clone();
-                if let Some(fid) = binding["field_id"].as_str() {
-                    if let Some(row) = field_keys.iter().find(|r| r[0].s() == fid) {
-                        props["field_key"] = json!(row[1].s());
-                    }
-                }
-                if let Some(key) = binding["builtin_key"].as_str() { props["builtin_key"] = json!(key); }
-                if let Some(fmt) = binding["format"].as_str() { props["format"] = json!(fmt); }
-                if let Some(prefix) = binding["prefix"].as_str() { props["prefix"] = json!(prefix); }
+            if let Some(binding) = converted["bindings"].as_array().and_then(|bs| bs.iter().find(|b| b["widget_id"] == w["id"])) {
+                crate::printing::convert::merge_bindings_for_render(&mut props, binding, &field_keys);
             }
             widgets.push(RenderWidget {
                 id: w["id"].as_str().unwrap_or("").into(),
