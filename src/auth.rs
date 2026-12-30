@@ -57,6 +57,12 @@ pub enum AuthRepository {
 }
 
 impl AuthRepository {
+    pub(crate) fn postgres_store(&self) -> Arc<PostgresStore> {
+        match self {
+            Self::Postgres(db) => db.clone(),
+        }
+    }
+
     async fn find_active_user_credentials(
         &self,
         username: &str,

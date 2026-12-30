@@ -72,7 +72,7 @@ They are **registered in `src/postgres.rs`**: `include_str!` constants plus
 the ordered list in `schema_migrations()`. Start-up applies any id missing
 from the `schema_migrations` ledger.
 
-On this base the latest registered id is **`0046_camera_widget_rtsp`**. Always
+On this base the latest registered id is **`0047_show_emergency_page`**. Always
 list `migrations/postgres/` and `schema_migrations()` on the **current** base
 before adding one; another PR may have taken the next number.
 
@@ -85,6 +85,22 @@ Rules:
 - Keep legacy e-sign migrations `0010`–`0013`, `0015`, `0016` unchanged
   (`LEGACY_ESIGN_MIGRATIONS`).
 - Describe the migration in the PR and in `CHANGELOG.md` Unreleased.
+
+## Settings
+
+Global settings live in `server_runtime_state` and are documented in
+`docs/settings.md`. The **Show Emergency page** toggle
+(`show_emergency_page`, migration `0047_show_emergency_page`) defaults off
+on a fresh install and on for the first upgrade that introduces the key.
+
+Once a setting has a value, updates must **never** change it. Write a
+default only when the key is absent. No later migration, release, restart,
+re-seed, settings reset, or installer step may overwrite an existing value.
+Tests must cover that an upgrade, restart, or re-seed preserves a user-set
+value, both on and off.
+
+Hiding the Emergency page must not stop configured CAP/NWS feeds, webhooks,
+active alerts, or player overlays. Emergency APIs stay permission-checked.
 
 ## Backward compatibility with older players
 

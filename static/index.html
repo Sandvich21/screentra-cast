@@ -3,7 +3,7 @@
 <head><meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>Digital Signage — Layout Editor</title>
-    <link rel="stylesheet" href="/css/main.css?v=20261228-cap">
+    <link rel="stylesheet" href="/css/main.css?v=20261230-emergency-page">
     <link rel="stylesheet" href="/css/editor.css?v=20261222-widget-data-scope">
     <link rel="stylesheet" href="/css/interactive-widgets.css?v=20261223-required-fields">
     <link rel="stylesheet" href="/css/interactive-editor.css?v=20261222-data-pill-all">
@@ -46,6 +46,11 @@
         <input id="auth-setup-password" name="password" type="password" class="auth-login-input" autocomplete="new-password" required minlength="12" />
         <label class="auth-login-label" for="auth-setup-confirm">Confirm password</label>
         <input id="auth-setup-confirm" name="confirm_password" type="password" class="auth-login-input" autocomplete="new-password" required minlength="12" />
+        <label class="auth-login-label" for="auth-setup-show-emergency" style="display:flex;align-items:center;gap:.45rem;font-weight:500;">
+          <input id="auth-setup-show-emergency" name="show_emergency_page" type="checkbox" />
+          <span>Show Emergency page</span>
+        </label>
+        <p class="auth-login-hint">Leave this off unless this server will use the Emergency page. Feeds, webhooks, and active alerts still work when the page is hidden.</p>
         <div class="auth-login-actions">
           <button type="submit" class="btn btn-primary">Create administrator</button>
           <span id="auth-setup-error" class="auth-login-error" hidden></span>
@@ -115,7 +120,7 @@
                 <li class="nav-link" data-page="displays">
                     <span class="nav-icon">📺</span><span class="nav-text">Connected Clients</span>
                 </li>
-                <li class="nav-link" data-page="emergency">
+                <li class="nav-link" id="nav-emergency" data-page="emergency">
                     <span class="nav-icon">🚨</span><span class="nav-text">Emergency</span>
                 </li>
                 <li class="nav-link" data-page="printers">
@@ -668,7 +673,25 @@
 
             <div id="page-hall-pass" class="page"></div>
 
+            <div id="page-not-found" class="page">
+                <div class="page-header emergency-disabled-header">
+                    <div>
+                        <h1>Not found</h1>
+                        <p>This page is not available.</p>
+                    </div>
+                </div>
+            </div>
+
             <div id="page-emergency" class="page">
+                <div id="emergency-page-disabled" class="emergency-page-disabled" hidden>
+                    <div class="page-header emergency-disabled-header">
+                        <div>
+                            <h1>Emergency</h1>
+                            <p>The Emergency page is disabled in Settings. An administrator can turn <strong>Show Emergency page</strong> back on under System. Configured feeds, webhooks, and any active alert keep working while the page is hidden.</p>
+                        </div>
+                    </div>
+                </div>
+                <div id="emergency-page-body">
                 <div class="page-header">
                     <h1>Emergency</h1>
                     <p>Trigger a full-screen overlay on targeted displays. Delivery happens on the next player check-in.</p>
@@ -856,6 +879,7 @@
                         </div>
                     </div>
                 </div>
+                </div>
             </div>
 
             <div id="page-printers" class="page">
@@ -897,6 +921,22 @@
                 </div>
                 <div id="system-info" class="system-grid system-status-grid">
                     <p>Loading system info...</p>
+                </div>
+
+                <div class="sys-card" id="emergency-page-settings-card" style="padding:1rem 1.25rem; margin-top:1rem;">
+                    <h3 style="margin:0 0 0.5rem 0; font-size:1rem;">Settings</h3>
+                    <p style="margin:0 0 0.75rem 0; font-size:0.85rem; color:var(--text-dim,#888);">
+                        Choose whether the core Emergency page appears in the dashboard. Hiding the page does not stop CAP/NWS feeds, webhooks, or an active alert. Displays still show an emergency overlay.
+                    </p>
+                    <label style="display:flex; align-items:center; gap:0.45rem; cursor:pointer;">
+                        <input type="checkbox" id="show-emergency-page-toggle">
+                        <span>Show Emergency page</span>
+                    </label>
+                    <div id="emergency-page-settings-warning" class="emergency-page-settings-warning" hidden></div>
+                    <div style="margin-top:0.75rem; display:flex; gap:0.75rem; align-items:center; flex-wrap:wrap;">
+                        <button type="button" id="btn-emergency-page-settings-save" class="btn btn-secondary">Save Emergency page setting</button>
+                        <span id="emergency-page-settings-status" style="font-size:0.8rem; color:var(--text-dim,#888);">Loading…</span>
+                    </div>
                 </div>
 
                 <div class="sys-card" id="maintenance-read-only-card" style="padding:1rem 1.25rem; margin-top:1rem;">
@@ -1548,11 +1588,11 @@
       </button>
     </div>
 
-    <script defer src="/js/auth.js?v=20261105130000-stepup-http-fix"></script>
-    <script defer src="/js/permissions.js?v=20261228-approvals"></script>
+    <script defer src="/js/auth.js?v=20261230-emergency-page"></script>
+    <script defer src="/js/permissions.js?v=20261230-emergency-page"></script>
     <script defer src="/js/approvals.js?v=20261228-approvals"></script>
     <script defer src="/js/traffic-runtime.js?v=20261011140500-manual-traffic-closure-classification"></script>
-    <script defer src="/js/api.js?v=20261228-cap"></script>
+    <script defer src="/js/api.js?v=20261230-emergency-page"></script>
     <script src="/js/filebrowser.js?v=1789404930"></script>
     
     <script src="/js/weather-icons.js?v=1791477110-alert-condition-icons"></script>
@@ -1591,7 +1631,7 @@
 <script defer src="/js/templates-page.js?v=20261229-hallpass"></script>
 <script defer src="/js/hall-pass-admin.js?v=20261229-hallpass"></script>
 <script defer src="/js/emergency-admin.js?v=20261228-cap"></script>
-<script defer src="/js/app.js?v=20261229-hallpass"></script>
+<script defer src="/js/app.js?v=20261230-emergency-page"></script>
 <script defer src="/js/data-tables.js?v=20261226-gdir-system"></script>
 
 <script src="/js/ripley-link-guard.js?v=1789404930"></script>

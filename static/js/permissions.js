@@ -37,6 +37,7 @@
       if (page === 'system' && state.role === 'contributor') allowed = false;
       if (page === 'schedules' && !can('manage_schedules') && state.role === 'contributor') allowed = false;
       if (page === 'approvals') allowed = can('approve_layouts') || can('submit_layout_approval') || can('manage_layouts');
+      if (page === 'emergency' && root.EmergencyPageSettings && root.EmergencyPageSettings.enabled === false) allowed = false;
       link.hidden = !allowed;
       link.style.display = allowed ? '' : 'none';
     });

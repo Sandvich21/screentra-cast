@@ -1906,6 +1906,19 @@ html[data-theme="classic"] {
 .emergency-active-banner[hidden] { display: none; }
 .emergency-active-banner strong { color: #fff; }
 .emergency-active-banner a { color: #fecaca; }
+.emergency-page-disabled { padding: .25rem 0 1rem; }
+.emergency-disabled-header { display: block; }
+.emergency-disabled-header p { margin: .4rem 0 0; color: var(--text-dim, #888); max-width: 52rem; }
+.emergency-page-settings-warning {
+  margin-top: .75rem;
+  padding: .65rem .75rem;
+  border-radius: 8px;
+  border: 1px solid rgba(245, 158, 11, .45);
+  background: rgba(120, 53, 15, .35);
+  color: #fde68a;
+  font-size: .85rem;
+}
+.emergency-page-settings-warning[hidden] { display: none; }
 .emergency-card {
   background: var(--bg-card, #161b22);
   border: 1px solid var(--border, #30363d);

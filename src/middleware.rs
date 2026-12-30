@@ -468,6 +468,13 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     if path == "/api/me" {
         return "viewer";
     }
+    if path == "/api/settings" {
+        return if is_unsafe_method(method) {
+            "server_admin"
+        } else {
+            "viewer"
+        };
+    }
     if path == "/api/scope-catalog" {
         return "manage_users";
     }
@@ -963,6 +970,8 @@ mod authorization_tests {
         assert!(!role_has_capability("contributor", "control_displays"));
         assert!(!role_has_capability("contributor", "manage_users"));
         assert_eq!(required_capability("/api/me", "GET"), "viewer");
+        assert_eq!(required_capability("/api/settings", "GET"), "viewer");
+        assert_eq!(required_capability("/api/settings", "PUT"), "server_admin");
     }
 
     #[test]

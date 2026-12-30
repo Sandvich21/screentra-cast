@@ -165,12 +165,17 @@
                 configurable: true, enumerable: false, writable: true,
             });
             Object.defineProperty(apiObj, 'createInitialAdmin', {
-                value: async function (username, displayName, password) {
+                value: async function (username, displayName, password, showEmergencyPage) {
                     const res = await _realFetch('/api/setup', {
                         method: 'POST',
                         headers: { 'Content-Type': 'application/json' },
                         credentials: 'same-origin',
-                        body: JSON.stringify({ username, display_name: displayName, password }),
+                        body: JSON.stringify({
+                            username,
+                            display_name: displayName,
+                            password,
+                            show_emergency_page: !!showEmergencyPage,
+                        }),
                     });
                     const data = await readAuthJsonBounded(res).catch(() => null);
                     if (!res.ok) {

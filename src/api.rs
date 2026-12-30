@@ -133,7 +133,11 @@ impl RuntimeState {
         configured_repository_backend()?;
         crate::postgres::apply_initial_schema().await?;
         let store = Arc::new(crate::postgres::PostgresStore::connect().await?);
-        Ok(Self::postgres(store))
+        let state = Self::postgres(store);
+        crate::emergency_page::ensure_default(&state.client_repository())
+            .await
+            .map_err(|error| format!("emergency page setting: {error}"))?;
+        Ok(state)
     }
 
     /// Every repository on one PostgreSQL store.
@@ -2364,6 +2368,12 @@ pub fn router(runtime_state: RuntimeState) -> Router {
         )
         .route("/api/audit", get(list_audit_events_handler))
         .route("/api/me", get(get_me))
+        .route(
+            "/api/settings",
+            get(crate::emergency_page::get_settings)
+                .put(crate::emergency_page::put_settings)
+                .layer(DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/scope-catalog", get(get_scope_catalog))
         // System time
         .route("/api/system/time", get(get_system_time))
@@ -7807,6 +7817,8 @@ struct InitialAdminRequest {
     #[serde(default)]
     display_name: Option<String>,
     password: String,
+    #[serde(default)]
+    show_emergency_page: Option<bool>,
 }
 
 async fn setup_status(
@@ -7817,8 +7829,13 @@ async fn setup_status(
         .count_active_admins()
         .await
         .map_err(|_| internal_server_error())?;
+    let repository = ClientRepository::Postgres(state.repository.postgres_store());
+    let show_emergency_page = crate::emergency_page::is_enabled(&repository)
+        .await
+        .unwrap_or(false);
     Ok(AxumJson(serde_json::json!({
         "setup_required": active_admins == 0,
+        "show_emergency_page": show_emergency_page,
     })))
 }
 
@@ -7871,12 +7888,20 @@ async fn create_initial_admin(
         .create_session(&token, &username, expires_at)
         .await
         .map_err(|_| internal_server_error())?;
+    let repository = ClientRepository::Postgres(state.repository.postgres_store());
+    let show_emergency_page = crate::emergency_page::apply_setup_choice(
+        &repository,
+        payload.show_emergency_page,
+    )
+    .await
+    .map_err(|_| internal_server_error())?;
     Ok(AxumJson(serde_json::json!({
         "token": token,
         "expires_in": state.auth.ttl_seconds(),
         "username": username,
         "role": "admin",
         "setup_required": false,
+        "show_emergency_page": show_emergency_page,
     })))
 }
 
@@ -8022,12 +8047,16 @@ async fn get_me(
     let filter = crate::scope::load_filter(&repository, &principal)
         .await
         .map_err(|_| internal_server_error())?;
+    let show_emergency_page = crate::emergency_page::is_enabled(&repository)
+        .await
+        .unwrap_or(false);
     Ok(AxumJson(serde_json::json!({
         "username": principal.username,
         "role": principal.role,
         "scopes": filter.scopes,
         "capabilities": filter.capabilities(),
         "unrestricted": filter.is_unrestricted(),
+        "show_emergency_page": show_emergency_page,
     })))
 }
 
