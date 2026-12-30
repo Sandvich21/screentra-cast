@@ -52,7 +52,6 @@
             <button type="button" data-new="page-signage">New layout page template (Signage)</button>
             <button type="button" data-new="page-interactive">New layout page template (Interactive)</button>
             <button type="button" data-new="label">New label template</button>
-            <button type="button" data-new="label-auto">Auto-generate label</button>
             <button type="button" data-new="hall-pass" id="tpl-new-hall-pass" hidden>New E-Paper Hall Pass</button>
           </div>
         </div>`);
@@ -85,7 +84,7 @@
             <button type="button" class="btn btn-secondary btn-sm" id="templates-create-layout" hidden>Create layout from template</button>
             <span id="templates-label-tools" hidden>
               <label>Size <select id="templates-label-size"></select></label>
-              <label>Table <select id="templates-label-table"><option value="">None</option></select></label>
+              <label>Data source <select id="templates-label-table" title="Data table used when an element binds to a field"><option value="">None</option></select></label>
               <label>Rotation <select id="templates-label-rot"><option value="0">0°</option><option value="90">90°</option></select></label>
               <label><input type="checkbox" id="templates-label-mono"> Monochrome preview</label>
               <button type="button" class="btn btn-secondary btn-sm" id="templates-label-preview">Preview with sample</button>
@@ -174,6 +173,19 @@
     });
   }
 
+  function widgetPaletteVisible() {
+    if (S.current && S.current.type && S.current.type !== 'widget') return false;
+    return S.tab === 'widget' || S.tab === 'all' || !S.tab;
+  }
+
+  function syncWidgetPalette() {
+    const palette = document.getElementById('tpl-element-palette');
+    if (!palette) return;
+    const show = widgetPaletteVisible();
+    palette.hidden = !show;
+    palette.style.display = show ? '' : 'none';
+  }
+
   function showWidgetEditor(show) {
     const widgetEditor = document.getElementById('tpl-page-editor');
     const shared = document.getElementById('templates-shared-editor');
@@ -181,6 +193,7 @@
     if (widgetEditor) widgetEditor.style.display = show ? 'flex' : 'none';
     if (legacySearch) legacySearch.style.display = 'none';
     if (shared) { shared.hidden = show; shared.style.display = show ? 'none' : 'flex'; }
+    syncWidgetPalette();
   }
 
   async function openItem(type, id) {
@@ -288,9 +301,9 @@
     document.getElementById('templates-label-mono').checked = converted.monochrome_preview !== false;
     const rollback = document.getElementById('templates-label-rollback');
     if (rollback) rollback.hidden = !(converted.options && converted.options.legacy_label_snapshot);
-    document.getElementById('templates-palette').innerHTML = window.ElementRegistry
+    document.getElementById('templates-palette').innerHTML = '<span class="templates-palette-label">Label elements</span>' + (window.ElementRegistry
       ? ElementRegistry.paletteHtml('label')
-      : ['text', 'image', 'qr', 'barcode', 'rectangle', 'line', 'datetime'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('');
+      : ['text', 'image', 'qr', 'barcode', 'rectangle', 'line', 'datetime'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join(''));
     applyLabelCanvas((converted.widgets || []).map((wd) => Object.assign({}, wd)));
     bindSharedChrome();
     bindPalette();
@@ -403,8 +416,8 @@
         ${canBind ? `<label>Content source <select id="insp-source"><option value="static" ${source === 'static' || !source ? 'selected' : ''}>Static text</option><option value="field" ${source === 'field' ? 'selected' : ''}>Data table field</option><option value="builtin" ${source === 'builtin' ? 'selected' : ''}>Built-in</option></select></label>
         <label>Prefix <input id="insp-prefix" value="${esc(p.prefix || '')}"></label>
         <label>Suffix <input id="insp-suffix" value="${esc(p.suffix || '')}"></label>
-        <label>Field <select id="insp-field"><option value="">None</option>${S.fields.map((f) => `<option value="${esc(f.id)}" data-key="${esc(f.key || f.field_key)}" ${p.field_id === f.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></label>
-        <label>Built-in <select id="insp-built"><option value="">None</option><option value="submitted_at" ${p.builtin_key === 'submitted_at' ? 'selected' : ''}>Submitted date/time</option><option value="record_id" ${p.builtin_key === 'record_id' ? 'selected' : ''}>Short record id</option><option value="client_name" ${p.builtin_key === 'client_name' ? 'selected' : ''}>Client/kiosk name</option></select></label>
+        ${source === 'field' ? `<label>Field <select id="insp-field"><option value="">None</option>${S.fields.map((f) => `<option value="${esc(f.id)}" data-key="${esc(f.key || f.field_key)}" ${p.field_id === f.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></label>${S.fields.length ? '' : '<p class="tpl-field-help">Choose a data source above to bind a field.</p>'}` : ''}
+        ${source === 'builtin' ? `<label>Built-in <select id="insp-built"><option value="">None</option><option value="submitted_at" ${p.builtin_key === 'submitted_at' ? 'selected' : ''}>Submitted date/time</option><option value="record_id" ${p.builtin_key === 'record_id' ? 'selected' : ''}>Short record id</option><option value="client_name" ${p.builtin_key === 'client_name' ? 'selected' : ''}>Client/kiosk name</option></select></label>` : ''}
         <label>Date format <select id="insp-fmt"><option value="" ${!p.format ? 'selected' : ''}>raw</option><option value="short_datetime" ${p.format === 'short_datetime' ? 'selected' : ''}>short_datetime</option><option value="date_only" ${p.format === 'date_only' ? 'selected' : ''}>date_only</option><option value="time_24" ${p.format === 'time_24' ? 'selected' : ''}>time_24</option></select></label>` : ''}
         <label>Font size <input id="insp-size" type="number" value="${esc(p.font_size || 18)}"></label>
         <label><input id="insp-bold" type="checkbox" ${p.bold ? 'checked' : ''}> Bold</label>
@@ -463,6 +476,7 @@
       const fmt = document.getElementById('insp-fmt'); if (fmt) p.format = fmt.value;
       const src = document.getElementById('insp-src'); if (src) { p.url = src.value; p.src = src.value; }
       const fill = document.getElementById('insp-fill'); if (fill) p.fill = fill.checked;
+      const prevSource = p.source || 'static';
       const sourceSel = document.getElementById('insp-source'); if (sourceSel) p.source = sourceSel.value;
       if (S.current && S.current.type === 'hall_pass') {
         const built = document.getElementById('insp-built');
@@ -484,12 +498,16 @@
           p.field_key = '';
         } else if (p.source === 'static' || !p.source) {
           p.source = 'static';
+          p.field_id = '';
+          p.field_key = '';
+          p.builtin_key = '';
         }
         S.current.label.widgets = S.host.getWidgets();
         S.current.label.bindings = window.ElementRegistry ? ElementRegistry.bindingsFromWidgets(S.current.label.widgets) : (S.current.label.bindings || []);
       }
       S.dirty = true;
       S.host.render();
+      if (sourceSel && (p.source || 'static') !== prevSource) renderModeInspector();
     };
     ['insp-text', 'insp-prefix', 'insp-suffix', 'insp-size', 'insp-bold', 'insp-autofit', 'insp-align', 'insp-fmt', 'insp-source', 'insp-field', 'insp-built', 'insp-src', 'insp-fill'].forEach((id) => {
       const el = document.getElementById(id); if (el) el.onchange = apply;
@@ -643,21 +661,6 @@
       await openItem('hall_pass', t.id);
       return;
     }
-    if (kind === 'label-auto') {
-      setTab('label');
-      showWidgetEditor(false);
-      const tables = S.tables.length ? S.tables : ((await api('GET', '/api/data/tables').catch(() => ({ tables: [] }))).tables || []);
-      S.tables = tables;
-      const table_id = tables[0] && tables[0].id;
-      if (!table_id) { alert('Create a data table first.'); return; }
-      const detail = await api('GET', '/api/data/tables/' + encodeURIComponent(table_id));
-      const t = await api('POST', '/api/label-templates/auto-generate', {
-        table_id, field_ids: (detail.fields || []).map((f) => f.id), title: 'VISITOR',
-        show_datetime: true, validity_text: 'VALID TODAY ONLY', qr: true, logo: false, size_id: 'dk-1201',
-      });
-      await refreshList();
-      await openItem('label', t.layout_id);
-    }
   }
 
   function setTab(tab) {
@@ -665,8 +668,7 @@
     document.querySelectorAll('#templates-tabs [data-tab]').forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === tab));
     const filter = document.getElementById('tpl-page-filter');
     if (filter) filter.style.display = tab === 'widget' || tab === 'all' ? '' : 'none';
-    const palette = document.getElementById('tpl-element-palette');
-    if (palette) palette.style.display = tab === 'widget' || tab === 'all' ? '' : 'none';
+    syncWidgetPalette();
     renderList();
   }
 

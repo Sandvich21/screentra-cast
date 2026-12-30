@@ -33,7 +33,7 @@ const labelTemplate = {
   name: 'Visitor badge',
   size_id: 'dk-1201',
   rotation: 0,
-  table_id: null,
+  table_id: 'visitors',
   monochrome_preview: true,
   widgets: [
     { id: 'title', widget_type: 'text', x: 5, y: 5, w: 90, h: 12, z: 1, props: { text: 'VISITOR', font_size: 22, align: 'center' } },
@@ -80,6 +80,9 @@ function serve(hallPassOn) {
       if (p === '/api/widget-presets/' + widgetPreset.id) return send(res, 200, widgetPreset);
       if (p === '/api/templates') return send(res, 200, [{ id: pageTemplate.id, name: pageTemplate.name }]);
       if (p === '/api/templates/' + pageTemplate.id) return send(res, 200, pageTemplate);
+      if (p === '/api/label-templates' && req.method === 'POST') {
+        return send(res, 201, { layout_id: 'label-new', name: 'New label', size_id: 'dk-1201', widgets: [{ id: 'title-new', widget_type: 'text', x: 5, y: 5, w: 90, h: 12, z: 1, props: { text: 'VISITOR', font_size: 22, align: 'center' } }], bindings: [] });
+      }
       if (p === '/api/label-templates') return send(res, 200, { templates: [{ layout_id: labelTemplate.layout_id, name: labelTemplate.name, size_id: 'dk-1201' }] });
       if (p === '/api/label-templates/' + labelTemplate.layout_id) return send(res, 200, labelTemplate);
       if (p === '/api/label-sizes') {
@@ -88,7 +91,16 @@ function serve(hallPassOn) {
           { id: 'dk-1202', name: 'Shipping', dk_code: 'DK-1202', printable_w: 696, printable_l: 1109, width_mm: 62, length_mm: 100 },
         ] });
       }
-      if (p === '/api/data/tables') return send(res, 200, { tables: [] });
+      if (p === '/api/data/tables') return send(res, 200, { tables: [{ id: 'visitors', name: 'Visitor sign-in' }] });
+      if (p === '/api/data/tables/visitors') {
+        return send(res, 200, { fields: [
+          { id: 'f-name', key: 'full_name', label: 'Full name' },
+          { id: 'f-company', key: 'company', label: 'Company' },
+        ] });
+      }
+      if (p === '/api/label-templates/label-new') {
+        return send(res, 200, { layout_id: 'label-new', name: 'New label', size_id: 'dk-1201', rotation: 0, table_id: null, widgets: [{ id: 'title-new', widget_type: 'text', x: 5, y: 5, w: 90, h: 12, z: 1, props: { text: 'VISITOR', font_size: 22, align: 'center' } }], bindings: [] });
+      }
       if (p === '/api/layouts' || p === '/api/layout-folders' || p === '/api/layout-sets' || p === '/api/templates') {
         if (p === '/api/templates') return send(res, 200, [{ id: pageTemplate.id, name: pageTemplate.name }]);
         return send(res, 200, []);
@@ -219,6 +231,8 @@ async function withPage(origin, fn) {
         const board = document.querySelector('#templates-canvas .canvas-host-board');
         const box = board && board.getBoundingClientRect();
         const size = document.getElementById('templates-label-size');
+        const table = document.getElementById('templates-label-table');
+        const widgetPalette = document.getElementById('tpl-element-palette');
         return {
           size: size && size.value,
           sizeLabel: size && size.options[size.selectedIndex] && size.options[size.selectedIndex].textContent,
@@ -228,11 +242,24 @@ async function withPage(origin, fn) {
           text: !!document.getElementById('insp-text'),
           tools: document.getElementById('templates-label-tools') && !document.getElementById('templates-label-tools').hidden,
           fieldMenu: !!document.getElementById('templates-label-fields'),
+          autoFields: document.querySelectorAll('[data-auto-field], #lb-auto-fields, #lb-auto-go').length,
           bind: !!document.querySelector('[data-bind-inspector]'),
           source: !!document.getElementById('insp-source'),
+          fieldSelect: !!document.getElementById('insp-field'),
+          dataSourceLabel: table && table.closest('label') && table.closest('label').textContent,
+          tableValue: table && table.value,
+          widgetPaletteHidden: !widgetPalette || widgetPalette.hidden || widgetPalette.style.display === 'none',
           palette: [...document.querySelectorAll('#templates-palette [data-add]')].map((b) => b.dataset.add),
+          paletteText: document.getElementById('templates-palette') && document.getElementById('templates-palette').textContent,
         };
       })()`);
+
+      await session.evaluate(`(() => { const src = document.getElementById('insp-source'); src.value = 'field'; src.dispatchEvent(new Event('change')); })()`);
+      await new Promise((r) => setTimeout(r, 150));
+      const bound = await session.evaluate(`(() => ({
+        fieldSelect: !!document.getElementById('insp-field'),
+        fieldLabels: [...(document.getElementById('insp-field') ? document.getElementById('insp-field').options : [])].map((o) => o.textContent),
+      }))()`);
 
       await session.evaluate(`(() => { const rot = document.getElementById('templates-label-rot'); rot.value = '90'; rot.dispatchEvent(new Event('change')); })()`);
       await new Promise((r) => setTimeout(r, 200));
@@ -246,7 +273,37 @@ async function withPage(origin, fn) {
         };
       })()`);
 
-      return { list, widget, page, label, rotated };
+      await session.evaluate(`document.getElementById('tpl-new-toggle').click()`);
+      const newMenu = await session.evaluate(`([...document.querySelectorAll('#tpl-new-menu [data-new]')].map((b) => b.dataset.new + ':' + b.textContent.trim()))`);
+      await session.evaluate(`document.querySelector('#tpl-new-menu [data-new="label"]').click()`);
+      const waitNew = Date.now();
+      while (Date.now() - waitNew < 8000) {
+        const name = await session.evaluate(`document.getElementById('templates-doc-name') && document.getElementById('templates-doc-name').value`);
+        if (name === 'New label') break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const created = await session.evaluate(`(() => ({
+        name: document.getElementById('templates-doc-name') && document.getElementById('templates-doc-name').value,
+        palette: [...document.querySelectorAll('#templates-palette [data-add]')].map((b) => b.dataset.add),
+        autoFields: document.querySelectorAll('[data-auto-field], #lb-auto-fields').length,
+        fieldSelect: !!document.getElementById('insp-field'),
+      }))()`);
+
+      await session.evaluate(`location.hash = 'labels'`);
+      const waitLegacy = Date.now();
+      while (Date.now() - waitLegacy < 10000) {
+        const ready = await session.evaluate(`!!(document.getElementById('auth-login-overlay') && document.getElementById('auth-login-overlay').hidden && document.querySelector('#templates-tabs [data-tab="label"]') && document.querySelector('#templates-tabs [data-tab="label"]').classList.contains('active'))`);
+        if (ready) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const legacy = await session.evaluate(`(() => ({
+        labelsRoot: !!document.getElementById('labels-root'),
+        autoFields: document.querySelectorAll('[data-auto-field], #lb-auto-fields, #lb-auto-go').length,
+        labelTab: document.querySelector('#templates-tabs [data-tab="label"]') && document.querySelector('#templates-tabs [data-tab="label"]').classList.contains('active'),
+        pageLabels: !!document.getElementById('page-labels') && document.getElementById('page-labels').classList.contains('active'),
+      }))()`);
+
+      return { list, widget, page, label, bound, newMenu, created, legacy, rotated };
     });
 
     assert.strictEqual(result.list.overlayHidden, true, 'signed-in dashboard');
@@ -269,9 +326,28 @@ async function withPage(origin, fn) {
     assert.ok(result.label.text, 'label inspector shows text controls');
     assert.ok(result.label.tools, 'label tools visible');
     assert.strictEqual(result.label.fieldMenu, false, 'label editor has no separate field menu');
+    assert.strictEqual(result.label.autoFields, 0, 'label editor has no auto-generate field checklist');
     assert.ok(result.label.bind && result.label.source, 'data binding is an inspector property');
+    assert.strictEqual(result.label.fieldSelect, false, 'static text does not list data-table fields');
+    assert.match(result.label.dataSourceLabel || '', /Data source/);
+    assert.strictEqual(result.label.tableValue, 'visitors');
+    assert.ok(result.label.widgetPaletteHidden, 'widget template palette is hidden while editing a label');
+    assert.deepStrictEqual(result.label.palette, ['text', 'image', 'rectangle', 'line', 'qr', 'barcode', 'datetime']);
+    assert.match(result.label.paletteText || '', /Label elements/);
     assert.ok(result.label.palette.includes('text') && result.label.palette.includes('qr') && result.label.palette.includes('barcode'), 'label palette uses shared printable elements');
     assert.ok(!result.label.palette.includes('video') && !result.label.palette.includes('camera'), 'live widgets stay off the label palette');
+    assert.ok(result.bound.fieldSelect, 'choosing Data table field shows the field picker');
+    assert.ok(result.bound.fieldLabels.includes('Full name') && result.bound.fieldLabels.includes('Company'), 'field picker lists the data source fields');
+    assert.ok(result.newMenu.some((item) => item.startsWith('label:')), 'new label template remains available');
+    assert.ok(!result.newMenu.some((item) => item.includes('label-auto') || /Auto-generate/.test(item)), 'auto-generate is not in the New menu');
+    assert.strictEqual(result.created.name, 'New label');
+    assert.deepStrictEqual(result.created.palette, ['text', 'image', 'rectangle', 'line', 'qr', 'barcode', 'datetime']);
+    assert.strictEqual(result.created.autoFields, 0, 'new labels have no field checklist');
+    assert.strictEqual(result.created.fieldSelect, false, 'new label static text does not list fields');
+    assert.strictEqual(result.legacy.labelsRoot, false, 'legacy labels editor mount is gone');
+    assert.strictEqual(result.legacy.autoFields, 0, 'legacy labels field checklist is gone');
+    assert.strictEqual(result.legacy.labelTab, true, '#labels opens Templates Label');
+    assert.strictEqual(result.legacy.pageLabels, false, 'legacy Labels page is not shown');
     assert.strictEqual(result.rotated.rot, '90', 'rotation control sticks');
     assert.match(result.rotated.rulers, /991 × 306 dots/);
     assert.ok(result.rotated.aspect > 2.5, 'rotated DK-1201 canvas is landscape, got ' + result.rotated.aspect);

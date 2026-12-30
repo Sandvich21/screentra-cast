@@ -23,7 +23,7 @@ assert(!/function mountWidgetCanvas\(\) \{[\s\S]*?\n  \}/.exec(read('static/js/t
 assert(read('static/js/templates-page.js').includes('applyLabelCanvas'), 'label size and rotation remount the canvas');
 assert(read('static/js/canvas-host.js').includes('_fitBoard'), 'shared canvas fits the stage');
 assert(read('static/js/canvas-host.js').includes("this.mode === 'label'"), 'label canvas uses printable-dot scaling');
-assert(read('static/index.html').includes('templates-page.js?v=20261230-shared-elements'), 'templates page cache bust');
+assert(read('static/index.html').includes('templates-page.js?v=20261230-label-elements'), 'templates page cache bust');
 assert(read('static/index.html').includes('canvas-host.js?v=20261230-shared-elements'), 'canvas host cache bust');
 assert(read('static/js/templates-page.js').includes('submitted_at'), 'built-in values');
 assert(read('static/js/templates-page.js').includes('insp-fill'), 'rectangle fill');
