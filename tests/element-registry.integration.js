@@ -76,13 +76,24 @@ assert.deepStrictEqual(twice.widgets.map((w) => w.widget_type), converted.widget
 const templates = fs.readFileSync(path.join(root, 'static/js/templates-page.js'), 'utf8');
 assert.ok(!templates.includes('templates-label-fields'), 'separate label field menu is gone');
 assert.ok(!templates.includes('Data table fields'), 'label palette no longer lists a field menu');
+assert.ok(!templates.includes('Auto-generate label'), 'auto-generate is not a label add path');
+assert.ok(!templates.includes('data-auto-field'), 'no per-field auto-generate checkboxes');
 assert.ok(templates.includes('data-bind-inspector'), 'data binding lives on the inspector');
 assert.ok(templates.includes('insp-source'), 'content source control');
+assert.ok(templates.includes("source === 'field'"), 'field picker appears only for field binding');
 assert.ok(templates.includes("ElementRegistry.paletteHtml('label')"), 'label palette comes from the registry');
+assert.ok(templates.includes('Label elements'), 'label palette is labeled as elements');
+assert.ok(templates.includes('Data source'), 'table selector is the data source');
+
+const legacy = fs.readFileSync(path.join(root, 'static/js/label-editor.js'), 'utf8');
+assert.ok(!legacy.includes('data-auto-field'), 'legacy labels editor no longer lists fields');
+assert.ok(legacy.includes('openLabelTab'), 'legacy labels editor redirects to Templates');
 
 const index = fs.readFileSync(path.join(root, 'static/index.html'), 'utf8');
 assert.ok(index.includes('element-registry.js?v=20261230-shared-elements'));
 assert.ok(index.includes('code-draw.js?v=20261230-shared-elements'));
+assert.ok(index.includes('templates-page.js?v=20261230-label-elements'));
 assert.ok(index.includes('data-tpl-add="qr"') && index.includes('data-tpl-add="barcode"'));
+assert.ok(!index.includes('id="labels-root"'), 'legacy labels editor mount is gone');
 
 console.log('element-registry.integration.js ok');

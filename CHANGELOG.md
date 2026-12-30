@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Label maker uses template elements only.** Editing a label shows the shared printable palette (Text, Image, Rectangle, Line, QR code, Barcode, Date/time). Data-table fields are no longer listed as things to add: bind a field from the element inspector after choosing a **Data source**. Auto-generate is removed from the Templates UI (the API endpoint stays). The legacy Labels page editor is retired; old Labels links open Templates → Label. Existing labels still load, preview, and print through the same raster path.
+
 ### Added
 
 - **Shared template elements and label binding.** Widget templates, layout-page templates, and the label maker now draw from one element registry with capabilities (`printable` / `labelSafe`, `dataBind`, `live`, and editor modes). The label palette shows only printable elements and no longer has a separate data-table field menu: a Text, QR, or Barcode element binds to a field or built-in from the inspector, with prefix, suffix, and format. New generic **QR code** and **Barcode** (Code 128) elements work in label, layout, and widget-template editors. Existing label templates convert on read (alias types and `label_bindings` move onto element props) and keep the same 1-bit preview/print raster. The original JSON is stored in `options.legacy_label_snapshot` for **Restore original**. Docs: `docs/template-elements.md`.

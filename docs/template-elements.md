@@ -14,7 +14,7 @@ The browser catalog is `static/js/element-registry.js`. Each element declares ca
 | `live` | Video, camera, weather, and other non-printable feeds |
 | `interactive` | Kiosk form controls |
 
-Palettes call `ElementRegistry.forMode(mode)`. Label mode hides live and interactive widgets. Widget-template mode keeps the native visual builder and adds generic QR and barcode elements. Layout mode keeps the existing display widgets and adds line, QR, and barcode.
+Palettes call `ElementRegistry.forMode(mode)`. Label mode hides live and interactive widgets. When a label is open, the Templates sidebar hides the widget-template palette so the only addable items are the label elements. Widget-template mode keeps the native visual builder and adds generic QR and barcode elements. Layout mode keeps the existing display widgets and adds line, QR, and barcode. The legacy Labels page is retired; `#labels` and `?page=labels` open Templates → Label. Auto-generate is no longer a UI path; `POST /api/label-templates/auto-generate` remains for API clients.
 
 The server widget-type list stays in `src/widget_registry.rs`. Wire strings are never renamed.
 
@@ -22,7 +22,7 @@ The server widget-type list stays in `src/widget_registry.rs`. Wire strings are 
 
 Display and print binding is a property of the element (`props.source`, `field_id`, `field_key`, `builtin_key`, `prefix`, `suffix`, `format`). Kiosk **Saves to field** (`data_field_id` and the Data tab) is unchanged.
 
-The old label field menu is gone. Linking a table still loads that table’s fields into the inspector.
+The old label field menu is gone. The label toolbar **Data source** selector chooses the table; a Text, QR, Barcode, or Date/time element then binds to one of that table’s fields from the inspector. Fields are not palette items.
 
 `label_bindings` is still written on save so older print jobs keep resolving. Render prefers props and fills any missing keys from the bindings table.
 

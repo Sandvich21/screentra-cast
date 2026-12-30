@@ -42,3 +42,4 @@
 #page-widget-templates.active { display:flex; }
 #templates-shared-editor { flex:1; min-width:0; }
 .templates-rulers { font-size:.8rem; color:var(--text-dim,#888); margin-bottom:.4rem; }
+.templates-palette-label { font-size:.75rem; letter-spacing:.04em; text-transform:uppercase; color:var(--text-dim,#888); margin-right:.35rem; }
