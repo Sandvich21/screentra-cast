@@ -726,7 +726,7 @@ mod camera_relay {
     }
 
     fn cam(port: u16) -> CameraDef {
-        CameraDef { scheme: "rtsp".into(), host: "127.0.0.1".into(), port, path: "/cam".into(), fps: 5, width: 320, clients: vec!["client-a".into()] }
+        CameraDef { scheme: "rtsp".into(), host: "127.0.0.1".into(), port, path: "/cam".into(), fps: 5, width: 320, transport: "tcp".into(), clients: vec!["client-a".into()] }
     }
 
     async fn wait_frames(hub: &FrameHub, n: usize, secs: u64) -> bool {

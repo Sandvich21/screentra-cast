@@ -3,7 +3,7 @@
 use super::super::camera::*;
 
 fn def() -> CameraDef {
-    CameraDef { scheme: "rtsp".into(), host: "cam.lan".into(), port: 554, path: "/stream1".into(), fps: 5, width: 960, clients: vec!["c1".into()] }
+    CameraDef { scheme: "rtsp".into(), host: "cam.lan".into(), port: 554, path: "/stream1".into(), fps: 5, width: 960, transport: "tcp".into(), clients: vec!["c1".into()] }
 }
 
 #[test]
@@ -29,6 +29,7 @@ fn hostile_definitions_are_rejected() {
         Box::new(|d| d.width = 961),
         Box::new(|d| d.width = 4000),
         Box::new(|d| d.clients = vec!["a b".into()]),
+        Box::new(|d| d.transport = "sctp".into()),
     ];
     for (i, f) in bad.iter().enumerate() {
         let mut d = def();
@@ -57,6 +58,13 @@ fn argv_is_host_built_tcp_only_and_points_at_the_relay() {
     assert!(none.iter().any(|x| x == "rtsp://127.0.0.1:20000/stream1"));
     let t = def().target("front");
     assert_eq!((t.host.as_str(), t.port, t.component.as_str()), ("cam.lan", 554, "relay@front"));
+    let mut udp = def();
+    udp.transport = "udp".into();
+    let direct = ffmpeg_argv_direct(&udp, Some("admin:secret"));
+    assert!(direct.windows(2).any(|w| w[0] == "-rtsp_transport" && w[1] == "udp"));
+    let url = &direct[direct.iter().position(|x| x == "-i").unwrap() + 1];
+    assert_eq!(url, "rtsp://admin:secret@cam.lan:554/stream1");
+    assert!(direct.iter().any(|x| x == "nobuffer"));
 }
 
 #[test]

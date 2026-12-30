@@ -25,6 +25,16 @@ assert.match(editorSource, /const builtinLabels = new Map/);
 assert.match(editorSource, /\.filter\(addon => builtinLabels\.get\(addon\.id\) !== addon\.name\)/);
 assert.match(editorSource, /type: `addon:\$\{addon\.addon_id\}:\$\{addon\.id\}`/);
 assert.match(editorSource, /filter: 'none'/);
+assert.match(editorSource, /data-prop="source_type"/);
+assert.match(editorSource, /USB camera/);
+assert.match(editorSource, /RTSP stream/);
+assert.match(editorSource, /data-prop="rtsp_url"/);
+assert.match(editorSource, /data-prop="rtsp_username"/);
+assert.match(editorSource, /data-prop="rtsp_password"/);
+assert.match(editorSource, /placeholder="\$\{this\.esc\(passwordPlaceholder\)\}"/);
+assert.match(editorSource, /data-prop="rtsp_transport"/);
+assert.match(editorSource, /data-prop="rtsp_muted"/);
+assert.match(editorSource, /source_type: 'usb'/);
 assert.match(editorSource, /data-prop="filter"/);
 assert.match(editorSource, /value="halloween"/);
 assert.match(cachedRendererSource, /t==='camera'/);
@@ -75,6 +85,19 @@ assert.match(placeholder, /data-camera-widget-id="camera-1"/);
 assert.match(placeholder, /Camera preview/);
 assert.match(placeholder, /capture disabled/);
 assert.doesNotMatch(placeholder, /<video/);
+
+const rtspMissing = context.buildWidgetHTML({
+  ...widget,
+  props: { source_type: 'rtsp', rtsp_url: 'rtsp://cam.invalid/live' },
+});
+assert.match(rtspMissing, /Camera unavailable/);
+assert.doesNotMatch(rtspMissing, /cam\.invalid/);
+assert.doesNotMatch(rtspMissing, /rtsp:\/\//);
+
+assert.match(playerSource, /p\.source_type === 'rtsp'/);
+assert.match(playerSource, /Camera unavailable/);
+assert.match(cachedRendererSource, /p\.source_type==='rtsp'/);
+assert.match(cachedRendererSource, /props\.pop\('rtsp_password', None\)/);
 assert.doesNotMatch(placeholder, /data-camera-filter-overlay/);
 
 const cameraMarkup = (filter) => context.buildWidgetHTML({

@@ -41,6 +41,9 @@ pub struct CameraDef {
     pub fps: u32,
     #[serde(default = "d_width")]
     pub width: u32,
+    /// `tcp` (default, required by the sandboxed relay) or `udp` (host ffmpeg).
+    #[serde(default = "d_transport")]
+    pub transport: String,
     /// Client ids holding the `camera.view` grant for this camera.
     #[serde(default)]
     pub clients: Vec<String>,
@@ -50,6 +53,7 @@ fn d_port() -> u16 { 554 }
 fn d_path() -> String { "/".into() }
 fn d_fps() -> u32 { 5 }
 fn d_width() -> u32 { 960 }
+fn d_transport() -> String { "tcp".into() }
 
 pub fn validate_camera_id(id: &str) -> Result<(), String> {
     let ok = !id.is_empty() && id.len() <= 40 && id.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') && !id.starts_with('-');
@@ -94,6 +98,9 @@ impl CameraDef {
         if !(320..=1920).contains(&self.width) || self.width % 2 != 0 {
             return Err("width must be an even number 320-1920".into());
         }
+        if self.transport != "tcp" && self.transport != "udp" {
+            return Err("transport must be tcp or udp".into());
+        }
         if self.clients.len() > 256 || !self.clients.iter().all(|c| validate_client_id(c)) {
             return Err("clients must be client ids".into());
         }
@@ -126,24 +133,54 @@ fn pct(s: &str) -> String {
     o
 }
 
-/// The URL the relay opens inside its network namespace: the camera is reached through the supervisor's loopback
-/// listener for target 0, never directly.
-pub fn relay_url(def: &CameraDef, credential: Option<&str>) -> String {
-    let userinfo = match credential {
+fn userinfo(credential: Option<&str>) -> String {
+    match credential {
         Some(c) => match c.split_once(':') {
             Some((u, p)) => format!("{}:{}@", pct(u), pct(p)),
             None => format!("{}@", pct(c)),
         },
         None => String::new(),
+    }
+}
+
+/// The URL the relay opens inside its network namespace: the camera is reached through the supervisor's loopback
+/// listener for target 0, never directly.
+pub fn relay_url(def: &CameraDef, credential: Option<&str>) -> String {
+    format!("{}://{}127.0.0.1:{}{}", def.scheme, userinfo(credential), RELAY_BASE_PORT, def.path)
+}
+
+/// Direct camera URL for host-side UDP playback. Callers must never log the result.
+pub fn relay_url_for_host(def: &CameraDef, credential: Option<&str>) -> String {
+    let host = if def.host.contains(':') && !def.host.starts_with('[') {
+        format!("[{}]", def.host)
+    } else {
+        def.host.clone()
     };
-    format!("{}://{}127.0.0.1:{}{}", def.scheme, userinfo, RELAY_BASE_PORT, def.path)
+    format!("{}://{}{}:{}{}", def.scheme, userinfo(credential), host, def.port, def.path)
+}
+
+fn transport_flag(def: &CameraDef) -> &'static str {
+    if def.transport == "udp" { "udp" } else { "tcp" }
 }
 
 /// Host-built ffmpeg argv.  Nothing here comes from the package; every variable part was validated above.
 pub fn ffmpeg_argv(def: &CameraDef, credential: Option<&str>) -> Vec<String> {
-    let mut v: Vec<String> = vec![FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error", "-rtsp_transport", "tcp",
-        "-timeout", "10000000", "-i"].into_iter().map(String::from).collect();
-    v.push(relay_url(def, credential));
+    ffmpeg_argv_to(def, credential, &relay_url(def, credential))
+}
+
+/// Host ffmpeg argv that opens the camera directly (UDP; the sandbox relay is TCP-only).
+pub fn ffmpeg_argv_direct(def: &CameraDef, credential: Option<&str>) -> Vec<String> {
+    ffmpeg_argv_to(def, credential, &relay_url_for_host(def, credential))
+}
+
+fn ffmpeg_argv_to(def: &CameraDef, _credential: Option<&str>, input: &str) -> Vec<String> {
+    let mut v: Vec<String> = vec![
+        FFMPEG, "-nostdin", "-hide_banner", "-loglevel", "error",
+        "-fflags", "nobuffer", "-flags", "low_delay",
+        "-rtsp_transport", transport_flag(def),
+        "-timeout", "10000000", "-i",
+    ].into_iter().map(String::from).collect();
+    v.push(input.to_string());
     v.extend(["-an", "-sn", "-dn", "-vf"].into_iter().map(String::from));
     v.push(format!("fps={},scale={}:-2", def.fps, def.width));
     v.extend(["-f", "mjpeg", "-q:v", "6", "pipe:1"].into_iter().map(String::from));
@@ -322,7 +359,7 @@ impl CameraRegistry {
         let cams = self.cams.lock().unwrap_or_else(|e| e.into_inner());
         let items: Vec<Value> = cams.iter().map(|(id, d)| {
             json!({ "id": id, "scheme": d.scheme, "host": d.host, "port": d.port, "path": d.path, "fps": d.fps,
-                    "width": d.width, "clients": d.clients, "has_credential": self.secrets_dir.join(credential_slot(id)).is_file() })
+                    "width": d.width, "transport": d.transport, "clients": d.clients, "has_credential": self.secrets_dir.join(credential_slot(id)).is_file() })
         }).collect();
         json!({ "cameras": items })
     }
@@ -359,7 +396,7 @@ pub fn parse_legacy_url(url: &str) -> Result<(CameraDef, Option<String>), String
         String::from_utf8_lossy(&o).into_owned()
     };
     let credential = cred.map(|c| match c.split_once(':') { Some((u, p)) => format!("{}:{}", decode(u), decode(p)), None => decode(c) });
-    let def = CameraDef { scheme: scheme.into(), host, port, path: path.to_string(), fps: 5, width: 960, clients: vec![] };
+    let def = CameraDef { scheme: scheme.into(), host, port, path: path.to_string(), fps: 5, width: 960, transport: "tcp".into(), clients: vec![] };
     def.validate()?;
     Ok((def, credential))
 }
