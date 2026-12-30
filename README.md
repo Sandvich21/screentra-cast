@@ -287,6 +287,21 @@ also turns on TLS in the throwaway cluster (test CA, server and client
 certificates) for the PostgreSQL TLS tests; CI runs them with
 `TEST_PG_TLS_REQUIRED=1` so they cannot be skipped.
 
+### Agent environment
+
+Cloud agents use the checked-in [`.cursor/environment.json`](.cursor/environment.json)
+so a machine can build and test the same way as GitHub CI
+(`.github/workflows/ci.yml`). `rust-toolchain.toml` selects the stable Rust
+toolchain with clippy. `.cursor/install.sh` installs PostgreSQL, Node 22,
+pytest, Chrome, OpenSSL, and ffmpeg, then runs `cargo fetch --locked` and
+`cargo build --tests --locked`. `.cursor/start.sh` starts PostgreSQL and
+checks that `initdb` and OpenSSL are present for `tools/test-postgres.sh`.
+Leave `TEST_DATABASE_URL` unset so that script starts its throwaway cluster,
+as CI does. No secrets belong in these files.
+
+When `AGENTS.md` is present at the repository root, follow it for agent
+workflow. This section only covers machine setup.
+
 Servers installed before PostgreSQL became the default kept their data in
 `data/signage.db`. Current releases cannot open that file: import a copy of it
 with `tools/migrate_sqlite_to_postgres.py` (see `--help`; `--dry-run` inspects
