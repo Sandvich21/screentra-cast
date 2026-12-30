@@ -4,6 +4,8 @@
 
 ### Changed
 
+- **Label editor matches the widget template visual builder.** Editing a label on Templates uses the same visual builder as widget templates (sidebar palette, snap grid, eight resize handles, sectioned inspector, drag-and-drop add). The canvas stays locked to the selected paper size’s printable dots and rotation; size and orientation stay on the toolbar and keep elements proportionally placed. The printable/safe area is shown and elements stay inside it. The saved format is unchanged: percent `x/y/w/h` on the printable-dot canvas, `font_size` in dots, and rotation. Data binding stays an inspector property, and Preview with sample, Monochrome preview, and Restore original stay on the label toolbar.
+
 - **Label maker uses template elements only.** Editing a label shows the shared printable palette (Text, Image, Rectangle, Line, QR code, Barcode, Date/time). Data-table fields are no longer listed as things to add: bind a field from the element inspector after choosing a **Data source**. Auto-generate is removed from the Templates UI (the API endpoint stays). The legacy Labels page editor is retired; old Labels links open Templates → Label. Existing labels still load, preview, and print through the same raster path.
 
 ### Added

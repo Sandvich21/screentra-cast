@@ -14,7 +14,7 @@ The browser catalog is `static/js/element-registry.js`. Each element declares ca
 | `live` | Video, camera, weather, and other non-printable feeds |
 | `interactive` | Kiosk form controls |
 
-Palettes call `ElementRegistry.forMode(mode)`. Label mode hides live and interactive widgets. When a label is open, the Templates sidebar hides the widget-template palette so the only addable items are the label elements. Widget-template mode keeps the native visual builder and adds generic QR and barcode elements. Layout mode keeps the existing display widgets and adds line, QR, and barcode. The legacy Labels page is retired; `#labels` and `?page=labels` open Templates → Label. Auto-generate is no longer a UI path; `POST /api/label-templates/auto-generate` remains for API clients.
+Palettes call `ElementRegistry.forMode(mode)`. Label mode hides live and interactive widgets. When a label is open, the Templates sidebar palette lists only those label elements and uses the same visual builder as widget templates, locked to the printable paper size. Widget-template mode keeps the native visual builder and adds generic QR and barcode elements. Layout mode keeps the existing display widgets and adds line, QR, and barcode. The legacy Labels page is retired; `#labels` and `?page=labels` open Templates → Label. Auto-generate is no longer a UI path; `POST /api/label-templates/auto-generate` remains for API clients.
 
 The server widget-type list stays in `src/widget_registry.rs`. Wire strings are never renamed.
 

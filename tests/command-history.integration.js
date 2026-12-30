@@ -21,7 +21,7 @@ assert.match(app, /function esc\(v\)\{return String\(v\?\?''\)\.replace\(\/\[&<>
 assert.match(api, /async getClientCommandHistory\(clientId/);
 assert.match(api, /async cancelClientCommand\(clientId, commandId\)/);
 assert.match(api, /\/commands\/\$\{encodeURIComponent\(commandId\)\}/);
-assert.match(html, /app\.js\?v=20261230-shared-elements/);
+assert.match(html, /app\.js\?v=20261230-label-visual/);
 assert.match(css, /\.client-cmdhist-badge/);
 assert.match(server, /\/api\/clients\/\{id\}\/commands/);
 assert.match(server, /client_command_cancel/);

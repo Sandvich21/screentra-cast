@@ -174,6 +174,7 @@
   }
 
   function widgetPaletteVisible() {
+    if (S.current && S.current.type === 'label') return true;
     if (S.current && S.current.type && S.current.type !== 'widget') return false;
     return S.tab === 'widget' || S.tab === 'all' || !S.tab;
   }
@@ -206,15 +207,22 @@
       await refreshList();
       return;
     }
+    if (type === 'label') {
+      await openLabel(id);
+      return;
+    }
     showWidgetEditor(false);
+    if (app() && app()._setTemplateVisualMode) app()._setTemplateVisualMode('widget');
+    const labelTools = document.getElementById('templates-label-tools');
+    if (labelTools) labelTools.hidden = true;
     if (type === 'page') await openPage(id);
-    if (type === 'label') await openLabel(id);
     if (type === 'hall_pass') await openHallPass(id);
   }
 
   function mountWidgetCanvas() {
     // Widget templates keep the native visual builder (pixel canvas, icons,
-    // repeats, snap grid). CanvasHost is only for layout-page, label, and
+    // repeats, snap grid). Labels reuse that same builder, locked to the
+    // printable paper size. CanvasHost is only for layout-page and
     // hall-pass documents. Drop a leftover host if a previous shared edit
     // left one attached to the widget preview stage.
     if (S.host && S.host.stage && S.host.stage.id === 'tpl-preview') {
@@ -297,11 +305,11 @@
     } else S.fields = [];
     const converted = window.ElementRegistry ? ElementRegistry.convertLegacyLabel(tpl, S.fields) : tpl;
     S.current = { type: 'label', id, label: converted };
+    showWidgetEditor(true);
+    ensureLabelChrome();
+    const nameField = document.getElementById('tpl-name');
+    if (nameField) nameField.value = tpl.name || '';
     document.getElementById('templates-doc-name').value = tpl.name || '';
-    document.getElementById('templates-create-layout').hidden = true;
-    document.getElementById('templates-label-tools').hidden = false;
-    const hallToolsLabel = document.getElementById('templates-hall-tools');
-    if (hallToolsLabel) hallToolsLabel.hidden = true;
     const sizeSel = document.getElementById('templates-label-size');
     sizeSel.innerHTML = S.sizes.map((s) => `<option value="${esc(s.id)}" ${converted.size_id === s.id ? 'selected' : ''}>${esc((s.dk_code || '') + ' ' + s.name)}</option>`).join('');
     const tableSel = document.getElementById('templates-label-table');
@@ -310,13 +318,37 @@
     document.getElementById('templates-label-mono').checked = converted.monochrome_preview !== false;
     const rollback = document.getElementById('templates-label-rollback');
     if (rollback) rollback.hidden = !(converted.options && converted.options.legacy_label_snapshot);
-    document.getElementById('templates-palette').innerHTML = '<span class="templates-palette-label">Label elements</span>' + (window.ElementRegistry
-      ? ElementRegistry.paletteHtml('label')
-      : ['text', 'image', 'qr', 'barcode', 'rectangle', 'line', 'datetime'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join(''));
     applyLabelCanvas((converted.widgets || []).map((wd) => Object.assign({}, wd)));
-    bindSharedChrome();
-    bindPalette();
     bindLabelTools();
+  }
+
+  function ensureLabelChrome() {
+    const form = document.getElementById('tpl-page-form');
+    if (!form) return;
+    let tools = document.getElementById('templates-label-tools');
+    if (!tools) {
+      form.insertAdjacentHTML('afterbegin', `
+        <div class="templates-toolbar" id="templates-label-tools">
+          <label>Size <select id="templates-label-size"></select></label>
+          <label>Data source <select id="templates-label-table" title="Data table used when an element binds to a field"><option value="">None</option></select></label>
+          <label>Rotation <select id="templates-label-rot"><option value="0">0°</option><option value="90">90°</option></select></label>
+          <label><input type="checkbox" id="templates-label-mono"> Monochrome preview</label>
+          <button type="button" class="btn btn-secondary btn-sm" id="templates-label-preview">Preview with sample</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="templates-label-rollback" hidden>Restore original</button>
+        </div>
+        <div class="templates-rulers" id="templates-rulers"></div>
+        <div id="templates-preview-box"></div>`);
+      tools = document.getElementById('templates-label-tools');
+    } else if (tools.parentElement !== form) {
+      const rulers = document.getElementById('templates-rulers');
+      const preview = document.getElementById('templates-preview-box');
+      form.insertBefore(tools, form.firstChild);
+      if (rulers) form.insertBefore(rulers, tools.nextSibling);
+      if (preview) form.appendChild(preview);
+    }
+    tools.hidden = false;
+    const sharedTools = document.querySelector('#templates-shared-editor #templates-label-tools');
+    if (sharedTools && sharedTools !== tools) sharedTools.hidden = true;
   }
 
   function currentLabelSize() {
@@ -334,10 +366,15 @@
     S.current.label.rotation = rotation;
     let w = size.printable_w || 306, h = size.printable_l || 991;
     if (rotation === 90) { const t = w; w = h; h = t; }
-    document.getElementById('templates-rulers').textContent = `${size.width_mm} mm × ${size.length_mm || size.default_length_mm || ''} mm · ${w} × ${h} dots · 300 dpi`;
-    const nextWidgets = widgets || (S.host ? S.host.getWidgets() : ((S.current.label.widgets || []).map((wd) => Object.assign({}, wd))));
-    ensureHost('label', { width: w, height: h }, nextWidgets);
-    renderModeInspector();
+    const rulers = document.getElementById('templates-rulers');
+    if (rulers) rulers.textContent = `${size.width_mm} mm × ${size.length_mm || size.default_length_mm || ''} mm · ${w} × ${h} dots · 300 dpi`;
+    const nextWidgets = widgets || ((app() && app()._tplIsLabelMode && app()._tplIsLabelMode() && app()._tplLockedCanvas)
+      ? app()._labelElementsToWidgets(app()._tplElements || [], app()._tplLockedCanvas)
+      : ((S.current.label.widgets || []).map((wd) => Object.assign({}, wd))));
+    S.current.label.widgets = nextWidgets;
+    if (app() && app().openLabelVisualEditor) {
+      app().openLabelVisualEditor({ name: (document.getElementById('tpl-name') && document.getElementById('tpl-name').value) || S.current.label.name, canvas: { width: w, height: h }, widgets: nextWidgets });
+    }
   }
 
   async function openHallPass(id) {
@@ -550,7 +587,11 @@
     const rot = document.getElementById('templates-label-rot');
     if (rot) rot.onchange = () => { S.current.label.rotation = Number(rot.value); S.dirty = true; applyLabelCanvas(); };
     const mono = document.getElementById('templates-label-mono');
-    if (mono) mono.onchange = () => { S.current.label.monochrome_preview = mono.checked; S.dirty = true; };
+    if (mono) mono.onchange = () => {
+      S.current.label.monochrome_preview = mono.checked;
+      S.dirty = true;
+      if (app() && app()._renderTemplateCanvas) app()._renderTemplateCanvas();
+    };
     const preview = document.getElementById('templates-label-preview');
     if (preview) preview.onclick = previewLabel;
     const rollback = document.getElementById('templates-label-rollback');
@@ -569,12 +610,14 @@
       await api('PATCH', '/api/templates/' + encodeURIComponent(S.current.id), { name, layout });
     } else if (S.current.type === 'label') {
       const label = S.current.label;
+      const widgets = (app() && app().collectLabelVisualWidgets) ? app().collectLabelVisualWidgets() : (label.widgets || []);
+      const saveName = (document.getElementById('tpl-name') && document.getElementById('tpl-name').value.trim()) || name;
       await api('PATCH', '/api/label-templates/' + encodeURIComponent(S.current.id), {
-        name, table_id: label.table_id, size_id: document.getElementById('templates-label-size').value,
+        name: saveName, table_id: label.table_id, size_id: document.getElementById('templates-label-size').value,
         rotation: Number(document.getElementById('templates-label-rot').value),
         monochrome_preview: document.getElementById('templates-label-mono').checked,
-        widgets: S.host.getWidgets(),
-        bindings: window.ElementRegistry ? ElementRegistry.bindingsFromWidgets(S.host.getWidgets()) : (label.bindings || []),
+        widgets,
+        bindings: window.ElementRegistry ? ElementRegistry.bindingsFromWidgets(widgets) : (label.bindings || []),
         options: label.options || {},
       });
     } else if (S.current.type === 'hall_pass') {
@@ -710,5 +753,13 @@
 
   function openLabelTab() { return load('label'); }
 
-  window.TemplatesPage = { load, openLabelTab, setTab, openItem, mountWidgetCanvas, refreshList, refreshHallPassGate };
+  function markLabelDirty() {
+    if (!S.current || S.current.type !== 'label') return;
+    S.dirty = true;
+    S.current.label.widgets = (app() && app().collectLabelVisualWidgets) ? app().collectLabelVisualWidgets() : S.current.label.widgets;
+  }
+
+  function labelFields() { return S.fields || []; }
+
+  window.TemplatesPage = { load, openLabelTab, setTab, openItem, mountWidgetCanvas, refreshList, refreshHallPassGate, markLabelDirty, labelFields, saveCurrentSafe, deleteCurrent };
 })();

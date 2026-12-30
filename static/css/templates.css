@@ -41,5 +41,53 @@
 .templates-new-menu .menu button { text-align:left; background:none; border:none; color:inherit; padding:.45rem .7rem; cursor:pointer; }
 #page-widget-templates.active { display:flex; }
 #templates-shared-editor { flex:1; min-width:0; }
-.templates-rulers { font-size:.8rem; color:var(--text-dim,#888); margin-bottom:.4rem; }
+.templates-rulers { font-size:.8rem; color:var(--text-dim,#888); margin-bottom:.4rem; padding:0 1.5rem; }
 .templates-palette-label { font-size:.75rem; letter-spacing:.04em; text-transform:uppercase; color:var(--text-dim,#888); margin-right:.35rem; }
+#tpl-page-form #templates-label-tools { flex-shrink:0; }
+.tpl-visual-canvas.tpl-label-canvas {
+    background-color: #fff;
+    color: #111;
+    border-radius: 0;
+    border: 1px solid #cbd5e1;
+    box-shadow: none;
+    overflow: visible;
+}
+.tpl-visual-canvas.tpl-label-canvas.tpl-grid-visible {
+    background-image:
+        linear-gradient(rgba(15,23,42,.22) 1px, transparent 1px),
+        linear-gradient(90deg, rgba(15,23,42,.22) 1px, transparent 1px);
+    background-size: var(--tpl-grid-size, 10px) var(--tpl-grid-size, 10px);
+    background-position: 0 0;
+}
+.tpl-visual-canvas.tpl-label-canvas .tpl-visual-element {
+    background: transparent;
+    color: #111;
+    border-radius: 0;
+    box-shadow: none;
+    overflow: visible;
+}
+#tpl-page-form #templates-label-tools label {
+    display: inline-flex;
+    align-items: center;
+    gap: .35rem;
+    color: var(--text-dim, #cbd5e1);
+    font-size: .85rem;
+}
+#tpl-page-form #templates-label-tools select {
+    background: #111827;
+    color: #f8fafc;
+    border: 1px solid #64748b;
+    border-radius: 4px;
+    padding: .2rem .4rem;
+}
+.tpl-visual-canvas.tpl-label-canvas .tpl-visual-content { color: inherit; }
+.tpl-label-safe {
+    position: absolute;
+    inset: 4%;
+    border: 1px dashed #94a3b8;
+    pointer-events: none;
+    z-index: 40;
+}
+.tpl-label-outside { outline: 2px solid #f59e0b; }
+.tpl-label-warn { color: #f59e0b; font-size: .8rem; margin: 0 0 .4rem; }
+#templates-preview-box { padding: .5rem 1.5rem; }
