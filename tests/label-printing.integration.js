@@ -18,9 +18,9 @@ assert(index.includes('canvas-host.js?v=20261230-label-print-match'), 'canvas ho
 assert(index.includes('templates.css?v=20261230-label-elements'), 'templates css cache bust');
 
 const player = read('static/player.html');
-assert(player.includes('player.js?v=20261230-shared-elements'), 'player cache bust');
+assert(player.includes('player.js?v=20261230-print-label'), 'player cache bust');
 const preview = read('static/preview.html');
-assert(preview.includes('player.js?v=20261230-shared-elements'), 'preview player cache bust');
+assert(preview.includes('player.js?v=20261230-print-label'), 'preview player cache bust');
 
 const printers = read('static/js/printers-admin.js');
 assert(printers.includes('Scan for printers'), 'scan button');
@@ -67,6 +67,9 @@ assert(editor.includes('/save-as-template'), 'save as template API');
 
 const playerJs = read('static/js/player.js');
 assert(playerJs.includes('Printing your badge'), 'kiosk printing status');
+assert(playerJs.includes('/api/data/print-label'), 'kiosk button print endpoint');
+assert(read('static/js/editor-data.js').includes('When submitted, print a label'), 'print on submit settings');
+assert(read('static/js/editor.js').includes('Print label'), 'button print action');
 assert(playerJs.includes('Please take your badge'), 'kiosk success');
 assert(playerJs.includes('Please see the front desk'), 'kiosk failure');
 

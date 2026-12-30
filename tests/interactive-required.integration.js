@@ -18,11 +18,11 @@ const playerHtml = read('static/player.html');
 const previewHtml = read('static/preview.html');
 const indexHtml = read('static/index.html');
 
-assert.match(playerHtml, /interactive-widgets\.js\?v=20261223-required-fields/);
-assert.match(playerHtml, /player\.js\?v=20261230-shared-elements/);
-assert.match(previewHtml, /preview\.js\?v=20261228-approvals/);
-assert.match(indexHtml, /inspector-schema\.js\?v=20261230-shared-elements/);
-assert.match(indexHtml, /editor\.js\?v=20261230-label-layouts/);
+assert.match(playerHtml, /interactive-widgets\.js\?v=20261230-print-label/);
+assert.match(playerHtml, /player\.js\?v=20261230-print-label/);
+assert.match(previewHtml, /preview\.js\?v=20261230-print-label/);
+assert.match(indexHtml, /inspector-schema\.js\?v=20261230-print-label/);
+assert.match(indexHtml, /editor\.js\?v=20261230-print-label/);
 
 const sandbox = { window: {}, console };
 sandbox.globalThis = sandbox;

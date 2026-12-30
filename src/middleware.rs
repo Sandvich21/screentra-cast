@@ -167,6 +167,8 @@ mod metrics_access_tests {
         assert!(!is_open_path("/api/data/display/player/update", "GET"));
         assert!(is_open_path("/api/data/display/lookup", "GET"));
         assert!(!is_open_path("/api/data/display/lookup", "POST"));
+        assert!(is_open_path("/api/data/print-label", "POST"));
+        assert!(!is_open_path("/api/data/print-label", "GET"));
         assert!(!is_open_path("/api/data/display/lookup/preview", "GET"));
         assert!(is_open_path("/api/data/display/triggers", "GET"));
         assert!(!is_open_path("/api/data/trigger-catalog", "GET"));
@@ -197,6 +199,9 @@ fn is_open_path(path: &str, method: &str) -> bool {
     }
     if path == "/api/data/display/lookup" && method == "GET" {
         return true; // The handler authenticates and scopes the lookup to the assigned display's published widget.
+    }
+    if path == "/api/data/print-label" && method == "POST" {
+        return true; // The handler authenticates the kiosk and prints from the published button.
     }
     if path == "/api/data/display/triggers" && method == "GET" {
         return true; // The handler authenticates and scopes the trigger snapshot to the assigned display.
@@ -512,6 +517,9 @@ fn required_capability(path: &str, method: &str) -> &'static str {
     }
     if path.starts_with("/api/google-directory") {
         return "server_admin";
+    }
+    if path == "/api/printers" && method == "GET" {
+        return "manage_layouts";
     }
     if path.starts_with("/api/printers")
         || path.starts_with("/api/label-sizes")
@@ -1062,6 +1070,11 @@ mod authorization_tests {
         assert_eq!(required_capability("/api/data/tables/t1/reporting-settings", "PATCH"), "data_schema");
         assert!(is_open_path("/api/data/submit", "POST"));
         assert!(!is_open_path("/api/data/submit", "GET"));
+        assert!(is_open_path("/api/data/print-label", "POST"));
+        assert_eq!(required_capability("/api/printers", "GET"), "manage_layouts");
+        assert_eq!(required_capability("/api/printers", "POST"), "server_admin");
+        assert_eq!(required_capability("/api/layouts/one/print-triggers", "PUT"), "manage_layouts");
+        assert_eq!(required_capability("/api/layouts/one/print-triggers", "GET"), "data_view");
         // E-sign bridge: kiosks may only read the availability boolean; everything else is the admin's.
         assert!(is_open_path("/api/esign-bridge/available", "GET"));
         assert!(!is_open_path("/api/esign-bridge/available", "POST"));
