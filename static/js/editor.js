@@ -2719,6 +2719,10 @@ const Editor = {
     if (w.type === 'video') return `<div style="width:100%;height:100%;background:#111;display:flex;align-items:center;justify-content:center;font-size:12px;color:#666;">▶ Video</div>`;
     if (w.type === 'camera') {
       // Phase 6: add-on cameras (screentra.camera); legacy rtsp-stream widgets were migrated at server start.
+      if (p.source_type === 'rtsp') {
+        const label = p.rtsp_url ? '📹 RTSP: ' + p.rtsp_url : '📹 RTSP stream';
+        return `<div style="width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;padding:.5rem;background:#020617;border:1px dashed #334155;color:#94a3b8;font-size:12px;text-align:center;">${this.esc(label)}</div>`;
+      }
       if (p.addon_camera || p.addon_camera_error || typeof p.stream_url === 'string' || p._addon_type === 'rtsp-stream') {
         const label = p.addon_camera ? '📹 Camera: ' + p.addon_camera : (p.addon_camera_error || 'Camera must be set up again in the Camera add-on');
         return `<div style="width:100%;height:100%;box-sizing:border-box;display:flex;align-items:center;justify-content:center;padding:.5rem;background:#020617;border:1px dashed #334155;color:#94a3b8;font-size:12px;text-align:center;">${this.esc(label)}</div>`;
@@ -3351,7 +3355,7 @@ const Editor = {
     if (type === 'text') return { ...base, w: 40, h: 15, props: { content: 'text widget', font_size: 18, color: '#ffffff', font_family: 'sans-serif' } };
     if (type === 'image') return { ...base, w: 40, h: 30, props: { url: '', playlist: [], loop: true, shuffle: false, slide_duration: 10, alt: 'Image', fit: 'cover', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0 } };
     if (type === 'video') return { ...base, w: 50, h: 30, props: { url: '', playlist: [], loop: true, shuffle: false, muted: false, fit: 'cover' } };
-    if (type === 'camera') return { ...base, w: 40, h: 30, props: { capture_enabled: false, facing_mode: 'environment', filter: 'none' } };
+    if (type === 'camera') return { ...base, w: 40, h: 30, props: { source_type: 'usb', capture_enabled: false, facing_mode: 'environment', filter: 'none' } };
     if (type === 'clock') return { ...base, w: 20, h: 12, props: { format: 'HH:mm', font_size: 36, color: '#ffffff' } };
     if (type === 'date') return { ...base, w: 25, h: 10, props: { format: 'dddd, MMMM D', font_size: 24 } };
     if (type === 'weather') {
@@ -4808,12 +4812,24 @@ const Editor = {
       `;
     } else if (w.type === 'camera') {
       const streamCamera = !!(p.addon_camera || p.addon_camera_error) || typeof p.stream_url === 'string' || p._addon_type === 'rtsp-stream';
-      defaultsHtml = streamCamera ? `
+      const sourceType = p.source_type === 'rtsp' ? 'rtsp' : 'usb';
+      const sourceSelect = `<div class="prop-group"><label>Source</label><select data-prop="source_type" class="select" style="width:100%;"><option value="usb" ${sourceType === 'usb' ? 'selected' : ''}>USB camera</option><option value="rtsp" ${sourceType === 'rtsp' ? 'selected' : ''}>RTSP stream</option></select><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">USB camera keeps the existing local capture behaviour. Existing widgets stay on USB until you change the source.</small></div>`;
+      const passwordPlaceholder = p.rtsp_password_set ? 'saved' : '';
+      defaultsHtml = sourceType === 'rtsp' ? `
+        ${sourceSelect}
+        <div class="prop-group"><label>RTSP URL</label><input type="text" data-prop="rtsp_url" value="${this.esc(p.rtsp_url || '')}" placeholder="rtsp://camera.local:554/stream" autocomplete="off" spellcheck="false" class="text-input" style="width:100%;"><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Use rtsp:// or rtsps://. Put credentials in the fields below, not in the URL.</small></div>
+        <div class="prop-group"><label>Username</label><input type="text" data-prop="rtsp_username" value="${this.esc(p.rtsp_username || '')}" autocomplete="off" spellcheck="false" class="text-input" style="width:100%;"></div>
+        <div class="prop-group"><label>Password</label><input type="password" data-prop="rtsp_password" value="" placeholder="${this.esc(passwordPlaceholder)}" autocomplete="new-password" class="text-input" style="width:100%;"><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Leave blank to keep the saved password. The password is never shown again after save.</small></div>
+        <div class="prop-group"><label>Transport</label><select data-prop="rtsp_transport" class="select" style="width:100%;"><option value="tcp" ${(p.rtsp_transport || 'tcp') === 'tcp' ? 'selected' : ''}>TCP</option><option value="udp" ${p.rtsp_transport === 'udp' ? 'selected' : ''}>UDP</option></select></div>
+        <div class="prop-group"><label><input type="checkbox" data-prop="rtsp_muted" ${p.rtsp_muted !== false ? 'checked' : ''}> Muted / no audio</label></div>
+        <div class="prop-group"><label>Scaling</label><select data-prop="fit" class="select" style="width:100%;"><option value="cover" ${(p.fit || 'cover') === 'cover' ? 'selected' : ''}>Cover</option><option value="contain" ${p.fit === 'contain' ? 'selected' : ''}>Contain</option><option value="fill" ${p.fit === 'fill' ? 'selected' : ''}>Fill</option></select></div>
+      ` : streamCamera && sourceType !== 'rtsp' && p.source_type !== 'usb' ? `
         ${p.addon_camera_error ? `<div class="prop-group"><small class="tpl-field-help" style="display:block;color:#f59e0b;">${this.esc(p.addon_camera_error)}</small></div>` : ''}
         <div class="prop-group"><label>Camera (Camera add-on id)</label><input type="text" data-prop="addon_camera" value="${this.esc(p.addon_camera || '')}" placeholder="front-door" autocomplete="off" spellcheck="false" class="text-input" style="width:100%;"><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Cameras, their credentials and which screens may show them are managed in the Camera add-on (screentra.camera). Camera URLs are no longer stored in layouts.</small></div>
         <div class="prop-group"><label>Scaling</label><select data-prop="fit" class="select" style="width:100%;"><option value="cover" ${(p.fit || 'cover') === 'cover' ? 'selected' : ''}>Cover</option><option value="contain" ${p.fit === 'contain' ? 'selected' : ''}>Contain</option><option value="fill" ${p.fit === 'fill' ? 'selected' : ''}>Fill</option></select></div>
         <div class="prop-group"><label>Reconnect every (seconds)</label><input type="number" data-prop="reconnect_seconds" value="${this.esc(String(Math.max(1, Math.min(60, Number(p.reconnect_seconds) || 5))))}" min="1" max="60" step="1" class="text-input" style="width:100%;"></div>
       ` : `
+        ${sourceSelect}
         <div class="prop-group"><label><input type="checkbox" data-prop="capture_enabled" ${p.capture_enabled === true ? 'checked' : ''}> Enable local browser camera</label><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Off by default. When enabled, the browser requests local camera access; frames stay in this browser and are never uploaded.</small></div>
         <div class="prop-group"><label>Facing</label><select data-prop="facing_mode" class="select" style="width:100%;"><option value="environment" ${(p.facing_mode || 'environment') === 'environment' ? 'selected' : ''}>Back / environment</option><option value="user" ${p.facing_mode === 'user' ? 'selected' : ''}>Front / user</option></select></div>
         <div class="prop-group"><label>Camera filter</label><select data-prop="filter" class="select" style="width:100%;"><option value="none" ${(p.filter || 'none') === 'none' ? 'selected' : ''}>None</option><option value="grayscale" ${p.filter === 'grayscale' ? 'selected' : ''}>Grayscale</option><option value="sepia" ${p.filter === 'sepia' ? 'selected' : ''}>Sepia</option><option value="halloween" ${p.filter === 'halloween' ? 'selected' : ''}>Halloween</option></select><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">Fixed local effect only; no custom CSS.</small></div>
@@ -5475,7 +5491,7 @@ const Editor = {
         this.selectedWidget = live;
         this.saveCurrent();
         this.renderCanvas();
-        if ({ action: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1, options_from: 1, options_table_id: 1, options_filter_mode: 1, options_filled_key: 1, options_hide_filled: 1, options_filter_op: 1, options_filter_value: 1, options_filter_invert: 1, lookup_filter_key: 1, lookup_filter_op: 1, lookup_filter_value: 1, lookup_filter_invert: 1 }[k]) this.renderProps();
+        if ({ action: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1, options_from: 1, options_table_id: 1, options_filter_mode: 1, options_filled_key: 1, options_hide_filled: 1, options_filter_op: 1, options_filter_value: 1, options_filter_invert: 1, lookup_filter_key: 1, lookup_filter_op: 1, lookup_filter_value: 1, lookup_filter_invert: 1, source_type: 1 }[k]) this.renderProps();
       };
     });
     E.props.querySelectorAll('[data-goto-widget]').forEach((btn) => {
@@ -6013,6 +6029,24 @@ const Editor = {
     }
     const layout = this.currentLayout;
     if (!layout) return null;
+    for (const widget of layout.widgets || []) {
+      if ((widget.type || widget.widget_type) !== 'camera') continue;
+      const props = widget.props || {};
+      if (props.source_type !== 'rtsp') continue;
+      const url = String(props.rtsp_url || '').trim();
+      if (!/^rtsps?:\/\//i.test(url) || url.includes('@')) {
+        const message = 'RTSP camera widgets need an rtsp:// or rtsps:// URL without credentials in the URL.';
+        if (!silent) throw new Error(message);
+        console.warn(message);
+        return null;
+      }
+      if (props.rtsp_transport && props.rtsp_transport !== 'tcp' && props.rtsp_transport !== 'udp') {
+        const message = 'RTSP transport must be TCP or UDP.';
+        if (!silent) throw new Error(message);
+        console.warn(message);
+        return null;
+      }
+    }
     // Queue writes so a fast drag/input sequence cannot let an older request
     // finish after a newer one and overwrite the latest draft.
     const snapshot = JSON.parse(JSON.stringify(layout));

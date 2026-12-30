@@ -22,7 +22,7 @@
     text: ['content', 'color', 'font_size', 'font_family', 'align', 'text_shadow_enabled', 'text_shadow_x', 'text_shadow_y', 'text_shadow_blur', 'text_shadow_color', 'text_outline_enabled', 'text_outline_width', 'text_outline_color', 'rotation'],
     image: ['url', 'playlist', 'loop', 'shuffle', 'slide_duration', 'fit', 'radius', 'radius_tl', 'radius_tr', 'radius_br', 'radius_bl', 'alt', 'rotation'],
     video: ['url', 'playlist', 'loop', 'shuffle', 'muted', 'fit', 'priority', 'rotation'],
-    camera: ['addon_camera', 'fit', 'reconnect_seconds', 'capture_enabled', 'facing_mode', 'filter', 'rotation'],
+    camera: ['addon_camera', 'fit', 'reconnect_seconds', 'capture_enabled', 'facing_mode', 'filter', 'source_type', 'rtsp_muted', 'rtsp_transport', 'rotation'],
     clock: ['format', 'font_size', 'font_family', 'color', 'show_seconds', 'rotation'],
     date: ['format', 'font_size', 'font_family', 'color', 'rotation'],
     weather: ['city', 'units', 'shown_days', 'weather_morning_icon', 'lat', 'lon', 'font_family', 'rotation'],
@@ -57,6 +57,10 @@
     control_colors: 1,
     background_image: 1,
     background_color: 1,
+    rtsp_url: 1,
+    rtsp_username: 1,
+    rtsp_password: 1,
+    rtsp_password_set: 1,
   };
   const allowUncontrolled = {
     open_state: 1,

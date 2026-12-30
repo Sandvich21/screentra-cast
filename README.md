@@ -450,7 +450,8 @@ for the add-on revamp plan and what was removed.
 ### First-party add-ons and release pins
 
 Weather, traffic and the RTSP camera are first-party add-ons (`screentra.weather`,
-`screentra.traffic`, `screentra.camera`). They are **bundled with the core release
+`screentra.traffic`, `screentra.camera`). Camera widgets can use a local USB
+camera or an RTSP stream; see [`docs/camera-widget.md`](docs/camera-widget.md). They are **bundled with the core release
 and pinned to it**: each release's signed update bundle contains exactly one
 version of each in `addon-seed/`, and the server seeds them on start (an
 administrator's later disable or removal is kept). Packages are signed with the

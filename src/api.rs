@@ -2789,6 +2789,7 @@ async fn list_layouts(
             .map_err(|_| internal_server_error())?;
         if filter.allows_layout(&layout.id, layout.folder_id.as_deref(), created_by.as_deref()) {
             redact_calendar_sources(&mut layout);
+            crate::camera_rtsp::redact_public(&mut layout);
             layouts.push(layout);
         }
     }
@@ -2806,6 +2807,7 @@ async fn get_layout(
         .map_err(|_| internal_server_error())?
         .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
     redact_calendar_sources(&mut layout);
+    crate::camera_rtsp::redact_public(&mut layout);
     Ok(AxumJson(layout))
 }
 
@@ -2821,12 +2823,15 @@ async fn get_edit_layout(
         &id,
     )
     .await?;
-    repository
+    let mut layout = repository
         .get_layout(&id)
         .await
         .map_err(|_| internal_server_error())?
-        .map(AxumJson)
-        .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))
+        .ok_or((StatusCode::NOT_FOUND, "Layout not found".to_string()))?;
+    crate::camera_rtsp::annotate_editor_secrets(&repository, &mut layout)
+        .await
+        .map_err(|_| internal_server_error())?;
+    Ok(AxumJson(layout))
 }
 
 const MAX_LAYOUT_WIDGETS: usize = 4_096;
@@ -2835,6 +2840,7 @@ const MAX_WIDGET_PROPS_BYTES: usize = 256 * 1024;
 
 fn validate_layout_payload(layout: &Layout) -> Result<(), (StatusCode, String)> {
     reject_legacy_camera_urls(layout)?;
+    crate::camera_rtsp::validate_layout_rtsp(layout).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     if layout.id.trim().is_empty()
         || layout.id.len() > 256
         || layout.name.trim().is_empty()
@@ -3101,6 +3107,9 @@ async fn create_layout(
         principal.as_ref().map(|Extension(p)| p.role.as_str()),
     )
     .map_err(|message| (StatusCode::FORBIDDEN, message))?;
+    crate::camera_rtsp::prepare_layout_for_save(&repository, &mut layout)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
 
     if let Some(Extension(principal)) = principal.as_ref() {
         let filter = crate::scope::load_filter(&repository, principal)
@@ -3116,6 +3125,9 @@ async fn create_layout(
     }
     repository
         .save_layout(&layout)
+        .await
+        .map_err(|_| internal_server_error())?;
+    crate::camera_rtsp::annotate_editor_secrets(&repository, &mut layout)
         .await
         .map_err(|_| internal_server_error())?;
     if let Some(Extension(principal)) = principal.as_ref() {
@@ -3199,6 +3211,9 @@ async fn update_layout(
         principal.as_ref().map(|Extension(p)| p.role.as_str()),
     )
     .map_err(|message| (StatusCode::FORBIDDEN, message))?;
+    crate::camera_rtsp::prepare_layout_for_save(&repository, &mut layout)
+        .await
+        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
     repository
         .save_layout(&layout)
         .await
@@ -3212,6 +3227,9 @@ async fn update_layout(
             log::warn!("could not register news feed {url}: {e}");
         }
     }
+    crate::camera_rtsp::annotate_editor_secrets(&repository, &mut layout)
+        .await
+        .map_err(|_| internal_server_error())?;
     Ok(AxumJson(layout))
 }
 
@@ -3431,6 +3449,7 @@ async fn delete_layout(
         .delete_layout(&id)
         .await
         .map_err(|_| internal_server_error())?;
+    let _ = crate::camera_rtsp::delete_layout_secrets(&repository, &id).await;
     crate::pg_notify::invalidate_layout(&id).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -11861,6 +11880,7 @@ async fn get_player_layout(
         return Err((StatusCode::NOT_FOUND, "Layout not found".to_string()));
     }
     redact_calendar_sources(&mut layout);
+    crate::camera_rtsp::redact_public(&mut layout);
     // Players render the layout row; the data-capture pin (table, schema
     // version, fields) comes from the latest published revision so every
     // submit names the revision it was collected under.
@@ -11973,6 +11993,7 @@ async fn render_layout(
         .ok_or((StatusCode::NOT_FOUND, format!("Layout {} not found", id)))?;
     let mut public_layout = layout;
     redact_calendar_sources(&mut public_layout);
+    crate::camera_rtsp::redact_public(&mut public_layout);
     let widgets_json = serde_json::to_value(&public_layout.widgets)
         .map_err(|_| internal_server_error())?;
     let widgets_arr = widgets_json.as_array().cloned().unwrap_or_default();
@@ -12933,7 +12954,7 @@ fn reverse_name(ip: &str) -> Option<String> {
 }
 
 mod addon_v2;
-mod addon_camera;
+pub(crate) mod addon_camera;
 
 #[cfg(test)]
 mod characterization;

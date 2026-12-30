@@ -17,6 +17,7 @@ mod hall_pass;
 mod adoption;
 mod discovery;
 mod fonts;
+mod camera_rtsp;
 mod layout_normalize;
 mod show_on_trigger;
 #[cfg(test)]

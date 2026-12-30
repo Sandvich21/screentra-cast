@@ -7,7 +7,7 @@
   'use strict';
   var W = window.ScreentraWidget;
   var img = document.getElementById('cam'), msg = document.getElementById('msg');
-  var props = {}, timer = null, gen = 0;
+  var props = {}, timer = null, gen = 0, backoffMs = 0;
 
   function say(text) { msg.textContent = text; msg.hidden = false; img.hidden = true; }
   function clamp(v, lo, hi, d) { v = Number(v); return isFinite(v) ? Math.max(lo, Math.min(hi, Math.round(v))) : d; }
@@ -20,14 +20,18 @@
     if (!cam) { say('No camera selected'); return; }
     var fit = ['cover', 'contain', 'fill'].indexOf(props.fit) >= 0 ? props.fit : 'cover';
     img.className = 'fit-' + fit;
-    var retry = clamp(props.reconnect_seconds, 1, 60, 5) * 1000;
+    var retryBase = clamp(props.reconnect_seconds, 1, 60, 5) * 1000;
+    function nextRetry() {
+      backoffMs = backoffMs ? Math.min(backoffMs * 2, 60000) : retryBase;
+      return backoffMs;
+    }
     W.mediaUrl(cam).then(function (r) {
       if (my !== gen) return;
       var snapshot = props.mode === 'snapshot';
       var url = snapshot ? r.snapshot_url : r.url;
       if (typeof url !== 'string' || url.indexOf('/api/addons/screentra.camera/media/') !== 0) { say('Camera unavailable'); return; }
-      img.onload = function () { if (my === gen) { msg.hidden = true; img.hidden = false; } };
-      img.onerror = function () { if (my === gen) { say('Camera offline, retrying…'); timer = setTimeout(connect, retry); } };
+      img.onload = function () { if (my === gen) { backoffMs = 0; msg.hidden = true; img.hidden = false; } };
+      img.onerror = function () { if (my === gen) { say('Camera offline, retrying…'); timer = setTimeout(connect, nextRetry()); } };
       img.src = url + (snapshot ? '&_=' + Date.now() : '');
       // Tickets are short-lived: renew before expiry (a new ticket = a new connection) and, in snapshot mode, refresh.
       var every = snapshot ? clamp(props.refresh_s, 1, 300, 10) * 1000 : Math.max(30, (Number(r.expires_in) || 300) - 30) * 1000;
@@ -35,7 +39,7 @@
     }, function (e) {
       if (my !== gen) return;
       say(e && e.code === 'forbidden' ? 'This screen may not show this camera' : 'Camera unavailable');
-      timer = setTimeout(connect, Math.max(retry, 15000));
+      timer = setTimeout(connect, Math.max(nextRetry(), 15000));
     });
   }
 
