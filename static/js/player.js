@@ -1376,7 +1376,7 @@ function ripleyInteractiveButtonHTML(w) {
   var p = w.props || {};
   var label = ripleyButtonLabel(p);
   var appearance = p.appearance === 'color' || p.appearance === 'image' ? p.appearance : 'default';
-  var action = p.action === 'submit_page' ? 'submit_page' : (p.action === 'play_sound' ? 'play_sound' : 'page_switch');
+  var action = p.action === 'submit_page' ? 'submit_page' : (p.action === 'play_sound' ? 'play_sound' : (p.action === 'print_label' ? 'print_label' : 'page_switch'));
   var attrs = ' data-interactive-action="' + action + '" data-interactive-target-page="' + ripleyTplEsc(p.targetPageId || p.targetLayoutId || '') + '" data-interactive-sound-id="' + ripleyTplEsc(p.targetSoundWidgetId || '') + '"';
   // Unstyled buttons match the 0.1.21-rc.1 markup: content-sized, centered by the
   // widget flex box, so a two-line label is not clipped by a stretched button.
@@ -1807,6 +1807,20 @@ function ripleyRenderDataTable(node, columns, rows, data, mode, clientId) {
   }
   rows.forEach(function(row, rowIndex) {
     var tr = body.insertRow();
+    tr.addEventListener('click', function() {
+      var recordId = Array.isArray(data.record_ids) ? data.record_ids[rowIndex] : '';
+      if (!recordId) return;
+      node.dataset.selectedRecord = recordId;
+      Array.prototype.forEach.call(body.rows, function(other) { other.classList.remove('sc-sheet-row-selected'); });
+      tr.classList.add('sc-sheet-row-selected');
+      var host = node.closest('[data-interactive-widget-id]') || node.parentNode;
+      var root = node.closest('.interactive-live-widget') ? node.parentNode : node.parentNode;
+      while (root && root.parentNode && !root.__printContext && root.id !== 'stage' && root !== document.body) {
+        if (root.querySelector && root.querySelector('.interactive-live-button')) break;
+        root = root.parentNode;
+      }
+      interactiveRememberPrintRecord(node.parentNode, recordId, data.table_id || node.dataset.tableDisplayTable);
+    });
     columns.forEach(function(_, i) {
       var cell = tr.insertCell();
       paintCell(cell, rowIndex, i);
@@ -1856,6 +1870,8 @@ function ripleyRefreshDataTables(root, mode, clientId) {
       if (!Array.isArray(data.columns) || !data.columns.length || !Array.isArray(data.rows)) throw new Error('Invalid table response');
       var datetimeConfig = ripleySheetDateTimeConfig(node);
       if (datetimeConfig && datetimeConfig.tz === 'server') await ripleyEnsureServerTimeZone();
+      node.__dataTablePayload = data;
+      if (data.table_id) node.dataset.tableDisplayTable = data.table_id;
       ripleyRenderDataTable(node, data.columns, data.rows, data, mode, clientId);
     } catch (_) {
       node.textContent = 'Table data unavailable';
@@ -2918,6 +2934,9 @@ function interactiveThankYou(root, capture, printInfo) {
     message = printInfo.message || 'Printing your badge...';
     seconds = Math.max(seconds, 20);
   }
+  if (printInfo && printInfo.job_id === 'failed') {
+    message = printInfo.message || 'Your badge could not be printed. Please see the front desk.';
+  }
   var overlay = document.createElement('div');
   overlay.className = 'interactive-thank-you';
   overlay.setAttribute('role', 'status');
@@ -3062,7 +3081,10 @@ async function submitInteractiveRecord(clientId, layout, widgets, root) {
   }
   var data = {};
   try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (_e) {}
-  if (res.ok) return {ok:true, data:data, queued: data && data.status === 'queued'};
+  if (res.ok) {
+    if (data && data.id) interactiveRememberPrintRecord(root, data.id, data.table_id || (capture && capture.table_id));
+    return {ok:true, data:data, queued: data && data.status === 'queued'};
+  }
   if (res.status === 424 && data && data.code === 'signing_unavailable') {
     // E-sign bridge: this entry needs the e-signature server right now (code + PIN or kiosk sign-in) and it cannot be
     // reached. Nothing was stored (a PIN is never kept); the person keeps what they typed and can try again later.
@@ -3148,6 +3170,64 @@ function interactiveFocusFirstError(root, nodes, errors) {
   if (!node) return;
   var input = node.querySelector('input,select,textarea');
   try { (input || node).focus(); } catch (_) {}
+}
+
+function interactivePrintRoot(node) {
+  var cur = node;
+  while (cur && cur !== document.body) {
+    if (cur.__printContext || (cur.querySelector && (cur.querySelector('.interactive-live-button') || cur.querySelector('[data-interactive-widget-id]')))) return cur;
+    cur = cur.parentNode;
+  }
+  return node;
+}
+
+function interactiveRememberPrintRecord(node, recordId, tableId) {
+  if (!recordId) return;
+  var root = interactivePrintRoot(node);
+  if (!root) return;
+  root.__printContext = { record_id: String(recordId), table_id: tableId ? String(tableId) : '' };
+}
+
+function interactivePrintContext(root) {
+  if (root && root.__printContext && root.__printContext.record_id) return root.__printContext;
+  if (!root || !root.querySelector) return null;
+  var lookup = root.querySelector('[data-lookup-record]');
+  if (lookup && lookup.dataset.lookupRecord) return { record_id: lookup.dataset.lookupRecord, table_id: lookup.dataset.lookupTable || '' };
+  var table = root.querySelector('[data-selected-record]');
+  if (table && table.dataset.selectedRecord) return { record_id: table.dataset.selectedRecord, table_id: table.dataset.tableDisplayTable || '' };
+  var directory = root.querySelector('[data-directory-record]');
+  if (directory && directory.dataset.directoryRecord) return { record_id: directory.dataset.directoryRecord, table_id: '' };
+  var checkin = root.querySelector('[data-checkin-record]');
+  if (checkin && checkin.dataset.checkinRecord) return { record_id: checkin.dataset.checkinRecord, table_id: '' };
+  return null;
+}
+
+async function runInteractivePrintLabel(clientId, layout, widget, root, btn) {
+  if (!widget || !layout) return;
+  var now = Date.now();
+  if (btn && btn.__printBusyUntil && now < btn.__printBusyUntil) return;
+  if (btn) btn.__printBusyUntil = now + 1500;
+  var ctx = interactivePrintContext(root) || {};
+  var body = {
+    client_id: clientId || PLAYER_CLIENT_ID || 'unknown',
+    display_index: playerDisplayIndex != null ? playerDisplayIndex : undefined,
+    layout_id: layout.id,
+    widget_id: widget.id,
+    record_id: ctx.record_id || undefined,
+    table_id: ctx.table_id || undefined,
+  };
+  try {
+    var res = await playerFetch('/api/data/print-label', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    var data = {};
+    try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (_e) {}
+    if (res.ok && data && data.job_id) {
+      interactiveThankYou(root, layout.data_capture, data);
+      return;
+    }
+    interactiveThankYou(root, layout.data_capture, { job_id: 'failed', message: (data && data.error) || 'Your badge could not be printed. Please see the front desk.' });
+  } catch (_e) {
+    interactiveThankYou(root, layout.data_capture, { job_id: 'failed', message: 'Your badge could not be printed. Please see the front desk.' });
+  }
 }
 
 // One entry point for submit buttons and countdown "submit page".
@@ -3645,9 +3725,16 @@ function bindFieldLookup(root, layout, clientId, mode) {
     if (!res.ok) { paint(box, missingText, 'missing'); return; }
     var data = {};
     try { data = JSON.parse(await readPlayerTextBounded(res)); } catch (e) { paint(box, missingText, 'missing'); return; }
-    if (data && data.status === 'found' && data.value) paint(box, String(data.value));
-    else if (data && data.status === 'empty') paint(box, emptyText);
-    else paint(box, missingText, 'missing');
+    if (data && data.status === 'found' && data.value) {
+      paint(box, String(data.value));
+      if (data.record_id) {
+        box.dataset.lookupRecord = data.record_id;
+        if (data.table_id) box.dataset.lookupTable = data.table_id;
+        interactiveRememberPrintRecord(root, data.record_id, data.table_id);
+      }
+    }
+    else if (data && data.status === 'empty') { paint(box, emptyText); delete box.dataset.lookupRecord; }
+    else { paint(box, missingText, 'missing'); delete box.dataset.lookupRecord; }
   }
   function refresh(box, immediate) {
     var spec = widgetById(box.getAttribute('data-field-lookup-widget'));
@@ -3938,6 +4025,7 @@ async function init() {
       sourceKind: sourceKind,
       closeOpen: (fromField ? cfg.close_open : props.close_open) !== false,
       fieldKey: fromField ? field.key : '',
+      lookupTableId: String((fromField ? cfg.lookup_table_id : props.lookup_table_id) || props.open_table_id || ''),
       min: min
     };
   }
@@ -4107,6 +4195,10 @@ async function init() {
           else delete input.dataset.directoryEmail;
           if (item.source === 'open' && spec.closeOpen && item.record_id) input.dataset.directoryCloseId = item.record_id;
           else delete input.dataset.directoryCloseId;
+          if (item.record_id) {
+            input.dataset.directoryRecord = item.record_id;
+            interactiveRememberPrintRecord(root, item.record_id, spec.lookupTableId);
+          }
           if (item.fills && typeof item.fills === 'object') {
             Object.keys(item.fills).forEach(function (widgetId) {
               var node = root.querySelector('[data-interactive-widget-id="' + CSS.escape(widgetId) + '"]');
@@ -4158,7 +4250,10 @@ async function init() {
         var cols = data.columns || {};
         Object.keys(cols).forEach(function(key){ if (cols[key] && bits.indexOf(String(cols[key])) < 0 && String(cols[key]) !== data.device) bits.push(String(cols[key])); });
         if (detail) { detail.textContent = bits.join(' · '); detail.style.color = '#cbd5e1'; }
-        if (data.record_id) node.dataset.checkinRecord = data.record_id;
+        if (data.record_id) {
+          node.dataset.checkinRecord = data.record_id;
+          interactiveRememberPrintRecord(root, data.record_id, '');
+        }
       } else if (status === 'not_checked_out') {
         if (head) { head.textContent = 'Not checked out'; head.style.color = '#fbbf24'; }
         if (detail) { detail.textContent = data.device || ''; detail.style.color = '#fde68a'; }
@@ -4254,6 +4349,15 @@ async function init() {
       btn.onclick = async function() {
         if (btn.dataset.interactiveAction === 'play_sound') {
           playSoundWidget(btn.dataset.interactiveSoundId);
+          return;
+        }
+        if (btn.dataset.interactiveAction === 'print_label') {
+          if (btn.disabled) return;
+          var printHost = btn.closest('[data-interactive-widget-id]');
+          var printWidget = printHost && widgets.find(function(w){ return w.id === printHost.getAttribute('data-interactive-widget-id'); });
+          btn.disabled = true;
+          try { await runInteractivePrintLabel(clientId, currentLayout, printWidget, root, btn); }
+          finally { setTimeout(function(){ btn.disabled = false; }, 1500); }
           return;
         }
         if (btn.dataset.interactiveAction === 'submit_page') {

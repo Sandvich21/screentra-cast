@@ -122,18 +122,18 @@ pub async fn lookup_field(repo: &ClientRepository, spec: &FieldLookupSpec, query
     resolve(repo, spec).await.map_err(|error| error.to_string())?;
     let expr = "(CASE WHEN left(ltrim(values_json), 1) = '{' THEN values_json::jsonb ELSE '{}'::jsonb END ->> ?2)";
     let sql = format!(
-        "SELECT values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL AND lower(coalesce({expr}, '')) = lower(?3) ORDER BY collected_at DESC LIMIT 1"
+        "SELECT id, values_json FROM data_records WHERE table_id = ?1 AND deleted_at IS NULL AND lower(coalesce({expr}, '')) = lower(?3) ORDER BY collected_at DESC LIMIT 1"
     );
     let rows = q(repo, &sql, &[DVal::t(&spec.lookup_table_id), DVal::t(&spec.match_key), DVal::t(query)]).await?;
     let Some(row) = rows.into_iter().next() else {
         return Ok(json!({"status": "not_found"}));
     };
-    let values: Value = row[0].text().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null);
+    let values: Value = row[1].text().and_then(|text| serde_json::from_str(&text).ok()).unwrap_or(Value::Null);
     let value = values.get(&spec.display_key).map(display_cell).unwrap_or_default();
     if value.is_empty() {
         return Ok(json!({"status": "not_found"}));
     }
-    Ok(json!({"status": "found", "value": value}))
+    Ok(json!({"status": "found", "value": value, "record_id": row[0].s(), "table_id": spec.lookup_table_id}))
 }
 
 fn layout_widget<'a>(layout: &'a Layout, widget_id: &str) -> Option<&'a crate::models::Widget> {

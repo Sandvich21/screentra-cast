@@ -58,7 +58,7 @@ assert.match(css, /\.emergency-status-displayed/);
 assert.match(css, /\.emergency-webhook-secret-dialog/);
 assert.match(player, /applyEmergencyOverlay/);
 assert.match(player, /emergency-ack/);
-assert.match(playerHtml, /player.js\?v=20261230-shared-elements/);
+assert.match(playerHtml, /player.js\?v=20261230-print-label/);
 assert.match(app, /EmergencyAdmin\.load/);
 assert.match(app, /refreshEmergencyBanner/);
 

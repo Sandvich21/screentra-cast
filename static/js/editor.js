@@ -5074,7 +5074,34 @@ const Editor = {
             <option value="page_switch" ${(p.action || 'page_switch') === 'page_switch' ? 'selected' : ''}>Switch to another layout</option>
             <option value="submit_page" ${p.action === 'submit_page' ? 'selected' : ''}>Submit form values</option>
             <option value="play_sound" ${p.action === 'play_sound' ? 'selected' : ''}>Play sound</option>
+            <option value="print_label" ${p.action === 'print_label' ? 'selected' : ''}>Print label</option>
           </select>
+        </div>
+        <div class="prop-group" data-print-label-fields ${p.action === 'print_label' ? '' : 'hidden'}>
+          <label>Label template</label>
+          <select data-prop="print_template_id" class="select" data-print-template-select style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
+            <option value="">— Choose a label template —</option>
+            ${p.print_template_id ? `<option value="${this.esc(p.print_template_id)}" selected>${this.esc(p.print_template_id)}</option>` : ''}
+          </select>
+          <small class="tpl-field-help" data-print-template-warn style="display:block;margin-top:.35rem;color:#888;">Prints the record currently on this page. Static labels can print with no record.</small>
+        </div>
+        <div class="prop-group" data-print-label-fields ${p.action === 'print_label' ? '' : 'hidden'}>
+          <label>Printer</label>
+          <select data-prop="print_target" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
+            <option value="same_client" ${(p.print_target || 'same_client') === 'same_client' ? 'selected' : ''}>This kiosk's printer</option>
+            <option value="printer" ${p.print_target === 'printer' ? 'selected' : ''}>A specific printer</option>
+          </select>
+        </div>
+        <div class="prop-group" data-print-label-fields ${p.action === 'print_label' && p.print_target === 'printer' ? '' : 'hidden'}>
+          <label>Specific printer</label>
+          <select data-prop="print_printer_id" class="select" data-print-printer-select style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
+            <option value="">— Choose a printer —</option>
+            ${p.print_printer_id ? `<option value="${this.esc(p.print_printer_id)}" selected>${this.esc(p.print_printer_id)}</option>` : ''}
+          </select>
+        </div>
+        <div class="prop-group" data-print-label-fields ${p.action === 'print_label' ? '' : 'hidden'}>
+          <label>Copies</label>
+          <input type="number" data-prop="print_copies" min="1" max="5" value="${this.esc(String(Math.max(1, Math.min(5, Number(p.print_copies) || 1))))}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
         </div>
         <div class="prop-group"><label>Target Layout</label>
           <select data-prop="targetPageId" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
@@ -5547,6 +5574,9 @@ const Editor = {
           const parsed = Number(i.value);
           live.props[k] = Number.isFinite(parsed) ? Math.max(-180, Math.min(180, parsed)) : 0;
           i.value = String(live.props[k]);
+        } else if (k === 'print_copies') {
+          live.props.print_copies = Math.max(1, Math.min(5, Number(i.value) || 1));
+          i.value = String(live.props.print_copies);
         } else if (k === 'font_size') {
           if (live.type === 'data-table-display' && String(i.value).trim() === '') {
             delete live.props.font_size;
@@ -5588,7 +5618,7 @@ const Editor = {
         this.selectedWidget = live;
         this.saveCurrent();
         this.renderCanvas();
-        if ({ action: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1, options_from: 1, options_table_id: 1, options_filter_mode: 1, options_filled_key: 1, options_hide_filled: 1, options_filter_op: 1, options_filter_value: 1, options_filter_invert: 1, lookup_filter_key: 1, lookup_filter_op: 1, lookup_filter_value: 1, lookup_filter_invert: 1, source_type: 1 }[k]) this.renderProps();
+        if ({ action: 1, print_target: 1, print_template_id: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1, options_from: 1, options_table_id: 1, options_filter_mode: 1, options_filled_key: 1, options_hide_filled: 1, options_filter_op: 1, options_filter_value: 1, options_filter_invert: 1, lookup_filter_key: 1, lookup_filter_op: 1, lookup_filter_value: 1, lookup_filter_invert: 1, source_type: 1 }[k]) this.renderProps();
       };
     });
     E.props.querySelectorAll('[data-goto-widget]').forEach((btn) => {
@@ -6004,6 +6034,7 @@ const Editor = {
     // after the rest of the panel is set up so the change handler
     // wired by the [data-prop] loop above picks up our real options.
     this._populateFontFamilySelects(E, w);
+    this._fillPrintButtonOptions(w);
     // Custom font input: when the user types into the custom field,
     // copy its value to font_family (the select keeps its current
     // "Custom…" selection).
@@ -7102,6 +7133,47 @@ const Editor = {
   // Walk the props panel and populate every font-family select.
   // Called by renderLayoutWidgetProps after the panel HTML is in
   // place. Async because installed fonts are fetched.
+  async _fillPrintButtonOptions(w) {
+    if (!w || (w.type || w.widget_type) !== 'button') return;
+    if ((w.props && w.props.action) !== 'print_label') return;
+    const templateSelect = this.el.props && this.el.props.querySelector('[data-print-template-select]');
+    const printerSelect = this.el.props && this.el.props.querySelector('[data-print-printer-select]');
+    const warn = this.el.props && this.el.props.querySelector('[data-print-template-warn]');
+    const captureTable = (this._ixDraft && this._ixDraft.table_id) || (this.currentLayout && this.currentLayout.data_capture && this.currentLayout.data_capture.table_id) || '';
+    try {
+      const [templatesRes, printersRes] = await Promise.all([
+        fetch('/api/label-templates').then((r) => r.ok ? r.json() : { templates: [] }),
+        fetch('/api/printers').then((r) => r.ok ? r.json() : { printers: [] }),
+      ]);
+      const templates = templatesRes.templates || [];
+      const printers = printersRes.printers || [];
+      if (templateSelect) {
+        const current = (w.props && w.props.print_template_id) || '';
+        templateSelect.innerHTML = '<option value="">— Choose a label template —</option>' + templates.map((t) => {
+          const id = t.layout_id || t.id;
+          return `<option value="${this.esc(id)}" ${id === current ? 'selected' : ''}>${this.esc(t.name || id)}</option>`;
+        }).join('');
+        const chosen = templates.find((t) => (t.layout_id || t.id) === current);
+        if (warn) {
+          if (chosen && chosen.table_id && captureTable && chosen.table_id !== captureTable) {
+            warn.style.color = '#fde68a';
+            warn.textContent = 'This template reads a different table than this layout saves to. The printed fields may be blank.';
+          } else {
+            warn.style.color = '#888';
+            warn.textContent = 'Prints the record currently on this page. Static labels can print with no record.';
+          }
+        }
+      }
+      if (printerSelect) {
+        const current = (w.props && w.props.print_printer_id) || '';
+        printerSelect.innerHTML = '<option value="">— Choose a printer —</option>' + printers.map((p) => {
+          const label = [p.client_name, p.model, p.serial].filter(Boolean).join(' · ');
+          return `<option value="${this.esc(p.id)}" ${p.id === current ? 'selected' : ''}>${this.esc(label || p.id)}</option>`;
+        }).join('');
+      }
+    } catch (_) {}
+  },
+
   async _populateFontFamilySelects(E, w) {
     if (!E || !E.props) return;
     var selects = E.props.querySelectorAll('select.font-family-select');
