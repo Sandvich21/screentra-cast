@@ -293,6 +293,16 @@ async function withPage(origin, fn) {
         fieldSelect: !!document.getElementById('insp-field'),
       }))()`);
 
+      await session.evaluate(`document.querySelector('#templates-tabs [data-tab="widget"]').click()`);
+      await session.evaluate(`document.querySelector('#tpl-page-list .templates-item[data-type="widget"]').click()`);
+      const waitWidgetAgain = Date.now();
+      while (Date.now() - waitWidgetAgain < 8000) {
+        const ready = await session.evaluate(`!!document.querySelector('#tpl-preview .tpl-visual-canvas') && !!document.querySelector('#tpl-element-palette [data-tpl-add="variable_text"]')`);
+        if (ready) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
+      const widgetAgain = await session.evaluate(`([...document.querySelectorAll('#tpl-element-palette [data-tpl-add]')].map((b) => b.dataset.tplAdd))`);
+
       await session.evaluate(`location.hash = 'labels'`);
       const waitLegacy = Date.now();
       while (Date.now() - waitLegacy < 10000) {
@@ -307,7 +317,7 @@ async function withPage(origin, fn) {
         pageLabels: !!document.getElementById('page-labels') && document.getElementById('page-labels').classList.contains('active'),
       }))()`);
 
-      return { list, widget, page, label, bound, newMenu, created, legacy, rotated };
+      return { list, widget, page, label, bound, newMenu, created, widgetAgain, legacy, rotated };
     });
 
     assert.strictEqual(result.list.overlayHidden, true, 'signed-in dashboard');
@@ -319,6 +329,8 @@ async function withPage(origin, fn) {
     assert.ok(result.widget.elements >= 3, 'widget template elements render');
     assert.ok(result.widget.palette.includes('code'), 'widget templates can add 2D/3D code');
     assert.ok(!result.widget.palette.includes('qr') && !result.widget.palette.includes('barcode'), 'QR and Barcode left the widget palette');
+    assert.ok(result.widgetAgain.includes('code') && result.widgetAgain.includes('variable_text'), 'reopening a widget restores the widget palette');
+    assert.ok(!result.widgetAgain.includes('qr') && !result.widgetAgain.includes('barcode'), 'widget palette restore does not bring back QR or Barcode');
     assert.strictEqual(result.widget.form, 'flex');
     assert.ok(result.page.widgets >= 2, 'layout page widgets render');
     assert.ok(result.page.aspect > 1.5 && result.page.aspect < 2.0, 'layout page canvas stays landscape 16:9, got ' + result.page.aspect);

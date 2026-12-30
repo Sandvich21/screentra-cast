@@ -4296,8 +4296,7 @@ ${targetSection}
                 ['variable_icon', '🌤️ Variable Icon'],
                 ['image', '🖼️ Image'],
                 ['rectangle', '⬛ Shape'],
-                ['qr', '▦ QR code'],
-                ['barcode', '║ Barcode'],
+                ['code', '▦ 2D/3D code'],
             ].forEach(([type, label]) => {
                 const btn = document.createElement('button');
                 btn.type = 'button';
