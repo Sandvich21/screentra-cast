@@ -553,10 +553,9 @@ const Editor = {
         this.fetchPresets(true).then(() => this.renderPalette());
       });
     }
-    // Auto-select first layout if nothing selected.
-    if (!this.currentLayoutId && this.layouts.length) {
-      this.switchToLayout(this.layouts[0].id);
-    }
+    // Auto-select a signage layout if nothing usable is selected. Label
+    // templates live in the same table and must never open in this editor.
+    this._restoreEditorLayoutSelection();
     this.renderSidebar();
     this.renderCanvas();
     this.renderProps();
@@ -567,7 +566,9 @@ const Editor = {
     try {
       const layouts = await API.getLayouts();
       if (epoch !== this._fetchEpoch) return;
-      this.layouts = (Array.isArray(layouts) ? layouts : []).map(l => this._normalizeLayout(l));
+      this.layouts = (Array.isArray(layouts) ? layouts : [])
+        .map(l => this._normalizeLayout(l))
+        .filter(l => !this._isLabelLayout(l));
       if (typeof this.refreshApprovalUi === 'function') this.refreshApprovalUi();
     } catch (e) { console.warn(e); this.layouts = []; }
   },
@@ -783,7 +784,65 @@ const Editor = {
     return { preset: chosen, props };
   },
 
+  _isLabelLayout(layout) {
+    return !!(layout && String(layout.kind || '').toLowerCase() === 'label');
+  },
+
+  _signageLayouts() {
+    return (this.layouts || []).filter(l => l && !this._isLabelLayout(l));
+  },
+
+  _requestedEditorLayoutId() {
+    try {
+      const params = new URLSearchParams((typeof location !== 'undefined' && location.search) || '');
+      const fromQuery = params.get('layout') || params.get('layout_id');
+      if (fromQuery) return fromQuery;
+    } catch (_e) {}
+    try {
+      const hash = String((typeof location !== 'undefined' && location.hash) || '').replace(/^#/, '');
+      if (hash) {
+        const hashParams = new URLSearchParams(hash.includes('=') ? hash : '');
+        const fromHash = hashParams.get('layout') || hashParams.get('layout_id');
+        if (fromHash) return fromHash;
+      }
+    } catch (_e) {}
+    for (const store of [
+      typeof localStorage !== 'undefined' ? localStorage : null,
+      typeof sessionStorage !== 'undefined' ? sessionStorage : null,
+    ]) {
+      if (!store) continue;
+      try {
+        const stored = store.getItem('signage.editorLayoutId') || store.getItem('signage.currentLayoutId');
+        if (stored) return stored;
+      } catch (_e) {}
+    }
+    return '';
+  },
+
+  _restoreEditorLayoutSelection() {
+    const signage = this._signageLayouts();
+    if (this.currentLayoutId) {
+      const current = (this.layouts || []).find(l => l.id === this.currentLayoutId);
+      if (!current || this._isLabelLayout(current)) this.currentLayoutId = null;
+    }
+    if (!this.currentLayoutId) {
+      const requestedId = this._requestedEditorLayoutId();
+      if (requestedId) {
+        const requested = (this.layouts || []).find(l => l.id === requestedId);
+        if (requested && !this._isLabelLayout(requested)) {
+          this.switchToLayout(requestedId);
+          return;
+        }
+      }
+    }
+    if (!this.currentLayoutId && signage.length) {
+      this.switchToLayout(signage[0].id);
+    }
+  },
+
   switchToLayout(id) {
+    const listed = (this.layouts || []).find(l => l.id === id);
+    if (listed && this._isLabelLayout(listed)) return;
     this.currentLayoutId = id;
     this._historyBaseline(this.currentLayout);
     this.selectedWidgetId = null;
@@ -804,6 +863,14 @@ const Editor = {
     this._layoutLoadPromise = loadPromise;
     loadPromise.then(fullLayout => {
       if (loadEpoch !== this._layoutLoadEpoch || this.currentLayoutId !== id || !fullLayout) return;
+      if (this._isLabelLayout(fullLayout)) {
+        this.currentLayoutId = null;
+        this._restoreEditorLayoutSelection();
+        this.renderSidebar();
+        this.renderCanvas();
+        this.renderProps();
+        return;
+      }
       const index = this.layouts.findIndex(layout => layout.id === id);
       if (index < 0) return;
       this.layouts[index] = this._normalizeLayout(fullLayout);
@@ -1104,7 +1171,7 @@ const Editor = {
 
     E.layoutSelect.innerHTML = '<option value="">— Select Layout —</option>';
     const seenLayouts = new Set();
-    this.layouts.forEach(l => {
+    this._signageLayouts().forEach(l => {
       if (seenLayouts.has(l.id)) return;
       seenLayouts.add(l.id);
       const opt = document.createElement('option');
@@ -4259,7 +4326,7 @@ const Editor = {
     const timingMode = layout?.timing_mode || 'global';
     const items = rotation.items;
     const rotationIds = new Set(rotation.entries.map(item => item.layout_id));
-    const otherLayouts = (this.layouts || []).filter(l => !rotationIds.has(l.id));
+    const otherLayouts = this._signageLayouts().filter(l => !rotationIds.has(l.id));
     const itemRows = items.map((it, idx) => {
       const linked = (this.layouts || []).find(l => l.id === it.layout_id);
       const linkedName = linked ? linked.name : '(missing layout)';
@@ -4911,7 +4978,7 @@ const Editor = {
         <div class="prop-group"><label>Sound Priority</label><input type="number" data-prop="priority" value="${this.esc(String(p.priority == null ? 10 : p.priority))}" min="0" max="100" step="1" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
       `;
     } else if (w.type === 'countdown') {
-      const countdownLayouts = (this.layouts || []).filter(l => l.id !== this.currentLayoutId);
+      const countdownLayouts = this._signageLayouts().filter(l => l.id !== this.currentLayoutId);
       const countdownTargetOpts = ['<option value="">— Select layout —</option>'].concat(countdownLayouts.map(l => `<option value="${this.esc(l.id)}" ${(p.expiry_target_layout || '') === l.id ? 'selected' : ''}>${this.esc(l.interactive ? '🕹️ ' : '📐 ') + this.esc(l.name)}</option>`)).join('');
       defaultsHtml = `
         <div class="prop-group"><label>Countdown mode</label><select data-countdown-mode class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="date" ${(p.countdown_mode || 'date') === 'date' ? 'selected' : ''}>Count down to a date and time</option><option value="duration" ${p.countdown_mode === 'duration' ? 'selected' : ''}>Count down for a set duration</option></select></div><div data-countdown-date-settings style="display:${(p.countdown_mode || 'date') === 'date' ? 'block' : 'none'};"><div class="prop-group"><label>Target date</label><input type="date" data-countdown-date value="${this.esc(String(p.targetDate || '').slice(0,10))}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#303d3d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div><div class="prop-group"><label>Target time</label><input type="time" data-countdown-time value="${this.esc(String(p.targetDate || '').slice(11,16))}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div></div><div data-countdown-duration-settings style="display:${p.countdown_mode === 'duration' ? 'block' : 'none'};"><div class="prop-group"><label>Duration</label><div style="display:flex;gap:8px;"><input type="number" data-countdown-duration-value value="${this.esc(String(p.duration_value == null ? 5 : p.duration_value))}" min="1" max="999999" step="1" class="text-input" style="flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><select data-countdown-duration-unit class="select" style="flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="seconds" ${p.duration_unit === 'seconds' ? 'selected' : ''}>Seconds</option><option value="minutes" ${(p.duration_unit || 'minutes') === 'minutes' ? 'selected' : ''}>Minutes</option><option value="hours" ${p.duration_unit === 'hours' ? 'selected' : ''}>Hours</option><option value="days" ${p.duration_unit === 'days' ? 'selected' : ''}>Days</option></select></div></div></div><input type="hidden" data-prop="targetDate" value="${this.esc(String(p.targetDate || '').slice(0,16))}"><small class="tpl-field-help" style="display:block;margin-top:.35rem;color:#888;">The countdown starts when this layout loads.</small></div>
@@ -4993,7 +5060,7 @@ const Editor = {
       // Build the layout-target dropdown from this.layouts (every layout
       // except the one this button lives on, since buttons shouldn't point
       // at their own layout).
-      const otherLayouts = (this.layouts || []).filter(l => l.id !== this.currentLayoutId);
+      const otherLayouts = this._signageLayouts().filter(l => l.id !== this.currentLayoutId);
       const soundWidgets = (this.currentLayout?.widgets || []).filter(x => x.type === 'sound' || x.widget_type === 'sound');
       const targetOpts = ['<option value="">— No layout switch —</option>'].concat(otherLayouts.map(l => {
         const sel = (p.targetPageId || '') === l.id ? ' selected' : '';
@@ -6843,7 +6910,8 @@ const Editor = {
       if (this.currentLayoutId === id) {
         this.currentLayoutId = null;
         this.currentLayout = null;
-        if (this.layouts.length) this.switchToLayout(this.layouts[0].id);
+        const next = this._signageLayouts()[0];
+        if (next) this.switchToLayout(next.id);
         else this.renderCanvas();
       }
       this.renderSidebar();
