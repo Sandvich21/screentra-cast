@@ -56,7 +56,8 @@ const expectations = {
   },
   'mini-month': (html) => {
     assert.match(html, /class="cal-mini-month"/);
-    assert.match(html, /class="cell has-event"/);
+    // On the last day of a month, only today's cell has an event in the displayed month.
+    assert.match(html, /class="cell (?:today )?has-event"/);
   },
 };
 
