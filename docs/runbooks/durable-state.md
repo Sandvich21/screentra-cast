@@ -21,6 +21,10 @@ directory.
 Read-only maintenance (`enabled`, `reason`, `since`, `updated_by`) is stored
 under the `read_only_maintenance` key and reloaded at startup.
 
+The **Show Emergency page** toggle is stored under `show_emergency_page`.
+The default is written only when that key is absent. Later starts and
+upgrades leave an existing value unchanged. See `docs/settings.md`.
+
 Player check-in policy (`base_seconds`, `min_seconds`, `max_seconds`,
 `backoff_multiplier`, `backoff`) may be stored under the `checkin_policy` key.
 Environment variables `SIGNAGE_CHECKIN_*` supply defaults; a runtime-state row

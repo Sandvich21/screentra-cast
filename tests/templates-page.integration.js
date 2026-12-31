@@ -29,7 +29,7 @@ assert(read('static/index.html').includes('element-registry.js?v=20261230-2d3d-c
 assert(read('static/js/templates-page.js').includes('labelFontSize'), 'label canvas falls back to the shared label font size');
 assert(read('static/js/element-registry.js').includes('font_size: 21'), 'label text default is 21 printer dots');
 assert(read('static/index.html').includes('canvas-host.js?v=20261230-label-print-match'), 'canvas host cache bust');
-assert(read('static/index.html').includes('app.js?v=20261230-label-visual'), 'app cache bust');
+assert(read('static/index.html').includes('app.js?v=20261230-emergency-page-merged'), 'app cache bust');
 assert(read('static/js/app.js').includes('font_size') && read('static/js/app.js').includes('_tplDotScale'), 'label editor scales saved font_size dots onto the canvas');
 assert(read('static/js/app.js').includes('this._tplDotScale = scale'), 'label canvas records the printable-dot scale');
 assert(read('static/js/templates-page.js').includes('submitted_at'), 'built-in values');

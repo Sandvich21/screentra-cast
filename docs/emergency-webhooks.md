@@ -3,7 +3,8 @@
 External systems can trigger or clear emergency alerts with a signed POST.
 Administrators create integrations on **Emergency → Webhooks**. The secret is
 shown once, stored encrypted with `emergency-webhook.key`, and never returned
-again.
+again. The Emergency page can be hidden under **System → Settings** without
+disabling webhook delivery; see `docs/settings.md`.
 
 ## Endpoint
 

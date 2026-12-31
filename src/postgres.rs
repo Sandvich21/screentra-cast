@@ -266,6 +266,8 @@ const EMERGENCY_CAP_FEEDS_MIGRATION: &str =
     include_str!("../migrations/postgres/0044_emergency_cap_feeds.sql");
 const HALL_PASS_MIGRATION: &str = include_str!("../migrations/postgres/0045_hall_pass.sql");
 const CAMERA_WIDGET_RTSP_MIGRATION: &str = include_str!("../migrations/postgres/0046_camera_widget_rtsp.sql");
+const SHOW_EMERGENCY_PAGE_MIGRATION: &str =
+    include_str!("../migrations/postgres/0047_show_emergency_page.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -782,6 +784,28 @@ impl PostgresStore {
             .await
             .map(|_| ())
             .map_err(|error| format!("put server runtime state: {error}"))
+    }
+
+    /// Insert a runtime-state row only when the key is absent. Returns true when a row was written.
+    pub async fn insert_server_runtime_state_if_absent(
+        &self,
+        key: &str,
+        value_json: &str,
+        updated_at: &str,
+    ) -> Result<bool, String> {
+        Self::validate_server_runtime_state_row(key, value_json, updated_at)?;
+        let written = self
+            .db()
+            .await?
+            .execute(
+                "INSERT INTO server_runtime_state (key, value_json, updated_at)
+                 VALUES ($1, $2, $3)
+                 ON CONFLICT (key) DO NOTHING",
+                &[&key, &value_json, &updated_at],
+            )
+            .await
+            .map_err(|error| format!("insert server runtime state: {error}"))?;
+        Ok(written > 0)
     }
 
     pub async fn get_server_runtime_state(
@@ -5377,6 +5401,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0044_emergency_cap_feeds", EMERGENCY_CAP_FEEDS_MIGRATION),
         ("0045_hall_pass", HALL_PASS_MIGRATION),
         ("0046_camera_widget_rtsp", CAMERA_WIDGET_RTSP_MIGRATION),
+        ("0047_show_emergency_page", SHOW_EMERGENCY_PAGE_MIGRATION),
     ]
 }
 

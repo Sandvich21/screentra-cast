@@ -330,6 +330,21 @@ window.API = {
         return _readApiJsonBounded(res);
     },
 
+    async getSettings() {
+        const res = await fetch('/api/settings');
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch settings');
+        return _readApiJsonBounded(res);
+    },
+    async setSettings(payload) {
+        const res = await fetch('/api/settings', {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload || {}),
+        });
+        if (!res.ok) throw new Error(await readApiError(res) || 'Failed to save settings');
+        return _readApiJsonBounded(res);
+    },
+
     async getPrefetchSettings() {
         const res = await fetch('/api/system/prefetch-settings');
         if (!res.ok) throw new Error(await readApiError(res) || 'Failed to fetch prefetch settings');

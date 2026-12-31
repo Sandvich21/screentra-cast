@@ -87,6 +87,7 @@ async function withPage(origin, fn) {
     await session.send('Runtime.enable');
     await session.send('Page.enable');
     await session.send('Emulation.setDeviceMetricsOverride', { width: 1440, height: 900, deviceScaleFactor: 1, mobile: false });
+    await session.waitForDocument({ urlIncludes: '127.0.0.1', timeoutMs: 15000 });
     await session.evaluate("localStorage.setItem('signage.adminToken', 'templates-token')");
     await session.navigate(origin + '/', 15000);
     await session.waitForDocument({ urlIncludes: '127.0.0.1', timeoutMs: 15000 });

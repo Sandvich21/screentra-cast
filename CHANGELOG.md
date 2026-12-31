@@ -4,6 +4,8 @@
 
 ### Added
 
+- **Show Emergency page setting.** Administrators can hide the core Emergency nav item and page from **System → Settings** (and from first-run setup). Fresh installs default off; the first upgrade that introduces `show_emergency_page` (migration `0047_show_emergency_page`) defaults on. After the key has a value, later migrations, restarts, re-seeds, and installer steps leave it unchanged. Direct `#emergency` URLs show a disabled-in-Settings message for administrators and not found for other roles. Hiding the page does not stop CAP/NWS feeds, webhooks, active alerts, or player overlays. Settings warns before turning the page off when feeds, webhooks, or an active alert are present. `GET`/`PUT /api/settings` expose the toggle; `PUT` is administrator-only. Emergency APIs keep the same permission checks. Docs: `docs/settings.md`.
+
 - **2D/3D code element.** One printable, label-safe, data-bound element named **2D/3D code** replaces the QR code and Barcode palette items on labels, layouts, layout pages, widget templates, and hall-pass badges. The inspector chooses QR, Data Matrix, Aztec, PDF417, Code 128, Code 39, EAN-13, UPC-A, or ITF-14, validates the payload, and can set foreground/background colors, a transparent background, QR error correction, quiet zone, and a center logo on QR, Aztec, and Data Matrix. Contrast below WCAG 4:1 or identical colors is blocked in the editor and by the API. Light-on-dark QR is allowed with a warning. Label print stays 1-bit black and white. Existing `qr` and `barcode` widgets convert to `code` on load; the server still renders the old types so unsaved labels keep the same raster. Docs: `docs/template-elements.md`.
 
 ### Fixed

@@ -52,6 +52,7 @@ mod content_expiry;
 mod emergency;
 mod emergency_webhook;
 mod emergency_cap;
+mod emergency_page;
 mod prefetch;
 mod display_watchdog;
 mod client_diagnostics;

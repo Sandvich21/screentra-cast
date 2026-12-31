@@ -189,6 +189,7 @@ async function waitForServerRestart(setStatus, opts = {}) {
                     if (roleEl && me && me.role) roleEl.textContent = me.role;
                 }
                 if (typeof App !== 'undefined' && App.refreshMaintenanceBanner) App.refreshMaintenanceBanner();
+                if (typeof App !== 'undefined' && App.refreshEmergencyPageSettings) App.refreshEmergencyPageSettings();
                 if (window.HallPassAdmin) window.HallPassAdmin.refreshStatus();
                 if (window.TemplatesPage && TemplatesPage.refreshList) TemplatesPage.refreshList();
                 // Refresh only the page the user is currently viewing. Hidden
@@ -221,7 +222,8 @@ async function waitForServerRestart(setStatus, opts = {}) {
                 return;
             }
             try {
-                await API.createInitialAdmin(username, displayName, password);
+                const showEmergency = document.getElementById('auth-setup-show-emergency');
+                await API.createInitialAdmin(username, displayName, password, showEmergency && showEmergency.checked);
                 window.location.reload();
             } catch (err) {
                 setupErrEl.textContent = err.message || 'setup failed';
@@ -627,6 +629,7 @@ const App = {
         this.applySystemVars(_savedVars);
         this.refreshMaintenanceBanner();
         setInterval(() => this.refreshMaintenanceBanner(), 10000);
+        this.refreshEmergencyPageSettings();
         this.refreshEmergencyBanner();
         setInterval(() => this.refreshEmergencyBanner(), 5000);
         // Only the active page should start data loading. Hidden pages are
@@ -747,6 +750,11 @@ const App = {
                 if (link) link.click();
             }
             if (this.isGoogleWorkspaceRoute(hash, page)) this.openGoogleWorkspaceSettings();
+            if (hash === 'settings' || page === 'settings') {
+                const link = document.querySelector('.nav-link[data-page="system"]');
+                if (link) link.click();
+            }
+            if (hash === 'emergency' || page === 'emergency') this.openEmergencyRoute();
         };
         this.applyLegacyDashboardRoutes = go;
         window.addEventListener('hashchange', go);
@@ -783,7 +791,7 @@ const App = {
                 }
                 if (page === 'displays') this.loadConnectedClientsPage ? this.loadConnectedClientsPage() : this.loadDisplaysPage();
                 else if (typeof this.stopDiscoveredClientsRefresh === 'function') this.stopDiscoveredClientsRefresh();
-                if (page === 'emergency' && window.EmergencyAdmin) EmergencyAdmin.load();
+                if (page === 'emergency') this.showEmergencyPage();
                 if (page === 'approvals' && window.ScreentraApprovals) ScreentraApprovals.loadPage();
                 if (page === 'schedules') this.loadSchedulesPage();
                 if (page === 'widget-templates') {
@@ -1082,6 +1090,158 @@ const App = {
             };
         });
     },
+    emergencyPageEnabled() {
+        return !(window.EmergencyPageSettings && window.EmergencyPageSettings.enabled === false);
+    },
+    currentRole() {
+        return (window.ScreentraPermissions && ScreentraPermissions.state && ScreentraPermissions.state.role)
+            || (window.Auth && Auth.role)
+            || '';
+    },
+    applyEmergencyPageVisibility() {
+        const enabled = this.emergencyPageEnabled();
+        const nav = document.getElementById('nav-emergency') || document.querySelector('.nav-link[data-page="emergency"]');
+        if (nav) {
+            nav.hidden = !enabled;
+            nav.style.display = enabled ? '' : 'none';
+        }
+        const openLink = document.getElementById('emergency-banner-open');
+        if (openLink) openLink.hidden = !enabled;
+        if (window.ScreentraPermissions && typeof ScreentraPermissions.applyNav === 'function') {
+            ScreentraPermissions.applyNav();
+        }
+        if (!enabled) {
+            const emergencyNav = document.querySelector('.nav-link[data-page="emergency"]');
+            if (emergencyNav && emergencyNav.classList.contains('active')) {
+                this.openEmergencyRoute();
+            }
+        }
+    },
+    showEmergencyPage() {
+        const body = document.getElementById('emergency-page-body');
+        const disabled = document.getElementById('emergency-page-disabled');
+        const enabled = this.emergencyPageEnabled();
+        if (enabled) {
+            if (disabled) disabled.hidden = true;
+            if (body) body.hidden = false;
+            if (window.EmergencyAdmin) EmergencyAdmin.load();
+            return;
+        }
+        const role = this.currentRole();
+        if (!role) return;
+        if (role === 'admin') {
+            if (body) body.hidden = true;
+            if (disabled) disabled.hidden = false;
+            return;
+        }
+        this.showNotFoundPage();
+    },
+    showNotFoundPage() {
+        document.querySelectorAll('.nav-link').forEach(l => l.classList.remove('active'));
+        document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+        const pane = document.getElementById('page-not-found');
+        if (pane) pane.classList.add('active');
+    },
+    async ensureEmergencyRouteReady() {
+        if (!window.EmergencyPageSettings) await this.refreshEmergencyPageSettings();
+        if (window.ScreentraPermissions && !ScreentraPermissions.state.loaded && typeof ScreentraPermissions.load === 'function') {
+            await ScreentraPermissions.load();
+        }
+    },
+    async openEmergencyRoute() {
+        await this.ensureEmergencyRouteReady();
+        if (!this.emergencyPageEnabled() && this.currentRole() && this.currentRole() !== 'admin') {
+            this.showNotFoundPage();
+            return;
+        }
+        document.querySelectorAll('.nav-link').forEach(l => l.classList.remove('active'));
+        const nav = document.querySelector('.nav-link[data-page="emergency"]');
+        if (nav && this.emergencyPageEnabled()) nav.classList.add('active');
+        document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
+        const pane = document.getElementById('page-emergency');
+        if (pane) pane.classList.add('active');
+        this.showEmergencyPage();
+    },
+    emergencyHideWarningText(settings) {
+        const parts = [];
+        if (settings && settings.configured_cap_feeds) parts.push(settings.configured_cap_feeds + ' CAP/NWS feed(s)');
+        if (settings && settings.configured_webhooks) parts.push(settings.configured_webhooks + ' webhook(s)');
+        if (settings && settings.active_alert) parts.push('an active emergency alert');
+        if (!parts.length) return '';
+        return 'Warning: ' + parts.join(', ') + ' still configured or active. Hiding the Emergency page does not stop feeds, webhooks, or overlays. Displays still show an active alert.';
+    },
+    async refreshEmergencyPageSettings() {
+        try {
+            const settings = await API.getSettings();
+            window.EmergencyPageSettings = settings;
+            this.applyEmergencyPageVisibility();
+        } catch (_e) { /* signed out or unavailable */ }
+    },
+    async loadEmergencyPageSettings() {
+        const card = document.getElementById('emergency-page-settings-card');
+        const toggle = document.getElementById('show-emergency-page-toggle');
+        const save = document.getElementById('btn-emergency-page-settings-save');
+        const statusEl = document.getElementById('emergency-page-settings-status');
+        const warningEl = document.getElementById('emergency-page-settings-warning');
+        if (!card || !toggle || !save || !statusEl) return;
+        if (toggle.dataset.dirtyWired !== '1') {
+            toggle.dataset.dirtyWired = '1';
+            toggle.addEventListener('change', () => { toggle.dataset.dirty = '1'; });
+        }
+        try {
+            const settings = await API.getSettings();
+            window.EmergencyPageSettings = settings;
+            const savedOn = settings.show_emergency_page !== false && settings.enabled !== false;
+            if (toggle.dataset.dirty !== '1') toggle.checked = savedOn;
+            const admin = this.currentRole() === 'admin' || (window.ScreentraPermissions && ScreentraPermissions.can && ScreentraPermissions.can('server_admin'));
+            toggle.disabled = !admin;
+            save.hidden = !admin;
+            const warning = this.emergencyHideWarningText(settings);
+            if (warningEl) {
+                warningEl.hidden = !warning;
+                warningEl.textContent = warning;
+            }
+            if (toggle.dataset.dirty !== '1') {
+                statusEl.textContent = savedOn ? 'Emergency page is shown.' : 'Emergency page is hidden.';
+            }
+            this.applyEmergencyPageVisibility();
+        } catch (e) {
+            statusEl.textContent = 'Emergency page setting unavailable.';
+            return;
+        }
+        if (save.dataset.wired === '1') return;
+        save.dataset.wired = '1';
+        save.onclick = async () => {
+            const next = !!toggle.checked;
+            const settings = window.EmergencyPageSettings || {};
+            if (!next && settings.hide_warning) {
+                const warning = this.emergencyHideWarningText(settings) || 'Hiding the Emergency page does not stop configured emergency features.';
+                if (!window.confirm(warning + ' Hide the Emergency page anyway?')) {
+                    toggle.checked = true;
+                    return;
+                }
+            }
+            save.disabled = true;
+            try {
+                const saved = await API.setSettings({ show_emergency_page: next });
+                window.EmergencyPageSettings = saved;
+                toggle.dataset.dirty = '0';
+                toggle.checked = saved.show_emergency_page !== false;
+                statusEl.textContent = toggle.checked ? 'Emergency page is shown.' : 'Emergency page is hidden.';
+                const warning = this.emergencyHideWarningText(saved);
+                if (warningEl) {
+                    warningEl.hidden = !warning;
+                    warningEl.textContent = warning;
+                }
+                this.applyEmergencyPageVisibility();
+            } catch (e) {
+                statusEl.textContent = 'Could not update Emergency page setting: ' + e.message;
+                toggle.checked = !next;
+            } finally {
+                save.disabled = false;
+            }
+        };
+    },
     async refreshEmergencyBanner() {
         try {
             const data = await API.listEmergencyAlerts();
@@ -1090,6 +1250,8 @@ const App = {
                 const banner = document.getElementById('emergency-active-banner');
                 if (banner) banner.hidden = !(data && data.winning);
             }
+            const openLink = document.getElementById('emergency-banner-open');
+            if (openLink) openLink.hidden = !this.emergencyPageEnabled();
         } catch (_e) { /* signed out or unavailable */ }
     },
     updateMaintenanceBanner(status) {
@@ -1231,6 +1393,7 @@ const App = {
         this.wireExternalMonitoring();
         this.loadMaintenanceControls();
         this.loadPrefetchSettings();
+        this.loadEmergencyPageSettings();
         if (window.ScreentraApprovals) {
             ScreentraApprovals.loadSettings();
             ScreentraApprovals.refreshBadge();

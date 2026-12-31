@@ -2,7 +2,9 @@
 
 CAP 1.2 and NWS weather alerts stay in core with manual and webhook
 emergency alerts. Administrators configure feeds on **Emergency → Weather /
-CAP feeds**. Operators and viewers can read feed status.
+CAP feeds**. Operators and viewers can read feed status. The Emergency page
+can be hidden under **System → Settings** without stopping the poller; see
+`docs/settings.md`.
 
 ## NWS zones
 

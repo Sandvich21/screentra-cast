@@ -93,6 +93,56 @@ async fn template() -> &'static str {
         .as_str()
 }
 
+/// Connection string for a new, unmigrated database.
+pub(crate) async fn empty_url() -> String {
+    let name = format!("t_{}", uuid::Uuid::new_v4().simple());
+    admin_exec(&format!("CREATE DATABASE \"{name}\""))
+        .await
+        .expect("create empty test database");
+    with_dbname(&admin_url(), &name)
+}
+
+/// Apply registered migrations through `last_version` (inclusive) on an empty database.
+pub(crate) async fn apply_migrations_through(url: &str, last_version: &str) -> Result<(), String> {
+    let (client, connection) = tokio_postgres::connect(url, NoTls)
+        .await
+        .map_err(|error| format!("connect migration test database: {error}"))?;
+    let task = tokio::spawn(connection);
+    let result = async {
+        client
+            .batch_execute("CREATE TABLE IF NOT EXISTS schema_migrations (version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())")
+            .await
+            .map_err(|error| format!("migration ledger: {error}"))?;
+        let mut found = false;
+        for (version, sql) in crate::postgres::schema_migrations() {
+            client
+                .batch_execute(sql)
+                .await
+                .map_err(|error| format!("PostgreSQL migration {version} failed: {error}"))?;
+            client
+                .execute(
+                    "INSERT INTO schema_migrations (version) VALUES ($1) ON CONFLICT (version) DO NOTHING",
+                    &[&version],
+                )
+                .await
+                .map_err(|error| format!("record migration {version}: {error}"))?;
+            if *version == last_version {
+                found = true;
+                break;
+            }
+        }
+        if found {
+            Ok(())
+        } else {
+            Err(format!("unknown migration id {last_version}"))
+        }
+    }
+    .await;
+    drop(client);
+    let _ = task.await;
+    result
+}
+
 /// Connection string for a new, fully migrated, empty database.
 pub(crate) async fn fresh_url() -> String {
     let template = template().await;
