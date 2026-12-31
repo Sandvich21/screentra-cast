@@ -349,7 +349,7 @@ async function withPage(origin, fn) {
     assert.match(result.label.dataSourceLabel || '', /Data source/);
     assert.strictEqual(result.label.tableValue, 'visitors');
     assert.ok(!result.label.widgetPaletteHidden, 'label editor uses the visual-builder sidebar palette');
-    assert.deepStrictEqual(result.label.palette, ['text', 'image', 'rectangle', 'line', 'code', 'datetime']);
+    assert.deepStrictEqual(result.label.palette, ['text', 'image', 'rectangle', 'code', 'datetime']);
     assert.match(result.label.paletteText || '', /Label Elements/);
     assert.ok(result.label.visual, 'label editor uses the widget visual canvas');
     assert.ok(result.label.handles >= 8, 'selected label element shows visual-builder resize handles');
@@ -363,7 +363,7 @@ async function withPage(origin, fn) {
     assert.ok(result.newMenu.some((item) => item.startsWith('label:')), 'new label template remains available');
     assert.ok(!result.newMenu.some((item) => item.includes('label-auto') || /Auto-generate/.test(item)), 'auto-generate is not in the New menu');
     assert.strictEqual(result.created.name, 'New label');
-    assert.deepStrictEqual(result.created.palette, ['text', 'image', 'rectangle', 'line', 'code', 'datetime']);
+    assert.deepStrictEqual(result.created.palette, ['text', 'image', 'rectangle', 'code', 'datetime']);
     assert.strictEqual(result.created.autoFields, 0, 'new labels have no field checklist');
     assert.strictEqual(result.created.fieldSelect, false, 'new label static text does not list fields');
     assert.strictEqual(result.legacy.labelsRoot, false, 'legacy labels editor mount is gone');

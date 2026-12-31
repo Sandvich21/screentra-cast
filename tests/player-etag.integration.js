@@ -18,7 +18,7 @@ assert.match(source, /playerConditionalHeaders\(url\)/);
 assert.match(source, /r\.status === 304 && cached/);
 assert.match(source, /readPlayerJsonBounded/);
 assert.doesNotMatch(source, /\.json\(\)/);
-assert.match(playerHtml, /player\.js\?v=20261230-2d3d-code/);
-assert.match(previewHtml, /player\.js\?v=20261230-2d3d-code/);
+assert.match(playerHtml, /player\.js\?v=20261231-line-shape/);
+assert.match(previewHtml, /player\.js\?v=20261231-line-shape/);
 
 console.log('player etag conditional requests ok');

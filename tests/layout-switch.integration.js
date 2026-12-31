@@ -12,9 +12,9 @@ const playerHtml = read('static/player.html');
 const previewHtml = read('static/preview.html');
 const indexHtml = read('static/index.html');
 assert.match(playerHtml, /interactive-widgets\.js\?v=20261230-print-label/);
-assert.match(playerHtml, /player\.js\?v=20261230-2d3d-code/);
+assert.match(playerHtml, /player\.js\?v=20261231-line-shape/);
 assert.match(previewHtml, /interactive-widgets\.js\?v=20261230-print-label/);
-assert.match(previewHtml, /player\.js\?v=20261230-2d3d-code/);
+assert.match(previewHtml, /player\.js\?v=20261231-line-shape/);
 assert.match(indexHtml, /interactive-widgets\.js\?v=20261230-print-label/);
 
 const playerSrc = read('static/js/player.js');

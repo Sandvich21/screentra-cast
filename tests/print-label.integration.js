@@ -15,10 +15,10 @@ const schemaSrc = read('static/js/inspector-schema.js');
 const player = read('static/js/player.js');
 const widgets = read('static/js/interactive-widgets.js');
 
-assert.match(index, /editor\.js\?v=20261231-label-code/);
+assert.match(index, /editor\.js\?v=20261231-line-shape/);
 assert.match(index, /editor-data\.js\?v=20261230-print-label/);
-assert.match(index, /inspector-schema\.js\?v=20261231-label-code/);
-assert.match(read('static/player.html'), /player\.js\?v=20261230-2d3d-code/);
+assert.match(index, /inspector-schema\.js\?v=20261231-line-shape/);
+assert.match(read('static/player.html'), /player\.js\?v=20261231-line-shape/);
 
 assert.match(data, /When submitted, print a label/);
 assert.match(data, /\/print-triggers/);

@@ -64,6 +64,9 @@ pub fn normalize_widget(w: &mut Widget) -> bool {
         w.h *= 100.0;
         changed = true;
     }
+    if crate::line_shape::convert_layout_widget(w) {
+        changed = true;
+    }
     let Some(props) = w.props.as_object_mut() else { return changed };
     match w.widget_type {
         WidgetType::Text => {
@@ -108,6 +111,17 @@ mod tests {
 
     fn widget(kind: &str, x: f32, y: f32, w: f32, h: f32, props: serde_json::Value) -> Widget {
         serde_json::from_value(json!({"id": "w", "widget_type": kind, "x": x, "y": y, "w": w, "h": h, "z": 1, "props": props})).unwrap()
+    }
+
+    #[test]
+    fn legacy_line_widgets_become_shape_line_mode() {
+        let mut w = widget("line", 10.0, 12.0, 40.0, 4.0, json!({ "color": "#abcdef" }));
+        assert!(normalize_widget(&mut w));
+        assert_eq!(w.widget_type, WidgetType::Rectangle);
+        assert_eq!(w.props["shape_mode"], "line");
+        assert_eq!(w.props["color"], "#abcdef");
+        assert_eq!((w.x, w.y, w.w, w.h), (10.0, 12.0, 40.0, 4.0));
+        assert!(!normalize_widget(&mut w));
     }
 
     #[test]

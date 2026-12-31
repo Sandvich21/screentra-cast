@@ -87,6 +87,7 @@
               <label>Data source <select id="templates-label-table" title="Data table used when an element binds to a field"><option value="">None</option></select></label>
               <label>Rotation <select id="templates-label-rot"><option value="0">0°</option><option value="90">90°</option></select></label>
               <label><input type="checkbox" id="templates-label-mono"> Monochrome preview</label>
+              <label><input type="checkbox" id="templates-label-snap-safe" checked> Snap to safe area</label>
               <button type="button" class="btn btn-secondary btn-sm" id="templates-label-preview">Preview with sample</button>
               <button type="button" class="btn btn-secondary btn-sm" id="templates-label-rollback" hidden>Restore original</button>
             </span>
@@ -252,7 +253,13 @@
           const mono = mode === 'label' && document.getElementById('templates-label-mono') && document.getElementById('templates-label-mono').checked;
           return ScreentraCodeDraw.renderSvg(payload || 'SCREENTRA', p, { widgetType: w.widget_type, monochrome: !!mono });
         }
-        if (type === 'line') return '<span style="display:block;width:100%;height:2px;background:#000;margin-top:45%;"></span>';
+        if (type === 'line' || (type === 'rectangle' && (p.shape_mode === 'line' || p.shape === 'line'))) {
+          const vertical = p.line_orientation === 'vertical';
+          const color = p.color || '#000';
+          return vertical
+            ? '<span style="display:block;width:2px;height:100%;background:' + esc(color) + ';margin:0 auto;"></span>'
+            : '<span style="display:block;width:100%;height:2px;background:' + esc(color) + ';margin-top:45%;"></span>';
+        }
         if (type === 'rectangle') return '<span style="display:block;width:100%;height:100%;box-sizing:border-box;border:2px solid #000;' + (p.fill ? 'background:#000;' : '') + '"></span>';
         const align = p.align || 'left';
         const shown = window.ElementRegistry ? ElementRegistry.displayText(p) : (p.text || p.content || p.label || p.field_key || w.widget_type);
@@ -288,7 +295,8 @@
     document.getElementById('templates-palette').innerHTML = window.ElementRegistry
       ? ElementRegistry.paletteHtml('page')
       : ['text', 'image', 'clock', 'rectangle', 'textbox', 'button', 'dropdown'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('');
-    const widgets = (layout.widgets || []).map((w) => ({ id: w.id, widget_type: w.widget_type || w.type, x: w.x, y: w.y, w: w.w, h: w.h, z: w.z, props: w.props || {} }));
+    const rawWidgets = (layout.widgets || []).map((w) => ({ id: w.id, widget_type: w.widget_type || w.type, x: w.x, y: w.y, w: w.w, h: w.h, z: w.z, props: w.props || {} }));
+    const widgets = window.ElementRegistry && ElementRegistry.convertLegacyWidgets ? ElementRegistry.convertLegacyWidgets(rawWidgets) : rawWidgets;
     const canvas = layout.canvas_orientation === 'portrait' ? { width: 1080, height: 1920 } : { width: 1920, height: 1080 };
     ensureHost('page', canvas, widgets);
     bindSharedChrome();
@@ -320,6 +328,7 @@
     tableSel.innerHTML = '<option value="">None</option>' + S.tables.map((t) => `<option value="${esc(t.id)}" ${converted.table_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
     document.getElementById('templates-label-rot').value = Number(converted.rotation) === 90 ? '90' : '0';
     document.getElementById('templates-label-mono').checked = converted.monochrome_preview !== false;
+    applyLabelSnapToggle(converted);
     const rollback = document.getElementById('templates-label-rollback');
     if (rollback) rollback.hidden = !(converted.options && converted.options.legacy_label_snapshot);
     applyLabelCanvas((converted.widgets || []).map((wd) => Object.assign({}, wd)));
@@ -337,6 +346,7 @@
           <label>Data source <select id="templates-label-table" title="Data table used when an element binds to a field"><option value="">None</option></select></label>
           <label>Rotation <select id="templates-label-rot"><option value="0">0°</option><option value="90">90°</option></select></label>
           <label><input type="checkbox" id="templates-label-mono"> Monochrome preview</label>
+          <label><input type="checkbox" id="templates-label-snap-safe" checked> Snap to safe area</label>
           <button type="button" class="btn btn-secondary btn-sm" id="templates-label-preview">Preview with sample</button>
           <button type="button" class="btn btn-secondary btn-sm" id="templates-label-rollback" hidden>Restore original</button>
         </div>
@@ -351,8 +361,37 @@
       if (preview) form.appendChild(preview);
     }
     tools.hidden = false;
+    ensureSnapSafeControl(tools);
     const sharedTools = document.querySelector('#templates-shared-editor #templates-label-tools');
     if (sharedTools && sharedTools !== tools) sharedTools.hidden = true;
+  }
+
+  function ensureSnapSafeControl(tools) {
+    if (!tools || document.getElementById('templates-label-snap-safe')) return;
+    const html = '<label><input type="checkbox" id="templates-label-snap-safe" checked> Snap to safe area</label>';
+    const mono = document.getElementById('templates-label-mono');
+    if (mono && mono.closest('label')) mono.closest('label').insertAdjacentHTML('afterend', html);
+    else tools.insertAdjacentHTML('beforeend', html);
+  }
+
+  function readLabelSnapToSafeArea(label) {
+    if (window.LabelSafeSnap) return LabelSafeSnap.readSnapToSafeArea(label && label.options);
+    return !(label && label.options && label.options.snap_to_safe_area === false);
+  }
+
+  function writeLabelSnapToSafeArea(label, enabled) {
+    if (!label) return;
+    label.options = window.LabelSafeSnap
+      ? LabelSafeSnap.writeSnapToSafeArea(label.options, enabled)
+      : Object.assign({}, label.options || {}, { snap_to_safe_area: !!enabled });
+  }
+
+  function applyLabelSnapToggle(label) {
+    const on = readLabelSnapToSafeArea(label);
+    const box = document.getElementById('templates-label-snap-safe');
+    if (box) box.checked = on;
+    if (app() && app().setLabelSnapToSafeArea) app().setLabelSnapToSafeArea(on);
+    return on;
   }
 
   function currentLabelSize() {
@@ -377,7 +416,12 @@
       : ((S.current.label.widgets || []).map((wd) => Object.assign({}, wd))));
     S.current.label.widgets = nextWidgets;
     if (app() && app().openLabelVisualEditor) {
-      app().openLabelVisualEditor({ name: (document.getElementById('tpl-name') && document.getElementById('tpl-name').value) || S.current.label.name, canvas: { width: w, height: h }, widgets: nextWidgets });
+      app().openLabelVisualEditor({
+        name: (document.getElementById('tpl-name') && document.getElementById('tpl-name').value) || S.current.label.name,
+        canvas: { width: w, height: h },
+        widgets: nextWidgets,
+        snapToSafeArea: readLabelSnapToSafeArea(S.current.label),
+      });
     }
   }
 
@@ -403,9 +447,10 @@
     document.getElementById('templates-rulers').textContent = `${w} × ${h} px · exact panel pixels · ${tpl.color_mode === 'bwr' ? 'B/W/Red' : 'strict B/W #000/#FFF'} · threshold${tpl.dither ? ' + dither' : ''}`;
     document.getElementById('templates-palette').innerHTML = window.ElementRegistry
       ? ElementRegistry.paletteHtml('hall_pass')
-      : ['text', 'image', 'code', 'rectangle', 'line'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('');
-    const widgets = (window.ElementRegistry && ElementRegistry.convertCodeWidgets ? ElementRegistry.convertCodeWidgets(tpl.widgets || []) : ((tpl.widgets) || []).map((wd) => Object.assign({}, wd)));
-    if (tpl.idle_widgets && window.ElementRegistry && ElementRegistry.convertCodeWidgets) tpl.idle_widgets = ElementRegistry.convertCodeWidgets(tpl.idle_widgets);
+      : ['text', 'image', 'code', 'rectangle'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('');
+    const convertWidgets = window.ElementRegistry && (ElementRegistry.convertLegacyWidgets || ElementRegistry.convertCodeWidgets);
+    const widgets = convertWidgets ? convertWidgets(tpl.widgets || []) : ((tpl.widgets) || []).map((wd) => Object.assign({}, wd));
+    if (tpl.idle_widgets && convertWidgets) tpl.idle_widgets = convertWidgets(tpl.idle_widgets);
     ensureHost('hall_pass', { width: w, height: h }, widgets);
     const stage = document.querySelector('#templates-canvas .canvas-host-board') || document.getElementById('templates-canvas');
     if (stage) { stage.style.filter = 'grayscale(1) contrast(1.4)'; stage.style.background = '#fff'; }
@@ -475,7 +520,10 @@
         <label><input id="insp-autofit" type="checkbox" ${p.autofit !== false ? 'checked' : ''}> Shrink text to fit</label>
         <label>Align <select id="insp-align"><option value="left" ${!p.align || p.align === 'left' ? 'selected' : ''}>left</option><option value="center" ${p.align === 'center' ? 'selected' : ''}>center</option><option value="right" ${p.align === 'right' ? 'selected' : ''}>right</option></select></label>
         ${w.widget_type === 'image' ? `<label>Image URL <input id="insp-src" value="${esc(p.url || p.src || '')}"></label>` : ''}
-        ${w.widget_type === 'rectangle' ? `<label><input id="insp-fill" type="checkbox" ${p.fill ? 'checked' : ''}> Fill rectangle</label>` : ''}
+        ${w.widget_type === 'rectangle' ? `<label>Shape <select id="insp-shape"><option value="rectangle" ${(p.shape_mode || p.shape || 'rectangle') !== 'line' ? 'selected' : ''}>Rectangle</option><option value="line" ${(p.shape_mode === 'line' || p.shape === 'line') ? 'selected' : ''}>Line / Divider</option></select></label>
+        ${(p.shape_mode === 'line' || p.shape === 'line') ? `<label>Orientation <select id="insp-line-orient"><option value="horizontal" ${(p.line_orientation || 'horizontal') === 'horizontal' ? 'selected' : ''}>Horizontal</option><option value="vertical" ${p.line_orientation === 'vertical' ? 'selected' : ''}>Vertical</option></select></label>
+        <label>Thickness <input id="insp-line-thickness" type="number" min="1" max="100" value="${esc(p.line_thickness == null ? 3 : p.line_thickness)}"></label>
+        <label>Color <input id="insp-line-color" type="color" value="${esc(p.color || '#000000')}"></label>` : `<label><input id="insp-fill" type="checkbox" ${p.fill ? 'checked' : ''}> Fill rectangle</label>`}` : ''}
         ${(w.widget_type === 'code' || w.widget_type === 'qr' || w.widget_type === 'barcode') ? `<label>Code type <select id="insp-symbology">${[['qr','QR'],['datamatrix','Data Matrix'],['aztec','Aztec'],['pdf417','PDF417'],['code128','Code 128'],['code39','Code 39'],['ean13','EAN-13'],['upca','UPC-A'],['itf14','ITF-14']].map((o) => `<option value="${o[0]}" ${(p.symbology || (w.widget_type === 'barcode' ? 'code128' : 'qr')) === o[0] ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></label>
         <label>Foreground <input id="insp-color" type="color" value="${esc(p.color || '#000000')}"></label>
         <label>Background <input id="insp-bg" type="color" value="${esc(p.background || '#ffffff')}"></label>
@@ -505,11 +553,19 @@
           <option value="pass_id" ${p.builtin_key === 'pass_id' ? 'selected' : ''}>Pass ID</option>
           <option value="route_map" ${p.builtin_key === 'route_map' ? 'selected' : ''}>Route map</option>
         </select></label>
+        ${w.widget_type === 'rectangle' ? `<label>Shape <select id="insp-shape"><option value="rectangle" ${(p.shape_mode || p.shape || 'rectangle') !== 'line' ? 'selected' : ''}>Rectangle</option><option value="line" ${(p.shape_mode === 'line' || p.shape === 'line') ? 'selected' : ''}>Line / Divider</option></select></label>
+        ${(p.shape_mode === 'line' || p.shape === 'line') ? `<label>Orientation <select id="insp-line-orient"><option value="horizontal" ${(p.line_orientation || 'horizontal') === 'horizontal' ? 'selected' : ''}>Horizontal</option><option value="vertical" ${p.line_orientation === 'vertical' ? 'selected' : ''}>Vertical</option></select></label>
+        <label>Thickness <input id="insp-line-thickness" type="number" min="1" max="100" value="${esc(p.line_thickness == null ? 3 : p.line_thickness)}"></label>
+        <label>Color <input id="insp-line-color" type="color" value="${esc(p.color || '#000000')}"></label>` : ''}` : ''}
       </div>`;
     } else if (w && S.current && S.current.type === 'page') {
       const p = w.props || {};
       extra = `<div data-mode-inspector>
         <label>Label / text <input id="insp-text" value="${esc(p.content || p.text || p.label || '')}"></label>
+        ${w.widget_type === 'rectangle' ? `<label>Shape <select id="insp-shape"><option value="rectangle" ${(p.shape_mode || p.shape || 'rectangle') !== 'line' ? 'selected' : ''}>Rectangle</option><option value="line" ${(p.shape_mode === 'line' || p.shape === 'line') ? 'selected' : ''}>Line / Divider</option></select></label>
+        ${(p.shape_mode === 'line' || p.shape === 'line') ? `<label>Orientation <select id="insp-line-orient"><option value="horizontal" ${(p.line_orientation || 'horizontal') === 'horizontal' ? 'selected' : ''}>Horizontal</option><option value="vertical" ${p.line_orientation === 'vertical' ? 'selected' : ''}>Vertical</option></select></label>
+        <label>Thickness <input id="insp-line-thickness" type="number" min="1" max="100" value="${esc(p.line_thickness == null ? 3 : p.line_thickness)}"></label>
+        <label>Color <input id="insp-line-color" type="color" value="${esc(p.color || '#ffffff')}"></label>` : ''}` : ''}
         <p class="tpl-field-help">Table, field, print, and e-sign links stay empty until you re-bind them on the created layout.</p>
       </div>`;
     }
@@ -538,6 +594,14 @@
       const fmt = document.getElementById('insp-fmt'); if (fmt) p.format = fmt.value;
       const src = document.getElementById('insp-src'); if (src) { p.url = src.value; p.src = src.value; }
       const fill = document.getElementById('insp-fill'); if (fill) p.fill = fill.checked;
+      const shapeSel = document.getElementById('insp-shape');
+      if (shapeSel) {
+        p.shape_mode = shapeSel.value === 'line' ? 'line' : 'rectangle';
+        p.shape = p.shape_mode;
+      }
+      const lineOrient = document.getElementById('insp-line-orient'); if (lineOrient) p.line_orientation = lineOrient.value === 'vertical' ? 'vertical' : 'horizontal';
+      const lineThickness = document.getElementById('insp-line-thickness'); if (lineThickness) p.line_thickness = Number(lineThickness.value || 3);
+      const lineColor = document.getElementById('insp-line-color'); if (lineColor) p.color = lineColor.value;
       const symbology = document.getElementById('insp-symbology'); if (symbology) p.symbology = symbology.value;
       const color = document.getElementById('insp-color'); if (color) p.color = color.value;
       const bg = document.getElementById('insp-bg'); if (bg) p.background = bg.value;
@@ -581,9 +645,11 @@
       S.host.render();
       if (sourceSel && (p.source || 'static') !== prevSource) renderModeInspector();
     };
-    ['insp-text', 'insp-prefix', 'insp-suffix', 'insp-size', 'insp-bold', 'insp-autofit', 'insp-align', 'insp-fmt', 'insp-source', 'insp-field', 'insp-built', 'insp-src', 'insp-fill', 'insp-symbology', 'insp-color', 'insp-bg', 'insp-trans', 'insp-ecc', 'insp-quiet', 'insp-quiet-size', 'insp-logo', 'insp-logo-size'].forEach((id) => {
+    ['insp-text', 'insp-prefix', 'insp-suffix', 'insp-size', 'insp-bold', 'insp-autofit', 'insp-align', 'insp-fmt', 'insp-source', 'insp-field', 'insp-built', 'insp-src', 'insp-fill', 'insp-shape', 'insp-line-orient', 'insp-line-thickness', 'insp-line-color', 'insp-symbology', 'insp-color', 'insp-bg', 'insp-trans', 'insp-ecc', 'insp-quiet', 'insp-quiet-size', 'insp-logo', 'insp-logo-size'].forEach((id) => {
       const el = document.getElementById(id); if (el) el.onchange = apply;
     });
+    const shapeSel = document.getElementById('insp-shape');
+    if (shapeSel) shapeSel.onchange = () => { apply(); renderModeInspector(); };
   }
 
   function bindPalette() {
@@ -593,7 +659,9 @@
         const labelMode = S.current && S.current.type === 'label';
         const defaults = window.ElementRegistry ? ElementRegistry.defaultProps(type, labelMode ? 'label' : undefined) : { text: type === 'text' ? 'Text' : '', font_size: labelMode ? 21 : 18, bold: labelMode };
         const base = labelMode ? { label: type } : { label: type, font_size: 18 };
-        S.host.addWidget({ id: 'w-' + Date.now(), widget_type: type, x: 8, y: 8, w: type === 'code' || type === 'qr' || type === 'barcode' ? 28 : 30, h: type === 'line' ? 4 : (type === 'code' || type === 'qr' ? 22 : 12), z: (S.host.widgets.length + 1), props: Object.assign(base, defaults) });
+        const lineLike = type === 'line' || type === 'divider' || type === 'rule' || type === 'separator' || defaults.shape_mode === 'line';
+        const widgetType = lineLike ? 'rectangle' : type;
+        S.host.addWidget({ id: 'w-' + Date.now(), widget_type: widgetType, x: 8, y: 8, w: type === 'code' || type === 'qr' || type === 'barcode' ? 28 : 30, h: lineLike ? 4 : (type === 'code' || type === 'qr' ? 22 : 12), z: (S.host.widgets.length + 1), props: Object.assign(base, defaults, lineLike ? { shape_mode: 'line', shape: 'line', line_orientation: defaults.line_orientation || 'horizontal', line_thickness: defaults.line_thickness == null ? 3 : defaults.line_thickness } : {}) });
       };
     });
   }
@@ -619,6 +687,13 @@
       S.current.label.monochrome_preview = mono.checked;
       S.dirty = true;
       if (app() && app()._renderTemplateCanvas) app()._renderTemplateCanvas();
+    };
+    const snapSafe = document.getElementById('templates-label-snap-safe');
+    if (snapSafe) snapSafe.onchange = () => {
+      if (!S.current || S.current.type !== 'label') return;
+      writeLabelSnapToSafeArea(S.current.label, snapSafe.checked);
+      S.dirty = true;
+      if (app() && app().setLabelSnapToSafeArea) app().setLabelSnapToSafeArea(snapSafe.checked);
     };
     const preview = document.getElementById('templates-label-preview');
     if (preview) preview.onclick = previewLabel;
@@ -661,7 +736,9 @@
         monochrome_preview: document.getElementById('templates-label-mono').checked,
         widgets,
         bindings: window.ElementRegistry ? ElementRegistry.bindingsFromWidgets(widgets) : (label.bindings || []),
-        options: label.options || {},
+        options: (window.LabelSafeSnap
+          ? LabelSafeSnap.writeSnapToSafeArea(label.options, document.getElementById('templates-label-snap-safe') ? document.getElementById('templates-label-snap-safe').checked : readLabelSnapToSafeArea(label))
+          : Object.assign({}, label.options || {}, { snap_to_safe_area: document.getElementById('templates-label-snap-safe') ? document.getElementById('templates-label-snap-safe').checked : true })),
       });
     } else if (S.current.type === 'hall_pass') {
       const hall = S.current.hall;
