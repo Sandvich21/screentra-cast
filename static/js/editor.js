@@ -5934,20 +5934,6 @@ const Editor = {
       };
       if (appearance) appearance.addEventListener('change', () => { syncLook(); this.renderCanvas(); });
       syncLook();
-      const browseLogo = E.props.querySelector('[data-action="browse-code-logo"]');
-      if (browseLogo) browseLogo.onclick = () => {
-        if (typeof FileBrowser === 'undefined') return;
-        FileBrowser.open('images', (url) => {
-          const live = this.currentLayout.widgets.find((x) => x.id === w.id) || w;
-          live.props = live.props || {};
-          live.props.logo_url = url;
-          live.props.ecc = 'H';
-          this.selectedWidget = live;
-          this.saveCurrent();
-          this.renderCanvas();
-          this.renderProps();
-        });
-      };
       const browse = E.props.querySelector('[data-action="browse-button-image"]');
       if (browse) browse.onclick = () => {
         if (typeof FileBrowser === 'undefined') return;
@@ -6014,6 +6000,20 @@ const Editor = {
         };
       });
     }
+    const browseLogo = E.props.querySelector('[data-action="browse-code-logo"]');
+    if (browseLogo) browseLogo.onclick = () => {
+      if (typeof FileBrowser === 'undefined') return;
+      FileBrowser.open('images', (url) => {
+        const live = (this.currentLayout?.widgets || []).find((x) => x.id === w.id) || w;
+        live.props = live.props || {};
+        live.props.logo_url = url;
+        if ((live.props.symbology || 'qr') === 'qr') live.props.ecc = 'H';
+        this.selectedWidget = live;
+        this.saveCurrent();
+        this.renderCanvas();
+        this.renderProps();
+      });
+    };
     E.props.querySelectorAll('button[data-action="browse-font"]').forEach(b => {
       b.onclick = (ev) => {
         ev.preventDefault();

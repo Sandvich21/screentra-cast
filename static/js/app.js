@@ -4401,6 +4401,27 @@ ${targetSection}
 
     _tplIsLabelMode() { return this._tplVisualMode === 'label'; },
 
+    _labelSizeMeta() {
+        const sizes = (window.TemplatesPage && TemplatesPage.labelSizes) ? TemplatesPage.labelSizes() : [];
+        const selected = document.getElementById('templates-label-size');
+        const sizeId = (selected && selected.value) || '';
+        return sizes.find((s) => s.id === sizeId) || sizes[0] || null;
+    },
+
+    _labelPrintsColor() {
+        if (window.ScreentraCodeDraw && ScreentraCodeDraw.labelPrintsColor) {
+            return ScreentraCodeDraw.labelPrintsColor(this._labelSizeMeta());
+        }
+        return false;
+    },
+
+    _labelMonoPreview() {
+        if (!this._tplIsLabelMode()) return false;
+        if (!this._labelPrintsColor()) return true;
+        const mono = document.getElementById('templates-label-mono');
+        return !!(mono && mono.checked);
+    },
+
     _tplCanvasScale() {
         return this._tplIsLabelMode() ? (Number(this._tplDotScale) || 1) : 1;
     },
@@ -4515,6 +4536,30 @@ ${targetSection}
     collectLabelVisualWidgets() {
         const canvas = this._normalTemplateCanvasSize();
         return this._labelElementsToWidgets(this._tplElements || [], canvas);
+    },
+
+    _labelCodeInspectorHtml(el, props, esc) {
+        const symbology = props.symbology || (el.type === 'barcode' ? 'code128' : 'qr');
+        const logoOk = ['qr', 'aztec', 'datamatrix'].indexOf(symbology) >= 0;
+        const mono = this._labelMonoPreview();
+        const colorClass = mono ? ' tpl-mono-color' : '';
+        const payload = window.ElementRegistry ? ElementRegistry.displayText(props) : (props.text || props.content || '');
+        const err = window.ScreentraCodeDraw ? ScreentraCodeDraw.validateProps(props, payload, el.type, { monochrome: mono }) : '';
+        const invert = window.ScreentraCodeDraw && ScreentraCodeDraw.invertedWarning(props, el.type, { monochrome: mono });
+        const ecc = props.logo_url && symbology === 'qr' ? 'H' : (props.ecc || 'M');
+        return `
+                  <div class="tpl-element-row full"><label>Code type<select id="insp-symbology" data-tpl-prop="symbology"><option value="qr">QR</option><option value="datamatrix">Data Matrix</option><option value="aztec">Aztec</option><option value="pdf417">PDF417</option><option value="code128">Code 128</option><option value="code39">Code 39</option><option value="ean13">EAN-13</option><option value="upca">UPC-A</option><option value="itf14">ITF-14</option></select></label></div>
+                  <div class="tpl-element-row"><label>Color<input type="color" id="insp-color" class="${colorClass.trim()}" data-tpl-prop="color" value="${esc(props.color||'#000000')}"></label><label>Background<input type="color" id="insp-bg" class="${colorClass.trim()}" data-tpl-prop="background" value="${esc(props.background||'#ffffff')}" ${props.transparent_bg ? 'disabled' : ''}></label></div>
+                  ${mono ? '<div class="tpl-field-help" data-label-mono-note>This label prints in black and white</div>' : ''}
+                  <div class="tpl-element-row full"><label><input type="checkbox" id="insp-trans" data-tpl-prop="transparent_bg" ${props.transparent_bg ? 'checked' : ''}> Transparent background</label></div>
+                  ${symbology === 'qr' ? `<div class="tpl-element-row full"><label>Error correction<select id="insp-ecc" data-tpl-prop="ecc"><option value="L">L</option><option value="M">M</option><option value="Q">Q</option><option value="H">H</option></select></label></div>` : ''}
+                  <div class="tpl-element-row full"><label><input type="checkbox" id="insp-quiet" data-tpl-prop="quiet_zone" ${props.quiet_zone !== false ? 'checked' : ''}> Quiet zone</label></div>
+                  <div class="tpl-element-row full"><label>Quiet zone size<input type="number" min="0" max="16" id="insp-quiet-size" data-tpl-prop="quiet_zone_size" value="${props.quiet_zone_size == null ? 4 : Number(props.quiet_zone_size)}"></label></div>
+                  ${logoOk ? `<div class="tpl-element-row full"><label>Center logo<input type="text" id="insp-logo" data-tpl-prop="logo_url" value="${esc(props.logo_url||'')}" placeholder="/uploads/images/logo.png"></label><button type="button" class="btn btn-secondary btn-sm" data-action="browse-code-logo">Choose</button></div>
+                  ${props.logo_url ? `<div class="tpl-element-row full"><label>Logo size<input type="number" min="0.08" max="0.22" step="0.01" id="insp-logo-size" data-tpl-prop="logo_size" value="${Number(props.logo_size)||0.18}"></label></div>` : ''}` : ''}
+                  ${err ? `<p class="tpl-field-help" data-code-error style="color:#b91c1c;">${esc(err)}</p>` : ''}
+                  ${invert ? '<p class="tpl-field-help" style="color:#b45309;">Light-on-dark QR can fail on some scanners.</p>' : ''}
+        `;
     },
 
     _fitLabelCanvasScale(canvasSize) {
@@ -5407,7 +5452,8 @@ ${targetSection}
             content = props.url ? `<img src="${esc(props.url)}" alt="${esc(props.alt || '')}" class="tpl-visual-output-img" style="width:100%;height:100%;object-fit:${imageFit};border-radius:${imageRadiusCss};">` : '';
         } else if (el.type === 'code' || el.type === 'qr' || el.type === 'barcode') {
             const payload = window.ElementRegistry ? ElementRegistry.displayText(props) : (props.text || 'SCREENTRA');
-            content = window.ScreentraCodeDraw ? ScreentraCodeDraw.renderSvg(payload, props, { widgetType: el.type }) : esc(payload);
+            const mono = this._tplIsLabelMode() && this._labelMonoPreview();
+            content = window.ScreentraCodeDraw ? ScreentraCodeDraw.renderSvg(payload, props, { widgetType: el.type, monochrome: !!mono }) : esc(payload);
         } else if (el.type === 'weather') {
             content = '';
         } else if (el.type === 'calendar') {
@@ -5471,8 +5517,7 @@ ${targetSection}
         stage.innerHTML = `${warn}<div class="tpl-visual-canvas${gridCls}${canvasCls}" style="${gridStyle}">${safe}${elements.length ? '' : '<div class="tpl-visual-empty">' + emptyMsg + '</div>'}${resizeHandle}</div>`;
         const canvas = stage.querySelector('.tpl-visual-canvas');
         if (labelMode && canvas) {
-            const mono = document.getElementById('templates-label-mono');
-            canvas.style.filter = mono && mono.checked ? 'grayscale(1) contrast(1.2)' : '';
+            canvas.style.filter = this._labelMonoPreview() ? 'grayscale(1) contrast(1.2)' : '';
         }
         const html = [];
         this._normalizeTemplateElementLayers();
@@ -5652,6 +5697,7 @@ ${targetSection}
                   ${source === 'builtin' ? `<div class="tpl-element-row full"><label>Built-in<select id="insp-built"><option value="">None</option><option value="submitted_at" ${props.builtin_key === 'submitted_at' ? 'selected' : ''}>Submitted date/time</option><option value="record_id" ${props.builtin_key === 'record_id' ? 'selected' : ''}>Short record id</option><option value="client_name" ${props.builtin_key === 'client_name' ? 'selected' : ''}>Client/kiosk name</option></select></label></div>` : ''}
                   <div class="tpl-element-row full"><label>Date format<select id="insp-fmt" data-tpl-prop="format"><option value="">raw</option><option value="short_datetime">short_datetime</option><option value="date_only">date_only</option><option value="time_24">time_24</option></select></label></div>` : ''}
                   ${el.type === 'rectangle' ? '' : ''}
+                  ${(el.type === 'code' || el.type === 'qr' || el.type === 'barcode') ? this._labelCodeInspectorHtml(el, props, esc) : ''}
                 `;
                 const alignSelect = textBox.querySelector('[data-tpl-prop="align"]');
                 if (alignSelect) alignSelect.value = props.align || 'left';
@@ -5659,11 +5705,17 @@ ${targetSection}
                 if (sourceSelect) sourceSelect.value = source;
                 const fmt = textBox.querySelector('#insp-fmt');
                 if (fmt) fmt.value = props.format || '';
+                const symbologySelect = textBox.querySelector('[data-tpl-prop="symbology"]');
+                if (symbologySelect) symbologySelect.value = props.symbology || (el.type === 'barcode' ? 'code128' : 'qr');
+                const eccSelect = textBox.querySelector('[data-tpl-prop="ecc"]');
+                if (eccSelect) eccSelect.value = props.logo_url && ((props.symbology || 'qr') === 'qr') ? 'H' : (props.ecc || 'M');
                 const applyLabelText = () => {
                     textBox.querySelectorAll('[data-tpl-prop]').forEach((inp) => {
                         const k = inp.dataset.tplProp;
                         el.props[k] = inp.type === 'checkbox' ? inp.checked : (inp.type === 'number' ? Number(inp.value) || 0 : inp.value);
                     });
+                    if (el.props.logo_size != null) el.props.logo_size = Math.min(0.22, Math.max(0.08, Number(el.props.logo_size) || 0.18));
+                    if (el.props.logo_url && (el.props.symbology || 'qr') === 'qr') el.props.ecc = 'H';
                     if (el.props.text != null) el.props.content = el.props.text;
                     const field = textBox.querySelector('#insp-field');
                     const built = textBox.querySelector('#insp-built');
@@ -5688,9 +5740,20 @@ ${targetSection}
                     inp.oninput = applyLabelText;
                     inp.onchange = () => {
                         applyLabelText();
-                        if (inp.id === 'insp-source') this._renderTemplateElementProps();
+                        if (inp.id === 'insp-source' || inp.dataset.tplProp === 'symbology' || inp.dataset.tplProp === 'logo_url' || inp.dataset.tplProp === 'transparent_bg') this._renderTemplateElementProps();
                     };
                 });
+                const browseLogo = textBox.querySelector('[data-action="browse-code-logo"]');
+                if (browseLogo) browseLogo.onclick = () => {
+                    if (typeof FileBrowser === 'undefined') return;
+                    FileBrowser.open('images', (url) => {
+                        el.props.logo_url = url;
+                        if ((el.props.symbology || 'qr') === 'qr') el.props.ecc = 'H';
+                        this._renderTemplateCanvas();
+                        this._renderTemplateElementProps();
+                        if (window.TemplatesPage && TemplatesPage.markLabelDirty) TemplatesPage.markLabelDirty();
+                    });
+                };
             } else if (isText) {
                 textBox.innerHTML = `
                   <div class="tpl-element-row full"><label>Text<input type="text" data-tpl-prop="text" value="${esc(props.text||'')}" placeholder="Enter text..."></label></div>
@@ -5703,7 +5766,10 @@ ${targetSection}
                   ${(el.type === 'code' || el.type === 'qr' || el.type === 'barcode') ? `<div class="tpl-element-row full"><label>Code type<select data-tpl-prop="symbology"><option value="qr">QR</option><option value="datamatrix">Data Matrix</option><option value="aztec">Aztec</option><option value="pdf417">PDF417</option><option value="code128">Code 128</option><option value="code39">Code 39</option><option value="ean13">EAN-13</option><option value="upca">UPC-A</option><option value="itf14">ITF-14</option></select></label></div>
                   <div class="tpl-element-row"><label>Foreground<input type="color" data-tpl-prop="color" value="${esc(props.color||'#000000')}"></label><label>Background<input type="color" data-tpl-prop="background" value="${esc(props.background||'#ffffff')}"></label></div>
                   <div class="tpl-element-row full"><label><input type="checkbox" data-tpl-prop="transparent_bg" ${props.transparent_bg ? 'checked' : ''}> Transparent background</label></div>
-                  <div class="tpl-element-row full"><label>Center logo URL<input type="text" data-tpl-prop="logo_url" value="${esc(props.logo_url||'')}"></label></div>
+                  <div class="tpl-element-row full"><label>Error correction<select data-tpl-prop="ecc"><option value="L">L</option><option value="M">M</option><option value="Q">Q</option><option value="H">H</option></select></label></div>
+                  <div class="tpl-element-row full"><label><input type="checkbox" data-tpl-prop="quiet_zone" ${props.quiet_zone !== false ? 'checked' : ''}> Quiet zone</label></div>
+                  <div class="tpl-element-row full"><label>Quiet zone size<input type="number" min="0" max="16" data-tpl-prop="quiet_zone_size" value="${props.quiet_zone_size == null ? 4 : Number(props.quiet_zone_size)}"></label></div>
+                  <div class="tpl-element-row full"><label>Center logo<input type="text" data-tpl-prop="logo_url" value="${esc(props.logo_url||'')}" placeholder="/uploads/images/logo.png"></label><button type="button" class="btn btn-secondary btn-sm" data-action="browse-code-logo">Choose</button></div>
                   <div class="tpl-element-row full"><label>Logo size<input type="number" min="0.08" max="0.22" step="0.01" data-tpl-prop="logo_size" value="${Number(props.logo_size)||0.18}"></label></div>` : ''}
                 `;
                 const alignSelect = textBox.querySelector('[data-tpl-prop="align"]');
@@ -5712,17 +5778,32 @@ ${targetSection}
                 if (sourceSelect) sourceSelect.value = props.source || 'static';
                 const symbologySelect = textBox.querySelector('[data-tpl-prop="symbology"]');
                 if (symbologySelect) symbologySelect.value = props.symbology || (el.type === 'barcode' ? 'code128' : 'qr');
+                const eccSelect = textBox.querySelector('[data-tpl-prop="ecc"]');
+                if (eccSelect) eccSelect.value = props.logo_url && ((props.symbology || 'qr') === 'qr') ? 'H' : (props.ecc || 'M');
                 textBox.querySelectorAll('[data-tpl-prop]').forEach(inp => {
                     const updateTextProp = () => {
                         const k = inp.dataset.tplProp;
                         const v = inp.type === 'checkbox' ? inp.checked : (inp.type === 'number' ? Number(inp.value)||0 : inp.value);
                         el.props[k] = v;
+                        if (el.props.logo_size != null) el.props.logo_size = Math.min(0.22, Math.max(0.08, Number(el.props.logo_size) || 0.18));
+                        if (el.props.logo_url && (el.props.symbology || 'qr') === 'qr') el.props.ecc = 'H';
                         this._renderTemplateCanvas();
                         this._updateRawPropsView && this._updateRawPropsView();
                     };
                     inp.oninput = updateTextProp;
                     inp.onchange = updateTextProp;
                 });
+                const browseLogo = textBox.querySelector('[data-action="browse-code-logo"]');
+                if (browseLogo) browseLogo.onclick = () => {
+                    if (typeof FileBrowser === 'undefined') return;
+                    FileBrowser.open('images', (url) => {
+                        el.props.logo_url = url;
+                        if ((el.props.symbology || 'qr') === 'qr') el.props.ecc = 'H';
+                        this._renderTemplateCanvas();
+                        this._renderTemplateElementProps();
+                        this._updateRawPropsView && this._updateRawPropsView();
+                    });
+                };
             } else if (isVariable) {
                 textBox.innerHTML = `
                   <div class="tpl-element-row"><label>Font Size<input type="number" data-tpl-prop="font_size" value="${Number(props.font_size)||26}"></label><label>Text Color<input type="color" data-tpl-prop="color" value="${esc(props.color||'#ffffff')}"></label></div>

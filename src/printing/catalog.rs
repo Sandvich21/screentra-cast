@@ -141,6 +141,20 @@ pub fn builtin_by_id(id: &str) -> Option<&'static BuiltinSize> {
     BUILTIN_SIZES.iter().find(|size| size.id == id)
 }
 
+/// Whether this paper can print more than black on the current QL path.
+///
+/// Catalog `color` is the paper capability (`black`, `black_red`, …).
+/// Unknown or missing values are treated as unsupported. `black_red`
+/// (DK-2251) is catalogued, but two-color raster is deferred, so the
+/// printer still emits 1-bit black. The QL-800 itself is otherwise a
+/// monochrome printer.
+pub fn prints_color(paper_color: &str) -> bool {
+    match paper_color.trim().to_ascii_lowercase().as_str() {
+        "color" | "rgb" | "full" => true,
+        _ => false,
+    }
+}
+
 /// Map a QL status media report to a catalog size. Continuous length is 0.
 pub fn match_detected(width_mm: i32, length_mm: i32, media_type: &str) -> Option<&'static BuiltinSize> {
     let continuous = media_type.eq_ignore_ascii_case("continuous") || media_type == "4A" || media_type == "4a" || length_mm == 0 && media_type != "die_cut" && media_type != "4B" && media_type != "4b";
@@ -253,5 +267,17 @@ mod tests {
         assert!(BUILTIN_SIZES.iter().any(|s| s.kind == "continuous"));
         assert!(BUILTIN_SIZES.iter().any(|s| s.kind == "round"));
         assert!(BUILTIN_SIZES.iter().all(|s| s.width_mm <= 62.0));
+    }
+
+    #[test]
+    fn unknown_and_deferred_paper_colors_are_monochrome() {
+        assert!(!prints_color(""));
+        assert!(!prints_color("black"));
+        assert!(!prints_color("black_red"));
+        assert!(!prints_color("mystery"));
+        assert_eq!(builtin_by_id("dk-1201").unwrap().color, "black");
+        assert_eq!(builtin_by_id("dk-2251").unwrap().color, "black_red");
+        assert!(!prints_color(builtin_by_id("dk-1201").unwrap().color));
+        assert!(!prints_color(builtin_by_id("dk-2251").unwrap().color));
     }
 }

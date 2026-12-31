@@ -280,7 +280,7 @@
       bits.appearance += select('ecc', 'Error correction', p.ecc || 'M', [['L', 'L'], ['M', 'M'], ['Q', 'Q'], ['H', 'H']], 'QR only. A center logo forces H.');
       bits.appearance += check('quiet_zone', 'Quiet zone', p.quiet_zone !== false);
       bits.appearance += num('quiet_zone_size', 'Quiet zone size', p.quiet_zone_size == null ? 4 : p.quiet_zone_size, 0, 16);
-      bits.appearance += row('logo_url', 'Center logo<input data-prop="logo_url" value="' + esc(p.logo_url || '') + '" class="text-input" style="' + inputStyle() + '"><button type="button" class="btn btn-secondary btn-sm" data-action="browse-code-logo">Choose from media library…</button>', 'QR, Aztec, and Data Matrix only. Size is capped near 22% of the symbol.');
+      bits.appearance += row('logo_url', 'Center logo<input data-prop="logo_url" value="' + esc(p.logo_url || '') + '" class="text-input" style="' + inputStyle() + '" placeholder="/uploads/images/logo.png"><button type="button" class="btn btn-secondary btn-sm" data-action="browse-code-logo">Choose</button>', 'QR, Aztec, and Data Matrix only. Choose an image from the media library, or paste a URL. Size is capped near 22% of the symbol.');
       bits.appearance += num('logo_size', 'Logo size', p.logo_size == null ? 0.18 : p.logo_size, 0.08, 0.22);
     }
     return bits;

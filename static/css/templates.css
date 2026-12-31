@@ -90,4 +90,6 @@
 }
 .tpl-label-outside { outline: 2px solid #f59e0b; }
 .tpl-label-warn { color: #f59e0b; font-size: .8rem; margin: 0 0 .4rem; }
+.tpl-mono-color { filter: grayscale(1); }
+[data-label-mono-note] { color: #94a3b8; }
 #templates-preview-box { padding: .5rem 1.5rem; }

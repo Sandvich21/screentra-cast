@@ -46,6 +46,47 @@
     return (hi + 0.05) / (lo + 0.05);
   }
 
+  // Same luma weights the server uses when it thresholds a center logo.
+  function grayByte(color) {
+    const [r, g, b] = parseRgb(color);
+    return Math.round((r * 30 + g * 59 + b * 11) / 100);
+  }
+
+  function toGrayHex(color) {
+    const y = grayByte(color);
+    const h = y.toString(16).padStart(2, '0').toUpperCase();
+    return '#' + h + h + h;
+  }
+
+  function paperColorOf(size) {
+    return String((size && size.color) || '').trim().toLowerCase();
+  }
+
+  // Paper color comes from the label-size catalog (`color`). The QL-800
+  // raster path is 1-bit today: `black` and unknown values are mono, and
+  // `black_red` (DK-2251) stays mono until two-color printing is enabled.
+  // `prints_color` on the size record wins when the API sends it.
+  function labelPrintsColor(size) {
+    if (!size) return false;
+    if (size.prints_color === true) return true;
+    if (size.prints_color === false) return false;
+    const color = paperColorOf(size);
+    if (!color || color === 'black' || color === 'mono' || color === 'monochrome') return false;
+    if (color === 'black_red' || color === 'black-red') return false;
+    return false;
+  }
+
+  function contrastColors(props, monochrome) {
+    const p = props || {};
+    let fg = p.color || '#000000';
+    let bg = p.transparent_bg ? '#ffffff' : (p.background || '#ffffff');
+    if (monochrome) {
+      fg = toGrayHex(fg);
+      bg = toGrayHex(bg);
+    }
+    return { fg, bg };
+  }
+
   function gs1Check(digits) {
     let sum = 0;
     const rev = digits.split('').reverse();
@@ -101,11 +142,13 @@
     return { text };
   }
 
-  function validateProps(props, payload, widgetType) {
+  function validateProps(props, payload, widgetType, options) {
     const p = props || {};
+    const opts = options || {};
     const symbology = symbologyOf(p, widgetType);
-    const fg = p.color || '#000000';
-    const bg = p.transparent_bg ? '#ffffff' : (p.background || '#ffffff');
+    const pair = contrastColors(p, !!opts.monochrome);
+    const fg = pair.fg;
+    const bg = pair.bg;
     if (!p.transparent_bg && hex(fg) === hex(bg)) return 'Foreground and background colors must be different';
     if (contrastRatio(fg, bg) + 1e-9 < 4) return 'Foreground and background contrast must be at least 4:1 for scanners';
     const logo = p.logo_url || p.logo || '';
@@ -121,12 +164,11 @@
     return '';
   }
 
-  function invertedWarning(props, widgetType) {
+  function invertedWarning(props, widgetType, options) {
     const symbology = symbologyOf(props || {}, widgetType);
     if (symbology !== 'qr') return false;
-    const fg = (props && props.color) || '#000000';
-    const bg = (props && props.transparent_bg) ? '#ffffff' : ((props && props.background) || '#ffffff');
-    return luminance(fg) > luminance(bg);
+    const pair = contrastColors(props || {}, !!(options && options.monochrome));
+    return luminance(pair.fg) > luminance(pair.bg);
   }
 
   function encoder() {
@@ -142,7 +184,7 @@
     if (checked.error) {
       return '<div class="code-error" style="color:#b91c1c;font-size:12px;padding:4px;">' + checked.error + '</div>';
     }
-    const propError = validateProps(p, checked.text, widgetType);
+    const propError = validateProps(p, checked.text, widgetType, opts);
     if (propError) {
       return '<div class="code-error" style="color:#b91c1c;font-size:12px;padding:4px;">' + propError + '</div>';
     }
@@ -174,16 +216,24 @@
     } catch (err) {
       return '<div class="code-error" style="color:#b91c1c;font-size:12px;padding:4px;">' + String(err && err.message || err) + '</div>';
     }
-    const logo = (!mono || opts.keepLogo) && (p.logo_url || p.logo) && ['qr', 'aztec', 'datamatrix'].indexOf(symbology) >= 0
+    const logo = (p.logo_url || p.logo) && ['qr', 'aztec', 'datamatrix'].indexOf(symbology) >= 0
       ? (p.logo_url || p.logo) : '';
     if (!logo) return svg;
     const size = Math.max(8, Math.min(22, Math.round((Number(p.logo_size) || 0.18) * 100)));
     const pad = 2;
-    return '<div style="position:relative;width:100%;height:100%;">' + svg +
+    const filterId = 'code-logo-bw-' + String(logo).replace(/[^a-zA-Z0-9]/g, '').slice(-24);
+    const monoFilter = mono
+      ? '<svg width="0" height="0" aria-hidden="true" style="position:absolute"><filter id="' + filterId + '">' +
+        '<feColorMatrix type="matrix" values="0.30 0.59 0.11 0 0  0.30 0.59 0.11 0 0  0.30 0.59 0.11 0 0  0 0 0 1 0"/>' +
+        '<feComponentTransfer><feFuncR type="linear" slope="255" intercept="-127.5"/>' +
+        '<feFuncG type="linear" slope="255" intercept="-127.5"/>' +
+        '<feFuncB type="linear" slope="255" intercept="-127.5"/></feComponentTransfer></filter></svg>'
+      : '';
+    return '<div style="position:relative;width:100%;height:100%;">' + svg + monoFilter +
       '<span style="position:absolute;left:50%;top:50%;width:' + (size + pad * 2) + '%;height:' + (size + pad * 2) +
       '%;transform:translate(-50%,-50%);background:#fff;display:flex;align-items:center;justify-content:center;">' +
       '<img src="' + String(logo).replace(/"/g, '') + '" alt="" style="width:' + size + '%;height:' + size +
-      '%;object-fit:contain;' + (mono ? 'filter:grayscale(1) contrast(2);' : '') + '"></span></div>';
+      '%;object-fit:contain;' + (mono ? 'filter:url(#' + filterId + ');' : '') + '"></span></div>';
   }
 
   function qrSvg(text, color) {
@@ -195,7 +245,7 @@
 
   const api = {
     SYMS, symbologyOf, validatePayload, validateProps, invertedWarning, contrastRatio,
-    renderSvg, qrSvg, barcodeSvg,
+    grayByte, toGrayHex, labelPrintsColor, renderSvg, qrSvg, barcodeSvg,
   };
   root.ScreentraCodeDraw = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

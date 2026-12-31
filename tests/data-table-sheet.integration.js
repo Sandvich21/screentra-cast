@@ -69,8 +69,8 @@ assert.match(previewHtml, /data-table-datetime\.js\?v=20261223-datetime-format/)
 assert.match(previewHtml, /player\.js\?v=20261230-2d3d-code/);
 assert.match(indexHtml, /interactive-widgets\.css\?v=20261223-required-fields/);
 assert.match(indexHtml, /data-table-datetime\.js\?v=20261223-datetime-format/);
-assert.match(indexHtml, /editor\.js\?v=20261230-2d3d-code/);
-assert.match(indexHtml, /inspector-schema\.js\?v=20261230-2d3d-code/);
+assert.match(indexHtml, /editor\.js\?v=20261231-label-code/);
+assert.match(indexHtml, /inspector-schema\.js\?v=20261231-label-code/);
 assert.match(indexHtml, /editor-data\.js\?v=20261230-print-label/);
 assert.match(editorSrc, /display-filter-invert/);
 assert.match(editorSrc, /Is filled or checked \(Yes\)/);

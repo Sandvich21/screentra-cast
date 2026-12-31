@@ -421,6 +421,14 @@ async fn save_template(repo: &ClientRepository, id: Option<String>, body: Value,
     let name = body.get("name").and_then(Value::as_str).unwrap_or("Label").to_string();
     let widgets_json = body.get("widgets").cloned().unwrap_or(json!([]));
     let mut widgets = Vec::new();
+    let size_id_for_color = body.get("size_id").and_then(Value::as_str).unwrap_or("dk-1201");
+    let paper_color = store::get_size(repo, size_id_for_color)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|size| size.get("color").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_default();
+    let monochrome = !crate::printing::catalog::prints_color(&paper_color);
     if let Some(list) = widgets_json.as_array() {
         for w in list {
             let raw_type = w.get("widget_type").or(w.get("type")).and_then(Value::as_str).unwrap_or("text");
@@ -430,7 +438,7 @@ async fn save_template(repo: &ClientRepository, id: Option<String>, body: Value,
                 None => crate::models::WidgetType::Text,
             };
             let props = w.get("props").cloned().unwrap_or(json!({}));
-            if let Err(message) = crate::code_symbol::validate_code_props(canonical, &props, None) {
+            if let Err(message) = crate::code_symbol::validate_code_props_with_mode(canonical, &props, None, monochrome) {
                 return Err(message);
             }
             widgets.push(crate::models::Widget {

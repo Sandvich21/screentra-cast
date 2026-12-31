@@ -226,6 +226,11 @@ pub fn contrast_ratio(a: (u8, u8, u8), b: (u8, u8, u8)) -> f64 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+pub fn to_gray(rgb: (u8, u8, u8)) -> (u8, u8, u8) {
+    let y = ((u16::from(rgb.0) * 30 + u16::from(rgb.1) * 59 + u16::from(rgb.2) * 11) / 100) as u8;
+    (y, y, y)
+}
+
 pub fn inverted_qr_warning(props: &CodeProps) -> bool {
     if props.symbology != Symbology::Qr && props.symbology != Symbology::MicroQr {
         return false;
@@ -347,6 +352,15 @@ pub fn validate_payload(symbology: Symbology, payload: &str) -> Result<String, S
 }
 
 pub fn validate_code_props(widget_type: &str, props: &Value, payload: Option<&str>) -> Result<(), String> {
+    validate_code_props_with_mode(widget_type, props, payload, false)
+}
+
+pub fn validate_code_props_with_mode(
+    widget_type: &str,
+    props: &Value,
+    payload: Option<&str>,
+    monochrome: bool,
+) -> Result<(), String> {
     if !is_code_type(widget_type) {
         return Ok(());
     }
@@ -360,12 +374,16 @@ pub fn validate_code_props(widget_type: &str, props: &Value, payload: Option<&st
         }
     }
     let spec = props_from_value(widget_type, props);
-    let fg = parse_hex_color(&spec.fg).ok_or("Foreground color must be a hex value")?;
-    let bg = if spec.transparent_bg {
+    let mut fg = parse_hex_color(&spec.fg).ok_or("Foreground color must be a hex value")?;
+    let mut bg = if spec.transparent_bg {
         (255, 255, 255)
     } else {
         parse_hex_color(&spec.bg).ok_or("Background color must be a hex value")?
     };
+    if monochrome {
+        fg = to_gray(fg);
+        bg = to_gray(bg);
+    }
     if !spec.transparent_bg && fg == bg {
         return Err("Foreground and background colors must be different".into());
     }
@@ -608,8 +626,8 @@ fn blit_logo(
     side: i32,
     spec: &CodeProps,
     logo: &[u8],
-) {
-    let Ok((lw, lh, luma)) = decode_logo_luma(logo) else { return };
+) -> Result<(), String> {
+    let (lw, lh, luma) = decode_logo_luma(logo)?;
     let logo_side = ((side as f64) * spec.logo_size).round() as i32;
     let pad = ((side as f64) / 29.0).round().max(2.0) as i32;
     let box_side = logo_side + pad * 2;
@@ -640,6 +658,7 @@ fn blit_logo(
             canvas[(py as u32 * cw + px as u32) as usize] = if v < 128 { 0 } else { 255 };
         }
     }
+    Ok(())
 }
 
 fn blit_matrix(
@@ -720,10 +739,16 @@ pub fn draw_on_canvas(
     let encoded_payload = if payload.trim().is_empty() { "SCREENTRA" } else { payload };
     let (mw, mh, bits) = encode_matrix(encoded_payload, &spec)?;
     let (ox, oy, side) = blit_matrix(canvas, cw, ch, x, y, w, h, mw, mh, &bits);
-    if spec.symbology.allows_logo() {
-        if let Some(bytes) = logo_bytes {
-            blit_logo(canvas, cw, ch, ox, oy, side, &spec, bytes);
-        }
+    if spec.symbology.allows_logo() && !spec.logo_url.is_empty() {
+        let loaded = if logo_bytes.is_none() {
+            load_logo_bytes(&spec.logo_url)
+        } else {
+            None
+        };
+        let bytes = logo_bytes.or(loaded.as_deref()).ok_or_else(|| {
+            format!("Center logo could not be loaded: {}", spec.logo_url)
+        })?;
+        blit_logo(canvas, cw, ch, ox, oy, side, &spec, bytes)?;
     }
     Ok(())
 }
@@ -758,22 +783,23 @@ pub fn render_luma(payload: &str, spec: &CodeProps, logo: Option<&[u8]>, size: u
             }
         }
     }
-    if spec.symbology.allows_logo() {
-        if let Some(bytes) = logo {
-            let mut canvas: Vec<u8> = pixels.iter().map(|p| if *p < 128 { 0 } else { 255 }).collect();
-            blit_logo(
-                &mut canvas,
-                width,
-                height,
-                pad as i32,
-                pad as i32,
-                (mw.min(mh) * scale) as i32,
-                spec,
-                bytes,
-            );
-            for (i, v) in canvas.iter().enumerate() {
-                pixels[i] = if *v == 0 { fg_l } else { bg_l };
-            }
+    if spec.symbology.allows_logo() && !spec.logo_url.is_empty() {
+        let Some(bytes) = logo else {
+            return Err(format!("Center logo could not be loaded: {}", spec.logo_url));
+        };
+        let mut canvas: Vec<u8> = pixels.iter().map(|p| if *p < 128 { 0 } else { 255 }).collect();
+        blit_logo(
+            &mut canvas,
+            width,
+            height,
+            pad as i32,
+            pad as i32,
+            (mw.min(mh) * scale) as i32,
+            spec,
+            bytes,
+        )?;
+        for (i, v) in canvas.iter().enumerate() {
+            pixels[i] = if *v == 0 { fg_l } else { bg_l };
         }
     }
     Ok((width, height, pixels))
@@ -791,19 +817,45 @@ pub fn decode_luma(pixels: &[u8], width: u32, height: u32) -> Result<String, Str
         .map_err(|e| format!("decode: {e}"))
 }
 
-pub fn load_logo_bytes(url: &str) -> Option<Vec<u8>> {
+fn parse_upload_url(url: &str) -> Option<(&str, &str)> {
     let path = url.trim();
     let rest = path.strip_prefix("/uploads/")?;
     let (category, name) = rest.split_once('/')?;
-    if name.contains("..") || name.contains('/') {
+    if name.contains("..") || name.contains('/') || category.is_empty() || name.is_empty() {
         return None;
     }
+    Some((category, name))
+}
+
+pub fn load_logo_bytes(url: &str) -> Option<Vec<u8>> {
+    let (category, name) = parse_upload_url(url)?;
     crate::storage::default_storage()
         .read_bounded(category, name, 4 * 1024 * 1024)
         .ok()
 }
 
-pub fn collect_logo_images(widgets: &[Value]) -> std::collections::HashMap<String, Vec<u8>> {
+pub async fn load_logo_bytes_resolved(
+    repo: &crate::api::ClientRepository,
+    url: &str,
+) -> Option<Vec<u8>> {
+    if let Some(bytes) = load_logo_bytes(url) {
+        return Some(bytes);
+    }
+    let (category, name) = parse_upload_url(url)?;
+    let store = repo.postgres_store();
+    let resolved = crate::media_catalog::resolve_upload_name(&store, category, name)
+        .await
+        .ok()
+        .flatten()?;
+    crate::storage::default_storage()
+        .read_bounded(category, &resolved.stored_name, 4 * 1024 * 1024)
+        .ok()
+}
+
+pub async fn collect_logo_images_resolved(
+    repo: &crate::api::ClientRepository,
+    widgets: &[Value],
+) -> std::collections::HashMap<String, Vec<u8>> {
     let mut images = std::collections::HashMap::new();
     for widget in widgets {
         let props = widget.get("props").cloned().unwrap_or(json!({}));
@@ -815,7 +867,7 @@ pub fn collect_logo_images(widgets: &[Value]) -> std::collections::HashMap<Strin
         if url.is_empty() {
             continue;
         }
-        if let Some(bytes) = load_logo_bytes(url) {
+        if let Some(bytes) = load_logo_bytes_resolved(repo, url).await {
             images.insert(url.to_string(), bytes);
         }
     }
@@ -961,5 +1013,59 @@ mod tests {
         let (w, h, pixels) = render_luma(payload, &s, Some(&png), 400).unwrap();
         let decoded = decode_luma(&pixels, w, h).expect("personalized QR should scan");
         assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn mono_labels_validate_contrast_on_grayscale_values() {
+        // Black on blue can pass color contrast, but the gray values sit too
+        // close for a 4:1 scanner contrast check.
+        let props = json!({"symbology":"qr","text":"HELLO","color":"#000000","background":"#0066ff"});
+        assert!(validate_code_props("code", &props, Some("HELLO")).is_ok());
+        assert!(validate_code_props_with_mode("code", &props, Some("HELLO"), true).is_err());
+        let ok = json!({"symbology":"qr","text":"HELLO","color":"#000000","background":"#ffffff"});
+        assert!(validate_code_props_with_mode("code", &ok, Some("HELLO"), true).is_ok());
+    }
+
+    #[test]
+    fn color_logo_is_thresholded_and_still_scans() {
+        let mut img = image::RgbaImage::from_pixel(32, 32, image::Rgba([220, 30, 30, 255]));
+        for y in 8..24 {
+            for x in 8..24 {
+                img.put_pixel(x, y, image::Rgba([30, 90, 220, 255]));
+            }
+        }
+        let mut png = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut s = spec(Symbology::Qr);
+        s.ecc = "H".into();
+        s.logo_url = "logo".into();
+        s.logo_size = 0.18;
+        let payload = "SCREENTRA-MONO-LOGO";
+        let (w, h, pixels) = render_luma(payload, &s, Some(&png), 400).unwrap();
+        let dark = pixels.iter().filter(|p| **p < 128).count();
+        let light = pixels.iter().filter(|p| **p >= 128).count();
+        assert!(dark > 0 && light > 0, "thresholded logo should keep black and white pixels");
+        assert_eq!(decode_luma(&pixels, w, h).expect("mono logo QR should scan"), payload);
+
+        let mut canvas = vec![255u8; 240 * 240];
+        draw_on_canvas(
+            &mut canvas, 240, 240, 10, 10, 220, 220, "code",
+            &json!({"symbology":"qr","text":payload,"logo_url":"/uploads/images/missing-logo.png","logo_size":0.18,"ecc":"H"}),
+            payload,
+            Some(&png),
+        ).unwrap();
+        assert!(canvas.contains(&0), "printed canvas should include the thresholded logo");
+    }
+
+    #[test]
+    fn missing_logo_bytes_are_not_dropped_silently() {
+        let mut canvas = vec![255u8; 200 * 200];
+        let err = draw_on_canvas(
+            &mut canvas, 200, 200, 8, 8, 180, 180, "code",
+            &json!({"symbology":"qr","text":"HELLO","logo_url":"/uploads/images/does-not-exist.png","ecc":"H"}),
+            "HELLO",
+            None,
+        ).unwrap_err();
+        assert!(err.contains("Center logo could not be loaded"), "{err}");
     }
 }

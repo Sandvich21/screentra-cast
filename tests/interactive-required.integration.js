@@ -21,8 +21,8 @@ const indexHtml = read('static/index.html');
 assert.match(playerHtml, /interactive-widgets\.js\?v=20261230-print-label/);
 assert.match(playerHtml, /player\.js\?v=20261230-2d3d-code/);
 assert.match(previewHtml, /preview\.js\?v=20261230-print-label/);
-assert.match(indexHtml, /inspector-schema\.js\?v=20261230-2d3d-code/);
-assert.match(indexHtml, /editor\.js\?v=20261230-2d3d-code/);
+assert.match(indexHtml, /inspector-schema\.js\?v=20261231-label-code/);
+assert.match(indexHtml, /editor\.js\?v=20261231-label-code/);
 
 const sandbox = { window: {}, console };
 sandbox.globalThis = sandbox;
