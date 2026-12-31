@@ -52,7 +52,6 @@
             <button type="button" data-new="page-signage">New layout page template (Signage)</button>
             <button type="button" data-new="page-interactive">New layout page template (Interactive)</button>
             <button type="button" data-new="label">New label template</button>
-            <button type="button" data-new="label-auto">Auto-generate label</button>
             <button type="button" data-new="hall-pass" id="tpl-new-hall-pass" hidden>New E-Paper Hall Pass</button>
           </div>
         </div>`);
@@ -85,10 +84,11 @@
             <button type="button" class="btn btn-secondary btn-sm" id="templates-create-layout" hidden>Create layout from template</button>
             <span id="templates-label-tools" hidden>
               <label>Size <select id="templates-label-size"></select></label>
-              <label>Table <select id="templates-label-table"><option value="">None</option></select></label>
+              <label>Data source <select id="templates-label-table" title="Data table used when an element binds to a field"><option value="">None</option></select></label>
               <label>Rotation <select id="templates-label-rot"><option value="0">0°</option><option value="90">90°</option></select></label>
               <label><input type="checkbox" id="templates-label-mono"> Monochrome preview</label>
               <button type="button" class="btn btn-secondary btn-sm" id="templates-label-preview">Preview with sample</button>
+              <button type="button" class="btn btn-secondary btn-sm" id="templates-label-rollback" hidden>Restore original</button>
             </span>
             <span id="templates-hall-tools" hidden>
               <label>Preset <select id="templates-hall-preset"></select></label>
@@ -173,6 +173,20 @@
     });
   }
 
+  function widgetPaletteVisible() {
+    if (S.current && S.current.type === 'label') return true;
+    if (S.current && S.current.type && S.current.type !== 'widget') return false;
+    return S.tab === 'widget' || S.tab === 'all' || !S.tab;
+  }
+
+  function syncWidgetPalette() {
+    const palette = document.getElementById('tpl-element-palette');
+    if (!palette) return;
+    const show = widgetPaletteVisible();
+    palette.hidden = !show;
+    palette.style.display = show ? '' : 'none';
+  }
+
   function showWidgetEditor(show) {
     const widgetEditor = document.getElementById('tpl-page-editor');
     const shared = document.getElementById('templates-shared-editor');
@@ -180,6 +194,7 @@
     if (widgetEditor) widgetEditor.style.display = show ? 'flex' : 'none';
     if (legacySearch) legacySearch.style.display = 'none';
     if (shared) { shared.hidden = show; shared.style.display = show ? 'none' : 'flex'; }
+    syncWidgetPalette();
   }
 
   async function openItem(type, id) {
@@ -192,54 +207,30 @@
       await refreshList();
       return;
     }
+    if (type === 'label') {
+      await openLabel(id);
+      return;
+    }
     showWidgetEditor(false);
+    if (app() && app()._setTemplateVisualMode) app()._setTemplateVisualMode('widget');
+    const labelTools = document.getElementById('templates-label-tools');
+    if (labelTools) labelTools.hidden = true;
     if (type === 'page') await openPage(id);
-    if (type === 'label') await openLabel(id);
     if (type === 'hall_pass') await openHallPass(id);
   }
 
   function mountWidgetCanvas() {
+    // Widget templates keep the native visual builder (pixel canvas, icons,
+    // repeats, snap grid). Labels reuse that same builder, locked to the
+    // printable paper size. CanvasHost is only for layout-page and
+    // hall-pass documents. Drop a leftover host if a previous shared edit
+    // left one attached to the widget preview stage.
+    if (S.host && S.host.stage && S.host.stage.id === 'tpl-preview') {
+      S.host.destroy();
+      S.host = null;
+    }
     const stage = document.getElementById('tpl-preview');
-    if (!stage || !window.CanvasHost || !app()) return;
-    const AppRef = app();
-    const size = AppRef._normalTemplateCanvasSize ? AppRef._normalTemplateCanvasSize() : { width: 400, height: 240 };
-    const widgets = (AppRef._tplElements || []).map((el) => ({
-      id: el.id,
-      widget_type: el.type,
-      x: ((Number(el.x) || 0) / size.width) * 100,
-      y: ((Number(el.y) || 0) / size.height) * 100,
-      w: ((Number(el.width) || 120) / size.width) * 100,
-      h: ((Number(el.height) || 80) / size.height) * 100,
-      z: Number(el.z) || 0,
-      props: el.props || {},
-      _src: el,
-    }));
-    if (S.host) S.host.destroy();
-    S.host = new CanvasHost({
-      stage,
-      mode: 'widget',
-      canvas: size,
-      statusEl: document.getElementById('templates-save-status'),
-      renderWidget: (w) => {
-        const p = (w._src && w._src.props) || w.props || {};
-        return '<span>' + esc(p.text || p.label || p.default_text || w.widget_type) + '</span>';
-      },
-      onSelect: (w) => { AppRef._tplSelectedElementId = w ? w.id : null; AppRef._renderTemplateElementProps && AppRef._renderTemplateElementProps(); },
-      onChange: (next) => {
-        AppRef._tplElements = next.map((w) => {
-          const src = (AppRef._tplElements || []).find((e) => e.id === w.id) || w._src || {};
-          return Object.assign({}, src, {
-            id: w.id, type: w.widget_type || src.type,
-            x: (w.x / 100) * size.width, y: (w.y / 100) * size.height,
-            width: (w.w / 100) * size.width, height: (w.h / 100) * size.height,
-            z: w.z, props: w.props || src.props || {},
-          });
-        });
-        AppRef._updateRawPropsView && AppRef._updateRawPropsView();
-        S.dirty = true;
-      },
-    });
-    S.host.setDocument({ mode: 'widget', canvas: size, widgets });
+    if (stage) stage.classList.remove('canvas-host-stage');
   }
 
   function ensureHost(mode, canvas, widgets, extra) {
@@ -254,9 +245,28 @@
       safeArea: mode === 'label',
       renderWidget: (w) => {
         const p = w.props || {};
-        if (w.widget_type === 'image' && (p.url || p.src)) return '<img src="' + esc(p.url || p.src) + '" alt="" style="width:100%;height:100%;object-fit:contain;">';
+        const type = (window.ElementRegistry && ElementRegistry.canonical(w.widget_type)) || w.widget_type;
+        if (type === 'image' && (p.url || p.src)) return '<img src="' + esc(p.url || p.src) + '" alt="" style="width:100%;height:100%;object-fit:contain;">';
+        if ((type === 'code' || type === 'qr' || type === 'barcode') && window.ScreentraCodeDraw) {
+          const payload = window.ElementRegistry ? ElementRegistry.displayText(p) : (p.text || p.builtin_key || 'QR');
+          const mono = mode === 'label' && document.getElementById('templates-label-mono') && document.getElementById('templates-label-mono').checked;
+          return ScreentraCodeDraw.renderSvg(payload || 'SCREENTRA', p, { widgetType: w.widget_type, monochrome: !!mono });
+        }
+        if (type === 'line') return '<span style="display:block;width:100%;height:2px;background:#000;margin-top:45%;"></span>';
+        if (type === 'rectangle') return '<span style="display:block;width:100%;height:100%;box-sizing:border-box;border:2px solid #000;' + (p.fill ? 'background:#000;' : '') + '"></span>';
         const align = p.align || 'left';
-        return '<span style="display:block;width:100%;text-align:' + esc(align) + ';">' + esc(p.text || p.content || p.label || p.field_key || w.widget_type) + '</span>';
+        const shown = window.ElementRegistry ? ElementRegistry.displayText(p) : (p.text || p.content || p.label || p.field_key || w.widget_type);
+        if (mode === 'label') {
+          // Saved font_size is printer dots on the printable-dot canvas. Scale
+          // with the board so the editor, preview, and print share one size.
+          const scale = (S.host && S.host.dotScale) || 1;
+          const fallback = window.ElementRegistry ? ElementRegistry.labelFontSize(type) : (type === 'datetime' ? 19 : 21);
+          const fontPx = Math.max(1, (Number(p.font_size) || fallback) * scale);
+          const bold = window.ElementRegistry ? ElementRegistry.labelBold(p) : (p.bold !== false && (p.bold || p.font_weight === 'bold' || p.font_weight == null));
+          const justify = align === 'center' ? 'center' : align === 'right' ? 'flex-end' : 'flex-start';
+          return '<span style="display:flex;align-items:center;justify-content:' + justify + ';width:100%;height:100%;box-sizing:border-box;overflow:hidden;font-size:' + fontPx + 'px;font-weight:' + (bold ? '700' : '400') + ';line-height:1.2;text-align:' + esc(align) + ';">' + esc(shown) + '</span>';
+        }
+        return '<span style="display:block;width:100%;text-align:' + esc(align) + ';">' + esc(shown) + '</span>';
       },
       onChange: () => { S.dirty = true; },
       onSelect: () => renderModeInspector(),
@@ -275,7 +285,9 @@
     const hallToolsOff = document.getElementById('templates-hall-tools');
     if (hallToolsOff) hallToolsOff.hidden = true;
     document.getElementById('templates-rulers').textContent = (layout.canvas_orientation || 'landscape') + ' · ' + (layout.interactive ? 'Interactive' : 'Signage') + ' · live table, print, and e-sign links are cleared on save';
-    document.getElementById('templates-palette').innerHTML = ['text', 'image', 'clock', 'rectangle', 'textbox', 'button', 'dropdown'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('');
+    document.getElementById('templates-palette').innerHTML = window.ElementRegistry
+      ? ElementRegistry.paletteHtml('page')
+      : ['text', 'image', 'clock', 'rectangle', 'textbox', 'button', 'dropdown'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('');
     const widgets = (layout.widgets || []).map((w) => ({ id: w.id, widget_type: w.widget_type || w.type, x: w.x, y: w.y, w: w.w, h: w.h, z: w.z, props: w.props || {} }));
     const canvas = layout.canvas_orientation === 'portrait' ? { width: 1080, height: 1920 } : { width: 1920, height: 1080 };
     ensureHost('page', canvas, widgets);
@@ -291,32 +303,82 @@
     ]);
     S.sizes = (sizes.sizes || []).filter((s) => !s.archived_at);
     S.tables = tables.tables || tables || [];
-    S.current = { type: 'label', id, label: tpl };
     if (tpl.table_id) {
       const detail = await api('GET', '/api/data/tables/' + encodeURIComponent(tpl.table_id)).catch(() => ({ fields: [] }));
       S.fields = detail.fields || [];
     } else S.fields = [];
+    const converted = window.ElementRegistry ? ElementRegistry.convertLegacyLabel(tpl, S.fields) : tpl;
+    S.current = { type: 'label', id, label: converted };
+    showWidgetEditor(true);
+    ensureLabelChrome();
+    const nameField = document.getElementById('tpl-name');
+    if (nameField) nameField.value = tpl.name || '';
     document.getElementById('templates-doc-name').value = tpl.name || '';
-    document.getElementById('templates-create-layout').hidden = true;
-    document.getElementById('templates-label-tools').hidden = false;
-    const hallToolsLabel = document.getElementById('templates-hall-tools');
-    if (hallToolsLabel) hallToolsLabel.hidden = true;
     const sizeSel = document.getElementById('templates-label-size');
-    sizeSel.innerHTML = S.sizes.map((s) => `<option value="${esc(s.id)}" ${tpl.size_id === s.id ? 'selected' : ''}>${esc((s.dk_code || '') + ' ' + s.name)}</option>`).join('');
+    sizeSel.innerHTML = S.sizes.map((s) => `<option value="${esc(s.id)}" ${converted.size_id === s.id ? 'selected' : ''}>${esc((s.dk_code || '') + ' ' + s.name)}</option>`).join('');
     const tableSel = document.getElementById('templates-label-table');
-    tableSel.innerHTML = '<option value="">None</option>' + S.tables.map((t) => `<option value="${esc(t.id)}" ${tpl.table_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
-    document.getElementById('templates-label-rot').value = Number(tpl.rotation) === 90 ? '90' : '0';
-    document.getElementById('templates-label-mono').checked = tpl.monochrome_preview !== false;
-    const size = S.sizes.find((s) => s.id === tpl.size_id) || { printable_w: 306, printable_l: 991, width_mm: 29, length_mm: 90.3 };
-    let w = size.printable_w || 306, h = size.printable_l || 991;
-    if (Number(tpl.rotation) === 90) { const t = w; w = h; h = t; }
-    document.getElementById('templates-rulers').textContent = `${size.width_mm} mm × ${size.length_mm || size.default_length_mm || ''} mm · ${w} × ${h} dots · 300 dpi`;
-    document.getElementById('templates-palette').innerHTML = ['text', 'image', 'qr', 'rectangle', 'line'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('') +
-      '<div id="templates-label-fields" style="margin-top:.4rem;">' + (S.fields.map((f) => `<div class="lb-field" draggable="true" data-field-id="${esc(f.id)}" data-field-key="${esc(f.key || f.field_key)}">${esc(f.label)}</div>`).join('') || 'Link a table to pull fields.') + '</div>';
-    ensureHost('label', { width: w, height: h }, (tpl.widgets || []).map((wd) => Object.assign({}, wd)));
-    bindSharedChrome();
-    bindPalette();
+    tableSel.innerHTML = '<option value="">None</option>' + S.tables.map((t) => `<option value="${esc(t.id)}" ${converted.table_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
+    document.getElementById('templates-label-rot').value = Number(converted.rotation) === 90 ? '90' : '0';
+    document.getElementById('templates-label-mono').checked = converted.monochrome_preview !== false;
+    const rollback = document.getElementById('templates-label-rollback');
+    if (rollback) rollback.hidden = !(converted.options && converted.options.legacy_label_snapshot);
+    applyLabelCanvas((converted.widgets || []).map((wd) => Object.assign({}, wd)));
     bindLabelTools();
+  }
+
+  function ensureLabelChrome() {
+    const form = document.getElementById('tpl-page-form');
+    if (!form) return;
+    let tools = document.getElementById('templates-label-tools');
+    if (!tools) {
+      form.insertAdjacentHTML('afterbegin', `
+        <div class="templates-toolbar" id="templates-label-tools">
+          <label>Size <select id="templates-label-size"></select></label>
+          <label>Data source <select id="templates-label-table" title="Data table used when an element binds to a field"><option value="">None</option></select></label>
+          <label>Rotation <select id="templates-label-rot"><option value="0">0°</option><option value="90">90°</option></select></label>
+          <label><input type="checkbox" id="templates-label-mono"> Monochrome preview</label>
+          <button type="button" class="btn btn-secondary btn-sm" id="templates-label-preview">Preview with sample</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="templates-label-rollback" hidden>Restore original</button>
+        </div>
+        <div class="templates-rulers" id="templates-rulers"></div>
+        <div id="templates-preview-box"></div>`);
+      tools = document.getElementById('templates-label-tools');
+    } else if (tools.parentElement !== form) {
+      const rulers = document.getElementById('templates-rulers');
+      const preview = document.getElementById('templates-preview-box');
+      form.insertBefore(tools, form.firstChild);
+      if (rulers) form.insertBefore(rulers, tools.nextSibling);
+      if (preview) form.appendChild(preview);
+    }
+    tools.hidden = false;
+    const sharedTools = document.querySelector('#templates-shared-editor #templates-label-tools');
+    if (sharedTools && sharedTools !== tools) sharedTools.hidden = true;
+  }
+
+  function currentLabelSize() {
+    const sizeId = (document.getElementById('templates-label-size') && document.getElementById('templates-label-size').value)
+      || (S.current && S.current.label && S.current.label.size_id)
+      || 'dk-1201';
+    return S.sizes.find((s) => s.id === sizeId) || { printable_w: 306, printable_l: 991, width_mm: 29, length_mm: 90.3 };
+  }
+
+  function applyLabelCanvas(widgets) {
+    if (!S.current || S.current.type !== 'label') return;
+    const size = currentLabelSize();
+    const rotation = Number((document.getElementById('templates-label-rot') && document.getElementById('templates-label-rot').value) || S.current.label.rotation) === 90 ? 90 : 0;
+    S.current.label.size_id = size.id || S.current.label.size_id;
+    S.current.label.rotation = rotation;
+    let w = size.printable_w || 306, h = size.printable_l || 991;
+    if (rotation === 90) { const t = w; w = h; h = t; }
+    const rulers = document.getElementById('templates-rulers');
+    if (rulers) rulers.textContent = `${size.width_mm} mm × ${size.length_mm || size.default_length_mm || ''} mm · ${w} × ${h} dots · 300 dpi`;
+    const nextWidgets = widgets || ((app() && app()._tplIsLabelMode && app()._tplIsLabelMode() && app()._tplLockedCanvas)
+      ? app()._labelElementsToWidgets(app()._tplElements || [], app()._tplLockedCanvas)
+      : ((S.current.label.widgets || []).map((wd) => Object.assign({}, wd))));
+    S.current.label.widgets = nextWidgets;
+    if (app() && app().openLabelVisualEditor) {
+      app().openLabelVisualEditor({ name: (document.getElementById('tpl-name') && document.getElementById('tpl-name').value) || S.current.label.name, canvas: { width: w, height: h }, widgets: nextWidgets });
+    }
   }
 
   async function openHallPass(id) {
@@ -339,8 +401,11 @@
     document.getElementById('templates-hall-state').value = 'active';
     const w = Number(tpl.width) || 400, h = Number(tpl.height) || 300;
     document.getElementById('templates-rulers').textContent = `${w} × ${h} px · exact panel pixels · ${tpl.color_mode === 'bwr' ? 'B/W/Red' : 'strict B/W #000/#FFF'} · threshold${tpl.dither ? ' + dither' : ''}`;
-    document.getElementById('templates-palette').innerHTML = ['text', 'image', 'qr', 'rectangle', 'line'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('');
-    const widgets = ((tpl.widgets) || []).map((wd) => Object.assign({}, wd));
+    document.getElementById('templates-palette').innerHTML = window.ElementRegistry
+      ? ElementRegistry.paletteHtml('hall_pass')
+      : ['text', 'image', 'code', 'rectangle', 'line'].map((t) => `<button type="button" class="btn btn-secondary btn-sm" data-add="${t}">${t}</button>`).join('');
+    const widgets = (window.ElementRegistry && ElementRegistry.convertCodeWidgets ? ElementRegistry.convertCodeWidgets(tpl.widgets || []) : ((tpl.widgets) || []).map((wd) => Object.assign({}, wd)));
+    if (tpl.idle_widgets && window.ElementRegistry && ElementRegistry.convertCodeWidgets) tpl.idle_widgets = ElementRegistry.convertCodeWidgets(tpl.idle_widgets);
     ensureHost('hall_pass', { width: w, height: h }, widgets);
     const stage = document.querySelector('#templates-canvas .canvas-host-board') || document.getElementById('templates-canvas');
     if (stage) { stage.style.filter = 'grayscale(1) contrast(1.4)'; stage.style.background = '#fff'; }
@@ -395,18 +460,33 @@
     let extra = '<div data-mode-inspector></div>';
     if (w && S.current && S.current.type === 'label') {
       const p = w.props || {};
-      const binding = ((S.current.label && S.current.label.bindings) || []).find((b) => b.widget_id === w.id) || {};
-      extra = `<div data-mode-inspector>
-        <label>Text <input id="insp-text" value="${esc(p.text || '')}"></label>
-        <label>Prefix <input id="insp-prefix" value="${esc(p.prefix || binding.prefix || '')}"></label>
-        <label>Font size <input id="insp-size" type="number" value="${esc(p.font_size || 18)}"></label>
-        <label><input id="insp-bold" type="checkbox" ${p.bold ? 'checked' : ''}> Bold</label>
+      const canBind = !window.ElementRegistry || ElementRegistry.supportsDataBind(w.widget_type);
+      const source = p.source || 'static';
+      extra = `<div data-mode-inspector data-bind-inspector="1">
+        <label>Text <input id="insp-text" value="${esc(p.text || p.content || '')}"></label>
+        ${canBind ? `<label>Content source <select id="insp-source"><option value="static" ${source === 'static' || !source ? 'selected' : ''}>Static text</option><option value="field" ${source === 'field' ? 'selected' : ''}>Data table field</option><option value="builtin" ${source === 'builtin' ? 'selected' : ''}>Built-in</option></select></label>
+        <label>Prefix <input id="insp-prefix" value="${esc(p.prefix || '')}"></label>
+        <label>Suffix <input id="insp-suffix" value="${esc(p.suffix || '')}"></label>
+        ${source === 'field' ? `<label>Field <select id="insp-field"><option value="">None</option>${S.fields.map((f) => `<option value="${esc(f.id)}" data-key="${esc(f.key || f.field_key)}" ${p.field_id === f.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></label>${S.fields.length ? '' : '<p class="tpl-field-help">Choose a data source above to bind a field.</p>'}` : ''}
+        ${source === 'builtin' ? `<label>Built-in <select id="insp-built"><option value="">None</option><option value="submitted_at" ${p.builtin_key === 'submitted_at' ? 'selected' : ''}>Submitted date/time</option><option value="record_id" ${p.builtin_key === 'record_id' ? 'selected' : ''}>Short record id</option><option value="client_name" ${p.builtin_key === 'client_name' ? 'selected' : ''}>Client/kiosk name</option></select></label>` : ''}
+        <label>Date format <select id="insp-fmt"><option value="" ${!p.format ? 'selected' : ''}>raw</option><option value="short_datetime" ${p.format === 'short_datetime' ? 'selected' : ''}>short_datetime</option><option value="date_only" ${p.format === 'date_only' ? 'selected' : ''}>date_only</option><option value="time_24" ${p.format === 'time_24' ? 'selected' : ''}>time_24</option></select></label>` : ''}
+        <label>Font size <input id="insp-size" type="number" value="${esc(p.font_size || (window.ElementRegistry ? ElementRegistry.labelFontSize(w.widget_type) : 21))}"></label>
+        <label><input id="insp-bold" type="checkbox" ${(window.ElementRegistry ? ElementRegistry.labelBold(p) : p.bold !== false) ? 'checked' : ''}> Bold</label>
+        <label><input id="insp-autofit" type="checkbox" ${p.autofit !== false ? 'checked' : ''}> Shrink text to fit</label>
         <label>Align <select id="insp-align"><option value="left" ${!p.align || p.align === 'left' ? 'selected' : ''}>left</option><option value="center" ${p.align === 'center' ? 'selected' : ''}>center</option><option value="right" ${p.align === 'right' ? 'selected' : ''}>right</option></select></label>
-        <label>Date format <select id="insp-fmt"><option value="" ${!p.format && !binding.format ? 'selected' : ''}>raw</option><option value="short_datetime" ${(p.format || binding.format) === 'short_datetime' ? 'selected' : ''}>short_datetime</option><option value="date_only" ${(p.format || binding.format) === 'date_only' ? 'selected' : ''}>date_only</option><option value="time_24" ${(p.format || binding.format) === 'time_24' ? 'selected' : ''}>time_24</option></select></label>
-        <label>Field <select id="insp-field"><option value="">None</option>${S.fields.map((f) => `<option value="${esc(f.id)}" data-key="${esc(f.key || f.field_key)}" ${binding.field_id === f.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></label>
-        <label>Built-in <select id="insp-built"><option value="">None</option><option value="submitted_at" ${binding.builtin_key === 'submitted_at' ? 'selected' : ''}>Submitted date/time</option><option value="record_id" ${binding.builtin_key === 'record_id' ? 'selected' : ''}>Short record id</option><option value="client_name" ${binding.builtin_key === 'client_name' ? 'selected' : ''}>Client/kiosk name</option></select></label>
         ${w.widget_type === 'image' ? `<label>Image URL <input id="insp-src" value="${esc(p.url || p.src || '')}"></label>` : ''}
         ${w.widget_type === 'rectangle' ? `<label><input id="insp-fill" type="checkbox" ${p.fill ? 'checked' : ''}> Fill rectangle</label>` : ''}
+        ${(w.widget_type === 'code' || w.widget_type === 'qr' || w.widget_type === 'barcode') ? `<label>Code type <select id="insp-symbology">${[['qr','QR'],['datamatrix','Data Matrix'],['aztec','Aztec'],['pdf417','PDF417'],['code128','Code 128'],['code39','Code 39'],['ean13','EAN-13'],['upca','UPC-A'],['itf14','ITF-14']].map((o) => `<option value="${o[0]}" ${(p.symbology || (w.widget_type === 'barcode' ? 'code128' : 'qr')) === o[0] ? 'selected' : ''}>${o[1]}</option>`).join('')}</select></label>
+        <label>Foreground <input id="insp-color" type="color" value="${esc(p.color || '#000000')}"></label>
+        <label>Background <input id="insp-bg" type="color" value="${esc(p.background || '#ffffff')}"></label>
+        <label><input id="insp-trans" type="checkbox" ${p.transparent_bg ? 'checked' : ''}> Transparent background</label>
+        <label>Error correction <select id="insp-ecc">${['L','M','Q','H'].map((v) => `<option value="${v}" ${(p.ecc || 'M') === v ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+        <label><input id="insp-quiet" type="checkbox" ${p.quiet_zone !== false ? 'checked' : ''}> Quiet zone</label>
+        <label>Quiet zone size <input id="insp-quiet-size" type="number" min="0" max="16" value="${esc(p.quiet_zone_size == null ? 4 : p.quiet_zone_size)}"></label>
+        <label>Center logo URL <input id="insp-logo" value="${esc(p.logo_url || '')}"></label>
+        <label>Logo size <input id="insp-logo-size" type="number" min="0.08" max="0.22" step="0.01" value="${esc(p.logo_size == null ? 0.18 : p.logo_size)}"></label>
+        ${window.ScreentraCodeDraw && ScreentraCodeDraw.validateProps(p, p.text || p.content || '', w.widget_type) ? `<p class="tpl-field-help" data-code-error style="color:#b91c1c;">${esc(ScreentraCodeDraw.validateProps(p, p.text || '', w.widget_type))}</p>` : ''}
+        ${window.ScreentraCodeDraw && ScreentraCodeDraw.invertedWarning(p, w.widget_type) ? '<p class="tpl-field-help" style="color:#b45309;">Light-on-dark QR can fail on some scanners.</p>' : ''}` : ''}
       </div>`;
     } else if (w && S.current && S.current.type === 'hall_pass') {
       const p = w.props || {};
@@ -450,12 +530,26 @@
       const text = document.getElementById('insp-text');
       if (text) { p.text = text.value; p.content = text.value; if (p.label != null || S.current.type === 'page') p.label = text.value; }
       const prefix = document.getElementById('insp-prefix'); if (prefix) p.prefix = prefix.value;
-      const size = document.getElementById('insp-size'); if (size) p.font_size = Number(size.value || 18);
+      const suffix = document.getElementById('insp-suffix'); if (suffix) p.suffix = suffix.value;
+      const size = document.getElementById('insp-size'); if (size) p.font_size = Number(size.value || (S.current && S.current.type === 'label' && window.ElementRegistry ? ElementRegistry.labelFontSize(w.widget_type) : 18));
       const bold = document.getElementById('insp-bold'); if (bold) p.bold = bold.checked;
+      const autofit = document.getElementById('insp-autofit'); if (autofit) p.autofit = autofit.checked;
       const align = document.getElementById('insp-align'); if (align) p.align = align.value;
       const fmt = document.getElementById('insp-fmt'); if (fmt) p.format = fmt.value;
       const src = document.getElementById('insp-src'); if (src) { p.url = src.value; p.src = src.value; }
       const fill = document.getElementById('insp-fill'); if (fill) p.fill = fill.checked;
+      const symbology = document.getElementById('insp-symbology'); if (symbology) p.symbology = symbology.value;
+      const color = document.getElementById('insp-color'); if (color) p.color = color.value;
+      const bg = document.getElementById('insp-bg'); if (bg) p.background = bg.value;
+      const trans = document.getElementById('insp-trans'); if (trans) p.transparent_bg = trans.checked;
+      const ecc = document.getElementById('insp-ecc'); if (ecc) p.ecc = ecc.value;
+      const quiet = document.getElementById('insp-quiet'); if (quiet) p.quiet_zone = quiet.checked;
+      const quietSize = document.getElementById('insp-quiet-size'); if (quietSize) p.quiet_zone_size = Number(quietSize.value || 4);
+      const logo = document.getElementById('insp-logo'); if (logo) p.logo_url = logo.value;
+      const logoSize = document.getElementById('insp-logo-size'); if (logoSize) p.logo_size = Math.min(0.22, Number(logoSize.value || 0.18));
+      if (p.logo_url && (p.symbology || 'qr') === 'qr') p.ecc = 'H';
+      const prevSource = p.source || 'static';
+      const sourceSel = document.getElementById('insp-source'); if (sourceSel) p.source = sourceSel.value;
       if (S.current && S.current.type === 'hall_pass') {
         const built = document.getElementById('insp-built');
         if (built && built.value) { p.source = 'builtin'; p.builtin_key = built.value; }
@@ -464,24 +558,30 @@
         else S.current.hall.widgets = S.host.getWidgets();
       }
       if (S.current && S.current.type === 'label') {
-        S.current.label.bindings = (S.current.label.bindings || []).filter((b) => b.widget_id !== w.id);
         const field = document.getElementById('insp-field');
         const built = document.getElementById('insp-built');
-        if (field && field.value) {
-          p.source = 'field';
+        if (p.source === 'field' && field && field.value) {
+          p.field_id = field.value;
           p.field_key = field.options[field.selectedIndex].dataset.key;
-          S.current.label.bindings.push({ widget_id: w.id, source: 'field', field_id: field.value, prefix: p.prefix, format: p.format });
-        } else if (built && built.value) {
-          p.source = 'builtin';
+          p.builtin_key = '';
+        } else if (p.source === 'builtin' && built && built.value) {
           p.builtin_key = built.value;
-          S.current.label.bindings.push({ widget_id: w.id, source: 'builtin', builtin_key: built.value, format: p.format });
+          p.field_id = '';
+          p.field_key = '';
+        } else if (p.source === 'static' || !p.source) {
+          p.source = 'static';
+          p.field_id = '';
+          p.field_key = '';
+          p.builtin_key = '';
         }
         S.current.label.widgets = S.host.getWidgets();
+        S.current.label.bindings = window.ElementRegistry ? ElementRegistry.bindingsFromWidgets(S.current.label.widgets) : (S.current.label.bindings || []);
       }
       S.dirty = true;
       S.host.render();
+      if (sourceSel && (p.source || 'static') !== prevSource) renderModeInspector();
     };
-    ['insp-text', 'insp-prefix', 'insp-size', 'insp-bold', 'insp-align', 'insp-fmt', 'insp-field', 'insp-built', 'insp-src', 'insp-fill'].forEach((id) => {
+    ['insp-text', 'insp-prefix', 'insp-suffix', 'insp-size', 'insp-bold', 'insp-autofit', 'insp-align', 'insp-fmt', 'insp-source', 'insp-field', 'insp-built', 'insp-src', 'insp-fill', 'insp-symbology', 'insp-color', 'insp-bg', 'insp-trans', 'insp-ecc', 'insp-quiet', 'insp-quiet-size', 'insp-logo', 'insp-logo-size'].forEach((id) => {
       const el = document.getElementById(id); if (el) el.onchange = apply;
     });
   }
@@ -490,26 +590,12 @@
     document.querySelectorAll('#templates-palette [data-add]').forEach((btn) => {
       btn.onclick = () => {
         const type = btn.dataset.add;
-        S.host.addWidget({ id: 'w-' + Date.now(), widget_type: type, x: 8, y: 8, w: 30, h: 12, z: (S.host.widgets.length + 1), props: { text: type === 'text' ? 'Text' : '', label: type, font_size: 18 } });
+        const labelMode = S.current && S.current.type === 'label';
+        const defaults = window.ElementRegistry ? ElementRegistry.defaultProps(type, labelMode ? 'label' : undefined) : { text: type === 'text' ? 'Text' : '', font_size: labelMode ? 21 : 18, bold: labelMode };
+        const base = labelMode ? { label: type } : { label: type, font_size: 18 };
+        S.host.addWidget({ id: 'w-' + Date.now(), widget_type: type, x: 8, y: 8, w: type === 'code' || type === 'qr' || type === 'barcode' ? 28 : 30, h: type === 'line' ? 4 : (type === 'code' || type === 'qr' ? 22 : 12), z: (S.host.widgets.length + 1), props: Object.assign(base, defaults) });
       };
     });
-    document.querySelectorAll('#templates-label-fields .lb-field').forEach((el) => {
-      el.ondragstart = (e) => e.dataTransfer.setData('text/plain', JSON.stringify({ field_id: el.dataset.fieldId, field_key: el.dataset.fieldKey, label: el.textContent }));
-    });
-    const canvas = document.getElementById('templates-canvas');
-    if (canvas) {
-      canvas.ondragover = (e) => e.preventDefault();
-      canvas.ondrop = (e) => {
-        e.preventDefault();
-        let data = {};
-        try { data = JSON.parse(e.dataTransfer.getData('text/plain') || '{}'); } catch (_) {}
-        if (!data.field_id || !S.host) return;
-        const id = 'f-' + Date.now();
-        S.host.addWidget({ id, widget_type: 'text', x: 8, y: 8, w: 80, h: 10, z: S.host.widgets.length + 1, props: { source: 'field', field_key: data.field_key, prefix: data.label + ': ', font_size: 16 } });
-        S.current.label.bindings = S.current.label.bindings || [];
-        S.current.label.bindings.push({ widget_id: id, source: 'field', field_id: data.field_id, prefix: data.label + ': ' });
-      };
-    }
   }
 
   function bindSharedChrome() {
@@ -523,30 +609,57 @@
 
   function bindLabelTools() {
     const size = document.getElementById('templates-label-size');
-    if (size) size.onchange = () => { S.current.label.size_id = size.value; S.dirty = true; openLabel(S.current.id); };
+    if (size) size.onchange = () => { S.current.label.size_id = size.value; S.dirty = true; applyLabelCanvas(); };
     const table = document.getElementById('templates-label-table');
     if (table) table.onchange = async () => { S.current.label.table_id = table.value; await saveCurrent(); await openLabel(S.current.id); };
     const rot = document.getElementById('templates-label-rot');
-    if (rot) rot.onchange = () => { S.current.label.rotation = Number(rot.value); S.dirty = true; openLabel(S.current.id); };
+    if (rot) rot.onchange = () => { S.current.label.rotation = Number(rot.value); S.dirty = true; applyLabelCanvas(); };
     const mono = document.getElementById('templates-label-mono');
-    if (mono) mono.onchange = () => { S.current.label.monochrome_preview = mono.checked; S.dirty = true; };
+    if (mono) mono.onchange = () => {
+      S.current.label.monochrome_preview = mono.checked;
+      S.dirty = true;
+      if (app() && app()._renderTemplateCanvas) app()._renderTemplateCanvas();
+    };
     const preview = document.getElementById('templates-label-preview');
     if (preview) preview.onclick = previewLabel;
+    const rollback = document.getElementById('templates-label-rollback');
+    if (rollback) rollback.onclick = async () => {
+      if (!S.current || S.current.type !== 'label') return;
+      await api('PATCH', '/api/label-templates/' + encodeURIComponent(S.current.id), { rollback_legacy: true });
+      await openLabel(S.current.id);
+    };
+  }
+
+  function assertCodeWidgets(widgets) {
+    if (!window.ScreentraCodeDraw) return;
+    (widgets || []).forEach((w) => {
+      const type = w.widget_type || w.type;
+      if (type !== 'code' && type !== 'qr' && type !== 'barcode') return;
+      const props = w.props || {};
+      const payload = window.ElementRegistry ? ElementRegistry.displayText(props) : (props.text || '');
+      const err = ScreentraCodeDraw.validateProps(props, payload, type);
+      if (err) throw new Error(err);
+    });
   }
 
   async function saveCurrent() {
     if (!S.current) return;
     const name = document.getElementById('templates-doc-name').value.trim() || S.current.name;
+    if (S.host) assertCodeWidgets(S.host.getWidgets());
     if (S.current.type === 'page') {
       const layout = Object.assign({}, S.current.layout, { id: S.current.id, name, widgets: S.host.getWidgets() });
       await api('PATCH', '/api/templates/' + encodeURIComponent(S.current.id), { name, layout });
     } else if (S.current.type === 'label') {
       const label = S.current.label;
+      const widgets = (app() && app().collectLabelVisualWidgets) ? app().collectLabelVisualWidgets() : (label.widgets || []);
+      const saveName = (document.getElementById('tpl-name') && document.getElementById('tpl-name').value.trim()) || name;
       await api('PATCH', '/api/label-templates/' + encodeURIComponent(S.current.id), {
-        name, table_id: label.table_id, size_id: document.getElementById('templates-label-size').value,
+        name: saveName, table_id: label.table_id, size_id: document.getElementById('templates-label-size').value,
         rotation: Number(document.getElementById('templates-label-rot').value),
         monochrome_preview: document.getElementById('templates-label-mono').checked,
-        widgets: S.host.getWidgets(), bindings: label.bindings || [],
+        widgets,
+        bindings: window.ElementRegistry ? ElementRegistry.bindingsFromWidgets(widgets) : (label.bindings || []),
+        options: label.options || {},
       });
     } else if (S.current.type === 'hall_pass') {
       const hall = S.current.hall;
@@ -611,7 +724,7 @@
     const url = URL.createObjectURL(blob);
     const box = document.getElementById('templates-preview-box');
     const mono = document.getElementById('templates-label-mono').checked;
-    box.innerHTML = `<div>Server 1-bit preview</div><img alt="Label preview" src="${url}" style="image-rendering:pixelated;max-width:100%;max-height:40vh;background:#fff;${mono ? 'filter:grayscale(1) contrast(1.2);' : ''}">`;
+    box.innerHTML = `<div>Server 1-bit preview</div><img alt="Label preview" src="${url}" style="image-rendering:pixelated;max-width:100%;max-height:70vh;background:#fff;${mono ? 'filter:grayscale(1) contrast(1.2);' : ''}">`;
     box.scrollIntoView({ block: 'nearest' });
   }
 
@@ -630,7 +743,7 @@
       return;
     }
     if (kind === 'label') {
-      const t = await api('POST', '/api/label-templates', { name: 'New label', size_id: 'dk-1201', widgets: [{ id: 'title-' + Date.now(), widget_type: 'text', x: 5, y: 5, w: 90, h: 12, z: 1, props: { text: 'VISITOR', font_size: 22, align: 'center' } }] });
+      const t = await api('POST', '/api/label-templates', { name: 'New label', size_id: 'dk-1201', widgets: [{ id: 'title-' + Date.now(), widget_type: 'text', x: 5, y: 5, w: 90, h: 12, z: 1, props: { text: 'VISITOR', font_size: 25, align: 'center', bold: true } }] });
       await refreshList();
       await openItem('label', t.layout_id);
       return;
@@ -641,21 +754,6 @@
       await openItem('hall_pass', t.id);
       return;
     }
-    if (kind === 'label-auto') {
-      setTab('label');
-      showWidgetEditor(false);
-      const tables = S.tables.length ? S.tables : ((await api('GET', '/api/data/tables').catch(() => ({ tables: [] }))).tables || []);
-      S.tables = tables;
-      const table_id = tables[0] && tables[0].id;
-      if (!table_id) { alert('Create a data table first.'); return; }
-      const detail = await api('GET', '/api/data/tables/' + encodeURIComponent(table_id));
-      const t = await api('POST', '/api/label-templates/auto-generate', {
-        table_id, field_ids: (detail.fields || []).map((f) => f.id), title: 'VISITOR',
-        show_datetime: true, validity_text: 'VALID TODAY ONLY', qr: true, logo: false, size_id: 'dk-1201',
-      });
-      await refreshList();
-      await openItem('label', t.layout_id);
-    }
   }
 
   function setTab(tab) {
@@ -663,8 +761,7 @@
     document.querySelectorAll('#templates-tabs [data-tab]').forEach((btn) => btn.classList.toggle('active', btn.dataset.tab === tab));
     const filter = document.getElementById('tpl-page-filter');
     if (filter) filter.style.display = tab === 'widget' || tab === 'all' ? '' : 'none';
-    const palette = document.getElementById('tpl-element-palette');
-    if (palette) palette.style.display = tab === 'widget' || tab === 'all' ? '' : 'none';
+    syncWidgetPalette();
     renderList();
   }
 
@@ -697,5 +794,13 @@
 
   function openLabelTab() { return load('label'); }
 
-  window.TemplatesPage = { load, openLabelTab, setTab, openItem, mountWidgetCanvas, refreshList, refreshHallPassGate };
+  function markLabelDirty() {
+    if (!S.current || S.current.type !== 'label') return;
+    S.dirty = true;
+    S.current.label.widgets = (app() && app().collectLabelVisualWidgets) ? app().collectLabelVisualWidgets() : S.current.label.widgets;
+  }
+
+  function labelFields() { return S.fields || []; }
+
+  window.TemplatesPage = { load, openLabelTab, setTab, openItem, mountWidgetCanvas, refreshList, refreshHallPassGate, markLabelDirty, labelFields, saveCurrentSafe, deleteCurrent };
 })();

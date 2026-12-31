@@ -19,7 +19,11 @@
 
   // Renderer-read keys, per widget type. Aliases and internal keys are allowlisted.
   const reads = {
-    text: ['content', 'color', 'font_size', 'font_family', 'align', 'text_shadow_enabled', 'text_shadow_x', 'text_shadow_y', 'text_shadow_blur', 'text_shadow_color', 'text_outline_enabled', 'text_outline_width', 'text_outline_color', 'rotation'],
+    text: ['content', 'color', 'font_size', 'font_family', 'align', 'text_shadow_enabled', 'text_shadow_x', 'text_shadow_y', 'text_shadow_blur', 'text_shadow_color', 'text_outline_enabled', 'text_outline_width', 'text_outline_color', 'rotation', 'source', 'field_key', 'field_id', 'builtin_key', 'prefix', 'suffix', 'format', 'autofit'],
+    line: ['color', 'rotation'],
+    qr: ['text', 'color', 'source', 'field_key', 'field_id', 'builtin_key', 'prefix', 'suffix', 'rotation'],
+    barcode: ['text', 'color', 'source', 'field_key', 'field_id', 'builtin_key', 'prefix', 'suffix', 'symbology', 'rotation'],
+    code: ['text', 'color', 'background', 'transparent_bg', 'source', 'field_key', 'field_id', 'builtin_key', 'prefix', 'suffix', 'symbology', 'ecc', 'quiet_zone', 'quiet_zone_size', 'logo_url', 'logo_size', 'rotation'],
     image: ['url', 'playlist', 'loop', 'shuffle', 'slide_duration', 'fit', 'radius', 'radius_tl', 'radius_tr', 'radius_br', 'radius_bl', 'alt', 'rotation'],
     video: ['url', 'playlist', 'loop', 'shuffle', 'muted', 'fit', 'priority', 'rotation'],
     camera: ['addon_camera', 'fit', 'reconnect_seconds', 'capture_enabled', 'facing_mode', 'filter', 'source_type', 'rtsp_muted', 'rtsp_transport', 'rotation'],
@@ -33,7 +37,7 @@
     calendar: ['max_events', 'time_format', 'color', 'font_family', 'template', 'accent_color', 'include_weather', 'lat', 'lon', 'rotation'],
     news: ['feedUrl', 'speed', 'font_family', 'rotation'],
     rectangle: ['color', 'shape_mode', 'radius', 'radius_tl', 'radius_tr', 'radius_br', 'radius_bl', 'opacity', 'line_thickness', 'rotation'],
-    button: ['label', 'action', 'targetPageId', 'targetSoundWidgetId', 'fontSize', 'fit', 'appearance', 'opacity', 'background', 'text_color_auto', 'text_color', 'image_url', 'font_family', 'rotation'],
+    button: ['label', 'action', 'targetPageId', 'targetSoundWidgetId', 'print_template_id', 'print_target', 'print_printer_id', 'print_copies', 'fontSize', 'fit', 'appearance', 'opacity', 'background', 'text_color_auto', 'text_color', 'image_url', 'font_family', 'rotation'],
     dropdown: ['label', 'options', 'selected', 'required', 'font_family', 'options_from', 'options_table_id', 'options_value_key', 'options_label_key', 'options_sort', 'options_dedupe', 'options_filter_mode', 'options_hide_filled', 'options_filled_key', 'options_filter_op', 'options_filter_value', 'options_filter_invert', 'rotation'],
     checkbox: ['label', 'checked', 'required', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
     'checkbox-list': ['label', 'options', 'checkedValues', 'required', 'control_size', 'control_style', 'control_checked_color', 'control_unchecked_color', 'control_image_off', 'control_image_on', 'font_family', 'rotation'],
@@ -136,11 +140,15 @@
     display_datetime_formats: 'data', display_datetime_custom: 'data', display_datetime_tz: 'data',
     header_background: 'appearance', header_color: 'appearance', zebra_color: 'appearance', border_color: 'appearance',
     data_field_id: 'data', dest_fields: 'data',
+    source: 'data', field_key: 'data', field_id: 'data', builtin_key: 'data', prefix: 'data', suffix: 'data',
+    symbology: 'content', ecc: 'appearance', quiet_zone: 'appearance', quiet_zone_size: 'appearance',
+    logo_url: 'appearance', logo_size: 'appearance', background: 'appearance', transparent_bg: 'appearance',
 
     radius: 'border', radius_tl: 'border', radius_tr: 'border', radius_br: 'border', radius_bl: 'border', opacity: 'border', line_thickness: 'border',
     rotation: 'position', x: 'position', y: 'position', w: 'position', h: 'position', z: 'position',
     preset: 'advanced',
     action: 'behavior', targetPageId: 'behavior', targetSoundWidgetId: 'behavior',
+    print_template_id: 'behavior', print_target: 'behavior', print_printer_id: 'behavior', print_copies: 'behavior',
     expiry_action: 'behavior', expiry_target_layout: 'behavior', hide_on_layout: 'behavior',
     scan_mode: 'behavior', mode: 'behavior', terminator: 'behavior',
     loop: 'behavior', shuffle: 'behavior', muted: 'behavior', replay: 'behavior', trigger_mode: 'behavior',
@@ -153,6 +161,10 @@
   const showIf = {
     targetPageId: (p) => (p.action || 'page_switch') === 'page_switch',
     targetSoundWidgetId: (p) => p.action === 'play_sound',
+    print_template_id: (p) => p.action === 'print_label',
+    print_target: (p) => p.action === 'print_label',
+    print_printer_id: (p) => p.action === 'print_label' && p.print_target === 'printer',
+    print_copies: (p) => p.action === 'print_label',
     expiry_target_layout: (p) => p.expiry_action === 'page_switch',
     radius: (p) => !p.shape_mode || p.shape_mode === 'rectangle' || p.shape_mode === 'rounded' || p.shape_mode === 'pill',
     radius_tl: (p) => !p.shape_mode || p.shape_mode === 'rectangle' || p.shape_mode === 'rounded' || p.shape_mode === 'pill',
@@ -185,6 +197,10 @@
     lookup_filter_value: (p) => p.source_kind === 'directory_table' && !!p.lookup_table_id && !!p.lookup_filter_key && p.lookup_filter_op !== 'filled' && p.lookup_filter_op !== 'empty',
     lookup_filter_invert: (p) => p.source_kind === 'directory_table' && !!p.lookup_table_id && !!p.lookup_filter_key,
     display_filter_invert: (p) => !!p.display_filter_key,
+    ecc: (p) => !p.symbology || p.symbology === 'qr',
+    logo_url: (p) => ['qr', 'aztec', 'datamatrix'].indexOf(p.symbology || 'qr') >= 0,
+    logo_size: (p) => !!(p.logo_url || p.logo) && ['qr', 'aztec', 'datamatrix'].indexOf(p.symbology || 'qr') >= 0,
+    background: (p) => !p.transparent_bg,
   };
 
   function esc(v) {
@@ -252,6 +268,20 @@
     }
     if (type === 'data-table-display') {
       bits.text += '<p class="tpl-field-help" style="color:#888;">Text color, font size, and font family apply to the spreadsheet grid and to tap-to-edit cells.</p>';
+    }
+    if (type === 'code' || type === 'qr' || type === 'barcode') {
+      const symbology = p.symbology || (type === 'barcode' ? 'code128' : 'qr');
+      bits.content += select('symbology', 'Code type', symbology, [
+        ['qr', 'QR'], ['datamatrix', 'Data Matrix'], ['aztec', 'Aztec'], ['pdf417', 'PDF417'],
+        ['code128', 'Code 128'], ['code39', 'Code 39'], ['ean13', 'EAN-13'], ['upca', 'UPC-A'], ['itf14', 'ITF-14'],
+      ]);
+      bits.appearance += color('background', 'Background', /^#[0-9a-f]{6}$/i.test(String(p.background || '')) ? p.background : '#ffffff');
+      bits.appearance += check('transparent_bg', 'Transparent background', !!p.transparent_bg);
+      bits.appearance += select('ecc', 'Error correction', p.ecc || 'M', [['L', 'L'], ['M', 'M'], ['Q', 'Q'], ['H', 'H']], 'QR only. A center logo forces H.');
+      bits.appearance += check('quiet_zone', 'Quiet zone', p.quiet_zone !== false);
+      bits.appearance += num('quiet_zone_size', 'Quiet zone size', p.quiet_zone_size == null ? 4 : p.quiet_zone_size, 0, 16);
+      bits.appearance += row('logo_url', 'Center logo<input data-prop="logo_url" value="' + esc(p.logo_url || '') + '" class="text-input" style="' + inputStyle() + '"><button type="button" class="btn btn-secondary btn-sm" data-action="browse-code-logo">Choose from media library…</button>', 'QR, Aztec, and Data Matrix only. Size is capped near 22% of the symbol.');
+      bits.appearance += num('logo_size', 'Logo size', p.logo_size == null ? 0.18 : p.logo_size, 0.08, 0.22);
     }
     return bits;
   }

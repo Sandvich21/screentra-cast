@@ -190,7 +190,7 @@
     var p = w.props || {};
     var label = buttonLabel(p);
     var appearance = p.appearance === 'color' || p.appearance === 'image' ? p.appearance : 'default';
-    var action = p.action === 'submit_page' ? 'submit_page' : (p.action === 'play_sound' ? 'play_sound' : 'page_switch');
+    var action = p.action === 'submit_page' ? 'submit_page' : (p.action === 'play_sound' ? 'play_sound' : (p.action === 'print_label' ? 'print_label' : 'page_switch'));
     var attrs = ' data-interactive-action="' + action + '" data-interactive-target-page="' + esc(p.targetPageId || p.targetLayoutId || '') + '" data-interactive-sound-id="' + esc(p.targetSoundWidgetId || '') + '"';
     var url = appearance === 'image' ? safeImage(p.image_url || p.imageUrl || '') : '';
     if (appearance === 'image' && !url) appearance = 'default';
@@ -366,7 +366,7 @@
     if (type === 'button') {
       var label = buttonLabel(p);
       var appearance = p.appearance === 'color' || p.appearance === 'image' ? p.appearance : 'default';
-      var action = p.action === 'submit_page' ? 'submit_page' : (p.action === 'play_sound' ? 'play_sound' : 'page_switch');
+      var action = p.action === 'submit_page' ? 'submit_page' : (p.action === 'play_sound' ? 'play_sound' : (p.action === 'print_label' ? 'print_label' : 'page_switch'));
       var attrs = ' data-interactive-action="' + action + '" data-interactive-target-page="' + esc(p.targetPageId || p.targetLayoutId || '') + '" data-interactive-sound-id="' + esc(p.targetSoundWidgetId || '') + '"';
       var url = appearance === 'image' ? safeImage(p.image_url || p.imageUrl || '') : '';
       if (appearance === 'image' && !url) appearance = 'default';

@@ -17,7 +17,7 @@ assert.match(html, /id="client-releases-panel"/);
 assert.match(html, /Releases \/ Rollouts/);
 assert.match(html, /id="btn-start-client-rollout"/);
 assert.match(html, /id="btn-apply-bulk-ring"/);
-assert.match(html, /app\.js\?v=20261230-emergency-page/);
+assert.match(html, /app\.js\?v=20261230-emergency-page-merged/);
 assert.match(html, /api\.js\?v=20261230-emergency-page/);
 assert.match(app, /clientUpdateRingHtml/);
 assert.match(app, /client-ring-select/);

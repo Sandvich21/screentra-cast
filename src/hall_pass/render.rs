@@ -394,9 +394,18 @@ fn draw_widget_bw(
         }
         "qr" if spec.show_qr && !fields.idle => {
             let payload = resolve_text(&props, builtins);
-            draw_qr(canvas, width, height, x, y, w, h, &payload)?;
+            crate::code_symbol::draw_on_canvas(canvas, width, height, x, y, w, h, kind, &props, &payload, None)?;
         }
         "qr" => {}
+        "code" if !fields.idle => {
+            let payload = resolve_text(&props, builtins);
+            crate::code_symbol::draw_on_canvas(canvas, width, height, x, y, w, h, kind, &props, &payload, None)?;
+        }
+        "code" => {}
+        "barcode" => {
+            let payload = resolve_text(&props, builtins);
+            crate::code_symbol::draw_on_canvas(canvas, width, height, x, y, w, h, "barcode", &props, &payload, None)?;
+        }
         _ => {
             let text = resolve_text(&props, builtins);
             draw_text(canvas, width, height, x, y, w, h, &text, &props)?;

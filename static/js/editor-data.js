@@ -731,6 +731,31 @@
         D._fields = { tableId: D.table_id, table: detail.table || null, fields: (detail.fields || []).filter((f) => f && f.hidden_in_version == null) };
       } catch (_) { D._fields = { tableId: D.table_id, fields: [] }; }
     }
+    if (!D._printLoaded || force) {
+      try {
+        const [templates, printers, triggers] = await Promise.all([
+          api('GET', '/api/label-templates').catch(() => ({ templates: [] })),
+          api('GET', '/api/printers').catch(() => ({ printers: [] })),
+          api('GET', `/api/layouts/${encodeURIComponent(layout.id)}/print-triggers`).catch(() => ({ triggers: [] })),
+        ]);
+        D._labelTemplates = templates.templates || [];
+        D._printers = printers.printers || [];
+        D._printTriggers = (triggers.triggers || []).map((t) => ({
+          template_id: t.template_id || '',
+          event: t.event || 'submit',
+          target: t.target === 'printer' ? 'printer' : 'same_client',
+          printer_id: t.printer_id || '',
+          copies: Math.max(1, Math.min(5, Number(t.copies) || 1)),
+          enabled: t.enabled !== false,
+        }));
+        D._printLoaded = true;
+      } catch (_) {
+        D._labelTemplates = D._labelTemplates || [];
+        D._printers = D._printers || [];
+        D._printTriggers = D._printTriggers || [];
+        D._printLoaded = true;
+      }
+    }
     this.ixPaintDestMenu(root, layout, info, tables, forms, D);
   };
 
@@ -852,6 +877,37 @@
         ${t && t.id === D.table_id ? `<small class="tpl-field-help" style="display:block;color:#888;margin:-2px 0 6px;">Table version v${esc(t.schema_version)}.</small>` : ''}
         ${(info.data && info.data.errors || []).map((m) => `<div style="color:#fca5a5;font-size:.8rem;margin:4px 0;">⛔ ${esc(m)}</div>`).join('')}
         ${(info.data && info.data.warnings || []).slice(0, 3).map((m) => `<div style="color:#fde68a;font-size:.8rem;margin:4px 0;">⚠ ${esc(m)}</div>`).join('')}`);
+    };
+
+    const printPanel = () => {
+      const templates = D._labelTemplates || [];
+      const printers = D._printers || [];
+      const triggers = D._printTriggers && D._printTriggers.length ? D._printTriggers : [{ template_id: '', event: 'submit', target: 'same_client', printer_id: '', copies: 1, enabled: false }];
+      const templateOpts = (selected) => `<option value="">— Choose a label template —</option>` + templates.map((t) => {
+        const id = t.layout_id || t.id;
+        return `<option value="${esc(id)}" ${id === selected ? 'selected' : ''}>${esc(t.name || id)}</option>`;
+      }).join('');
+      const printerOpts = (selected) => `<option value="">— Choose a printer —</option>` + printers.map((p) => {
+        const label = [p.client_name, p.model, p.serial].filter(Boolean).join(' · ');
+        return `<option value="${esc(p.id)}" ${p.id === selected ? 'selected' : ''}>${esc(label || p.id)}</option>`;
+      }).join('');
+      const rows = triggers.map((trig, index) => {
+        const chosen = templates.find((t) => (t.layout_id || t.id) === trig.template_id);
+        const mismatch = chosen && chosen.table_id && D.table_id && chosen.table_id !== D.table_id;
+        return `<div class="ix-print-trigger" data-print-index="${index}" style="margin:8px 0;padding:8px;border:1px solid var(--border,#30363d);border-radius:8px;">
+          <label style="display:flex;gap:.4rem;align-items:center;"><input type="checkbox" data-print-enabled="${index}" ${trig.enabled ? 'checked' : ''}> When submitted, print a label</label>
+          <div class="prop-group" style="margin-top:6px;"><label>Label template</label><select data-print-template="${index}" style="${inputStyle}">${templateOpts(trig.template_id)}</select></div>
+          ${mismatch ? `<div class="ix-warn">⚠ This template reads a different table than this layout saves to. The printed fields may be blank.</div>` : ''}
+          <div class="prop-group"><label>Printer</label><select data-print-target="${index}" style="${inputStyle}"><option value="same_client" ${trig.target !== 'printer' ? 'selected' : ''}>This kiosk's printer</option><option value="printer" ${trig.target === 'printer' ? 'selected' : ''}>A specific printer</option></select></div>
+          <div class="prop-group" ${trig.target === 'printer' ? '' : 'hidden'}><label>Specific printer</label><select data-print-printer="${index}" style="${inputStyle}">${printerOpts(trig.printer_id)}</select></div>
+          <div class="prop-group"><label>Copies</label><input type="number" min="1" max="5" data-print-copies="${index}" style="${inputStyle}" value="${esc(String(trig.copies || 1))}"></div>
+          ${triggers.length > 1 ? `<button type="button" class="btn btn-secondary btn-sm" data-print-remove="${index}">Remove</button>` : ''}
+        </div>`;
+      }).join('');
+      return sectionBox('print', 'When submitted, print a label', `
+        <small class="tpl-field-help" style="display:block;color:#888;margin-bottom:6px;">Each enabled rule prints after a successful save. Every enabled rule runs, in order.</small>
+        ${rows}
+        <button type="button" class="btn btn-secondary btn-sm" id="ix-print-add">+ Add another label</button>`);
     };
 
     // — E-signature form —
@@ -1041,6 +1097,7 @@
     const paintSections = () => {
       const parts = [];
       if (D.destinations.includes('data')) parts.push(dataPanel());
+      if (D.destinations.includes('data')) parts.push(printPanel());
       if (D.destinations.includes('esign')) parts.push(esignPanel());
       if (D.destinations.includes('google')) parts.push(googlePanel());
       if (formWidgets.length) parts.push(mappingPanel());
@@ -1070,6 +1127,29 @@
       on('#ix-thanks-s', () => { D.thank_you_seconds = Number(val('#ix-thanks-s')) || 4; markDirty(); }, 'oninput');
       on('#ix-idle', () => { D.idle_seconds = Number(val('#ix-idle')) || 0; markDirty(); }, 'oninput');
       on('#ix-consent', () => { D.consent_text = val('#ix-consent'); markDirty(); }, 'oninput');
+      const ensurePrint = () => {
+        if (!D._printTriggers || !D._printTriggers.length) D._printTriggers = [{ template_id: '', event: 'submit', target: 'same_client', printer_id: '', copies: 1, enabled: false }];
+      };
+      body.querySelectorAll('[data-print-enabled]').forEach((el) => {
+        el.onchange = () => { ensurePrint(); const i = Number(el.getAttribute('data-print-enabled')); if (D._printTriggers[i]) D._printTriggers[i].enabled = !!el.checked; markDirty(); };
+      });
+      body.querySelectorAll('[data-print-template]').forEach((el) => {
+        el.onchange = () => { ensurePrint(); const i = Number(el.getAttribute('data-print-template')); if (D._printTriggers[i]) D._printTriggers[i].template_id = el.value; markDirty(); paintSections(); };
+      });
+      body.querySelectorAll('[data-print-target]').forEach((el) => {
+        el.onchange = () => { ensurePrint(); const i = Number(el.getAttribute('data-print-target')); if (D._printTriggers[i]) D._printTriggers[i].target = el.value === 'printer' ? 'printer' : 'same_client'; markDirty(); paintSections(); };
+      });
+      body.querySelectorAll('[data-print-printer]').forEach((el) => {
+        el.onchange = () => { ensurePrint(); const i = Number(el.getAttribute('data-print-printer')); if (D._printTriggers[i]) D._printTriggers[i].printer_id = el.value; markDirty(); };
+      });
+      body.querySelectorAll('[data-print-copies]').forEach((el) => {
+        el.onchange = el.oninput = () => { ensurePrint(); const i = Number(el.getAttribute('data-print-copies')); if (D._printTriggers[i]) D._printTriggers[i].copies = Math.max(1, Math.min(5, Number(el.value) || 1)); markDirty(); };
+      });
+      body.querySelectorAll('[data-print-remove]').forEach((el) => {
+        el.onclick = () => { ensurePrint(); D._printTriggers.splice(Number(el.getAttribute('data-print-remove')), 1); markDirty(); paintSections(); };
+      });
+      const addPrint = body.querySelector('#ix-print-add');
+      if (addPrint) addPrint.onclick = () => { ensurePrint(); D._printTriggers.push({ template_id: '', event: 'submit', target: 'same_client', printer_id: '', copies: 1, enabled: true }); markDirty(); paintSections(); };
       // data
       on('#ix-table', async () => {
         const prevTable = D.table_id || '';
@@ -1304,6 +1384,13 @@
         try {
           await self.saveCurrent({ silent: true });
           IX.cache[layout.id] = await api('PUT', `/api/layouts/${encodeURIComponent(layout.id)}/data-binding`, bindingPayload(D));
+          const printPayload = { triggers: (D._printTriggers || []).filter((t) => t && t.template_id).map((t) => ({
+            template_id: t.template_id, event: 'submit', target: t.target === 'printer' ? 'printer' : 'same_client',
+            printer_id: t.target === 'printer' ? (t.printer_id || null) : null,
+            copies: Math.max(1, Math.min(5, Number(t.copies) || 1)), enabled: !!t.enabled,
+          })) };
+          await api('PUT', `/api/layouts/${encodeURIComponent(layout.id)}/print-triggers`, printPayload);
+          D._printLoaded = false;
           if (self.el.publishStatus) self.el.publishStatus.textContent = 'Data settings saved · publish to apply';
           self._ixDraft = null;
           self.ixRenderDestMenu();
@@ -1399,7 +1486,7 @@
     } else if (type === 'button') {
       const p = selected.props || {};
       const action = p.action || 'page_switch';
-      const otherLayouts = (this.layouts || []).filter((item) => item.id !== this.currentLayoutId);
+      const otherLayouts = ((this._signageLayouts && this._signageLayouts()) || this.layouts || []).filter((item) => item.id !== this.currentLayoutId && item.kind !== 'label');
       const soundWidgets = ((layout.widgets) || []).filter((item) => widgetTypeOf(item) === 'sound');
       const tableName = tableNameOf(tables, D.table_id) || (D.table_id || '');
       const modeLabel = ru.mode === 'update' ? 'Update the matching row' : 'Add a new row';
@@ -2281,7 +2368,7 @@
     if (type === 'button') {
       const p = w.props || {};
       const action = p.action || 'page_switch';
-      const otherLayouts = (editor.layouts || []).filter((item) => item.id !== editor.currentLayoutId);
+      const otherLayouts = ((editor._signageLayouts && editor._signageLayouts()) || editor.layouts || []).filter((item) => item.id !== editor.currentLayoutId && item.kind !== 'label');
       const soundWidgets = ((editor.currentLayout && editor.currentLayout.widgets) || []).filter((item) => (item.type || item.widget_type) === 'sound');
       pop.innerHTML = `
         <h3>${esc(typeLabel)}</h3>

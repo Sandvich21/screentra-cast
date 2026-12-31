@@ -4399,6 +4399,178 @@ ${targetSection}
         this._wireTemplatePropertySections();
     },
 
+    _tplIsLabelMode() { return this._tplVisualMode === 'label'; },
+
+    _tplCanvasScale() {
+        return this._tplIsLabelMode() ? (Number(this._tplDotScale) || 1) : 1;
+    },
+
+    _setTemplateVisualMode(mode) {
+        this._tplVisualMode = mode === 'label' ? 'label' : 'widget';
+        const label = this._tplIsLabelMode();
+        const typeWrap = document.getElementById('tpl-widget-type');
+        if (typeWrap && typeWrap.parentElement) typeWrap.parentElement.style.display = label ? 'none' : '';
+        const dlBtn = document.getElementById('tpl-page-download');
+        if (dlBtn) dlBtn.style.display = label ? 'none' : '';
+        const canvasSection = document.getElementById('tpl-canvas-size-section');
+        if (canvasSection) canvasSection.style.display = label ? 'none' : '';
+        const extras = document.getElementById('wtfk-extras-section');
+        if (extras) extras.style.display = label ? 'none' : '';
+        const raw = document.getElementById('tpl-raw-props-section');
+        if (raw) raw.style.display = label ? 'none' : '';
+        const schema = document.getElementById('wtfk-form');
+        if (schema) schema.style.display = label ? 'none' : '';
+        const icons = document.getElementById('wtfk-weather-icons-section');
+        if (icons && label) icons.style.display = 'none';
+        const previewHeader = document.querySelector('#tpl-page-preview-pane .tpl-preview-header');
+        if (previewHeader) {
+            previewHeader.innerHTML = label
+                ? '<span>👁️ Label Template Builder</span><span>Drag items into the preview · canvas locked to the printable paper size</span>'
+                : '<span>👁️ Visual Template Builder</span><span>Drag items into the preview · repeat rows/columns from selected item</span>';
+        }
+        const builderHeading = document.querySelector('#tpl-builder-sections .tpl-template-properties-heading');
+        if (builderHeading) builderHeading.textContent = label ? 'Label Properties' : 'Template Properties';
+        this._syncTemplatePaletteForMode();
+    },
+
+    _syncTemplatePaletteForMode() {
+        const palette = document.getElementById('tpl-element-palette');
+        if (!palette) return;
+        const title = palette.querySelector('.tpl-palette-title');
+        if (this._tplIsLabelMode()) {
+            if (title) title.textContent = 'Label Elements';
+            const items = (window.ElementRegistry && ElementRegistry.forMode('label')) || [];
+            palette.querySelectorAll('[data-tpl-add]').forEach((btn) => btn.remove());
+            items.forEach((el) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'tpl-palette-item';
+                btn.draggable = true;
+                btn.dataset.tplAdd = el.widgetType;
+                btn.textContent = ((el.icon || '') + ' ' + (el.label || el.widgetType)).trim();
+                palette.appendChild(btn);
+            });
+        } else if (!palette.querySelector('[data-tpl-add="variable_text"]')) {
+            if (title) title.textContent = 'Template Elements';
+            palette.querySelectorAll('[data-tpl-add]').forEach((btn) => btn.remove());
+            [
+                ['text', '📝 Text Box'],
+                ['variable_text', '🔠 Variable Text'],
+                ['variable_icon', '🌤️ Variable Icon'],
+                ['image', '🖼️ Image'],
+                ['rectangle', '⬛ Shape'],
+                ['code', '▦ 2D/3D code'],
+            ].forEach(([type, label]) => {
+                const btn = document.createElement('button');
+                btn.type = 'button';
+                btn.className = 'tpl-palette-item';
+                btn.draggable = true;
+                btn.dataset.tplAdd = type;
+                btn.textContent = label;
+                palette.appendChild(btn);
+            });
+        } else if (title) {
+            title.textContent = 'Template Elements';
+        }
+        palette.dataset.wired = '';
+        this._wireTemplateVisualBuilder();
+        palette.hidden = false;
+        palette.style.display = '';
+    },
+
+    _labelWidgetsToElements(widgets, canvas) {
+        const cw = Math.max(1, Number(canvas && canvas.width) || 306);
+        const ch = Math.max(1, Number(canvas && canvas.height) || 991);
+        return (widgets || []).map((w, idx) => {
+            const type = (window.ElementRegistry && ElementRegistry.canonical(w.widget_type || w.type)) || w.widget_type || w.type || 'text';
+            return {
+                id: w.id || ('lbl-el-' + idx),
+                type,
+                x: (Number(w.x) || 0) / 100 * cw,
+                y: (Number(w.y) || 0) / 100 * ch,
+                width: (Number(w.w != null ? w.w : w.width) || 10) / 100 * cw,
+                height: (Number(w.h != null ? w.h : w.height) || 10) / 100 * ch,
+                z: w.z != null ? Number(w.z) : idx,
+                props: Object.assign({}, w.props || {}),
+                repeat: { mode: 'none', count: 1, gap_x: 0, gap_y: 10 },
+            };
+        });
+    },
+
+    _labelElementsToWidgets(elements, canvas) {
+        const cw = Math.max(1, Number(canvas && canvas.width) || 306);
+        const ch = Math.max(1, Number(canvas && canvas.height) || 991);
+        return (elements || []).map((el) => ({
+            id: el.id,
+            widget_type: el.type,
+            x: (Number(el.x) || 0) / cw * 100,
+            y: (Number(el.y) || 0) / ch * 100,
+            w: (Number(el.width) || 0) / cw * 100,
+            h: (Number(el.height) || 0) / ch * 100,
+            z: Number(el.z) || 0,
+            props: Object.assign({}, el.props || {}),
+        }));
+    },
+
+    collectLabelVisualWidgets() {
+        const canvas = this._normalTemplateCanvasSize();
+        return this._labelElementsToWidgets(this._tplElements || [], canvas);
+    },
+
+    _fitLabelCanvasScale(canvasSize) {
+        const stage = document.getElementById('tpl-preview');
+        const cw = Math.max(1, Number(canvasSize && canvasSize.width) || 306);
+        const stageW = Math.max(120, (stage && stage.clientWidth) || 640);
+        const scale = Math.min(2, Math.max(0.4, Math.min(520 / cw, Math.max(240, stageW - 16) / cw)));
+        this._tplDotScale = scale;
+        return scale;
+    },
+
+    _clampLabelElement(el) {
+        if (!el || !this._tplIsLabelMode()) return el;
+        const canvas = this._normalTemplateCanvasSize();
+        const minW = 4;
+        const minH = 4;
+        el.width = Math.max(minW, Math.min(canvas.width, Number(el.width) || minW));
+        el.height = Math.max(minH, Math.min(canvas.height, Number(el.height) || minH));
+        el.x = Math.max(0, Math.min(canvas.width - el.width, Number(el.x) || 0));
+        el.y = Math.max(0, Math.min(canvas.height - el.height, Number(el.y) || 0));
+        return el;
+    },
+
+    _labelElementOutside(el) {
+        if (!el) return false;
+        const canvas = this._normalTemplateCanvasSize();
+        return (Number(el.x) || 0) < -0.01
+            || (Number(el.y) || 0) < -0.01
+            || (Number(el.x) || 0) + (Number(el.width) || 0) > canvas.width + 0.01
+            || (Number(el.y) || 0) + (Number(el.height) || 0) > canvas.height + 0.01;
+    },
+
+    openLabelVisualEditor(doc) {
+        const canvas = {
+            width: Math.max(1, Number(doc && doc.canvas && doc.canvas.width) || 306),
+            height: Math.max(1, Number(doc && doc.canvas && doc.canvas.height) || 991),
+        };
+        this._tplLockedCanvas = canvas;
+        this._tplVisualMode = 'label';
+        this._tplSnapGrid = Object.assign({ enabled: true, visible: true, size: 10, snap_size: 10 }, (doc && doc.snapGrid) || this._tplSnapGrid || {});
+        this._tplCanvasSize = { width: canvas.width, height: canvas.height };
+        this._tplElements = this._labelWidgetsToElements((doc && doc.widgets) || [], canvas);
+        this._tplElements.forEach((el) => this._clampLabelElement(el));
+        this._normalizeTemplateElementLayers();
+        this._tplSelectedElementId = this._tplElements[0] ? this._tplElements[0].id : null;
+        this._setTemplateVisualMode('label');
+        this._showTemplateEditorForm();
+        const nameEl = document.getElementById('tpl-name');
+        if (nameEl && doc && doc.name != null) nameEl.value = doc.name;
+        this._fitLabelCanvasScale(canvas);
+        this._renderTemplateCanvas();
+        this._renderTemplateElementProps();
+        this._renderTemplateSnapGridProps();
+        this._wireTemplateVisualBuilder();
+    },
+
     _wireTemplatePropertySections() {
         document.querySelectorAll('#tpl-page-block-editor .tpl-prop-section').forEach(section => {
             if (section.dataset.tplCollapseWired) return;
@@ -4483,6 +4655,10 @@ ${targetSection}
         if (delBtn) {
             delBtn.style.position = 'relative';
             delBtn.onclick = () => {
+                if (this._tplIsLabelMode() && window.TemplatesPage && TemplatesPage.deleteCurrent) {
+                    TemplatesPage.deleteCurrent();
+                    return;
+                }
                 const box = document.getElementById('tpl-delete-confirm');
                 if (!box) return;
                 if (box.style.display === 'flex') { box.style.display = 'none'; return; }
@@ -4710,6 +4886,12 @@ ${targetSection}
     },
 
     async openTemplateEditor(presetId) {
+        this._tplLockedCanvas = null;
+        this._setTemplateVisualMode('widget');
+        const labelTools = document.getElementById('templates-label-tools');
+        if (labelTools) labelTools.hidden = true;
+        const rulers = document.getElementById('templates-rulers');
+        if (rulers && rulers.parentElement && rulers.parentElement.id === 'tpl-page-form') rulers.textContent = '';
         this.currentTemplateId = presetId;
         this.currentTemplateAssets = [];
         if (presetId) {
@@ -4818,6 +5000,12 @@ ${targetSection}
     fillTemplateForm(preset) {
         const props = (() => { try { return JSON.parse(preset.props_json || '{}'); } catch (e) { return {}; } })();
         this._tplElements = Array.isArray(props.template_elements) ? props.template_elements : [];
+        if (window.ElementRegistry && ElementRegistry.convertCodeWidgets) {
+            this._tplElements = this._tplElements.map((el) => {
+                const converted = ElementRegistry.convertCodeWidget({ widget_type: el.type, type: el.type, props: el.props || {} });
+                return Object.assign({}, el, { type: converted.widget_type || el.type, props: converted.props || el.props });
+            });
+        }
         delete props.template_elements;
         this._tplSnapGrid = Object.assign({ enabled: true, visible: true, size: 10, snap_size: 10 }, props.snap_grid || {});
         delete props.snap_grid;
@@ -4884,6 +5072,12 @@ ${targetSection}
     },
 
     async saveCurrentTemplate() {
+        if (this._tplIsLabelMode() && window.TemplatesPage && TemplatesPage.saveCurrentSafe) {
+            const nameEl = document.getElementById('templates-doc-name');
+            const tplName = document.getElementById('tpl-name');
+            if (nameEl && tplName) nameEl.value = tplName.value;
+            return TemplatesPage.saveCurrentSafe();
+        }
         const name = document.getElementById('tpl-name').value.trim();
         const widget_type = document.getElementById('tpl-widget-type').value;
         const props = this.collectTemplateProps();
@@ -4927,6 +5121,12 @@ ${targetSection}
     },
 
     _normalTemplateCanvasSize(props) {
+        if (this._tplIsLabelMode() && this._tplLockedCanvas) {
+            return {
+                width: Math.max(1, Math.round(Number(this._tplLockedCanvas.width) || 306)),
+                height: Math.max(1, Math.round(Number(this._tplLockedCanvas.height) || 991)),
+            };
+        }
         const src = props || this._tplCanvasSize || {};
         const width = Math.max(80, Math.min(4000, Number(src.template_width ?? src.width ?? 760) || 760));
         const height = Math.max(60, Math.min(4000, Number(src.template_height ?? src.height ?? 428) || 428));
@@ -4934,6 +5134,7 @@ ${targetSection}
     },
 
     _setTemplateCanvasSize(width, height) {
+        if (this._tplIsLabelMode()) return;
         this._tplCanvasSize = this._normalTemplateCanvasSize({ width, height });
         this._renderTemplateCanvas();
         this._updateRawPropsView();
@@ -5036,6 +5237,25 @@ ${targetSection}
     _templateElementDefaults(type, x = 24, y = 24) {
         x = this._snapTemplateValue(x); y = this._snapTemplateValue(y);
         const base = { id: 'tpl-el-' + Date.now() + '-' + Math.random().toString(16).slice(2), type, x, y, width: 180, height: 90, z: this._nextTemplateElementZ(), props: {}, repeat: { mode: 'none', count: 1, gap_x: 0, gap_y: 10 } };
+        if (this._tplIsLabelMode()) {
+            const defaults = window.ElementRegistry ? ElementRegistry.defaultProps(type, 'label') : {};
+            const canvas = this._normalTemplateCanvasSize();
+            const isCode = type === 'code' || type === 'qr' || type === 'barcode';
+            base.width = isCode ? Math.round(canvas.width * 0.28) : Math.round(canvas.width * 0.7);
+            base.height = type === 'line' ? 8 : (isCode ? Math.round(canvas.width * 0.28) : 36);
+            base.props = Object.assign({
+                text: type === 'text' ? 'Text' : (defaults.text || ''),
+                font_size: type === 'datetime' ? 19 : 21,
+                align: 'left',
+                source: 'static',
+                color: '#000000',
+                bold: true,
+                autofit: true,
+            }, defaults);
+            if (type === 'datetime' && !base.props.text) base.props.text = '';
+            this._clampLabelElement(base);
+            return base;
+        }
         if (type === 'text') { base.width = 220; base.height = 72; base.props = { text: 'Text box', color: '#ffffff', font_size: 24, align: 'center' }; }
         if (type === 'variable_text') { base.width = 210; base.height = 72; base.props = { label: 'Date Text', variable_source: 'date', variable_key: 'full_date', display_mode: 'text', default_text: 'Monday, Jan 1', day_offset: 0, weather_day_offset: 0, color: '#ffffff', font_size: 24, align: 'center' }; }
         if (type === 'variable_icon') { base.width = 120; base.height = 100; base.props = { label: 'Weather Icon', variable_source: 'weather', variable_key: 'weather_icon', display_mode: 'weather_icon', default_text: '🌤️', icon_style: 'custom_icons', weather_day_offset: 0, weather_icon_mode: 'default', weather_icon_alerts: false, color: '#ffffff', font_size: 26, align: 'center' }; }
@@ -5043,27 +5263,35 @@ ${targetSection}
         if (type === 'date') { base.width = 210; base.height = 72; base.type = 'variable_text'; base.props = { label: 'Date Text', variable_source: 'date', variable_key: 'full_date', display_mode: 'text', default_text: 'Monday, Jan 1', day_offset: 0, weather_day_offset: 0, color: '#ffffff', font_size: 24, align: 'center' }; }
         if (type === 'image') { base.width = 160; base.height = 110; base.props = { url: '', alt: 'Image', fit: 'contain', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0 }; }
         if (type === 'rectangle') { base.width = 220; base.height = 120; base.props = { color: '#1e293b', opacity: 100, shape: 'rectangle', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0 }; }
+        if (type === 'code' || type === 'qr' || type === 'barcode') { base.width = 140; base.height = 140; base.type = 'code'; base.props = { text: type === 'barcode' ? 'ABC-123' : 'SCREENTRA', source: 'static', symbology: type === 'barcode' ? 'code128' : 'qr', color: '#000000', background: '#ffffff', ecc: 'M' }; }
         return base;
     },
 
     _wireTemplateVisualBuilder() {
         const palette = document.getElementById('tpl-element-palette');
         const stage = document.getElementById('tpl-preview');
-        if (!palette || !stage || palette.dataset.wired === '1') return;
+        if (!palette || !stage) return;
         palette.dataset.wired = '1';
         palette.querySelectorAll('[data-tpl-add]').forEach(btn => {
             btn.onclick = () => this._addTemplateElement(btn.dataset.tplAdd);
-            btn.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', btn.dataset.tplAdd));
+            if (btn.dataset.dragWired !== '1') {
+                btn.dataset.dragWired = '1';
+                btn.addEventListener('dragstart', (e) => e.dataTransfer.setData('text/plain', btn.dataset.tplAdd));
+            }
         });
-        stage.addEventListener('dragover', (e) => e.preventDefault());
-        stage.addEventListener('drop', (e) => {
-            e.preventDefault();
-            const type = e.dataTransfer.getData('text/plain');
-            if (!type) return;
-            const canvas = stage.querySelector('.tpl-visual-canvas');
-            const rect = (canvas || stage).getBoundingClientRect();
-            this._addTemplateElement(type, Math.max(0, this._snapTemplateValue(e.clientX - rect.left)), Math.max(0, this._snapTemplateValue(e.clientY - rect.top)));
-        });
+        if (stage.dataset.dropWired !== '1') {
+            stage.dataset.dropWired = '1';
+            stage.addEventListener('dragover', (e) => e.preventDefault());
+            stage.addEventListener('drop', (e) => {
+                e.preventDefault();
+                const type = e.dataTransfer.getData('text/plain');
+                if (!type) return;
+                const canvas = stage.querySelector('.tpl-visual-canvas');
+                const rect = (canvas || stage).getBoundingClientRect();
+                const scale = this._tplCanvasScale();
+                this._addTemplateElement(type, Math.max(0, this._snapTemplateValue((e.clientX - rect.left) / scale)), Math.max(0, this._snapTemplateValue((e.clientY - rect.top) / scale)));
+            });
+        }
     },
 
     _openTemplateElementsSection() {
@@ -5073,7 +5301,9 @@ ${targetSection}
 
     _addTemplateElement(type, x, y) {
         if (!Array.isArray(this._tplElements)) this._tplElements = [];
+        if (this._tplIsLabelMode() && window.ElementRegistry && !ElementRegistry.isLabelSafe(type)) return;
         const el = this._templateElementDefaults(type, x ?? (30 + this._tplElements.length * 18), y ?? (30 + this._tplElements.length * 18));
+        if (this._tplIsLabelMode()) this._clampLabelElement(el);
         this._tplElements.push(el);
         this._tplSelectedElementId = el.id;
         this._openTemplateElementsSection();
@@ -5156,7 +5386,8 @@ ${targetSection}
         const imageRadiusCss = `${Number(props.radius_tl ?? imageBaseRadius)||0}px ${Number(props.radius_tr ?? imageBaseRadius)||0}px ${Number(props.radius_br ?? imageBaseRadius)||0}px ${Number(props.radius_bl ?? imageBaseRadius)||0}px`;
         const imageFit = ['contain', 'cover', 'fill', 'none', 'scale-down'].includes(props.fit) ? props.fit : 'contain';
         if (el.type === 'text') {
-            content = `<span>${esc(props.text || '')}</span>`;
+            const shown = this._tplIsLabelMode() && window.ElementRegistry ? ElementRegistry.displayText(props) : (props.text || props.content || '');
+            content = `<span>${esc(shown)}</span>`;
         } else if (el.type === 'variable_text') {
             const value = variableText();
             content = props.hide_if_empty && sampleHasNoData ? '' : `<span>${esc(value)}</span>`;
@@ -5174,6 +5405,9 @@ ${targetSection}
             content = props.hide_if_empty && sampleHasNoData ? '' : (iconUrl ? `<img src="${esc(iconUrl)}" alt="" class="tpl-visual-output-img">` : (alertIconHtml || `<span class="tpl-visual-output-icon">${esc(splitIcon ? `${defaultWeatherIcon(morningCode)} → ${defaultWeatherIcon(code)}` : (source === 'weather' ? defaultWeatherIcon(code) : (props.default_text || '🌤️')))}</span>`));
         } else if (el.type === 'image') {
             content = props.url ? `<img src="${esc(props.url)}" alt="${esc(props.alt || '')}" class="tpl-visual-output-img" style="width:100%;height:100%;object-fit:${imageFit};border-radius:${imageRadiusCss};">` : '';
+        } else if (el.type === 'code' || el.type === 'qr' || el.type === 'barcode') {
+            const payload = window.ElementRegistry ? ElementRegistry.displayText(props) : (props.text || 'SCREENTRA');
+            content = window.ScreentraCodeDraw ? ScreentraCodeDraw.renderSvg(payload, props, { widgetType: el.type }) : esc(payload);
         } else if (el.type === 'weather') {
             content = '';
         } else if (el.type === 'calendar') {
@@ -5193,17 +5427,27 @@ ${targetSection}
         const shape = ['square', 'rounded'].includes(props.shape) ? 'rectangle' : (props.shape || 'rectangle');
         const baseRadius = Number(props.radius ?? 0) || 0;
         const radiusCss = shape === 'circle' ? '50%' : (shape === 'pill' ? '999px' : `${Number(props.radius_tl ?? baseRadius)||0}px ${Number(props.radius_tr ?? baseRadius)||0}px ${Number(props.radius_br ?? baseRadius)||0}px ${Number(props.radius_bl ?? baseRadius)||0}px`);
-        const shapeExtra = shape === 'line' ? 'height:6px;' : '';
-        const colorStyle = (el.type === 'text' || el.type === 'variable_text' || el.type === 'variable_icon') ? `color:${esc(props.color || '#ffffff')};font-size:${Number(props.font_size)||24}px;text-align:${esc(props.align || 'center')};` : '';
+        const shapeExtra = shape === 'line' || el.type === 'line' ? 'height:6px;' : '';
+        const scale = this._tplCanvasScale();
+        const labelMode = this._tplIsLabelMode();
+        const fontDots = Number(props.font_size) || (labelMode ? (window.ElementRegistry ? ElementRegistry.labelFontSize(el.type) : (el.type === 'datetime' ? 19 : 21)) : 24);
+        const fontPx = labelMode ? Math.max(1, fontDots * scale) : fontDots;
+        const textColor = props.color || (labelMode ? '#000000' : '#ffffff');
+        const bold = labelMode && window.ElementRegistry ? ElementRegistry.labelBold(props) : (props.bold || props.font_weight === 'bold' || Number(props.fontWeight || 400) >= 600);
+        const colorStyle = (el.type === 'text' || el.type === 'variable_text' || el.type === 'variable_icon' || el.type === 'datetime') ? `color:${esc(textColor)};font-size:${fontPx}px;font-weight:${bold ? '700' : '400'};text-align:${esc(props.align || (labelMode ? 'left' : 'center'))};` : '';
         const rawShapeOpacity = Number(props.opacity ?? 100);
         const shapeOpacity = Number.isFinite(rawShapeOpacity) ? (rawShapeOpacity >= 0 && rawShapeOpacity <= 1 ? rawShapeOpacity : Math.max(0, Math.min(100, rawShapeOpacity)) / 100) : 1;
-        const shapeFill = el.type === 'rectangle' ? `<span class="tpl-visual-shape-fill" style="position:absolute;inset:0;background:${esc(props.color || '#1e293b')};opacity:${shapeOpacity};border-radius:${radiusCss};${shapeExtra}"></span>` : '';
-        const style = `left:${x}px; top:${y}px; width:${Number(el.width)||120}px; height:${Number(el.height)||80}px; z-index:${Number(el.z)||0}; ${shapeExtra} border-radius:${radiusCss}; ${colorStyle}`;
+        const rectFill = labelMode ? (props.fill ? (props.color || '#000000') : 'transparent') : (props.color || '#1e293b');
+        const rectBorder = labelMode && !props.fill ? 'box-shadow:inset 0 0 0 2px #000;' : '';
+        const shapeFill = el.type === 'rectangle' ? `<span class="tpl-visual-shape-fill" style="position:absolute;inset:0;background:${esc(rectFill)};opacity:${shapeOpacity};border-radius:${radiusCss};${shapeExtra}${rectBorder}"></span>` : '';
+        const drawX = x * scale, drawY = y * scale, drawW = (Number(el.width)||120) * scale, drawH = (Number(el.height)||80) * scale;
+        const style = `left:${drawX}px; top:${drawY}px; width:${drawW}px; height:${drawH}px; z-index:${Number(el.z)||0}; ${shapeExtra} border-radius:${radiusCss}; ${colorStyle}`;
         const cls = ['tpl-visual-element', 'output-only', ghost ? 'repeat-ghost' : '', (!ghost && el.id === this._tplSelectedElementId) ? 'selected' : ''].filter(Boolean).join(' ');
         const handles = (!ghost && el.id === this._tplSelectedElementId) ? '<span class="tpl-resize-handle nw" data-resize="nw"></span><span class="tpl-resize-handle n" data-resize="n"></span><span class="tpl-resize-handle ne" data-resize="ne"></span><span class="tpl-resize-handle e" data-resize="e"></span><span class="tpl-resize-handle se" data-resize="se"></span><span class="tpl-resize-handle s" data-resize="s"></span><span class="tpl-resize-handle sw" data-resize="sw"></span><span class="tpl-resize-handle w" data-resize="w"></span>' : '';
-        const align = props.align || 'center';
+        const align = props.align || (labelMode ? 'left' : 'center');
         const justify = align === 'left' ? 'flex-start' : (align === 'right' ? 'flex-end' : 'center');
-        return `<div class="${cls}" data-el-id="${esc(el.id)}" style="${style}">${shapeFill}<div class="tpl-visual-content" style="justify-content:${justify};text-align:${esc(align)};">${content}</div>${handles}</div>`;
+        const outside = labelMode && this._labelElementOutside(el) ? ' tpl-label-outside' : '';
+        return `<div class="${cls}${outside}" data-el-id="${esc(el.id)}" style="${style}">${shapeFill}<div class="tpl-visual-content" style="justify-content:${justify};text-align:${esc(align)};">${content}</div>${handles}</div>`;
     },
 
     _renderTemplateCanvas() {
@@ -5213,10 +5457,23 @@ ${targetSection}
         const snapGrid = this._normalTemplateSnapGrid();
         const canvasSize = this._normalTemplateCanvasSize();
         this._tplCanvasSize = canvasSize;
+        const labelMode = this._tplIsLabelMode();
+        const scale = labelMode ? this._fitLabelCanvasScale(canvasSize) : 1;
         const gridCls = snapGrid.visible ? ' tpl-grid-visible' : '';
-        const gridStyle = `--tpl-grid-size:${Number(snapGrid.size)||10}px;width:${canvasSize.width}px;height:${canvasSize.height}px;`;
-        stage.innerHTML = `<div class="tpl-visual-canvas${gridCls}" style="${gridStyle}">${elements.length ? '' : '<div class="tpl-visual-empty">Drag elements here to build the widget template JSON.</div>'}<span class="tpl-canvas-resize-handle" title="Resize canvas"></span></div>`;
+        const canvasCls = labelMode ? ' tpl-label-canvas' : '';
+        const gridPx = (Number(snapGrid.size) || 10) * scale;
+        const gridStyle = `--tpl-grid-size:${gridPx}px;width:${canvasSize.width * scale}px;height:${canvasSize.height * scale}px;`;
+        const emptyMsg = labelMode ? 'Drag label elements here. The canvas is locked to the printable paper size.' : 'Drag elements here to build the widget template JSON.';
+        const resizeHandle = labelMode ? '' : '<span class="tpl-canvas-resize-handle" title="Resize canvas"></span>';
+        const safe = labelMode ? '<span class="tpl-label-safe" title="Safe printable area"></span>' : '';
+        const outside = labelMode && elements.some((el) => this._labelElementOutside(el));
+        const warn = outside ? '<div class="tpl-label-warn" role="status">An element is outside the printable area.</div>' : '';
+        stage.innerHTML = `${warn}<div class="tpl-visual-canvas${gridCls}${canvasCls}" style="${gridStyle}">${safe}${elements.length ? '' : '<div class="tpl-visual-empty">' + emptyMsg + '</div>'}${resizeHandle}</div>`;
         const canvas = stage.querySelector('.tpl-visual-canvas');
+        if (labelMode && canvas) {
+            const mono = document.getElementById('templates-label-mono');
+            canvas.style.filter = mono && mono.checked ? 'grayscale(1) contrast(1.2)' : '';
+        }
         const html = [];
         this._normalizeTemplateElementLayers();
         [...elements].sort((a,b) => (Number(a.z)||0) - (Number(b.z)||0)).forEach(el => {
@@ -5243,7 +5500,8 @@ ${targetSection}
                 const ox = Number(el.x)||0, oy = Number(el.y)||0, ow = Number(el.width)||120, oh = Number(el.height)||80;
                 const move = (ev) => {
                     App._tplDragging = true;
-                    const dx = Math.round(ev.clientX - startX), dy = Math.round(ev.clientY - startY);
+                    const scale = this._tplCanvasScale();
+                    const dx = Math.round((ev.clientX - startX) / scale), dy = Math.round((ev.clientY - startY) / scale);
                     if (resizeEdge) {
                         if (resizeEdge.includes('e')) el.width = Math.max(12, this._snapTemplateValue(ow + dx));
                         if (resizeEdge.includes('s')) el.height = Math.max(8, this._snapTemplateValue(oh + dy));
@@ -5252,6 +5510,7 @@ ${targetSection}
                     } else {
                         el.x = Math.max(0, this._snapTemplateValue(ox + dx)); el.y = Math.max(0, this._snapTemplateValue(oy + dy));
                     }
+                    if (this._tplIsLabelMode()) this._clampLabelElement(el);
                     this._renderTemplateCanvas(); this._renderTemplateElementProps(); this._updateRawPropsView();
                 };
                 const up = () => { App._tplDragging = false; document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up); };
@@ -5259,7 +5518,7 @@ ${targetSection}
             };
         });
         const canvasResize = canvas.querySelector('.tpl-canvas-resize-handle');
-        if (canvasResize) canvasResize.onmousedown = (e) => {
+        if (canvasResize && !this._tplIsLabelMode()) canvasResize.onmousedown = (e) => {
             if (e.button !== 0) return;
             e.preventDefault();
             e.stopPropagation();
@@ -5322,6 +5581,10 @@ ${targetSection}
             setDetailsOpen('tpl-shape-section', false);
             setDetailsOpen('tpl-repeat-section', false);
             if (window.switchToBuilderTab) window.switchToBuilderTab();
+            const topDupOff = document.getElementById('tpl-el-top-duplicate');
+            const topDelOff = document.getElementById('tpl-el-top-delete');
+            if (topDupOff) topDupOff.disabled = true;
+            if (topDelOff) topDelOff.disabled = true;
             return;
         }
 
@@ -5333,7 +5596,11 @@ ${targetSection}
         const esc = (v) => String(v == null ? '' : v).replace(/[&<>"'`]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":"&#39;",'`':'&#96;'}[c]));
         const topLabel = document.getElementById('tpl-el-top-label');
         if (topLabel) {
-            const typeLabels = { text: 'Text', variable_text: 'Variable Text', variable_icon: 'Variable Icon', variable: 'Variable Icon', date: 'Variable Text', image: 'Image', rectangle: 'Shape' };
+            const typeLabels = { text: 'Text', variable_text: 'Variable Text', variable_icon: 'Variable Icon', variable: 'Variable Icon', date: 'Variable Text', image: 'Image', rectangle: 'Shape', qr: '2D/3D code', barcode: '2D/3D code', code: '2D/3D code', line: 'Line', datetime: 'Date/time' };
+            const topDup = document.getElementById('tpl-el-top-duplicate');
+            const topDel = document.getElementById('tpl-el-top-delete');
+            if (topDup) topDup.disabled = false;
+            if (topDel) topDel.disabled = false;
             const elementLabel = typeLabels[el.type] || 'Element';
             const valueLabel = props.variable_key ? String(props.variable_key).replace(/_/g, ' ') : '';
             topLabel.textContent = valueLabel ? `${elementLabel} · ${valueLabel}` : elementLabel;
@@ -5342,17 +5609,24 @@ ${targetSection}
         // ── Position & Size (always shown) ──
         const posBox = document.getElementById('tpl-position-props');
         if (posBox) {
+            const pos = (n, fallback) => {
+                const v = Number(n);
+                const raw = Number.isFinite(v) ? v : fallback;
+                return this._tplIsLabelMode() ? (Math.round(raw * 10) / 10) : raw;
+            };
             posBox.innerHTML = `
-              <div class="tpl-element-row"><label>X<input type="number" data-tpl-el="x" value="${Number(el.x)||0}"></label><label>Y<input type="number" data-tpl-el="y" value="${Number(el.y)||0}"></label></div>
-              <div class="tpl-element-row"><label>Width<input type="number" data-tpl-el="width" value="${Number(el.width)||120}"></label><label>Height<input type="number" data-tpl-el="height" value="${Number(el.height)||80}"></label></div>
+              <div class="tpl-element-row"><label>X<input type="number" data-tpl-el="x" value="${pos(el.x, 0)}"></label><label>Y<input type="number" data-tpl-el="y" value="${pos(el.y, 0)}"></label></div>
+              <div class="tpl-element-row"><label>Width<input type="number" data-tpl-el="width" value="${pos(el.width, 120)}"></label><label>Height<input type="number" data-tpl-el="height" value="${pos(el.height, 80)}"></label></div>
               <div class="tpl-element-row"><label>Z Layer<input type="number" data-tpl-el="z" value="${Number(el.z)||0}" step="1"></label><span class="tpl-field-help">Higher Z renders in front.</span></div>
             `;
             posBox.querySelectorAll('[data-tpl-el]').forEach(inp => {
                 inp.oninput = () => {
                     const k = inp.dataset.tplEl;
                     el[k] = ['x','y','width','height'].includes(k) ? this._snapTemplateValue(Number(inp.value)||0) : Number(inp.value)||0;
+                    if (this._tplIsLabelMode()) this._clampLabelElement(el);
                     this._renderTemplateCanvas();
                     this._updateRawPropsView && this._updateRawPropsView();
+                    if (window.TemplatesPage && TemplatesPage.markLabelDirty) TemplatesPage.markLabelDirty();
                 };
             });
         }
@@ -5360,21 +5634,88 @@ ${targetSection}
 
         // ── Text fields ──
         const textBox = document.getElementById('tpl-text-props');
-        const isText = el.type === 'text';
+        const isText = el.type === 'text' || el.type === 'code' || el.type === 'qr' || el.type === 'barcode' || el.type === 'datetime' || el.type === 'line';
         const isVariable = ['variable_text','variable_icon','variable','date'].includes(el.type);
         if (textBox) {
-            if (isText) {
+            if (isText && this._tplIsLabelMode()) {
+                const canBind = !window.ElementRegistry || ElementRegistry.supportsDataBind(el.type);
+                const source = props.source || 'static';
+                const fields = (window.TemplatesPage && TemplatesPage.labelFields && TemplatesPage.labelFields()) || [];
+                textBox.innerHTML = `
+                  <div class="tpl-element-row full" data-bind-inspector="1"><label>Text<input type="text" id="insp-text" data-tpl-prop="text" value="${esc(props.text||props.content||'')}" placeholder="Enter text..."></label></div>
+                  <div class="tpl-element-row"><label>Font Size<input type="number" min="1" id="insp-size" data-tpl-prop="font_size" value="${Number(props.font_size) || (window.ElementRegistry ? ElementRegistry.labelFontSize(el.type) : 21)}"></label><label><input type="checkbox" id="insp-bold" data-tpl-prop="bold" ${(window.ElementRegistry ? ElementRegistry.labelBold(props) : props.bold !== false) ? 'checked' : ''}> Bold</label></div>
+                  <div class="tpl-element-row full"><label>Align<select id="insp-align" data-tpl-prop="align"><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option></select></label></div>
+                  <div class="tpl-element-row full"><label><input type="checkbox" id="insp-autofit" data-tpl-prop="autofit" ${props.autofit !== false ? 'checked' : ''}> Shrink text to fit</label></div>
+                  ${canBind ? `<div class="tpl-element-row full"><label>Content source<select id="insp-source" data-tpl-prop="source"><option value="static">Static text</option><option value="field">Data table field</option><option value="builtin">Built-in</option></select></label></div>
+                  <div class="tpl-element-row"><label>Prefix<input type="text" id="insp-prefix" data-tpl-prop="prefix" value="${esc(props.prefix||'')}"></label><label>Suffix<input type="text" id="insp-suffix" data-tpl-prop="suffix" value="${esc(props.suffix||'')}"></label></div>
+                  ${source === 'field' ? `<div class="tpl-element-row full"><label>Field<select id="insp-field">${fields.map((f) => `<option value="${esc(f.id)}" data-key="${esc(f.key || f.field_key)}" ${props.field_id === f.id ? 'selected' : ''}>${esc(f.label)}</option>`).join('')}</select></label></div>${fields.length ? '' : '<div class="tpl-field-help">Choose a data source above to bind a field.</div>'}` : ''}
+                  ${source === 'builtin' ? `<div class="tpl-element-row full"><label>Built-in<select id="insp-built"><option value="">None</option><option value="submitted_at" ${props.builtin_key === 'submitted_at' ? 'selected' : ''}>Submitted date/time</option><option value="record_id" ${props.builtin_key === 'record_id' ? 'selected' : ''}>Short record id</option><option value="client_name" ${props.builtin_key === 'client_name' ? 'selected' : ''}>Client/kiosk name</option></select></label></div>` : ''}
+                  <div class="tpl-element-row full"><label>Date format<select id="insp-fmt" data-tpl-prop="format"><option value="">raw</option><option value="short_datetime">short_datetime</option><option value="date_only">date_only</option><option value="time_24">time_24</option></select></label></div>` : ''}
+                  ${el.type === 'rectangle' ? '' : ''}
+                `;
+                const alignSelect = textBox.querySelector('[data-tpl-prop="align"]');
+                if (alignSelect) alignSelect.value = props.align || 'left';
+                const sourceSelect = textBox.querySelector('#insp-source');
+                if (sourceSelect) sourceSelect.value = source;
+                const fmt = textBox.querySelector('#insp-fmt');
+                if (fmt) fmt.value = props.format || '';
+                const applyLabelText = () => {
+                    textBox.querySelectorAll('[data-tpl-prop]').forEach((inp) => {
+                        const k = inp.dataset.tplProp;
+                        el.props[k] = inp.type === 'checkbox' ? inp.checked : (inp.type === 'number' ? Number(inp.value) || 0 : inp.value);
+                    });
+                    if (el.props.text != null) el.props.content = el.props.text;
+                    const field = textBox.querySelector('#insp-field');
+                    const built = textBox.querySelector('#insp-built');
+                    if (el.props.source === 'field' && field && field.value) {
+                        el.props.field_id = field.value;
+                        el.props.field_key = field.options[field.selectedIndex] ? field.options[field.selectedIndex].dataset.key : '';
+                        el.props.builtin_key = '';
+                    } else if (el.props.source === 'builtin' && built && built.value) {
+                        el.props.builtin_key = built.value;
+                        el.props.field_id = '';
+                        el.props.field_key = '';
+                    } else if (!el.props.source || el.props.source === 'static') {
+                        el.props.source = 'static';
+                        el.props.field_id = '';
+                        el.props.field_key = '';
+                        el.props.builtin_key = '';
+                    }
+                    this._renderTemplateCanvas();
+                    if (window.TemplatesPage && TemplatesPage.markLabelDirty) TemplatesPage.markLabelDirty();
+                };
+                textBox.querySelectorAll('input,select').forEach((inp) => {
+                    inp.oninput = applyLabelText;
+                    inp.onchange = () => {
+                        applyLabelText();
+                        if (inp.id === 'insp-source') this._renderTemplateElementProps();
+                    };
+                });
+            } else if (isText) {
                 textBox.innerHTML = `
                   <div class="tpl-element-row full"><label>Text<input type="text" data-tpl-prop="text" value="${esc(props.text||'')}" placeholder="Enter text..."></label></div>
                   <div class="tpl-element-row"><label>Font Size<input type="number" min="1" data-tpl-prop="font_size" value="${Number(props.font_size)||24}"></label><label>Text Color<input type="color" data-tpl-prop="color" value="${esc(props.color||'#ffffff')}"></label></div>
                   <div class="tpl-element-row full"><label>Align<select data-tpl-prop="align"><option value="left">Left</option><option value="center">Center</option><option value="right">Right</option></select></label></div>
+                  <div class="tpl-element-row full"><label>Display binding<select data-tpl-prop="source"><option value="static">Static text</option><option value="field">Data table field</option><option value="builtin">Built-in</option></select></label></div>
+                  <div class="tpl-element-row full"><label>Field key<input type="text" data-tpl-prop="field_key" value="${esc(props.field_key||'')}"></label></div>
+                  <div class="tpl-element-row"><label>Prefix<input type="text" data-tpl-prop="prefix" value="${esc(props.prefix||'')}"></label><label>Suffix<input type="text" data-tpl-prop="suffix" value="${esc(props.suffix||'')}"></label></div>
+                  <div class="tpl-element-row full"><label><input type="checkbox" data-tpl-prop="autofit" ${props.autofit ? 'checked' : ''}> Shrink text to fit</label></div>
+                  ${(el.type === 'code' || el.type === 'qr' || el.type === 'barcode') ? `<div class="tpl-element-row full"><label>Code type<select data-tpl-prop="symbology"><option value="qr">QR</option><option value="datamatrix">Data Matrix</option><option value="aztec">Aztec</option><option value="pdf417">PDF417</option><option value="code128">Code 128</option><option value="code39">Code 39</option><option value="ean13">EAN-13</option><option value="upca">UPC-A</option><option value="itf14">ITF-14</option></select></label></div>
+                  <div class="tpl-element-row"><label>Foreground<input type="color" data-tpl-prop="color" value="${esc(props.color||'#000000')}"></label><label>Background<input type="color" data-tpl-prop="background" value="${esc(props.background||'#ffffff')}"></label></div>
+                  <div class="tpl-element-row full"><label><input type="checkbox" data-tpl-prop="transparent_bg" ${props.transparent_bg ? 'checked' : ''}> Transparent background</label></div>
+                  <div class="tpl-element-row full"><label>Center logo URL<input type="text" data-tpl-prop="logo_url" value="${esc(props.logo_url||'')}"></label></div>
+                  <div class="tpl-element-row full"><label>Logo size<input type="number" min="0.08" max="0.22" step="0.01" data-tpl-prop="logo_size" value="${Number(props.logo_size)||0.18}"></label></div>` : ''}
                 `;
                 const alignSelect = textBox.querySelector('[data-tpl-prop="align"]');
                 if (alignSelect) alignSelect.value = props.align || 'center';
+                const sourceSelect = textBox.querySelector('[data-tpl-prop="source"]');
+                if (sourceSelect) sourceSelect.value = props.source || 'static';
+                const symbologySelect = textBox.querySelector('[data-tpl-prop="symbology"]');
+                if (symbologySelect) symbologySelect.value = props.symbology || (el.type === 'barcode' ? 'code128' : 'qr');
                 textBox.querySelectorAll('[data-tpl-prop]').forEach(inp => {
                     const updateTextProp = () => {
                         const k = inp.dataset.tplProp;
-                        const v = inp.type === 'number' ? Number(inp.value)||0 : inp.value;
+                        const v = inp.type === 'checkbox' ? inp.checked : (inp.type === 'number' ? Number(inp.value)||0 : inp.value);
                         el.props[k] = v;
                         this._renderTemplateCanvas();
                         this._updateRawPropsView && this._updateRawPropsView();
@@ -5505,7 +5846,11 @@ ${targetSection}
         const imgBox = document.getElementById('tpl-image-props');
         const isImage = el.type === 'image';
         if (imgBox) {
-            if (isImage) {
+            if (isImage && this._tplIsLabelMode()) {
+                imgBox.innerHTML = `<div class="tpl-element-row full"><label>Image URL<input type="text" id="insp-src" data-tpl-prop="url" value="${esc(props.url || props.src || '')}"></label></div>`;
+                const src = imgBox.querySelector('#insp-src');
+                if (src) src.onchange = () => { el.props.url = src.value; el.props.src = src.value; this._renderTemplateCanvas(); if (window.TemplatesPage && TemplatesPage.markLabelDirty) TemplatesPage.markLabelDirty(); };
+            } else if (isImage) {
                 const currentImageUrl = String(props.url || '');
                 const embeddedImage = currentImageUrl.startsWith('data:image/');
                 const imageUrlValue = embeddedImage ? '' : currentImageUrl;
@@ -5574,8 +5919,19 @@ ${targetSection}
         // ── Shape fields ──
         const shapeBox = document.getElementById('tpl-shape-props');
         const isShape = el.type === 'rectangle';
+        if (this._tplIsLabelMode() && el.type === 'rectangle') {
+            const shapeBoxLabel = document.getElementById('tpl-shape-props');
+            if (shapeBoxLabel) {
+                shapeBoxLabel.innerHTML = `<div class="tpl-element-row full"><label><input type="checkbox" id="insp-fill" data-tpl-prop="fill" ${props.fill ? 'checked' : ''}> Fill rectangle</label></div>`;
+                const fill = shapeBoxLabel.querySelector('#insp-fill');
+                if (fill) fill.onchange = () => { el.props.fill = fill.checked; this._renderTemplateCanvas(); if (window.TemplatesPage && TemplatesPage.markLabelDirty) TemplatesPage.markLabelDirty(); };
+            }
+            setDetailsOpen('tpl-shape-section', true);
+        }
         if (shapeBox) {
-            if (isShape) {
+            if (isShape && this._tplIsLabelMode()) {
+                // Label rectangles keep the printable fill toggle from the shared inspector.
+            } else if (isShape) {
                 shapeBox.innerHTML = `
                   <div class="tpl-element-row"><label>Shape<select data-tpl-prop="shape"><option value="rectangle" ${['rectangle','square','rounded'].includes(props.shape || 'rectangle') ? 'selected' : ''}>Rectangle</option><option value="pill" ${props.shape === 'pill' ? 'selected' : ''}>Pill/Capsule</option><option value="circle" ${props.shape === 'circle' ? 'selected' : ''}>Circle/Oval</option><option value="line" ${props.shape === 'line' ? 'selected' : ''}>Divider Line</option></select></label><label>Color<input type="color" data-tpl-prop="color" value="${esc(props.color||'#1e293b')}"></label></div>
                   <div class="tpl-element-row"><label>Opacity %<input type="number" min="0" max="100" step="1" data-tpl-prop="opacity" value="${Math.max(0,Math.min(100,Number(props.opacity??100)))}"></label></div>
@@ -5655,7 +6011,12 @@ ${targetSection}
                 inp.onchange = updateRepeat;
             });
         }
-        setDetailsOpen('tpl-repeat-section', true);
+        setDetailsOpen('tpl-repeat-section', !this._tplIsLabelMode());
+        const repeatSection = document.getElementById('tpl-repeat-section');
+        if (repeatSection) repeatSection.style.display = this._tplIsLabelMode() ? 'none' : '';
+        const variableSection = document.getElementById('tpl-variable-section');
+        if (variableSection && this._tplIsLabelMode()) variableSection.style.display = 'none';
+        else if (variableSection) variableSection.style.display = '';
 
         // ── Type selector (in position section header) + action buttons ──
         // Update type selector value

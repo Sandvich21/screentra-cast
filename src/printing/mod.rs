@@ -2,10 +2,12 @@
 
 pub mod api;
 pub mod catalog;
+pub mod convert;
 pub mod jobs;
 pub mod png1;
 pub mod render;
 pub mod store;
+pub mod test_label;
 
 pub use api::router;
 
