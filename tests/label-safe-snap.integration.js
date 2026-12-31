@@ -77,8 +77,8 @@ assert.strictEqual(Snap.readSnapToSafeArea(savedOn), true);
 
 const index = read('static/index.html');
 assert(index.includes('label-safe-snap.js?v=20261231-label-safe-snap'), 'snap helper cache bust');
-assert(index.includes('app.js?v=20261231-line-shape-safe-snap'), 'app cache bust');
-assert(index.includes('templates-page.js?v=20261231-line-shape-safe-snap'), 'templates page cache bust');
+assert(index.includes('app.js?v=20261231-line-shape-safe-snap-label-code'), 'app cache bust');
+assert(index.includes('templates-page.js?v=20261231-line-shape-safe-snap-label-code'), 'templates page cache bust');
 
 const templates = read('static/js/templates-page.js');
 assert(templates.includes('templates-label-snap-safe'), 'label options bar has the snap toggle');

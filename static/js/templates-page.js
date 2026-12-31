@@ -712,7 +712,9 @@
       if (type !== 'code' && type !== 'qr' && type !== 'barcode') return;
       const props = w.props || {};
       const payload = window.ElementRegistry ? ElementRegistry.displayText(props) : (props.text || '');
-      const err = ScreentraCodeDraw.validateProps(props, payload, type);
+      const size = currentLabelSize();
+      const mono = !(window.ScreentraCodeDraw.labelPrintsColor && ScreentraCodeDraw.labelPrintsColor(size));
+      const err = ScreentraCodeDraw.validateProps(props, payload, type, { monochrome: !!mono });
       if (err) throw new Error(err);
     });
   }
@@ -879,5 +881,5 @@
 
   function labelFields() { return S.fields || []; }
 
-  window.TemplatesPage = { load, openLabelTab, setTab, openItem, mountWidgetCanvas, refreshList, refreshHallPassGate, markLabelDirty, labelFields, saveCurrentSafe, deleteCurrent };
+  window.TemplatesPage = { load, openLabelTab, setTab, openItem, mountWidgetCanvas, refreshList, refreshHallPassGate, markLabelDirty, labelFields, labelSizes: () => S.sizes.slice(), saveCurrentSafe, deleteCurrent };
 })();

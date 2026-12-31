@@ -33,7 +33,7 @@ assert(index.includes('id="emergency-cap-form"'), 'CAP feed form');
 assert(index.includes('OKC109'), 'NWS county helper example');
 assert(index.includes('id="emergency-cap-test-result"'), 'CAP test fetch result');
 assert(index.includes('Weather / CAP feeds'), 'CAP feeds heading');
-assert(index.includes('app.js?v=20261231-line-shape-safe-snap'), 'app.js cache bust');
+assert(index.includes('app.js?v=20261231-line-shape-safe-snap-label-code'), 'app.js cache bust');
 assert(index.includes('emergency-admin.js?v=20261228-cap'), 'emergency admin script');
 assert(index.includes('api.js?v=20261230-emergency-page'), 'api cache bust');
 assert.match(api, /listEmergencyAlerts/);

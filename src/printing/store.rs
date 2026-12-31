@@ -64,6 +64,7 @@ fn size_from_row(r: &[DVal]) -> Value {
         "margin_left": r[13].int().unwrap_or(0),
         "margin_right": r[14].int().unwrap_or(0),
         "color": r[15].s(),
+        "prints_color": crate::printing::catalog::prints_color(&r[15].s()),
         "builtin": truthy(&r[16]),
         "verified": truthy(&r[17]),
         "notes": r[18].text(),

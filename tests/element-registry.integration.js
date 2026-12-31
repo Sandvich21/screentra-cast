@@ -121,6 +121,9 @@ assert.ok(!templates.includes('data-auto-field'), 'no per-field auto-generate ch
 const appJs = fs.readFileSync(path.join(root, 'static/js/app.js'), 'utf8');
 assert.ok(appJs.includes('data-bind-inspector'), 'data binding lives on the inspector');
 assert.ok(appJs.includes('insp-source'), 'content source control');
+assert.ok(appJs.includes('_labelCodeInspectorHtml'), 'live label inspector renders code options');
+assert.ok(appJs.includes('data-action="browse-code-logo"'), 'label editor has a center logo Choose button');
+assert.ok(appJs.includes('This label prints in black and white'), 'mono labels show the black-and-white note');
 assert.ok(appJs.includes("source === 'field'"), 'field picker appears only for field binding');
 assert.ok(appJs.includes("ElementRegistry.forMode('label')"), 'label palette comes from the registry');
 assert.ok(appJs.includes('Label Elements'), 'label palette is labeled as elements');
@@ -133,9 +136,9 @@ assert.ok(legacy.includes('openLabelTab'), 'legacy labels editor redirects to Te
 
 const index = fs.readFileSync(path.join(root, 'static/index.html'), 'utf8');
 assert.ok(index.includes('element-registry.js?v=20261231-line-shape'));
-assert.ok(index.includes('code-draw.js?v=20261230-2d3d-code'));
+assert.ok(index.includes('code-draw.js?v=20261231-label-code'));
 assert.ok(index.includes('bwip-js-min.js'));
-assert.ok(index.includes('templates-page.js?v=20261231-line-shape-safe-snap'));
+assert.ok(index.includes('templates-page.js?v=20261231-line-shape-safe-snap-label-code'));
 assert.ok(templates.includes('ElementRegistry.labelFontSize'), 'label editor uses shared label font defaults');
 assert.ok(templates.includes('ElementRegistry.labelBold'), 'label editor uses shared label weight defaults');
 assert.ok(templates.includes('insp-bold'), 'label inspector exposes bold');
@@ -155,9 +158,16 @@ assert.strictEqual(D.validatePayload('ean13', '5901234123457').text, '5901234123
 assert.ok(D.validateProps({ symbology: 'qr', color: '#777777', background: '#888888' }, 'HELLO', 'code'));
 assert.ok(D.validateProps({ symbology: 'qr', color: '#000000', background: '#000000' }, 'HELLO', 'code'));
 assert.ok(!D.validateProps({ symbology: 'qr', color: '#000000', background: '#ffffff' }, 'HELLO', 'code'));
+assert.ok(!D.validateProps({ symbology: 'qr', color: '#000000', background: '#0066ff' }, 'HELLO', 'code'));
+assert.ok(D.validateProps({ symbology: 'qr', color: '#000000', background: '#0066ff' }, 'HELLO', 'code', { monochrome: true }));
 assert.ok(D.validateProps({ symbology: 'code128', color: '#000000', background: '#ffffff', logo_url: '/uploads/images/x.png' }, 'ABC-123', 'code'));
 assert.ok(D.invertedWarning({ symbology: 'qr', color: '#ffffff', background: '#000000' }, 'code'));
 assert.ok(D.renderSvg('HELLO', { symbology: 'qr', color: '#000000', background: '#ffffff' }).includes('qrcode'));
+assert.ok(D.renderSvg('HELLO', { symbology: 'qr', color: '#000000', background: '#ffffff', logo_url: '/uploads/images/x.png' }, { monochrome: true }).includes('/uploads/images/x.png'), 'mono preview keeps the center logo');
+assert.ok(!D.labelPrintsColor({ color: 'black' }));
+assert.ok(!D.labelPrintsColor({ color: 'black_red' }));
+assert.ok(!D.labelPrintsColor({}));
+assert.ok(D.labelPrintsColor({ prints_color: true, color: 'color' }));
 assert.ok(D.renderSvg('123', { symbology: 'ean13', color: '#000000', background: '#ffffff' }).includes('code-error'));
 
 const schemaSrc = fs.readFileSync(path.join(root, 'static/js/inspector-schema.js'), 'utf8');
