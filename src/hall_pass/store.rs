@@ -203,6 +203,10 @@ pub async fn get_template(repo: &ClientRepository, id: &str) -> Result<Option<Va
 }
 
 fn template_from_row(row: Vec<DVal>) -> Value {
+    let mut widgets = serde_json::from_str::<Value>(&row[9].s()).unwrap_or(json!([]));
+    crate::line_shape::convert_widgets(&mut widgets);
+    let mut idle_widgets = serde_json::from_str::<Value>(&row[10].s()).unwrap_or(json!([]));
+    crate::line_shape::convert_widgets(&mut idle_widgets);
     json!({
         "id": row[0].s(),
         "name": row[1].s(),
@@ -213,8 +217,8 @@ fn template_from_row(row: Vec<DVal>) -> Value {
         "dither": row[6].int().unwrap_or(0) != 0,
         "identifier_mode": normalize_identifier_mode(&row[7].s()),
         "show_qr": row[8].int().unwrap_or(1) != 0,
-        "widgets": serde_json::from_str::<Value>(&row[9].s()).unwrap_or(json!([])),
-        "idle_widgets": serde_json::from_str::<Value>(&row[10].s()).unwrap_or(json!([])),
+        "widgets": widgets,
+        "idle_widgets": idle_widgets,
         "created_at": row[11].s(),
         "updated_at": row[12].s(),
         "type": "hall_pass",

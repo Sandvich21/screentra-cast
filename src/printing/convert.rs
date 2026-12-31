@@ -97,6 +97,15 @@ pub fn convert_legacy_label(template: &mut Value, field_keys: &HashMap<String, S
                 .and_then(Value::as_str)
                 .unwrap_or("text")
                 .to_string();
+            if crate::line_shape::convert_widget(widget) {
+                changed = true;
+            }
+            let raw_type = widget
+                .get("widget_type")
+                .or_else(|| widget.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or(raw_type.as_str())
+                .to_string();
             let canonical = canonical_label_type(&raw_type).to_string();
             if canonical != raw_type {
                 widget["widget_type"] = json!(canonical);
@@ -270,7 +279,8 @@ mod tests {
         let widgets = tpl["widgets"].as_array().unwrap();
         assert_eq!(widgets[0]["widget_type"], "rectangle");
         assert_eq!(widgets[1]["widget_type"], "text");
-        assert_eq!(widgets[2]["widget_type"], "line");
+        assert_eq!(widgets[2]["widget_type"], "rectangle");
+        assert_eq!(widgets[2]["props"]["shape_mode"], "line");
         assert_eq!(widgets[6]["widget_type"], "code");
         assert_eq!(widgets[6]["props"]["symbology"], "qr");
         assert_eq!(widgets[4]["props"]["source"], "builtin");

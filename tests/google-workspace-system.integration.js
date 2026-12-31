@@ -15,7 +15,7 @@ assert(index.includes('data-page="system"'), 'System nav remains');
 assert(index.includes('id="vars-google-workspace"'), 'System page has a Google Workspace section');
 assert(index.includes('id="google-directory-root"'), 'Google Workspace controls still mount on a root node');
 assert(index.includes('google-directory-admin.js?v=20261226-gdir-system'), 'google directory cache bust');
-assert(index.includes('app.js?v=20261230-emergency-page-merged'), 'app.js cache bust');
+assert(index.includes('app.js?v=20261231-line-shape'), 'app.js cache bust');
 assert(index.includes('data-tables.js?v=20261226-gdir-system'), 'data tables cache bust');
 assert(index.includes('main.css?v=20261230-emergency-page'), 'main.css cache bust');
 

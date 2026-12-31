@@ -15,7 +15,8 @@ const R = sandbox.window.ElementRegistry;
 assert.ok(R, 'registry loads');
 
 const label = R.forMode('label').map((e) => e.widgetType);
-assert.ok(label.includes('text') && label.includes('line') && label.includes('rectangle') && label.includes('image'));
+assert.ok(label.includes('text') && label.includes('rectangle') && label.includes('image'));
+assert.ok(!label.includes('line'), 'Line left the label palette; Shape line mode replaces it');
 assert.ok(label.includes('code') && label.includes('datetime'));
 assert.ok(!label.includes('qr') && !label.includes('barcode'), 'QR and Barcode left the label palette');
 assert.ok(!label.includes('video') && !label.includes('camera') && !label.includes('webpage') && !label.includes('clock'));
@@ -30,21 +31,26 @@ assert.ok(!widget.includes('video') && !widget.includes('camera'));
 
 const page = R.forMode('page').map((e) => e.widgetType);
 assert.ok(page.includes('text') && page.includes('clock') && page.includes('button') && page.includes('dropdown'));
-assert.ok(page.includes('code') && page.includes('line'));
+assert.ok(page.includes('code') && page.includes('rectangle'));
+assert.ok(!page.includes('line'), 'Line left the page palette');
 assert.ok(!page.includes('qr') && !page.includes('barcode'));
 assert.ok(!page.includes('video') && !page.includes('camera'));
 
 const layout = R.forMode('layout').map((e) => e.widgetType);
 assert.ok(layout.includes('video') && layout.includes('camera') && layout.includes('clock'));
-assert.ok(layout.includes('code') && layout.includes('line'));
+assert.ok(layout.includes('code') && layout.includes('rectangle'));
+assert.ok(!layout.includes('line'), 'Line left the layout palette');
 assert.ok(!layout.includes('qr') && !layout.includes('barcode'));
 
 const hall = R.forMode('hall_pass').map((e) => e.widgetType);
-assert.ok(hall.includes('code') && !hall.includes('qr') && !hall.includes('barcode'));
+assert.ok(hall.includes('code') && hall.includes('rectangle') && !hall.includes('line') && !hall.includes('qr') && !hall.includes('barcode'));
 
 assert.strictEqual(R.get('code').label, '2D/3D code');
 assert.strictEqual(R.canonical('border'), 'rectangle');
-assert.strictEqual(R.canonical('divider'), 'line');
+assert.strictEqual(R.canonical('divider'), 'rectangle');
+assert.strictEqual(R.canonical('line'), 'rectangle');
+assert.strictEqual(R.canonical('rule'), 'rectangle');
+assert.strictEqual(R.canonical('separator'), 'rectangle');
 assert.strictEqual(R.canonical('qrcode'), 'code');
 assert.strictEqual(R.canonical('qr'), 'code');
 assert.strictEqual(R.canonical('barcode'), 'code');
@@ -85,7 +91,9 @@ const converted = R.convertLegacyLabel({
 }, [{ id: 'f1', key: 'guest_name', label: 'Guest' }]);
 assert.strictEqual(converted.widgets[0].widget_type, 'rectangle');
 assert.strictEqual(converted.widgets[1].widget_type, 'text');
-assert.strictEqual(converted.widgets[2].widget_type, 'line');
+assert.strictEqual(converted.widgets[2].widget_type, 'rectangle');
+assert.strictEqual(converted.widgets[2].props.shape_mode, 'line');
+assert.strictEqual(converted.widgets[2].props.line_orientation, 'horizontal');
 assert.strictEqual(converted.widgets[3].widget_type, 'code');
 assert.strictEqual(converted.widgets[3].props.symbology, 'qr');
 assert.strictEqual(converted.widgets[5].widget_type, 'code');
@@ -124,10 +132,10 @@ assert.ok(!legacy.includes('data-auto-field'), 'legacy labels editor no longer l
 assert.ok(legacy.includes('openLabelTab'), 'legacy labels editor redirects to Templates');
 
 const index = fs.readFileSync(path.join(root, 'static/index.html'), 'utf8');
-assert.ok(index.includes('element-registry.js?v=20261230-2d3d-code'));
+assert.ok(index.includes('element-registry.js?v=20261231-line-shape'));
 assert.ok(index.includes('code-draw.js?v=20261230-2d3d-code'));
 assert.ok(index.includes('bwip-js-min.js'));
-assert.ok(index.includes('templates-page.js?v=20261230-label-visual'));
+assert.ok(index.includes('templates-page.js?v=20261231-line-shape'));
 assert.ok(templates.includes('ElementRegistry.labelFontSize'), 'label editor uses shared label font defaults');
 assert.ok(templates.includes('ElementRegistry.labelBold'), 'label editor uses shared label weight defaults');
 assert.ok(templates.includes('insp-bold'), 'label inspector exposes bold');
