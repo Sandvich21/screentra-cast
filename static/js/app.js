@@ -4401,6 +4401,32 @@ ${targetSection}
 
     _tplIsLabelMode() { return this._tplVisualMode === 'label'; },
 
+    setLabelSnapToSafeArea(enabled) {
+        this._tplSnapToSafeArea = enabled !== false;
+    },
+
+    _labelSnapToSafeAreaEnabled() {
+        if (!this._tplIsLabelMode()) return false;
+        if (this._tplSnapToSafeArea != null) return this._tplSnapToSafeArea !== false;
+        const box = document.getElementById('templates-label-snap-safe');
+        if (box) return !!box.checked;
+        return true;
+    },
+
+    _applyLabelSafeAreaSnap(el, handle) {
+        if (!el || !this._labelSnapToSafeAreaEnabled()) return el;
+        const api = window.LabelSafeSnap;
+        if (!api) return el;
+        const canvas = this._normalTemplateCanvasSize();
+        const opts = { enabled: true, scale: this._tplCanvasScale() };
+        const next = handle ? api.snapResize(el, handle, canvas, opts) : api.snapMove(el, canvas, opts);
+        el.x = next.x;
+        el.y = next.y;
+        el.width = next.width;
+        el.height = next.height;
+        return el;
+    },
+
     _tplCanvasScale() {
         return this._tplIsLabelMode() ? (Number(this._tplDotScale) || 1) : 1;
     },
@@ -4554,6 +4580,11 @@ ${targetSection}
         };
         this._tplLockedCanvas = canvas;
         this._tplVisualMode = 'label';
+        if (doc && Object.prototype.hasOwnProperty.call(doc, 'snapToSafeArea')) {
+            this._tplSnapToSafeArea = doc.snapToSafeArea !== false;
+        } else if (this._tplSnapToSafeArea == null) {
+            this._tplSnapToSafeArea = true;
+        }
         this._tplSnapGrid = Object.assign({ enabled: true, visible: true, size: 10, snap_size: 10 }, (doc && doc.snapGrid) || this._tplSnapGrid || {});
         this._tplCanvasSize = { width: canvas.width, height: canvas.height };
         this._tplElements = this._labelWidgetsToElements((doc && doc.widgets) || [], canvas);
@@ -5510,7 +5541,10 @@ ${targetSection}
                     } else {
                         el.x = Math.max(0, this._snapTemplateValue(ox + dx)); el.y = Math.max(0, this._snapTemplateValue(oy + dy));
                     }
-                    if (this._tplIsLabelMode()) this._clampLabelElement(el);
+                    if (this._tplIsLabelMode()) {
+                        this._applyLabelSafeAreaSnap(el, resizeEdge);
+                        this._clampLabelElement(el);
+                    }
                     this._renderTemplateCanvas(); this._renderTemplateElementProps(); this._updateRawPropsView();
                 };
                 const up = () => { App._tplDragging = false; document.removeEventListener('mousemove', move); document.removeEventListener('mouseup', up); };

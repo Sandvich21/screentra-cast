@@ -127,7 +127,7 @@ const index = fs.readFileSync(path.join(root, 'static/index.html'), 'utf8');
 assert.ok(index.includes('element-registry.js?v=20261230-2d3d-code'));
 assert.ok(index.includes('code-draw.js?v=20261230-2d3d-code'));
 assert.ok(index.includes('bwip-js-min.js'));
-assert.ok(index.includes('templates-page.js?v=20261230-label-visual'));
+assert.ok(index.includes('templates-page.js?v=20261231-label-safe-snap'));
 assert.ok(templates.includes('ElementRegistry.labelFontSize'), 'label editor uses shared label font defaults');
 assert.ok(templates.includes('ElementRegistry.labelBold'), 'label editor uses shared label weight defaults');
 assert.ok(templates.includes('insp-bold'), 'label inspector exposes bold');

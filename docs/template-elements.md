@@ -52,6 +52,8 @@ The first save stores the original widgets and bindings in `options.legacy_label
 
 The label canvas is sized in printable dots (DK-1201 is 306×991, swapped to 991×306 at rotation 90). Widget `x/y/w/h` are percentages of that canvas. `font_size` is printer dots; the editor multiplies it by the board scale so on-screen text matches the 1-bit render. The server draws on the same canvas, rotates once onto the printer PNG when rotation is 90, and "Preview with sample" returns the editor orientation. Print jobs stay printer-oriented for the QL raster encoder.
 
+The label toolbar **Snap to safe area** toggle snaps dragged or resized element edges to the dashed 4% printable-area guides. It defaults on and is stored as `options.snap_to_safe_area`. Missing values load as on. Grid snap is unchanged. The toggle affects the editor only; preview and print ignore it.
+
 Label-mode defaults for missing text props: Text 21 printer dots and bold, Date/time 19 printer dots and bold. The editor, server preview, and print use the same fallbacks. A saved `font_size` or weight (`bold` / `font_weight` / `fontWeight`) is left unchanged. Elements that never stored those props pick up the new defaults; existing templates are not rewritten.
 
 ## Older players
