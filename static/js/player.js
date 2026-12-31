@@ -1888,7 +1888,16 @@ function buildWidgetHTML(w) {
   // here so Preview and the live player render the same embedded page.
   w = Object.assign({}, w, {widget_type: String(w.widget_type || w.type || '').toLowerCase()});
   if (w.widget_type === 'embed') w.widget_type = 'webpage';
-  var p = w.props || {};
+  var p = Object.assign({}, w.props || {});
+  if (w.widget_type === 'line' || w.widget_type === 'divider' || w.widget_type === 'rule' || w.widget_type === 'separator') {
+    w.widget_type = 'rectangle';
+    p.shape_mode = 'line';
+    p.shape = p.shape || 'line';
+    if (!p.line_orientation) p.line_orientation = 'horizontal';
+    if (p.color == null || p.color === '') p.color = '#ffffff';
+    if (p.line_thickness == null) p.line_thickness = 3;
+    w.props = p;
+  }
   // Interactive widgets get a wrapping class so wireInteractiveRuntime can
   // find them, plus the data-interactive-* attributes the runtime uses.
   var legacyCheckin = w.widget_type === 'checkin-lookup' && !(p.lookup_table_id || p.match_key || p.display_key || p.source_widget_id);
@@ -2058,7 +2067,12 @@ function buildWidgetHTML(w) {
     var fitStyle = p.autofit ? 'overflow:hidden;' : '';
     html += '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:' + ripleyCssColor(p.color, '#fff') + ';font-size:' + ripleyResponsiveFontCss(Number(p.font_size || 24)) + ';' + ffStyle + 'text-align:' + ripleyCssAlign(p.align, 'center') + ';' + fitStyle + ripleyTextShadowStyle(p) + ripleyTextOutlineStyle(p) + '">' + ripleyTplEsc(textContent) + '</div>';
   } else if (w.widget_type === 'line') {
-    html += '<div style="width:100%;height:100%;display:flex;align-items:center;"><div style="width:100%;height:3px;background:' + ripleyCssColor(p.color, '#fff') + ';"></div></div>';
+    var legacyVertical = p.line_orientation === 'vertical';
+    var legacyThickness = Number(p.line_thickness == null ? 3 : p.line_thickness) || 3;
+    var legacyBar = legacyVertical
+      ? 'width:' + legacyThickness + 'px;height:100%;'
+      : 'width:100%;height:' + legacyThickness + 'px;';
+    html += '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="' + legacyBar + 'background:' + ripleyCssColor(p.color, '#fff') + ';"></div></div>';
   } else if (w.widget_type === 'qr' || w.widget_type === 'barcode' || w.widget_type === 'code') {
     var codePayload = ripleyDisplayBindText(p) || (w.widget_type === 'barcode' ? 'ABC-123' : 'SCREENTRA');
     var codeProps = Object.assign({}, p);
@@ -2109,9 +2123,17 @@ function buildWidgetHTML(w) {
     var rbl = Number(p.radius_bl == null ? baseR : p.radius_bl) || 0;
     var radiusCss = shapeMode === 'circle' ? '50%' : (shapeMode === 'pill' ? '999px' : (rtl + 'px ' + rtr + 'px ' + rbr + 'px ' + rbl + 'px'));
     var clip = ripleyShapeClipPath(shapeMode);
-    var lineStyle = shapeMode === 'line' ? 'height:' + (Number(p.line_thickness == null ? 6 : p.line_thickness) || 6) + 'px;' : '';
     var clipStyle = clip ? 'clip-path:' + clip + ';-webkit-clip-path:' + clip + ';' : '';
-    html += '<div style="width:100%;height:100%;background:' + ripleyCssColor(p.color, '#e94560') + ';border-radius:' + radiusCss + ';opacity:' + opVal + ';' + lineStyle + clipStyle + '"></div>';
+    if (shapeMode === 'line') {
+      var lineThickness = Number(p.line_thickness == null ? 6 : p.line_thickness) || 6;
+      var lineVertical = p.line_orientation === 'vertical';
+      var lineBar = lineVertical
+        ? 'width:' + lineThickness + 'px;height:100%;'
+        : 'width:100%;height:' + lineThickness + 'px;';
+      html += '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="' + lineBar + 'background:' + ripleyCssColor(p.color, '#e94560') + ';opacity:' + opVal + ';"></div></div>';
+    } else {
+      html += '<div style="width:100%;height:100%;background:' + ripleyCssColor(p.color, '#e94560') + ';border-radius:' + radiusCss + ';opacity:' + opVal + ';' + clipStyle + '"></div>';
+    }
   } else if (w.widget_type === 'image') {
     var imageFit = ['cover', 'contain', 'fill', 'none', 'scale-down'].indexOf(p.fit) >= 0 ? p.fit : 'cover';
     var imagePlaylist = Array.isArray(p.playlist) && p.playlist.length ? p.playlist : (p.url ? [{url:p.url}] : []);

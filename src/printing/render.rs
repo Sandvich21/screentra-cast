@@ -87,10 +87,14 @@ fn draw_widget(
     let kind = super::convert::canonical_label_type(widget.widget_type.as_str());
     match kind {
         "rectangle" | "rect" => {
-            let fill = widget.props.get("fill").and_then(Value::as_bool).unwrap_or(false);
-            draw_rect(canvas, width, height, x, y, w, h, fill);
+            if crate::line_shape::shape_is_line(&widget.props) {
+                draw_shape_line(canvas, width, height, x, y, w, h, &widget.props);
+            } else {
+                let fill = widget.props.get("fill").and_then(Value::as_bool).unwrap_or(false);
+                draw_rect(canvas, width, height, x, y, w, h, fill);
+            }
         }
-        "line" => draw_line(canvas, width, height, x, y, x + w, y + h.max(1) - 1),
+        "line" => draw_shape_line(canvas, width, height, x, y, w, h, &widget.props),
         "image" => {
             if let Some(bytes) = req.images.get(&widget.id).or_else(|| {
                 widget.props.get("src").and_then(Value::as_str).and_then(|src| req.images.get(src))
@@ -452,6 +456,25 @@ fn draw_rect(canvas: &mut [u8], cw: u32, ch: u32, x: i32, y: i32, w: i32, h: i32
     }
 }
 
+fn draw_shape_line(
+    canvas: &mut [u8],
+    cw: u32,
+    ch: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    props: &Value,
+) {
+    if crate::line_shape::line_orientation(props) == "vertical" {
+        let cx = x + w / 2;
+        draw_line(canvas, cw, ch, cx, y, cx, y + h.max(1) - 1);
+    } else {
+        // Same stroke as the old Line widget: corner to corner of the box.
+        draw_line(canvas, cw, ch, x, y, x + w, y + h.max(1) - 1);
+    }
+}
+
 fn draw_line(canvas: &mut [u8], cw: u32, ch: u32, x0: i32, y0: i32, x1: i32, y1: i32) {
     let dx = (x1 - x0).abs();
     let dy = -(y1 - y0).abs();
@@ -631,7 +654,7 @@ mod tests {
             (
                 "line-divider",
                 vec![widget("d", "divider", 8.0, 20.0, 84.0, 2.0, 1, serde_json::json!({}))],
-                vec![widget("d", "line", 8.0, 20.0, 84.0, 2.0, 1, serde_json::json!({}))],
+                vec![widget("d", "rectangle", 8.0, 20.0, 84.0, 2.0, 1, serde_json::json!({"shape_mode":"line","shape":"line"}))],
             ),
             (
                 "qr",

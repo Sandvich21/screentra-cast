@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Line is now Shape in line mode.** The separate Line palette item is gone from layouts, layout pages, labels, hall-pass badges, and print. Dividers use the Shape/Rectangle element with `shape_mode: "line"`. Line mode keeps color, thickness, and horizontal/vertical orientation. Aliases `divider`, `rule`, and `separator` create a Shape in line mode. Migration `0048_line_widget_to_shape` rewrites stored `line` widgets to `rectangle` with `shape_mode: "line"`, keeping color and position. The editor, player, and label/print renderers also convert leftover `line` widgets on load. The player still draws a legacy `widget_type: "line"` payload if conversion is skipped.
+
 ### Added
 
 - **Show Emergency page setting.** Administrators can hide the core Emergency nav item and page from **System → Settings** (and from first-run setup). Fresh installs default off; the first upgrade that introduces `show_emergency_page` (migration `0047_show_emergency_page`) defaults on. After the key has a value, later migrations, restarts, re-seeds, and installer steps leave it unchanged. Direct `#emergency` URLs show a disabled-in-Settings message for administrators and not found for other roles. Hiding the page does not stop CAP/NWS feeds, webhooks, active alerts, or player overlays. Settings warns before turning the page off when feeds, webhooks, or an active alert are present. `GET`/`PUT /api/settings` expose the toggle; `PUT` is administrator-only. Emergency APIs keep the same permission checks. Docs: `docs/settings.md`.

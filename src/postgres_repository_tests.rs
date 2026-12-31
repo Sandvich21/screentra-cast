@@ -1272,6 +1272,50 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             .unwrap());
     }
 
+    #[tokio::test]
+    async fn migration_0048_converts_line_widgets_to_shape_line_mode() {
+        let db = crate::test_db::store().await;
+        let versions: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(versions.iter().any(|v| v == "0048_line_widget_to_shape"), "{versions:?}");
+        sql(
+            &db,
+            "INSERT INTO layouts (id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, items, created_at, updated_at)
+             VALUES ('lay-line', 'Line layout', false, 'single', 'global', 15, false, 'landscape', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO widgets (id, layout_id, widget_type, x, y, w, h, z, props)
+             VALUES ('w-line', 'lay-line', 'line', 8, 20, 84, 4, 1, '{\"color\":\"#112233\"}');",
+        )
+        .await;
+        db.db()
+            .await
+            .unwrap()
+            .batch_execute(include_str!("../migrations/postgres/0048_line_widget_to_shape.sql"))
+            .await
+            .expect("0048 is idempotent");
+        let row = db
+            .db()
+            .await
+            .unwrap()
+            .query_one("SELECT widget_type, props FROM widgets WHERE id='w-line'", &[])
+            .await
+            .unwrap();
+        let widget_type: String = row.get(0);
+        let props: String = row.get(1);
+        assert_eq!(widget_type, "rectangle");
+        let props: serde_json::Value = serde_json::from_str(&props).unwrap();
+        assert_eq!(props["shape_mode"], "line");
+        assert_eq!(props["color"], "#112233");
+        assert_eq!(props["line_orientation"], "horizontal");
+    }
+
     #[test]
     fn pool_size_is_bounded() {
         assert_eq!(super::pool_size_from(None), super::DEFAULT_POOL_SIZE);

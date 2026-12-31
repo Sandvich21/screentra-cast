@@ -693,6 +693,12 @@ const Editor = {
           w.widget_type = converted.widget_type || w.widget_type;
           w.props = converted.props || w.props;
         }
+        if (window.ElementRegistry && ElementRegistry.convertLineWidget) {
+          const converted = ElementRegistry.convertLineWidget(w);
+          w.type = converted.widget_type || converted.type || w.type;
+          w.widget_type = converted.widget_type || w.widget_type;
+          w.props = converted.props || w.props;
+        }
       }
       return w;
     });
@@ -1221,7 +1227,6 @@ const Editor = {
       { type: 'calendar', icon: '📆', label: 'Calendar' },
       { type: 'news', icon: '📰', label: 'News Ticker' },
       { type: 'rectangle', icon: '🟦', label: 'Shape' },
-      { type: 'line', icon: '―', label: 'Line' },
       { type: 'code', icon: '▦', label: '2D/3D code' },
       dataTableDisplay,
       { type: 'field-lookup', icon: '🔎', label: 'Field lookup' },
@@ -2774,6 +2779,12 @@ const Editor = {
   layoutWidgetInner(w) {
     const p = w.props || {};
     // Normal (display) widgets
+    if (w.type === 'line' || w.type === 'divider' || w.type === 'rule' || w.type === 'separator') {
+      const thickness = Number(p.line_thickness == null ? 3 : p.line_thickness) || 3;
+      const vertical = p.line_orientation === 'vertical';
+      const bar = vertical ? `width:${thickness}px;height:100%;` : `width:100%;height:${thickness}px;`;
+      return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="${bar}background:${this.esc(p.color || '#ffffff')};"></div></div>`;
+    }
     if (w.type === 'text') {
       // Rendered like player.js: centred flex box, player default size 24, align, shadow and outline.
       const fontFamily = this.esc(p.font_family || p.fontFamily || 'sans-serif');
@@ -2888,8 +2899,15 @@ const Editor = {
         x: 'polygon(20% 0%, 50% 30%, 80% 0%, 100% 20%, 70% 50%, 100% 80%, 80% 100%, 50% 70%, 20% 100%, 0% 80%, 30% 50%, 0% 20%)',
       };
       const clip = clipMap[sm] || '';
-      const lineStyle = sm === 'line' ? 'height:' + (Number(p.line_thickness == null ? 6 : p.line_thickness) || 6) + 'px;' : '';
-      return `<div style="width:100%;height:100%;background:${this.esc(p.color || '#e94560')};border-radius:${this.esc(radiusCss)};opacity:${op};${lineStyle}${clip ? 'clip-path:'+this.esc(clip)+';-webkit-clip-path:'+this.esc(clip)+';' : ''}"></div>`;
+      if (sm === 'line') {
+        const thickness = Number(p.line_thickness == null ? 6 : p.line_thickness) || 6;
+        const vertical = p.line_orientation === 'vertical';
+        const bar = vertical
+          ? `width:${thickness}px;height:100%;`
+          : `width:100%;height:${thickness}px;`;
+        return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="${bar}background:${this.esc(p.color || '#e94560')};opacity:${op};"></div></div>`;
+      }
+      return `<div style="width:100%;height:100%;background:${this.esc(p.color || '#e94560')};border-radius:${this.esc(radiusCss)};opacity:${op};${clip ? 'clip-path:'+this.esc(clip)+';-webkit-clip-path:'+this.esc(clip)+';' : ''}"></div>`;
     }
     if (typeof RipleyInteractive !== 'undefined' && RipleyInteractive.controlHTML && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard', 'scanner-input'].includes(w.type)) {
       return RipleyInteractive.controlHTML(w, this._previewLayout ? this._previewLayout() : this.currentLayout);
@@ -3462,8 +3480,8 @@ const Editor = {
     // Shape widget. Matches the player runtime's props (player.js
     // `w.widget_type === 'rectangle'` branch): color, shape_mode,
     // radius, radius_tl/tr/br/bl, opacity, line_thickness.
-    if (type === 'rectangle') return { ...base, w: 30, h: 20, props: { color: '#e94560', shape_mode: 'rectangle', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0, opacity: 100, line_thickness: 6 } };
-    if (type === 'line') return { ...base, w: 40, h: 4, props: { color: '#ffffff' } };
+    if (type === 'rectangle') return { ...base, w: 30, h: 20, props: { color: '#e94560', shape_mode: 'rectangle', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0, opacity: 100, line_thickness: 6, line_orientation: 'horizontal' } };
+    if (type === 'line' || type === 'divider' || type === 'rule' || type === 'separator') return { ...base, type: 'rectangle', w: 40, h: 4, props: { color: '#ffffff', shape_mode: 'line', shape: 'line', line_thickness: 3, line_orientation: 'horizontal', opacity: 100 } };
     if (type === 'code' || type === 'qr' || type === 'barcode') return { ...base, w: 16, h: 16, props: { text: 'SCREENTRA', source: 'static', symbology: type === 'barcode' ? 'code128' : 'qr', color: '#000000', background: '#ffffff', ecc: 'M' } };
     // Interactive widgets
     if (type === 'button') return { ...base, w: 24, h: 10, props: { label: 'Go to layout', targetPageId: '', style: 'primary', action: 'page_switch', opacity: 100 } };
@@ -5068,6 +5086,7 @@ const Editor = {
         <div class="prop-group"><label>Per-corner radius (px)</label><div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;"><label style="font-size:.8em;">Top left<input type="number" data-prop="radius_tl" value="${this.esc(String(p.radius_tl == null ? (p.radius == null ? 0 : p.radius) : p.radius_tl))}" min="0" max="999" class="text-input" style="width:100%;padding:6px;"></label><label style="font-size:.8em;">Top right<input type="number" data-prop="radius_tr" value="${this.esc(String(p.radius_tr == null ? (p.radius == null ? 0 : p.radius) : p.radius_tr))}" min="0" max="999" class="text-input" style="width:100%;padding:6px;"></label><label style="font-size:.8em;">Bottom right<input type="number" data-prop="radius_br" value="${this.esc(String(p.radius_br == null ? (p.radius == null ? 0 : p.radius) : p.radius_br))}" min="0" max="999" class="text-input" style="width:100%;padding:6px;"></label><label style="font-size:.8em;">Bottom left<input type="number" data-prop="radius_bl" value="${this.esc(String(p.radius_bl == null ? (p.radius == null ? 0 : p.radius) : p.radius_bl))}" min="0" max="999" class="text-input" style="width:100%;padding:6px;"></label></div><small class="tpl-field-help">Changing Corner Radius sets all four corners to the same value.</small></div>
         <div class="prop-group"><label>Opacity (%)</label><input type="number" data-prop="opacity" value="${this.esc(String(p.opacity == null ? 100 : p.opacity))}" min="0" max="100" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
         <div class="prop-group"><label>Line Thickness (px, line mode only)</label><input type="number" data-prop="line_thickness" value="${this.esc(String(p.line_thickness == null ? 6 : p.line_thickness))}" min="1" max="100" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
+        <div class="prop-group"><label>Line orientation</label><select data-prop="line_orientation" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="horizontal" ${(p.line_orientation || 'horizontal') === 'horizontal' ? 'selected' : ''}>Horizontal</option><option value="vertical" ${p.line_orientation === 'vertical' ? 'selected' : ''}>Vertical</option></select></div>
       `;
     } else if (w.type === 'button') {
       // Build the layout-target dropdown from this.layouts (every layout

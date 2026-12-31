@@ -8,13 +8,13 @@ The browser catalog is `static/js/element-registry.js`. Each element declares ca
 
 | Capability | Meaning |
 | --- | --- |
-| `printable` / `labelSafe` | Static 1-bit output (text, line, rectangle, image, 2D/3D code, date/time) |
+| `printable` / `labelSafe` | Static 1-bit output (text, rectangle/shape, image, 2D/3D code, date/time) |
 | `dataBind` | Content can be static text or a data-table field / built-in, with prefix, suffix, and format |
 | `layout` / `page` / `widgetTemplate` / `hallPass` | Which editors may offer the element |
 | `live` | Video, camera, weather, and other non-printable feeds |
 | `interactive` | Kiosk form controls |
 
-Palettes call `ElementRegistry.forMode(mode)`. Label mode hides live and interactive widgets. When a label is open, the Templates sidebar palette lists only those label elements and uses the same visual builder as widget templates, locked to the printable paper size. Widget-template mode keeps the native visual builder and adds the **2D/3D code** element. Layout mode keeps the existing display widgets and adds line and 2D/3D code. The legacy Labels page is retired; `#labels` and `?page=labels` open Templates → Label. Auto-generate is no longer a UI path; `POST /api/label-templates/auto-generate` remains for API clients.
+Palettes call `ElementRegistry.forMode(mode)`. Label mode hides live and interactive widgets. When a label is open, the Templates sidebar palette lists only those label elements and uses the same visual builder as widget templates, locked to the printable paper size. Widget-template mode keeps the native visual builder and adds the **2D/3D code** element. Layout mode keeps the existing display widgets and adds 2D/3D code. Dividers use Shape in line mode (`shape_mode: "line"`), with color, thickness, and horizontal/vertical orientation. The legacy Labels page is retired; `#labels` and `?page=labels` open Templates → Label. Auto-generate is no longer a UI path; `POST /api/label-templates/auto-generate` remains for API clients.
 
 The server widget-type list stays in `src/widget_registry.rs`. Wire strings are never renamed.
 
@@ -44,7 +44,7 @@ On load, stored `qr` and `barcode` widgets convert to `code` with symbology QR o
 
 `GET /api/label-templates/{id}` converts stored templates in memory:
 
-- Alias types (`border`, `divider`, `header`, `qrcode`, …) become the shared wire strings.
+- Alias types (`border`, `divider`, `header`, `qrcode`, …) become the shared wire strings. `line`, `divider`, `rule`, and `separator` become Shape (`rectangle`) with `shape_mode: "line"`.
 - Bindings copy onto widget props when those props are not already bound.
 - Conversion is idempotent and does not overwrite later inspector edits.
 
@@ -56,4 +56,4 @@ Label-mode defaults for missing text props: Text 21 printer dots and bold, Date/
 
 ## Older players
 
-New layout widgets (`line`, `code`) and optional props (`source`, `symbology`, `autofit`, …) are extra JSON. Older players ignore unknown widget types, so a layout that has been re-saved with `code` needs the updated player page from this server. Unsaved layouts that still store `qr` or `barcode` keep playing on older player pages. The player scripts themselves do not need a client-package update: displays load `player.html` from the server.
+New layout widgets (`code`) and optional props (`source`, `symbology`, `shape_mode`, `autofit`, …) are extra JSON. Older players ignore unknown widget types, so a layout that has been re-saved with `code` needs the updated player page from this server. Unsaved layouts that still store `qr` or `barcode` keep playing on older player pages. The player scripts themselves do not need a client-package update: displays load `player.html` from the server.
