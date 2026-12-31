@@ -87,6 +87,7 @@
               <label>Data source <select id="templates-label-table" title="Data table used when an element binds to a field"><option value="">None</option></select></label>
               <label>Rotation <select id="templates-label-rot"><option value="0">0°</option><option value="90">90°</option></select></label>
               <label><input type="checkbox" id="templates-label-mono"> Monochrome preview</label>
+              <label><input type="checkbox" id="templates-label-snap-safe" checked> Snap to safe area</label>
               <button type="button" class="btn btn-secondary btn-sm" id="templates-label-preview">Preview with sample</button>
               <button type="button" class="btn btn-secondary btn-sm" id="templates-label-rollback" hidden>Restore original</button>
             </span>
@@ -327,6 +328,7 @@
     tableSel.innerHTML = '<option value="">None</option>' + S.tables.map((t) => `<option value="${esc(t.id)}" ${converted.table_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
     document.getElementById('templates-label-rot').value = Number(converted.rotation) === 90 ? '90' : '0';
     document.getElementById('templates-label-mono').checked = converted.monochrome_preview !== false;
+    applyLabelSnapToggle(converted);
     const rollback = document.getElementById('templates-label-rollback');
     if (rollback) rollback.hidden = !(converted.options && converted.options.legacy_label_snapshot);
     applyLabelCanvas((converted.widgets || []).map((wd) => Object.assign({}, wd)));
@@ -344,6 +346,7 @@
           <label>Data source <select id="templates-label-table" title="Data table used when an element binds to a field"><option value="">None</option></select></label>
           <label>Rotation <select id="templates-label-rot"><option value="0">0°</option><option value="90">90°</option></select></label>
           <label><input type="checkbox" id="templates-label-mono"> Monochrome preview</label>
+          <label><input type="checkbox" id="templates-label-snap-safe" checked> Snap to safe area</label>
           <button type="button" class="btn btn-secondary btn-sm" id="templates-label-preview">Preview with sample</button>
           <button type="button" class="btn btn-secondary btn-sm" id="templates-label-rollback" hidden>Restore original</button>
         </div>
@@ -358,8 +361,37 @@
       if (preview) form.appendChild(preview);
     }
     tools.hidden = false;
+    ensureSnapSafeControl(tools);
     const sharedTools = document.querySelector('#templates-shared-editor #templates-label-tools');
     if (sharedTools && sharedTools !== tools) sharedTools.hidden = true;
+  }
+
+  function ensureSnapSafeControl(tools) {
+    if (!tools || document.getElementById('templates-label-snap-safe')) return;
+    const html = '<label><input type="checkbox" id="templates-label-snap-safe" checked> Snap to safe area</label>';
+    const mono = document.getElementById('templates-label-mono');
+    if (mono && mono.closest('label')) mono.closest('label').insertAdjacentHTML('afterend', html);
+    else tools.insertAdjacentHTML('beforeend', html);
+  }
+
+  function readLabelSnapToSafeArea(label) {
+    if (window.LabelSafeSnap) return LabelSafeSnap.readSnapToSafeArea(label && label.options);
+    return !(label && label.options && label.options.snap_to_safe_area === false);
+  }
+
+  function writeLabelSnapToSafeArea(label, enabled) {
+    if (!label) return;
+    label.options = window.LabelSafeSnap
+      ? LabelSafeSnap.writeSnapToSafeArea(label.options, enabled)
+      : Object.assign({}, label.options || {}, { snap_to_safe_area: !!enabled });
+  }
+
+  function applyLabelSnapToggle(label) {
+    const on = readLabelSnapToSafeArea(label);
+    const box = document.getElementById('templates-label-snap-safe');
+    if (box) box.checked = on;
+    if (app() && app().setLabelSnapToSafeArea) app().setLabelSnapToSafeArea(on);
+    return on;
   }
 
   function currentLabelSize() {
@@ -384,7 +416,12 @@
       : ((S.current.label.widgets || []).map((wd) => Object.assign({}, wd))));
     S.current.label.widgets = nextWidgets;
     if (app() && app().openLabelVisualEditor) {
-      app().openLabelVisualEditor({ name: (document.getElementById('tpl-name') && document.getElementById('tpl-name').value) || S.current.label.name, canvas: { width: w, height: h }, widgets: nextWidgets });
+      app().openLabelVisualEditor({
+        name: (document.getElementById('tpl-name') && document.getElementById('tpl-name').value) || S.current.label.name,
+        canvas: { width: w, height: h },
+        widgets: nextWidgets,
+        snapToSafeArea: readLabelSnapToSafeArea(S.current.label),
+      });
     }
   }
 
@@ -651,6 +688,13 @@
       S.dirty = true;
       if (app() && app()._renderTemplateCanvas) app()._renderTemplateCanvas();
     };
+    const snapSafe = document.getElementById('templates-label-snap-safe');
+    if (snapSafe) snapSafe.onchange = () => {
+      if (!S.current || S.current.type !== 'label') return;
+      writeLabelSnapToSafeArea(S.current.label, snapSafe.checked);
+      S.dirty = true;
+      if (app() && app().setLabelSnapToSafeArea) app().setLabelSnapToSafeArea(snapSafe.checked);
+    };
     const preview = document.getElementById('templates-label-preview');
     if (preview) preview.onclick = previewLabel;
     const rollback = document.getElementById('templates-label-rollback');
@@ -690,7 +734,9 @@
         monochrome_preview: document.getElementById('templates-label-mono').checked,
         widgets,
         bindings: window.ElementRegistry ? ElementRegistry.bindingsFromWidgets(widgets) : (label.bindings || []),
-        options: label.options || {},
+        options: (window.LabelSafeSnap
+          ? LabelSafeSnap.writeSnapToSafeArea(label.options, document.getElementById('templates-label-snap-safe') ? document.getElementById('templates-label-snap-safe').checked : readLabelSnapToSafeArea(label))
+          : Object.assign({}, label.options || {}, { snap_to_safe_area: document.getElementById('templates-label-snap-safe') ? document.getElementById('templates-label-snap-safe').checked : true })),
       });
     } else if (S.current.type === 'hall_pass') {
       const hall = S.current.hall;

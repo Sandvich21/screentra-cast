@@ -131,6 +131,8 @@ async function withPage(origin, fn) {
         locked: App._tplLockedCanvas,
         resize: !!document.querySelector('#tpl-preview .tpl-canvas-resize-handle'),
         safe: !!document.querySelector('.tpl-label-safe'),
+        snapToggle: document.getElementById('templates-label-snap-safe'),
+        snapOn: !!(document.getElementById('templates-label-snap-safe') && document.getElementById('templates-label-snap-safe').checked),
         handles: document.querySelectorAll('.tpl-resize-handle').length,
         widgets: App.collectLabelVisualWidgets(),
         scale: App._tplDotScale,
@@ -142,6 +144,8 @@ async function withPage(origin, fn) {
       assert.deepStrictEqual(opened.locked, { width: 306, height: 991 });
       assert.strictEqual(opened.resize, false, 'label canvas has no free resize handle');
       assert.ok(opened.safe, 'printable safe area is shown');
+      assert.ok(opened.snapToggle, 'snap to safe area toggle is on the label options bar');
+      assert.strictEqual(opened.snapOn, true, 'templates without the setting default snap-to-safe-area on');
       assert.ok(opened.handles >= 8, 'visual builder handles are present');
       assert.ok(opened.scale > 0, 'printable-dot scale is recorded');
       assert.ok(Math.abs(opened.widgets[0].x - 5) < 0.05, 'loaded x stays a percent of the printable canvas');
@@ -194,6 +198,7 @@ async function withPage(origin, fn) {
       assert.ok(resizedEl.el.x + resizedEl.el.width <= resizedEl.canvas.width + 0.01, 'resize is clamped to printable width');
       assert.ok(resizedEl.el.y + resizedEl.el.height <= resizedEl.canvas.height + 0.01, 'resize is clamped to printable height');
 
+      await session.evaluate(`(() => { const snap = document.getElementById('templates-label-snap-safe'); snap.checked = false; snap.dispatchEvent(new Event('change')); })()`);
       await session.evaluate(`document.getElementById('tpl-page-save').click()`);
       const waitSave = Date.now();
       while (Date.now() - waitSave < 4000 && !lastPatch) {
@@ -202,6 +207,7 @@ async function withPage(origin, fn) {
       assert.ok(lastPatch, 'save sends a PATCH payload');
       assert.strictEqual(lastPatch.size_id, 'dk-1202');
       assert.strictEqual(Number(lastPatch.rotation), 90);
+      assert.strictEqual(lastPatch.options && lastPatch.options.snap_to_safe_area, false, 'toggle persists on the label template options');
       assert.ok(Array.isArray(lastPatch.widgets) && lastPatch.widgets.length >= 1);
       const saved = lastPatch.widgets[0];
       assert.ok(saved.w > 0 && saved.w <= 100 && saved.h > 0 && saved.h <= 100, 'saved geometry is percent of the printable canvas');
