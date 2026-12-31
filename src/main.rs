@@ -69,6 +69,7 @@ mod printing;
 mod page_templates;
 mod widget_registry;
 mod code_symbol;
+mod line_shape;
 
 use crate::api::{
     configured_repository_backend, router, ClientRepository, RuntimeState,

@@ -29,10 +29,8 @@
       defaults: { text: 'Text', content: 'Text', font_size: 18, align: 'left', source: 'static' } },
     { id: 'image', label: 'Image', icon: '🖼️', widgetType: 'image', capabilities: caps(['printable', 'labelSafe', 'layout', 'page', 'widgetTemplate', 'hallPass']),
       defaults: { url: '', src: '', fit: 'contain' } },
-    { id: 'rectangle', label: 'Rectangle', icon: '⬛', widgetType: 'rectangle', capabilities: caps(['printable', 'labelSafe', 'layout', 'page', 'widgetTemplate', 'hallPass']),
-      defaults: { fill: false, color: '#000000', shape_mode: 'rectangle' } },
-    { id: 'line', label: 'Line', icon: '―', widgetType: 'line', capabilities: caps(['printable', 'labelSafe', 'layout', 'page', 'hallPass']),
-      defaults: { color: '#000000' } },
+    { id: 'rectangle', label: 'Shape', icon: '⬛', widgetType: 'rectangle', capabilities: caps(['printable', 'labelSafe', 'layout', 'page', 'widgetTemplate', 'hallPass']),
+      defaults: { fill: false, color: '#000000', shape_mode: 'rectangle', shape: 'rectangle' } },
     { id: 'code', label: '2D/3D code', icon: '▦', widgetType: 'code', capabilities: caps(['printable', 'labelSafe', 'dataBind', 'layout', 'page', 'widgetTemplate', 'hallPass']),
       defaults: { text: 'SCREENTRA', source: 'static', symbology: 'qr', color: '#000000', background: '#ffffff', ecc: 'M', quiet_zone: true, quiet_zone_size: 4 } },
     { id: 'datetime', label: 'Date/time', icon: '📅', widgetType: 'datetime', capabilities: caps(['printable', 'labelSafe', 'dataBind', 'layout', 'page']),
@@ -61,7 +59,7 @@
 
   const ALIASES = {
     border: 'rectangle', box: 'rectangle', frame: 'rectangle', rect: 'rectangle',
-    divider: 'line', rule: 'line', separator: 'line',
+    line: 'rectangle', divider: 'rectangle', rule: 'rectangle', separator: 'rectangle',
     header: 'text', title: 'text', spec: 'text', spec_line: 'text', character: 'text',
     character_line: 'text', field: 'text', label_text: 'text',
     qrcode: 'code', qr_code: 'code', qr: 'code',
@@ -127,6 +125,13 @@
   function defaultProps(type, mode) {
     const el = get(type);
     const props = Object.assign({}, (el && el.defaults) || {});
+    if (isLineType(type)) {
+      props.shape_mode = 'line';
+      props.shape = 'line';
+      props.line_orientation = 'horizontal';
+      props.line_thickness = 3;
+      props.color = mode === 'label' ? '#000000' : '#ffffff';
+    }
     if (mode === 'label') {
       const extra = LABEL_TEXT_DEFAULTS[canonical(type)];
       if (extra) Object.assign(props, extra);
@@ -194,6 +199,33 @@
     return (widgets || []).map(convertCodeWidget);
   }
 
+  function isLineType(type) {
+    const raw = String(type || '').toLowerCase();
+    return raw === 'line' || raw === 'divider' || raw === 'rule' || raw === 'separator';
+  }
+
+  function convertLineWidget(widget) {
+    const next = Object.assign({}, widget, { props: Object.assign({}, (widget && widget.props) || {}) });
+    const raw = String((widget && (widget.widget_type || widget.type)) || '');
+    if (!isLineType(raw)) return next;
+    next.widget_type = 'rectangle';
+    if (next.type) next.type = 'rectangle';
+    next.props.shape_mode = 'line';
+    next.props.shape = next.props.shape || 'line';
+    if (!next.props.line_orientation) next.props.line_orientation = 'horizontal';
+    if (next.props.color == null || next.props.color === '') next.props.color = '#ffffff';
+    if (next.props.line_thickness == null) next.props.line_thickness = 3;
+    return next;
+  }
+
+  function convertLineWidgets(widgets) {
+    return (widgets || []).map(convertLineWidget);
+  }
+
+  function convertLegacyWidgets(widgets) {
+    return convertLineWidgets(convertCodeWidgets(widgets));
+  }
+
   function convertLegacyLabel(template, fields) {
     const src = template || {};
     const fieldById = {};
@@ -202,9 +234,11 @@
     const byId = {};
     bindings.forEach((b) => { if (b && b.widget_id) byId[b.widget_id] = b; });
     const widgets = (src.widgets || []).map((w) => {
-      const next = convertCodeWidget(Object.assign({}, w, { props: Object.assign({}, w.props || {}) }));
+      const next = convertLineWidget(convertCodeWidget(Object.assign({}, w, { props: Object.assign({}, w.props || {}) })));
       const raw = w.widget_type || w.type || 'text';
-      if (next.widget_type !== 'code') next.widget_type = canonical(raw);
+      if (next.widget_type !== 'code' && next.widget_type !== 'rectangle') next.widget_type = canonical(raw);
+      else if (next.widget_type !== 'code' && isLineType(raw)) next.widget_type = 'rectangle';
+      else if (next.widget_type !== 'code') next.widget_type = canonical(raw);
       const binding = byId[w.id];
       if (binding) next.props = applyBinding(next.props, binding, binding.field_id ? fieldById[binding.field_id] : next.props.field_key);
       if (next.props.field_id && !next.props.field_key && fieldById[next.props.field_id]) {
@@ -230,7 +264,8 @@
     CAP, ELEMENTS, ALIASES, canonical, get, forMode, paletteHtml, defaultProps,
     LABEL_TEXT_DEFAULTS, labelFontSize, labelBold,
     supportsDataBind, isLabelSafe, bindingFromProps, bindingsFromWidgets,
-    applyBinding, convertLegacyLabel, convertCodeWidget, convertCodeWidgets, displayText,
+    applyBinding, convertLegacyLabel, convertCodeWidget, convertCodeWidgets,
+    isLineType, convertLineWidget, convertLineWidgets, convertLegacyWidgets, displayText,
   };
   root.ElementRegistry = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

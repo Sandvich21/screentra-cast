@@ -24,12 +24,12 @@ assert(read('static/js/templates-page.js').includes('applyLabelCanvas'), 'label 
 assert(read('static/js/app.js').includes('openLabelVisualEditor'), 'labels reuse the widget visual builder');
 assert(read('static/js/canvas-host.js').includes('_fitBoard'), 'shared canvas fits the stage');
 assert(read('static/js/canvas-host.js').includes("this.mode === 'label'"), 'label canvas uses printable-dot scaling');
-assert(read('static/index.html').includes('templates-page.js?v=20261231-label-safe-snap'), 'templates page cache bust');
-assert(read('static/index.html').includes('element-registry.js?v=20261230-2d3d-code'), 'element registry cache bust');
+assert(read('static/index.html').includes('templates-page.js?v=20261231-line-shape-safe-snap'), 'templates page cache bust');
+assert(read('static/index.html').includes('element-registry.js?v=20261231-line-shape'), 'element registry cache bust');
 assert(read('static/js/templates-page.js').includes('labelFontSize'), 'label canvas falls back to the shared label font size');
 assert(read('static/js/element-registry.js').includes('font_size: 21'), 'label text default is 21 printer dots');
 assert(read('static/index.html').includes('canvas-host.js?v=20261230-label-print-match'), 'canvas host cache bust');
-assert(read('static/index.html').includes('app.js?v=20261231-label-safe-snap'), 'app cache bust');
+assert(read('static/index.html').includes('app.js?v=20261231-line-shape-safe-snap'), 'app cache bust');
 assert(read('static/js/app.js').includes('font_size') && read('static/js/app.js').includes('_tplDotScale'), 'label editor scales saved font_size dots onto the canvas');
 assert(read('static/js/app.js').includes('this._tplDotScale = scale'), 'label canvas records the printable-dot scale');
 assert(read('static/js/templates-page.js').includes('submitted_at'), 'built-in values');

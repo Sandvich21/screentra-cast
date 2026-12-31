@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Line is now Shape in line mode.** The separate Line palette item is gone from layouts, layout pages, labels, hall-pass badges, and print. Dividers use the Shape/Rectangle element with `shape_mode: "line"`. Line mode keeps color, thickness, and horizontal/vertical orientation. Aliases `divider`, `rule`, and `separator` create a Shape in line mode. Migration `0048_line_widget_to_shape` rewrites stored `line` widgets to `rectangle` with `shape_mode: "line"`, keeping color and position. The editor, player, and label/print renderers also convert leftover `line` widgets on load. The player still draws a legacy `widget_type: "line"` payload if conversion is skipped.
+
 ### Added
 
 - **Snap to safe area in the label editor.** Templates → Label has a **Snap to safe area** toggle on the label options bar next to paper size, rotation, and monochrome preview. It defaults on. While it is on, dragging or resizing an element snaps that element's edges to the dashed 4% safe-area guides when they come within a few screen pixels, with the threshold scaled by the canvas zoom. Turning it off leaves the existing grid snap unchanged. The choice is stored per template in `options.snap_to_safe_area`; templates saved without the key load with snapping on. The setting is editor-only and does not change preview or print output.

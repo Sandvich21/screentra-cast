@@ -355,6 +355,9 @@ fn draw_widget_bw(
     fields: &PassFields,
     spec: &RenderSpec,
 ) -> Result<(), String> {
+    let mut converted = widget.clone();
+    crate::line_shape::convert_widget(&mut converted);
+    let widget = &converted;
     let kind = widget
         .get("widget_type")
         .or_else(|| widget.get("type"))
@@ -381,10 +384,14 @@ fn draw_widget_bw(
     let props = widget.get("props").cloned().unwrap_or(Value::Null);
     match kind {
         "rectangle" | "rect" => {
-            let fill = props.get("fill").and_then(Value::as_bool).unwrap_or(false);
-            draw_rect(canvas, width, height, x, y, w, h, fill);
+            if crate::line_shape::shape_is_line(&props) {
+                draw_shape_line(canvas, width, height, x, y, w, h, &props);
+            } else {
+                let fill = props.get("fill").and_then(Value::as_bool).unwrap_or(false);
+                draw_rect(canvas, width, height, x, y, w, h, fill);
+            }
         }
-        "line" => draw_line(canvas, width, height, x, y, x + w, y + h.max(1) - 1),
+        "line" => draw_shape_line(canvas, width, height, x, y, w, h, &props),
         "image" => {
             if let Some(bytes) = fields.route_map.as_deref() {
                 blit_image(canvas, width, height, x, y, w, h, bytes, spec.dither)?;
@@ -460,6 +467,24 @@ fn draw_rect(canvas: &mut [u8], cw: u32, ch: u32, x: i32, y: i32, w: i32, h: i32
                 set_black(canvas, cw, ch, x + dx, y + dy);
             }
         }
+    }
+}
+
+fn draw_shape_line(
+    canvas: &mut [u8],
+    cw: u32,
+    ch: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    props: &Value,
+) {
+    if crate::line_shape::line_orientation(props) == "vertical" {
+        let cx = x + w / 2;
+        draw_line(canvas, cw, ch, cx, y, cx, y + h.max(1) - 1);
+    } else {
+        draw_line(canvas, cw, ch, x, y, x + w, y + h.max(1) - 1);
     }
 }
 

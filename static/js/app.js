@@ -4508,7 +4508,11 @@ ${targetSection}
         const cw = Math.max(1, Number(canvas && canvas.width) || 306);
         const ch = Math.max(1, Number(canvas && canvas.height) || 991);
         return (widgets || []).map((w, idx) => {
-            const type = (window.ElementRegistry && ElementRegistry.canonical(w.widget_type || w.type)) || w.widget_type || w.type || 'text';
+            const converted = window.ElementRegistry && ElementRegistry.convertLineWidget
+                ? ElementRegistry.convertLineWidget({ widget_type: w.widget_type || w.type, type: w.widget_type || w.type, props: w.props || {} })
+                : w;
+            const type = (window.ElementRegistry && ElementRegistry.canonical(converted.widget_type || converted.type || w.widget_type || w.type)) || converted.widget_type || w.widget_type || w.type || 'text';
+            w = Object.assign({}, w, { props: converted.props || w.props || {} });
             return {
                 id: w.id || ('lbl-el-' + idx),
                 type,
@@ -5031,7 +5035,12 @@ ${targetSection}
     fillTemplateForm(preset) {
         const props = (() => { try { return JSON.parse(preset.props_json || '{}'); } catch (e) { return {}; } })();
         this._tplElements = Array.isArray(props.template_elements) ? props.template_elements : [];
-        if (window.ElementRegistry && ElementRegistry.convertCodeWidgets) {
+        if (window.ElementRegistry && ElementRegistry.convertLegacyWidgets) {
+            this._tplElements = this._tplElements.map((el) => {
+                const converted = ElementRegistry.convertLegacyWidgets([{ widget_type: el.type, type: el.type, props: el.props || {} }])[0];
+                return Object.assign({}, el, { type: converted.widget_type || converted.type || el.type, props: converted.props || el.props });
+            });
+        } else if (window.ElementRegistry && ElementRegistry.convertCodeWidgets) {
             this._tplElements = this._tplElements.map((el) => {
                 const converted = ElementRegistry.convertCodeWidget({ widget_type: el.type, type: el.type, props: el.props || {} });
                 return Object.assign({}, el, { type: converted.widget_type || el.type, props: converted.props || el.props });
@@ -5273,7 +5282,15 @@ ${targetSection}
             const canvas = this._normalTemplateCanvasSize();
             const isCode = type === 'code' || type === 'qr' || type === 'barcode';
             base.width = isCode ? Math.round(canvas.width * 0.28) : Math.round(canvas.width * 0.7);
-            base.height = type === 'line' ? 8 : (isCode ? Math.round(canvas.width * 0.28) : 36);
+            const lineLike = type === 'line' || type === 'divider' || type === 'rule' || type === 'separator';
+            if (lineLike) {
+                base.type = 'rectangle';
+                defaults.shape_mode = 'line';
+                defaults.shape = 'line';
+                defaults.line_orientation = defaults.line_orientation || 'horizontal';
+                defaults.line_thickness = defaults.line_thickness == null ? 3 : defaults.line_thickness;
+            }
+            base.height = lineLike ? 8 : (isCode ? Math.round(canvas.width * 0.28) : 36);
             base.props = Object.assign({
                 text: type === 'text' ? 'Text' : (defaults.text || ''),
                 font_size: type === 'datetime' ? 19 : 21,
@@ -5458,7 +5475,10 @@ ${targetSection}
         const shape = ['square', 'rounded'].includes(props.shape) ? 'rectangle' : (props.shape || 'rectangle');
         const baseRadius = Number(props.radius ?? 0) || 0;
         const radiusCss = shape === 'circle' ? '50%' : (shape === 'pill' ? '999px' : `${Number(props.radius_tl ?? baseRadius)||0}px ${Number(props.radius_tr ?? baseRadius)||0}px ${Number(props.radius_br ?? baseRadius)||0}px ${Number(props.radius_bl ?? baseRadius)||0}px`);
-        const shapeExtra = shape === 'line' || el.type === 'line' ? 'height:6px;' : '';
+        const lineMode = shape === 'line' || props.shape_mode === 'line' || el.type === 'line';
+        const lineVertical = props.line_orientation === 'vertical';
+        const lineThickness = Number(props.line_thickness == null ? (el.type === 'line' ? 3 : 6) : props.line_thickness) || 6;
+        const shapeExtra = lineMode ? (lineVertical ? `width:${lineThickness}px;` : `height:${lineThickness}px;`) : '';
         const scale = this._tplCanvasScale();
         const labelMode = this._tplIsLabelMode();
         const fontDots = Number(props.font_size) || (labelMode ? (window.ElementRegistry ? ElementRegistry.labelFontSize(el.type) : (el.type === 'datetime' ? 19 : 21)) : 24);
@@ -5468,11 +5488,16 @@ ${targetSection}
         const colorStyle = (el.type === 'text' || el.type === 'variable_text' || el.type === 'variable_icon' || el.type === 'datetime') ? `color:${esc(textColor)};font-size:${fontPx}px;font-weight:${bold ? '700' : '400'};text-align:${esc(props.align || (labelMode ? 'left' : 'center'))};` : '';
         const rawShapeOpacity = Number(props.opacity ?? 100);
         const shapeOpacity = Number.isFinite(rawShapeOpacity) ? (rawShapeOpacity >= 0 && rawShapeOpacity <= 1 ? rawShapeOpacity : Math.max(0, Math.min(100, rawShapeOpacity)) / 100) : 1;
-        const rectFill = labelMode ? (props.fill ? (props.color || '#000000') : 'transparent') : (props.color || '#1e293b');
-        const rectBorder = labelMode && !props.fill ? 'box-shadow:inset 0 0 0 2px #000;' : '';
-        const shapeFill = el.type === 'rectangle' ? `<span class="tpl-visual-shape-fill" style="position:absolute;inset:0;background:${esc(rectFill)};opacity:${shapeOpacity};border-radius:${radiusCss};${shapeExtra}${rectBorder}"></span>` : '';
+        const rectFill = lineMode ? (props.color || (labelMode ? '#000000' : '#1e293b')) : (labelMode ? (props.fill ? (props.color || '#000000') : 'transparent') : (props.color || '#1e293b'));
+        const rectBorder = !lineMode && labelMode && !props.fill ? 'box-shadow:inset 0 0 0 2px #000;' : '';
+        const lineFillStyle = lineMode
+            ? (lineVertical
+                ? `position:absolute;top:0;bottom:0;left:50%;width:${lineThickness}px;margin-left:-${lineThickness / 2}px;background:${esc(rectFill)};opacity:${shapeOpacity};`
+                : `position:absolute;left:0;right:0;top:50%;height:${lineThickness}px;margin-top:-${lineThickness / 2}px;background:${esc(rectFill)};opacity:${shapeOpacity};`)
+            : `position:absolute;inset:0;background:${esc(rectFill)};opacity:${shapeOpacity};border-radius:${radiusCss};${rectBorder}`;
+        const shapeFill = (el.type === 'rectangle' || el.type === 'line') ? `<span class="tpl-visual-shape-fill" style="${lineFillStyle}"></span>` : '';
         const drawX = x * scale, drawY = y * scale, drawW = (Number(el.width)||120) * scale, drawH = (Number(el.height)||80) * scale;
-        const style = `left:${drawX}px; top:${drawY}px; width:${drawW}px; height:${drawH}px; z-index:${Number(el.z)||0}; ${shapeExtra} border-radius:${radiusCss}; ${colorStyle}`;
+        const style = `left:${drawX}px; top:${drawY}px; width:${drawW}px; height:${drawH}px; z-index:${Number(el.z)||0}; border-radius:${radiusCss}; ${colorStyle}`;
         const cls = ['tpl-visual-element', 'output-only', ghost ? 'repeat-ghost' : '', (!ghost && el.id === this._tplSelectedElementId) ? 'selected' : ''].filter(Boolean).join(' ');
         const handles = (!ghost && el.id === this._tplSelectedElementId) ? '<span class="tpl-resize-handle nw" data-resize="nw"></span><span class="tpl-resize-handle n" data-resize="n"></span><span class="tpl-resize-handle ne" data-resize="ne"></span><span class="tpl-resize-handle e" data-resize="e"></span><span class="tpl-resize-handle se" data-resize="se"></span><span class="tpl-resize-handle s" data-resize="s"></span><span class="tpl-resize-handle sw" data-resize="sw"></span><span class="tpl-resize-handle w" data-resize="w"></span>' : '';
         const align = props.align || (labelMode ? 'left' : 'center');
@@ -5668,7 +5693,7 @@ ${targetSection}
 
         // ── Text fields ──
         const textBox = document.getElementById('tpl-text-props');
-        const isText = el.type === 'text' || el.type === 'code' || el.type === 'qr' || el.type === 'barcode' || el.type === 'datetime' || el.type === 'line';
+        const isText = el.type === 'text' || el.type === 'code' || el.type === 'qr' || el.type === 'barcode' || el.type === 'datetime';
         const isVariable = ['variable_text','variable_icon','variable','date'].includes(el.type);
         if (textBox) {
             if (isText && this._tplIsLabelMode()) {
@@ -5956,9 +5981,23 @@ ${targetSection}
         if (this._tplIsLabelMode() && el.type === 'rectangle') {
             const shapeBoxLabel = document.getElementById('tpl-shape-props');
             if (shapeBoxLabel) {
-                shapeBoxLabel.innerHTML = `<div class="tpl-element-row full"><label><input type="checkbox" id="insp-fill" data-tpl-prop="fill" ${props.fill ? 'checked' : ''}> Fill rectangle</label></div>`;
+                const lineMode = props.shape_mode === 'line' || props.shape === 'line';
+                shapeBoxLabel.innerHTML = `<div class="tpl-element-row"><label>Shape<select id="insp-shape" data-tpl-prop="shape_mode"><option value="rectangle" ${lineMode ? '' : 'selected'}>Rectangle</option><option value="line" ${lineMode ? 'selected' : ''}>Line / Divider</option></select></label></div>`
+                    + (lineMode
+                        ? `<div class="tpl-element-row"><label>Orientation<select id="insp-line-orient" data-tpl-prop="line_orientation"><option value="horizontal" ${(props.line_orientation || 'horizontal') === 'horizontal' ? 'selected' : ''}>Horizontal</option><option value="vertical" ${props.line_orientation === 'vertical' ? 'selected' : ''}>Vertical</option></select></label><label>Thickness<input type="number" min="1" max="100" data-tpl-prop="line_thickness" value="${Number(props.line_thickness == null ? 3 : props.line_thickness)}"></label></div><div class="tpl-element-row"><label>Color<input type="color" data-tpl-prop="color" value="${esc(props.color || '#000000')}"></label></div>`
+                        : `<div class="tpl-element-row full"><label><input type="checkbox" id="insp-fill" data-tpl-prop="fill" ${props.fill ? 'checked' : ''}> Fill rectangle</label></div>`);
                 const fill = shapeBoxLabel.querySelector('#insp-fill');
                 if (fill) fill.onchange = () => { el.props.fill = fill.checked; this._renderTemplateCanvas(); if (window.TemplatesPage && TemplatesPage.markLabelDirty) TemplatesPage.markLabelDirty(); };
+                shapeBoxLabel.querySelectorAll('[data-tpl-prop]').forEach((inp) => {
+                    inp.onchange = () => {
+                        const k = inp.dataset.tplProp;
+                        el.props[k] = inp.type === 'number' ? Number(inp.value) || 0 : inp.value;
+                        if (k === 'shape_mode') el.props.shape = inp.value;
+                        this._renderTemplateCanvas();
+                        this._renderTemplateElementProps();
+                        if (window.TemplatesPage && TemplatesPage.markLabelDirty) TemplatesPage.markLabelDirty();
+                    };
+                });
             }
             setDetailsOpen('tpl-shape-section', true);
         }
@@ -5967,7 +6006,8 @@ ${targetSection}
                 // Label rectangles keep the printable fill toggle from the shared inspector.
             } else if (isShape) {
                 shapeBox.innerHTML = `
-                  <div class="tpl-element-row"><label>Shape<select data-tpl-prop="shape"><option value="rectangle" ${['rectangle','square','rounded'].includes(props.shape || 'rectangle') ? 'selected' : ''}>Rectangle</option><option value="pill" ${props.shape === 'pill' ? 'selected' : ''}>Pill/Capsule</option><option value="circle" ${props.shape === 'circle' ? 'selected' : ''}>Circle/Oval</option><option value="line" ${props.shape === 'line' ? 'selected' : ''}>Divider Line</option></select></label><label>Color<input type="color" data-tpl-prop="color" value="${esc(props.color||'#1e293b')}"></label></div>
+                  <div class="tpl-element-row"><label>Shape<select data-tpl-prop="shape"><option value="rectangle" ${['rectangle','square','rounded'].includes(props.shape || 'rectangle') ? 'selected' : ''}>Rectangle</option><option value="pill" ${props.shape === 'pill' ? 'selected' : ''}>Pill/Capsule</option><option value="circle" ${props.shape === 'circle' ? 'selected' : ''}>Circle/Oval</option><option value="line" ${props.shape === 'line' || props.shape_mode === 'line' ? 'selected' : ''}>Divider Line</option></select></label><label>Color<input type="color" data-tpl-prop="color" value="${esc(props.color||'#1e293b')}"></label></div>
+                  ${(props.shape === 'line' || props.shape_mode === 'line') ? `<div class="tpl-element-row"><label>Orientation<select data-tpl-prop="line_orientation"><option value="horizontal" ${(props.line_orientation || 'horizontal') === 'horizontal' ? 'selected' : ''}>Horizontal</option><option value="vertical" ${props.line_orientation === 'vertical' ? 'selected' : ''}>Vertical</option></select></label><label>Thickness<input type="number" min="1" max="100" data-tpl-prop="line_thickness" value="${Number(props.line_thickness == null ? 6 : props.line_thickness)}"></label></div>` : ''}
                   <div class="tpl-element-row"><label>Opacity %<input type="number" min="0" max="100" step="1" data-tpl-prop="opacity" value="${Math.max(0,Math.min(100,Number(props.opacity??100)))}"></label></div>
                   <div class="tpl-element-row"><label>All Corners<input type="number" min="0" data-tpl-prop="radius" value="${Number(props.radius??12)||0}"></label></div>
                   <div class="tpl-element-row"><label>Top Left<input type="number" min="0" data-tpl-prop="radius_tl" value="${Number(props.radius_tl??props.radius??12)||0}"></label><label>Top Right<input type="number" min="0" data-tpl-prop="radius_tr" value="${Number(props.radius_tr??props.radius??12)||0}"></label></div>
@@ -5979,7 +6019,9 @@ ${targetSection}
                         const v = inp.type === 'number' ? Number(inp.value)||0 : inp.value;
                         el.props[k] = v;
                         if (k === 'radius') { el.props.radius_tl = v; el.props.radius_tr = v; el.props.radius_br = v; el.props.radius_bl = v; }
+                        if (k === 'shape') el.props.shape_mode = v;
                         this._renderTemplateCanvas();
+                        if (k === 'shape') this._renderTemplateElementProps();
                         this._updateRawPropsView && this._updateRawPropsView();
                     };
                 });

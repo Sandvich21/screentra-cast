@@ -121,5 +121,7 @@ assert.strictEqual(shown.print_template_id({ action: 'submit_page' }), false);
 assert.strictEqual(shown.print_printer_id({ action: 'print_label', print_target: 'printer' }), true);
 assert.strictEqual(shown.line_thickness({ shape_mode: 'circle' }), false);
 assert.strictEqual(shown.line_thickness({ shape_mode: 'line' }), true);
+assert.strictEqual(shown.line_orientation({ shape_mode: 'line' }), true);
+assert.strictEqual(shown.line_orientation({ shape_mode: 'rectangle' }), false);
 assert.strictEqual(shown.allowDecimal({ mode: 'full' }), false);
 assert.strictEqual(shown.slide_duration({ web_type: 'page' }), false);

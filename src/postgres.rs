@@ -268,6 +268,8 @@ const HALL_PASS_MIGRATION: &str = include_str!("../migrations/postgres/0045_hall
 const CAMERA_WIDGET_RTSP_MIGRATION: &str = include_str!("../migrations/postgres/0046_camera_widget_rtsp.sql");
 const SHOW_EMERGENCY_PAGE_MIGRATION: &str =
     include_str!("../migrations/postgres/0047_show_emergency_page.sql");
+const LINE_WIDGET_TO_SHAPE_MIGRATION: &str =
+    include_str!("../migrations/postgres/0048_line_widget_to_shape.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -5402,6 +5404,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0045_hall_pass", HALL_PASS_MIGRATION),
         ("0046_camera_widget_rtsp", CAMERA_WIDGET_RTSP_MIGRATION),
         ("0047_show_emergency_page", SHOW_EMERGENCY_PAGE_MIGRATION),
+        ("0048_line_widget_to_shape", LINE_WIDGET_TO_SHAPE_MIGRATION),
     ]
 }
 
