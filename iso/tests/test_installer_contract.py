@@ -321,6 +321,9 @@ finish
         self.assertIn('verify_boot_files "$TARGET"', s)
         self.assertLess(s.index('verify_boot_files "$TARGET"'), s.rindex('"$TARGET/etc/screentra-cast/install-complete"'))
         self.assertIn('runuser -u _apt', s)
+        self.assertIn('cups cups-client cups-filters', s)
+        self.assertIn('ipp-usb', s)
+        self.assertNotIn('cups-browsed', s)
 
 
 if __name__ == '__main__':

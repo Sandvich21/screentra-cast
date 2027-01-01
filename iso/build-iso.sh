@@ -185,6 +185,12 @@ dosfstools
 e2fsprogs
 rsync
 wlr-randr
+cups
+cups-client
+cups-filters
+cups-filters-core-drivers
+cups-core-drivers
+ipp-usb
 PACKAGES
 
 log "building Debian $DEBIAN_SUITE $ARCH ISO"

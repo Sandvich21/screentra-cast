@@ -8610,6 +8610,9 @@ pub(crate) struct ClientRegisterRequest {
     /// True when this player can show emergency overlays. Older clients omit it.
     #[serde(default)]
     pub(crate) emergency: Option<bool>,
+    /// True when the player reports a localhost CUPS instance. Older clients omit it.
+    #[serde(default)]
+    pub(crate) cups_ready: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Clone)]

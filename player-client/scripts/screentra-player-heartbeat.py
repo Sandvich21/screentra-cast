@@ -455,6 +455,7 @@ def payload(args):
         'touch_binding': _touch_binding(),
         'theme': _read_theme(),
         'emergency': True,
+        'cups_ready': _cups_ready(),
     }
     watchdog_report = _watchdog_payload(args.cache_dir)
     if watchdog_report is not None:
@@ -466,6 +467,16 @@ def payload(args):
     if prefetch_status is not None:
         data['prefetch'] = prefetch_status
     return data
+
+
+def _cups_ready():
+    """True when localhost cupsd accepts connections. Older servers ignore the field."""
+    try:
+        sock = socket.create_connection(('127.0.0.1', 631), 0.4)
+        sock.close()
+        return True
+    except Exception:
+        return False
 
 
 def _prefetch_status(cache_dir):

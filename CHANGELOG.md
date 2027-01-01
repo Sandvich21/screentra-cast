@@ -10,6 +10,8 @@
 
 - **PDF renderer for page and sheet labels.** Page and sheet templates render to a PDF at Letter or A4 size. Sheet labels use the Avery cell geometry and a start index. Color output runs only when the paper allows color and the printer stub reports color support; otherwise the page is greyscale. Preview of a page or sheet template returns a PNG raster of that layout, or a PDF when `format` is `pdf`. The QL 1-bit PNG path is unchanged. No job queue or player change. No migration.
 
+- **Player CUPS packages and locked-down cupsd.** Debian players and the ISO install `cups`, `cups-client`, `cups-filters`, `cups-filters-core-drivers`, `cups-core-drivers`, and `ipp-usb`. `cupsd` listens on localhost only, the web UI is off, and remote admin is denied. `cups-browsed` is not installed. The Brother QL USB path still uses `usblp` and the existing udev rules. The player heartbeat reports `cups_ready`. Office job submit is not in this change. `avahi-daemon` stays out until mDNS discovery is enabled. No migration.
+
 ### Changed
 
 - **Data table is an Interactive widget.** Data table now appears only under **Interactive Widgets**. The **Display only** checkbox stays, so a read-only table can still be added from that menu, including on a normal layout. Existing Data table widgets on normal layouts keep rendering and stay editable in the inspector. This is a palette change only: no migration, and stored widgets keep `widget_type: data-table-display`.

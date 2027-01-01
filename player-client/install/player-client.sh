@@ -694,7 +694,7 @@ required_packages() {
             # browser: chromium
             # 0.1.13: the browser (chromium / chromium-browser / google-chrome) is detected separately and
             # distro-specific extras (firmware-amd-graphics is Debian-only) are optional_packages.
-            echo "python3 python3-venv sudo curl wget openssl ca-certificates dbus libnss3-tools sway seatd ffmpeg fonts-noto-color-emoji"
+            echo "python3 python3-venv sudo curl wget openssl ca-certificates dbus libnss3-tools sway seatd ffmpeg fonts-noto-color-emoji cups cups-client cups-filters cups-filters-core-drivers cups-core-drivers ipp-usb"
             ;;
         fedora|rhel)
             echo "python3 sudo curl wget openssl ca-certificates dbus nss-tools  seatd chromium ffmpeg"
@@ -7582,6 +7582,71 @@ EOF_SYSTEM_PRINTER
 player_systemctl daemon-reload
 player_systemctl enable screentra-client-printer.service
 player_systemctl restart screentra-client-printer.service
+
+# Office printers use a localhost-only CUPS instance. QL USB stays on usblp/raw.
+# Do not install or enable cups-browsed: queues are created only for printers an admin added.
+run_privileged install -d -m 0755 /etc/cups
+run_privileged tee /etc/cups/cupsd.conf >/dev/null <<'EOF_CUPSD'
+# Screentra Cast player cupsd: localhost only, no remote admin, no web UI.
+LogLevel warn
+PageLogFormat
+MaxLogSize 1m
+Listen localhost:631
+Listen /run/cups/cups.sock
+Browsing Off
+BrowseLocalProtocols none
+DefaultAuthType Basic
+WebInterface No
+IdleExitTimeout 60
+<Location />
+  Order allow,deny
+  Allow localhost
+</Location>
+<Location /admin>
+  Order allow,deny
+  Allow localhost
+</Location>
+<Location /admin/conf>
+  AuthType Default
+  Require user @SYSTEM
+  Order allow,deny
+  Allow localhost
+</Location>
+<Policy default>
+  <Limit Send-Document Send-URI Hold-Job Release-Job Restart-Job Purge-Jobs Set-Job-Attributes Create-Job-Subscription Renew-Subscription Cancel-Subscription Get-Notifications Reprocess-Job Cancel-Current-Job Suspend-Current-Job Resume-Job Cancel-My-Jobs Close-Job CUPS-Move-Job CUPS-Get-Document>
+    Require user @OWNER @SYSTEM
+    Order deny,allow
+  </Limit>
+  <Limit CUPS-Add-Modify-Printer CUPS-Delete-Printer CUPS-Add-Modify-Class CUPS-Delete-Class CUPS-Set-Default CUPS-Get-Devices>
+    AuthType Default
+    Require user @SYSTEM
+    Order deny,allow
+  </Limit>
+  <Limit Pause-Printer Resume-Printer Enable-Printer Disable-Printer Pause-Printer-After-Current-Job Hold-New-Jobs Release-Held-New-Jobs Deactivate-Printer Activate-Printer Restart-Printer Shutdown-Printer Startup-Printer Promote-Job Schedule-Job-After Cancel-Jobs CUPS-Accept-Jobs CUPS-Reject-Jobs>
+    AuthType Default
+    Require user @SYSTEM
+    Order deny,allow
+  </Limit>
+  <Limit Cancel-Job CUPS-Authenticate-Job>
+    Require user @OWNER @SYSTEM
+    Order deny,allow
+  </Limit>
+  <Limit All>
+    Order deny,allow
+  </Limit>
+</Policy>
+EOF_CUPSD
+run_privileged tee /etc/cups/cups-files.conf >/dev/null <<'EOF_CUPS_FILES'
+AccessLog syslog
+ErrorLog syslog
+PageLog /var/log/cups/page_log
+EOF_CUPS_FILES
+run_privileged chmod 0644 /etc/cups/cupsd.conf /etc/cups/cups-files.conf
+player_systemctl disable --now cups-browsed.service >/dev/null 2>&1 || true
+player_systemctl enable cups.service
+player_systemctl restart cups.service || true
+player_systemctl enable ipp-usb.service
+player_systemctl restart ipp-usb.service || true
 
 # Final ownership pass: generated helpers and service metadata must be
 # readable by the appliance runtime user.
