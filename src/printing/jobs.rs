@@ -396,6 +396,129 @@ pub async fn render_template(
     Ok(png)
 }
 
+pub async fn render_office_preview(
+    repo: &ClientRepository,
+    template: &Value,
+    size: &Value,
+    table_id: Option<&str>,
+    record_id: Option<&str>,
+    sample: bool,
+    opts: &crate::printing::office::OfficeRenderOpts,
+    pdf: bool,
+) -> Result<(Vec<u8>, &'static str), String> {
+    let png_or_setup = render_template_widgets(repo, template, size, table_id, record_id, sample).await?;
+    let pages = crate::printing::office::render_office_pages(size, &png_or_setup.as_request(), opts)?;
+    let color = crate::printing::office::office_prints_color(size["color"].as_str().unwrap_or(""), opts.color_supported);
+    if pdf {
+        Ok((crate::printing::office::pages_to_pdf(&pages, color)?, "application/pdf"))
+    } else {
+        Ok((crate::printing::office::pages_to_png(&pages)?, "image/png"))
+    }
+}
+
+struct PreparedRender {
+    size: render::RenderSize,
+    widgets: Vec<render::RenderWidget>,
+    values: HashMap<String, String>,
+    builtins: HashMap<String, String>,
+    images: HashMap<String, Vec<u8>>,
+}
+
+impl PreparedRender {
+    fn as_request(&self) -> render::RenderRequest<'_> {
+        render::RenderRequest {
+            size: self.size.clone(),
+            widgets: &self.widgets,
+            values: &self.values,
+            builtins: &self.builtins,
+            images: &self.images,
+        }
+    }
+}
+
+async fn render_template_widgets(
+    repo: &ClientRepository,
+    template: &Value,
+    size: &Value,
+    table_id: Option<&str>,
+    record_id: Option<&str>,
+    sample: bool,
+) -> Result<PreparedRender, String> {
+    let mut values = HashMap::new();
+    if sample {
+        values.insert("sample".into(), "SAMPLE".into());
+        if let Some(tid) = table_id.or(template["table_id"].as_str()) {
+            let fields = q(repo, "SELECT field_key, label FROM data_fields WHERE table_id = ?1", &[DVal::t(tid)]).await?;
+            for f in fields {
+                values.insert(f[0].s(), format!("Sample {}", f[1].s()));
+            }
+        }
+    } else if let (Some(tid), Some(rid)) = (table_id.or(template["table_id"].as_str()), record_id) {
+        let rows = q(repo, "SELECT values_json FROM data_records WHERE id = ?1 AND table_id = ?2 AND deleted_at IS NULL", &[DVal::t(rid), DVal::t(tid)]).await?;
+        if let Some(row) = rows.first() {
+            if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&row[0].s()) {
+                for (k, v) in map {
+                    values.insert(k, value_text(&v));
+                }
+            }
+        }
+    }
+    let mut builtins = HashMap::new();
+    builtins.insert("submitted_at".into(), now());
+    builtins.insert("record_id".into(), record_id.unwrap_or("TEST").chars().take(8).collect());
+    builtins.insert("client_name".into(), "Kiosk".into());
+    if sample {
+        builtins.insert("client_name".into(), "Test print".into());
+        builtins.insert("record_id".into(), "TESTPRNT".into());
+    }
+    let field_key_rows = if let Some(tid) = table_id.or(template["table_id"].as_str()) {
+        q(repo, "SELECT id, field_key FROM data_fields WHERE table_id = ?1", &[DVal::t(tid)]).await.unwrap_or_default()
+    } else { Vec::new() };
+    let field_keys: Vec<(String, String)> = field_key_rows.iter().map(|r| (r[0].s(), r[1].s())).collect();
+    let mut field_map = HashMap::new();
+    for (id, key) in &field_keys {
+        field_map.insert(id.clone(), key.clone());
+    }
+    let mut converted = template.clone();
+    crate::printing::convert::convert_legacy_label(&mut converted, &field_map);
+    let mut widgets = Vec::new();
+    if let Some(list) = converted["widgets"].as_array() {
+        for w in list {
+            let mut props = w["props"].clone();
+            if let Some(binding) = converted["bindings"].as_array().and_then(|bs| bs.iter().find(|b| b["widget_id"] == w["id"])) {
+                crate::printing::convert::merge_bindings_for_render(&mut props, binding, &field_keys);
+            }
+            widgets.push(render::RenderWidget {
+                id: w["id"].as_str().unwrap_or("").into(),
+                widget_type: w["widget_type"].as_str().unwrap_or("text").into(),
+                x: w["x"].as_f64().unwrap_or(0.0) as f32,
+                y: w["y"].as_f64().unwrap_or(0.0) as f32,
+                w: w["w"].as_f64().unwrap_or(0.0) as f32,
+                h: w["h"].as_f64().unwrap_or(0.0) as f32,
+                z: w["z"].as_i64().unwrap_or(0) as i32,
+                props,
+            });
+        }
+    }
+    let images = crate::code_symbol::collect_logo_images_resolved(
+        repo,
+        converted["widgets"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+    )
+    .await;
+    Ok(PreparedRender {
+        size: render::RenderSize {
+            printable_w: size["printable_w"].as_i64().unwrap_or(306) as i32,
+            printable_l: size["printable_l"].as_i64().unwrap_or(991) as i32,
+            kind: size["kind"].as_str().unwrap_or("page").into(),
+            rotation: 0,
+        },
+        widgets,
+        values,
+        builtins,
+        images,
+    })
+}
+
 /// Preview PNG in the same orientation as the Templates label canvas.
 pub async fn render_template_preview(
     repo: &ClientRepository,
