@@ -15,7 +15,7 @@ const updater = fs.readFileSync(path.join(root, 'player-client/scripts/screentra
 const installer = fs.readFileSync(path.join(root, 'player-client/install/player-client.sh'), 'utf8');
 const migration = fs.readFileSync(path.join(root, 'migrations/postgres/0038_client_update_results.sql'), 'utf8');
 
-assert.match(html, /app\.js\?v=20270101-approvals-nav-code-aspect/);
+assert.match(html, /app\.js\?v=20270101-embed-rss/);
 assert.match(app, /clientUpdateResultSummary/);
 assert.match(app, /last_update_result/);
 assert.match(app, /rolled back/);

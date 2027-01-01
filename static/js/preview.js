@@ -302,6 +302,7 @@ function renderWidget(w){
  else if(t==='clock'){ const c=document.createElement('div'); c.className='text'; c.style.fontSize=(Number(p.font_size||48)*2)+'px'; c.style.color=p.color||'#fff'; setInterval(()=>c.textContent=new Date().toLocaleTimeString([], {hour:'2-digit', minute:'2-digit'}),1000); el.appendChild(c); }
  else if(t==='datetime'||t==='date'){ const c=document.createElement('div'); c.className='text'; c.style.fontSize=(Number(p.font_size||36)*2)+'px'; c.style.color=p.color||'#fff'; setInterval(()=>c.textContent=new Date().toLocaleDateString([], {weekday:'long', month:'long', day:'numeric'}),60000); c.textContent=new Date().toLocaleDateString([], {weekday:'long', month:'long', day:'numeric'}); el.appendChild(c); }
  else if(t==='rectangle'){ el.innerHTML=`<div style="width:100%;height:100%;background:${escCss(p.color||'#e94560')};border-radius:${escCss(p.radius||0)}px"></div>`; }
+ else if(t==='news' || (t==='webpage' && /^(rss|atom|rss_atom|rss-atom|feed)$/i.test(String(p.web_type||'')))){ el.innerHTML=`<div class="text" style="border:1px dashed #334155;color:#94a3b8">RSS / Atom feed</div>`; }
  else if(t==='webpage'){ el.innerHTML=`<iframe src="${esc(p.url||'about:blank')}"></iframe>`; }
  else { el.innerHTML=`<div class="text" style="border:1px dashed #334155;color:#94a3b8">${esc(t||'widget')}</div>`; }
  return el;

@@ -115,6 +115,7 @@ function normalizeLayoutForApi(layout) {
     const mapType = (t) => {
         if (t === 'date') return 'datetime';
         if (t === 'embed') return 'webpage';
+        if (t === 'news') return 'webpage';
         return t;
     };
     // `layouts` columns include interactive_theme. Omitting it made every save
@@ -130,9 +131,15 @@ function normalizeLayoutForApi(layout) {
     if (!Array.isArray(clean.widgets)) clean.widgets = [];
     clean.widgets = clean.widgets.map(w => {
         const out = Object.assign({}, w);
-        out.widget_type = mapType(w.widget_type || w.type || 'text');
+        const rawType = String(w.widget_type || w.type || 'text');
+        out.widget_type = mapType(rawType);
         delete out.type; // Rust accepts widget_type; keeping both trips serde duplicate-field errors.
         if (!out.props) out.props = {};
+        if (rawType === 'news') {
+            out.props = Object.assign({}, out.props, { web_type: 'rss' });
+            if (!out.props.feedUrl && out.props.feed_url) out.props.feedUrl = out.props.feed_url;
+            if (!out.props.speed) out.props.speed = 'normal';
+        }
         return out;
     });
     if (clean.page_type == null || clean.page_type === '') clean.page_type = 'single';
@@ -146,12 +153,19 @@ function normalizeLayoutFromApi(layout) {
     const mapType = (t) => {
         if (t === 'datetime') return 'date';
         if (t === 'webpage') return 'embed';
+        if (t === 'news') return 'embed';
         return t;
     };
     return Object.assign({}, layout, {
         widgets: (layout.widgets || []).map(w => {
             const out = Object.assign({}, w);
-            out.type = mapType(w.type || w.widget_type || 'text');
+            const rawType = String(w.type || w.widget_type || 'text');
+            out.type = mapType(rawType);
+            if (rawType === 'news') {
+                out.props = Object.assign({}, out.props || {}, { web_type: 'rss' });
+                if (!out.props.feedUrl && out.props.feed_url) out.props.feedUrl = out.props.feed_url;
+                if (!out.props.speed) out.props.speed = 'normal';
+            }
             return out;
         })
     });

@@ -159,8 +159,8 @@ window.WIDGET_SCHEMAS = {
       { id: 'timing', label: 'Timing', icon: '⏱️' },
     ],
     fields: [
-      { key: 'web_type', label: 'Type', type: 'select', section: 'source', default: 'normal',
-        options: [{value: 'normal', label: 'Normal — embed URL in iframe'}, {value: 'google_slides', label: 'Google Slides — auto-reload'}],
+      { key: 'web_type', label: 'Type', type: 'select', section: 'source', default: 'page',
+        options: [{value: 'page', label: 'Web page'}, {value: 'normal', label: 'Normal — embed URL in iframe'}, {value: 'google_slides', label: 'Google Slides — auto-reload'}],
         help: 'Google Slides mode auto-reloads every slide_duration seconds.' },
       { key: 'url', label: 'URL', type: 'url', section: 'source', required: true, hint: 'https://...', browse: 'file' },
       { key: 'slide_duration', label: 'Slide Duration', type: 'number', section: 'timing', default: 10, min: 3, max: 3600, hint: 'seconds', showIf: { web_type: 'google_slides' } },
@@ -196,12 +196,10 @@ window.WIDGET_SCHEMAS = {
     ],
   },
 
-  // News Ticker. Added so users can build custom news layouts in the
-  // Widget Templates editor (the four 'complex' widgets the editor
-  // is intended for: Weather, Calendar, News, Embed). The props
-  // match the existing makeLayoutWidget('news') defaults in editor.js.
-  news: {
-    label: 'News Ticker',
+  // Embed RSS / Atom feed templates. Stored as widget_type webpage with
+  // web_type rss. The layout editor offers this as an Embed type.
+  'webpage-rss': {
+    label: 'Embed RSS/Atom feed',
     icon: '📰',
     sections: [
       { id: 'source', label: 'Source', icon: '📜' },
@@ -217,6 +215,8 @@ window.WIDGET_SCHEMAS = {
           { value: 'fast', label: 'Fast' },
         ],
         hint: 'How fast the ticker scrolls' },
+      { key: 'cache_seconds', label: 'Cache seconds', type: 'number', section: 'display', default: 60,
+        min: 10, max: 600, hint: 'Headline cache window for this template' },
     ],
   },
 };

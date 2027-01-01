@@ -272,6 +272,8 @@ const LINE_WIDGET_TO_SHAPE_MIGRATION: &str =
     include_str!("../migrations/postgres/0048_line_widget_to_shape.sql");
 const REPAIR_CONVERTED_LINE_COLOR_MIGRATION: &str =
     include_str!("../migrations/postgres/0049_repair_converted_line_color.sql");
+const NEWS_WIDGET_TO_EMBED_RSS_MIGRATION: &str =
+    include_str!("../migrations/postgres/0050_news_widget_to_embed_rss.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -3958,10 +3960,17 @@ impl PostgresStore {
     }
     pub async fn list_widget_presets(&self, widget_type: Option<&str>) -> Result<Vec<WidgetPresetMeta>, String> {
         let rows = match widget_type {
-            Some(widget_type) => self.db().await?.query("SELECT id,name,widget_type,is_builtin,created_at,updated_at FROM widget_presets WHERE widget_type=$1 ORDER BY name LIMIT 4096", &[&widget_type]).await,
-            None => self.db().await?.query("SELECT id,name,widget_type,is_builtin,created_at,updated_at FROM widget_presets ORDER BY widget_type,name LIMIT 4096", &[]).await,
+            Some(widget_type) => self.db().await?.query("SELECT id,name,widget_type,is_builtin,created_at,updated_at,props_json FROM widget_presets WHERE widget_type=$1 ORDER BY name LIMIT 4096", &[&widget_type]).await,
+            None => self.db().await?.query("SELECT id,name,widget_type,is_builtin,created_at,updated_at,props_json FROM widget_presets ORDER BY widget_type,name LIMIT 4096", &[]).await,
         }.map_err(|error| format!("list widget presets: {error}"))?;
-        rows.into_iter().map(|row| -> Result<_, String> { Ok(WidgetPresetMeta { id: row.col(0)?, name: row.col(1)?, widget_type: row.col(2)?, is_builtin: row.col(3)?, created_at: row.col(4)?, updated_at: row.col(5)? }) }).collect()
+        rows.into_iter().map(|row| -> Result<_, String> {
+            let props_json: String = row.col(6)?;
+            let web_type = serde_json::from_str::<serde_json::Value>(&props_json)
+                .ok()
+                .and_then(|props| props.get("web_type").and_then(|value| value.as_str()).map(|value| value.to_string()))
+                .filter(|value| !value.is_empty());
+            Ok(WidgetPresetMeta { id: row.col(0)?, name: row.col(1)?, widget_type: row.col(2)?, is_builtin: row.col(3)?, created_at: row.col(4)?, updated_at: row.col(5)?, web_type })
+        }).collect()
     }
 
     pub async fn get_widget_preset(&self, id: &str) -> Result<Option<WidgetPreset>, String> {
@@ -5440,6 +5449,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0047_show_emergency_page", SHOW_EMERGENCY_PAGE_MIGRATION),
         ("0048_line_widget_to_shape", LINE_WIDGET_TO_SHAPE_MIGRATION),
         ("0049_repair_converted_line_color", REPAIR_CONVERTED_LINE_COLOR_MIGRATION),
+        ("0050_news_widget_to_embed_rss", NEWS_WIDGET_TO_EMBED_RSS_MIGRATION),
     ]
 }
 

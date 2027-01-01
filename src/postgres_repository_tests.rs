@@ -1392,6 +1392,87 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         assert_eq!(no_proof["color"], "#ffffff");
     }
 
+    #[tokio::test]
+    async fn migration_0050_converts_news_widgets_to_embed_rss() {
+        let db = crate::test_db::store().await;
+        let versions: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(
+            versions.iter().any(|v| v == "0050_news_widget_to_embed_rss"),
+            "{versions:?}"
+        );
+        sql(
+            &db,
+            "INSERT INTO layouts (id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, items, created_at, updated_at)
+             VALUES ('lay-news', 'News layout', false, 'single', 'global', 15, false, 'landscape', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO widgets (id, layout_id, widget_type, x, y, w, h, z, props)
+             VALUES ('w-news', 'lay-news', 'news', 5, 80, 90, 10, 1, '{\"feedUrl\":\"https://example.com/feed.xml\",\"speed\":\"fast\",\"font_family\":\"serif\",\"rotation\":5,\"preset\":\"tpl-news\",\"cache_seconds\":45}');
+             INSERT INTO widget_presets (id, name, widget_type, props_json, created_at, updated_at, is_builtin)
+             VALUES ('tpl-news', 'Lobby news', 'news', '{\"feedUrl\":\"https://example.com/feed.xml\",\"speed\":\"slow\",\"template_elements\":[]}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', false);
+             INSERT INTO layout_revisions (layout_id, revision, snapshot, created_at)
+             VALUES ('lay-news', 1, '{\"widgets\":[{\"id\":\"w-news\",\"widget_type\":\"news\",\"x\":5,\"y\":80,\"w\":90,\"h\":10,\"z\":1,\"props\":{\"feedUrl\":\"https://example.com/feed.xml\",\"speed\":\"fast\"}}]}', '2026-01-01T00:00:00Z');",
+        )
+        .await;
+        db.db()
+            .await
+            .unwrap()
+            .batch_execute(include_str!("../migrations/postgres/0050_news_widget_to_embed_rss.sql"))
+            .await
+            .expect("0050 is idempotent");
+        let row = db
+            .db()
+            .await
+            .unwrap()
+            .query_one("SELECT widget_type, props FROM widgets WHERE id='w-news'", &[])
+            .await
+            .unwrap();
+        let widget_type: String = row.get(0);
+        let props: String = row.get(1);
+        assert_eq!(widget_type, "webpage");
+        let props: serde_json::Value = serde_json::from_str(&props).unwrap();
+        assert_eq!(props["web_type"], "rss");
+        assert_eq!(props["feedUrl"], "https://example.com/feed.xml");
+        assert_eq!(props["speed"], "fast");
+        assert_eq!(props["font_family"], "serif");
+        assert_eq!(props["preset"], "tpl-news");
+        assert_eq!(props["cache_seconds"], 45);
+        assert!(props.get("url").is_none(), "feed URL must not be copied onto url");
+        let preset = db
+            .db()
+            .await
+            .unwrap()
+            .query_one("SELECT widget_type, props_json FROM widget_presets WHERE id='tpl-news'", &[])
+            .await
+            .unwrap();
+        let preset_type: String = preset.get(0);
+        let preset_props: String = preset.get(1);
+        assert_eq!(preset_type, "webpage");
+        let preset_props: serde_json::Value = serde_json::from_str(&preset_props).unwrap();
+        assert_eq!(preset_props["web_type"], "rss");
+        assert_eq!(preset_props["feedUrl"], "https://example.com/feed.xml");
+        assert_eq!(preset_props["speed"], "slow");
+        let snapshot: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one("SELECT snapshot FROM layout_revisions WHERE layout_id='lay-news' AND revision=1", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(snapshot["widgets"][0]["widget_type"], "webpage");
+        assert_eq!(snapshot["widgets"][0]["props"]["web_type"], "rss");
+        assert_eq!(snapshot["widgets"][0]["props"]["feedUrl"], "https://example.com/feed.xml");
+    }
+
     #[test]
     fn pool_size_is_bounded() {
         assert_eq!(super::pool_size_from(None), super::DEFAULT_POOL_SIZE);
