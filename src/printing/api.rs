@@ -985,7 +985,8 @@ async fn client_next_job(State(repo): State<ClientRepository>, Path(id): Path<St
     let wait = query.get("wait").and_then(|s| s.parse::<u64>().ok()).unwrap_or(0).min(25);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
     loop {
-        match jobs::claim_next(&repo, &id).await {
+        let office_print = query.get("office_print").map(|s| s == "1" || s == "true").unwrap_or(false);
+        match jobs::claim_next_for(&repo, &id, office_print).await {
             Ok(Some(job)) => return Json(job).into_response(),
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {

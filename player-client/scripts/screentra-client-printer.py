@@ -277,7 +277,70 @@ def job_expired(job) -> bool:
         return False
 
 
+def cups_queue_name(printer_id):
+    safe = "".join(ch if ch.isalnum() else "-" for ch in (printer_id or "office"))[:24]
+    return f"screentra-{safe or 'office'}"
+
+
+def submit_office_job(job, dry_run_dir: Path | None):
+    if job_expired(job):
+        return "failed", "expired", "Print job expired before it finished"
+    pdf_b64 = job.get("pdf_base64")
+    if not pdf_b64:
+        return "failed", "timeout", "Print PDF was missing"
+    uri = job.get("printer_uri") or ""
+    try:
+        validate_printer_uri(uri)
+    except ValueError as err:
+        return "failed", "printer_offline", str(err)
+    pdf = base64.b64decode(pdf_b64)
+    color = bool(job.get("color"))
+    media = "A4" if str((job.get("size") or {}).get("page_size") or job.get("default_media") or "").lower() == "a4" else "Letter"
+    result = {
+        "queue": cups_queue_name(job.get("printer_id")),
+        "uri": uri,
+        "color": color,
+        "sides": "one-sided",
+        "media": media,
+        "bytes": len(pdf),
+    }
+    if dry_run_dir:
+        dry_run_dir.mkdir(parents=True, exist_ok=True)
+        (dry_run_dir / f"{job.get('id', 'job')}.pdf").write_bytes(pdf)
+        (dry_run_dir / f"{job.get('id', 'job')}.json").write_text(json.dumps(result, indent=2))
+        return "printed", None, None
+    try:
+        import subprocess
+        import tempfile
+        queue = result["queue"]
+        subprocess.run(
+            ["lpadmin", "-p", queue, "-E", "-v", uri, "-m", "everywhere"],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=20,
+        )
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as handle:
+            handle.write(pdf)
+            pdf_path = handle.name
+        try:
+            subprocess.run(
+                [
+                    "lp", "-d", queue, "-n", str(int(job.get("copies") or 1)),
+                    "-o", f"media={media}",
+                    "-o", "sides=one-sided",
+                    "-o", "print-color-mode=" + ("color" if color else "monochrome"),
+                    pdf_path,
+                ],
+                check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60,
+            )
+        finally:
+            Path(pdf_path).unlink(missing_ok=True)
+        return "printed", None, None
+    except Exception as err:
+        return "failed", "printer_offline", str(err)[:200]
+
+
 def print_job(job, dry_run_dir: Path | None):
+    if job.get("document_kind") == "pdf" or job.get("pdf_base64"):
+        return submit_office_job(job, dry_run_dir)
     if job_expired(job):
         return "failed", "expired", "Print job expired before it finished"
     png_b64 = job.get("png_base64")
@@ -595,7 +658,7 @@ def loop(args):
         elif now - last_report > 120:
             scan_and_report(dry_run=bool(dry_dir), probes=probes)
             last_report = now
-        code, job = api("GET", f"/api/clients/{client_id()}/print-jobs/next?wait=20", timeout=30)
+        code, job = api("GET", f"/api/clients/{client_id()}/print-jobs/next?wait=20&office_print=1", timeout=30)
         if code == 200 and job:
             api("POST", f"/api/clients/{client_id()}/print-jobs/{job['id']}/status", {"status": "printing"}, timeout=10)
             status, err, text = print_job(job, dry_dir)

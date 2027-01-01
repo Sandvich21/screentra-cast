@@ -155,7 +155,7 @@
       <label><input type="checkbox" id="pr-enabled" ${p.enabled ? 'checked' : ''}> Enabled</label>
       <div style="display:flex;gap:.4rem;flex-wrap:wrap;margin:.6rem 0;">
         <button type="button" class="btn btn-primary" id="pr-save">Save printer</button>
-        ${p.kind === 'standard' ? '' : '<button type="button" class="btn btn-secondary" id="pr-test">Test print</button>'}
+        <button type="button" class="btn btn-secondary" id="pr-test">Test print</button>
         <button type="button" class="btn btn-secondary" id="pr-scan-one">Scan this client</button>
         <button type="button" class="btn btn-secondary" id="pr-remove">Remove</button>
       </div>
