@@ -276,6 +276,8 @@ const NEWS_WIDGET_TO_EMBED_RSS_MIGRATION: &str =
     include_str!("../migrations/postgres/0050_news_widget_to_embed_rss.sql");
 const DATA_TABLE_DISPLAY_ONLY_MIGRATION: &str =
     include_str!("../migrations/postgres/0051_data_table_display_only.sql");
+const PRINTER_KIND_MIGRATION: &str =
+    include_str!("../migrations/postgres/0052_printer_kind.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -5453,6 +5455,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0049_repair_converted_line_color", REPAIR_CONVERTED_LINE_COLOR_MIGRATION),
         ("0050_news_widget_to_embed_rss", NEWS_WIDGET_TO_EMBED_RSS_MIGRATION),
         ("0051_data_table_display_only", DATA_TABLE_DISPLAY_ONLY_MIGRATION),
+        ("0052_printer_kind", PRINTER_KIND_MIGRATION),
     ]
 }
 

@@ -229,9 +229,10 @@ async fn add_printer(State(repo): State<ClientRepository>, principal: Option<Ext
     }
     let id = store::new_id();
     let stamp = now();
-    if let Err(e) = x(&repo, "INSERT INTO printers (id, client_id, connection, vendor_id, product_id, model, serial, status, auto_cut, cut_every, enabled, created_at, updated_at) VALUES (?1,?2,'usb',?3,?4,?5,?6,'offline',true,1,true,?7,?7)", &[
+    if let Err(e) = x(&repo, "INSERT INTO printers (id, client_id, connection, vendor_id, product_id, model, serial, status, auto_cut, cut_every, enabled, kind, created_at, updated_at) VALUES (?1,?2,'usb',?3,?4,?5,?6,'offline',true,1,true,?7,?8,?8)", &[
         DVal::t(&id), DVal::t(&body.client_id), DVal::ot(body.vendor_id.as_deref().or(Some(catalog::QL800_VENDOR))),
-        DVal::ot(body.product_id.as_deref()), DVal::ot(body.model.as_deref().or(Some("QL-800"))), DVal::t(&body.serial), DVal::t(&stamp),
+        DVal::ot(body.product_id.as_deref()), DVal::ot(body.model.as_deref().or(Some("QL-800"))), DVal::t(&body.serial),
+        DVal::t(crate::printing::PRINTER_KIND_QL), DVal::t(&stamp),
     ]).await { return err(StatusCode::INTERNAL_SERVER_ERROR, e); }
     audit(&repo, principal.as_ref().map(|p| &p.0), "printer.add", Some(&id), json!({"client_id": body.client_id, "serial": body.serial})).await;
     jobs::get_printer(&repo, &id).await.ok().flatten().map(|p| (StatusCode::CREATED, Json(p)).into_response()).unwrap_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "printer missing"))
@@ -1196,5 +1197,37 @@ mod tests {
 
         let (status, _, text) = http(&app, "POST", "/api/data/print-label", None, Some(&payload), Some(&capability)).await;
         assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{text}");
+    }
+
+    #[tokio::test]
+    async fn printers_api_returns_ql_kind_and_keeps_add_path() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let repo = state.client_repository();
+        store::ensure_ready(&repo).await.unwrap();
+        x(&repo, "INSERT INTO clients (id, name, address, last_seen, enrolled) VALUES ('kiosk-kind-api','Kind API','127.0.0.1',?1,true)", &[DVal::t(stamp())]).await.unwrap();
+        x(&repo, "INSERT INTO printers (id, client_id, connection, vendor_id, product_id, model, serial, status, auto_cut, cut_every, enabled, created_at, updated_at) VALUES ('printer-kind-api','kiosk-kind-api','usb','04f9','209d','QL-800','LEGACYSERIAL','ready',true,1,true,?1,?1)", &[DVal::t(stamp())]).await.unwrap();
+        let token = session(&repo, "print-kind-admin", "admin").await;
+        let app = crate::api::router(state);
+
+        let (status, listed, text) = http(&app, "GET", "/api/printers", Some(&token), None, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let printers = listed["printers"].as_array().expect("printers");
+        let legacy = printers.iter().find(|p| p["id"] == "printer-kind-api").expect("legacy printer");
+        assert_eq!(legacy["kind"], json!("ql"), "{legacy}");
+        assert_eq!(legacy["model"], json!("QL-800"));
+        assert_eq!(legacy["connection"], json!("usb"));
+
+        let (status, got, text) = http(&app, "GET", "/api/printers/printer-kind-api", Some(&token), None, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(got["kind"], json!("ql"), "{got}");
+
+        let add = json!({"client_id":"kiosk-kind-api","serial":"NEWSERIAL","model":"QL-800","vendor_id":"04f9","product_id":"209d"}).to_string();
+        let (status, created, text) = http(&app, "POST", "/api/printers", Some(&token), Some(&add), None).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        assert_eq!(created["kind"], json!("ql"), "{created}");
+        assert_eq!(created["serial"], json!("NEWSERIAL"));
+        assert_eq!(created["connection"], json!("usb"));
     }
 }

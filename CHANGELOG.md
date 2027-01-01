@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Added
+
+- **Printer kind on the printers schema.** Migration `0052_printer_kind` adds `printers.kind` with default `ql`. Existing Brother QL printers, the USB raster print path, and older players stay unchanged. `GET /api/printers` and `GET /api/printers/{id}` now return `kind`. Adding a discovered printer still creates a QL row. The Printers page is unchanged. Office/standard printers are not added or printed in this change.
+
 ### Changed
 
 - **Data table Display only.** The layout editor has one **Data table** widget. A **Display only** checkbox keeps the sheet read-only: no cell editing, row selection, or interactive data links. Styling and column options stay, including text color, font size, and font family. The separate **Data-table display** palette item is gone. New tables on a normal layout start with Display only checked; tables added on an interactive layout start editable. Stored widgets keep `widget_type: data-table-display` so current and older players, including the cached renderer, still draw the sheet. Migration `0051_data_table_display_only` sets `display_only` on saved widgets, page templates, layout revisions, and approval snapshots: read-only display widgets become Display only, and interactive tables with `editable: true` stay editable. Older players ignore the new property and keep rendering the existing type.
