@@ -390,6 +390,12 @@ async function withPage(origin, fn) {
         await new Promise((r) => setTimeout(r, 100));
       }
       await session.evaluate(`document.querySelector('#templates-tabs [data-tab="hall_pass"]').click()`);
+      const hallItem = Date.now();
+      while (Date.now() - hallItem < 8000) {
+        const ready = await session.evaluate(`!!document.querySelector('#tpl-page-list .templates-item[data-type="hall_pass"]')`);
+        if (ready) break;
+        await new Promise((r) => setTimeout(r, 100));
+      }
       await session.evaluate(`document.querySelector('#tpl-page-list .templates-item[data-type="hall_pass"]').click()`);
       const wait = Date.now();
       while (Date.now() - wait < 8000) {
