@@ -178,7 +178,7 @@ async fn resolve_printer(repo: &ClientRepository, printer_id: Option<&str>, clie
 pub async fn get_printer(repo: &ClientRepository, id: &str) -> Result<Option<Value>, String> {
     let rows = q(
         repo,
-        "SELECT p.id, p.client_id, c.name, p.connection, p.vendor_id, p.product_id, p.model, p.serial, p.status, p.detected_width_mm, p.detected_length_mm, p.detected_media_type, p.detected_size_id, p.override_size_id, p.auto_cut::int, p.cut_every, p.default_template_id, p.scale_to_fit::int, p.enabled::int, p.last_seen, p.last_error, p.last_print_result, p.editor_lite_hint::int, p.created_at, p.updated_at, p.kind
+        "SELECT p.id, p.client_id, c.name, p.connection, p.vendor_id, p.product_id, p.model, p.serial, p.status, p.detected_width_mm, p.detected_length_mm, p.detected_media_type, p.detected_size_id, p.override_size_id, p.auto_cut::int, p.cut_every, p.default_template_id, p.scale_to_fit::int, p.enabled::int, p.last_seen, p.last_error, p.last_print_result, p.editor_lite_hint::int, p.created_at, p.updated_at, p.kind, p.uri, p.capabilities_json, p.default_media, p.cups_queue, p.color_supported::int, p.duplex_supported::int
          FROM printers p LEFT JOIN clients c ON c.id = p.client_id WHERE p.id = ?1",
         &[DVal::t(id)],
     ).await?;
@@ -213,6 +213,12 @@ pub fn printer_json(r: &[DVal]) -> Value {
         "created_at": r[23].s(),
         "updated_at": r[24].s(),
         "kind": crate::printing::normalize_printer_kind(&r.get(25).map(|v| v.s()).unwrap_or_default()),
+        "uri": r.get(26).and_then(|v| v.text()),
+        "capabilities": r.get(27).and_then(|v| v.text()).and_then(|raw| serde_json::from_str::<Value>(&raw).ok()),
+        "default_media": r.get(28).and_then(|v| v.text()),
+        "cups_queue": r.get(29).and_then(|v| v.text()),
+        "color_supported": r.get(30).map(store::truthy).unwrap_or(false),
+        "duplex_supported": r.get(31).map(store::truthy).unwrap_or(false),
         "effective_size_id": r[13].text().or_else(|| r[12].text()),
     })
 }

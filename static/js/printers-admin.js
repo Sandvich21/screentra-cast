@@ -3,7 +3,7 @@
   'use strict';
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   const root = () => document.getElementById('printers-root');
-  const S = { search: '', group: false, printers: [], groups: [], sizes: [], discovered: {}, settings: null, selected: null, jobs: [], sizesOpen: false };
+  const S = { search: '', group: false, printers: [], groups: [], sizes: [], discovered: {}, settings: null, selected: null, jobs: [], sizesOpen: false, clients: [] };
 
   async function api(method, url, body) {
     const init = { method, headers: {} };
@@ -31,17 +31,19 @@
   async function load() {
     if (!root()) return;
     try {
-      const [printers, sizes, settings, discovered] = await Promise.all([
+      const [printers, sizes, settings, discovered, clients] = await Promise.all([
         api('GET', '/api/printers' + (S.search ? '?search=' + encodeURIComponent(S.search) : '') + (S.group ? (S.search ? '&' : '?') + 'group=client' : '')),
         api('GET', '/api/label-sizes'),
         api('GET', '/api/print-settings'),
         api('GET', '/api/printers/discovered'),
+        api('GET', '/api/clients').catch(() => ([])),
       ]);
       S.printers = printers.printers || [];
       S.groups = printers.groups || [];
       S.sizes = sizes.sizes || [];
       S.settings = settings;
       S.discovered = discovered.clients || {};
+      S.clients = Array.isArray(clients) ? clients : (clients.clients || []);
       render();
     } catch (e) {
       root().innerHTML = '<p>' + esc(e.message) + '</p>';
@@ -55,8 +57,8 @@
       <td>${esc(p.serial)}</td>
       <td>${esc(p.connection || 'usb')}</td>
       <td>${esc(p.status)}${p.editor_lite_hint ? ' · check Editor Lite is off' : ''}</td>
-      <td>${esc(sizeLabel(p.detected_size_id) || ((p.detected_width_mm || '') + ' mm'))}</td>
-      <td>${esc(sizeLabel(p.effective_size_id))}</td>
+      <td>${p.kind === 'standard' ? esc((p.default_media || 'letter') + (p.color_supported ? ' · color' : ' · greyscale') + (p.duplex_supported ? ' · duplex' : '')) : esc(sizeLabel(p.detected_size_id) || ((p.detected_width_mm || '') + ' mm'))}</td>
+      <td>${p.kind === 'standard' ? esc((p.capabilities && p.capabilities.media_ready && p.capabilities.media_ready[0]) || p.default_media || '—') : esc(sizeLabel(p.effective_size_id))}</td>
       <td>${esc(p.last_seen || '—')}</td>
       <td>${esc(p.last_print_result || '—')}</td>
       <td><button type="button" class="btn btn-secondary btn-sm" data-open="${esc(p.id)}">Settings</button></td>
@@ -68,7 +70,7 @@
       const printers = (report && report.printers) || [];
       if (!printers.length) return `<div><strong>${esc(client)}</strong>: none found</div>`;
       return `<div style="margin:.4rem 0;"><strong>${esc(client)}</strong> ${printers.map((p) =>
-        `<button type="button" class="btn btn-secondary btn-sm" data-add-client="${esc(client)}" data-add-serial="${esc(p.serial)}" data-add-model="${esc(p.model || 'QL-800')}" data-add-vid="${esc(p.vendor_id || '04f9')}" data-add-pid="${esc(p.product_id || '')}">Add ${esc(p.model || 'printer')} ${esc(p.serial)}</button>`
+        `<button type="button" class="btn btn-secondary btn-sm" data-add-client="${esc(client)}" data-add-serial="${esc(p.serial)}" data-add-model="${esc(p.model || 'QL-800')}" data-add-vid="${esc(p.vendor_id || '04f9')}" data-add-pid="${esc(p.product_id || '')}" data-add-kind="${esc(p.kind || 'ql')}" data-add-uri="${esc(p.uri || '')}" data-add-connection="${esc(p.connection || 'usb')}" data-add-caps="${esc(JSON.stringify({ color_supported: !!p.color_supported, duplex_supported: !!p.duplex_supported, media_supported: p.media_supported || [], media_ready: p.media_ready || [], document_formats: p.document_formats || [], model: p.model || '', uri: p.uri || '' }))}">Add ${esc(p.model || 'printer')} ${esc(p.serial)}${p.kind === 'standard' ? ' · ' + esc(p.uri || 'IPP') : ''}</button>`
       ).join(' ')}</div>`;
     }).join('');
     return blocks || '<div style="color:var(--text-dim,#888);">Scan to look for USB printers on online clients.</div>';
@@ -79,12 +81,17 @@
     const grouped = S.group ? S.groups.map((g) => `<h3>${esc(g.client_name || g.client_id)}</h3><table class="dt-grid"><thead><tr><th>Client</th><th>Model</th><th>Serial</th><th>Conn</th><th>Status</th><th>Detected roll</th><th>Effective roll</th><th>Last seen</th><th>Last print</th><th></th></tr></thead><tbody>${printerRows(g.printers || [])}</tbody></table>`).join('') : '';
     root().innerHTML = `<div>
       <h2 style="margin:0 0 .25rem;">Printers</h2>
-      <p style="margin:0 0 1rem;color:var(--text-dim,#888);">Brother QL-800 label printers on kiosk clients. Scan first, then add a discovered printer. Job history never includes field values. <button type="button" class="btn btn-secondary btn-sm" id="pr-edit-labels">Edit label templates in Templates</button></p>
+      <p style="margin:0 0 1rem;color:var(--text-dim,#888);">Brother QL-800 label printers on kiosk clients. Scan first, then add a discovered printer. Office printers can be added by IP through a chosen player. Job history never includes field values. <button type="button" class="btn btn-secondary btn-sm" id="pr-edit-labels">Edit label templates in Templates</button></p>
       <div id="pr-flash" role="status" style="min-height:1.2em;margin-bottom:.75rem;"></div>
       <div class="sys-card" style="padding:1rem 1.25rem;margin-bottom:1rem;display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;">
         <input id="pr-search" placeholder="Search client, model, serial, or roll" value="${esc(S.search)}" style="flex:1;min-width:220px;padding:.45rem .6rem;">
         <button type="button" class="btn btn-secondary" id="pr-group">${S.group ? 'Flat list' : 'Group by client'}</button>
         <button type="button" class="btn btn-primary" id="pr-scan">Scan for printers</button>
+      </div>
+      <div class="sys-card" style="padding:1rem 1.25rem;margin-bottom:1rem;display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;">
+        <select id="pr-probe-client" style="min-width:180px;padding:.45rem .6rem;">${(S.clients || []).map((c) => `<option value="${esc(c.id || c.client_id)}">${esc(c.name || c.id || c.client_id)}</option>`).join('')}</select>
+        <input id="pr-probe-host" placeholder="Office printer IP or hostname" style="flex:1;min-width:220px;padding:.45rem .6rem;">
+        <button type="button" class="btn btn-secondary" id="pr-probe">Add by IP</button>
       </div>
       <div class="sys-card" style="padding:1rem 1.25rem;margin-bottom:1rem;">
         <div style="font-weight:600;margin-bottom:.5rem;">Discovered (not yet added)</div>
@@ -139,6 +146,7 @@
     const tmplOpts = (templates.templates || []).map((t) => `<option value="${esc(t.layout_id)}" ${p.default_template_id === t.layout_id ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
     document.getElementById('pr-detail').innerHTML = `<div class="sys-card" style="padding:1rem 1.25rem;margin-bottom:1rem;">
       <h3>${esc(p.model)} on ${esc(p.client_name || p.client_id)}</h3>
+      ${p.kind === 'standard' ? `<p>Office printer on ${esc(p.client_name || p.client_id)}. ${esc(p.uri || '')}. Media ${esc(p.default_media || 'letter')}. ${p.color_supported ? 'Color' : 'Greyscale'}${p.duplex_supported ? ', duplex' : ''}.</p>` : ''}
       <label>Roll override <select id="pr-override"><option value="">Detected roll</option>${sizeOpts}</select></label>
       <label><input type="checkbox" id="pr-cut" ${p.auto_cut ? 'checked' : ''}> Auto-cut</label>
       <label>Cut every <input id="pr-cut-every" type="number" min="1" max="255" value="${esc(p.cut_every || 1)}" style="width:5rem;"> labels (continuous)</label>
@@ -147,7 +155,7 @@
       <label><input type="checkbox" id="pr-enabled" ${p.enabled ? 'checked' : ''}> Enabled</label>
       <div style="display:flex;gap:.4rem;flex-wrap:wrap;margin:.6rem 0;">
         <button type="button" class="btn btn-primary" id="pr-save">Save printer</button>
-        <button type="button" class="btn btn-secondary" id="pr-test">Test print</button>
+        ${p.kind === 'standard' ? '' : '<button type="button" class="btn btn-secondary" id="pr-test">Test print</button>'}
         <button type="button" class="btn btn-secondary" id="pr-scan-one">Scan this client</button>
         <button type="button" class="btn btn-secondary" id="pr-remove">Remove</button>
       </div>
@@ -195,7 +203,8 @@
         load();
       } catch (e) { flash(e.message, true); }
     };
-    document.getElementById('pr-test').onclick = async () => {
+    const testBtn = document.getElementById('pr-test');
+    if (testBtn) testBtn.onclick = async () => {
       try { await api('POST', '/api/printers/' + id + '/test-print', {}); flash('Test print queued'); }
       catch (e) { flash(e.message, true); }
     };
@@ -225,6 +234,16 @@
     };
     document.getElementById('pr-search').onchange = (e) => { S.search = e.target.value; load(); };
     document.getElementById('pr-group').onclick = () => { S.group = !S.group; load(); };
+    const probeBtn = document.getElementById('pr-probe');
+    if (probeBtn) probeBtn.onclick = async () => {
+      try {
+        await api('POST', '/api/printers/probe', {
+          client_id: document.getElementById('pr-probe-client').value,
+          host: document.getElementById('pr-probe-host').value,
+        });
+        flash('Player asked to probe that printer');
+      } catch (e) { flash(e.message, true); }
+    };
     document.getElementById('pr-scan').onclick = async () => {
       try { await api('POST', '/api/printers/scan', {}); flash('Scan requested on online clients'); setTimeout(load, 2000); }
       catch (e) { flash(e.message, true); }
@@ -235,7 +254,14 @@
     document.querySelectorAll('[data-add-serial]').forEach((btn) => {
       btn.onclick = async () => {
         try {
-          await api('POST', '/api/printers', { client_id: btn.dataset.addClient, serial: btn.dataset.addSerial, model: btn.dataset.addModel, vendor_id: btn.dataset.addVid, product_id: btn.dataset.addPid });
+          const kind = btn.dataset.addKind || 'ql';
+          const body = { client_id: btn.dataset.addClient, serial: btn.dataset.addSerial, model: btn.dataset.addModel, vendor_id: btn.dataset.addVid, product_id: btn.dataset.addPid, kind };
+          if (kind === 'standard') {
+            body.uri = btn.dataset.addUri;
+            body.connection = btn.dataset.addConnection || 'network';
+            try { body.capabilities = JSON.parse(btn.dataset.addCaps || '{}'); } catch (_) { body.capabilities = {}; }
+          }
+          await api('POST', '/api/printers', body);
           flash('Printer added'); load();
         } catch (e) { flash(e.message, true); }
       };
