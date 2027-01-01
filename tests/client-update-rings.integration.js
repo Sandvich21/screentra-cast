@@ -18,7 +18,7 @@ assert.match(html, /Releases \/ Rollouts/);
 assert.match(html, /id="btn-start-client-rollout"/);
 assert.match(html, /id="btn-apply-bulk-ring"/);
 assert.match(html, /app\.js\?v=20270101-embed-rss/);
-assert.match(html, /api\.js\?v=20270101-embed-rss/);
+assert.match(html, /api\.js\?v=20270101-embed-inspector-palette/);
 assert.match(app, /clientUpdateRingHtml/);
 assert.match(app, /client-ring-select/);
 assert.match(app, /client-detail-save-update-ring/);

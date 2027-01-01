@@ -706,16 +706,27 @@ const Editor = {
         }
         if (window.ElementRegistry && ElementRegistry.convertCodeWidget) {
           const converted = ElementRegistry.convertCodeWidget(w);
-          w.type = converted.widget_type || converted.type || w.type;
-          w.widget_type = converted.widget_type || w.widget_type;
-          w.props = converted.props || w.props;
+          // convertCodeWidget copies every widget. Only QR/barcode/code
+          // conversions may replace the editor type; otherwise a stored
+          // widget_type such as webpage or datetime would clobber the
+          // embed/date aliases the inspector and canvas read.
+          if ((converted.widget_type || converted.type) === 'code') {
+            w.type = 'code';
+            w.widget_type = 'code';
+            w.props = converted.props || w.props;
+          }
         }
         if (window.ElementRegistry && ElementRegistry.convertLineWidget) {
+          const rawLineType = w.widget_type || w.type;
           const converted = ElementRegistry.convertLineWidget(w);
-          w.type = converted.widget_type || converted.type || w.type;
-          w.widget_type = converted.widget_type || w.widget_type;
-          w.props = converted.props || w.props;
+          if (ElementRegistry.isLineType && ElementRegistry.isLineType(rawLineType)) {
+            w.type = 'rectangle';
+            w.widget_type = converted.widget_type || 'rectangle';
+            w.props = converted.props || w.props;
+          }
         }
+        const editorType = this._editorWidgetType(w);
+        if (editorType) w.type = editorType;
       }
       return w;
     });
@@ -1249,7 +1260,6 @@ const Editor = {
       { type: 'calendar', icon: '📆', label: 'Calendar' },
       { type: 'rectangle', icon: '🟦', label: 'Shape' },
       { type: 'code', icon: '▦', label: '2D/3D code' },
-      dataTable,
     ];
     // Some legacy bundled add-ons expose the same widget type as a built-in
     // widget (currently magic-mirror-camera/camera). Do not render that
@@ -2124,7 +2134,8 @@ const Editor = {
   renderLayoutWidget(w) {
     const selectedIds = this._selectionIds();
     const sel = selectedIds.includes(w.id) ? (selectedIds.length > 1 ? (w.id === this.selectedWidgetId ? 'selected multi-selected primary-selected' : 'selected multi-selected') : 'selected') : '';
-    const label = w.props?._addon_label || (w.type === 'data-table-display' ? 'Data table' : (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type));
+    const editorType = this._editorWidgetType(w);
+    const label = w.props?._addon_label || (editorType === 'data-table-display' ? 'Data table' : (this.getWidgetLabel ? this.getWidgetLabel(editorType) : editorType));
     const rotation = Math.max(-180, Math.min(180, Number.isFinite(Number(w.props?.rotation)) ? Number(w.props.rotation) : 0));
     const shown = this.displayBox(w);
     // Closed geometry and the keyboard-open override are both clamped before they become CSS.
@@ -2869,6 +2880,10 @@ const Editor = {
   },
 
   layoutWidgetInner(w) {
+    if (w) {
+      const resolved = this._editorWidgetType(w);
+      if (resolved) w.type = resolved;
+    }
     const p = w.props || {};
     // Normal (display) widgets
     if (w.type === 'line' || w.type === 'divider' || w.type === 'rule' || w.type === 'separator') {
@@ -5032,6 +5047,10 @@ const Editor = {
   },
 
   renderLayoutWidgetProps(w) {
+    if (w) {
+      const resolved = this._editorWidgetType(w);
+      if (resolved) w.type = resolved;
+    }
     const E = this.el;
     const p = w.props || {};
     const rotation = Math.max(-180, Math.min(180, Number.isFinite(Number(p.rotation)) ? Number(p.rotation) : 0));
@@ -6302,7 +6321,18 @@ const Editor = {
     return (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255 > 0.58 ? '#0f172a' : '#ffffff';
   },
 
+  // Stored widget_type values stay on the player contract (webpage, datetime).
+  // The layout editor, inspector, and canvas use embed and date.
+  _editorWidgetType(w) {
+    const raw = String((w && (w.type || w.widget_type)) || '').trim().toLowerCase();
+    if (raw === 'webpage' || raw === 'news') return 'embed';
+    if (raw === 'datetime') return 'date';
+    if (raw === 'data-table') return 'data-table-display';
+    return raw;
+  },
+
   getWidgetLabel(t) {
+    const type = t === 'webpage' || t === 'news' ? 'embed' : (t === 'datetime' ? 'date' : t);
     const labels = {
       text: 'Text', image: 'Image', video: 'Video', clock: 'Clock', date: 'Date',
       datetime: 'Date & Time', weather: 'Weather', countdown: 'Countdown', sound: 'Sound', embed: 'Embed',
@@ -6311,7 +6341,7 @@ const Editor = {
       checkbox: 'Checkbox', 'checkbox-list': 'Checkbox List', radio: 'Radio Buttons',
       textbox: 'Text Box', 'directory-person': 'Directory search box', 'checkin-lookup': 'Check-in lookup', 'field-lookup': 'Field lookup', 'scanner-input': 'Scanner input', 'data-table-display': 'Data table', 'data-table': 'Data table', keyboard: 'Keyboard',
     };
-    return labels[t] || t;
+    return labels[type] || type;
   },
 
   // CRUD

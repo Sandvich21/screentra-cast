@@ -26,7 +26,7 @@ assert.match(editorSrc, /More list options/);
 assert.match(editorSrc, /Using the layout's table/);
 assert.doesNotMatch(editorSrc, /Field to check/);
 assert.match(html, /editor\.css\?v=20261222-widget-data-scope/);
-assert.match(html, /editor\.js\?v=20270101-embed-rss-data-table-menu/);
+assert.match(html, /editor\.js\?v=20270101-embed-inspector-palette/);
 assert.match(html, /editor-data\.js\?v=20270101-data-table-menu/);
 assert.match(dataSrc, /Also set these columns on submit/);
 assert.match(dataSrc, /\+ Add column to set/);
