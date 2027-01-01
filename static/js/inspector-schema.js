@@ -232,9 +232,17 @@
     return row(key, `${esc(label)}<select data-prop="${esc(key)}" class="select" style="${inputStyle()}">${opts}</select>`, help);
   }
 
+  function editorTypeOf(w) {
+    const raw = String((w && (w.type || w.widget_type)) || '').trim().toLowerCase();
+    if (raw === 'webpage' || raw === 'news') return 'embed';
+    if (raw === 'datetime') return 'date';
+    if (raw === 'data-table') return 'data-table-display';
+    return raw;
+  }
+
   function extras(w) {
     const p = (w && w.props) || {};
-    const type = (w && (w.type || w.widget_type)) || '';
+    const type = editorTypeOf(w);
     const bits = { content: '', data: '', behavior: '', appearance: '', text: '', border: '', position: '', advanced: '' };
     if (type === 'text') {
       bits.text += select('align', 'Alignment', p.align || 'center', [['left', 'Left'], ['center', 'Center'], ['right', 'Right'], ['justify', 'Justify']]);
@@ -296,7 +304,7 @@
   }
 
   function addonFields(editor, w) {
-    const type = w && (w.type || w.widget_type) || '';
+    const type = editorTypeOf(w);
     if (String(type).indexOf('addon:') !== 0) return '';
     const addon = editor && typeof editor._addonRegistration === 'function' ? editor._addonRegistration(type) : null;
     const fields = (addon && (addon.fields || addon.settings || addon.props_schema)) || [];
@@ -347,7 +355,7 @@
       const key = input.dataset.prop || input.dataset.field || (input.hasAttribute('data-prop-options') ? 'options' : '');
       const group = input.closest('.prop-group') || input.closest('[data-inspector-key]');
       const moving = liftGroup(group);
-      const widgetType = w.type || w.widget_type;
+      const widgetType = editorTypeOf(w);
       const section = key === 'opacity' && (widgetType === 'button' || widgetType === 'data-table-display') ? 'appearance' : groupFor(key);
       const target = root.querySelector(`[data-section-body="${section}"]`);
       if (moving && target && moving.parentElement !== target && !target.contains(moving)) target.appendChild(moving);
@@ -379,7 +387,7 @@
   function decorate(root, editor, w) {
     if (!root || !w) return;
     const props = w.props || {};
-    const type = w.type || w.widget_type || '';
+    const type = editorTypeOf(w);
     root.querySelectorAll('[data-section]').forEach((details) => {
       const id = details.getAttribute('data-section');
       let saved = null;
@@ -497,7 +505,7 @@
 
   window.InspectorSchema = {
     SECTIONS, reads, controls, allowUnread, allowUncontrolled, sectionOf, showIf, markers,
-    extras, addonFields, shell, organize, decorate, gaps, groupFor,
+    extras, addonFields, shell, organize, decorate, gaps, groupFor, editorTypeOf,
     captureUi, restoreUi,
   };
 })();

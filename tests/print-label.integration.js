@@ -15,9 +15,9 @@ const schemaSrc = read('static/js/inspector-schema.js');
 const player = read('static/js/player.js');
 const widgets = read('static/js/interactive-widgets.js');
 
-assert.match(index, /editor\.js\?v=20270101-embed-rss-data-table-menu/);
+assert.match(index, /editor\.js\?v=20270101-embed-inspector-palette/);
 assert.match(index, /editor-data\.js\?v=20270101-data-table-menu/);
-assert.match(index, /inspector-schema\.js\?v=20270101-embed-rss-data-table-menu/);
+assert.match(index, /inspector-schema\.js\?v=20270101-embed-inspector-palette/);
 assert.match(read('static/player.html'), /player\.js\?v=20270101-embed-rss-data-table-menu/);
 
 assert.match(data, /When submitted, print a label/);

@@ -24,7 +24,7 @@ assert(index.includes('disabled in Settings'), 'admin disabled copy');
 assert(index.includes('id="page-not-found"'), 'not-found page for other roles');
 assert(index.includes('id="auth-setup-show-emergency"'), 'first-run setup checkbox');
 assert(index.includes('app.js?v=20270101-embed-rss'), 'app.js cache bust');
-assert(index.includes('api.js?v=20270101-embed-rss'), 'api.js cache bust');
+assert(index.includes('api.js?v=20270101-embed-inspector-palette'), 'api.js cache bust');
 assert(index.includes('permissions.js?v=20270101-approvals-nav'), 'permissions.js cache bust');
 assert(index.includes('auth.js?v=20261230-emergency-page'), 'auth.js cache bust');
 assert(index.includes('main.css?v=20270101-code-aspect'), 'main.css cache bust');
