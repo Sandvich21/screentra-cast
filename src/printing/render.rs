@@ -534,6 +534,238 @@ pub fn printer_png_to_editor(png: &[u8]) -> Result<Vec<u8>, String> {
     encode_1bit_png(height, width, &editor)
 }
 
+/// Office page/sheet cell render. Color keeps widget colors; greyscale uses
+/// the same luma weights as the label editor. The QL 1-bit path is unchanged.
+pub fn render_label_office_rgb(req: &RenderRequest<'_>, color: bool) -> Result<(u32, u32, Vec<u8>), String> {
+    let width = req.size.printable_w.max(1) as u32;
+    let height = req.size.printable_l.max(1) as u32;
+    let mut canvas = vec![255u8; (width * height * 3) as usize];
+    let mut widgets = req.widgets.to_vec();
+    widgets.sort_by_key(|w| w.z);
+    for widget in &widgets {
+        draw_widget_office(&mut canvas, width, height, widget, req, color)?;
+    }
+    Ok((width, height, canvas))
+}
+
+fn draw_widget_office(
+    canvas: &mut [u8],
+    width: u32,
+    height: u32,
+    widget: &RenderWidget,
+    req: &RenderRequest<'_>,
+    color: bool,
+) -> Result<(), String> {
+    let x = pct(widget.x, width);
+    let y = pct(widget.y, height);
+    let w = pct(widget.w, width).max(1);
+    let h = pct(widget.h, height).max(1);
+    let kind = super::convert::canonical_label_type(widget.widget_type.as_str());
+    match kind {
+        "rectangle" | "rect" => {
+            if crate::line_shape::shape_is_line(&widget.props) {
+                draw_shape_line_office(canvas, width, height, x, y, w, h, &widget.props, color);
+            } else {
+                let fill = widget.props.get("fill").and_then(Value::as_bool).unwrap_or(false);
+                let rgb = widget_rgb(&widget.props, color);
+                draw_rect_office(canvas, width, height, x, y, w, h, fill, rgb);
+            }
+        }
+        "line" => draw_shape_line_office(canvas, width, height, x, y, w, h, &widget.props, color),
+        "image" => {
+            if let Some(bytes) = req.images.get(&widget.id).or_else(|| {
+                widget.props.get("src").and_then(Value::as_str).and_then(|src| req.images.get(src))
+            }) {
+                blit_image_office(canvas, width, height, x, y, w, h, bytes, color)?;
+            }
+        }
+        "qr" | "barcode" | "code" => {
+            let payload = resolve_text(widget, req);
+            let logo = widget
+                .props
+                .get("logo_url")
+                .or_else(|| widget.props.get("logo"))
+                .and_then(Value::as_str)
+                .and_then(|url| req.images.get(url).map(Vec::as_slice));
+            let mut luma = vec![255u8; (width * height) as usize];
+            crate::code_symbol::draw_on_canvas(
+                &mut luma, width, height, x, y, w, h, kind, &widget.props, &payload, logo,
+            )?;
+            let fg = widget_rgb(&widget.props, color);
+            let bg = widget_bg_rgb(&widget.props, color);
+            for py in y.max(0)..(y + h).min(height as i32) {
+                for px in x.max(0)..(x + w).min(width as i32) {
+                    let dark = luma[(py as u32 * width + px as u32) as usize] == 0;
+                    set_rgb(canvas, width, height, px, py, if dark { fg } else { bg });
+                }
+            }
+        }
+        "datetime" | "clock" => {
+            let mut text = resolve_text(widget, req);
+            if text.is_empty() {
+                let now = chrono::Utc::now().to_rfc3339();
+                text = format_value(&now, widget.props.get("format").and_then(Value::as_str).or(Some("short_datetime")));
+            }
+            draw_text_office(canvas, width, height, x, y, w, h, &text, widget, color)?;
+        }
+        _ => {
+            let text = resolve_text(widget, req);
+            draw_text_office(canvas, width, height, x, y, w, h, &text, widget, color)?;
+        }
+    }
+    Ok(())
+}
+
+fn draw_text_office(
+    canvas: &mut [u8],
+    cw: u32,
+    ch: u32,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    text: &str,
+    widget: &RenderWidget,
+    color: bool,
+) -> Result<(), String> {
+    if text.is_empty() {
+        return Ok(());
+    }
+    let bold = label_text_bold(&widget.props);
+    let font = FontRef::try_from_slice(if bold { FONT_BOLD } else { FONT_REG }).map_err(|e| e.to_string())?;
+    let mut size = stored_font_size(&widget.props).unwrap_or_else(|| default_label_font_size(widget));
+    let autofit = widget.props.get("autofit").and_then(Value::as_bool).unwrap_or(true);
+    let align = widget.props.get("align").and_then(Value::as_str).unwrap_or("left");
+    let max_lines = widget.props.get("max_lines").and_then(Value::as_u64).unwrap_or(4) as usize;
+    let rgb = widget_rgb(&widget.props, color);
+    loop {
+        let lines = wrap_text(&font, size, text, w as f32, max_lines);
+        let line_h = size * 1.2;
+        let needed = line_h * lines.len() as f32;
+        if !autofit || (needed <= h as f32 && lines.iter().all(|line| text_width(&font, size, line) <= w as f32 + 0.5) || size <= 8.0) {
+            let mut cy = y as f32 + ((h as f32 - needed) / 2.0).max(0.0);
+            for line in lines {
+                let tw = text_width(&font, size, &line);
+                let tx = match align {
+                    "center" => x as f32 + ((w as f32 - tw) / 2.0).max(0.0),
+                    "right" => x as f32 + (w as f32 - tw).max(0.0),
+                    _ => x as f32,
+                };
+                blit_text_office(canvas, cw, ch, &font, size, tx, cy, &line, rgb);
+                cy += line_h;
+            }
+            break;
+        }
+        size -= 1.0;
+    }
+    Ok(())
+}
+
+fn blit_text_office(canvas: &mut [u8], cw: u32, ch: u32, font: &FontRef, size: f32, x: f32, y: f32, text: &str, rgb: [u8; 3]) {
+    let scale = PxScale::from(size);
+    let scaled = font.as_scaled(scale);
+    let mut cursor = x;
+    let baseline = y + scaled.ascent();
+    for c in text.chars() {
+        let gid = scaled.glyph_id(c);
+        let glyph = gid.with_scale_and_position(scale, ab_glyph::point(cursor, baseline));
+        if let Some(outlined) = font.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            outlined.draw(|gx, gy, cov| {
+                if cov < 0.5 { return; }
+                let px = bounds.min.x as i32 + gx as i32;
+                let py = bounds.min.y as i32 + gy as i32;
+                set_rgb(canvas, cw, ch, px, py, rgb);
+            });
+        }
+        cursor += scaled.h_advance(gid);
+    }
+}
+
+fn blit_image_office(
+    canvas: &mut [u8], cw: u32, ch: u32, x: i32, y: i32, w: i32, h: i32, bytes: &[u8], color: bool,
+) -> Result<(), String> {
+    let img = image::load_from_memory(bytes).map_err(|e| format!("office image: {e}"))?.to_rgb8();
+    let (iw, ih) = img.dimensions();
+    if iw == 0 || ih == 0 {
+        return Ok(());
+    }
+    for dy in 0..h {
+        for dx in 0..w {
+            let sx = (dx as u32 * iw / w.max(1) as u32).min(iw - 1);
+            let sy = (dy as u32 * ih / h.max(1) as u32).min(ih - 1);
+            let p = img.get_pixel(sx, sy).0;
+            let rgb = if color { p } else { let y = luma(p[0], p[1], p[2]); [y, y, y] };
+            set_rgb(canvas, cw, ch, x + dx, y + dy, rgb);
+        }
+    }
+    Ok(())
+}
+
+fn draw_rect_office(canvas: &mut [u8], cw: u32, ch: u32, x: i32, y: i32, w: i32, h: i32, fill: bool, rgb: [u8; 3]) {
+    for dy in 0..h {
+        for dx in 0..w {
+            if fill || dy == 0 || dx == 0 || dy == h - 1 || dx == w - 1 {
+                set_rgb(canvas, cw, ch, x + dx, y + dy, rgb);
+            }
+        }
+    }
+}
+
+fn draw_shape_line_office(canvas: &mut [u8], cw: u32, ch: u32, x: i32, y: i32, w: i32, h: i32, props: &Value, color: bool) {
+    let rgb = widget_rgb(props, color);
+    if w >= h {
+        let cy = y + h / 2;
+        for dx in 0..w {
+            set_rgb(canvas, cw, ch, x + dx, cy, rgb);
+        }
+    } else {
+        let cx = x + w / 2;
+        for dy in 0..h {
+            set_rgb(canvas, cw, ch, cx, y + dy, rgb);
+        }
+    }
+}
+
+fn widget_rgb(props: &Value, color: bool) -> [u8; 3] {
+    let rgb = parse_hex(props.get("color").and_then(Value::as_str).unwrap_or("#000000"));
+    if color { rgb } else { let y = luma(rgb[0], rgb[1], rgb[2]); [y, y, y] }
+}
+
+fn widget_bg_rgb(props: &Value, color: bool) -> [u8; 3] {
+    if props.get("transparent_bg").and_then(Value::as_bool).unwrap_or(false) {
+        return [255, 255, 255];
+    }
+    let rgb = parse_hex(props.get("background").and_then(Value::as_str).unwrap_or("#ffffff"));
+    if color { rgb } else { let y = luma(rgb[0], rgb[1], rgb[2]); [y, y, y] }
+}
+
+fn parse_hex(raw: &str) -> [u8; 3] {
+    let hex = raw.trim().trim_start_matches('#');
+    if hex.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[0..2], 16),
+            u8::from_str_radix(&hex[2..4], 16),
+            u8::from_str_radix(&hex[4..6], 16),
+        ) {
+            return [r, g, b];
+        }
+    }
+    [0, 0, 0]
+}
+
+fn luma(r: u8, g: u8, b: u8) -> u8 {
+    ((r as u32 * 2126 + g as u32 * 7152 + b as u32 * 722) / 10000) as u8
+}
+
+fn set_rgb(canvas: &mut [u8], cw: u32, ch: u32, x: i32, y: i32, rgb: [u8; 3]) {
+    if x < 0 || y < 0 || x >= cw as i32 || y >= ch as i32 { return; }
+    let i = ((y as u32 * cw + x as u32) * 3) as usize;
+    canvas[i] = rgb[0];
+    canvas[i + 1] = rgb[1];
+    canvas[i + 2] = rgb[2];
+}
+
 pub fn scale_to_fit(src_png: &[u8], dest_w: u32, dest_h: u32) -> Result<Vec<u8>, String> {
     let (sw, sh, luma) = decode_png_luma(src_png)?;
     let mut out = vec![255u8; (dest_w * dest_h) as usize];

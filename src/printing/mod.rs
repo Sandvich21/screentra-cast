@@ -21,6 +21,7 @@ pub mod api;
 pub mod catalog;
 pub mod convert;
 pub mod jobs;
+pub mod office;
 pub mod png1;
 pub mod render;
 pub mod store;

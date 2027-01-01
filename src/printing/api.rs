@@ -574,6 +574,18 @@ async fn preview_template(State(repo): State<ClientRepository>, Path(id): Path<S
     let size_id = template["size_id"].as_str().unwrap_or("dk-1201");
     let size = match store::get_size(&repo, size_id).await { Ok(Some(s)) => s, _ => return err(StatusCode::BAD_REQUEST, "Label size missing") };
     let sample = body.get("sample").and_then(Value::as_bool).unwrap_or(body.get("record_id").is_none());
+    if catalog::is_office_size_kind(size["kind"].as_str().unwrap_or("")) {
+        let opts = crate::printing::office::OfficeRenderOpts {
+            color_supported: body.get("color_supported").and_then(Value::as_bool),
+            start_index: body.get("start_index").and_then(Value::as_i64).unwrap_or(0),
+            copies: body.get("copies").and_then(Value::as_i64).unwrap_or(1),
+        };
+        let pdf = body.get("format").and_then(Value::as_str) == Some("pdf");
+        return match jobs::render_office_preview(&repo, &template, &size, template["table_id"].as_str(), body.get("record_id").and_then(Value::as_str), sample, &opts, pdf).await {
+            Ok((bytes, mime)) => Response::builder().status(200).header(header::CONTENT_TYPE, mime).header(header::CACHE_CONTROL, "no-store").body(Body::from(bytes)).unwrap(),
+            Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+        };
+    }
     match jobs::render_template_preview(&repo, &template, &size, template["table_id"].as_str(), body.get("record_id").and_then(Value::as_str), sample).await {
         Ok(png) => Response::builder().status(200).header(header::CONTENT_TYPE, "image/png").header(header::CACHE_CONTROL, "no-store").body(Body::from(png)).unwrap(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
@@ -1040,6 +1052,17 @@ mod tests {
         (status, value, text)
     }
 
+    async fn http_bytes(app: &axum::Router, method: &str, uri: &str, token: Option<&str>, body: Option<&str>) -> (StatusCode, Vec<u8>) {
+        let mut req = Request::builder().method(method).uri(uri).header("content-type", "application/json");
+        if let Some(token) = token {
+            req = req.header("authorization", format!("Bearer {token}"));
+        }
+        let res = app.clone().oneshot(req.body(Body::from(body.unwrap_or("").to_string())).unwrap()).await.unwrap();
+        let status = res.status();
+        let bytes = to_bytes(res.into_body(), 8 * 1024 * 1024).await.unwrap();
+        (status, bytes.to_vec())
+    }
+
     fn stamp() -> String { chrono::Utc::now().to_rfc3339() }
 
     fn pin_data_dir() -> std::path::PathBuf {
@@ -1277,5 +1300,35 @@ mod tests {
         assert_eq!(status, StatusCode::CREATED, "{text}");
         assert_eq!(created["kind"], json!("page"));
         assert_eq!(created["color"], json!("color"));
+    }
+
+    #[tokio::test]
+    async fn office_preview_returns_png_or_pdf_and_ql_preview_stays_png() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        pin_test_auth();
+        let _data = pin_data_dir();
+        let state = crate::test_db::runtime_state().await;
+        let repo = state.client_repository();
+        store::ensure_ready(&repo).await.unwrap();
+        repo.save_layout(&label_layout("label-letter")).await.unwrap();
+        repo.save_layout(&label_layout("label-ql")).await.unwrap();
+        x(&repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at) VALUES ('label-letter',NULL,'page-letter',0,'fixed',true,'{}',?1,?1)", &[DVal::t(stamp())]).await.unwrap();
+        x(&repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at) VALUES ('label-ql',NULL,'dk-1201',0,'fixed',true,'{}',?1,?1)", &[DVal::t(stamp())]).await.unwrap();
+        let token = session(&repo, "office-preview-admin", "admin").await;
+        let app = crate::api::router(state);
+
+        let (status, png) = http_bytes(&app, "POST", "/api/label-templates/label-letter/preview", Some(&token), Some(r#"{"sample":true}"#)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "office preview should be a PNG raster");
+
+        let (status, pdf) = http_bytes(&app, "POST", "/api/label-templates/label-letter/preview", Some(&token), Some(r#"{"sample":true,"format":"pdf"}"#)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(pdf.starts_with(b"%PDF"), "office PDF preview");
+        let pdf_text = String::from_utf8_lossy(&pdf);
+        assert!(pdf_text.contains("/MediaBox [0 0 612.00 792.00]"), "{pdf_text}");
+
+        let (status, ql) = http_bytes(&app, "POST", "/api/label-templates/label-ql/preview", Some(&token), Some(r#"{"sample":true}"#)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(ql.starts_with(&[0x89, b'P', b'N', b'G']), "QL preview stays PNG");
     }
 }

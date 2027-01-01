@@ -8,6 +8,8 @@
 
 - **Page and sheet size catalog.** Migration `0053_page_sheet_sizes` adds page and sheet geometry columns on `label_sizes`. The catalog seeds Letter, A4, Avery 5160, and Avery L7160. DK rolls are unchanged. Custom-size validation still caps QL kinds at 62 mm and allows wider page and sheet sizes. Templates → Label groups the size list into DK rolls, Pages, and Sheets. QL printers cannot override to a page or sheet size, and the current QL print path refuses those sizes. Office printing is not in this change.
 
+- **PDF renderer for page and sheet labels.** Page and sheet templates render to a PDF at Letter or A4 size. Sheet labels use the Avery cell geometry and a start index. Color output runs only when the paper allows color and the printer stub reports color support; otherwise the page is greyscale. Preview of a page or sheet template returns a PNG raster of that layout, or a PDF when `format` is `pdf`. The QL 1-bit PNG path is unchanged. No job queue or player change. No migration.
+
 ### Changed
 
 - **Data table is an Interactive widget.** Data table now appears only under **Interactive Widgets**. The **Display only** checkbox stays, so a read-only table can still be added from that menu, including on a normal layout. Existing Data table widgets on normal layouts keep rendering and stay editable in the inspector. This is a palette change only: no migration, and stored widgets keep `widget_type: data-table-display`.
