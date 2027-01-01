@@ -69,8 +69,11 @@
       return this.tables;
     },
     widgetFromPaletteType(type) {
-      if (type === 'data-table') return { type: 'data-table-display', props: { editable: true } };
-      if (type === 'data-table-display') return { type: 'data-table-display', props: {} };
+      if (type === 'data-table' || type === 'data-table-display') {
+        const layout = (typeof Editor !== 'undefined' && Editor.currentLayout) || null;
+        const displayOnly = type === 'data-table-display' || !(layout && layout.interactive);
+        return { type: 'data-table-display', props: { display_only: displayOnly, editable: !displayOnly } };
+      }
       return null;
     },
     fieldTypeFor(w) {
@@ -1403,7 +1406,7 @@
 
   function widgetTypeLabel(editor, w) {
     const type = widgetTypeOf(w);
-    if (type === 'data-table-display' && w && w.props && w.props.editable) return 'Data-table';
+    if (type === 'data-table-display' || type === 'data-table') return 'Data table';
     return editor && editor.getWidgetLabel ? editor.getWidgetLabel(type) : type;
   }
 
@@ -2045,10 +2048,11 @@
     if (!w) return false;
     const type = widgetTypeOf(w);
     if (FORM_TYPES[type] || type === 'button' || type === 'checkin-lookup' || type === 'field-lookup' || type === 'keyboard') return true;
-    if (type === 'data-table-display') {
-      if (w.props && w.props.editable) return true;
-      const current = layout || (typeof Editor !== 'undefined' && Editor.currentLayout) || null;
-      return !!(current && current.interactive);
+    if (type === 'data-table-display' || type === 'data-table') {
+      const p = (w && w.props) || {};
+      if (p.display_only === true) return false;
+      if (p.display_only === false) return true;
+      return !!p.editable;
     }
     return false;
   }
@@ -2075,7 +2079,7 @@
 
   function pillTypeLabel(editor, w) {
     const type = widgetTypeOf(w);
-    if (type === 'data-table-display' && w && w.props && w.props.editable) return 'Data-table';
+    if (type === 'data-table-display' || type === 'data-table') return 'Data table';
     return editor && editor.getWidgetLabel ? editor.getWidgetLabel(type) : type;
   }
 

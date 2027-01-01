@@ -1392,6 +1392,82 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         assert_eq!(no_proof["color"], "#ffffff");
     }
 
+    #[tokio::test]
+    async fn migration_0050_marks_data_table_display_widgets_display_only() {
+        let db = crate::test_db::store().await;
+        let versions: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(
+            versions.iter().any(|v| v == "0050_data_table_display_only"),
+            "{versions:?}"
+        );
+        sql(
+            &db,
+            "INSERT INTO layouts (id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, items, created_at, updated_at)
+             VALUES
+               ('lay-sheet', 'Sheet', false, 'single', 'global', 15, false, 'landscape', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+               ('lay-edit', 'Editable', true, 'single', 'global', 15, false, 'landscape', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO widgets (id, layout_id, widget_type, x, y, w, h, z, props)
+             VALUES
+               ('w-display', 'lay-sheet', 'data-table-display', 8, 20, 50, 33, 1, '{\"display_table_id\":\"t1\",\"display_columns\":[\"asset\"],\"color\":\"#e2e8f0\",\"font_size\":18,\"font_family\":\"Georgia, serif\"}'),
+               ('w-edit', 'lay-edit', 'data-table-display', 8, 20, 50, 33, 1, '{\"editable\":true,\"display_table_id\":\"t1\",\"display_columns\":[\"asset\"]}');
+             INSERT INTO layout_revisions (layout_id, revision, snapshot, created_at)
+             VALUES ('lay-sheet', 1, '{\"id\":\"lay-sheet\",\"name\":\"Sheet\",\"interactive\":false,\"widgets\":[{\"id\":\"w-display\",\"widget_type\":\"data-table-display\",\"x\":8,\"y\":20,\"w\":50,\"h\":33,\"z\":1,\"props\":{\"display_columns\":[\"asset\"],\"color\":\"#e2e8f0\"}}]}', '2026-01-01T00:00:00Z');",
+        )
+        .await;
+        db.db()
+            .await
+            .unwrap()
+            .batch_execute(include_str!("../migrations/postgres/0050_data_table_display_only.sql"))
+            .await
+            .expect("0050 is idempotent");
+        let display_props: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one("SELECT props FROM widgets WHERE id='w-display'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let edit_props: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one("SELECT props FROM widgets WHERE id='w-edit'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let display_props: serde_json::Value = serde_json::from_str(&display_props).unwrap();
+        let edit_props: serde_json::Value = serde_json::from_str(&edit_props).unwrap();
+        assert_eq!(display_props["display_only"], true);
+        assert_eq!(display_props["editable"], false);
+        assert_eq!(display_props["color"], "#e2e8f0");
+        assert_eq!(display_props["font_size"], 18);
+        assert_eq!(display_props["font_family"], "Georgia, serif");
+        assert_eq!(edit_props["display_only"], false);
+        assert_eq!(edit_props["editable"], true);
+        let snapshot: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one("SELECT snapshot FROM layout_revisions WHERE layout_id='lay-sheet'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let snapshot: serde_json::Value = serde_json::from_str(&snapshot).unwrap();
+        assert_eq!(snapshot["widgets"][0]["widget_type"], "data-table-display");
+        assert_eq!(snapshot["widgets"][0]["props"]["display_only"], true);
+        assert_eq!(snapshot["widgets"][0]["props"]["color"], "#e2e8f0");
+    }
+
     #[test]
     fn pool_size_is_bounded() {
         assert_eq!(super::pool_size_from(None), super::DEFAULT_POOL_SIZE);

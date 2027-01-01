@@ -4,6 +4,12 @@
 
 ### Changed
 
+- **Data table Display only.** The layout editor has one **Data table** widget. A **Display only** checkbox keeps the sheet read-only: no cell editing, row selection, or interactive data links. Styling and column options stay, including text color, font size, and font family. The separate **Data-table display** palette item is gone. New tables on a normal layout start with Display only checked; tables added on an interactive layout start editable. Stored widgets keep `widget_type: data-table-display` so current and older players, including the cached renderer, still draw the sheet. Migration `0050_data_table_display_only` sets `display_only` on saved widgets, page templates, layout revisions, and approval snapshots: read-only display widgets become Display only, and interactive tables with `editable: true` stay editable. Older players ignore the new property and keep rendering the existing type.
+
+- **Field lookup is an Interactive widget.** Field lookup only works with other interactive widgets, so it moved from the Widgets palette to Interactive Widgets. Widget type and player behavior are unchanged.
+
+- **Time submenu.** Clock, Date, and Countdown are grouped under **Time** in the Widgets palette. Choosing Time opens a submenu. They remain separate widget types. No data migration and no player change.
+
 - **Approvals nav appears only when approvals are in use.** The Approvals sidebar item and page show when any layout approval setting has **Require approval**, or when a pending approval request exists. Contributor publishes still create requests even with no setting, and those pending requests keep the page visible. `GET /api/me` returns `approvals_enabled` (settings or any pending request) and `approvals_visible` (this signed-in user can use the page: a requiring setting, or a pending request on a layout they can see). Viewers and operators stay off the page. Direct `#approvals` / `?page=approvals` links, and a saved last page of `approvals`, fall back to the Layout Editor when the page is hidden. Saving approval settings, submitting, withdrawing, approving, or rejecting refreshes the nav. The Layout approvals card on System stays available to administrators so approvals can be turned on. No migration.
 
 ### Fixed

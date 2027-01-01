@@ -687,6 +687,15 @@ const Editor = {
           const normalizedType = String(serverType).trim().toLowerCase();
           w.type = normalizedType === 'datetime' ? 'date' : (normalizedType === 'webpage' ? 'embed' : normalizedType);
         }
+        if (w.type === 'data-table' || w.widget_type === 'data-table') {
+          w.type = 'data-table-display';
+          w.widget_type = 'data-table-display';
+        }
+        if (w.type === 'data-table-display') {
+          w.props = w.props || {};
+          if (w.props.display_only == null) w.props.display_only = w.props.editable !== true;
+          if (w.props.display_only) w.props.editable = false;
+        }
         if (window.ElementRegistry && ElementRegistry.convertCodeWidget) {
           const converted = ElementRegistry.convertCodeWidget(w);
           w.type = converted.widget_type || converted.type || w.type;
@@ -1201,8 +1210,12 @@ const Editor = {
     if (!E.palette) return;
     const modeEl = document.getElementById('interactive-widget-mode');
     const mode = modeEl ? modeEl.value : 'normal';
-    const dataTableDisplay = { type: 'data-table-display', icon: '▦', label: 'Data-table display' };
-    const interactiveDataTable = { type: 'data-table', icon: '▦', label: 'Data-table' };
+    const dataTable = { type: 'data-table', icon: '▦', label: 'Data table' };
+    const timeWidgets = [
+      { type: 'clock', icon: '🕐', label: 'Clock' },
+      { type: 'date', icon: '📅', label: 'Date' },
+      { type: 'countdown', icon: '⏱️', label: 'Countdown' },
+    ];
     const interactiveWidgets = [
       { type: 'button', icon: '🔘', label: 'Button' },
       { type: 'dropdown', icon: '▾', label: 'Drop-down' },
@@ -1212,7 +1225,8 @@ const Editor = {
       { type: 'textbox', icon: '⌨️', label: 'Text Box' },
       { type: 'directory-person', icon: '👤', label: 'Directory search box' },
       { type: 'scanner-input', icon: '📷', label: 'Scanner input' },
-      interactiveDataTable,
+      dataTable,
+      { type: 'field-lookup', icon: '🔎', label: 'Field lookup' },
       { type: 'keyboard', icon: '🗝', label: 'On-screen Keyboard' },
     ];
     const normalWidgets = [
@@ -1220,22 +1234,23 @@ const Editor = {
       { type: 'image', icon: '🖼️', label: 'Image' },
       { type: 'video', icon: '🎬', label: 'Video' },
       { type: 'camera', icon: '📷', label: 'Camera' },
-      { type: 'clock', icon: '🕐', label: 'Clock' },
-      { type: 'date', icon: '📅', label: 'Date' },
-      { type: 'countdown', icon: '⏱️', label: 'Countdown' },
+      { type: 'time', icon: '🕐', label: 'Time', submenu: timeWidgets },
       { type: 'sound', icon: '🔊', label: 'Sound' },
       { type: 'embed', icon: '🔗', label: 'Embed' },
       { type: 'calendar', icon: '📆', label: 'Calendar' },
       { type: 'news', icon: '📰', label: 'News Ticker' },
       { type: 'rectangle', icon: '🟦', label: 'Shape' },
       { type: 'code', icon: '▦', label: '2D/3D code' },
-      dataTableDisplay,
-      { type: 'field-lookup', icon: '🔎', label: 'Field lookup' },
+      dataTable,
     ];
     // Some legacy bundled add-ons expose the same widget type as a built-in
     // widget (currently magic-mirror-camera/camera). Do not render that
     // registration twice; distinct add-on types remain.
-    const builtinLabels = new Map(normalWidgets.map(widget => [widget.type, widget.label]));
+    const builtinLabels = new Map();
+    normalWidgets.forEach((widget) => {
+      if (widget.submenu) widget.submenu.forEach((item) => builtinLabels.set(item.type, item.label));
+      else builtinLabels.set(widget.type, widget.label);
+    });
     const addonWidgets = (this.addonWidgetTypes || [])
       .filter(addon => builtinLabels.get(addon.id) !== addon.name)
       .map(addon => ({
@@ -1248,6 +1263,12 @@ const Editor = {
     const note = mode === 'normal'
       ? 'Display/media widgets for normal layouts.'
       : 'Interactive touch widgets. Switch to Widgets for display/media widgets.';
+    const timeOpen = !!this._paletteTimeOpen;
+    const paletteItem = (w, extraClass) => `
+          <div class="interactive-palette-item${extraClass ? ' ' + extraClass : ''}" data-type="${this.esc(w.type)}">
+            <span class="palette-icon">${this.esc(w.icon)}</span>
+            <span class="palette-label">${this.esc(w.label)}</span>
+          </div>`;
     E.palette.innerHTML = `
       <h3>Widget Palette</h3>
       <select id="interactive-widget-mode" class="select interactive-widget-mode">
@@ -1256,15 +1277,25 @@ const Editor = {
       </select>
       <p class="interactive-palette-note">${this.esc(note)}</p>
       <div class="palette-items">
-        ${widgets.map(w => `
-          <div class="interactive-palette-item" data-type="${this.esc(w.type)}">
+        ${widgets.map(w => w.submenu ? `
+          <div class="interactive-palette-item palette-submenu-toggle${timeOpen ? ' open' : ''}" data-submenu="time" aria-expanded="${timeOpen ? 'true' : 'false'}">
             <span class="palette-icon">${this.esc(w.icon)}</span>
             <span class="palette-label">${this.esc(w.label)}</span>
-          </div>`).join('')}
+            <span class="palette-submenu-caret" aria-hidden="true">${timeOpen ? '▾' : '▸'}</span>
+          </div>
+          ${timeOpen ? `<div class="palette-submenu" role="group" aria-label="Time widgets">${w.submenu.map((item) => paletteItem(item, 'palette-submenu-item')).join('')}</div>` : ''}` : paletteItem(w)).join('')}
       </div>
     `;
     // Rebind palette events
     E.palette.querySelectorAll('.interactive-palette-item').forEach(i => {
+      if (i.dataset.submenu === 'time') {
+        i.draggable = false;
+        i.onclick = () => {
+          this._paletteTimeOpen = !this._paletteTimeOpen;
+          this.renderPalette();
+        };
+        return;
+      }
       i.draggable = true;
       i.ondragstart = e => e.dataTransfer.setData('interactive-widget-type', i.dataset.type);
       i.onclick = () => this.addWidget(i.dataset.type);
@@ -2085,7 +2116,7 @@ const Editor = {
   renderLayoutWidget(w) {
     const selectedIds = this._selectionIds();
     const sel = selectedIds.includes(w.id) ? (selectedIds.length > 1 ? (w.id === this.selectedWidgetId ? 'selected multi-selected primary-selected' : 'selected multi-selected') : 'selected') : '';
-    const label = w.props?._addon_label || (w.type === 'data-table-display' && w.props?.editable ? 'Data-table' : (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type));
+    const label = w.props?._addon_label || (w.type === 'data-table-display' ? 'Data table' : (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type));
     const rotation = Math.max(-180, Math.min(180, Number.isFinite(Number(w.props?.rotation)) ? Number(w.props.rotation) : 0));
     const shown = this.displayBox(w);
     // Closed geometry and the keyboard-open override are both clamped before they become CSS.
@@ -3575,7 +3606,7 @@ const Editor = {
     if (type === 'checkin-lookup') return { ...base, w: 52, h: 22, props: { scan_widget_id: '', open_table_id: '', device_key: '', name_key: '', directory_table_id: '', device_name_key: '', show_keys: [] } };
     if (type === 'field-lookup') return { ...base, w: 42, h: 16, props: { label: 'Field lookup', lookup_table_id: '', source_widget_id: '', match_key: '', display_key: '', empty_text: 'Enter a value to look up', not_found_text: 'No match' } };
     if (type === 'scanner-input') return { ...base, w: 36, h: 14, props: { label: 'Scan', placeholder: 'Scan a code', terminator: 'both', value: '' } };
-    if (type === 'data-table-display') return { ...base, w: 50, h: 33, props: { display_table_id: '', display_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '', display_filter_invert: false, opacity: 100 } };
+    if (type === 'data-table' || type === 'data-table-display') return { ...base, type: 'data-table-display', w: 50, h: 33, props: { display_table_id: '', display_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '', display_filter_invert: false, opacity: 100, display_only: true, editable: false } };
     if (type === 'keyboard') return { ...base, w: 60, h: 30, props: { label: 'Keyboard', mode: 'full', visibility: 'on_focus' } };
     return base;
   },
@@ -3674,13 +3705,22 @@ const Editor = {
     `;
   },
 
+  _isDataTableDisplayOnly(w) {
+    const p = (w && w.props) || {};
+    if (p.display_only === true) return true;
+    if (p.display_only === false) return false;
+    return p.editable !== true;
+  },
+
   _dataTableDisplayHtml(w) {
     const p = w.props || {};
+    const displayOnly = this._isDataTableDisplayOnly(w);
+    const displayOnlyHtml = `<div class="prop-group"><label style="display:flex;gap:.4rem;align-items:center;white-space:nowrap"><input type="checkbox" id="display-only" data-prop="display_only" ${displayOnly ? 'checked' : ''}> Display only</label><small class="tpl-field-help" style="display:block;color:#888;">When checked, the table only displays. Viewers cannot edit cells, select rows, or use interactive links. Styling and column options stay available.</small></div>`;
     const ctx = this._tableDisplayContext;
-    if (!ctx || ctx.tables === undefined) return '<p>Loading data tables…</p>';
-    if (!ctx.tables) return '<p>Data tables unavailable. Check your data-view permission.</p>';
+    if (!ctx || ctx.tables === undefined) return displayOnlyHtml + '<p>Loading data tables…</p>';
+    if (!ctx.tables) return displayOnlyHtml + '<p>Data tables unavailable. Check your data-view permission.</p>';
     const opt = (value, label, selected) => `<option value="${this.esc(value)}" ${value === selected ? 'selected' : ''}>${this.esc(label)}</option>`;
-    const table = `<div class="prop-group"><label for="display-table">Data table</label><select id="display-table" class="select" style="width:100%">${opt('', 'Choose a table', p.display_table_id)}${ctx.tables.map((t) => opt(t.id, t.name, p.display_table_id)).join('')}</select></div>`;
+    const table = displayOnlyHtml + `<div class="prop-group"><label for="display-table">Data table</label><select id="display-table" class="select" style="width:100%">${opt('', 'Choose a table', p.display_table_id)}${ctx.tables.map((t) => opt(t.id, t.name, p.display_table_id)).join('')}</select></div>`;
     if (!p.display_table_id) return table + '<p class="tpl-field-help">Choose an active table and columns to show. A row filter is optional.</p>';
     const detail = ctx.details[p.display_table_id];
     if (detail === undefined) return table + '<p>Loading columns…</p>';
@@ -3698,7 +3738,7 @@ const Editor = {
     const filterOp = this._filterOp(p.display_filter_op, { filled: true, contains: !filterBool });
     const valueNeeded = hasFilter && this._filterOpNeedsValue(filterOp);
     const orderHtml = selectedKeys.length ? `<div class="prop-group"><label>Displayed column order</label>${selectedKeys.map((key, index) => {
-      const canEdit = !!(p.editable && (editableAll || editableListed.includes(key)));
+      const canEdit = !!(!this._isDataTableDisplayOnly(w) && p.editable && (editableAll || editableListed.includes(key)));
       return `<div style="display:flex;gap:.35rem;align-items:center;margin:.2rem 0;flex-wrap:wrap"><span style="flex:1">${this.esc(fieldLabel(key))}</span><button type="button" class="btn btn-secondary btn-sm" data-display-column-up="${this.esc(key)}" ${index === 0 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} up">▲</button><button type="button" class="btn btn-secondary btn-sm" data-display-column-down="${this.esc(key)}" ${index === selectedKeys.length - 1 ? 'disabled' : ''} aria-label="Move ${this.esc(fieldLabel(key))} down">▼</button>${p.editable ? `<label style="display:flex;gap:.3rem;align-items:center;white-space:nowrap"><input type="checkbox" data-display-editable value="${this.esc(key)}" ${canEdit ? 'checked' : ''}> Editable on kiosk</label>` : ''}${canEdit ? `<label style="display:flex;gap:.3rem;align-items:center;white-space:nowrap"><input type="checkbox" data-display-required value="${this.esc(key)}" ${requiredListed.includes(key) ? 'checked' : ''}> Required</label>` : ''}</div>`;
     }).join('')}<small class="tpl-field-help" style="display:block;color:#888;">Required is off for every column until you tick it. A required column cannot be saved blank. Yes/No columns always store Yes or No once edited; Required only refuses a blank cell, and No is allowed.</small></div>` : '';
     const dateFields = selectedKeys.map((key) => fields.find((f) => f.key === key)).filter((f) => f && (f.type === 'datetime' || f.type === 'date'));
@@ -3727,7 +3767,7 @@ const Editor = {
         </div>`;
       }).join('')}
     </div>` : '';
-    return `${table}${p.editable ? '<p class="tpl-field-help">On an interactive layout, tap a cell to edit it. Locked columns stay read-only. Leave every Editable on kiosk box ticked to keep all displayed columns editable.</p>' : '<p class="tpl-field-help">This widget is a read-only spreadsheet. Viewers cannot edit cells.</p>'}
+    return `${table}${!displayOnly && p.editable ? '<p class="tpl-field-help">On an interactive layout, tap a cell to edit it. Locked columns stay read-only. Leave every Editable on kiosk box ticked to keep all displayed columns editable.</p>' : '<p class="tpl-field-help">This widget is a read-only spreadsheet. Viewers cannot edit cells, select rows, or use interactive links.</p>'}
       <div class="prop-group"><label>Columns to show</label>${fields.map((f) => `<label style="display:flex;gap:.4rem;align-items:center;margin:.15rem 0"><input type="checkbox" data-display-column value="${this.esc(f.key)}" ${selected.has(f.key) ? 'checked' : (selected.size >= 12 ? 'disabled' : '')}>${this.esc(f.label)}</label>`).join('') || '<p>No eligible columns.</p>'}
       <small class="tpl-field-help">Choose 1–12 columns. Newly ticked columns are added at the end. Hidden and personal columns are not available.</small></div>
       ${orderHtml}
@@ -3774,6 +3814,19 @@ const Editor = {
         };
       });
     };
+    const displayOnlyBox = root.querySelector('#display-only');
+    if (displayOnlyBox) {
+      displayOnlyBox.onchange = () => {
+        const widget = live();
+        if (!widget) return;
+        const p = widget.props || (widget.props = {});
+        p.display_only = !!displayOnlyBox.checked;
+        p.editable = !p.display_only;
+        this.selectedWidget = widget;
+        this.saveCurrent();
+        refresh();
+      };
+    }
     bind('#display-table', (p, value) => Object.assign(p, { display_table_id: value, display_columns: [], display_editable_columns: [], display_required_columns: [], display_filter_key: '', display_filter_op: 'equals', display_filter_value: '', display_filter_invert: false, display_datetime_formats: {}, display_datetime_custom: {}, display_datetime_tz: 'local' }), true);
     if (!this._serverTimeZone && !this._serverTimeZonePending) {
       this._serverTimeZonePending = fetch('/api/system/time').then((r) => r.ok ? r.json() : null).then((info) => {
@@ -4734,7 +4787,7 @@ const Editor = {
           <div class="interactive-widget-list" style="display:flex;flex-direction:column;gap:4px;">
             ${widgets.map(w => {
               const isSel = w.id === this.selectedWidgetId;
-              const label = w.type === 'data-table-display' && w.props?.editable ? 'Data-table' : (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
+              const label = w.type === 'data-table-display' ? 'Data table' : (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
               return `<button type="button" class="interactive-widget-list-item${isSel ? ' selected' : ''}" data-widget-id="${this.esc(w.id)}" style="text-align:left;background:${isSel ? 'rgba(167,139,250,.18)' : 'transparent'};border:1px solid var(--border);color:var(--text);padding:.4rem .55rem;border-radius:6px;cursor:pointer;font-size:.85rem;">${this.esc(w.props?.label || label)} <span style="color:#888;font-size:.75rem;">· ${this.esc(w.type)}</span></button>`;
             }).join('')}
           </div>
@@ -5380,7 +5433,7 @@ const Editor = {
     // Top toolbar for the selected widget: Duplicate + Delete. Delete is
     // immediate (no confirm) per the editor UI; Duplicate offsets by +2
     // in both axes so the copy is visibly distinct from the source.
-    const wTypeLabel = w.type === 'data-table-display' && p.editable ? 'Data-table' : (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
+    const wTypeLabel = w.type === 'data-table-display' ? 'Data table' : (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
     const geom = this._isCodeWidget(w) ? Object.assign({}, this.displayBox(w), this._fitCodeBox(this.displayBox(w), w)) : this.displayBox(w);
     const openHide = this._keyboardEditingOpen()
       ? `<div class="prop-group"><label style="display:flex;align-items:center;gap:.5rem;cursor:pointer;"><input type="checkbox" data-open-hidden ${geom.hidden ? 'checked' : ''}> <span>Hide while the keyboard is open</span></label><small class="tpl-field-help" style="display:block;color:#888;">This applies only to the keyboard-open arrangement. The closed layout is unchanged.</small></div>`
@@ -6248,7 +6301,7 @@ const Editor = {
       webpage: 'Web Page', calendar: 'Calendar', news: 'News Ticker', music: 'Music',
       rectangle: 'Shape', button: 'Button', dropdown: 'Drop-down',
       checkbox: 'Checkbox', 'checkbox-list': 'Checkbox List', radio: 'Radio Buttons',
-      textbox: 'Text Box', 'directory-person': 'Directory search box', 'checkin-lookup': 'Check-in lookup', 'field-lookup': 'Field lookup', 'scanner-input': 'Scanner input', 'data-table-display': 'Data-table display', keyboard: 'Keyboard',
+      textbox: 'Text Box', 'directory-person': 'Directory search box', 'checkin-lookup': 'Check-in lookup', 'field-lookup': 'Field lookup', 'scanner-input': 'Scanner input', 'data-table-display': 'Data table', 'data-table': 'Data table', keyboard: 'Keyboard',
     };
     return labels[t] || t;
   },

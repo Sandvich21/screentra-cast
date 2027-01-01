@@ -1805,9 +1805,11 @@ function ripleyRenderDataTable(node, columns, rows, data, mode, clientId) {
     if (activeEdit && activeEdit.cell !== cell) finishEdit(true).then(begin);
     else begin();
   }
+  var displayOnly = node.dataset.tableDisplayOnly === '1';
   rows.forEach(function(row, rowIndex) {
     var tr = body.insertRow();
     tr.addEventListener('click', function() {
+      if (displayOnly) return;
       var recordId = Array.isArray(data.record_ids) ? data.record_ids[rowIndex] : '';
       if (!recordId) return;
       node.dataset.selectedRecord = recordId;
@@ -1965,14 +1967,15 @@ function buildWidgetHTML(w) {
   } else if (fieldLookup) {
     var emptyText = p.empty_text || 'Enter a value to look up';
     html += '<div data-field-lookup="1" data-field-lookup-widget="' + ripleyTplEsc(w.id || '') + '" data-field-lookup-layout="' + ripleyTplEsc(w._layout_id || '') + '" style="width:100%;height:100%;display:flex;flex-direction:column;justify-content:center;gap:.35em;padding:.4em .6em;box-sizing:border-box;color:#f8fafc;font-family:system-ui,sans-serif;"><div data-field-lookup-label style="font-weight:700;font-size:clamp(12px,1.4vw,20px);color:#94a3b8;">' + ripleyTplEsc(p.label || 'Field lookup') + '</div><div data-field-lookup-value style="font-weight:800;font-size:clamp(22px,3.4vw,52px);line-height:1.15;">' + ripleyTplEsc(emptyText) + '</div></div>';
-  } else if (w.widget_type === 'data-table-display') {
+  } else if (w.widget_type === 'data-table-display' || w.widget_type === 'data-table') {
     var sheetDatetime = ripleyTplEsc(JSON.stringify({
       formats: p.display_datetime_formats && typeof p.display_datetime_formats === 'object' ? p.display_datetime_formats : {},
       custom: p.display_datetime_custom && typeof p.display_datetime_custom === 'object' ? p.display_datetime_custom : {},
       tz: p.display_datetime_tz || 'local',
       columns: Array.isArray(p.display_columns) ? p.display_columns : [],
     }));
-    html += '<div class="' + ripleySheetClassName('sc-sheet-status') + '" data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '"' + (p.editable === true ? ' data-table-display-editable="1"' : '') + ' data-sheet-datetime="' + sheetDatetime + '" style="' + ripleyTplEsc(ripleySheetStyleAttr(p)) + '">Table data requires a server connection</div>';
+    var displayOnly = p.display_only === true || (p.display_only !== false && p.editable !== true);
+    html += '<div class="' + ripleySheetClassName('sc-sheet-status') + '" data-table-display-widget="' + ripleyTplEsc(w.id || '') + '" data-table-display-layout="' + ripleyTplEsc(w._layout_id || '') + '"' + (p.editable === true && !displayOnly ? ' data-table-display-editable="1"' : '') + (displayOnly ? ' data-table-display-only="1"' : '') + ' data-sheet-datetime="' + sheetDatetime + '" style="' + ripleyTplEsc(ripleySheetStyleAttr(p)) + '">Table data requires a server connection</div>';
   } else if (w.widget_type === 'camera' && typeof p.addon_camera === 'string' && p.addon_camera) {
     // Phase 5: a camera of the screentra.camera add-on. Widget-level RTSP sources
     // also play through this path; the layout never carries the password.
