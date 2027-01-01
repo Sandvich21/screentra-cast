@@ -13,7 +13,7 @@ const api = fs.readFileSync(path.join(root, 'static/js/api.js'), 'utf8');
 const css = fs.readFileSync(path.join(root, 'static/css/main.css'), 'utf8');
 const watchdog = fs.readFileSync(path.join(root, 'player-client/scripts/screentra-player-watchdog.py'), 'utf8');
 
-assert(index.includes('app.js?v=20261231-inspector-logo'), 'app.js cache bust');
+assert(index.includes('app.js?v=20261231-inspector-logo-line-color'), 'app.js cache bust');
 assert(index.includes('main.css?v=20261230-emergency-page'), 'main.css cache bust');
 assert.match(app, /client-display-health-pill/);
 assert.match(app, /client-display-unhealthy-badge/);

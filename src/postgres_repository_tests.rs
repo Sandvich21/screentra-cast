@@ -1316,6 +1316,82 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         assert_eq!(props["line_orientation"], "horizontal");
     }
 
+    #[tokio::test]
+    async fn migration_0049_repairs_converted_line_color_only_when_snapshot_proves_it() {
+        let db = crate::test_db::store().await;
+        let versions: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(
+            versions.iter().any(|v| v == "0049_repair_converted_line_color"),
+            "{versions:?}"
+        );
+        sql(
+            &db,
+            "INSERT INTO layouts (id, name, interactive, page_type, timing_mode, duration, shuffle, canvas_orientation, items, created_at, updated_at, kind)
+             VALUES
+               ('lay-repair', 'Label', false, 'single', 'global', 15, false, 'landscape', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'label'),
+               ('lay-white', 'White label', false, 'single', 'global', 15, false, 'landscape', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'label'),
+               ('lay-nosnap', 'No snapshot', false, 'single', 'global', 15, false, 'landscape', '[]', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 'label');
+             INSERT INTO label_templates (layout_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at)
+             VALUES
+               ('lay-repair', 0, 'fixed', true, '{\"legacy_label_snapshot\":{\"widgets\":[{\"id\":\"w-missing\",\"widget_type\":\"line\",\"props\":{}}],\"bindings\":[]}}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+               ('lay-white', 0, 'fixed', true, '{\"legacy_label_snapshot\":{\"widgets\":[{\"id\":\"w-white\",\"widget_type\":\"divider\",\"props\":{\"color\":\"#ffffff\"}}],\"bindings\":[]}}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'),
+               ('lay-nosnap', 0, 'fixed', true, '{}', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+             INSERT INTO widgets (id, layout_id, widget_type, x, y, w, h, z, props)
+             VALUES
+               ('w-missing', 'lay-repair', 'rectangle', 8, 20, 84, 2, 1, '{\"shape_mode\":\"line\",\"shape\":\"line\",\"color\":\"#ffffff\",\"line_thickness\":3}'),
+               ('w-white', 'lay-white', 'rectangle', 8, 20, 84, 2, 1, '{\"shape_mode\":\"line\",\"shape\":\"line\",\"color\":\"#ffffff\",\"line_thickness\":3}'),
+               ('w-nosnap', 'lay-nosnap', 'rectangle', 8, 20, 84, 2, 1, '{\"shape_mode\":\"line\",\"shape\":\"line\",\"color\":\"#ffffff\",\"line_thickness\":3}');",
+        )
+        .await;
+        db.db()
+            .await
+            .unwrap()
+            .batch_execute(include_str!("../migrations/postgres/0049_repair_converted_line_color.sql"))
+            .await
+            .expect("0049 repair");
+        let color = |id: &str| id.to_string();
+        let _ = color;
+        let repaired: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one("SELECT props FROM widgets WHERE id='w-missing'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let kept_white: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one("SELECT props FROM widgets WHERE id='w-white'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let no_proof: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one("SELECT props FROM widgets WHERE id='w-nosnap'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        let repaired: serde_json::Value = serde_json::from_str(&repaired).unwrap();
+        let kept_white: serde_json::Value = serde_json::from_str(&kept_white).unwrap();
+        let no_proof: serde_json::Value = serde_json::from_str(&no_proof).unwrap();
+        assert_eq!(repaired["color"], "#000000");
+        assert_eq!(kept_white["color"], "#ffffff");
+        assert_eq!(no_proof["color"], "#ffffff");
+    }
+
     #[test]
     fn pool_size_is_bounded() {
         assert_eq!(super::pool_size_from(None), super::DEFAULT_POOL_SIZE);

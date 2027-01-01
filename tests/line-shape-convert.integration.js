@@ -37,7 +37,7 @@ const alias = R.convertLineWidget({ id: 'd', type: 'separator', widget_type: 'se
 assert.strictEqual(alias.widget_type, 'rectangle');
 assert.strictEqual(alias.type, 'rectangle');
 assert.strictEqual(alias.props.shape_mode, 'line');
-assert.strictEqual(alias.props.color, '#ffffff');
+assert.strictEqual(alias.props.color, '#000000');
 
 const rect = R.convertLineWidget({ widget_type: 'rectangle', props: { shape_mode: 'rectangle', color: '#000000' } });
 assert.strictEqual(rect.widget_type, 'rectangle');
@@ -59,6 +59,7 @@ assert.strictEqual(label.widgets[0].props.shape_mode, 'line');
 assert.strictEqual(label.widgets[0].props.color, '#000000');
 assert.strictEqual(label.widgets[1].widget_type, 'rectangle');
 assert.strictEqual(label.widgets[1].props.shape_mode, 'line');
+assert.strictEqual(label.widgets[1].props.color, '#000000', 'missing line color becomes black');
 
 assert.strictEqual(R.defaultProps('line').shape_mode, 'line');
 assert.strictEqual(R.defaultProps('divider', 'label').color, '#000000');
@@ -79,5 +80,8 @@ assert.ok(editor.includes('data-prop="line_orientation"'), 'shape inspector expo
 const migration = fs.readFileSync(path.join(root, 'migrations/postgres/0048_line_widget_to_shape.sql'), 'utf8');
 assert.ok(migration.includes("shape_mode', 'line'"));
 assert.ok(migration.includes("widget_type = 'rectangle'"));
+const repair = fs.readFileSync(path.join(root, 'migrations/postgres/0049_repair_converted_line_color.sql'), 'utf8');
+assert.ok(repair.includes('legacy_label_snapshot'), '0049 discriminator is the unre-written label snapshot');
+assert.ok(repair.includes("#000000"));
 
 console.log('line-shape-convert.integration.js ok');

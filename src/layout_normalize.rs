@@ -125,6 +125,15 @@ mod tests {
     }
 
     #[test]
+    fn legacy_line_without_color_defaults_to_black() {
+        let mut w = widget("line", 10.0, 12.0, 40.0, 4.0, json!({}));
+        assert!(normalize_widget(&mut w));
+        assert_eq!(w.widget_type, WidgetType::Rectangle);
+        assert_eq!(w.props["shape_mode"], "line");
+        assert_eq!(w.props["color"], "#000000");
+    }
+
+    #[test]
     fn fraction_geometry_becomes_percent_and_percent_is_kept() {
         let mut a = widget("text", 0.03, 0.03, 0.6, 0.14, json!({}));
         assert!(normalize_widget(&mut a));

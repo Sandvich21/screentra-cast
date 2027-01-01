@@ -130,7 +130,7 @@
       props.shape = 'line';
       props.line_orientation = 'horizontal';
       props.line_thickness = 3;
-      props.color = mode === 'label' ? '#000000' : '#ffffff';
+      props.color = '#000000';
     }
     if (mode === 'label') {
       const extra = LABEL_TEXT_DEFAULTS[canonical(type)];
@@ -213,7 +213,7 @@
     next.props.shape_mode = 'line';
     next.props.shape = next.props.shape || 'line';
     if (!next.props.line_orientation) next.props.line_orientation = 'horizontal';
-    if (next.props.color == null || next.props.color === '') next.props.color = '#ffffff';
+    if (next.props.color == null || next.props.color === '') next.props.color = '#000000';
     if (next.props.line_thickness == null) next.props.line_thickness = 3;
     return next;
   }

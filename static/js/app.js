@@ -5535,7 +5535,7 @@ ${targetSection}
         const colorStyle = (el.type === 'text' || el.type === 'variable_text' || el.type === 'variable_icon' || el.type === 'datetime') ? `color:${esc(textColor)};font-size:${fontPx}px;font-weight:${bold ? '700' : '400'};text-align:${esc(props.align || (labelMode ? 'left' : 'center'))};` : '';
         const rawShapeOpacity = Number(props.opacity ?? 100);
         const shapeOpacity = Number.isFinite(rawShapeOpacity) ? (rawShapeOpacity >= 0 && rawShapeOpacity <= 1 ? rawShapeOpacity : Math.max(0, Math.min(100, rawShapeOpacity)) / 100) : 1;
-        const rectFill = lineMode ? (props.color || (labelMode ? '#000000' : '#1e293b')) : (labelMode ? (props.fill ? (props.color || '#000000') : 'transparent') : (props.color || '#1e293b'));
+        const rectFill = lineMode ? (props.color || '#000000') : (labelMode ? (props.fill ? (props.color || '#000000') : 'transparent') : (props.color || '#1e293b'));
         const rectBorder = !lineMode && labelMode && !props.fill ? 'box-shadow:inset 0 0 0 2px #000;' : '';
         const lineFillStyle = lineMode
             ? (lineVertical

@@ -569,7 +569,7 @@
         ${w.widget_type === 'rectangle' ? `<label>Shape <select id="insp-shape"><option value="rectangle" ${(p.shape_mode || p.shape || 'rectangle') !== 'line' ? 'selected' : ''}>Rectangle</option><option value="line" ${(p.shape_mode === 'line' || p.shape === 'line') ? 'selected' : ''}>Line / Divider</option></select></label>
         ${(p.shape_mode === 'line' || p.shape === 'line') ? `<label>Orientation <select id="insp-line-orient"><option value="horizontal" ${(p.line_orientation || 'horizontal') === 'horizontal' ? 'selected' : ''}>Horizontal</option><option value="vertical" ${p.line_orientation === 'vertical' ? 'selected' : ''}>Vertical</option></select></label>
         <label>Thickness <input id="insp-line-thickness" type="number" min="1" max="100" value="${esc(p.line_thickness == null ? 3 : p.line_thickness)}"></label>
-        <label>Color <input id="insp-line-color" type="color" value="${esc(p.color || '#ffffff')}"></label>` : ''}` : ''}
+        <label>Color <input id="insp-line-color" type="color" value="${esc(p.color || '#000000')}"></label>` : ''}` : ''}
         <p class="tpl-field-help">Table, field, print, and e-sign links stay empty until you re-bind them on the created layout.</p>
       </div>`;
     }

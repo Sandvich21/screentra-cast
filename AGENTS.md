@@ -72,7 +72,7 @@ They are **registered in `src/postgres.rs`**: `include_str!` constants plus
 the ordered list in `schema_migrations()`. Start-up applies any id missing
 from the `schema_migrations` ledger.
 
-On this base the latest registered id is **`0048_line_widget_to_shape`**. Always
+On this base the latest registered id is **`0049_repair_converted_line_color`**. Always
 list `migrations/postgres/` and `schema_migrations()` on the **current** base
 before adding one; another PR may have taken the next number.
 
