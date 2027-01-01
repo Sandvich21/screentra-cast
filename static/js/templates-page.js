@@ -19,6 +19,26 @@
 
   const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
+  function sizeGroup(kind) {
+    if (kind === 'page') return 'Pages';
+    if (kind === 'sheet') return 'Sheets';
+    return 'DK rolls';
+  }
+
+  function groupedSizeOptions(sizes, selectedId) {
+    const groups = [['DK rolls', []], ['Pages', []], ['Sheets', []]];
+    (sizes || []).forEach((s) => {
+      const label = sizeGroup(s.kind);
+      const bucket = groups.find((g) => g[0] === label);
+      bucket[1].push(s);
+    });
+    return groups.filter((g) => g[1].length).map(([label, items]) =>
+      `<optgroup label="${esc(label)}">` + items.map((s) =>
+        `<option value="${esc(s.id)}" ${selectedId === s.id ? 'selected' : ''}>${esc((s.dk_code || '') + ' ' + s.name)}</option>`
+      ).join('') + '</optgroup>'
+    ).join('');
+  }
+
   function app() { return window.App || (typeof App !== 'undefined' ? App : null); }
 
   async function api(method, url, body, raw) {
@@ -323,7 +343,7 @@
     if (nameField) nameField.value = tpl.name || '';
     document.getElementById('templates-doc-name').value = tpl.name || '';
     const sizeSel = document.getElementById('templates-label-size');
-    sizeSel.innerHTML = S.sizes.map((s) => `<option value="${esc(s.id)}" ${converted.size_id === s.id ? 'selected' : ''}>${esc((s.dk_code || '') + ' ' + s.name)}</option>`).join('');
+    sizeSel.innerHTML = groupedSizeOptions(S.sizes, converted.size_id);
     const tableSel = document.getElementById('templates-label-table');
     tableSel.innerHTML = '<option value="">None</option>' + S.tables.map((t) => `<option value="${esc(t.id)}" ${converted.table_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
     document.getElementById('templates-label-rot').value = Number(converted.rotation) === 90 ? '90' : '0';

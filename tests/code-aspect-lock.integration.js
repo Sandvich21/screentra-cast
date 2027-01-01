@@ -116,7 +116,7 @@ assert(index.includes('code-draw.js?v=20270101-code-aspect'), 'code-draw cache b
 assert(index.includes('editor.js?v=20270101-embed-rss-data-table-menu'), 'editor cache bust');
 assert(index.includes('canvas-host.js?v=20270101-code-aspect'), 'canvas host cache bust');
 assert(index.includes('app.js?v=20270101-embed-rss'), 'app cache bust');
-assert(index.includes('templates-page.js?v=20270101-code-aspect'), 'templates page cache bust');
+assert(index.includes('templates-page.js?v=20270101-page-sheet-sizes'), 'templates page cache bust');
 assert(read('static/js/editor.js').includes('resizeLocked'), 'layout editor locks code resize');
 assert(read('static/js/canvas-host.js').includes('resizeLocked'), 'Templates canvas locks code resize');
 assert(read('static/js/app.js').includes('resizeLocked'), 'label/template builder locks code resize');

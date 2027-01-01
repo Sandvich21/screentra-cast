@@ -29,9 +29,9 @@ async fn seed_catalog(repo: &ClientRepository) -> Result<(), String> {
 async fn upsert_builtin(repo: &ClientRepository, size: &BuiltinSize, stamp: &str) -> Result<(), String> {
     x(
         repo,
-        "INSERT INTO label_sizes (id, name, dk_code, kind, width_mm, length_mm, default_length_mm, dots_total_w, dots_total_l, printable_w, printable_l, margin_top, margin_bottom, margin_left, margin_right, color, builtin, verified, notes, archived_at, created_by, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, CAST(?5 AS text)::double precision, CAST(?6 AS text)::double precision, CAST(?7 AS text)::double precision, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, true, (?17 = 'true'), ?18, NULL, 'system', ?19, ?19)
-         ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, dk_code=EXCLUDED.dk_code, kind=EXCLUDED.kind, width_mm=EXCLUDED.width_mm, length_mm=EXCLUDED.length_mm, default_length_mm=EXCLUDED.default_length_mm, dots_total_w=EXCLUDED.dots_total_w, dots_total_l=EXCLUDED.dots_total_l, printable_w=EXCLUDED.printable_w, printable_l=EXCLUDED.printable_l, margin_top=EXCLUDED.margin_top, margin_bottom=EXCLUDED.margin_bottom, margin_left=EXCLUDED.margin_left, margin_right=EXCLUDED.margin_right, color=EXCLUDED.color, builtin=true, verified=EXCLUDED.verified, notes=EXCLUDED.notes, updated_at=EXCLUDED.updated_at",
+        "INSERT INTO label_sizes (id, name, dk_code, kind, width_mm, length_mm, default_length_mm, dots_total_w, dots_total_l, printable_w, printable_l, margin_top, margin_bottom, margin_left, margin_right, color, builtin, verified, notes, archived_at, created_by, created_at, updated_at, page_size, page_width_mm, page_length_mm, sheet_rows, sheet_columns, pitch_x_mm, pitch_y_mm, page_margin_top_mm, page_margin_left_mm)
+         VALUES (?1, ?2, ?3, ?4, CAST(?5 AS text)::double precision, CAST(?6 AS text)::double precision, CAST(?7 AS text)::double precision, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, true, (?17 = 'true'), ?18, NULL, 'system', ?19, ?19, ?20, CAST(?21 AS text)::double precision, CAST(?22 AS text)::double precision, ?23, ?24, CAST(?25 AS text)::double precision, CAST(?26 AS text)::double precision, CAST(?27 AS text)::double precision, CAST(?28 AS text)::double precision)
+         ON CONFLICT (id) DO UPDATE SET name=EXCLUDED.name, dk_code=EXCLUDED.dk_code, kind=EXCLUDED.kind, width_mm=EXCLUDED.width_mm, length_mm=EXCLUDED.length_mm, default_length_mm=EXCLUDED.default_length_mm, dots_total_w=EXCLUDED.dots_total_w, dots_total_l=EXCLUDED.dots_total_l, printable_w=EXCLUDED.printable_w, printable_l=EXCLUDED.printable_l, margin_top=EXCLUDED.margin_top, margin_bottom=EXCLUDED.margin_bottom, margin_left=EXCLUDED.margin_left, margin_right=EXCLUDED.margin_right, color=EXCLUDED.color, builtin=true, verified=EXCLUDED.verified, notes=EXCLUDED.notes, updated_at=EXCLUDED.updated_at, page_size=EXCLUDED.page_size, page_width_mm=EXCLUDED.page_width_mm, page_length_mm=EXCLUDED.page_length_mm, sheet_rows=EXCLUDED.sheet_rows, sheet_columns=EXCLUDED.sheet_columns, pitch_x_mm=EXCLUDED.pitch_x_mm, pitch_y_mm=EXCLUDED.pitch_y_mm, page_margin_top_mm=EXCLUDED.page_margin_top_mm, page_margin_left_mm=EXCLUDED.page_margin_left_mm",
         &[
             DVal::t(size.id), DVal::t(size.name), DVal::ot(size.dk_code), DVal::t(size.kind),
             DVal::t(format!("{}", size.width_mm)), DVal::ot(size.length_mm.map(|v| format!("{v}")).as_deref()),
@@ -41,6 +41,15 @@ async fn upsert_builtin(repo: &ClientRepository, size: &BuiltinSize, stamp: &str
             DVal::i(size.margin_top as i64), DVal::i(size.margin_bottom as i64),
             DVal::i(size.margin_left as i64), DVal::i(size.margin_right as i64),
             DVal::t(size.color), DVal::t(if size.verified { "true" } else { "false" }), DVal::ot(size.notes), DVal::t(stamp),
+            DVal::ot(size.page_size),
+            DVal::ot(size.page_width_mm.map(|v| format!("{v}")).as_deref()),
+            DVal::ot(size.page_length_mm.map(|v| format!("{v}")).as_deref()),
+            DVal::oi(size.sheet_rows.map(|v| v as i64)),
+            DVal::oi(size.sheet_columns.map(|v| v as i64)),
+            DVal::ot(size.pitch_x_mm.map(|v| format!("{v}")).as_deref()),
+            DVal::ot(size.pitch_y_mm.map(|v| format!("{v}")).as_deref()),
+            DVal::ot(size.page_margin_top_mm.map(|v| format!("{v}")).as_deref()),
+            DVal::ot(size.page_margin_left_mm.map(|v| format!("{v}")).as_deref()),
         ],
     ).await?;
     Ok(())
@@ -72,10 +81,19 @@ fn size_from_row(r: &[DVal]) -> Value {
         "created_by": r[20].text(),
         "created_at": r[21].s(),
         "updated_at": r[22].s(),
+        "page_size": r.get(23).and_then(|v| v.text()),
+        "page_width_mm": r.get(24).and_then(|v| v.text()).and_then(|s| s.parse::<f64>().ok()),
+        "page_length_mm": r.get(25).and_then(|v| v.text()).and_then(|s| s.parse::<f64>().ok()),
+        "sheet_rows": r.get(26).and_then(|v| v.int()),
+        "sheet_columns": r.get(27).and_then(|v| v.int()),
+        "pitch_x_mm": r.get(28).and_then(|v| v.text()).and_then(|s| s.parse::<f64>().ok()),
+        "pitch_y_mm": r.get(29).and_then(|v| v.text()).and_then(|s| s.parse::<f64>().ok()),
+        "page_margin_top_mm": r.get(30).and_then(|v| v.text()).and_then(|s| s.parse::<f64>().ok()),
+        "page_margin_left_mm": r.get(31).and_then(|v| v.text()).and_then(|s| s.parse::<f64>().ok()),
     })
 }
 
-const SIZE_COLS: &str = "id, name, dk_code, kind, width_mm::text, length_mm::text, default_length_mm::text, dots_total_w, dots_total_l, printable_w, printable_l, margin_top, margin_bottom, margin_left, margin_right, color, builtin::int, verified::int, notes, archived_at, created_by, created_at, updated_at";
+const SIZE_COLS: &str = "id, name, dk_code, kind, width_mm::text, length_mm::text, default_length_mm::text, dots_total_w, dots_total_l, printable_w, printable_l, margin_top, margin_bottom, margin_left, margin_right, color, builtin::int, verified::int, notes, archived_at, created_by, created_at, updated_at, page_size, page_width_mm::text, page_length_mm::text, sheet_rows, sheet_columns, pitch_x_mm::text, pitch_y_mm::text, page_margin_top_mm::text, page_margin_left_mm::text";
 
 pub fn truthy(v: &DVal) -> bool {
     matches!(v.int(), Some(n) if n != 0) || matches!(v.text().as_deref(), Some("t" | "true" | "1" | "TRUE"))
@@ -212,6 +230,18 @@ mod tests {
         assert_eq!(dk["verified"], true);
         let small = sizes.iter().find(|s| s["id"] == "dk-1209").expect("dk-1209");
         assert_eq!(small["verified"], false);
+        let letter = sizes.iter().find(|s| s["id"] == "page-letter").expect("page-letter");
+        assert_eq!(letter["kind"], "page");
+        assert_eq!(letter["page_size"], "letter");
+        let sheet = sizes.iter().find(|s| s["id"] == "avery-5160").expect("avery-5160");
+        assert_eq!(sheet["kind"], "sheet");
+        assert_eq!(sheet["sheet_columns"], 3);
+        assert_eq!(sheet["sheet_rows"], 10);
+        let a4_sheet = sizes.iter().find(|s| s["id"] == "avery-l7160").expect("avery-l7160");
+        assert_eq!(a4_sheet["page_size"], "a4");
+        let dk = sizes.iter().find(|s| s["id"] == "dk-1201").expect("dk-1201");
+        assert!(dk["page_size"].is_null());
+        assert_eq!(dk["printable_w"], 306);
     }
 
     #[test]

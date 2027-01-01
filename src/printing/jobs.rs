@@ -281,6 +281,11 @@ async fn render_for_printer(
     sample: bool,
 ) -> Result<(Vec<u8>, Option<String>), String> {
     let template_size_id = template["size_id"].as_str().unwrap_or("dk-1201");
+    if let Some(size) = store::get_size(repo, template_size_id).await? {
+        if crate::printing::catalog::is_office_size_kind(size["kind"].as_str().unwrap_or("")) {
+            return Err("page and sheet sizes cannot print on the current QL path".into());
+        }
+    }
     let effective = printer["override_size_id"].as_str()
         .or_else(|| printer["detected_size_id"].as_str())
         .unwrap_or(template_size_id);
