@@ -1894,7 +1894,7 @@ function buildWidgetHTML(w) {
     p.shape_mode = 'line';
     p.shape = p.shape || 'line';
     if (!p.line_orientation) p.line_orientation = 'horizontal';
-    if (p.color == null || p.color === '') p.color = '#ffffff';
+    if (p.color == null || p.color === '') p.color = '#000000';
     if (p.line_thickness == null) p.line_thickness = 3;
     w.props = p;
   }
@@ -2072,7 +2072,7 @@ function buildWidgetHTML(w) {
     var legacyBar = legacyVertical
       ? 'width:' + legacyThickness + 'px;height:100%;'
       : 'width:100%;height:' + legacyThickness + 'px;';
-    html += '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="' + legacyBar + 'background:' + ripleyCssColor(p.color, '#fff') + ';"></div></div>';
+    html += '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="' + legacyBar + 'background:' + ripleyCssColor(p.color, '#000000') + ';"></div></div>';
   } else if (w.widget_type === 'qr' || w.widget_type === 'barcode' || w.widget_type === 'code') {
     var codePayload = ripleyDisplayBindText(p) || (w.widget_type === 'barcode' ? 'ABC-123' : 'SCREENTRA');
     var codeProps = Object.assign({}, p);
@@ -2130,7 +2130,7 @@ function buildWidgetHTML(w) {
       var lineBar = lineVertical
         ? 'width:' + lineThickness + 'px;height:100%;'
         : 'width:100%;height:' + lineThickness + 'px;';
-      html += '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="' + lineBar + 'background:' + ripleyCssColor(p.color, '#e94560') + ';opacity:' + opVal + ';"></div></div>';
+      html += '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="' + lineBar + 'background:' + ripleyCssColor(p.color, '#000000') + ';opacity:' + opVal + ';"></div></div>';
     } else {
       html += '<div style="width:100%;height:100%;background:' + ripleyCssColor(p.color, '#e94560') + ';border-radius:' + radiusCss + ';opacity:' + opVal + ';' + clipStyle + '"></div>';
     }

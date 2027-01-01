@@ -29,6 +29,30 @@ pub fn line_orientation(props: &Value) -> &'static str {
     }
 }
 
+/// Stored line color, or black when the color is missing.
+pub fn line_color(props: &Value) -> &str {
+    props
+        .get("color")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("#000000")
+}
+
+/// 1-bit print draws ink for a line unless the stored color is white.
+/// Missing color is black, matching the old Line default.
+pub fn line_draws_ink(props: &Value) -> bool {
+    !is_white_color(line_color(props))
+}
+
+pub fn is_white_color(raw: &str) -> bool {
+    let value = raw.trim().to_ascii_lowercase();
+    matches!(
+        value.as_str(),
+        "#fff" | "#ffffff" | "white" | "rgb(255,255,255)" | "rgba(255,255,255,1)" | "rgba(255, 255, 255, 1)"
+    )
+}
+
 fn ensure_object(value: &mut Value) -> &mut Map<String, Value> {
     if !value.is_object() {
         *value = json!({});
@@ -59,7 +83,9 @@ fn apply_line_props(props: &mut Value) {
         .unwrap_or("")
         .is_empty()
     {
-        obj.insert("color".into(), json!("#ffffff"));
+        // Old Line widgets with no saved color drew black on labels and hall
+        // passes. Missing color becomes black, not the Shape fill default.
+        obj.insert("color".into(), json!("#000000"));
     }
     if obj.get("line_thickness").is_none() {
         obj.insert("line_thickness".into(), json!(3));
@@ -151,7 +177,7 @@ mod tests {
         assert!(convert_widget(&mut widget));
         assert_eq!(widget["widget_type"], "rectangle");
         assert_eq!(widget["type"], "rectangle");
-        assert_eq!(widget["props"]["color"], "#ffffff");
+        assert_eq!(widget["props"]["color"], "#000000");
         assert_eq!(widget["props"]["line_thickness"], 3);
     }
 
@@ -185,5 +211,21 @@ mod tests {
         assert_eq!(widget.props["shape_mode"], "line");
         assert_eq!(widget.props["color"], "#abcdef");
         assert!(!convert_layout_widget(&mut widget));
+    }
+
+    #[test]
+    fn missing_color_defaults_to_black_and_white_is_detected() {
+        let mut widget = json!({
+            "widget_type": "line",
+            "props": { "color": "" }
+        });
+        assert!(convert_widget(&mut widget));
+        assert_eq!(widget["props"]["color"], "#000000");
+        assert!(line_draws_ink(&widget["props"]));
+        assert!(is_white_color("#ffffff"));
+        assert!(is_white_color("#FFF"));
+        assert!(is_white_color("white"));
+        assert!(!is_white_color("#000000"));
+        assert!(!line_draws_ink(&json!({ "color": "#ffffff" })));
     }
 }

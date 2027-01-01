@@ -480,6 +480,9 @@ fn draw_shape_line(
     h: i32,
     props: &Value,
 ) {
+    if !crate::line_shape::line_draws_ink(props) {
+        return;
+    }
     if crate::line_shape::line_orientation(props) == "vertical" {
         let cx = x + w / 2;
         draw_line(canvas, cw, ch, cx, y, cx, y + h.max(1) - 1);

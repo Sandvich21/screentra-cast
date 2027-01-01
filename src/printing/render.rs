@@ -466,6 +466,11 @@ fn draw_shape_line(
     h: i32,
     props: &Value,
 ) {
+    // 1-bit output follows the stored color: white draws no ink, every other
+    // color (and a missing color) draws black, matching the editor preview.
+    if !crate::line_shape::line_draws_ink(props) {
+        return;
+    }
     if crate::line_shape::line_orientation(props) == "vertical" {
         let cx = x + w / 2;
         draw_line(canvas, cw, ch, cx, y, cx, y + h.max(1) - 1);

@@ -6,7 +6,7 @@ const vm = require('vm');
 const editorSource = fs.readFileSync(path.join(__dirname, '..', 'static', 'js', 'editor.js'), 'utf8');
 const indexSource = fs.readFileSync(path.join(__dirname, '..', 'static', 'index.html'), 'utf8');
 
-assert.match(indexSource, /editor\.js\?v=20261231-line-shape/);
+assert.match(indexSource, /editor\.js\?v=20270101-line-color/);
 assert.match(indexSource, /editor-data\.js\?v=20261230-print-label/);
 
 function memoryStore(initial = {}) {

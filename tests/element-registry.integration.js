@@ -135,10 +135,10 @@ assert.ok(!legacy.includes('data-auto-field'), 'legacy labels editor no longer l
 assert.ok(legacy.includes('openLabelTab'), 'legacy labels editor redirects to Templates');
 
 const index = fs.readFileSync(path.join(root, 'static/index.html'), 'utf8');
-assert.ok(index.includes('element-registry.js?v=20261231-line-shape'));
+assert.ok(index.includes('element-registry.js?v=20270101-line-color'));
 assert.ok(index.includes('code-draw.js?v=20261231-label-code'));
 assert.ok(index.includes('bwip-js-min.js'));
-assert.ok(index.includes('templates-page.js?v=20261231-line-shape-safe-snap-label-code'));
+assert.ok(index.includes('templates-page.js?v=20270101-line-color'));
 assert.ok(templates.includes('ElementRegistry.labelFontSize'), 'label editor uses shared label font defaults');
 assert.ok(templates.includes('ElementRegistry.labelBold'), 'label editor uses shared label weight defaults');
 assert.ok(templates.includes('insp-bold'), 'label inspector exposes bold');

@@ -2783,7 +2783,7 @@ const Editor = {
       const thickness = Number(p.line_thickness == null ? 3 : p.line_thickness) || 3;
       const vertical = p.line_orientation === 'vertical';
       const bar = vertical ? `width:${thickness}px;height:100%;` : `width:100%;height:${thickness}px;`;
-      return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="${bar}background:${this.esc(p.color || '#ffffff')};"></div></div>`;
+      return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="${bar}background:${this.esc(p.color || '#000000')};"></div></div>`;
     }
     if (w.type === 'text') {
       // Rendered like player.js: centred flex box, player default size 24, align, shadow and outline.
@@ -2905,7 +2905,7 @@ const Editor = {
         const bar = vertical
           ? `width:${thickness}px;height:100%;`
           : `width:100%;height:${thickness}px;`;
-        return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="${bar}background:${this.esc(p.color || '#e94560')};opacity:${op};"></div></div>`;
+        return `<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;"><div style="${bar}background:${this.esc(p.color || '#000000')};opacity:${op};"></div></div>`;
       }
       return `<div style="width:100%;height:100%;background:${this.esc(p.color || '#e94560')};border-radius:${this.esc(radiusCss)};opacity:${op};${clip ? 'clip-path:'+this.esc(clip)+';-webkit-clip-path:'+this.esc(clip)+';' : ''}"></div>`;
     }
@@ -3481,7 +3481,7 @@ const Editor = {
     // `w.widget_type === 'rectangle'` branch): color, shape_mode,
     // radius, radius_tl/tr/br/bl, opacity, line_thickness.
     if (type === 'rectangle') return { ...base, w: 30, h: 20, props: { color: '#e94560', shape_mode: 'rectangle', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0, opacity: 100, line_thickness: 6, line_orientation: 'horizontal' } };
-    if (type === 'line' || type === 'divider' || type === 'rule' || type === 'separator') return { ...base, type: 'rectangle', w: 40, h: 4, props: { color: '#ffffff', shape_mode: 'line', shape: 'line', line_thickness: 3, line_orientation: 'horizontal', opacity: 100 } };
+    if (type === 'line' || type === 'divider' || type === 'rule' || type === 'separator') return { ...base, type: 'rectangle', w: 40, h: 4, props: { color: '#000000', shape_mode: 'line', shape: 'line', line_thickness: 3, line_orientation: 'horizontal', opacity: 100 } };
     if (type === 'code' || type === 'qr' || type === 'barcode') return { ...base, w: 16, h: 16, props: { text: 'SCREENTRA', source: 'static', symbology: type === 'barcode' ? 'code128' : 'qr', color: '#000000', background: '#ffffff', ecc: 'M' } };
     // Interactive widgets
     if (type === 'button') return { ...base, w: 24, h: 10, props: { label: 'Go to layout', targetPageId: '', style: 'primary', action: 'page_switch', opacity: 100 } };
@@ -5064,7 +5064,7 @@ const Editor = {
       // line_thickness only matters for the 'line' shape mode.
       const shapeMode = ['rounded', 'rectangle'].includes(p.shape_mode) ? 'rectangle' : (p.shape_mode || 'rectangle');
       defaultsHtml = `
-        <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#e94560')}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
+        <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || (shapeMode === 'line' ? '#000000' : '#e94560'))}" style="width:60px;height:32px;border-radius:6px;border:1px solid var(--border,#30363d);background:transparent;"></div>
         <div class="prop-group"><label>Shape Mode</label>
           <select data-prop="shape_mode" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
             <option value="rectangle" ${shapeMode === 'rectangle' ? 'selected' : ''}>Rectangle</option>

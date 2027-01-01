@@ -12,17 +12,17 @@ assert(!index.includes('data-page="labels"'), 'Labels sidebar item should be rem
 assert(index.includes('>Templates<'), 'Templates nav rename');
 assert(index.includes('data-page="widget-templates"'), 'Templates keeps widget-templates routing key');
 assert(index.includes('printers-admin.js?v=20261230-printer-template-autosave'), 'printers cache bust');
-assert(index.includes('templates-page.js?v=20261231-line-shape-safe-snap-label-code'), 'templates page cache bust');
-assert(index.includes('element-registry.js?v=20261231-line-shape'), 'element registry cache bust');
+assert(index.includes('templates-page.js?v=20270101-line-color'), 'templates page cache bust');
+assert(index.includes('element-registry.js?v=20270101-line-color'), 'element registry cache bust');
 assert(index.includes('label-editor.js?v=20261230-label-elements'), 'retired labels editor cache bust');
 assert(index.includes('canvas-host.js?v=20261230-label-print-match'), 'canvas host cache bust');
 assert(index.includes('templates.css?v=20261231-label-code'), 'templates css cache bust');
-assert(index.includes('app.js?v=20261231-line-shape-safe-snap-label-code'), 'app cache bust');
+assert(index.includes('app.js?v=20270101-line-color'), 'app cache bust');
 
 const player = read('static/player.html');
-assert(player.includes('player.js?v=20261231-line-shape'), 'player cache bust');
+assert(player.includes('player.js?v=20270101-line-color'), 'player cache bust');
 const preview = read('static/preview.html');
-assert(preview.includes('player.js?v=20261231-line-shape'), 'preview player cache bust');
+assert(preview.includes('player.js?v=20270101-line-color'), 'preview player cache bust');
 
 const printers = read('static/js/printers-admin.js');
 assert(printers.includes('Scan for printers'), 'scan button');
