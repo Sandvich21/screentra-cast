@@ -10,6 +10,10 @@
     current: null,
     host: null,
     sizes: [],
+    printers: [],
+    sheetPrinterId: '',
+    sheetStart: 0,
+    sheetCursorLoaded: false,
     tables: [],
     fields: [],
     dirty: false,
@@ -32,6 +36,8 @@
       const bucket = groups.find((g) => g[0] === label);
       bucket[1].push(s);
     });
+    const rank = (s) => ({ 'page-letter': 0, 'page-a4': 1, 'avery-5160': 0, 'avery-l7160': 1 }[s.id] ?? 10);
+    groups.forEach((g) => g[1].sort((a, b) => rank(a) - rank(b) || String(a.name).localeCompare(String(b.name))));
     return groups.filter((g) => g[1].length).map(([label, items]) =>
       `<optgroup label="${esc(label)}">` + items.map((s) =>
         `<option value="${esc(s.id)}" ${selectedId === s.id ? 'selected' : ''}>${esc((s.dk_code || '') + ' ' + s.name)}</option>`
@@ -324,12 +330,15 @@
   }
 
   async function openLabel(id) {
-    const [tpl, sizes, tables] = await Promise.all([
+    const [tpl, sizes, printers, tables] = await Promise.all([
       api('GET', '/api/label-templates/' + encodeURIComponent(id)),
       api('GET', '/api/label-sizes'),
+      api('GET', '/api/printers').catch(() => ({ printers: [] })),
       api('GET', '/api/data/tables').catch(() => ({ tables: [] })),
     ]);
     S.sizes = (sizes.sizes || []).filter((s) => !s.archived_at);
+    S.printers = printers.printers || [];
+    S.sheetCursorLoaded = false;
     S.tables = tables.tables || tables || [];
     if (tpl.table_id) {
       const detail = await api('GET', '/api/data/tables/' + encodeURIComponent(tpl.table_id)).catch(() => ({ fields: [] }));
@@ -347,7 +356,10 @@
     const tableSel = document.getElementById('templates-label-table');
     tableSel.innerHTML = '<option value="">None</option>' + S.tables.map((t) => `<option value="${esc(t.id)}" ${converted.table_id === t.id ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
     document.getElementById('templates-label-rot').value = Number(converted.rotation) === 90 ? '90' : '0';
-    document.getElementById('templates-label-mono').checked = converted.monochrome_preview !== false;
+    const officeSize = S.sizes.find((s) => s.id === converted.size_id);
+    document.getElementById('templates-label-mono').checked = officeSize && (officeSize.kind === 'page' || officeSize.kind === 'sheet')
+      ? converted.monochrome_preview === true
+      : converted.monochrome_preview !== false;
     applyLabelSnapToggle(converted);
     const rollback = document.getElementById('templates-label-rollback');
     if (rollback) rollback.hidden = !(converted.options && converted.options.legacy_label_snapshot);
@@ -370,6 +382,7 @@
           <button type="button" class="btn btn-secondary btn-sm" id="templates-label-preview">Preview with sample</button>
           <button type="button" class="btn btn-secondary btn-sm" id="templates-label-rollback" hidden>Restore original</button>
         </div>
+        <div id="templates-sheet-preview" hidden></div>
         <div class="templates-rulers" id="templates-rulers"></div>
         <div id="templates-preview-box"></div>`);
       tools = document.getElementById('templates-label-tools');
@@ -381,6 +394,9 @@
       if (preview) form.appendChild(preview);
     }
     tools.hidden = false;
+    if (!document.getElementById('templates-sheet-preview')) {
+      tools.insertAdjacentHTML('afterend', '<div id="templates-sheet-preview" hidden></div>');
+    }
     ensureSnapSafeControl(tools);
     const sharedTools = document.querySelector('#templates-shared-editor #templates-label-tools');
     if (sharedTools && sharedTools !== tools) sharedTools.hidden = true;
@@ -414,6 +430,62 @@
     return on;
   }
 
+  function renderSheetPreview(size) {
+    const box = document.getElementById('templates-sheet-preview');
+    if (!box) return;
+    if (!size || size.kind !== 'sheet') {
+      box.hidden = true;
+      box.innerHTML = '';
+      return;
+    }
+    const rows = Number(size.sheet_rows) || 1;
+    const cols = Number(size.sheet_columns) || 1;
+    const printers = (S.printers || []).filter((p) => p.kind === 'standard');
+    if (!S.sheetPrinterId && printers[0]) S.sheetPrinterId = printers[0].id;
+    const printer = printers.find((p) => p.id === S.sheetPrinterId) || printers[0];
+    if (printer && !S.sheetCursorLoaded) {
+      S.sheetStart = Number(printer.sheet_cursor) || 0;
+      S.sheetCursorLoaded = true;
+    }
+    const start = Math.max(0, Number(S.sheetStart) || 0) % (rows * cols);
+    S.sheetStart = start;
+    const cells = [];
+    for (let i = 0; i < rows * cols; i++) {
+      cells.push(`<button type="button" class="btn btn-secondary btn-sm" data-sheet-cell="${i}" style="min-width:2.2rem;${i === start ? 'outline:2px solid #38bdf8;' : ''}${i < start ? 'opacity:.45;' : ''}">${i + 1}</button>`);
+    }
+    box.hidden = false;
+    box.innerHTML = `<div style="font-weight:600;margin:.4rem 0;">Sheet preview · start at cell ${start + 1}</div>
+      <label>Printer <select id="templates-sheet-printer">${printers.map((p) => `<option value="${esc(p.id)}" ${printer && printer.id === p.id ? 'selected' : ''}>${esc(p.model || p.id)} on ${esc(p.client_name || p.client_id)}</option>`).join('')}</select></label>
+      <div style="display:grid;grid-template-columns:repeat(${cols}, max-content);gap:.25rem;margin:.4rem 0;">${cells.join('')}</div>
+      <button type="button" class="btn btn-secondary btn-sm" id="templates-sheet-reset">Reset cursor</button>`;
+    const printerSel = document.getElementById('templates-sheet-printer');
+    if (printerSel) printerSel.onchange = () => {
+      S.sheetPrinterId = printerSel.value;
+      const next = printers.find((p) => p.id === S.sheetPrinterId);
+      S.sheetStart = next ? Number(next.sheet_cursor) || 0 : 0;
+      renderSheetPreview(size);
+    };
+    box.querySelectorAll('[data-sheet-cell]').forEach((btn) => {
+      btn.onclick = async () => {
+        S.sheetStart = Number(btn.dataset.sheetCell) || 0;
+        if (printer) {
+          try { await api('PATCH', '/api/printers/' + encodeURIComponent(printer.id), { sheet_cursor: S.sheetStart }); printer.sheet_cursor = S.sheetStart; }
+          catch (e) { alert(e.message || 'Could not set start position'); }
+        }
+        renderSheetPreview(size);
+      };
+    });
+    const reset = document.getElementById('templates-sheet-reset');
+    if (reset) reset.onclick = async () => {
+      S.sheetStart = 0;
+      if (printer) {
+        try { await api('PATCH', '/api/printers/' + encodeURIComponent(printer.id), { sheet_cursor: 0 }); printer.sheet_cursor = 0; }
+        catch (e) { alert(e.message || 'Could not reset cursor'); }
+      }
+      renderSheetPreview(size);
+    };
+  }
+
   function currentLabelSize() {
     const sizeId = (document.getElementById('templates-label-size') && document.getElementById('templates-label-size').value)
       || (S.current && S.current.label && S.current.label.size_id)
@@ -430,7 +502,13 @@
     let w = size.printable_w || 306, h = size.printable_l || 991;
     if (rotation === 90) { const t = w; w = h; h = t; }
     const rulers = document.getElementById('templates-rulers');
-    if (rulers) rulers.textContent = `${size.width_mm} mm × ${size.length_mm || size.default_length_mm || ''} mm · ${w} × ${h} dots · 300 dpi`;
+    if (rulers) {
+      const pageName = size.page_size ? String(size.page_size).toUpperCase() : '';
+      rulers.textContent = pageName
+        ? `${pageName} · ${size.width_mm} mm × ${size.length_mm || size.default_length_mm || ''} mm · ${w} × ${h} dots`
+        : `${size.width_mm} mm × ${size.length_mm || size.default_length_mm || ''} mm · ${w} × ${h} dots · 300 dpi`;
+    }
+    renderSheetPreview(size);
     const nextWidgets = widgets || ((app() && app()._tplIsLabelMode && app()._tplIsLabelMode() && app()._tplLockedCanvas)
       ? app()._labelElementsToWidgets(app()._tplElements || [], app()._tplLockedCanvas)
       : ((S.current.label.widgets || []).map((wd) => Object.assign({}, wd))));
@@ -827,12 +905,18 @@
 
   async function previewLabel() {
     await saveCurrent();
-    const res = await api('POST', '/api/label-templates/' + S.current.id + '/preview', { sample: true }, true);
+    const size = currentLabelSize();
+    const office = size.kind === 'page' || size.kind === 'sheet';
+    const res = await api('POST', '/api/label-templates/' + S.current.id + '/preview', {
+      sample: true,
+      start_index: office && size.kind === 'sheet' ? (Number(S.sheetStart) || 0) : 0,
+      copies: 1,
+    }, true);
     const blob = await res.blob();
     const url = URL.createObjectURL(blob);
     const box = document.getElementById('templates-preview-box');
     const mono = document.getElementById('templates-label-mono').checked;
-    box.innerHTML = `<div>Server 1-bit preview</div><img alt="Label preview" src="${url}" style="image-rendering:pixelated;max-width:100%;max-height:70vh;background:#fff;${mono ? 'filter:grayscale(1) contrast(1.2);' : ''}">`;
+    box.innerHTML = `<div>${office ? 'Server page preview' : 'Server 1-bit preview'}</div><img alt="Label preview" src="${url}" style="image-rendering:pixelated;max-width:100%;max-height:70vh;background:#fff;${mono ? 'filter:grayscale(1) contrast(1.2);' : ''}">`;
     box.scrollIntoView({ block: 'nearest' });
   }
 

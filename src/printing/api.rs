@@ -307,15 +307,31 @@ async fn patch_printer(State(repo): State<ClientRepository>, Path(id): Path<Stri
     if jobs::get_printer(&repo, &id).await.ok().flatten().is_none() {
         return err(StatusCode::NOT_FOUND, "Printer not found");
     }
+    let printer = jobs::get_printer(&repo, &id).await.ok().flatten();
+    let standard = printer.as_ref().map(|p| crate::printing::normalize_printer_kind(p["kind"].as_str().unwrap_or("ql")) == crate::printing::PRINTER_KIND_STANDARD).unwrap_or(false);
     if let Some(v) = body.get("override_size_id") {
         if let Some(size_id) = v.as_str().filter(|s| !s.is_empty()) {
             if let Some(size) = store::get_size(&repo, size_id).await.ok().flatten() {
-                if catalog::is_office_size_kind(size["kind"].as_str().unwrap_or("")) {
+                let office = catalog::is_office_size_kind(size["kind"].as_str().unwrap_or(""));
+                if standard && !office {
+                    return err(StatusCode::BAD_REQUEST, "standard printers can only use page or sheet sizes");
+                }
+                if !standard && office {
                     return err(StatusCode::BAD_REQUEST, "QL printers can only use DK roll sizes");
                 }
             }
         }
         let _ = x(&repo, "UPDATE printers SET override_size_id=?2, updated_at=?3 WHERE id=?1", &[DVal::t(&id), DVal::ot(v.as_str()), DVal::t(now())]).await;
+    }
+    if let Some(v) = body.get("sheet_cursor").and_then(Value::as_i64) {
+        let _ = x(&repo, "UPDATE printers SET sheet_cursor=?2, updated_at=?3 WHERE id=?1", &[DVal::t(&id), DVal::i(v.max(0)), DVal::t(now())]).await;
+    }
+    if let Some(v) = body.get("default_media").and_then(Value::as_str) {
+        let media = if v.eq_ignore_ascii_case("a4") { "a4" } else { "letter" };
+        let _ = x(&repo, "UPDATE printers SET default_media=?2, updated_at=?3 WHERE id=?1", &[DVal::t(&id), DVal::t(media), DVal::t(now())]).await;
+    }
+    if let Some(v) = body.get("print_color").and_then(Value::as_bool) {
+        let _ = x(&repo, "UPDATE printers SET print_color=(?2='true'), updated_at=?3 WHERE id=?1", &[DVal::t(&id), DVal::t(if v { "true" } else { "false" }), DVal::t(now())]).await;
     }
     if let Some(v) = body.get("auto_cut").and_then(Value::as_bool) {
         let _ = x(&repo, "UPDATE printers SET auto_cut=(?2='true'), updated_at=?3 WHERE id=?1", &[DVal::t(&id), DVal::t(if v {"true"} else {"false"}), DVal::t(now())]).await;

@@ -135,22 +135,27 @@ pub async fn enqueue(repo: &ClientRepository, req: Enqueue) -> Result<Value, Str
         let sheet = template_size["kind"].as_str() == Some("sheet");
         let copies = if sheet { 1 } else { copies };
         let start_index = if sheet { printer["sheet_cursor"].as_i64().unwrap_or(0).max(0) } else { 0 };
-        let color_supported = printer["color_supported"].as_bool();
+        let page_size = template_size["page_size"].as_str().unwrap_or(printer["default_media"].as_str().unwrap_or("letter"));
+        let capabilities = printer["capabilities"].clone();
+        let media_ok = crate::printing::ipp::media_matches_page(page_size, &capabilities, printer["default_media"].as_str().unwrap_or("letter"));
+        let scale = printer["scale_to_fit"].as_bool().unwrap_or(false);
+        let hold = if !media_ok && !scale { Some("wrong_media".into()) } else { None };
+        let color_supported = Some(printer["color_supported"].as_bool().unwrap_or(false) && printer["print_color"].as_bool().unwrap_or(true));
         let (pdf, _) = render_office_preview(
             repo, &template, &template_size, req.table_id.as_deref(), req.record_id.as_deref(), req.sample,
             &crate::printing::office::OfficeRenderOpts { color_supported, start_index, copies },
             true,
         ).await?;
         let sha = crate::printing::png1::sha256_hex(&pdf);
-        let path = store::write_pdf(&job_id, &pdf)?;
-        if sheet {
+        let path = if hold.is_some() { None } else { Some(store::write_pdf(&job_id, &pdf)?) };
+        if sheet && hold.is_none() {
             let capacity = template_size["sheet_rows"].as_i64().unwrap_or(1).max(1) * template_size["sheet_columns"].as_i64().unwrap_or(1).max(1);
             let next = (start_index + 1) % capacity;
             let _ = x(repo, "UPDATE printers SET sheet_cursor=?2, updated_at=?3 WHERE id=?1", &[
                 DVal::t(printer["id"].as_str().unwrap_or("")), DVal::i(next), DVal::t(now()),
             ]).await;
         }
-        (Some(path), sha, None, "pdf", Some(start_index), copies)
+        (path, sha, hold, "pdf", Some(start_index), copies)
     } else {
         let (png, hold) = render_for_printer(repo, &template, &printer, req.table_id.as_deref(), req.record_id.as_deref(), req.sample).await?;
         let sha = crate::printing::png1::sha256_hex(&png);
@@ -175,7 +180,7 @@ pub async fn enqueue(repo: &ClientRepository, req: Enqueue) -> Result<Value, Str
             DVal::i(copies),
             DVal::t(status),
             DVal::ot(error_code.as_deref()),
-            DVal::ot(hold.as_ref().map(|_| "The loaded roll does not match this label. Ask staff to check the printer.")),
+            DVal::ot(hold.as_ref().map(|_| if document_kind == "pdf" { "The loaded paper does not match this label. Ask staff to check the printer." } else { "The loaded roll does not match this label. Ask staff to check the printer." })),
             DVal::ot(path.as_deref()),
             DVal::t(&sha),
             DVal::ot(req.requested_by.as_deref()),
@@ -246,7 +251,7 @@ async fn client_supports_office_print(repo: &ClientRepository, client_id: &str) 
 pub async fn get_printer(repo: &ClientRepository, id: &str) -> Result<Option<Value>, String> {
     let rows = q(
         repo,
-        "SELECT p.id, p.client_id, c.name, p.connection, p.vendor_id, p.product_id, p.model, p.serial, p.status, p.detected_width_mm, p.detected_length_mm, p.detected_media_type, p.detected_size_id, p.override_size_id, p.auto_cut::int, p.cut_every, p.default_template_id, p.scale_to_fit::int, p.enabled::int, p.last_seen, p.last_error, p.last_print_result, p.editor_lite_hint::int, p.created_at, p.updated_at, p.kind, p.uri, p.capabilities_json, p.default_media, p.cups_queue, p.color_supported::int, p.duplex_supported::int, p.sheet_cursor
+        "SELECT p.id, p.client_id, c.name, p.connection, p.vendor_id, p.product_id, p.model, p.serial, p.status, p.detected_width_mm, p.detected_length_mm, p.detected_media_type, p.detected_size_id, p.override_size_id, p.auto_cut::int, p.cut_every, p.default_template_id, p.scale_to_fit::int, p.enabled::int, p.last_seen, p.last_error, p.last_print_result, p.editor_lite_hint::int, p.created_at, p.updated_at, p.kind, p.uri, p.capabilities_json, p.default_media, p.cups_queue, p.color_supported::int, p.duplex_supported::int, p.sheet_cursor, p.print_color::int
          FROM printers p LEFT JOIN clients c ON c.id = p.client_id WHERE p.id = ?1",
         &[DVal::t(id)],
     ).await?;
@@ -288,6 +293,7 @@ pub fn printer_json(r: &[DVal]) -> Value {
         "color_supported": r.get(30).map(store::truthy).unwrap_or(false),
         "duplex_supported": r.get(31).map(store::truthy).unwrap_or(false),
         "sheet_cursor": r.get(32).and_then(|v| v.int()).unwrap_or(0),
+        "print_color": r.get(33).map(store::truthy).unwrap_or(true),
         "effective_size_id": r[13].text().or_else(|| r[12].text()),
     })
 }
@@ -665,7 +671,7 @@ pub async fn claim_next_for(repo: &ClientRepository, client_id: &str, office_pri
 pub async fn job_payload(repo: &ClientRepository, id: &str, include_png: bool) -> Result<Option<Value>, String> {
     let rows = q(
         repo,
-        "SELECT j.id, j.printer_id, j.client_id, j.template_id, j.status, j.copies, j.error_code, j.error_text, j.raster_path, j.expires_at, j.trigger, j.local_route::int, p.auto_cut::int, p.cut_every, COALESCE(p.override_size_id, p.detected_size_id), p.scale_to_fit::int, j.document_kind, p.uri, p.kind, p.color_supported::int, j.start_index, t.size_id
+        "SELECT j.id, j.printer_id, j.client_id, j.template_id, j.status, j.copies, j.error_code, j.error_text, j.raster_path, j.expires_at, j.trigger, j.local_route::int, p.auto_cut::int, p.cut_every, COALESCE(p.override_size_id, p.detected_size_id), p.scale_to_fit::int, j.document_kind, p.uri, p.kind, p.color_supported::int, j.start_index, t.size_id, p.print_color::int
          FROM print_jobs j LEFT JOIN printers p ON p.id = j.printer_id LEFT JOIN label_templates t ON t.layout_id = j.template_id WHERE j.id = ?1",
         &[DVal::t(id)],
     ).await?;
@@ -692,7 +698,7 @@ pub async fn job_payload(repo: &ClientRepository, id: &str, include_png: bool) -
         payload["document_kind"] = json!("pdf");
         payload["printer_uri"] = json!(r.get(17).and_then(|v| v.text()));
         payload["printer_kind"] = json!("standard");
-        payload["color"] = json!(r.get(19).map(store::truthy).unwrap_or(false));
+        payload["color"] = json!(r.get(19).map(store::truthy).unwrap_or(false) && r.get(22).map(store::truthy).unwrap_or(true));
         payload["sides"] = json!("one-sided");
         payload["start_index"] = json!(r.get(20).and_then(|v| v.int()).unwrap_or(0));
         if include_png {
@@ -907,5 +913,18 @@ mod tests {
             printer_id: None, sample: true,
         }).await;
         assert!(ql.is_ok(), "same-client office template should resolve the standard printer");
+
+        x(&repo, "UPDATE printers SET capabilities_json=?2, default_media='a4', sheet_cursor=0 WHERE id=?1", &[
+            DVal::t("printer-office"),
+            DVal::t(r#"{"media_ready":["iso_a4_210x297mm"]}"#),
+        ]).await.unwrap();
+        let held = enqueue(&repo, Enqueue {
+            template_id: "label-office-sheet".into(), table_id: None, record_id: None, trigger: "test".into(),
+            reprint_of: None, copies: 1, requested_by: None, submitting_client: Some("kiosk-office".into()),
+            printer_id: Some("printer-office".into()), sample: true,
+        }).await.expect("enqueue mismatch");
+        assert_eq!(held["status"], json!("held"), "{held}");
+        let printer = get_printer(&repo, "printer-office").await.expect("load").expect("printer");
+        assert_eq!(printer["sheet_cursor"], json!(0), "held jobs do not advance the cursor");
     }
 }
