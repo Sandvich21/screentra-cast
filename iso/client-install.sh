@@ -242,7 +242,8 @@ PACKAGES=(linux-image-amd64 initramfs-tools systemd systemd-sysv dbus dbus-user-
     whiptail sway chromium seatd libgl1-mesa-dri mesa-vulkan-drivers
     fonts-noto fonts-noto-color-emoji firmware-linux-free firmware-atheros grub-efi-amd64
     openssh-server parted dosfstools e2fsprogs rsync openssh-client wlr-randr wlrctl
-    libnss3-tools openssl efibootmgr ddcutil cec-utils ffmpeg)
+    libnss3-tools openssl efibootmgr ddcutil cec-utils ffmpeg
+    cups cups-client cups-filters cups-filters-core-drivers cups-core-drivers ipp-usb)
 target_exec apt-get install -y --no-install-recommends "${PACKAGES[@]}"
 stage payload
 install -d -m 0755 "$TARGET/opt/screentra-cast" "$TARGET/var/log"
@@ -264,7 +265,7 @@ for package in "${PACKAGES[@]}"; do
 done
 install -d -m 0755 "$TARGET/run/sshd"
 target_exec /usr/sbin/sshd -t
-for unit in ssh NetworkManager seatd screentra-cast-kiosk@0 screentra-client-heartbeat screentra-client-actor screentra-client-admin; do
+for unit in ssh NetworkManager seatd cups ipp-usb screentra-cast-kiosk@0 screentra-client-heartbeat screentra-client-actor screentra-client-admin screentra-client-printer; do
     target_exec systemctl --root=/ is-enabled "$unit.service"
 done
 board_home=$(target_exec getent passwd board | cut -d: -f6)
