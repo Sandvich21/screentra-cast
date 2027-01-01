@@ -105,8 +105,15 @@
     if (root.ScreentraPermissions && typeof ScreentraPermissions.applyNav === 'function') {
       ScreentraPermissions.applyNav();
     }
-    if (typeof root.App !== 'undefined' && root.App && typeof root.App.applyApprovalsPageVisibility === 'function') {
-      root.App.applyApprovalsPageVisibility();
+    if (!visible) {
+      var approvalsPane = typeof document !== 'undefined' ? document.getElementById('page-approvals') : null;
+      var approvalsNav = typeof document !== 'undefined' ? document.querySelector('.nav-link[data-page="approvals"]') : null;
+      var onApprovals = (approvalsPane && approvalsPane.classList.contains('active'))
+        || (approvalsNav && approvalsNav.classList.contains('active'));
+      if (onApprovals) {
+        var home = document.querySelector('.nav-link[data-page="editor"]');
+        if (home) home.click();
+      }
     }
     return root.ApprovalsPageSettings;
   }

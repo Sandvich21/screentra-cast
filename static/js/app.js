@@ -10583,3 +10583,5 @@ ${_cmds.oneLiner}`;
   };
 })();
 
+if (typeof window !== 'undefined') window.App = App;
+

@@ -83,6 +83,9 @@ assert.strictEqual(sandbox.ScreentraApprovals.fallbackPage('approvals'), 'approv
 sandbox.ScreentraApprovals.applyVisibility({ approvals_enabled: true, approvals_visible: false });
 assert.strictEqual(sandbox.ApprovalsPageSettings.visible, false);
 assert.strictEqual(approvalsLink.hidden, true, 'applyVisibility hides the nav');
+assert.match(app, /window\.App = App/);
+assert.match(approvals, /page-approvals/);
+assert.match(approvals, /data-page="editor"/);
 
 sandbox.ScreentraPermissions.state.role = 'viewer';
 sandbox.ScreentraPermissions.state.capabilities = ['viewer'];
