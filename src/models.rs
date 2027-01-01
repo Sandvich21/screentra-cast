@@ -411,6 +411,9 @@ pub struct WidgetPresetMeta {
     pub is_builtin: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// Embed subtype from props (`page`, `google_slides`, `rss`). Omitted when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub web_type: Option<String>,
 }
 
 /// A custom asset (e.g. weather icon) belonging to a widget preset.

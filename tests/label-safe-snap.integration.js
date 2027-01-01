@@ -77,7 +77,7 @@ assert.strictEqual(Snap.readSnapToSafeArea(savedOn), true);
 
 const index = read('static/index.html');
 assert(index.includes('label-safe-snap.js?v=20261231-label-safe-snap'), 'snap helper cache bust');
-assert(index.includes('app.js?v=20270101-approvals-nav-code-aspect'), 'app cache bust');
+assert(index.includes('app.js?v=20270101-embed-rss'), 'app cache bust');
 assert(index.includes('templates-page.js?v=20270101-code-aspect'), 'templates page cache bust');
 
 const templates = read('static/js/templates-page.js');

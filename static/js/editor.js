@@ -73,8 +73,8 @@ const Editor = {
   // as "webpage" (see renderLayoutWidgetProps: apiType = w.type === 'embed' ? 'webpage' : w.type).
   // Templates therefore use "webpage" as their widget_type, and the
   // Widget Templates editor's dropdown offers "webpage" (not "embed").
-  // Likewise "news" is absent because the server allows it as a
-  // template target (the runtime can now render it).
+  // RSS / Atom feeds are an Embed type (`webpage` + `web_type: rss`),
+  // so converted News templates stay available as webpage presets.
   RESTRICTED_PRESET_TYPES: new Set([
     'text', 'image', 'video', 'clock', 'date', 'datetime',
     'countdown',
@@ -687,6 +687,14 @@ const Editor = {
           const normalizedType = String(serverType).trim().toLowerCase();
           w.type = normalizedType === 'datetime' ? 'date' : (normalizedType === 'webpage' ? 'embed' : normalizedType);
         }
+        if (window.ElementRegistry && ElementRegistry.convertNewsWidget) {
+          const converted = ElementRegistry.convertNewsWidget(w);
+          if ((converted.widget_type || converted.type) === 'webpage' && String(w.type || w.widget_type || '').toLowerCase() === 'news') {
+            w.type = 'embed';
+            w.widget_type = 'webpage';
+            w.props = converted.props || w.props;
+          }
+        }
         if (w.type === 'data-table' || w.widget_type === 'data-table') {
           w.type = 'data-table-display';
           w.widget_type = 'data-table-display';
@@ -795,7 +803,8 @@ const Editor = {
   resolvePresetProps(widgetType) {
     // Simple widget types use hardcoded defaults only — presets are intentionally ignored.
     if (this.RESTRICTED_PRESET_TYPES.has(widgetType)) return null;
-    const presets = (this.presetCache || {})[widgetType] || [];
+    const presetKey = widgetType === 'embed' ? 'webpage' : widgetType;
+    const presets = (this.presetCache || {})[presetKey] || [];
     if (!presets.length) return null;
     const wanted = this.getDefaultPresetId(widgetType);
     let chosen = presets.find(p => p.id === wanted);
@@ -1238,7 +1247,6 @@ const Editor = {
       { type: 'sound', icon: '🔊', label: 'Sound' },
       { type: 'embed', icon: '🔗', label: 'Embed' },
       { type: 'calendar', icon: '📆', label: 'Calendar' },
-      { type: 'news', icon: '📰', label: 'News Ticker' },
       { type: 'rectangle', icon: '🟦', label: 'Shape' },
       { type: 'code', icon: '▦', label: '2D/3D code' },
       dataTable,
@@ -2935,6 +2943,9 @@ const Editor = {
     }
     if (w.type === 'sound') return `<div style="font-size:18px;font-weight:bold;color:#8ab4f8;text-align:center;">🔊 Sound</div>`;
     if (w.type === 'embed') {
+      if (window.ElementRegistry && ElementRegistry.isRssWebType && ElementRegistry.isRssWebType(w.props && w.props.web_type)) {
+        return `<div style="font-size:12px;color:#888;text-align:center;padding:4px;overflow:hidden;">📰 RSS / Atom feed</div>`;
+      }
       const ratio = String((w.props && (w.props.aspect_ratio || w.props.aspectRatio)) || '');
       const match = ratio.match(/^(\d+(?:\.\d+)?)\s*:\s*(\d+(?:\.\d+)?)$/);
       if (!match) return `<div style="font-size:12px;color:#888;text-align:center;padding:4px;">🔗 Embed</div>`;
@@ -2945,7 +2956,6 @@ const Editor = {
       if (templatePreview) return templatePreview;
       return this._calendarEditorPreviewHtml(w);
     }
-    if (w.type === 'news') return `<div style="font-size:12px;color:#888;text-align:center;padding:4px;overflow:hidden;">📰 News Ticker</div>`;
     if (w.type === 'code' || w.type === 'qr' || w.type === 'barcode') {
       const payload = window.ElementRegistry ? ElementRegistry.displayText(p) : (p.text || 'SCREENTRA');
       const html = window.ScreentraCodeDraw ? ScreentraCodeDraw.renderSvg(payload || p.text || 'SCREENTRA', p, { widgetType: w.type }) : this.esc(payload);
@@ -3586,9 +3596,8 @@ const Editor = {
     }
     if (type === 'countdown') return { ...base, w: 30, h: 12, props: { targetDate: '', countdown_mode: 'date', duration_value: 5, duration_unit: 'minutes', expiry_text: '', font_size: 48, hide_on_layout: false, expiry_action: 'none', expiry_target_layout: '' } };
     if (type === 'sound') return { ...base, w: 10, h: 8, props: { playlist: [], replay: true, shuffle: false, trigger_mode: 'auto', volume: 0.7, priority: 10 } };
-    if (type === 'embed') return { ...base, w: 40, h: 30, props: { url: '', aspectRatio: '16:9' } };
+    if (type === 'embed') return { ...base, w: 40, h: 30, props: { url: '', aspectRatio: '16:9', web_type: 'page' } };
     if (type === 'calendar') return { ...base, w: 40, h: 35, props: { max_events: 5, ical_url: '', time_format: '12', calendar_time_overrides: [] } };
-    if (type === 'news') return { ...base, w: 60, h: 10, props: { feedUrl: '', speed: 'normal' } };
     // Shape widget. Matches the player runtime's props (player.js
     // `w.widget_type === 'rectangle'` branch): color, shape_mode,
     // radius, radius_tl/tr/br/bl, opacity, line_thickness.
@@ -5172,17 +5181,7 @@ const Editor = {
     } else if (w.type === 'calendar') {
       const calendarOverrides = Array.isArray(p.calendar_time_overrides) ? p.calendar_time_overrides : [];
       const overrideRows = calendarOverrides.map((item, index) => `<div data-calendar-override-row="${index}" style="display:grid;grid-template-columns:96px minmax(120px,1fr) 115px 100px auto;gap:5px;align-items:center;margin-top:6px;"><select data-calendar-override-field="match_type" data-calendar-override-index="${index}" class="select" title="How to find the source event"><option value="title" ${String(item.match_type || 'title') === 'title' ? 'selected' : ''}>Title</option><option value="uid" ${String(item.match_type || '') === 'uid' ? 'selected' : ''}>UID</option></select><input data-calendar-override-field="match_value" data-calendar-override-index="${index}" value="${this.esc(item.match_value || item.value || item.title || item.uid || '')}" placeholder="Event title or UID" class="text-input"><input type="date" data-calendar-override-field="source_date" data-calendar-override-index="${index}" value="${this.esc(item.source_date || '')}" title="Optional original event date; useful for recurring events" class="text-input"><input type="time" data-calendar-override-field="time" data-calendar-override-index="${index}" value="${this.esc(item.time || '')}" title="Corrected time" class="text-input"><button type="button" data-calendar-override-remove="${index}" class="btn btn-secondary btn-sm">Remove</button><div style="grid-column:2 / -1;display:flex;gap:5px;align-items:center;"><input type="date" data-calendar-override-field="date" data-calendar-override-index="${index}" value="${this.esc(item.date || '')}" title="Optional corrected date" class="text-input"><small style="color:#888;">Corrected date (optional; leave blank to keep the source date)</small></div></div>`).join('');
-      defaultsHtml = `<div class="prop-group"><label>Events to show</label><input type="number" data-prop="max_events" value="${this.esc(String(p.max_events || 5))}" min="1" max="30" step="1" class="text-input" style="width:100%;"><small class="tpl-field-help">Leave iCal URL blank to preview US holidays in the editor.</small></div><div class="prop-group"><label>Event time format</label><select data-prop="time_format" class="select" style="width:100%;"><option value="12" ${(p.time_format || '12') === '12' ? 'selected' : ''}>12-hour (AM/PM)</option><option value="24" ${p.time_format === '24' ? 'selected' : ''}>24-hour</option></select></div><div class="prop-group"><label>iCal URL</label><input type="url" data-prop="ical_url" value="${this.esc(p.ical_url || p.ical || p.calendar_url || '')}" placeholder="https://example.com/calendar.ics" class="text-input" style="width:100%;"><small class="tpl-field-help">Optional .ics calendar source used by the player.</small></div><div class="prop-group"><label>Incorrect event time corrections</label><small class="tpl-field-help" style="display:block;margin-bottom:5px;">Match by exact event title or stable iCal UID. Add the original date when correcting one occurrence of a recurring event. Corrections are applied after the feed is read and do not change Google Calendar.</small><div data-calendar-overrides>${overrideRows || '<small style="color:#888;">No corrections configured.</small>'}</div><button type="button" id="calendar-add-override" class="btn btn-secondary btn-sm" style="margin-top:7px;">Add time correction</button></div><p style="font-size:.8rem;color:#888;">Calendar events repeat using the selected template group.</p>`;    } else if (w.type === 'news') {
-      defaultsHtml = `
-        <div class="prop-group"><label>Feed URL</label><input data-prop="feedUrl" value="${this.esc(p.feedUrl || '')}" class="text-input" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"></div>
-        <div class="prop-group"><label>Speed</label>
-          <select data-prop="speed" class="select" style="width:100%;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);">
-            <option value="slow" ${p.speed === 'slow' ? 'selected' : ''}>Slow</option>
-            <option value="normal" ${(p.speed || 'normal') === 'normal' ? 'selected' : ''}>Normal</option>
-            <option value="fast" ${p.speed === 'fast' ? 'selected' : ''}>Fast</option>
-          </select>
-        </div>
-      `;
+      defaultsHtml = `<div class="prop-group"><label>Events to show</label><input type="number" data-prop="max_events" value="${this.esc(String(p.max_events || 5))}" min="1" max="30" step="1" class="text-input" style="width:100%;"><small class="tpl-field-help">Leave iCal URL blank to preview US holidays in the editor.</small></div><div class="prop-group"><label>Event time format</label><select data-prop="time_format" class="select" style="width:100%;"><option value="12" ${(p.time_format || '12') === '12' ? 'selected' : ''}>12-hour (AM/PM)</option><option value="24" ${p.time_format === '24' ? 'selected' : ''}>24-hour</option></select></div><div class="prop-group"><label>iCal URL</label><input type="url" data-prop="ical_url" value="${this.esc(p.ical_url || p.ical || p.calendar_url || '')}" placeholder="https://example.com/calendar.ics" class="text-input" style="width:100%;"><small class="tpl-field-help">Optional .ics calendar source used by the player.</small></div><div class="prop-group"><label>Incorrect event time corrections</label><small class="tpl-field-help" style="display:block;margin-bottom:5px;">Match by exact event title or stable iCal UID. Add the original date when correcting one occurrence of a recurring event. Corrections are applied after the feed is read and do not change Google Calendar.</small><div data-calendar-overrides>${overrideRows || '<small style="color:#888;">No corrections configured.</small>'}</div><button type="button" id="calendar-add-override" class="btn btn-secondary btn-sm" style="margin-top:7px;">Add time correction</button></div><p style="font-size:.8rem;color:#888;">Calendar events repeat using the selected template group.</p>`;
     } else if (w.type === 'line') {
       defaultsHtml = `
         <div class="prop-group"><label>Color</label><input type="color" data-prop="color" value="${this.esc(p.color || '#ffffff')}" style="width:60px;height:32px;"></div>
@@ -5419,14 +5418,23 @@ const Editor = {
     // widget_type-only value, so normalize the lookup key as well. Without
     // this, Calendar widgets render correctly but their template selector is
     // silently omitted because the cache is indexed by "calendar".
-    const presetType = String(w.type || w.widget_type || '').trim().toLowerCase();
-    const presets = (this.presetCache || {})[presetType] || [];
+    const rawPresetType = String(w.type || w.widget_type || '').trim().toLowerCase();
+    const presetType = rawPresetType === 'embed' || rawPresetType === 'webpage' ? 'webpage' : rawPresetType;
+    const rssEmbed = presetType === 'webpage' && window.ElementRegistry && ElementRegistry.isRssWebType && ElementRegistry.isRssWebType(p.web_type);
+    const presets = ((this.presetCache || {})[presetType] || []).filter((preset) => {
+      if (presetType !== 'webpage') return true;
+      let presetProps = {};
+      try { presetProps = typeof preset.props_json === 'string' ? JSON.parse(preset.props_json) : (preset.props_json || preset.props || {}); } catch (_) { presetProps = {}; }
+      const presetRss = window.ElementRegistry && ElementRegistry.isRssWebType && ElementRegistry.isRssWebType(presetProps.web_type || preset.web_type);
+      return rssEmbed ? presetRss : !presetRss;
+    });
     const noPresetLabel = w.type === 'weather' ? 'No template preset (uses Weather Simple Rows)' : 'No template preset';
     const presetOptions = [`<option value="">${this.esc(noPresetLabel)}</option>`].concat(
       presets.map(preset => `<option value="${this.esc(preset.id)}" ${p.preset === preset.id ? 'selected' : ''}>${this.esc(preset.name)}${preset.is_builtin ? ' · built-in' : ''}</option>`)
     ).join('');
     const presetHtml = presets.length ? `<details class="tpl-prop-section" open><summary><span>Widget Template</span><small>Reusable template</small></summary><div class="tpl-prop-section-body"><div class="prop-group"><label>Preset</label><select id="widget-preset-select" class="select" style="width:100%;">${presetOptions}</select><small class="tpl-field-help">Choose a template for this widget. Template repeat groups and their layout are applied here.</small></div></div></details>` : '';
-    const fontCapableTypes = ['clock', 'date', 'datetime', 'weather', 'traffic', 'countdown', 'news', 'calendar', 'button', 'dropdown', 'checkbox', 'checkbox-list', 'radio', 'textbox', 'keyboard', 'data-table-display'];
+    const fontCapableTypes = ['clock', 'date', 'datetime', 'weather', 'traffic', 'countdown', 'calendar', 'button', 'dropdown', 'checkbox', 'checkbox-list', 'radio', 'textbox', 'keyboard', 'data-table-display'];
+    if (w.type === 'embed' && window.ElementRegistry && ElementRegistry.isRssWebType && ElementRegistry.isRssWebType(p.web_type)) fontCapableTypes.push('embed');
     if (fontCapableTypes.includes(w.type) && !defaultsHtml.includes('data-prop="font_family"')) {
       defaultsHtml += `<div class="prop-group"><label>Font Family</label><div style="display:flex;gap:6px;"><select data-prop="font_family" class="font-family-select select" data-select-id="${this.esc(w.id)}" style="flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><option value="sans-serif" selected>Loading…</option></select><input data-prop="font_family_custom" value="${this.esc(p.font_family || p.fontFamily || '')}" placeholder="CSS font-family, e.g. Arial, Helvetica, sans-serif" class="text-input font-family-custom-input" style="${'display:none;'}flex:1;padding:6px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg,#0d1117);color:var(--text,#e6edf3);"><button type="button" data-action="browse-font" class="text-input" style="padding:6px 10px;border-radius:6px;border:1px solid var(--border,#30363d);background:var(--bg-elev,#21262d);color:var(--text,#e6edf3);cursor:pointer;">Browse…</button></div></div>`;
     }
@@ -6298,7 +6306,7 @@ const Editor = {
     const labels = {
       text: 'Text', image: 'Image', video: 'Video', clock: 'Clock', date: 'Date',
       datetime: 'Date & Time', weather: 'Weather', countdown: 'Countdown', sound: 'Sound', embed: 'Embed',
-      webpage: 'Web Page', calendar: 'Calendar', news: 'News Ticker', music: 'Music',
+      webpage: 'Web Page', calendar: 'Calendar', music: 'Music',
       rectangle: 'Shape', button: 'Button', dropdown: 'Drop-down',
       checkbox: 'Checkbox', 'checkbox-list': 'Checkbox List', radio: 'Radio Buttons',
       textbox: 'Text Box', 'directory-person': 'Directory search box', 'checkin-lookup': 'Check-in lookup', 'field-lookup': 'Field lookup', 'scanner-input': 'Scanner input', 'data-table-display': 'Data table', 'data-table': 'Data table', keyboard: 'Keyboard',
@@ -6838,7 +6846,7 @@ const Editor = {
     const widgets = (this.currentLayout?.widgets || []).filter((w) => ids.includes(w.id));
     if (widgets.length < 2) return '';
     const types = widgets.map((w) => w.type || w.widget_type);
-    const fontTypes = { text: 1, clock: 1, date: 1, countdown: 1, button: 1, dropdown: 1, checkbox: 1, 'checkbox-list': 1, radio: 1, textbox: 1, 'directory-person': 1, keyboard: 1, weather: 1, calendar: 1, news: 1 };
+    const fontTypes = { text: 1, clock: 1, date: 1, countdown: 1, button: 1, dropdown: 1, checkbox: 1, 'checkbox-list': 1, radio: 1, textbox: 1, 'directory-person': 1, keyboard: 1, weather: 1, calendar: 1, embed: 1 };
     const colorKey = { text: 'color', clock: 'color', date: 'color', countdown: 'color', button: 'text_color', calendar: 'color' };
     const specs = [
       { id: 'w', label: 'Width %', geom: true },

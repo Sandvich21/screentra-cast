@@ -1891,6 +1891,13 @@ function buildWidgetHTML(w) {
   w = Object.assign({}, w, {widget_type: String(w.widget_type || w.type || '').toLowerCase()});
   if (w.widget_type === 'embed') w.widget_type = 'webpage';
   var p = Object.assign({}, w.props || {});
+  if (w.widget_type === 'news') {
+    w.widget_type = 'webpage';
+    p.web_type = 'rss';
+    if (!p.feedUrl && p.feed_url) p.feedUrl = p.feed_url;
+    if (!p.speed) p.speed = 'normal';
+    w.props = p;
+  }
   if (w.widget_type === 'line' || w.widget_type === 'divider' || w.widget_type === 'rule' || w.widget_type === 'separator') {
     w.widget_type = 'rectangle';
     p.shape_mode = 'line';
@@ -2012,21 +2019,20 @@ function buildWidgetHTML(w) {
     // The audio element is created in the script block below and registered with
     // SoundManager. We render a zero-height marker so the layout doesn't break.
     html += '<div data-music-widget-id="' + ripleyTplEsc(w.id) + '" style="position:absolute;width:0;height:0;overflow:hidden;pointer-events:none;" aria-hidden="true"></div>';
-  } else if (w.widget_type === 'news') {
-    // News Ticker. Two render paths:
+  } else if (w.widget_type === 'news' || (w.widget_type === 'webpage' && ripleyIsRssEmbed(p))) {
+    // RSS / Atom Embed (and leftover News Ticker widgets). Two render paths:
     //
-    //   1. If the widget has a `preset` (UUID of a widget-template
-    //      with widget_type=news), render via the /news-template.html
-    //      iframe. That page reads the template's template_elements,
-    //      fetches the cached headlines, and composes a fully-custom
-    //      layout the user built in the Widget Templates editor.
-    //      This is the "Template-driven News layout" feature.
+    //   1. If the widget has a `preset` (UUID of a widget-template),
+    //      render via the /news-template.html iframe. That page reads
+    //      the template's template_elements, fetches the cached
+    //      headlines, and composes a fully-custom layout.
     //
     //   2. Otherwise fall back to the basic horizontal scrolling
     //      marquee, reading cached headlines from the global
     //      __ripleyNewsHeadlines map (populated by the player's
-    //      layout-load pre-fetch).
+    //      layout-load pre-fetch). The feed URL is never framed.
     var np = w.props || {};
+    if (!np.feedUrl && np.feed_url) np.feedUrl = np.feed_url;
     if (np.preset) {
       var cache = Number(np.cache_seconds || 60);
       if (cache < 10) cache = 10;
@@ -2171,7 +2177,9 @@ function buildWidgetHTML(w) {
     var calSrc = '/calendar.html?' + calRef + 'template=' + encodeURIComponent(p.template || 'list') + '&color=' + encodeURIComponent(p.color || '#ffffff') + '&accent=' + encodeURIComponent(p.accent_color || '#e94560') + '&maxevents=' + ripleyNumber(p.max_events, 5, 1, 50) + '&time_format=' + encodeURIComponent(p.time_format === '24' ? '24' : '12') + '&incweather=' + (p.include_weather === 'true' ? 'true' : 'false') + '&lat=' + ripleyNumber(p.lat, 0, -90, 90) + '&lon=' + ripleyNumber(p.lon, 0, -180, 180) + (p.font_family || p.fontFamily ? '&font_family=' + encodeURIComponent(p.font_family || p.fontFamily) : '');
     html += '<iframe src="' + calSrc + '" style="width:100%;height:100%;border:none;background:transparent;" allowTransparency="true"></iframe>';
   } else if (w.widget_type === 'webpage') {
-    if (p.web_type === 'google_slides' && p.url) {
+    if (ripleyIsRssEmbed(p)) {
+      html += '<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;color:#888;">RSS / Atom feed</div>';
+    } else if (p.web_type === 'google_slides' && p.url) {
       var embedUrl = p.url;
       var match = embedUrl.match(/(https:\/\/docs\.google\.com\/presentation\/d\/[a-zA-Z0-9_-]+)/);
       if (match) {
@@ -2194,6 +2202,17 @@ function buildWidgetHTML(w) {
 }
 
 
+function ripleyIsRssEmbed(p) {
+  p = p || {};
+  var webType = String(p.web_type || '').trim().toLowerCase();
+  return webType === 'rss' || webType === 'atom' || webType === 'rss_atom' || webType === 'rss-atom' || webType === 'feed';
+}
+function ripleyWidgetNeedsNewsHeadlines(w) {
+  if (!w) return false;
+  var type = String(w.widget_type || w.type || '').toLowerCase();
+  var props = w.props || {};
+  return type === 'news' || ((type === 'webpage' || type === 'embed') && ripleyIsRssEmbed(props));
+}
 function ripleyDisplayBindText(p) {
   p = p || {};
   var source = p.source || 'static';
@@ -4476,9 +4495,9 @@ async function init() {
         // iframe instead, so they don't need a pre-fetch here). The result
         // is stored in window.__ripleyNewsHeadlines[<widget.id>] and the
         // basic marquee picks it up at render time.
-        if (ws[j].widget_type === 'news' && !wp.preset && wp.feedUrl) {
+        if (ripleyWidgetNeedsNewsHeadlines(ws[j]) && !wp.preset && (wp.feedUrl || wp.feed_url)) {
           try {
-            var resp = await playerFetch('/api/news/headlines?url=' + encodeURIComponent(wp.feedUrl));
+            var resp = await playerFetch('/api/news/headlines?url=' + encodeURIComponent(wp.feedUrl || wp.feed_url));
             if (resp.ok) {
               var data = await readPlayerJsonBounded(resp);
               (window.__ripleyNewsHeadlines = window.__ripleyNewsHeadlines || {})[ws[j].id] = data.headlines || [];
@@ -4955,6 +4974,7 @@ if (ripleyPreviewMode || ripleyEmbedMode) {
   if (ripleyEmbedMode) {
     Object.assign(window.RipleyPreviewRenderer, {
       embedVersion: 1,
+      embedRss: 1,
       runInteractiveSubmit: runInteractiveSubmit,
       bindInteractiveIdleReset: bindInteractiveIdleReset,
       interactiveResetForm: interactiveResetForm,

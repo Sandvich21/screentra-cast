@@ -14,7 +14,7 @@ The browser catalog is `static/js/element-registry.js`. Each element declares ca
 | `live` | Video, camera, weather, and other non-printable feeds |
 | `interactive` | Kiosk form controls |
 
-Palettes call `ElementRegistry.forMode(mode)`. Label mode hides live and interactive widgets. When a label is open, the Templates sidebar palette lists only those label elements and uses the same visual builder as widget templates, locked to the printable paper size. Widget-template mode keeps the native visual builder and adds the **2D/3D code** element. Layout mode keeps the existing display widgets and adds 2D/3D code. Dividers use Shape in line mode (`shape_mode: "line"`), with color, thickness, and horizontal/vertical orientation. The legacy Labels page is retired; `#labels` and `?page=labels` open Templates → Label. Auto-generate is no longer a UI path; `POST /api/label-templates/auto-generate` remains for API clients.
+Palettes call `ElementRegistry.forMode(mode)`. Label mode hides live and interactive widgets. When a label is open, the Templates sidebar palette lists only those label elements and uses the same visual builder as widget templates, locked to the printable paper size. Widget-template mode keeps the native visual builder and adds the **2D/3D code** element. Layout mode keeps the existing display widgets and adds 2D/3D code. Dividers use Shape in line mode (`shape_mode: "line"`), with color, thickness, and horizontal/vertical orientation. News Ticker is no longer a separate layout widget: RSS and Atom feeds are an Embed type (`widget_type: webpage`, `web_type: rss`) with the feed URL, scroll speed, font, rotation, and optional `/news-template.html` template. The legacy Labels page is retired; `#labels` and `?page=labels` open Templates → Label. Auto-generate is no longer a UI path; `POST /api/label-templates/auto-generate` remains for API clients.
 
 The server widget-type list stays in `src/widget_registry.rs`. Wire strings are never renamed.
 
@@ -61,3 +61,5 @@ Label-mode defaults for missing text props: Text 21 printer dots and bold, Date/
 ## Older players
 
 New layout widgets (`code`) and optional props (`source`, `symbology`, `shape_mode`, `autofit`, …) are extra JSON. Older players ignore unknown widget types, so a layout that has been re-saved with `code` needs the updated player page from this server. Unsaved layouts that still store `qr` or `barcode` keep playing on older player pages. The player scripts themselves do not need a client-package update: displays load `player.html` from the server.
+
+RSS / Atom Embed widgets store the feed in `feedUrl` and leave `url` empty. Older player pages and the cached offline renderer iframe `webpage` `url` values, so they show a blank frame instead of raw feed XML. Current `player.js` reads `web_type: rss` and draws the ticker from `/api/news/headlines`.

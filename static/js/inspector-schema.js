@@ -33,9 +33,8 @@
     traffic: ['area_label', 'lat', 'lon', 'radius_miles', 'max_events', 'traffic_variable', 'hide_if_empty', 'hide_long_term_closures', 'long_term_closure_days', 'manual_closure_blocking', 'blocked_closures', 'rotation'],
     countdown: ['countdown_mode', 'targetDate', 'duration_value', 'duration_unit', 'expiry_text', 'font_size', 'hide_on_layout', 'expiry_action', 'expiry_target_layout', 'font_family', 'color', 'rotation'],
     sound: ['playlist', 'replay', 'shuffle', 'trigger_mode', 'volume', 'priority', 'rotation'],
-    embed: ['url', 'web_type', 'slide_duration', 'aspect_ratio', 'rotation'],
+    embed: ['url', 'web_type', 'slide_duration', 'aspect_ratio', 'feedUrl', 'speed', 'cache_seconds', 'font_family', 'rotation'],
     calendar: ['max_events', 'time_format', 'color', 'font_family', 'template', 'accent_color', 'include_weather', 'lat', 'lon', 'rotation'],
-    news: ['feedUrl', 'speed', 'font_family', 'rotation'],
     rectangle: ['color', 'shape_mode', 'radius', 'radius_tl', 'radius_tr', 'radius_br', 'radius_bl', 'opacity', 'line_thickness', 'line_orientation', 'rotation'],
     button: ['label', 'action', 'targetPageId', 'targetSoundWidgetId', 'print_template_id', 'print_target', 'print_printer_id', 'print_copies', 'fontSize', 'fit', 'appearance', 'opacity', 'background', 'text_color_auto', 'text_color', 'image_url', 'font_family', 'rotation'],
     dropdown: ['label', 'options', 'selected', 'required', 'font_family', 'options_from', 'options_table_id', 'options_value_key', 'options_label_key', 'options_sort', 'options_dedupe', 'options_filter_mode', 'options_hide_filled', 'options_filled_key', 'options_filter_op', 'options_filter_value', 'options_filter_invert', 'rotation'],
@@ -126,6 +125,7 @@
     text_outline_enabled: 'text', text_outline_width: 'text', text_outline_color: 'text', font_size: 'text', fontSize: 'text', font_family: 'text', color: 'text', fit: 'text',
     masked: 'behavior', scan_mode: 'behavior', required: 'behavior', allowNegative: 'behavior', allowDecimal: 'behavior', priority: 'behavior', visibility: 'behavior',
     web_type: 'content', slide_duration: 'behavior', aspect_ratio: 'appearance',
+    feedUrl: 'content', speed: 'behavior', cache_seconds: 'behavior',
 
     fill_from: 'data', include_email: 'data', source_kind: 'data', sources: 'data',
     open_table_id: 'data', open_name_key: 'data', close_open: 'data', department: 'data', org_unit: 'data', min_chars: 'data',
@@ -179,7 +179,12 @@
     text_shadow_color: (p) => !!p.text_shadow_enabled,
     text_outline_width: (p) => !!p.text_outline_enabled,
     text_outline_color: (p) => !!p.text_outline_enabled,
+    url: (p) => String(p.web_type || 'page') !== 'rss',
     slide_duration: (p) => p.web_type === 'google_slides',
+    aspect_ratio: (p) => String(p.web_type || 'page') !== 'rss',
+    feedUrl: (p) => String(p.web_type || '') === 'rss',
+    speed: (p) => String(p.web_type || '') === 'rss',
+    cache_seconds: (p) => String(p.web_type || '') === 'rss',
     allowNegative: (p) => p.mode === 'number',
     allowDecimal: (p) => p.mode === 'number',
     options_table_id: (p) => p.options_from === 'table',
@@ -258,7 +263,10 @@
       bits.behavior += num('priority', 'YouTube sound priority', p.priority == null ? 50 : p.priority, 0, 100, 'Higher numbers win when more than one video wants the speakers.');
     }
     if (type === 'embed') {
-      bits.content += select('web_type', 'Embed type', p.web_type || 'page', [['page', 'Web page'], ['google_slides', 'Google Slides']]);
+      bits.content += select('web_type', 'Embed type', p.web_type || 'page', [['page', 'Web page'], ['google_slides', 'Google Slides'], ['rss', 'RSS / Atom feed']]);
+      bits.content += row('feedUrl', 'Feed URL<input data-prop="feedUrl" value="' + esc(p.feedUrl || '') + '" placeholder="https://example.com/rss.xml" class="text-input" style="' + inputStyle() + '">', 'RSS or Atom feed fetched and cached by the server.');
+      bits.behavior += select('speed', 'Scroll speed', p.speed || 'normal', [['slow', 'Slow'], ['normal', 'Normal'], ['fast', 'Fast']]);
+      bits.behavior += num('cache_seconds', 'Template cache (seconds)', p.cache_seconds == null ? 60 : p.cache_seconds, 10, 600, 'How long a custom News template keeps headlines before fetching again.');
       bits.behavior += num('slide_duration', 'Slide timing (seconds)', p.slide_duration == null ? 5 : p.slide_duration, 1, 120, 'How long each Google Slide stays up.');
       bits.appearance += select('aspect_ratio', 'Aspect ratio', p.aspect_ratio || p.aspectRatio || '16:9', [['16:9', '16:9'], ['4:3', '4:3'], ['1:1', '1:1'], ['9:16', '9:16']], 'The player frames the page at this ratio.');
     }

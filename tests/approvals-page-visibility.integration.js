@@ -17,8 +17,8 @@ assert(index.includes('id="page-approvals"'), 'Approvals page exists');
 assert(index.includes('id="layout-approval-settings"'), 'approval settings card stays on System');
 assert(index.includes('permissions.js?v=20270101-approvals-nav'), 'permissions.js cache bust');
 assert(index.includes('approvals.js?v=20270101-approvals-nav'), 'approvals.js cache bust');
-assert(index.includes('app.js?v=20270101-approvals-nav-code-aspect'), 'app.js cache bust');
-assert(index.includes('editor.js?v=20270101-data-table-menu'), 'editor.js cache bust');
+assert(index.includes('app.js?v=20270101-embed-rss'), 'app.js cache bust');
+assert(index.includes('editor.js?v=20270101-embed-rss-data-table-menu'), 'editor.js cache bust');
 
 assert.match(app, /approvalsPageVisible/);
 assert.match(app, /applyApprovalsPageVisibility/);

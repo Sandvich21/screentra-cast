@@ -13,16 +13,16 @@ assert(index.includes('>Templates<'), 'Templates nav rename');
 assert(index.includes('data-page="widget-templates"'), 'Templates keeps widget-templates routing key');
 assert(index.includes('printers-admin.js?v=20261230-printer-template-autosave'), 'printers cache bust');
 assert(index.includes('templates-page.js?v=20270101-code-aspect'), 'templates page cache bust');
-assert(index.includes('element-registry.js?v=20270101-data-table-menu'), 'element registry cache bust');
+assert(index.includes('element-registry.js?v=20270101-embed-rss-data-table-menu'), 'element registry cache bust');
 assert(index.includes('label-editor.js?v=20261230-label-elements'), 'retired labels editor cache bust');
 assert(index.includes('canvas-host.js?v=20270101-code-aspect'), 'canvas host cache bust');
 assert(index.includes('templates.css?v=20270101-code-aspect'), 'templates css cache bust');
-assert(index.includes('app.js?v=20270101-approvals-nav-code-aspect'), 'app cache bust');
+assert(index.includes('app.js?v=20270101-embed-rss'), 'app cache bust');
 
 const player = read('static/player.html');
-assert(player.includes('player.js?v=20270101-data-table-menu'), 'player cache bust');
+assert(player.includes('player.js?v=20270101-embed-rss-data-table-menu'), 'player cache bust');
 const preview = read('static/preview.html');
-assert(preview.includes('player.js?v=20270101-data-table-menu'), 'preview player cache bust');
+assert(preview.includes('player.js?v=20270101-embed-rss-data-table-menu'), 'preview player cache bust');
 
 const printers = read('static/js/printers-admin.js');
 assert(printers.includes('Scan for printers'), 'scan button');

@@ -4168,8 +4168,29 @@ ${targetSection}
 
 
     widgetTypeIcon(t) {
-        const icons = { text: '📝', variable_text: '🔠', variable_icon: '🌤️', variable: '🌤️', date: '🔠', image: '🖼️', video: '🎬', clock: '🕐', datetime: '📅', calendar: '📆', weather: '🌤️', webpage: '🌐', music: '🎵', rectangle: '⬛' };
+        const icons = { text: '📝', variable_text: '🔠', variable_icon: '🌤️', variable: '🌤️', date: '🔠', image: '🖼️', video: '🎬', clock: '🕐', datetime: '📅', calendar: '📆', weather: '🌤️', webpage: '🌐', 'webpage-rss': '📰', music: '🎵', rectangle: '⬛' };
         return icons[t] || '📦';
+    },
+
+    widgetTemplateTypeLabel(template) {
+        const type = String((template && template.widget_type) || '').toLowerCase();
+        const webType = String((template && template.web_type) || '').toLowerCase();
+        if (type === 'news' || (type === 'webpage' && (webType === 'rss' || webType === 'atom' || webType === 'rss_atom' || webType === 'feed'))) {
+            return 'Embed RSS/Atom feed';
+        }
+        if (type === 'webpage') return 'Embed';
+        return type;
+    },
+
+    templateEditorTypeValue(preset) {
+        const type = String((preset && preset.widget_type) || 'weather').toLowerCase();
+        let props = {};
+        try { props = typeof preset?.props_json === 'string' ? JSON.parse(preset.props_json) : (preset?.props_json || preset?.props || {}); } catch (_) { props = {}; }
+        const webType = String(props.web_type || preset?.web_type || '').toLowerCase();
+        if (type === 'news' || (type === 'webpage' && (webType === 'rss' || webType === 'atom' || webType === 'rss_atom' || webType === 'feed'))) {
+            return 'webpage-rss';
+        }
+        return type;
     },
 
     escapeHtml(s) {
@@ -5181,7 +5202,7 @@ ${targetSection}
                         <span style="font-size:1.1rem;">${this.widgetTypeIcon(t.widget_type)}</span>
                         <div style="flex:1; min-width:0;">
                             <div style="font-size:0.85rem; font-weight:${isSelected ? 'bold' : 'normal'}; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${this.escapeHtml(t.name)}</div>
-                            <div style="font-size:0.7rem; color:${isSelected ? 'rgba(255,255,255,0.85)' : '#888'};">${t.widget_type}${isDefault ? ' • DEFAULT' : ''}</div>
+                            <div style="font-size:0.7rem; color:${isSelected ? 'rgba(255,255,255,0.85)' : '#888'};">${this.escapeHtml(this.widgetTemplateTypeLabel(t))}${isDefault ? ' • DEFAULT' : ''}</div>
                         </div>
                     </div>
                 </div>`;
@@ -5228,10 +5249,10 @@ ${targetSection}
         const nameEl = document.getElementById('tpl-name');
         const typeEl = document.getElementById('tpl-widget-type');
         if (nameEl) nameEl.value = preset.name || '';
-        if (typeEl) typeEl.value = preset.widget_type || 'weather';
+        const editorType = this.templateEditorTypeValue(preset);
+        if (typeEl) typeEl.value = editorType;
         // Render the schema-driven form with the current props
-        const widgetType = (preset.widget_type || 'weather').toLowerCase();
-        this._loadSchemaForm(widgetType, props);
+        this._loadSchemaForm(editorType, props);
         this._renderTemplateCanvas();
         this._renderTemplateElementProps();
         this._renderTemplateCanvasSizeProps();
@@ -5289,9 +5310,11 @@ ${targetSection}
             return TemplatesPage.saveCurrentSafe();
         }
         const name = document.getElementById('tpl-name').value.trim();
-        const widget_type = document.getElementById('tpl-widget-type').value;
+        const editorType = document.getElementById('tpl-widget-type').value;
+        const widget_type = editorType === 'webpage-rss' ? 'webpage' : editorType;
         const props = this.collectTemplateProps();
         if (!props) return;
+        if (editorType === 'webpage-rss') props.web_type = 'rss';
         if (!name) { alert('Please enter a template name.'); return; }
         const data = { name, widget_type, props };
         try {
