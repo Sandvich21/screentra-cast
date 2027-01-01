@@ -267,9 +267,287 @@
     return renderSvg(text || 'ABC-123', { symbology: 'code128', color: color || '#000000', background: '#ffffff' });
   }
 
+  function isCodeType(type) {
+    const t = String(type || '').toLowerCase();
+    return t === 'code' || t === 'qr' || t === 'barcode' || t === 'qrcode';
+  }
+
+  function viewBoxSize(svg) {
+    const m = String(svg || '').match(/viewBox\s*=\s*"0 0 ([0-9.]+) ([0-9.]+)"/);
+    if (!m) return null;
+    const width = Number(m[1]);
+    const height = Number(m[2]);
+    if (!(width > 0) || !(height > 0)) return null;
+    return { width, height };
+  }
+
+  const SIZE_CACHE = new Map();
+  const SIZE_CACHE_MAX = 80;
+
+  function fallbackSize(symbology) {
+    if (symbology === 'pdf417') return { width: 4.9, height: 1 };
+    if (symbology === 'code128' || symbology === 'code39' || symbology === 'ean13' || symbology === 'upca') {
+      return { width: 1.55, height: 1 };
+    }
+    if (symbology === 'itf14') return { width: 3.8, height: 1 };
+    return { width: 1, height: 1 };
+  }
+
+  function naturalSize(payload, props, options) {
+    const opts = options || {};
+    const p = props || {};
+    const widgetType = opts.widgetType || 'code';
+    const symbology = symbologyOf(p, widgetType);
+    const text = payload == null ? '' : String(payload);
+    const key = [
+      symbology, text, p.ecc || '', p.quiet_zone === false ? '0' : '1',
+      p.quiet_zone_size == null ? '' : String(p.quiet_zone_size),
+      p.logo_url || p.logo || '', p.logo_size == null ? '' : String(p.logo_size),
+      widgetType,
+    ].join('\u0001');
+    if (SIZE_CACHE.has(key)) return SIZE_CACHE.get(key);
+    const html = renderSvg(text || (symbology === 'code128' || symbology === 'code39' ? 'ABC-123' : 'SCREENTRA'), p, opts);
+    const size = viewBoxSize(html) || fallbackSize(symbology);
+    if (SIZE_CACHE.size >= SIZE_CACHE_MAX) SIZE_CACHE.delete(SIZE_CACHE.keys().next().value);
+    SIZE_CACHE.set(key, size);
+    return size;
+  }
+
+  function naturalAspect(payload, props, options) {
+    const size = naturalSize(payload, props, options);
+    return size.width / size.height;
+  }
+
+  function num(v, fallback) {
+    const n = Number(v);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
+  // Percent geometry is relative to a canvas that may not be square, so a
+  // visually square QR needs w/h = canvasHeight/canvasWidth. Canvas-unit
+  // geometry (labels, widget templates) uses the symbol aspect directly.
+  function boxAspect(symbolAspect, canvas, unit) {
+    const aspect = Math.max(0.05, num(symbolAspect, 1));
+    if (unit === 'percent') {
+      const cw = Math.max(1, num(canvas && canvas.width, 1));
+      const ch = Math.max(1, num(canvas && canvas.height, 1));
+      return aspect * ch / cw;
+    }
+    return aspect;
+  }
+
+  function canvasBounds(canvas, unit) {
+    if (unit === 'percent') return { width: 100, height: 100 };
+    return {
+      width: Math.max(1, num(canvas && canvas.width, 100)),
+      height: Math.max(1, num(canvas && canvas.height, 100)),
+    };
+  }
+
+  function readBox(box) {
+    return {
+      x: num(box && box.x, 0),
+      y: num(box && box.y, 0),
+      w: Math.max(0.01, num(box && (box.w != null ? box.w : box.width), 10)),
+      h: Math.max(0.01, num(box && (box.h != null ? box.h : box.height), 10)),
+    };
+  }
+
+  function writeBox(target, box) {
+    if (!target) return box;
+    target.x = box.x;
+    target.y = box.y;
+    if (target.w != null || target.width == null) target.w = box.w;
+    if (target.h != null || target.height == null) target.h = box.h;
+    if (target.width != null) target.width = box.w;
+    if (target.height != null) target.height = box.h;
+    return target;
+  }
+
+  function clampAspectBox(box, aspect, bounds, minW, minH) {
+    const ratio = Math.max(0.05, num(aspect, 1));
+    const maxW = Math.max(0.01, num(bounds && bounds.width, 100));
+    const maxH = Math.max(0.01, num(bounds && bounds.height, 100));
+    let w = Math.max(num(minW, 0.01), num(box.w, 1));
+    let h = w / ratio;
+    if (h < num(minH, 0.01)) {
+      h = num(minH, 0.01);
+      w = h * ratio;
+    }
+    if (w > maxW) {
+      w = maxW;
+      h = w / ratio;
+    }
+    if (h > maxH) {
+      h = maxH;
+      w = h * ratio;
+    }
+    if (w > maxW) {
+      w = maxW;
+      h = w / ratio;
+    }
+    let x = num(box.x, 0);
+    let y = num(box.y, 0);
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    if (x + w > maxW) x = Math.max(0, maxW - w);
+    if (y + h > maxH) y = Math.max(0, maxH - h);
+    return { x, y, w, h };
+  }
+
+  // Keep width and the top-left corner, then shrink only if the fitted box
+  // would leave the canvas.
+  function fitBox(box, aspect, options) {
+    const opts = options || {};
+    const src = readBox(box);
+    const bounds = opts.bounds || canvasBounds(opts.canvas, opts.unit);
+    const fitted = {
+      x: src.x,
+      y: src.y,
+      w: src.w,
+      h: src.w / Math.max(0.05, num(aspect, 1)),
+    };
+    return clampAspectBox(fitted, aspect, bounds, opts.minW, opts.minH);
+  }
+
+  function boxesDiffer(a, b, eps) {
+    const left = readBox(a);
+    const right = readBox(b);
+    const tol = eps == null ? 0.05 : eps;
+    return Math.abs(left.x - right.x) > tol || Math.abs(left.y - right.y) > tol
+      || Math.abs(left.w - right.w) > tol || Math.abs(left.h - right.h) > tol;
+  }
+
+  function resizeLocked(start, handle, dx, dy, aspect, options) {
+    const opts = options || {};
+    const src = readBox(start);
+    const ratio = Math.max(0.05, num(aspect, 1));
+    const minW = num(opts.minW, 1);
+    const minH = num(opts.minH, 1);
+    const bounds = opts.bounds || canvasBounds(opts.canvas, opts.unit);
+    const side = String(handle || 'se');
+    const right = src.x + src.w;
+    const bottom = src.y + src.h;
+    const cx = src.x + src.w / 2;
+    const cy = src.y + src.h / 2;
+    let x = src.x;
+    let y = src.y;
+    let w = src.w;
+    let h = src.h;
+
+    if (side === 'e' || side === 'w') {
+      w = side === 'e' ? src.w + dx : src.w - dx;
+      w = Math.max(minW, w);
+      h = w / ratio;
+      if (h < minH) {
+        h = minH;
+        w = h * ratio;
+      }
+      y = cy - h / 2;
+      x = side === 'w' ? right - w : src.x;
+    } else if (side === 'n' || side === 's') {
+      h = side === 's' ? src.h + dy : src.h - dy;
+      h = Math.max(minH, h);
+      w = h * ratio;
+      if (w < minW) {
+        w = minW;
+        h = w / ratio;
+      }
+      x = cx - w / 2;
+      y = side === 'n' ? bottom - h : src.y;
+    } else {
+      let nextW = src.w;
+      let nextH = src.h;
+      if (side.indexOf('e') >= 0) nextW = src.w + dx;
+      if (side.indexOf('w') >= 0) nextW = src.w - dx;
+      if (side.indexOf('s') >= 0) nextH = src.h + dy;
+      if (side.indexOf('n') >= 0) nextH = src.h - dy;
+      const scaleW = nextW / src.w;
+      const scaleH = nextH / src.h;
+      const scale = Math.abs(scaleW - 1) >= Math.abs(scaleH - 1) ? scaleW : scaleH;
+      w = Math.max(minW, src.w * scale);
+      h = w / ratio;
+      if (h < minH) {
+        h = minH;
+        w = h * ratio;
+      }
+      x = side.indexOf('w') >= 0 ? right - w : src.x;
+      y = side.indexOf('n') >= 0 ? bottom - h : src.y;
+    }
+    return clampAspectBox({ x, y, w, h }, ratio, bounds, minW, minH);
+  }
+
+  function snapValue(value, step) {
+    const s = num(step, 0);
+    if (!(s > 0)) return value;
+    return Math.round(value / s) * s;
+  }
+
+  // Snap the driven edge or size, then restore the locked aspect.
+  function snapLocked(box, handle, aspect, options) {
+    const opts = options || {};
+    const src = readBox(box);
+    const ratio = Math.max(0.05, num(aspect, 1));
+    const stepX = num(opts.stepX, 0);
+    const stepY = num(opts.stepY, 0);
+    const side = String(handle || '');
+    const start = opts.start ? readBox(opts.start) : src;
+    const minW = num(opts.minW, 0.01);
+    const minH = num(opts.minH, 0.01);
+    let next = { x: src.x, y: src.y, w: src.w, h: src.h };
+    if (!side) {
+      if (stepX > 0) next.x = snapValue(src.x, stepX);
+      if (stepY > 0) next.y = snapValue(src.y, stepY);
+      return next;
+    }
+    if (side === 'w' || side.indexOf('w') >= 0) {
+      const right = start.x + start.w;
+      if (stepX > 0) next.x = snapValue(src.x, stepX);
+      next.w = Math.max(minW, right - next.x);
+      next.h = next.w / ratio;
+      next.x = right - next.w;
+      next.y = side === 'w' ? (src.y + src.h / 2) - next.h / 2 : (side.indexOf('n') >= 0 ? (start.y + start.h) - next.h : start.y);
+    } else if (side === 'e' || side.indexOf('e') >= 0) {
+      if (stepX > 0) next.w = Math.max(minW, snapValue(src.x + src.w, stepX) - src.x);
+      next.h = next.w / ratio;
+      next.x = src.x;
+      next.y = side === 'e' ? (src.y + src.h / 2) - next.h / 2 : (side.indexOf('n') >= 0 ? (start.y + start.h) - next.h : start.y);
+    } else if (side === 'n') {
+      const bottom = start.y + start.h;
+      if (stepY > 0) next.y = snapValue(src.y, stepY);
+      next.h = Math.max(minH, bottom - next.y);
+      next.w = next.h * ratio;
+      next.x = (src.x + src.w / 2) - next.w / 2;
+      next.y = bottom - next.h;
+    } else if (side === 's') {
+      if (stepY > 0) next.h = Math.max(minH, snapValue(src.y + src.h, stepY) - src.y);
+      next.w = next.h * ratio;
+      next.y = src.y;
+      next.x = (src.x + src.w / 2) - next.w / 2;
+    }
+    const bounds = opts.bounds || canvasBounds(opts.canvas, opts.unit);
+    return clampAspectBox(next, ratio, bounds, minW, minH);
+  }
+
+  function widgetAspect(widget, canvas, unit, payload) {
+    const w = widget || {};
+    const props = w.props || {};
+    const type = w.widget_type || w.type || 'code';
+    const text = payload != null ? payload : (props.text || props.content || '');
+    const symbol = naturalAspect(text, props, { widgetType: type });
+    return boxAspect(symbol, canvas, unit || 'percent');
+  }
+
+  function fitWidgetBox(widget, canvas, unit, payload, options) {
+    const aspect = widgetAspect(widget, canvas, unit, payload);
+    return fitBox(widget, aspect, Object.assign({ canvas, unit: unit || 'percent' }, options || {}));
+  }
+
   const api = {
     SYMS, symbologyOf, validatePayload, validateProps, invertedWarning, contrastRatio,
     grayByte, toGrayHex, labelPrintsColor, logoFraction, logoBox, renderSvg, qrSvg, barcodeSvg,
+    isCodeType, viewBoxSize, naturalSize, naturalAspect, boxAspect, canvasBounds,
+    fitBox, boxesDiffer, resizeLocked, snapLocked, widgetAspect, fitWidgetBox, writeBox, readBox,
   };
   root.ScreentraCodeDraw = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

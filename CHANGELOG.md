@@ -4,6 +4,8 @@
 
 ### Fixed
 
+- **2D/3D code outline stays with the symbol while scaling.** The layout editor, label/template visual builder, and Templates canvas lock a code widget to the rendered symbol aspect, including the quiet zone. QR and Aztec stay square. Data Matrix uses the encoder’s actual square or rectangular size. Code 128, Code 39, EAN-13, UPC-A, ITF-14, and PDF417 lock to the drawn bars. Resize from any handle keeps that aspect, together with grid snap and label safe-area snap. Changing symbology, text, quiet zone, or logo refits the box, keeping the width and the top-left corner. Existing mismatched boxes show a fitted outline on load and are written only after an edit. Player and print still draw the aspect-preserved symbol inside the saved box.
+
 - **Inspector stays put while a property is edited.** Changing Shape line thickness, or any other inspector field that rebuilds the panel, no longer closes the section being edited, jumps back to Position & Size, or drops scroll and focus. The layout editor, label/template visual builder, and Templates canvas inspector restore the open sections after a re-render of the same selection.
 - **2D/3D code center logo fills the knock-out.** The preview sized the image as a percent of the padded white pad, so the logo drew at about 18% of 22% of the symbol. The knock-out is now `logo_size` of the code (default 0.18, cap 0.22), and the image fills that area with a small margin and its aspect ratio kept, in the editor, player, and print raster. QR logos still force ECC H.
 
