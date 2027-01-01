@@ -164,6 +164,30 @@
     return '';
   }
 
+  function logoFraction(logoSize) {
+    const n = Number(logoSize);
+    const frac = Number.isFinite(n) && n > 0 ? n : 0.18;
+    return Math.max(0.08, Math.min(0.22, frac));
+  }
+
+  // Knock-out is logo_size of the symbol. The image fills that box, keeping
+  // aspect ratio, with a small inner margin so the pad stays visible.
+  function logoBox(side, logoSize) {
+    const fraction = logoFraction(logoSize);
+    const span = Math.max(1, Number(side) || 1);
+    const knockout = Math.max(1, Math.round(span * fraction));
+    const margin = Math.max(1, Math.round(knockout * 0.08));
+    const inner = Math.max(1, knockout - margin * 2);
+    return {
+      fraction,
+      knockout,
+      margin,
+      inner,
+      knockoutPct: fraction * 100,
+      marginPct: 8,
+    };
+  }
+
   function invertedWarning(props, widgetType, options) {
     const symbology = symbologyOf(props || {}, widgetType);
     if (symbology !== 'qr') return false;
@@ -219,8 +243,7 @@
     const logo = (p.logo_url || p.logo) && ['qr', 'aztec', 'datamatrix'].indexOf(symbology) >= 0
       ? (p.logo_url || p.logo) : '';
     if (!logo) return svg;
-    const size = Math.max(8, Math.min(22, Math.round((Number(p.logo_size) || 0.18) * 100)));
-    const pad = 2;
+    const box = logoBox(100, p.logo_size);
     const filterId = 'code-logo-bw-' + String(logo).replace(/[^a-zA-Z0-9]/g, '').slice(-24);
     const monoFilter = mono
       ? '<svg width="0" height="0" aria-hidden="true" style="position:absolute"><filter id="' + filterId + '">' +
@@ -230,10 +253,11 @@
         '<feFuncB type="linear" slope="255" intercept="-127.5"/></feComponentTransfer></filter></svg>'
       : '';
     return '<div style="position:relative;width:100%;height:100%;">' + svg + monoFilter +
-      '<span style="position:absolute;left:50%;top:50%;width:' + (size + pad * 2) + '%;height:' + (size + pad * 2) +
+      '<span data-code-logo-box="' + box.knockoutPct + '" style="position:absolute;left:50%;top:50%;width:' + box.knockoutPct +
+      '%;height:' + box.knockoutPct +
       '%;transform:translate(-50%,-50%);background:#fff;display:flex;align-items:center;justify-content:center;">' +
-      '<img src="' + String(logo).replace(/"/g, '') + '" alt="" style="width:' + size + '%;height:' + size +
-      '%;object-fit:contain;' + (mono ? 'filter:url(#' + filterId + ');' : '') + '"></span></div>';
+      '<img src="' + String(logo).replace(/"/g, '') + '" alt="" style="width:84%;height:84%;object-fit:contain;' +
+      (mono ? 'filter:url(#' + filterId + ');' : '') + '"></span></div>';
   }
 
   function qrSvg(text, color) {
@@ -245,7 +269,7 @@
 
   const api = {
     SYMS, symbologyOf, validatePayload, validateProps, invertedWarning, contrastRatio,
-    grayByte, toGrayHex, labelPrintsColor, renderSvg, qrSvg, barcodeSvg,
+    grayByte, toGrayHex, labelPrintsColor, logoFraction, logoBox, renderSvg, qrSvg, barcodeSvg,
   };
   root.ScreentraCodeDraw = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

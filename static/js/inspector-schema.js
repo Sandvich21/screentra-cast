@@ -406,8 +406,90 @@
     };
   }
 
+  function sectionKey(details, index) {
+    if (!details) return 'idx:' + index;
+    if (details.id) return 'id:' + details.id;
+    const named = details.getAttribute('data-section');
+    if (named) return 'section:' + named;
+    const summary = details.querySelector('summary span') || details.querySelector('summary');
+    return 'idx:' + index + ':' + String((summary && summary.textContent) || '').trim();
+  }
+
+  function scrollRoot(root) {
+    let node = root;
+    while (node && node !== document.body && node !== document.documentElement) {
+      const style = window.getComputedStyle ? window.getComputedStyle(node) : null;
+      const overflow = style ? String(style.overflowY || style.overflow || '') : '';
+      if ((overflow === 'auto' || overflow === 'scroll') && node.scrollHeight > node.clientHeight + 1) return node;
+      node = node.parentElement;
+    }
+    return root;
+  }
+
+  function focusToken(el) {
+    if (!el || !el.dataset) return '';
+    return el.dataset.prop || el.dataset.field || el.dataset.tplProp || el.dataset.tplEl || el.dataset.geom || el.dataset.tplRepeat || '';
+  }
+
+  function captureUi(root) {
+    if (!root) return null;
+    const sections = {};
+    root.querySelectorAll('details.tpl-prop-section, details[data-section]').forEach((details, index) => {
+      sections[sectionKey(details, index)] = !!details.open;
+    });
+    const scroller = scrollRoot(root);
+    const active = document.activeElement;
+    let focus = null;
+    if (active && root.contains(active)) {
+      focus = {
+        id: active.id || '',
+        token: focusToken(active),
+        tag: active.tagName || '',
+        start: typeof active.selectionStart === 'number' ? active.selectionStart : null,
+        end: typeof active.selectionEnd === 'number' ? active.selectionEnd : null,
+      };
+    }
+    return {
+      sections,
+      scrollTop: scroller ? scroller.scrollTop : 0,
+      scrollRoot: scroller,
+      focus,
+    };
+  }
+
+  function findFocusTarget(root, focus) {
+    if (!root || !focus) return null;
+    if (focus.id) {
+      const byId = root.querySelector('#' + (window.CSS && CSS.escape ? CSS.escape(focus.id) : focus.id.replace(/"/g, '')));
+      if (byId) return byId;
+    }
+    if (!focus.token) return null;
+    const token = String(focus.token).replace(/"/g, '');
+    return root.querySelector(
+      '[data-prop="' + token + '"],[data-field="' + token + '"],[data-tpl-prop="' + token + '"],[data-tpl-el="' + token + '"],[data-geom="' + token + '"],[data-tpl-repeat="' + token + '"]'
+    );
+  }
+
+  function restoreUi(root, snap) {
+    if (!root || !snap) return;
+    root.querySelectorAll('details.tpl-prop-section, details[data-section]').forEach((details, index) => {
+      const key = sectionKey(details, index);
+      if (Object.prototype.hasOwnProperty.call(snap.sections || {}, key)) details.open = !!snap.sections[key];
+    });
+    const scroller = snap.scrollRoot && snap.scrollRoot.isConnected ? snap.scrollRoot : scrollRoot(root);
+    if (scroller) scroller.scrollTop = snap.scrollTop || 0;
+    const target = findFocusTarget(root, snap.focus);
+    if (target && typeof target.focus === 'function') {
+      try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); }
+      if (snap.focus && snap.focus.start != null && typeof target.setSelectionRange === 'function') {
+        try { target.setSelectionRange(snap.focus.start, snap.focus.end == null ? snap.focus.start : snap.focus.end); } catch (e) {}
+      }
+    }
+  }
+
   window.InspectorSchema = {
     SECTIONS, reads, controls, allowUnread, allowUncontrolled, sectionOf, showIf, markers,
     extras, addonFields, shell, organize, decorate, gaps, groupFor,
+    captureUi, restoreUi,
   };
 })();

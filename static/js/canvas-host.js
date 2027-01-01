@@ -244,6 +244,9 @@
 
   CanvasHost.prototype._renderInspector = function () {
     if (!this.inspector) return;
+    const schema = root.InspectorSchema;
+    const same = this._inspectorSel === this.selectedId;
+    const snap = same && schema && schema.captureUi ? schema.captureUi(this.inspector) : null;
     const w = this.selected();
     const geom = w ? `
       <div class="canvas-host-geom">
@@ -277,6 +280,8 @@
     const back = this.inspector.querySelector('[data-back]'); if (back) back.onclick = () => self.bring('back');
     const dup = this.inspector.querySelector('[data-dup]'); if (dup) dup.onclick = () => self.duplicateSelected();
     const del = this.inspector.querySelector('[data-del]'); if (del) del.onclick = () => self.deleteSelected();
+    this._inspectorSel = this.selectedId;
+    if (snap && schema && schema.restoreUi) schema.restoreUi(this.inspector, snap);
   };
 
   CanvasHost.prototype._start = function (e, id, handle) {
