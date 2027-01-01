@@ -44,4 +44,11 @@ Queued publish returns **202** with the request. Direct publish still returns **
 
 `GET /api/me` includes `submit_layout_approval` and `approve_layouts`.
 
+The Approvals nav item and page show only when approvals are in use:
+
+- `approvals_enabled` is true when any layout approval setting has `require_approval = true`, or any pending request exists.
+- `approvals_visible` is true for a signed-in user who can use the page (`manage_layouts`, `submit_layout_approval`, or `approve_layouts`) and either a setting requires approval or that user can see at least one pending request.
+
+Pending requests stay reachable even when no setting requires approval. `#approvals`, `?page=approvals`, and a saved last page of `approvals` fall back to the Layout Editor when the page is hidden. The System **Layout approvals** card stays visible to administrators.
+
 Submit, approve, reject, withdraw, and settings changes write `audit_events`.

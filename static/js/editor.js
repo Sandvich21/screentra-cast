@@ -940,6 +940,7 @@ const Editor = {
       if (!res.ok) throw new Error(await res.text() || 'Withdraw failed');
       if (this.el.publishStatus) this.el.publishStatus.textContent = 'Approval request withdrawn';
       await this.refreshApprovalUi();
+      if (window.ScreentraApprovals) ScreentraApprovals.refreshBadge();
     } catch (error) {
       if (this.el.publishStatus) this.el.publishStatus.textContent = `Withdraw failed: ${error.message}`;
     }

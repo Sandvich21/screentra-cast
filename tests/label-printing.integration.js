@@ -17,7 +17,7 @@ assert(index.includes('element-registry.js?v=20270101-line-color'), 'element reg
 assert(index.includes('label-editor.js?v=20261230-label-elements'), 'retired labels editor cache bust');
 assert(index.includes('canvas-host.js?v=20270101-code-aspect'), 'canvas host cache bust');
 assert(index.includes('templates.css?v=20270101-code-aspect'), 'templates css cache bust');
-assert(index.includes('app.js?v=20270101-code-aspect'), 'app cache bust');
+assert(index.includes('app.js?v=20270101-approvals-nav-code-aspect'), 'app cache bust');
 
 const player = read('static/player.html');
 assert(player.includes('player.js?v=20270101-line-color'), 'player cache bust');

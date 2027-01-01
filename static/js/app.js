@@ -190,6 +190,10 @@ async function waitForServerRestart(setStatus, opts = {}) {
                 }
                 if (typeof App !== 'undefined' && App.refreshMaintenanceBanner) App.refreshMaintenanceBanner();
                 if (typeof App !== 'undefined' && App.refreshEmergencyPageSettings) App.refreshEmergencyPageSettings();
+                if (window.ScreentraApprovals && typeof ScreentraApprovals.refreshVisibility === 'function') {
+                    await ScreentraApprovals.refreshVisibility();
+                }
+                if (typeof App !== 'undefined' && typeof App.restoreApprovalsRoute === 'function') App.restoreApprovalsRoute();
                 if (window.HallPassAdmin) window.HallPassAdmin.refreshStatus();
                 if (window.TemplatesPage && TemplatesPage.refreshList) TemplatesPage.refreshList();
                 // Refresh only the page the user is currently viewing. Hidden
@@ -616,7 +620,10 @@ const App = {
                     ScreentraApprovals.applyNav();
                     ScreentraApprovals.refreshBadge();
                 }
+                this.restoreApprovalsRoute();
             });
+        } else {
+            this.restoreApprovalsRoute();
         }
         const approvalFilter = document.getElementById('approvals-status-filter');
         if (approvalFilter) approvalFilter.onchange = () => window.ScreentraApprovals && ScreentraApprovals.loadPage();
@@ -755,6 +762,7 @@ const App = {
                 if (link) link.click();
             }
             if (hash === 'emergency' || page === 'emergency') this.openEmergencyRoute();
+            if (hash === 'approvals' || page === 'approvals') this.openApprovalsRoute();
         };
         this.applyLegacyDashboardRoutes = go;
         window.addEventListener('hashchange', go);
@@ -773,6 +781,10 @@ const App = {
                     page = 'system';
                     this._pendingGoogleWorkspace = true;
                 }
+                if (page === 'approvals' && !this.approvalsPageVisible()) {
+                    this.openDefaultPage();
+                    return;
+                }
                 document.querySelectorAll('.nav-link').forEach(l => l.classList.remove('active'));
                 const active = page === 'widget-templates'
                     ? document.querySelector('.nav-link[data-page="widget-templates"]')
@@ -783,6 +795,7 @@ const App = {
                 document.querySelectorAll('.page').forEach(p => p.classList.remove('active'));
                 const pane = document.getElementById(`page-${page}`);
                 if (pane) pane.classList.add('active');
+                this.saveLastPage(page);
 
                 if (page === 'editor') {
                     if (typeof Editor !== 'undefined' && typeof Editor.resetZoomToFit === 'function') Editor.resetZoomToFit();
@@ -1092,6 +1105,68 @@ const App = {
     },
     emergencyPageEnabled() {
         return !(window.EmergencyPageSettings && window.EmergencyPageSettings.enabled === false);
+    },
+    approvalsPageVisible() {
+        if (window.ScreentraApprovals && typeof ScreentraApprovals.pageVisible === 'function') {
+            return ScreentraApprovals.pageVisible();
+        }
+        return !(window.ApprovalsPageSettings && window.ApprovalsPageSettings.visible === false);
+    },
+    saveLastPage(page) {
+        if (!page) return;
+        try { localStorage.setItem('signage.lastPage', page); } catch (_e) { /* storage may be blocked */ }
+    },
+    savedLastPage() {
+        try { return localStorage.getItem('signage.lastPage') || ''; } catch (_e) { return ''; }
+    },
+    openDefaultPage() {
+        const home = document.querySelector('.nav-link[data-page="editor"]');
+        if (home) home.click();
+    },
+    applyApprovalsPageVisibility() {
+        const visible = this.approvalsPageVisible();
+        const nav = document.querySelector('.nav-link[data-page="approvals"]');
+        if (nav && window.ScreentraApprovals && typeof ScreentraApprovals.applyNav === 'function') {
+            ScreentraApprovals.applyNav();
+        } else if (nav) {
+            nav.hidden = !visible;
+            nav.style.display = visible ? '' : 'none';
+        }
+        const approvalsNav = document.querySelector('.nav-link[data-page="approvals"]');
+        const approvalsPane = document.getElementById('page-approvals');
+        const onApprovals = (approvalsNav && approvalsNav.classList.contains('active'))
+            || (approvalsPane && approvalsPane.classList.contains('active'));
+        if (!visible && onApprovals) this.openDefaultPage();
+    },
+    async ensureApprovalsRouteReady() {
+        if (window.ScreentraPermissions && !ScreentraPermissions.state.loaded && typeof ScreentraPermissions.load === 'function') {
+            await ScreentraPermissions.load();
+        }
+        if (window.ScreentraApprovals && typeof ScreentraApprovals.refreshVisibility === 'function') {
+            await ScreentraApprovals.refreshVisibility();
+        }
+    },
+    async openApprovalsRoute() {
+        await this.ensureApprovalsRouteReady();
+        const requested = window.ScreentraApprovals && typeof ScreentraApprovals.fallbackPage === 'function'
+            ? ScreentraApprovals.fallbackPage('approvals')
+            : (this.approvalsPageVisible() ? 'approvals' : 'editor');
+        if (requested !== 'approvals') {
+            this.openDefaultPage();
+            return;
+        }
+        const nav = document.querySelector('.nav-link[data-page="approvals"]');
+        if (nav) nav.click();
+    },
+    restoreApprovalsRoute() {
+        const hash = String(location.hash || '').replace(/^#/, '').toLowerCase();
+        const params = new URLSearchParams(location.search);
+        const page = (params.get('page') || '').toLowerCase();
+        if (hash === 'approvals' || page === 'approvals' || this.savedLastPage() === 'approvals') {
+            this.openApprovalsRoute();
+        } else {
+            this.applyApprovalsPageVisibility();
+        }
     },
     currentRole() {
         return (window.ScreentraPermissions && ScreentraPermissions.state && ScreentraPermissions.state.role)
@@ -10603,4 +10678,6 @@ ${_cmds.oneLiner}`;
     });
   };
 })();
+
+if (typeof window !== 'undefined') window.App = App;
 

@@ -3301,6 +3301,38 @@ impl PostgresStore {
         Ok(out)
     }
 
+    pub async fn any_layout_approval_required(&self) -> Result<bool, String> {
+        let required: bool = self
+            .db()
+            .await?
+            .query_one(
+                "SELECT EXISTS(SELECT 1 FROM layout_approval_settings WHERE require_approval)",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("check layout approval settings: {error}"))?
+            .try_get(0)
+            .map_err(|error| format!("check layout approval settings: {error}"))?;
+        Ok(required)
+    }
+
+    pub async fn list_pending_layout_approval_layout_ids(&self) -> Result<Vec<String>, String> {
+        self.db()
+            .await?
+            .query(
+                "SELECT DISTINCT layout_id FROM layout_approval_requests WHERE status='pending'",
+                &[],
+            )
+            .await
+            .map_err(|error| format!("list pending layout approvals: {error}"))?
+            .into_iter()
+            .map(|row| {
+                row.try_get(0)
+                    .map_err(|error| format!("list pending layout approvals: {error}"))
+            })
+            .collect()
+    }
+
     pub async fn list_layout_approval_settings(
         &self,
     ) -> Result<Vec<crate::layout_approvals::ApprovalSetting>, String> {

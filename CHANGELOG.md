@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Approvals nav appears only when approvals are in use.** The Approvals sidebar item and page show when any layout approval setting has **Require approval**, or when a pending approval request exists. Contributor publishes still create requests even with no setting, and those pending requests keep the page visible. `GET /api/me` returns `approvals_enabled` (settings or any pending request) and `approvals_visible` (this signed-in user can use the page: a requiring setting, or a pending request on a layout they can see). Viewers and operators stay off the page. Direct `#approvals` / `?page=approvals` links, and a saved last page of `approvals`, fall back to the Layout Editor when the page is hidden. Saving approval settings, submitting, withdrawing, approving, or rejecting refreshes the nav. The Layout approvals card on System stays available to administrators so approvals can be turned on. No migration.
+
 ### Fixed
 
 - **2D/3D code outline stays with the symbol while scaling.** The layout editor, label/template visual builder, and Templates canvas lock a code widget to the rendered symbol aspect, including the quiet zone. QR and Aztec stay square. Data Matrix uses the encoder’s actual square or rectangular size. Code 128, Code 39, EAN-13, UPC-A, ITF-14, and PDF417 lock to the drawn bars. Resize from any handle keeps that aspect, together with grid snap and label safe-area snap. Changing symbology, text, quiet zone, or logo refits the box, keeping the width and the top-left corner. Existing mismatched boxes show a fitted outline on load and are written only after an edit. Player and print still draw the aspect-preserved symbol inside the saved box.

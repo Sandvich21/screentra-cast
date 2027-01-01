@@ -71,12 +71,62 @@
     }
   }
 
+  function pageVisible() {
+    return !(root.ApprovalsPageSettings && root.ApprovalsPageSettings.visible === false);
+  }
+
+  function fallbackPage(currentPage) {
+    if (currentPage === 'approvals' && !pageVisible()) return 'editor';
+    return currentPage;
+  }
+
   function applyNav() {
     var link = document.querySelector('.nav-link[data-page="approvals"]');
     if (!link) return;
-    var allowed = canApprove() || isContributor() || (root.ScreentraPermissions && ScreentraPermissions.can('manage_layouts'));
+    var allowed = pageVisible() && (canApprove() || isContributor() || (root.ScreentraPermissions && ScreentraPermissions.can('manage_layouts')));
     link.hidden = !allowed;
     link.style.display = allowed ? '' : 'none';
+  }
+
+  function applyVisibility(payload) {
+    var enabled = !!(payload && (payload.approvals_enabled === true || payload.enabled === true));
+    var visible = !(payload && (payload.approvals_visible === false || payload.visible === false));
+    root.ApprovalsPageSettings = {
+      enabled: enabled,
+      visible: visible,
+      approvals_enabled: enabled,
+      approvals_visible: visible,
+    };
+    if (root.ScreentraPermissions && ScreentraPermissions.state) {
+      ScreentraPermissions.state.approvalsEnabled = enabled;
+      ScreentraPermissions.state.approvalsVisible = visible;
+    }
+    applyNav();
+    if (root.ScreentraPermissions && typeof ScreentraPermissions.applyNav === 'function') {
+      ScreentraPermissions.applyNav();
+    }
+    if (!visible) {
+      var approvalsPane = typeof document !== 'undefined' ? document.getElementById('page-approvals') : null;
+      var approvalsNav = typeof document !== 'undefined' ? document.querySelector('.nav-link[data-page="approvals"]') : null;
+      var onApprovals = (approvalsPane && approvalsPane.classList.contains('active'))
+        || (approvalsNav && approvalsNav.classList.contains('active'));
+      if (onApprovals) {
+        var home = document.querySelector('.nav-link[data-page="editor"]');
+        if (home) home.click();
+      }
+    }
+    return root.ApprovalsPageSettings;
+  }
+
+  async function refreshVisibility() {
+    try {
+      var res = await fetch('/api/me', { credentials: 'same-origin' });
+      if (!res.ok) return root.ApprovalsPageSettings || null;
+      var payload = await res.json();
+      return applyVisibility(payload);
+    } catch (_e) {
+      return root.ApprovalsPageSettings || null;
+    }
   }
 
   function statusLabel(status) {
@@ -192,6 +242,7 @@
   }
 
   async function loadPage() {
+    await refreshVisibility();
     applyNav();
     var filter = document.getElementById('approvals-status-filter');
     var status = filter ? filter.value : 'pending';
@@ -213,6 +264,7 @@
   }
 
   async function refreshBadge() {
+    await refreshVisibility();
     if (!canApprove() && !isContributor()) return;
     try {
       var payload = await listApprovals('pending');
@@ -305,6 +357,7 @@
       state.settings = payload.settings || [];
       if (statusEl) statusEl.textContent = 'Saved.';
       renderSettings();
+      await refreshVisibility();
     } catch (error) {
       if (statusEl) statusEl.textContent = error.message;
     }
@@ -329,6 +382,10 @@
     loadSettings: loadSettings,
     refreshBadge: refreshBadge,
     applyNav: applyNav,
+    applyVisibility: applyVisibility,
+    refreshVisibility: refreshVisibility,
+    pageVisible: pageVisible,
+    fallbackPage: fallbackPage,
     pendingByLayout: pendingByLayout,
     canApprove: canApprove,
     isContributor: isContributor,

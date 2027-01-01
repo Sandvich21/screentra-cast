@@ -12,7 +12,7 @@ const api = fs.readFileSync(path.join(root, 'static/js/api.js'), 'utf8');
 const server = fs.readFileSync(path.join(root, 'src/prefetch.rs'), 'utf8');
 const routes = fs.readFileSync(path.join(root, 'src/api.rs'), 'utf8');
 
-assert.match(html, /app\.js\?v=20270101-code-aspect/);
+assert.match(html, /app\.js\?v=20270101-approvals-nav-code-aspect/);
 assert.match(html, /id="prefetch-settings-card"/);
 assert.match(html, /prefetch-lookahead-hours/);
 assert.match(html, /prefetch-quiet-start/);

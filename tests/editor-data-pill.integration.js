@@ -15,7 +15,7 @@ const html = read('static/index.html');
 const css = read('static/css/editor.css');
 
 assert.match(html, /editor\.css\?v=20261222-widget-data-scope/);
-assert.match(html, /editor\.js\?v=20270101-code-aspect/);
+assert.match(html, /editor\.js\?v=20270101-approvals-nav-code-aspect/);
 assert.match(html, /editor-data\.js\?v=20261230-print-label/);
 assert.match(html, /interactive-editor\.css\?v=20270101-code-aspect/);
 assert.match(editorSrc, /ixDataLinkLabelHtml/);

@@ -113,9 +113,9 @@ assert.strictEqual(snapped.w, 80);
 
 const index = read('static/index.html');
 assert(index.includes('code-draw.js?v=20270101-code-aspect'), 'code-draw cache bust');
-assert(index.includes('editor.js?v=20270101-code-aspect'), 'editor cache bust');
+assert(index.includes('editor.js?v=20270101-approvals-nav-code-aspect'), 'editor cache bust');
 assert(index.includes('canvas-host.js?v=20270101-code-aspect'), 'canvas host cache bust');
-assert(index.includes('app.js?v=20270101-code-aspect'), 'app cache bust');
+assert(index.includes('app.js?v=20270101-approvals-nav-code-aspect'), 'app cache bust');
 assert(index.includes('templates-page.js?v=20270101-code-aspect'), 'templates page cache bust');
 assert(read('static/js/editor.js').includes('resizeLocked'), 'layout editor locks code resize');
 assert(read('static/js/canvas-host.js').includes('resizeLocked'), 'Templates canvas locks code resize');

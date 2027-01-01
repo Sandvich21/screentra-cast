@@ -86,6 +86,51 @@ pub fn can_approve(role: &str) -> bool {
     role == "admin" || role == "layout-manager"
 }
 
+/// Roles that already see the Approvals nav item.
+pub fn can_use_approvals_page(role: &str) -> bool {
+    crate::middleware::role_has_capability(role, "approve_layouts")
+        || crate::middleware::role_has_capability(role, "submit_layout_approval")
+        || crate::middleware::role_has_capability(role, "manage_layouts")
+}
+
+/// True when any setting requires approval, or any pending request exists.
+pub async fn approvals_enabled(repository: &ClientRepository) -> Result<bool, String> {
+    let store = repository.postgres_store();
+    if store.any_layout_approval_required().await? {
+        return Ok(true);
+    }
+    Ok(!store.list_pending_layout_approval_layout_ids().await?.is_empty())
+}
+
+/// Whether this caller should see the Approvals page.
+///
+/// Settings that require approval make the page visible to every role that
+/// can use it. Pending requests stay visible to callers who can see that
+/// layout, even when no setting requires approval.
+pub async fn approvals_visible(
+    repository: &ClientRepository,
+    principal: &AuthenticatedPrincipal,
+) -> Result<bool, String> {
+    if !can_use_approvals_page(&principal.role) {
+        return Ok(false);
+    }
+    let store = repository.postgres_store();
+    if store.any_layout_approval_required().await? {
+        return Ok(true);
+    }
+    let pending = store.list_pending_layout_approval_layout_ids().await?;
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    let filter = scope::load_filter(repository, principal).await?;
+    for layout_id in pending {
+        if layout_visible(repository, &filter, &layout_id).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 fn now() -> String {
     Utc::now().to_rfc3339()
 }
@@ -1637,5 +1682,138 @@ mod tests {
         assert!(reserved_layout_segment("approvals"));
         assert!(can_approve("layout-manager"));
         assert!(!can_approve("contributor"));
+        assert!(can_use_approvals_page("admin"));
+        assert!(can_use_approvals_page("layout-manager"));
+        assert!(can_use_approvals_page("contributor"));
+        assert!(!can_use_approvals_page("viewer"));
+        assert!(!can_use_approvals_page("operator"));
+    }
+
+    #[tokio::test]
+    async fn approvals_visible_follows_settings_pending_requests_and_scope() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let _maint_lock = crate::maintenance::TEST_LOCK.lock().await;
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let repo = state.client_repository();
+        seed(&repo).await;
+        let admin = session(&repo, "ada.admin", "admin").await;
+        let manager = session(&repo, "morgan", "layout-manager").await;
+        let contributor = session(&repo, "casey", "contributor").await;
+        let viewer = session(&repo, "vic.view", "viewer").await;
+        let hq_manager = scoped_user(
+            &repo,
+            "hq-manager",
+            "layout-manager",
+            &[UserScope {
+                scope_type: "layout_folder".into(),
+                value: "folder-root".into(),
+            }],
+        )
+        .await;
+        let annex_manager = scoped_user(
+            &repo,
+            "annex-manager",
+            "layout-manager",
+            &[UserScope {
+                scope_type: "layout_folder".into(),
+                value: "folder-other".into(),
+            }],
+        )
+        .await;
+        let app = crate::api::router(state);
+
+        let (status, me, text) = http(&app, "GET", "/api/me", Some(&admin), None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(me["approvals_enabled"], false);
+        assert_eq!(me["approvals_visible"], false);
+
+        let (status, me, text) = http(&app, "GET", "/api/me", Some(&viewer), None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(me["approvals_enabled"], false);
+        assert_eq!(me["approvals_visible"], false);
+
+        let (status, _, text) = http(
+            &app,
+            "PUT",
+            "/api/layouts/approval-settings",
+            Some(&admin),
+            Some(r#"{"settings":[{"scope_type":"global","scope_value":"*","require_approval":false}]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (_, me, _) = http(&app, "GET", "/api/me", Some(&manager), None).await;
+        assert_eq!(me["approvals_enabled"], false);
+        assert_eq!(me["approvals_visible"], false);
+
+        let (status, _, text) = http(
+            &app,
+            "PUT",
+            "/api/layouts/approval-settings",
+            Some(&admin),
+            Some(r#"{"settings":[{"scope_type":"site","scope_value":"HQ","require_approval":true}]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (_, me, _) = http(&app, "GET", "/api/me", Some(&admin), None).await;
+        assert_eq!(me["approvals_enabled"], true);
+        assert_eq!(me["approvals_visible"], true);
+        let (_, me, _) = http(&app, "GET", "/api/me", Some(&contributor), None).await;
+        assert_eq!(me["approvals_visible"], true);
+        let (_, me, _) = http(&app, "GET", "/api/me", Some(&viewer), None).await;
+        assert_eq!(me["approvals_enabled"], true);
+        assert_eq!(me["approvals_visible"], false);
+
+        let (status, _, text) = http(
+            &app,
+            "PUT",
+            "/api/layouts/approval-settings",
+            Some(&admin),
+            Some(r#"{"settings":[]}"#),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+
+        let (status, queued, text) = http(
+            &app,
+            "POST",
+            "/api/layouts/layout-child/publish",
+            Some(&contributor),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{text}");
+        let request_id = queued["request"]["id"].as_str().unwrap().to_string();
+
+        let (_, me, _) = http(&app, "GET", "/api/me", Some(&admin), None).await;
+        assert_eq!(me["approvals_enabled"], true);
+        assert_eq!(me["approvals_visible"], true);
+        let (_, me, _) = http(&app, "GET", "/api/me", Some(&contributor), None).await;
+        assert_eq!(me["approvals_visible"], true);
+        let (_, me, _) = http(&app, "GET", "/api/me", Some(&hq_manager), None).await;
+        assert_eq!(me["approvals_visible"], true);
+        let (_, me, _) = http(&app, "GET", "/api/me", Some(&annex_manager), None).await;
+        assert_eq!(me["approvals_enabled"], true);
+        assert_eq!(me["approvals_visible"], false);
+        let (_, me, _) = http(&app, "GET", "/api/me", Some(&viewer), None).await;
+        assert_eq!(me["approvals_visible"], false);
+
+        let (status, _, text) = http(
+            &app,
+            "POST",
+            &format!("/api/layouts/approvals/{request_id}/withdraw"),
+            Some(&contributor),
+            Some("{}"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let (_, me, _) = http(&app, "GET", "/api/me", Some(&admin), None).await;
+        assert_eq!(me["approvals_enabled"], false);
+        assert_eq!(me["approvals_visible"], false);
+        let (_, me, _) = http(&app, "GET", "/api/me", Some(&contributor), None).await;
+        assert_eq!(me["approvals_visible"], false);
     }
 }
