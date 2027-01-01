@@ -11,8 +11,8 @@ assert(index.includes('data-page="printers"'), 'Printers nav missing');
 assert(!index.includes('data-page="labels"'), 'Labels sidebar item should be removed');
 assert(index.includes('>Templates<'), 'Templates nav rename');
 assert(index.includes('data-page="widget-templates"'), 'Templates keeps widget-templates routing key');
-assert(index.includes('printers-admin.js?v=20261230-printer-template-autosave'), 'printers cache bust');
-assert(index.includes('templates-page.js?v=20270101-code-aspect'), 'templates page cache bust');
+assert(index.includes('printers-admin.js?v=20270101-page-sheet-sizes'), 'printers cache bust');
+assert(index.includes('templates-page.js?v=20270101-page-sheet-sizes'), 'templates page cache bust');
 assert(index.includes('element-registry.js?v=20270101-embed-rss-data-table-menu'), 'element registry cache bust');
 assert(index.includes('label-editor.js?v=20261230-label-elements'), 'retired labels editor cache bust');
 assert(index.includes('canvas-host.js?v=20270101-code-aspect'), 'canvas host cache bust');
@@ -42,6 +42,11 @@ assert(read('migrations/postgres/0052_printer_kind.sql').includes("DEFAULT 'ql'"
 assert(read('src/postgres.rs').includes('0052_printer_kind'), 'printer kind migration is registered');
 
 const templates = read('static/js/templates-page.js');
+assert(templates.includes('optgroup label='), 'label size list is grouped');
+assert(templates.includes("'DK rolls'") && templates.includes("'Pages'") && templates.includes("'Sheets'"), 'size groups are DK rolls, pages, and sheets');
+assert(read('migrations/postgres/0053_page_sheet_sizes.sql').includes('sheet_rows'), 'page and sheet geometry migration');
+assert(read('src/printing/catalog.rs').includes('avery-5160') && read('src/printing/catalog.rs').includes('avery-l7160'), 'first Avery set is seeded');
+assert(read('src/printing/catalog.rs').includes('page-letter') && read('src/printing/catalog.rs').includes('page-a4'), 'Letter and A4 pages are seeded');
 assert(templates.includes('Layout Page'), 'layout page tab');
 assert(!templates.includes('Auto-generate label'), 'auto-generate is gone from the Templates UI');
 assert(!templates.includes('label-auto'), 'auto-generate menu action is gone');

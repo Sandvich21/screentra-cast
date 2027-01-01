@@ -1660,6 +1660,45 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         let _ = task.await;
     }
 
+    #[tokio::test]
+    async fn migration_0053_adds_page_sheet_geometry_columns() {
+        let db = crate::test_db::store().await;
+        let versions: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(
+            versions.iter().any(|v| v == "0053_page_sheet_sizes"),
+            "{versions:?}"
+        );
+        db.db()
+            .await
+            .unwrap()
+            .batch_execute(include_str!("../migrations/postgres/0053_page_sheet_sizes.sql"))
+            .await
+            .expect("0053 is idempotent");
+        let columns: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query(
+                "SELECT column_name FROM information_schema.columns WHERE table_name='label_sizes' AND column_name IN ('page_size','page_width_mm','page_length_mm','sheet_rows','sheet_columns','pitch_x_mm','pitch_y_mm','page_margin_top_mm','page_margin_left_mm') ORDER BY column_name",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(columns.len(), 9, "{columns:?}");
+    }
+
     #[test]
     fn pool_size_is_bounded() {
         assert_eq!(super::pool_size_from(None), super::DEFAULT_POOL_SIZE);

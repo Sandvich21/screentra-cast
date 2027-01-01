@@ -6,6 +6,8 @@
 
 - **Printer kind on the printers schema.** Migration `0052_printer_kind` adds `printers.kind` with default `ql`. Existing Brother QL printers, the USB raster print path, and older players stay unchanged. `GET /api/printers` and `GET /api/printers/{id}` now return `kind`. Adding a discovered printer still creates a QL row. The Printers page is unchanged. Office/standard printers are not added or printed in this change.
 
+- **Page and sheet size catalog.** Migration `0053_page_sheet_sizes` adds page and sheet geometry columns on `label_sizes`. The catalog seeds Letter, A4, Avery 5160, and Avery L7160. DK rolls are unchanged. Custom-size validation still caps QL kinds at 62 mm and allows wider page and sheet sizes. Templates → Label groups the size list into DK rolls, Pages, and Sheets. QL printers cannot override to a page or sheet size, and the current QL print path refuses those sizes. Office printing is not in this change.
+
 ### Changed
 
 - **Data table is an Interactive widget.** Data table now appears only under **Interactive Widgets**. The **Display only** checkbox stays, so a read-only table can still be added from that menu, including on a normal layout. Existing Data table widgets on normal layouts keep rendering and stay editable in the inspector. This is a palette change only: no migration, and stored widgets keep `widget_type: data-table-display`.

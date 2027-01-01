@@ -108,13 +108,15 @@ async fn create_size(
     }
     let id = format!("custom-{}", store::new_id());
     let stamp = now();
-    if let Err(e) = x(&repo, "INSERT INTO label_sizes (id,name,dk_code,kind,width_mm,length_mm,default_length_mm,dots_total_w,dots_total_l,printable_w,printable_l,margin_top,margin_bottom,margin_left,margin_right,color,builtin,verified,notes,created_by,created_at,updated_at) VALUES (?1,?2,?3,?4,CAST(?5 AS text)::double precision,CAST(?6 AS text)::double precision,CAST(?7 AS text)::double precision,?8,?9,?10,?11,?12,?13,?14,?15,'black',false,false,?16,?17,?18,?18)", &[
+    let paper_color = if catalog::is_office_size_kind(&body.kind) { "color" } else { "black" };
+    if let Err(e) = x(&repo, "INSERT INTO label_sizes (id,name,dk_code,kind,width_mm,length_mm,default_length_mm,dots_total_w,dots_total_l,printable_w,printable_l,margin_top,margin_bottom,margin_left,margin_right,color,builtin,verified,notes,created_by,created_at,updated_at) VALUES (?1,?2,?3,?4,CAST(?5 AS text)::double precision,CAST(?6 AS text)::double precision,CAST(?7 AS text)::double precision,?8,?9,?10,?11,?12,?13,?14,?15,?19,false,false,?16,?17,?18,?18)", &[
         DVal::t(&id), DVal::t(&body.name), DVal::ot(body.dk_code.as_deref()), DVal::t(&body.kind),
         DVal::t(body.width_mm.to_string()), DVal::ot(body.length_mm.map(|v| v.to_string()).as_deref()),
         DVal::ot(body.default_length_mm.map(|v| v.to_string()).as_deref()),
         DVal::i(dots_w as i64), DVal::i(dots_l as i64), DVal::i(printable_w as i64), DVal::i(printable_l as i64),
         DVal::i(margins.0 as i64), DVal::i(margins.1 as i64), DVal::i(margins.2 as i64), DVal::i(margins.3 as i64),
         DVal::ot(body.notes.as_deref()), DVal::ot(principal.as_ref().map(|p| p.username.as_str())), DVal::t(&stamp),
+        DVal::t(paper_color),
     ]).await { return err(StatusCode::INTERNAL_SERVER_ERROR, e); }
     audit(&repo, principal.as_ref().map(|p| &p.0), "label_size.create", Some(&id), json!({"name": body.name})).await;
     match store::get_size(&repo, &id).await {
@@ -259,6 +261,13 @@ async fn patch_printer(State(repo): State<ClientRepository>, Path(id): Path<Stri
         return err(StatusCode::NOT_FOUND, "Printer not found");
     }
     if let Some(v) = body.get("override_size_id") {
+        if let Some(size_id) = v.as_str().filter(|s| !s.is_empty()) {
+            if let Some(size) = store::get_size(&repo, size_id).await.ok().flatten() {
+                if catalog::is_office_size_kind(size["kind"].as_str().unwrap_or("")) {
+                    return err(StatusCode::BAD_REQUEST, "QL printers can only use DK roll sizes");
+                }
+            }
+        }
         let _ = x(&repo, "UPDATE printers SET override_size_id=?2, updated_at=?3 WHERE id=?1", &[DVal::t(&id), DVal::ot(v.as_str()), DVal::t(now())]).await;
     }
     if let Some(v) = body.get("auto_cut").and_then(Value::as_bool) {
@@ -1229,5 +1238,44 @@ mod tests {
         assert_eq!(created["kind"], json!("ql"), "{created}");
         assert_eq!(created["serial"], json!("NEWSERIAL"));
         assert_eq!(created["connection"], json!("usb"));
+    }
+
+    #[tokio::test]
+    async fn label_sizes_include_pages_and_sheets_and_keep_ql_width_cap() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let repo = state.client_repository();
+        store::ensure_ready(&repo).await.unwrap();
+        let token = session(&repo, "size-admin", "admin").await;
+        let app = crate::api::router(state);
+
+        let (status, listed, text) = http(&app, "GET", "/api/label-sizes", Some(&token), None, None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        let sizes = listed["sizes"].as_array().expect("sizes");
+        let dk = sizes.iter().find(|s| s["id"] == "dk-1201").expect("dk-1201");
+        assert_eq!(dk["kind"], json!("die_cut"));
+        assert_eq!(dk["printable_w"], json!(306));
+        assert!(dk["page_size"].is_null());
+        let letter = sizes.iter().find(|s| s["id"] == "page-letter").expect("letter");
+        assert_eq!(letter["kind"], json!("page"));
+        assert_eq!(letter["page_size"], json!("letter"));
+        let sheet = sizes.iter().find(|s| s["id"] == "avery-5160").expect("5160");
+        assert_eq!(sheet["kind"], json!("sheet"));
+        assert_eq!(sheet["sheet_columns"], json!(3));
+        assert_eq!(sheet["sheet_rows"], json!(10));
+        assert!(sizes.iter().any(|s| s["id"] == "page-a4"));
+        assert!(sizes.iter().any(|s| s["id"] == "avery-l7160"));
+
+        let too_wide = json!({"name":"Too wide","kind":"die_cut","width_mm":102.0,"length_mm":51.0}).to_string();
+        let (status, _, text) = http(&app, "POST", "/api/label-sizes", Some(&token), Some(&too_wide), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+        assert!(text.contains("62 mm"), "{text}");
+
+        let page = json!({"name":"Custom letter","kind":"page","width_mm":215.9,"length_mm":279.4}).to_string();
+        let (status, created, text) = http(&app, "POST", "/api/label-sizes", Some(&token), Some(&page), None).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        assert_eq!(created["kind"], json!("page"));
+        assert_eq!(created["color"], json!("color"));
     }
 }

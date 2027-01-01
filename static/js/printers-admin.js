@@ -135,7 +135,7 @@
     const p = await api('GET', '/api/printers/' + encodeURIComponent(id));
     S.selected = p;
     const templates = await api('GET', '/api/label-templates').catch(() => ({ templates: [] }));
-    const sizeOpts = S.sizes.filter((s) => !s.archived_at).map((s) => `<option value="${esc(s.id)}" ${p.override_size_id === s.id ? 'selected' : ''}>${esc(sizeLabel(s.id))}</option>`).join('');
+    const sizeOpts = S.sizes.filter((s) => !s.archived_at && s.kind !== 'page' && s.kind !== 'sheet').map((s) => `<option value="${esc(s.id)}" ${p.override_size_id === s.id ? 'selected' : ''}>${esc(sizeLabel(s.id))}</option>`).join('');
     const tmplOpts = (templates.templates || []).map((t) => `<option value="${esc(t.layout_id)}" ${p.default_template_id === t.layout_id ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
     document.getElementById('pr-detail').innerHTML = `<div class="sys-card" style="padding:1rem 1.25rem;margin-bottom:1rem;">
       <h3>${esc(p.model)} on ${esc(p.client_name || p.client_id)}</h3>
