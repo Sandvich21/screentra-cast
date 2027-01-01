@@ -229,7 +229,7 @@ window.API = {
             const detail = await readApiError(res);
             throw new Error(`Failed to save layout (${res.status})${detail ? ': ' + detail : ''}`);
         }
-        return _readApiJsonBounded(res);
+        return normalizeLayoutFromApi(await _readApiJsonBounded(res));
     },
 
     async deleteLayout(id) {
