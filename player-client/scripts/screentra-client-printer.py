@@ -495,7 +495,7 @@ def ipp_post(uri, body, timeout=5):
     url = f"{scheme}://{parsed.hostname}:{parsed.port or 631}{parsed.path or '/ipp/print'}"
     req = urllib.request.Request(url, data=body, method="POST")
     req.add_header("Content-Type", "application/ipp")
-    ctx = ssl._create_unverified_context() if scheme == "https" else None
+    ctx = ssl.create_default_context() if scheme == "https" else None
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         return resp.read(256 * 1024)
 
