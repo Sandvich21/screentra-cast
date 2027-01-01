@@ -8139,6 +8139,13 @@ async fn get_me(
     let show_emergency_page = crate::emergency_page::is_enabled(&repository)
         .await
         .unwrap_or(false);
+    // Fail open so a pending request is never hidden by a transient read error.
+    let approvals_enabled = crate::layout_approvals::approvals_enabled(&repository)
+        .await
+        .unwrap_or(true);
+    let approvals_visible = crate::layout_approvals::approvals_visible(&repository, &principal)
+        .await
+        .unwrap_or(true);
     Ok(AxumJson(serde_json::json!({
         "username": principal.username,
         "role": principal.role,
@@ -8146,6 +8153,8 @@ async fn get_me(
         "capabilities": filter.capabilities(),
         "unrestricted": filter.is_unrestricted(),
         "show_emergency_page": show_emergency_page,
+        "approvals_enabled": approvals_enabled,
+        "approvals_visible": approvals_visible,
     })))
 }
 

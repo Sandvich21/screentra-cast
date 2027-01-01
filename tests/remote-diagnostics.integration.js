@@ -29,7 +29,7 @@ assert.match(app, /App\.confirm\(`Clear cache on/);
 assert.match(api, /async getClientDiagnosticsBundles\(clientId\)/);
 assert.match(api, /async downloadClientDiagnosticsBundle\(clientId, bundleId\)/);
 assert.match(api, /\/diagnostics-bundles\/\$\{encodeURIComponent\(bundleId\)\}\/download/);
-assert.match(html, /app\.js\?v=20261231-inspector-logo-line-color/);
+assert.match(html, /app\.js\?v=20270101-approvals-nav/);
 assert.match(html, /api\.js\?v=20261230-emergency-page/);
 assert.match(css, /\.client-diagbundle-row/);
 assert.match(server, /"pull_logs"/);
