@@ -21,8 +21,8 @@ const indexHtml = read('static/index.html');
 assert.match(playerHtml, /interactive-widgets\.js\?v=20261230-print-label/);
 assert.match(playerHtml, /player\.js\?v=20270101-embed-rss-data-table-menu/);
 assert.match(previewHtml, /preview\.js\?v=20270101-embed-rss/);
-assert.match(indexHtml, /inspector-schema\.js\?v=20270101-embed-rss-data-table-menu/);
-assert.match(indexHtml, /editor\.js\?v=20270101-embed-rss-data-table-menu/);
+assert.match(indexHtml, /inspector-schema\.js\?v=20270101-embed-inspector-palette/);
+assert.match(indexHtml, /editor\.js\?v=20270101-embed-inspector-palette/);
 
 const sandbox = { window: {}, console };
 sandbox.globalThis = sandbox;

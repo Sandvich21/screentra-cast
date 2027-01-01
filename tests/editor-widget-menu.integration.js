@@ -1,4 +1,5 @@
-// Data table Display only, Field lookup in Interactive widgets, and the Time submenu.
+// Data table Display only, Data table only in Interactive widgets, Field lookup
+// in Interactive widgets, and the Time submenu.
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -17,7 +18,9 @@ const normalPalette = editorSrc.slice(editorSrc.indexOf('const normalWidgets = [
 const timeWidgets = editorSrc.slice(editorSrc.indexOf('const timeWidgets = ['), editorSrc.indexOf('const interactiveWidgets = ['));
 
 assert.match(editorSrc, /const dataTable = \{ type: 'data-table', icon: '▦', label: 'Data table' \}/);
-assert.match(normalPalette, /dataTable/);
+assert.doesNotMatch(normalPalette, /dataTable/);
+assert.doesNotMatch(normalPalette, /data-table/);
+assert.doesNotMatch(normalPalette, /Data table/);
 assert.doesNotMatch(normalPalette, /data-table-display/);
 assert.doesNotMatch(normalPalette, /Data-table display/);
 assert.doesNotMatch(normalPalette, /field-lookup/);
@@ -33,6 +36,8 @@ assert.match(interactivePalette, /dataTable/);
 assert.match(interactivePalette, /type: 'field-lookup'/);
 assert.match(editorSrc, /data-prop="display_only"/);
 assert.match(editorSrc, /Display only/);
+assert.match(editorSrc, /w\.type === 'data-table-display'/);
+assert.match(editorSrc, /if \(w\.type === 'data-table-display'\)/);
 assert.match(playerSrc, /data-table-display-only/);
 assert.match(playerSrc, /p\.display_only/);
 assert.match(schemaSrc, /display_only/);

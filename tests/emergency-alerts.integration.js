@@ -35,7 +35,7 @@ assert(index.includes('id="emergency-cap-test-result"'), 'CAP test fetch result'
 assert(index.includes('Weather / CAP feeds'), 'CAP feeds heading');
 assert(index.includes('app.js?v=20270101-embed-rss'), 'app.js cache bust');
 assert(index.includes('emergency-admin.js?v=20261228-cap'), 'emergency admin script');
-assert(index.includes('api.js?v=20270101-embed-rss'), 'api cache bust');
+assert(index.includes('api.js?v=20270101-embed-inspector-palette'), 'api cache bust');
 assert.match(api, /listEmergencyAlerts/);
 assert.match(api, /triggerEmergencyAlert/);
 assert.match(api, /clearEmergencyAlert/);
