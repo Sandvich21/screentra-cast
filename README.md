@@ -14,9 +14,9 @@ updates.
 
 - **Latest stable release:** [`v0.1.20`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.20)
   (supersedes `v0.1.19`, whose GitHub release build failed and has no files). Notes: [`docs/release-notes/2026-12-07-0.1.20.md`](docs/release-notes/2026-12-07-0.1.20.md).
-- **Latest release candidate:** [`v0.1.22-rc.37`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.22-rc.37)
-  (pre-release; Embed RSS feeds, read-only data tables, and editor menu changes). Servers on the default `stable`
-  update channel are not offered it; set the release channel to `rc` to opt in. Notes: [`docs/release-notes/2027-01-01-0.1.22-rc.37.md`](docs/release-notes/2027-01-01-0.1.22-rc.37.md).
+- **Latest release candidate:** [`v0.1.22-rc.38`](https://github.com/Sandvich21/screentra-cast/releases/tag/v0.1.22-rc.38)
+  (pre-release; standard office printers, and Embed inspector fixes). Servers on the default `stable`
+  update channel are not offered it; set the release channel to `rc` to opt in. Notes: [`docs/release-notes/2027-01-01-0.1.22-rc.38.md`](docs/release-notes/2027-01-01-0.1.22-rc.38.md).
 - **Nightly:** [`nightly`](https://github.com/Sandvich21/screentra-cast/releases/tag/nightly),
   rebuilt from `main`; untested, not for production
 - **Validated server platform:** Debian 13 amd64. Ubuntu Server amd64 with `apt`
