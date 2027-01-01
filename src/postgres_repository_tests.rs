@@ -1549,6 +1549,117 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         assert_eq!(snapshot["widgets"][0]["props"]["color"], "#e2e8f0");
     }
 
+    #[tokio::test]
+    async fn migration_0052_defaults_existing_printers_to_ql() {
+        let db = crate::test_db::store().await;
+        let versions: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(
+            versions.iter().any(|v| v == "0052_printer_kind"),
+            "{versions:?}"
+        );
+
+        sql(
+            &db,
+            "INSERT INTO clients (id, name, address, last_seen, enrolled)
+             VALUES ('print-kind-client', 'Kind kiosk', '127.0.0.1', '2026-01-01T00:00:00Z', true);
+             INSERT INTO printers (id, client_id, connection, model, serial, status, auto_cut, cut_every, enabled, created_at, updated_at)
+             VALUES ('printer-kind-ql', 'print-kind-client', 'usb', 'QL-800', 'KINDSERIAL', 'ready', true, 1, true, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+        )
+        .await;
+        let kind: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one("SELECT kind FROM printers WHERE id='printer-kind-ql'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(kind, "ql");
+
+        db.db()
+            .await
+            .unwrap()
+            .batch_execute(include_str!("../migrations/postgres/0052_printer_kind.sql"))
+            .await
+            .expect("0052 is idempotent");
+        let kind_again: String = db
+            .db()
+            .await
+            .unwrap()
+            .query_one("SELECT kind FROM printers WHERE id='printer-kind-ql'", &[])
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(kind_again, "ql");
+
+        let rejected = db
+            .db()
+            .await
+            .unwrap()
+            .execute("UPDATE printers SET kind='laser' WHERE id='printer-kind-ql'", &[])
+            .await;
+        assert!(rejected.is_err(), "kind must be ql or standard");
+    }
+
+    #[tokio::test]
+    async fn upgrade_from_0051_marks_existing_ql_printers() {
+        let url = crate::test_db::empty_url().await;
+        crate::test_db::apply_migrations_through(&url, "0051_data_table_display_only")
+            .await
+            .expect("migrate through 0051");
+        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .expect("connect upgrade db");
+        let task = tokio::spawn(connection);
+        client
+            .batch_execute(
+                "INSERT INTO clients (id, name, address, last_seen, enrolled)
+                 VALUES ('upgrade-print-client', 'Upgrade kiosk', '127.0.0.1', '2026-01-01T00:00:00Z', true);
+                 INSERT INTO printers (id, client_id, connection, vendor_id, product_id, model, serial, status, auto_cut, cut_every, scale_to_fit, enabled, created_at, updated_at)
+                 VALUES ('upgrade-printer', 'upgrade-print-client', 'usb', '04f9', '209d', 'QL-800', 'UPGRADESERIAL', 'ready', true, 2, true, true, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');",
+            )
+            .await
+            .expect("seed pre-kind printer");
+        drop(client);
+        let _ = task.await;
+
+        crate::postgres::apply_initial_schema_at(&url)
+            .await
+            .expect("apply 0052");
+        let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls)
+            .await
+            .expect("reconnect upgrade db");
+        let task = tokio::spawn(connection);
+        let row = client
+            .query_one(
+                "SELECT kind, model, serial, cut_every, scale_to_fit FROM printers WHERE id='upgrade-printer'",
+                &[],
+            )
+            .await
+            .expect("upgraded printer");
+        let kind: String = row.get(0);
+        let model: String = row.get(1);
+        let serial: String = row.get(2);
+        let cut_every: i64 = row.get(3);
+        let scale_to_fit: bool = row.get(4);
+        assert_eq!(kind, "ql");
+        assert_eq!(model, "QL-800");
+        assert_eq!(serial, "UPGRADESERIAL");
+        assert_eq!(cut_every, 2);
+        assert!(scale_to_fit);
+        drop(client);
+        let _ = task.await;
+    }
+
     #[test]
     fn pool_size_is_bounded() {
         assert_eq!(super::pool_size_from(None), super::DEFAULT_POOL_SIZE);

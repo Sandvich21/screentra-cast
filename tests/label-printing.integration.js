@@ -36,6 +36,10 @@ assert(printers.includes('sizesOpen: false'), 'label sizes start collapsed');
 assert(printers.includes('Add custom size'), 'custom size controls remain in the sizes menu');
 assert(printers.includes('pr-template-status'), 'default template save status');
 assert(printers.includes("{ default_template_id: next || null }"), 'default template auto-saves on change');
+assert(printers.includes('Brother QL-800 label printers on kiosk clients. Scan first, then add a discovered printer.'), 'QL printers copy stays unchanged');
+assert(!printers.includes('standard printer'), 'Printers UI does not add office-printer controls yet');
+assert(read('migrations/postgres/0052_printer_kind.sql').includes("DEFAULT 'ql'"), 'printer kind migration defaults to ql');
+assert(read('src/postgres.rs').includes('0052_printer_kind'), 'printer kind migration is registered');
 
 const templates = read('static/js/templates-page.js');
 assert(templates.includes('Layout Page'), 'layout page tab');

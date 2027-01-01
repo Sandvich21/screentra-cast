@@ -178,7 +178,7 @@ async fn resolve_printer(repo: &ClientRepository, printer_id: Option<&str>, clie
 pub async fn get_printer(repo: &ClientRepository, id: &str) -> Result<Option<Value>, String> {
     let rows = q(
         repo,
-        "SELECT p.id, p.client_id, c.name, p.connection, p.vendor_id, p.product_id, p.model, p.serial, p.status, p.detected_width_mm, p.detected_length_mm, p.detected_media_type, p.detected_size_id, p.override_size_id, p.auto_cut::int, p.cut_every, p.default_template_id, p.scale_to_fit::int, p.enabled::int, p.last_seen, p.last_error, p.last_print_result, p.editor_lite_hint::int, p.created_at, p.updated_at
+        "SELECT p.id, p.client_id, c.name, p.connection, p.vendor_id, p.product_id, p.model, p.serial, p.status, p.detected_width_mm, p.detected_length_mm, p.detected_media_type, p.detected_size_id, p.override_size_id, p.auto_cut::int, p.cut_every, p.default_template_id, p.scale_to_fit::int, p.enabled::int, p.last_seen, p.last_error, p.last_print_result, p.editor_lite_hint::int, p.created_at, p.updated_at, p.kind
          FROM printers p LEFT JOIN clients c ON c.id = p.client_id WHERE p.id = ?1",
         &[DVal::t(id)],
     ).await?;
@@ -212,6 +212,7 @@ pub fn printer_json(r: &[DVal]) -> Value {
         "editor_lite_hint": store::truthy(&r[22]),
         "created_at": r[23].s(),
         "updated_at": r[24].s(),
+        "kind": crate::printing::normalize_printer_kind(&r.get(25).map(|v| v.s()).unwrap_or_default()),
         "effective_size_id": r[13].text().or_else(|| r[12].text()),
     })
 }
@@ -593,5 +594,35 @@ mod tests {
         assert_eq!(rows[0][1].s().parse::<f32>().unwrap(), 10.0);
         assert_eq!(rows[0][2].s().parse::<f32>().unwrap(), 84.0);
         assert_eq!(rows[0][3].s().parse::<f32>().unwrap(), 18.0);
+    }
+
+    #[tokio::test]
+    async fn ql_printer_without_explicit_kind_still_claims_png_jobs() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("screentra-print-kind-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("uploads")).unwrap();
+        std::env::set_var("SIGNAGE_DATA_DIR", &dir);
+        let repo = crate::test_db::repo().await;
+        store::ensure_ready(&repo).await.expect("seed");
+        let stamp = now();
+        repo.save_layout(&sample_label_layout("label-kind-ql")).await.expect("save layout");
+        x(&repo, "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at) VALUES ('label-kind-ql',NULL,'dk-1201',0,'fixed',true,'{}',?1,?1)", &[DVal::t(&stamp)]).await.expect("insert template");
+        x(&repo, "INSERT INTO clients (id, name, address, last_seen, enrolled) VALUES ('kiosk-kind','Kind kiosk','127.0.0.1',?1,true)", &[DVal::t(&stamp)]).await.expect("insert client");
+        x(&repo, "INSERT INTO printers (id, client_id, connection, vendor_id, product_id, model, serial, status, detected_size_id, auto_cut, cut_every, enabled, created_at, updated_at) VALUES ('printer-kind','kiosk-kind','usb','04f9','209d','QL-800','KINDSERIAL','ready','dk-1201',true,1,true,?1,?1)", &[DVal::t(&stamp)]).await.expect("insert printer");
+
+        let printer = get_printer(&repo, "printer-kind").await.expect("load").expect("printer");
+        assert_eq!(printer["kind"], json!("ql"));
+
+        let job = enqueue(&repo, Enqueue {
+            template_id: "label-kind-ql".into(), table_id: None, record_id: None, trigger: "test".into(),
+            reprint_of: None, copies: 1, requested_by: None, submitting_client: Some("kiosk-kind".into()),
+            printer_id: Some("printer-kind".into()), sample: true,
+        }).await.expect("enqueue ql job");
+        let claimed = claim_next(&repo, "kiosk-kind").await.expect("claim").expect("queued job");
+        assert_eq!(claimed["id"], job["job_id"]);
+        assert!(claimed["png_base64"].as_str().is_some_and(|png| !png.is_empty()), "{claimed}");
+        assert!(claimed.get("pdf_base64").is_none(), "QL jobs stay PNG: {claimed}");
+        assert!(claimed.get("document_kind").is_none(), "QL payload stays unchanged: {claimed}");
+        assert_eq!(claimed["size_id"], json!("dk-1201"));
     }
 }
