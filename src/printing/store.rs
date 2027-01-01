@@ -183,6 +183,7 @@ pub fn read_png(path: &str) -> Result<Vec<u8>, String> {
 }
 
 pub fn delete_png(path: &str) {
+    // PNG and PDF job files share this path. Retention deletes both.
     if let Ok(stored_name) = print_job_stored_name(path) {
         let _ = crate::storage::default_storage().delete("print-jobs", &stored_name);
     }
@@ -285,6 +286,35 @@ mod tests {
         assert_eq!(stored, "./uploads/print-jobs/job-new.png");
         assert_eq!(from_new.unwrap(), b"new-bytes");
         assert!(data_dir.join("uploads/print-jobs/job-new.png").is_file());
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn cleanup_deletes_finished_standard_job_pdfs() {
+        let _guard = crate::PROCESS_ENV_TEST_LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let data_dir = std::env::temp_dir().join(format!("screentra-print-pdf-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(data_dir.join("uploads")).unwrap();
+        let old = std::env::var_os("SIGNAGE_DATA_DIR");
+        unsafe { std::env::set_var("SIGNAGE_DATA_DIR", &data_dir); }
+        let repo = crate::test_db::repo().await;
+        ensure_ready(&repo).await.expect("seed");
+        let stored = write_pdf("job-office-pdf", b"%PDF-1.4 office").expect("write pdf");
+        let stamp = now();
+        x(&repo, "INSERT INTO print_jobs (id, trigger, copies, status, raster_path, created_at, expires_at, finished_at, document_kind) VALUES ('job-office-pdf','test',1,'printed',?1,?2,?2,?2,'pdf')", &[DVal::t(&stored), DVal::t(&stamp)]).await.expect("insert job");
+        let (images, _) = cleanup(&repo).await.expect("cleanup");
+        unsafe {
+            match old {
+                Some(value) => std::env::set_var("SIGNAGE_DATA_DIR", value),
+                None => std::env::remove_var("SIGNAGE_DATA_DIR"),
+            }
+        }
+        assert!(images >= 1, "finished PDF should be removed");
+        assert!(read_png(&stored).is_err(), "PDF file should be gone");
+        let rows = q(&repo, "SELECT raster_path FROM print_jobs WHERE id='job-office-pdf'", &[]).await.unwrap();
+        assert!(rows[0][0].text().is_none(), "job path cleared");
         let _ = std::fs::remove_dir_all(&data_dir);
     }
 }

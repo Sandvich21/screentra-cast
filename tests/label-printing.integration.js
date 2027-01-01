@@ -101,4 +101,14 @@ assert(playerJs.includes('Please see the front desk'), 'kiosk failure');
 const tables = read('static/js/data-tables.js');
 assert(tables.includes('Print label'), 'dashboard print action');
 
+const docs = read('docs/label-printing.md');
+assert(docs.includes('Add by IP'), 'docs cover add by IP');
+assert(docs.includes('tied to that player'), 'docs cover tying a printer to a player');
+assert(docs.includes('sheet cursor'), 'docs cover the sheet cursor');
+assert(docs.includes('Scale to fit on mismatch'), 'docs cover paper mismatch');
+assert(docs.includes('cups_ready'), 'docs cover cups_ready troubleshooting');
+assert(docs.includes('removed in 0.1.23'), 'docs name the PDF gate removal release');
+assert(read('AGENTS.md').includes('Remove\nthat gate in 0.1.23'), 'AGENTS.md keeps the PDF gate until 0.1.23');
+assert(read('src/printing/jobs.rs').includes('office_print'), 'PDF gate stays in this release');
+
 console.log('label-printing.integration.js ok');

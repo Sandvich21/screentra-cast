@@ -1268,7 +1268,7 @@ pub(crate) async fn run_maintenance_loop(
                 }
                 match crate::printing::cleanup(&repository).await {
                     Ok((images, history)) if images > 0 || history > 0 => {
-                        log::info!("Maintenance: removed {images} print images and {history} expired print jobs");
+                        log::info!("Maintenance: removed {images} print documents and {history} expired print jobs");
                     }
                     Ok(_) => {}
                     Err(e) => log::warn!("Maintenance: print cleanup failed: {e}"),
