@@ -24,7 +24,7 @@ assert(read('static/js/templates-page.js').includes('applyLabelCanvas'), 'label 
 assert(read('static/js/app.js').includes('openLabelVisualEditor'), 'labels reuse the widget visual builder');
 assert(read('static/js/canvas-host.js').includes('_fitBoard'), 'shared canvas fits the stage');
 assert(read('static/js/canvas-host.js').includes("this.mode === 'label'"), 'label canvas uses printable-dot scaling');
-assert(read('static/index.html').includes('templates-page.js?v=20270101-page-sheet-sizes'), 'templates page cache bust');
+assert(read('static/index.html').includes('templates-page.js?v=20270101-sheet-workflow'), 'templates page cache bust');
 assert(read('static/index.html').includes('element-registry.js?v=20270101-embed-rss-data-table-menu'), 'element registry cache bust');
 assert(read('static/js/templates-page.js').includes('labelFontSize'), 'label canvas falls back to the shared label font size');
 assert(read('static/js/element-registry.js').includes('font_size: 21'), 'label text default is 21 printer dots');

@@ -142,14 +142,23 @@
     const p = await api('GET', '/api/printers/' + encodeURIComponent(id));
     S.selected = p;
     const templates = await api('GET', '/api/label-templates').catch(() => ({ templates: [] }));
-    const sizeOpts = S.sizes.filter((s) => !s.archived_at && s.kind !== 'page' && s.kind !== 'sheet').map((s) => `<option value="${esc(s.id)}" ${p.override_size_id === s.id ? 'selected' : ''}>${esc(sizeLabel(s.id))}</option>`).join('');
+    const standard = p.kind === 'standard';
+    const sizeOpts = S.sizes.filter((s) => !s.archived_at && (standard ? (s.kind === 'page' || s.kind === 'sheet') : (s.kind !== 'page' && s.kind !== 'sheet'))).map((s) => `<option value="${esc(s.id)}" ${p.override_size_id === s.id ? 'selected' : ''}>${esc(sizeLabel(s.id))}</option>`).join('');
     const tmplOpts = (templates.templates || []).map((t) => `<option value="${esc(t.layout_id)}" ${p.default_template_id === t.layout_id ? 'selected' : ''}>${esc(t.name)}</option>`).join('');
+    const caps = p.capabilities || {};
+    const mediaReady = (caps.media_ready || []).join(', ') || p.default_media || 'letter';
     document.getElementById('pr-detail').innerHTML = `<div class="sys-card" style="padding:1rem 1.25rem;margin-bottom:1rem;">
       <h3>${esc(p.model)} on ${esc(p.client_name || p.client_id)}</h3>
-      ${p.kind === 'standard' ? `<p>Office printer on ${esc(p.client_name || p.client_id)}. ${esc(p.uri || '')}. Media ${esc(p.default_media || 'letter')}. ${p.color_supported ? 'Color' : 'Greyscale'}${p.duplex_supported ? ', duplex' : ''}.</p>` : ''}
+      ${standard ? `<p>Tied player: ${esc(p.client_name || p.client_id)}. ${esc(p.uri || '')}.</p>
+      <p>Detected: media ${esc(mediaReady)}; ${p.color_supported ? 'color' : 'greyscale'}; ${p.duplex_supported ? 'duplex available' : 'simplex'}; label jobs stay one-sided.</p>
+      <label>Paper <select id="pr-media"><option value="letter" ${p.default_media !== 'a4' ? 'selected' : ''}>Letter</option><option value="a4" ${p.default_media === 'a4' ? 'selected' : ''}>A4</option></select></label>
+      <label>Media override <select id="pr-override"><option value="">Detected paper</option>${sizeOpts}</select></label>
+      <label>Sheet cursor <input id="pr-cursor" type="number" min="0" value="${esc(p.sheet_cursor || 0)}" style="width:5rem;"></label>
+      <button type="button" class="btn btn-secondary btn-sm" id="pr-cursor-reset">Reset cursor</button>
+      ${p.color_supported ? `<label><input type="checkbox" id="pr-color" ${p.print_color !== false ? 'checked' : ''}> Print in color</label>` : '<p>This printer prints greyscale.</p>'}` : `
       <label>Roll override <select id="pr-override"><option value="">Detected roll</option>${sizeOpts}</select></label>
       <label><input type="checkbox" id="pr-cut" ${p.auto_cut ? 'checked' : ''}> Auto-cut</label>
-      <label>Cut every <input id="pr-cut-every" type="number" min="1" max="255" value="${esc(p.cut_every || 1)}" style="width:5rem;"> labels (continuous)</label>
+      <label>Cut every <input id="pr-cut-every" type="number" min="1" max="255" value="${esc(p.cut_every || 1)}" style="width:5rem;"> labels (continuous)</label>`}
       <label>Default template <select id="pr-template"><option value="">Test label</option>${tmplOpts}</select> <span id="pr-template-status" role="status" style="margin-left:.4rem;font-size:.85rem;"></span></label>
       <label><input type="checkbox" id="pr-scale" ${p.scale_to_fit ? 'checked' : ''}> Scale to fit on mismatch</label>
       <label><input type="checkbox" id="pr-enabled" ${p.enabled ? 'checked' : ''}> Enabled</label>
@@ -190,14 +199,22 @@
     };
     document.getElementById('pr-save').onclick = async () => {
       try {
-        await api('PATCH', '/api/printers/' + id, {
+        const body = {
           override_size_id: document.getElementById('pr-override').value || null,
-          auto_cut: document.getElementById('pr-cut').checked,
-          cut_every: Number(document.getElementById('pr-cut-every').value || 1),
           default_template_id: document.getElementById('pr-template').value || null,
           scale_to_fit: document.getElementById('pr-scale').checked,
           enabled: document.getElementById('pr-enabled').checked,
-        });
+        };
+        if (p.kind === 'standard') {
+          body.default_media = document.getElementById('pr-media').value;
+          body.sheet_cursor = Number(document.getElementById('pr-cursor').value || 0);
+          const color = document.getElementById('pr-color');
+          if (color) body.print_color = color.checked;
+        } else {
+          body.auto_cut = document.getElementById('pr-cut').checked;
+          body.cut_every = Number(document.getElementById('pr-cut-every').value || 1);
+        }
+        await api('PATCH', '/api/printers/' + id, body);
         savedTemplateId = document.getElementById('pr-template').value || '';
         flash('Printer saved');
         load();
@@ -211,6 +228,14 @@
     document.getElementById('pr-scan-one').onclick = async () => {
       try { await api('POST', '/api/printers/scan', { client_id: p.client_id }); flash('Scan requested'); setTimeout(load, 1500); }
       catch (e) { flash(e.message, true); }
+    };
+    const resetCursor = document.getElementById('pr-cursor-reset');
+    if (resetCursor) resetCursor.onclick = async () => {
+      try {
+        await api('PATCH', '/api/printers/' + id, { sheet_cursor: 0 });
+        flash('Sheet cursor reset');
+        openPrinter(id);
+      } catch (e) { flash(e.message, true); }
     };
     document.getElementById('pr-remove').onclick = async () => {
       try { await api('DELETE', '/api/printers/' + id); flash('Printer removed'); load(); }

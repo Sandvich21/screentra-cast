@@ -284,6 +284,8 @@ const PRINTER_CAPABILITIES_MIGRATION: &str =
     include_str!("../migrations/postgres/0054_printer_capabilities.sql");
 const STANDARD_PRINT_JOBS_MIGRATION: &str =
     include_str!("../migrations/postgres/0055_standard_print_jobs.sql");
+const PRINTER_COLOR_TOGGLE_MIGRATION: &str =
+    include_str!("../migrations/postgres/0056_printer_color_toggle.sql");
 // Legacy built-in e-sign schema (add-on removed in 0.1.20). These migrations are kept exactly as
 // shipped so every server has the same migration history: upgraded servers already recorded them,
 // fresh installs replay them and get the same (empty, unused) `esign_*` tables. No release drops
@@ -5465,6 +5467,7 @@ pub fn schema_migrations() -> &'static [(&'static str, &'static str)] {
         ("0053_page_sheet_sizes", PAGE_SHEET_SIZES_MIGRATION),
         ("0054_printer_capabilities", PRINTER_CAPABILITIES_MIGRATION),
         ("0055_standard_print_jobs", STANDARD_PRINT_JOBS_MIGRATION),
+        ("0056_printer_color_toggle", PRINTER_COLOR_TOGGLE_MIGRATION),
     ]
 }
 

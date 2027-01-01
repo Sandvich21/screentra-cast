@@ -1777,6 +1777,45 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         assert_eq!(columns.len(), 4, "{columns:?}");
     }
 
+    #[tokio::test]
+    async fn migration_0056_adds_printer_color_toggle() {
+        let db = crate::test_db::store().await;
+        let versions: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(
+            versions.iter().any(|v| v == "0056_printer_color_toggle"),
+            "{versions:?}"
+        );
+        db.db()
+            .await
+            .unwrap()
+            .batch_execute(include_str!("../migrations/postgres/0056_printer_color_toggle.sql"))
+            .await
+            .expect("0056 is idempotent");
+        let columns: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query(
+                "SELECT column_name FROM information_schema.columns WHERE table_name='printers' AND column_name='print_color'",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(columns, vec!["print_color".to_string()]);
+    }
+
     #[test]
     fn pool_size_is_bounded() {
         assert_eq!(super::pool_size_from(None), super::DEFAULT_POOL_SIZE);

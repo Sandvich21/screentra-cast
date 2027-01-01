@@ -51,6 +51,30 @@ pub fn capabilities_from_report(report: &Value) -> Value {
     })
 }
 
+pub fn media_matches_page(page_size: &str, capabilities: &Value, default_media: &str) -> bool {
+    let wanted = page_size.trim().to_ascii_lowercase();
+    if wanted.is_empty() {
+        return true;
+    }
+    let ready = capabilities.get("media_ready").and_then(Value::as_array);
+    let names: Vec<String> = ready
+        .into_iter()
+        .flatten()
+        .filter_map(|name| name.as_str().map(|s| s.to_ascii_lowercase()))
+        .collect();
+    if names.is_empty() {
+        let fallback = default_media.trim().to_ascii_lowercase();
+        return fallback.is_empty() || fallback == wanted || (wanted == "letter" && fallback.contains("letter")) || (wanted == "a4" && fallback.contains("a4"));
+    }
+    names.iter().any(|text| {
+        if wanted == "a4" {
+            text.contains("a4")
+        } else {
+            text.contains("letter") || text.contains("na_letter")
+        }
+    })
+}
+
 pub fn media_default(capabilities: &Value) -> &'static str {
     let ready = capabilities.get("media_ready").and_then(Value::as_array);
     let supported = capabilities.get("media_supported").and_then(Value::as_array);
@@ -90,5 +114,12 @@ mod tests {
         assert_eq!(media_default(&json!({"media_ready": ["iso_a4_210x297mm"]})), "a4");
         assert_eq!(media_default(&json!({"media_supported": ["na_letter_8.5x11in"]})), "letter");
         assert_eq!(media_default(&json!({})), "letter");
+    }
+
+    #[test]
+    fn media_ready_must_match_the_template_page() {
+        assert!(media_matches_page("letter", &json!({"media_ready": ["na_letter_8.5x11in"]}), "letter"));
+        assert!(!media_matches_page("letter", &json!({"media_ready": ["iso_a4_210x297mm"]}), "a4"));
+        assert!(media_matches_page("a4", &json!({}), "a4"));
     }
 }

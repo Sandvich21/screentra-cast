@@ -72,7 +72,7 @@ They are **registered in `src/postgres.rs`**: `include_str!` constants plus
 the ordered list in `schema_migrations()`. Start-up applies any id missing
 from the `schema_migrations` ledger.
 
-On this base the latest registered id is **`0055_standard_print_jobs`**. Always
+On this base the latest registered id is **`0056_printer_color_toggle`**. Always
 list `migrations/postgres/` and `schema_migrations()` on the **current** base
 before adding one; another PR may have taken the next number.
 
