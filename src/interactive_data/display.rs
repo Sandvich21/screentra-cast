@@ -76,10 +76,18 @@ async fn resolve(repo: &ClientRepository, props: &Value) -> Result<(DisplayConfi
     Ok((cfg, fields))
 }
 
+fn props_display_only(props: &Value) -> bool {
+    match props.get("display_only").and_then(Value::as_bool) {
+        Some(flag) => flag,
+        None => props.get("editable").and_then(Value::as_bool) != Some(true),
+    }
+}
+
 fn widget_is_editable(layout: &Layout, widget_id: &str) -> bool {
     layout.interactive && layout.widgets.iter().any(|widget| {
         widget.id == widget_id
             && widget.widget_type == WidgetType::DataTableDisplay
+            && !props_display_only(&widget.props)
             && widget.props.get("editable").and_then(Value::as_bool) == Some(true)
     })
 }
@@ -191,10 +199,11 @@ fn sheet_datetime_custom(value: &Value) -> Option<Value> {
     if out.is_empty() { None } else { Some(Value::Object(out)) }
 }
 
-fn player_sheet_props(props: &Value, editable: bool) -> Value {
+fn player_sheet_props(props: &Value, editable: bool, display_only: bool) -> Value {
     let mut out = serde_json::Map::new();
     out.insert("rotation".into(), props.get("rotation").cloned().unwrap_or(Value::Null));
     out.insert("editable".into(), json!(editable));
+    out.insert("display_only".into(), json!(display_only));
     if let Some(theme) = display_theme(props) {
         out.insert("display_theme".into(), json!(theme));
     }
@@ -258,7 +267,10 @@ fn widget_required_blank(field: &FieldSpec, value: &Value) -> bool {
 
 pub(crate) async fn validate_publish(repo: &ClientRepository, layout: &Layout, role: Option<&str>) -> Result<(), OpError> {
     for widget in layout.widgets.iter().filter(|w| w.widget_type == WidgetType::DataTableDisplay) {
-        if widget.props.get("editable").and_then(Value::as_bool) == Some(true) && !layout.interactive {
+        if !props_display_only(&widget.props)
+            && widget.props.get("editable").and_then(Value::as_bool) == Some(true)
+            && !layout.interactive
+        {
             return Err(OpError::Invalid("Editable Data-table widgets require an interactive layout".into()));
         }
         if !role.is_some_and(|r| role_has_capability(r, "data_view")) {
@@ -273,9 +285,12 @@ pub(crate) fn player_widgets(snapshot: &Value) -> impl Iterator<Item = Widget> +
     snapshot["widgets"].as_array().into_iter().flatten().filter_map(|item| {
         if item["widget_type"] != "data-table-display" { return None; }
         let mut widget = serde_json::from_value::<Widget>(item.clone()).ok()?;
-        let editable = snapshot["interactive"].as_bool() == Some(true)
+        let interactive = snapshot["interactive"].as_bool() == Some(true);
+        let display_only = props_display_only(&widget.props) || !interactive;
+        let editable = interactive
+            && !display_only
             && widget.props.get("editable").and_then(Value::as_bool) == Some(true);
-        widget.props = player_sheet_props(&widget.props, editable);
+        widget.props = player_sheet_props(&widget.props, editable, display_only);
         Some(widget)
     })
 }
@@ -453,11 +468,17 @@ mod edit_gate_tests {
         let widgets: Vec<Widget> = player_widgets(&snapshot).collect();
         assert_eq!(widgets.len(), 1);
         assert_eq!(widgets[0].props["editable"], true);
+        assert_eq!(widgets[0].props["display_only"], false);
         assert_eq!(widgets[0].props["display_theme"], "dark");
         assert!(widgets[0].props.get("display_table_id").is_none());
         let normal = json!({"interactive":false,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":true}}]});
         let widgets: Vec<Widget> = player_widgets(&normal).collect();
         assert_eq!(widgets[0].props["editable"], false);
+        assert_eq!(widgets[0].props["display_only"], true);
+        let display_only = json!({"interactive":true,"widgets":[{"id":"table-1","widget_type":"data-table-display","x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":true,"display_only":true}}]});
+        let widgets: Vec<Widget> = player_widgets(&display_only).collect();
+        assert_eq!(widgets[0].props["editable"], false);
+        assert_eq!(widgets[0].props["display_only"], true);
         assert!(widgets[0].props.get("display_theme").is_none());
     }
 
@@ -656,6 +677,11 @@ mod edit_gate_tests {
         assert!(!widget_is_editable(&layout(false, true), "table-1"));
         assert!(!widget_is_editable(&layout(true, false), "table-1"));
         assert!(!widget_is_editable(&layout(true, true), "other-widget"));
+        let display_only: Layout = serde_json::from_value(json!({
+            "id": "layout-1", "name": "Test", "interactive": true,
+            "widgets": [{"id":"table-1", "widget_type":"data-table-display", "x":0,"y":0,"w":50,"h":30,"z":0,"props":{"editable":true,"display_only":true}}]
+        })).unwrap();
+        assert!(!widget_is_editable(&display_only, "table-1"));
     }
 
     #[test]

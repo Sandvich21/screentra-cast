@@ -52,8 +52,8 @@
     { id: 'textbox', label: 'Text Box', icon: '⌨️', widgetType: 'textbox', capabilities: caps(['page', 'interactive']), defaults: { label: 'Text Input' } },
     { id: 'button', label: 'Button', icon: '🔘', widgetType: 'button', capabilities: caps(['page', 'interactive']), defaults: { label: 'Go' } },
     { id: 'dropdown', label: 'Drop-down', icon: '▾', widgetType: 'dropdown', capabilities: caps(['page', 'interactive']), defaults: { label: 'Choose' } },
-    { id: 'data-table-display', label: 'Data table', icon: '▦', widgetType: 'data-table-display', capabilities: caps(['layout']), defaults: {} },
-    { id: 'field-lookup', label: 'Field lookup', icon: '🔎', widgetType: 'field-lookup', capabilities: caps(['layout']), defaults: {} },
+    { id: 'data-table-display', label: 'Data table', icon: '▦', widgetType: 'data-table-display', capabilities: caps(['layout']), defaults: { display_only: true } },
+    { id: 'field-lookup', label: 'Field lookup', icon: '🔎', widgetType: 'field-lookup', capabilities: caps(['layout', 'interactive']), defaults: {} },
   ];
 
   const ALIASES = {

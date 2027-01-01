@@ -6,8 +6,8 @@ const vm = require('vm');
 const editorSource = fs.readFileSync(path.join(__dirname, '..', 'static', 'js', 'editor.js'), 'utf8');
 const indexSource = fs.readFileSync(path.join(__dirname, '..', 'static', 'index.html'), 'utf8');
 
-assert.match(indexSource, /editor\.js\?v=20270101-embed-rss/);
-assert.match(indexSource, /editor-data\.js\?v=20261230-print-label/);
+assert.match(indexSource, /editor\.js\?v=20270101-embed-rss-data-table-menu/);
+assert.match(indexSource, /editor-data\.js\?v=20270101-data-table-menu/);
 
 function memoryStore(initial = {}) {
   const data = { ...initial };

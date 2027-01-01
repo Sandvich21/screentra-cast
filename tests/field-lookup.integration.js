@@ -1,5 +1,5 @@
-// Field lookup is a normal display widget. Legacy check-in lookup widgets still
-// render, and the editor palette no longer offers Check-in lookup.
+// Field lookup sits in the Interactive widgets palette. Legacy check-in lookup
+// widgets still render, and the editor palette no longer offers Check-in lookup.
 const assert = require('assert');
 const fs = require('fs');
 const path = require('path');
@@ -15,7 +15,8 @@ const interactivePalette = editorSrc.slice(editorSrc.indexOf('const interactiveW
 const normalPalette = editorSrc.slice(editorSrc.indexOf('const normalWidgets = ['), editorSrc.indexOf('// Some legacy bundled add-ons'));
 assert.doesNotMatch(interactivePalette, /checkin-lookup/);
 assert.match(interactivePalette, /scanner-input/);
-assert.match(normalPalette, /field-lookup/);
+assert.match(interactivePalette, /field-lookup/);
+assert.doesNotMatch(normalPalette, /field-lookup/);
 assert.doesNotMatch(normalPalette, /scanner-input/);
 assert.match(dataSrc, /isFieldLookupWidget/);
 assert.match(read('static/js/player.js'), /\/api\/data\/display\/lookup/);
