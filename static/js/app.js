@@ -4509,6 +4509,46 @@ ${targetSection}
         return true;
     },
 
+    _isCodeElement(el) {
+        const type = el && (el.type || el.widget_type);
+        return !!(window.ScreentraCodeDraw && ScreentraCodeDraw.isCodeType(type));
+    },
+
+    _codeElementPayload(el) {
+        const props = (el && el.props) || {};
+        if (window.ElementRegistry && ElementRegistry.displayText) return ElementRegistry.displayText(props) || props.text || '';
+        return props.text || props.content || '';
+    },
+
+    _codeElementAspect(el) {
+        if (!this._isCodeElement(el) || !window.ScreentraCodeDraw) return 1;
+        const canvas = this._normalTemplateCanvasSize();
+        return ScreentraCodeDraw.widgetAspect(
+            { type: el.type, widget_type: el.type, props: el.props || {} },
+            canvas,
+            'canvas',
+            this._codeElementPayload(el)
+        );
+    },
+
+    _fitCodeElement(el, mutate) {
+        if (!this._isCodeElement(el) || !window.ScreentraCodeDraw) return el;
+        const canvas = this._normalTemplateCanvasSize();
+        const fitted = ScreentraCodeDraw.fitBox(el, this._codeElementAspect(el), {
+            canvas,
+            unit: 'canvas',
+            minW: this._tplIsLabelMode() ? 4 : 12,
+            minH: this._tplIsLabelMode() ? 4 : 8,
+        });
+        if (mutate) {
+            el.x = fitted.x;
+            el.y = fitted.y;
+            el.width = fitted.w;
+            el.height = fitted.h;
+        }
+        return fitted;
+    },
+
     _applyLabelSafeAreaSnap(el, handle) {
         if (!el || !this._labelSnapToSafeAreaEnabled()) return el;
         const api = window.LabelSafeSnap;
@@ -4520,6 +4560,15 @@ ${targetSection}
         el.y = next.y;
         el.width = next.width;
         el.height = next.height;
+        if (this._isCodeElement(el) && window.ScreentraCodeDraw) {
+            const aspect = this._codeElementAspect(el);
+            if (handle && (String(handle).includes('n') || String(handle).includes('s')) && !String(handle).includes('e') && !String(handle).includes('w')) {
+                el.width = el.height * aspect;
+            } else {
+                el.height = el.width / aspect;
+            }
+            this._fitCodeElement(el, true);
+        }
         return el;
     },
 
@@ -5423,6 +5472,7 @@ ${targetSection}
             }, defaults);
             if (type === 'datetime' && !base.props.text) base.props.text = '';
             this._clampLabelElement(base);
+            if (isCode) this._fitCodeElement(base, true);
             return base;
         }
         if (type === 'text') { base.width = 220; base.height = 72; base.props = { text: 'Text box', color: '#ffffff', font_size: 24, align: 'center' }; }
@@ -5432,7 +5482,7 @@ ${targetSection}
         if (type === 'date') { base.width = 210; base.height = 72; base.type = 'variable_text'; base.props = { label: 'Date Text', variable_source: 'date', variable_key: 'full_date', display_mode: 'text', default_text: 'Monday, Jan 1', day_offset: 0, weather_day_offset: 0, color: '#ffffff', font_size: 24, align: 'center' }; }
         if (type === 'image') { base.width = 160; base.height = 110; base.props = { url: '', alt: 'Image', fit: 'contain', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0 }; }
         if (type === 'rectangle') { base.width = 220; base.height = 120; base.props = { color: '#1e293b', opacity: 100, shape: 'rectangle', radius: 0, radius_tl: 0, radius_tr: 0, radius_br: 0, radius_bl: 0 }; }
-        if (type === 'code' || type === 'qr' || type === 'barcode') { base.width = 140; base.height = 140; base.type = 'code'; base.props = { text: type === 'barcode' ? 'ABC-123' : 'SCREENTRA', source: 'static', symbology: type === 'barcode' ? 'code128' : 'qr', color: '#000000', background: '#ffffff', ecc: 'M' }; }
+        if (type === 'code' || type === 'qr' || type === 'barcode') { base.width = 140; base.height = 140; base.type = 'code'; base.props = { text: type === 'barcode' ? 'ABC-123' : 'SCREENTRA', source: 'static', symbology: type === 'barcode' ? 'code128' : 'qr', color: '#000000', background: '#ffffff', ecc: 'M' }; this._fitCodeElement(base, true); }
         return base;
     },
 
@@ -5618,14 +5668,18 @@ ${targetSection}
                 : `position:absolute;left:0;right:0;top:50%;height:${lineThickness}px;margin-top:-${lineThickness / 2}px;background:${esc(rectFill)};opacity:${shapeOpacity};`)
             : `position:absolute;inset:0;background:${esc(rectFill)};opacity:${shapeOpacity};border-radius:${radiusCss};${rectBorder}`;
         const shapeFill = (el.type === 'rectangle' || el.type === 'line') ? `<span class="tpl-visual-shape-fill" style="${lineFillStyle}"></span>` : '';
-        const drawX = x * scale, drawY = y * scale, drawW = (Number(el.width)||120) * scale, drawH = (Number(el.height)||80) * scale;
+        const shown = this._isCodeElement(el) ? this._fitCodeElement(el, false) : { x, y, w: Number(el.width)||120, h: Number(el.height)||80 };
+        const drawX = (this._isCodeElement(el) ? shown.x : x) * scale;
+        const drawY = (this._isCodeElement(el) ? shown.y : y) * scale;
+        const drawW = (this._isCodeElement(el) ? shown.w : (Number(el.width)||120)) * scale;
+        const drawH = (this._isCodeElement(el) ? shown.h : (Number(el.height)||80)) * scale;
         const style = `left:${drawX}px; top:${drawY}px; width:${drawW}px; height:${drawH}px; z-index:${Number(el.z)||0}; border-radius:${radiusCss}; ${colorStyle}`;
         const cls = ['tpl-visual-element', 'output-only', ghost ? 'repeat-ghost' : '', (!ghost && el.id === this._tplSelectedElementId) ? 'selected' : ''].filter(Boolean).join(' ');
         const handles = (!ghost && el.id === this._tplSelectedElementId) ? '<span class="tpl-resize-handle nw" data-resize="nw"></span><span class="tpl-resize-handle n" data-resize="n"></span><span class="tpl-resize-handle ne" data-resize="ne"></span><span class="tpl-resize-handle e" data-resize="e"></span><span class="tpl-resize-handle se" data-resize="se"></span><span class="tpl-resize-handle s" data-resize="s"></span><span class="tpl-resize-handle sw" data-resize="sw"></span><span class="tpl-resize-handle w" data-resize="w"></span>' : '';
         const align = props.align || (labelMode ? 'left' : 'center');
         const justify = align === 'left' ? 'flex-start' : (align === 'right' ? 'flex-end' : 'center');
         const outside = labelMode && this._labelElementOutside(el) ? ' tpl-label-outside' : '';
-        return `<div class="${cls}${outside}" data-el-id="${esc(el.id)}" style="${style}">${shapeFill}<div class="tpl-visual-content" style="justify-content:${justify};text-align:${esc(align)};">${content}</div>${handles}</div>`;
+        return `<div class="${cls}${outside}" data-el-id="${esc(el.id)}" data-el-type="${esc(el.type || '')}" style="${style}">${shapeFill}<div class="tpl-visual-content" style="justify-content:${justify};text-align:${esc(align)};">${content}</div>${handles}</div>`;
     },
 
     _renderTemplateCanvas() {
@@ -5674,12 +5728,40 @@ ${targetSection}
                 this._openTemplateElementsSection();
                 const resizeEdge = e.target?.classList?.contains('tpl-resize-handle') ? (e.target.dataset.resize || e.target.dataset.corner) : null;
                 const startX = e.clientX, startY = e.clientY;
-                const ox = Number(el.x)||0, oy = Number(el.y)||0, ow = Number(el.width)||120, oh = Number(el.height)||80;
+                const shownStart = this._isCodeElement(el) ? this._fitCodeElement(el, false) : null;
+                const ox = shownStart ? shownStart.x : (Number(el.x)||0);
+                const oy = shownStart ? shownStart.y : (Number(el.y)||0);
+                const ow = shownStart ? shownStart.w : (Number(el.width)||120);
+                const oh = shownStart ? shownStart.h : (Number(el.height)||80);
                 const move = (ev) => {
                     App._tplDragging = true;
                     const scale = this._tplCanvasScale();
                     const dx = Math.round((ev.clientX - startX) / scale), dy = Math.round((ev.clientY - startY) / scale);
-                    if (resizeEdge) {
+                    if (dx === 0 && dy === 0) return;
+                    if (this._isCodeElement(el) && window.ScreentraCodeDraw) {
+                        this._fitCodeElement(el, true);
+                        if (resizeEdge) {
+                            const aspect = this._codeElementAspect(el);
+                            const canvas = this._normalTemplateCanvasSize();
+                            let next = ScreentraCodeDraw.resizeLocked(
+                                { x: ox, y: oy, w: ow, h: oh },
+                                resizeEdge, dx, dy, aspect,
+                                { canvas, unit: 'canvas', minW: this._tplIsLabelMode() ? 4 : 12, minH: this._tplIsLabelMode() ? 4 : 8 }
+                            );
+                            next = ScreentraCodeDraw.snapLocked(next, resizeEdge, aspect, {
+                                start: { x: ox, y: oy, w: ow, h: oh },
+                                stepX: this._normalTemplateSnapGrid().enabled ? Math.max(1, Number(this._normalTemplateSnapGrid().snap_size) || 10) : 0,
+                                stepY: this._normalTemplateSnapGrid().enabled ? Math.max(1, Number(this._normalTemplateSnapGrid().snap_size) || 10) : 0,
+                                canvas, unit: 'canvas',
+                                minW: this._tplIsLabelMode() ? 4 : 12,
+                                minH: this._tplIsLabelMode() ? 4 : 8,
+                            });
+                            el.x = next.x; el.y = next.y; el.width = next.w; el.height = next.h;
+                        } else {
+                            el.x = Math.max(0, this._snapTemplateValue(ox + dx));
+                            el.y = Math.max(0, this._snapTemplateValue(oy + dy));
+                        }
+                    } else if (resizeEdge) {
                         if (resizeEdge.includes('e')) el.width = Math.max(12, this._snapTemplateValue(ow + dx));
                         if (resizeEdge.includes('s')) el.height = Math.max(8, this._snapTemplateValue(oh + dy));
                         if (resizeEdge.includes('w')) { const nw = Math.max(12, this._snapTemplateValue(ow - dx)); el.x = Math.max(0, this._snapTemplateValue(ox + (ow - nw))); el.width = nw; }
@@ -5690,6 +5772,7 @@ ${targetSection}
                     if (this._tplIsLabelMode()) {
                         this._applyLabelSafeAreaSnap(el, resizeEdge);
                         this._clampLabelElement(el);
+                        if (this._isCodeElement(el)) this._fitCodeElement(el, true);
                     }
                     this._renderTemplateCanvas(); this._renderTemplateElementProps(); this._updateRawPropsView();
                 };
@@ -5802,15 +5885,22 @@ ${targetSection}
                 const raw = Number.isFinite(v) ? v : fallback;
                 return this._tplIsLabelMode() ? (Math.round(raw * 10) / 10) : raw;
             };
+            const shownPos = this._isCodeElement(el) ? this._fitCodeElement(el, false) : null;
             posBox.innerHTML = `
-              <div class="tpl-element-row"><label>X<input type="number" data-tpl-el="x" value="${pos(el.x, 0)}"></label><label>Y<input type="number" data-tpl-el="y" value="${pos(el.y, 0)}"></label></div>
-              <div class="tpl-element-row"><label>Width<input type="number" data-tpl-el="width" value="${pos(el.width, 120)}"></label><label>Height<input type="number" data-tpl-el="height" value="${pos(el.height, 80)}"></label></div>
+              <div class="tpl-element-row"><label>X<input type="number" data-tpl-el="x" value="${pos(shownPos ? shownPos.x : el.x, 0)}"></label><label>Y<input type="number" data-tpl-el="y" value="${pos(shownPos ? shownPos.y : el.y, 0)}"></label></div>
+              <div class="tpl-element-row"><label>Width<input type="number" data-tpl-el="width" value="${pos(shownPos ? shownPos.w : el.width, 120)}"></label><label>Height<input type="number" data-tpl-el="height" value="${pos(shownPos ? shownPos.h : el.height, 80)}"></label></div>
               <div class="tpl-element-row"><label>Z Layer<input type="number" data-tpl-el="z" value="${Number(el.z)||0}" step="1"></label><span class="tpl-field-help">Higher Z renders in front.</span></div>
             `;
             posBox.querySelectorAll('[data-tpl-el]').forEach(inp => {
                 inp.oninput = () => {
                     const k = inp.dataset.tplEl;
                     el[k] = ['x','y','width','height'].includes(k) ? this._snapTemplateValue(Number(inp.value)||0) : Number(inp.value)||0;
+                    if (this._isCodeElement(el) && (k === 'width' || k === 'height' || k === 'x' || k === 'y')) {
+                        const aspect = this._codeElementAspect(el);
+                        if (k === 'width' || k === 'x') el.height = el.width / aspect;
+                        else if (k === 'height') el.width = el.height * aspect;
+                        this._fitCodeElement(el, true);
+                    }
                     if (this._tplIsLabelMode()) this._clampLabelElement(el);
                     this._renderTemplateCanvas();
                     this._updateRawPropsView && this._updateRawPropsView();
@@ -5860,6 +5950,7 @@ ${targetSection}
                     if (el.props.logo_size != null) el.props.logo_size = Math.min(0.22, Math.max(0.08, Number(el.props.logo_size) || 0.18));
                     if (el.props.logo_url && (el.props.symbology || 'qr') === 'qr') el.props.ecc = 'H';
                     if (el.props.text != null) el.props.content = el.props.text;
+                    if (this._isCodeElement(el)) this._fitCodeElement(el, true);
                     const field = textBox.querySelector('#insp-field');
                     const built = textBox.querySelector('#insp-built');
                     if (el.props.source === 'field' && field && field.value) {
@@ -5892,6 +5983,7 @@ ${targetSection}
                     FileBrowser.open('images', (url) => {
                         el.props.logo_url = url;
                         if ((el.props.symbology || 'qr') === 'qr') el.props.ecc = 'H';
+                        this._fitCodeElement(el, true);
                         this._renderTemplateCanvas();
                         this._renderTemplateElementProps();
                         if (window.TemplatesPage && TemplatesPage.markLabelDirty) TemplatesPage.markLabelDirty();
@@ -5930,6 +6022,9 @@ ${targetSection}
                         el.props[k] = v;
                         if (el.props.logo_size != null) el.props.logo_size = Math.min(0.22, Math.max(0.08, Number(el.props.logo_size) || 0.18));
                         if (el.props.logo_url && (el.props.symbology || 'qr') === 'qr') el.props.ecc = 'H';
+                        if (this._isCodeElement(el) && { symbology: 1, text: 1, quiet_zone: 1, quiet_zone_size: 1, logo_url: 1, logo_size: 1, ecc: 1, source: 1 }[k]) {
+                            this._fitCodeElement(el, true);
+                        }
                         this._renderTemplateCanvas();
                         this._updateRawPropsView && this._updateRawPropsView();
                     };
@@ -5942,6 +6037,7 @@ ${targetSection}
                     FileBrowser.open('images', (url) => {
                         el.props.logo_url = url;
                         if ((el.props.symbology || 'qr') === 'qr') el.props.ecc = 'H';
+                        this._fitCodeElement(el, true);
                         this._renderTemplateCanvas();
                         this._renderTemplateElementProps();
                         this._updateRawPropsView && this._updateRawPropsView();

@@ -33,6 +33,36 @@
     window.removeEventListener('keydown', this._bindKeys);
   };
 
+  CanvasHost.prototype._isCodeWidget = function (w) {
+    const type = w && (w.widget_type || w.type);
+    return !!(root.ScreentraCodeDraw && root.ScreentraCodeDraw.isCodeType(type));
+  };
+
+  CanvasHost.prototype._codePayload = function (w) {
+    const p = (w && w.props) || {};
+    if (root.ElementRegistry && root.ElementRegistry.displayText) return root.ElementRegistry.displayText(p) || p.text || '';
+    return p.text || p.content || '';
+  };
+
+  CanvasHost.prototype._codeAspect = function (w) {
+    if (!this._isCodeWidget(w)) return 1;
+    return root.ScreentraCodeDraw.widgetAspect(w, this.canvas, this.unit === 'percent' ? 'percent' : 'canvas', this._codePayload(w));
+  };
+
+  CanvasHost.prototype._fitCodeWidget = function (w, mutate) {
+    if (!this._isCodeWidget(w) || !root.ScreentraCodeDraw) return w;
+    const fitted = root.ScreentraCodeDraw.fitBox(w, this._codeAspect(w), {
+      canvas: this.canvas,
+      unit: this.unit === 'percent' ? 'percent' : 'canvas',
+      minW: this.minSize,
+      minH: this.minSize,
+    });
+    if (mutate) {
+      w.x = fitted.x; w.y = fitted.y; w.w = fitted.w; w.h = fitted.h;
+    }
+    return fitted;
+  };
+
   CanvasHost.prototype.setDocument = function (doc) {
     this.mode = doc.mode || this.mode;
     this.unit = doc.unit || this.unit;
@@ -118,6 +148,7 @@
 
   CanvasHost.prototype.addWidget = function (widget) {
     this._pushHistory();
+    this._fitCodeWidget(widget, true);
     this.widgets.push(widget);
     this.selectedId = widget.id;
     this.render();
@@ -175,6 +206,12 @@
     if (!w) return;
     this._pushHistory();
     ['x', 'y', 'w', 'h', 'z'].forEach((k) => { if (patch[k] != null) w[k] = Math.round(num(patch[k], w[k]) * 10) / 10; });
+    if (this._isCodeWidget(w) && (patch.w != null || patch.h != null || patch.x != null || patch.y != null)) {
+      const aspect = this._codeAspect(w);
+      if (patch.w != null || patch.x != null) w.h = w.w / aspect;
+      else if (patch.h != null) w.w = w.h * aspect;
+      this._fitCodeWidget(w, true);
+    }
     this._clamp(w);
     this.render();
     this.onChange(this.getWidgets());
@@ -218,10 +255,11 @@
       const node = document.createElement('div');
       node.className = 'canvas-host-widget' + (widget.id === self.selectedId ? ' selected' : '');
       node.dataset.id = widget.id;
-      node.style.left = widget.x + '%';
-      node.style.top = widget.y + '%';
-      node.style.width = widget.w + '%';
-      node.style.height = widget.h + '%';
+      const shown = this._isCodeWidget(widget) ? this._fitCodeWidget(widget, false) : widget;
+      node.style.left = shown.x + '%';
+      node.style.top = shown.y + '%';
+      node.style.width = shown.w + '%';
+      node.style.height = shown.h + '%';
       node.style.zIndex = String(widget.z || 1);
       node.innerHTML = self.renderWidget ? self.renderWidget(widget) : ('<span>' + (widget.widget_type || widget.type || 'widget') + '</span>');
       if (widget.id === self.selectedId) {
@@ -248,12 +286,13 @@
     const same = this._inspectorSel === this.selectedId;
     const snap = same && schema && schema.captureUi ? schema.captureUi(this.inspector) : null;
     const w = this.selected();
+    const shownGeom = w && this._isCodeWidget(w) ? this._fitCodeWidget(w, false) : w;
     const geom = w ? `
       <div class="canvas-host-geom">
-        <label>X <input data-geom="x" type="number" step="0.1" value="${Number(w.x).toFixed(1)}"></label>
-        <label>Y <input data-geom="y" type="number" step="0.1" value="${Number(w.y).toFixed(1)}"></label>
-        <label>W <input data-geom="w" type="number" step="0.1" value="${Number(w.w).toFixed(1)}"></label>
-        <label>H <input data-geom="h" type="number" step="0.1" value="${Number(w.h).toFixed(1)}"></label>
+        <label>X <input data-geom="x" type="number" step="0.1" value="${Number(shownGeom.x).toFixed(1)}"></label>
+        <label>Y <input data-geom="y" type="number" step="0.1" value="${Number(shownGeom.y).toFixed(1)}"></label>
+        <label>W <input data-geom="w" type="number" step="0.1" value="${Number(shownGeom.w).toFixed(1)}"></label>
+        <label>H <input data-geom="h" type="number" step="0.1" value="${Number(shownGeom.h).toFixed(1)}"></label>
         <label>Z <input data-geom="z" type="number" step="1" value="${w.z || 0}"></label>
         <div class="canvas-host-actions">
           <button type="button" data-align="left">Left</button>
@@ -294,7 +333,8 @@
     this.onSelect(w);
     const board = this.stage.querySelector('.canvas-host-board');
     const rect = board.getBoundingClientRect();
-    this._drag = { id, handle, ox: e.clientX, oy: e.clientY, sx: w.x, sy: w.y, sw: w.w, sh: w.h, rect, moved: false };
+    const shown = this._isCodeWidget(w) ? this._fitCodeWidget(w, false) : w;
+    this._drag = { id, handle, ox: e.clientX, oy: e.clientY, sx: shown.x, sy: shown.y, sw: shown.w, sh: shown.h, rect, moved: false };
     const move = (ev) => this._move(ev);
     const up = () => {
       window.removeEventListener('pointermove', move);
@@ -319,9 +359,17 @@
     const dx = ((ev.clientX - d.ox) / d.rect.width) * 100;
     const dy = ((ev.clientY - d.oy) / d.rect.height) * 100;
     if (Math.abs(dx) + Math.abs(dy) > 0.2) d.moved = true;
+    if (d.moved && this._isCodeWidget(w)) this._fitCodeWidget(w, true);
     if (!d.handle) {
       const snapped = this._snapMove(w, d.sx + dx, d.sy + dy);
       w.x = snapped.x; w.y = snapped.y;
+    } else if (this._isCodeWidget(w) && root.ScreentraCodeDraw) {
+      const next = root.ScreentraCodeDraw.resizeLocked(
+        { x: d.sx, y: d.sy, w: d.sw, h: d.sh },
+        d.handle, dx, dy, this._codeAspect(w),
+        { canvas: this.canvas, unit: this.unit === 'percent' ? 'percent' : 'canvas', minW: this.minSize, minH: this.minSize }
+      );
+      w.x = next.x; w.y = next.y; w.w = next.w; w.h = next.h;
     } else {
       let x = d.sx, y = d.sy, ww = d.sw, hh = d.sh;
       if (d.handle.includes('e')) ww = d.sw + dx;
@@ -331,6 +379,7 @@
       w.x = x; w.y = y; w.w = ww; w.h = hh;
     }
     this._clamp(w);
+    if (this._isCodeWidget(w)) this._fitCodeWidget(w, true);
     const node = this.stage.querySelector('.canvas-host-widget[data-id="' + w.id + '"]');
     if (node) {
       node.style.left = w.x + '%'; node.style.top = w.y + '%';

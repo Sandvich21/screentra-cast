@@ -1729,6 +1729,51 @@ const Editor = {
     };
   },
 
+  _codeCanvasSize() {
+    const previewFrame = (typeof RipleyInteractive !== 'undefined') ? this._previewViewport() : null;
+    if (previewFrame) return { width: previewFrame.width, height: previewFrame.height };
+    const portrait = this.currentLayout && this.currentLayout.canvas_orientation === 'portrait';
+    return portrait ? { width: 1080, height: 1920 } : { width: 1920, height: 1080 };
+  },
+
+  _isCodeWidget(w) {
+    const type = w && (w.type || w.widget_type);
+    return !!(window.ScreentraCodeDraw && ScreentraCodeDraw.isCodeType(type));
+  },
+
+  _codePayload(w) {
+    const p = (w && w.props) || {};
+    if (window.ElementRegistry && ElementRegistry.displayText) return ElementRegistry.displayText(p) || p.text || '';
+    return p.text || p.content || '';
+  },
+
+  _codeBoxAspect(w) {
+    if (!this._isCodeWidget(w) || !window.ScreentraCodeDraw) return 1;
+    return ScreentraCodeDraw.widgetAspect(w, this._codeCanvasSize(), 'percent', this._codePayload(w));
+  },
+
+  _fitCodeBox(box, w) {
+    if (!this._isCodeWidget(w) || !window.ScreentraCodeDraw) return box;
+    return ScreentraCodeDraw.fitBox(box, this._codeBoxAspect(w), {
+      canvas: this._codeCanvasSize(),
+      unit: 'percent',
+      minW: 6,
+      minH: 5,
+    });
+  },
+
+  _commitCodeFit(w) {
+    if (!this._isCodeWidget(w)) return false;
+    const box = this._keyboardEditBox(w);
+    const fitted = this._fitCodeBox(box, w);
+    if (!ScreentraCodeDraw.boxesDiffer(box, fitted)) return false;
+    box.x = fitted.x;
+    box.y = fitted.y;
+    box.w = fitted.w;
+    box.h = fitted.h;
+    return true;
+  },
+
   _keyboardMotionMs() {
     const dock = this._keyboardDock();
     if (dock.animate === false) return 0;
@@ -2053,6 +2098,13 @@ const Editor = {
     let y = Math.max(0, Math.min(100, Number(useOpen ? (w.props.open_state.y ?? w.y) : w.y) || 0));
     let drawWidth = useOpen ? openWidth : width;
     let drawHeight = useOpen ? openHeight : height;
+    if (this._isCodeWidget(w)) {
+      const fitted = this._fitCodeBox({ x, y, w: drawWidth, h: drawHeight }, w);
+      x = fitted.x;
+      y = fitted.y;
+      drawWidth = fitted.w;
+      drawHeight = fitted.h;
+    }
     const previewOpen = this._keyboardShownOpen();
     const isKeyboard = (w.type || w.widget_type) === 'keyboard';
     const sharedInteractive = typeof RipleyInteractive !== 'undefined' && ['button', 'dropdown', 'radio', 'checkbox', 'checkbox-list', 'textbox', 'directory-person', 'keyboard', 'scanner-input'].includes(w.type);
@@ -3056,23 +3108,30 @@ const Editor = {
         } else if (e.target.classList.contains('resize-handle') || e.target.classList.contains('interactive-widget-label-arrow')) {
           const resizeHandles = ['nw','ne','sw','se','n','e','s','w'];
           const side = [...e.target.classList].find(c => resizeHandles.includes(c)) || 'se';
-          const g = this.displayBox(w);
+          const raw = this.displayBox(w);
+          const g = this._isCodeWidget(w) ? this._fitCodeBox(raw, w) : raw;
           this.resizeState = {
             id, side,
             startX: e.clientX, startY: e.clientY,
             x: g.x || 0, y: g.y || 0,
             w: g.w || 20, h: g.h || 10,
             rect,
+            codeOrig: this._isCodeWidget(w) ? { x: raw.x, y: raw.y, w: raw.w, h: raw.h } : null,
           };
         } else {
           const group = ids.length > 1
             ? ids.map(gid => this.currentLayout?.widgets?.find(x => x.id === gid)).filter(Boolean).map(g => {
-                const b = this.displayBox(g);
+                const raw = this.displayBox(g);
+                const b = this._isCodeWidget(g) ? this._fitCodeBox(raw, g) : raw;
                 return { id: g.id, x: Number(b.x) || 0, y: Number(b.y) || 0, w: Number(b.w) || 0, h: Number(b.h) || 0 };
               })
             : null;
-          const g = this.displayBox(w);
-          this.dragState = { id, startX: e.clientX, startY: e.clientY, x: g.x || 0, y: g.y || 0, rect, group };
+          const raw = this.displayBox(w);
+          const g = this._isCodeWidget(w) ? this._fitCodeBox(raw, w) : raw;
+          this.dragState = {
+            id, startX: e.clientX, startY: e.clientY, x: g.x || 0, y: g.y || 0, rect, group,
+            codeOrig: this._isCodeWidget(w) ? { x: raw.x, y: raw.y, w: raw.w, h: raw.h } : null,
+          };
         }
         node.setPointerCapture(e.pointerId);
         this.renderProps();
@@ -3102,6 +3161,7 @@ const Editor = {
         let dy = ((e.clientY - s.startY) / s.rect.height) * 100;
         if (!s.moved && Math.abs(e.clientX - s.startX) < 2 && Math.abs(e.clientY - s.startY) < 2) return;
         s.moved = true;
+        if (this._isCodeWidget(w)) this._commitCodeFit(w);
         const box = this._keyboardEditBox(w);
         if (box !== w && box.hidden) box.hidden = false;
         const snap = this._tplSnapGrid || { enabled: true, visible: true, size: 10, snap_size: 10 };
@@ -3141,7 +3201,26 @@ const Editor = {
           box.y = ny;
         } else if (this.resizeState?.id === id) {
           const c = s.side || 'se';
-          if (c === 'nw') {
+          if (this._isCodeWidget(w) && window.ScreentraCodeDraw) {
+            const aspect = this._codeBoxAspect(w);
+            let next = ScreentraCodeDraw.resizeLocked(s, c, dx, dy, aspect, {
+              canvas: this._codeCanvasSize(), unit: 'percent', minW: 6, minH: 5,
+            });
+            if (snap.enabled) {
+              const gridCellX = (snap.size / s.rect.width) * 100;
+              const gridCellY = (snap.size / s.rect.height) * 100;
+              const threshX = (snap.snap_size / s.rect.width) * 100;
+              const threshY = (snap.snap_size / s.rect.height) * 100;
+              if (c.includes('w') || c === 'w') next.x = this.snapToGrid(next.x, gridCellX, threshX);
+              if (c.includes('e') || c === 'e') next.w = Math.max(6, this.snapToGrid(next.x + next.w, gridCellX, threshX) - next.x);
+              if (c.includes('n') || c === 'n') next.y = this.snapToGrid(next.y, gridCellY, threshY);
+              if (c.includes('s') || c === 's') next.h = Math.max(5, this.snapToGrid(next.y + next.h, gridCellY, threshY) - next.y);
+              next = ScreentraCodeDraw.snapLocked(next, c, aspect, {
+                start: s, canvas: this._codeCanvasSize(), unit: 'percent', minW: 6, minH: 5,
+              });
+            }
+            box.x = next.x; box.y = next.y; box.w = next.w; box.h = next.h;
+          } else if (c === 'nw') {
             const nx0 = Math.max(0, Math.min(s.x + s.w - 6, s.x + dx));
             const ny0 = Math.max(0, Math.min(s.y + s.h - 5, s.y + dy));
             const gridCellX = snap.enabled ? (snap.size / s.rect.width) * 100 : 0;
@@ -3420,6 +3499,7 @@ const Editor = {
     const id = this.uid();
     const w = this.makeLayoutWidget(widgetType, id, x, y);
     if (palette && palette.props) w.props = { ...w.props, ...palette.props };
+    if (this._isCodeWidget(w)) this._commitCodeFit(w);
     const existingZ = (this.currentLayout.widgets || []).reduce((max, item) => Math.max(max, Number(item.z) || 0), -1);
     w.z = existingZ + 1;
     (this.currentLayout.widgets = this.currentLayout.widgets || []).push(w);
@@ -5301,7 +5381,7 @@ const Editor = {
     // immediate (no confirm) per the editor UI; Duplicate offsets by +2
     // in both axes so the copy is visibly distinct from the source.
     const wTypeLabel = w.type === 'data-table-display' && p.editable ? 'Data-table' : (this.getWidgetLabel ? this.getWidgetLabel(w.type) : w.type);
-    const geom = this.displayBox(w);
+    const geom = this._isCodeWidget(w) ? Object.assign({}, this.displayBox(w), this._fitCodeBox(this.displayBox(w), w)) : this.displayBox(w);
     const openHide = this._keyboardEditingOpen()
       ? `<div class="prop-group"><label style="display:flex;align-items:center;gap:.5rem;cursor:pointer;"><input type="checkbox" data-open-hidden ${geom.hidden ? 'checked' : ''}> <span>Hide while the keyboard is open</span></label><small class="tpl-field-help" style="display:block;color:#888;">This applies only to the keyboard-open arrangement. The closed layout is unchanged.</small></div>`
       : '';
@@ -5663,9 +5743,12 @@ const Editor = {
           live.props.radius_bl = radius;
         }
         this.selectedWidget = live;
+        if (this._isCodeWidget(live) && { symbology: 1, text: 1, quiet_zone: 1, quiet_zone_size: 1, logo_url: 1, logo_size: 1, ecc: 1, source: 1, field_key: 1, prefix: 1, suffix: 1 }[k]) {
+          this._commitCodeFit(live);
+        }
         this.saveCurrent();
         this.renderCanvas();
-        if ({ action: 1, print_target: 1, print_template_id: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1, options_from: 1, options_table_id: 1, options_filter_mode: 1, options_filled_key: 1, options_hide_filled: 1, options_filter_op: 1, options_filter_value: 1, options_filter_invert: 1, lookup_filter_key: 1, lookup_filter_op: 1, lookup_filter_value: 1, lookup_filter_invert: 1, source_type: 1 }[k]) this.renderProps();
+        if ({ action: 1, print_target: 1, print_template_id: 1, expiry_action: 1, shape_mode: 1, text_shadow_enabled: 1, text_outline_enabled: 1, web_type: 1, mode: 1, appearance: 1, open_table_id: 1, options_from: 1, options_table_id: 1, options_filter_mode: 1, options_filled_key: 1, options_hide_filled: 1, options_filter_op: 1, options_filter_value: 1, options_filter_invert: 1, lookup_filter_key: 1, lookup_filter_op: 1, lookup_filter_value: 1, lookup_filter_invert: 1, source_type: 1, symbology: 1 }[k]) this.renderProps();
       };
     });
     E.props.querySelectorAll('[data-goto-widget]').forEach((btn) => {
@@ -6042,6 +6125,7 @@ const Editor = {
         live.props = live.props || {};
         live.props.logo_url = url;
         if ((live.props.symbology || 'qr') === 'qr') live.props.ecc = 'H';
+        this._commitCodeFit(live);
         this.selectedWidget = live;
         this.saveCurrent();
         this.renderCanvas();
@@ -6118,6 +6202,14 @@ const Editor = {
           const box = this._keyboardEditBox(live);
           box[k] = value;
           if (box !== live) box.hidden = false;
+        }
+        if (this._isCodeWidget(live) && (k === 'w' || k === 'h' || k === 'x' || k === 'y')) {
+          const box = this._keyboardEditBox(live);
+          const aspect = this._codeBoxAspect(live);
+          if (k === 'w' || k === 'x') box.h = box.w / aspect;
+          else if (k === 'h') box.w = box.h * aspect;
+          const fitted = ScreentraCodeDraw.fitBox(box, aspect, { canvas: this._codeCanvasSize(), unit: 'percent', minW: 6, minH: 5 });
+          box.x = fitted.x; box.y = fitted.y; box.w = fitted.w; box.h = fitted.h;
         }
         this.selectedWidget = live;
         this.saveCurrent();

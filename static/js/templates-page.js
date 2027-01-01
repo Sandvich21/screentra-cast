@@ -618,6 +618,9 @@
       const logo = document.getElementById('insp-logo'); if (logo) p.logo_url = logo.value;
       const logoSize = document.getElementById('insp-logo-size'); if (logoSize) p.logo_size = Math.min(0.22, Number(logoSize.value || 0.18));
       if (p.logo_url && (p.symbology || 'qr') === 'qr') p.ecc = 'H';
+      if (S.host && window.ScreentraCodeDraw && ScreentraCodeDraw.isCodeType(w.widget_type || w.type)) {
+        S.host._fitCodeWidget(w, true);
+      }
       const prevSource = p.source || 'static';
       const sourceSel = document.getElementById('insp-source'); if (sourceSel) p.source = sourceSel.value;
       if (S.current && S.current.type === 'hall_pass') {

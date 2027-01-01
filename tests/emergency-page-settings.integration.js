@@ -23,11 +23,11 @@ assert(index.includes('id="emergency-page-disabled"'), 'admin disabled message')
 assert(index.includes('disabled in Settings'), 'admin disabled copy');
 assert(index.includes('id="page-not-found"'), 'not-found page for other roles');
 assert(index.includes('id="auth-setup-show-emergency"'), 'first-run setup checkbox');
-assert(index.includes('app.js?v=20270101-approvals-nav'), 'app.js cache bust');
+assert(index.includes('app.js?v=20270101-approvals-nav-code-aspect'), 'app.js cache bust');
 assert(index.includes('api.js?v=20261230-emergency-page'), 'api.js cache bust');
 assert(index.includes('permissions.js?v=20270101-approvals-nav'), 'permissions.js cache bust');
 assert(index.includes('auth.js?v=20261230-emergency-page'), 'auth.js cache bust');
-assert(index.includes('main.css?v=20261230-emergency-page'), 'main.css cache bust');
+assert(index.includes('main.css?v=20270101-code-aspect'), 'main.css cache bust');
 
 assert.match(api, /\/api\/settings/);
 assert.match(api, /getSettings/);

@@ -15,7 +15,7 @@ const schemaSrc = read('static/js/inspector-schema.js');
 const player = read('static/js/player.js');
 const widgets = read('static/js/interactive-widgets.js');
 
-assert.match(index, /editor\.js\?v=20270101-approvals-nav/);
+assert.match(index, /editor\.js\?v=20270101-approvals-nav-code-aspect/);
 assert.match(index, /editor-data\.js\?v=20261230-print-label/);
 assert.match(index, /inspector-schema\.js\?v=20261231-inspector-logo/);
 assert.match(read('static/player.html'), /player\.js\?v=20270101-line-color/);
