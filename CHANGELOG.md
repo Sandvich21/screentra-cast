@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **Approvals nav appears only when approvals are in use.** The Approvals sidebar item and page show when any layout approval setting has **Require approval**, or when a pending approval request exists. Contributor publishes still create requests even with no setting, and those pending requests keep the page visible. `GET /api/me` returns `approvals_enabled` (settings or any pending request) and `approvals_visible` (this signed-in user can use the page: a requiring setting, or a pending request on a layout they can see). Viewers and operators stay off the page. Direct `#approvals` / `?page=approvals` links, and a saved last page of `approvals`, fall back to the Layout Editor when the page is hidden. Saving approval settings, submitting, withdrawing, approving, or rejecting refreshes the nav. The Layout approvals card on System stays available to administrators so approvals can be turned on. No migration.
+
 ### Fixed
 
 - **Inspector stays put while a property is edited.** Changing Shape line thickness, or any other inspector field that rebuilds the panel, no longer closes the section being edited, jumps back to Position & Size, or drops scroll and focus. The layout editor, label/template visual builder, and Templates canvas inspector restore the open sections after a re-render of the same selection.

@@ -37,6 +37,7 @@
       if (page === 'system' && state.role === 'contributor') allowed = false;
       if (page === 'schedules' && !can('manage_schedules') && state.role === 'contributor') allowed = false;
       if (page === 'approvals') allowed = can('approve_layouts') || can('submit_layout_approval') || can('manage_layouts');
+      if (page === 'approvals' && root.ApprovalsPageSettings && root.ApprovalsPageSettings.visible === false) allowed = false;
       if (page === 'emergency' && root.EmergencyPageSettings && root.EmergencyPageSettings.enabled === false) allowed = false;
       link.hidden = !allowed;
       link.style.display = allowed ? '' : 'none';
@@ -83,7 +84,17 @@
       state.scopes = Array.isArray(payload.scopes) ? payload.scopes : [];
       state.capabilities = Array.isArray(payload.capabilities) ? payload.capabilities : [];
       state.unrestricted = !!payload.unrestricted;
+      state.approvalsEnabled = payload.approvals_enabled === true;
+      state.approvalsVisible = payload.approvals_visible !== false;
       state.loaded = true;
+      if (typeof window !== 'undefined') {
+        window.ApprovalsPageSettings = {
+          enabled: payload.approvals_enabled === true,
+          visible: payload.approvals_visible !== false,
+          approvals_enabled: payload.approvals_enabled === true,
+          approvals_visible: payload.approvals_visible !== false,
+        };
+      }
       if (typeof window !== 'undefined') {
         window.Auth = window.Auth || {};
         window.Auth.role = state.role;
