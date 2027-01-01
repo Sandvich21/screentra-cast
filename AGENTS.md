@@ -118,6 +118,11 @@ The temporary legacy `update_client` bridge in `src/api.rs` omits
 `command_id` and `expires_at` for players older than `0.1.22-rc.25`. **Remove
 that bridge in 0.1.23.**
 
+The office-print PDF gate in `src/printing/jobs.rs` withholds PDF jobs from
+players that only understand `png_base64`. Current RC players still report
+`0.1.22-rc.N`, so an updated helper claims with `office_print=1`. **Remove
+that gate in 0.1.23.** Do not remove it before then.
+
 Layout payloads are ordinary JSON. Older players **ignore unknown widget
 properties** (see `docs/show-on-trigger.md`). New layout fields must be
 ignorable; they must not be required for older players to keep showing the
