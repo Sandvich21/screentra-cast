@@ -14,4 +14,4 @@ For example, show **Asset** and **Room** from an inventory table, filtered to **
 
 The widget shows up to 25 matching rows, most recent first, in an Excel-style grid with cell borders, a sticky header, and alternating row shading. A **Display only** table never shows editors, does not select rows, and does not offer interactive data links. An interactive **Data table** looks like the same grid until a user taps an editable cell; Enter, blur, or a drop-down/checkbox change saves that one column, and Escape cancels. An online player refreshes the widget about every 30 seconds. Hidden and personal fields cannot be displayed or used as filters, sensitive tables are not available, and deleted rows are excluded. No row data is stored for offline display; the cached player shows a connection-required message instead.
 
-Saved layouts keep the stored type `data-table-display`. Migration `0050_data_table_display_only` marks former Data-table display widgets as Display only.
+Saved layouts keep the stored type `data-table-display`. Migration `0051_data_table_display_only` marks former Data-table display widgets as Display only.

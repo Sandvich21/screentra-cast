@@ -1393,7 +1393,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
     }
 
     #[tokio::test]
-    async fn migration_0050_marks_data_table_display_widgets_display_only() {
+    async fn migration_0051_marks_data_table_display_widgets_display_only() {
         let db = crate::test_db::store().await;
         let versions: Vec<String> = db
             .db()
@@ -1406,7 +1406,7 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
             .map(|row| row.get(0))
             .collect();
         assert!(
-            versions.iter().any(|v| v == "0050_data_table_display_only"),
+            versions.iter().any(|v| v == "0051_data_table_display_only"),
             "{versions:?}"
         );
         sql(
@@ -1426,9 +1426,9 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         db.db()
             .await
             .unwrap()
-            .batch_execute(include_str!("../migrations/postgres/0050_data_table_display_only.sql"))
+            .batch_execute(include_str!("../migrations/postgres/0051_data_table_display_only.sql"))
             .await
-            .expect("0050 is idempotent");
+            .expect("0051 is idempotent");
         let display_props: String = db
             .db()
             .await

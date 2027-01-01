@@ -36,8 +36,8 @@ assert.match(editorSrc, /Display only/);
 assert.match(playerSrc, /data-table-display-only/);
 assert.match(playerSrc, /p\.display_only/);
 assert.match(schemaSrc, /display_only/);
-assert.match(read('migrations/postgres/0050_data_table_display_only.sql'), /display_only/);
-assert.match(read('src/postgres.rs'), /0050_data_table_display_only/);
+assert.match(read('migrations/postgres/0051_data_table_display_only.sql'), /display_only/);
+assert.match(read('src/postgres.rs'), /0051_data_table_display_only/);
 
 const dataSandbox = {
   Editor: { renderLayoutCanvasProperties() {}, currentLayout: { interactive: false } },
