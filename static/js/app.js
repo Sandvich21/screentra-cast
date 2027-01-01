@@ -4656,6 +4656,7 @@ ${targetSection}
             if (section.dataset.tplCollapseWired) return;
             section.dataset.tplCollapseWired = '1';
             section.addEventListener('toggle', () => {
+                if (this._tplInspectorRestoring) return;
                 if (!section.open) return;
                 document.querySelectorAll('#tpl-page-block-editor .tpl-prop-section[open]').forEach(other => {
                     if (other !== section) other.open = false;
@@ -5650,6 +5651,11 @@ ${targetSection}
     _renderTemplateElementProps() {
         const el = this._selectedTemplateElement();
         const noElMsg = '<div class="tpl-element-empty">No element selected. Drag an element into the preview or click an existing element to edit it.</div>';
+        const inspectorRoot = document.getElementById('tpl-element-sections') || document.getElementById('tpl-page-block-editor');
+        const sameElement = !!(el && this._tplInspectorElId === el.id);
+        const schema = window.InspectorSchema;
+        const snap = sameElement && schema && schema.captureUi ? schema.captureUi(inspectorRoot) : null;
+        this._tplInspectorSame = sameElement;
 
         // Helper: clear a container and optionally set its innerHTML
         function clear(container, html) {
@@ -5660,6 +5666,8 @@ ${targetSection}
         // Helper: open/close <details> by element ID
         function setDetailsOpen(id, open) {
             if (App._tplDragging) return;
+            // Property edits rebuild the fields; keep the sections the user already opened.
+            if (App._tplInspectorSame) return;
             const d = document.getElementById(id);
             if (d) d.open = open;
         }
@@ -5689,6 +5697,7 @@ ${targetSection}
             const topDelOff = document.getElementById('tpl-el-top-delete');
             if (topDupOff) topDupOff.disabled = true;
             if (topDelOff) topDelOff.disabled = true;
+            this._tplInspectorElId = null;
             return;
         }
 
@@ -6224,6 +6233,13 @@ ${targetSection}
                 this._updateRawPropsView && this._updateRawPropsView();
                 this._renderTemplateElementProps();
             };
+        }
+        this._tplInspectorElId = el ? el.id : null;
+        if (snap && schema && schema.restoreUi) {
+            this._tplInspectorRestoring = true;
+            schema.restoreUi(inspectorRoot, snap);
+            const self = this;
+            setTimeout(() => { self._tplInspectorRestoring = false; }, 0);
         }
     },
 

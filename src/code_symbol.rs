@@ -617,6 +617,27 @@ fn decode_logo_luma(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     Ok((w, h, luma))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogoBox {
+    pub knockout: i32,
+    pub margin: i32,
+    pub inner: i32,
+}
+
+/// Knock-out is `logo_size` of the symbol. The image is fitted inside that
+/// box with a small margin, keeping aspect ratio.
+pub fn logo_box(side: i32, logo_size: f64) -> LogoBox {
+    let frac = logo_size.clamp(0.08, LOGO_MAX_FRACTION);
+    let knockout = ((side.max(1) as f64) * frac).round().max(1.0) as i32;
+    let margin = ((knockout as f64) * 0.08).round().max(1.0) as i32;
+    let inner = (knockout - margin * 2).max(1);
+    LogoBox {
+        knockout,
+        margin,
+        inner,
+    }
+}
+
 fn blit_logo(
     canvas: &mut [u8],
     cw: u32,
@@ -628,13 +649,11 @@ fn blit_logo(
     logo: &[u8],
 ) -> Result<(), String> {
     let (lw, lh, luma) = decode_logo_luma(logo)?;
-    let logo_side = ((side as f64) * spec.logo_size).round() as i32;
-    let pad = ((side as f64) / 29.0).round().max(2.0) as i32;
-    let box_side = logo_side + pad * 2;
-    let lx = ox + (side - box_side) / 2;
-    let ly = oy + (side - box_side) / 2;
-    for dy in 0..box_side {
-        for dx in 0..box_side {
+    let placed = logo_box(side, spec.logo_size);
+    let lx = ox + (side - placed.knockout) / 2;
+    let ly = oy + (side - placed.knockout) / 2;
+    for dy in 0..placed.knockout {
+        for dx in 0..placed.knockout {
             let px = lx + dx;
             let py = ly + dy;
             if px < 0 || py < 0 || px >= cw as i32 || py >= ch as i32 {
@@ -643,12 +662,25 @@ fn blit_logo(
             canvas[(py as u32 * cw + px as u32) as usize] = 255;
         }
     }
-    let ix = lx + pad;
-    let iy = ly + pad;
-    for dy in 0..logo_side {
-        for dx in 0..logo_side {
-            let sx = (dx as u32 * lw / logo_side.max(1) as u32).min(lw.saturating_sub(1));
-            let sy = (dy as u32 * lh / logo_side.max(1) as u32).min(lh.saturating_sub(1));
+    let (fit_w, fit_h) = if lw == 0 || lh == 0 {
+        (placed.inner, placed.inner)
+    } else if lw >= lh {
+        (
+            placed.inner,
+            ((placed.inner as i64 * lh as i64) / lw as i64).max(1) as i32,
+        )
+    } else {
+        (
+            ((placed.inner as i64 * lw as i64) / lh as i64).max(1) as i32,
+            placed.inner,
+        )
+    };
+    let ix = lx + placed.margin + (placed.inner - fit_w) / 2;
+    let iy = ly + placed.margin + (placed.inner - fit_h) / 2;
+    for dy in 0..fit_h {
+        for dx in 0..fit_w {
+            let sx = (dx as u32 * lw / fit_w.max(1) as u32).min(lw.saturating_sub(1));
+            let sy = (dy as u32 * lh / fit_h.max(1) as u32).min(lh.saturating_sub(1));
             let v = luma[(sy * lw + sx) as usize];
             let px = ix + dx;
             let py = iy + dy;
@@ -1055,6 +1087,21 @@ mod tests {
             Some(&png),
         ).unwrap();
         assert!(canvas.contains(&0), "printed canvas should include the thresholded logo");
+    }
+
+    #[test]
+    fn logo_box_matches_chosen_size_with_inner_margin() {
+        let placed = logo_box(200, 0.18);
+        assert_eq!(placed.knockout, 36);
+        assert_eq!(placed.margin, 3);
+        assert_eq!(placed.inner, 30);
+        let capped = logo_box(200, 0.22);
+        assert_eq!(capped.knockout, 44);
+        assert!(capped.inner < capped.knockout);
+        assert!(capped.inner > placed.inner);
+        let wide = logo_box(100, 0.18);
+        assert_eq!(wide.knockout, 18);
+        assert!(wide.inner >= 14, "logo should fill most of the knock-out");
     }
 
     #[test]

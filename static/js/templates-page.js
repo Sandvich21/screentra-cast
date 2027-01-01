@@ -501,6 +501,10 @@
   function renderModeInspector() {
     const box = document.getElementById('templates-inspector');
     if (!box || !S.host) return;
+    const selectedId = S.host.selectedId;
+    const same = S._inspectorSel === selectedId;
+    const schema = window.InspectorSchema;
+    const snap = same && schema && schema.captureUi ? schema.captureUi(box) : null;
     const w = S.host.selected();
     let extra = '<div data-mode-inspector></div>';
     if (w && S.current && S.current.type === 'label') {
@@ -576,6 +580,8 @@
     box.appendChild(geomHost);
     box.insertAdjacentHTML('beforeend', extra);
     bindInspectorFields();
+    S._inspectorSel = selectedId;
+    if (snap && schema && schema.restoreUi) schema.restoreUi(box, snap);
   }
 
   function bindInspectorFields() {

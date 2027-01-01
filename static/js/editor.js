@@ -4283,6 +4283,14 @@ const Editor = {
   renderProps() {
     const E = this.el;
     if (!E.props) return;
+    const widgetId = this.selectedWidget && this.selectedWidget.id;
+    const pane = this.paneMode || 'widget';
+    const sameView = this._inspectorUiWidgetId === widgetId && this._inspectorUiPane === pane;
+    this._inspectorUiSnap = sameView && window.InspectorSchema && InspectorSchema.captureUi
+      ? InspectorSchema.captureUi(E.props)
+      : null;
+    this._inspectorUiWidgetId = widgetId || null;
+    this._inspectorUiPane = pane;
     // Clear the panel and write the mode selector as the first child.
     E.props.innerHTML = this._buildPaneSelectorHtml();
     this._wirePaneSelector();
@@ -4336,10 +4344,16 @@ const Editor = {
 
   _finishProps() {
     this._updateKeyboardToolbar();
-    if (!this._scrollKeyboardSection) return;
-    this._scrollKeyboardSection = false;
-    const section = this.el?.props?.querySelector('[data-keyboard-section]');
-    if (section && section.scrollIntoView) section.scrollIntoView({ block: 'nearest' });
+    if (this._scrollKeyboardSection) {
+      this._scrollKeyboardSection = false;
+      const section = this.el?.props?.querySelector('[data-keyboard-section]');
+      if (section && section.scrollIntoView) section.scrollIntoView({ block: 'nearest' });
+    }
+    const snap = this._inspectorUiSnap;
+    this._inspectorUiSnap = null;
+    if (snap && window.InspectorSchema && InspectorSchema.restoreUi && this.el && this.el.props) {
+      InspectorSchema.restoreUi(this.el.props, snap);
+    }
   },
 
   renderLayoutSlideshowProperties() {
