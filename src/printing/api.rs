@@ -26,6 +26,7 @@ where
         .route("/api/label-sizes/{id}", get(get_size).patch(patch_size).delete(delete_size))
         .route("/api/printers", get(list_printers).post(add_printer))
         .route("/api/printers/scan", post(scan_printers))
+        .route("/api/printers/probe", post(probe_printer))
         .route("/api/printers/{id}", get(get_printer).patch(patch_printer).delete(delete_printer))
         .route("/api/printers/{id}/test-print", post(test_print))
         .route("/api/label-templates", get(list_templates).post(create_template))
@@ -221,6 +222,10 @@ struct AddPrinter {
     model: Option<String>,
     vendor_id: Option<String>,
     product_id: Option<String>,
+    kind: Option<String>,
+    connection: Option<String>,
+    uri: Option<String>,
+    capabilities: Option<Value>,
 }
 
 async fn add_printer(State(repo): State<ClientRepository>, principal: Option<Extension<AuthenticatedPrincipal>>, Json(body): Json<AddPrinter>) -> Response {
@@ -229,15 +234,57 @@ async fn add_printer(State(repo): State<ClientRepository>, principal: Option<Ext
     if let Some(row) = existing.first() {
         return jobs::get_printer(&repo, &row[0].s()).await.ok().flatten().map(|p| Json(p).into_response()).unwrap_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "printer missing"));
     }
+    let kind = crate::printing::normalize_printer_kind(body.kind.as_deref().unwrap_or(crate::printing::PRINTER_KIND_QL));
     let id = store::new_id();
     let stamp = now();
-    if let Err(e) = x(&repo, "INSERT INTO printers (id, client_id, connection, vendor_id, product_id, model, serial, status, auto_cut, cut_every, enabled, kind, created_at, updated_at) VALUES (?1,?2,'usb',?3,?4,?5,?6,'offline',true,1,true,?7,?8,?8)", &[
+    if kind == crate::printing::PRINTER_KIND_STANDARD {
+        let uri = match body.uri.as_deref().map(crate::printing::ipp::validate_printer_uri) {
+            Some(Ok(uri)) => uri,
+            Some(Err(e)) => return err(StatusCode::BAD_REQUEST, e),
+            None => return err(StatusCode::BAD_REQUEST, "standard printers need an ipp or ipps URI"),
+        };
+        let connection = match body.connection.as_deref().unwrap_or("network") {
+            "usb" => "usb",
+            _ => "network",
+        };
+        let capabilities = crate::printing::ipp::capabilities_from_report(body.capabilities.as_ref().unwrap_or(&json!({})));
+        let default_media = crate::printing::ipp::media_default(&capabilities);
+        let color = capabilities["color_supported"].as_bool().unwrap_or(false);
+        let duplex = capabilities["duplex_supported"].as_bool().unwrap_or(false);
+        if let Err(e) = x(&repo, "INSERT INTO printers (id, client_id, connection, model, serial, status, auto_cut, cut_every, enabled, kind, uri, capabilities_json, default_media, color_supported, duplex_supported, created_at, updated_at) VALUES (?1,?2,?3,?4,?5,'offline',false,1,true,?6,?7,?8,?9,(?10='true'),(?11='true'),?12,?12)", &[
+            DVal::t(&id), DVal::t(&body.client_id), DVal::t(connection),
+            DVal::ot(body.model.as_deref()), DVal::t(&body.serial),
+            DVal::t(kind), DVal::t(&uri), DVal::t(capabilities.to_string()), DVal::t(default_media),
+            DVal::t(if color { "true" } else { "false" }), DVal::t(if duplex { "true" } else { "false" }),
+            DVal::t(&stamp),
+        ]).await { return err(StatusCode::INTERNAL_SERVER_ERROR, e); }
+    } else if let Err(e) = x(&repo, "INSERT INTO printers (id, client_id, connection, vendor_id, product_id, model, serial, status, auto_cut, cut_every, enabled, kind, created_at, updated_at) VALUES (?1,?2,'usb',?3,?4,?5,?6,'offline',true,1,true,?7,?8,?8)", &[
         DVal::t(&id), DVal::t(&body.client_id), DVal::ot(body.vendor_id.as_deref().or(Some(catalog::QL800_VENDOR))),
         DVal::ot(body.product_id.as_deref()), DVal::ot(body.model.as_deref().or(Some("QL-800"))), DVal::t(&body.serial),
         DVal::t(crate::printing::PRINTER_KIND_QL), DVal::t(&stamp),
     ]).await { return err(StatusCode::INTERNAL_SERVER_ERROR, e); }
-    audit(&repo, principal.as_ref().map(|p| &p.0), "printer.add", Some(&id), json!({"client_id": body.client_id, "serial": body.serial})).await;
+    audit(&repo, principal.as_ref().map(|p| &p.0), "printer.add", Some(&id), json!({"client_id": body.client_id, "serial": body.serial, "kind": kind})).await;
     jobs::get_printer(&repo, &id).await.ok().flatten().map(|p| (StatusCode::CREATED, Json(p)).into_response()).unwrap_or_else(|| err(StatusCode::INTERNAL_SERVER_ERROR, "printer missing"))
+}
+
+#[derive(Deserialize)]
+struct ProbeBody { client_id: String, host: String }
+
+async fn probe_printer(State(repo): State<ClientRepository>, principal: Option<Extension<AuthenticatedPrincipal>>, Json(body): Json<ProbeBody>) -> Response {
+    let host = match crate::printing::ipp::validate_printer_host(&body.host) {
+        Ok(host) => host,
+        Err(e) => return err(StatusCode::BAD_REQUEST, e),
+    };
+    if body.client_id.trim().is_empty() {
+        return err(StatusCode::BAD_REQUEST, "choose the player that can reach this printer");
+    }
+    let stamp = now();
+    if let Err(e) = x(&repo, "INSERT INTO printer_probe_requests (id, client_id, host, requested_at, requested_by) VALUES (?1,?2,?3,?4,?5)", &[
+        DVal::t(store::new_id()), DVal::t(&body.client_id), DVal::t(&host), DVal::t(&stamp),
+        DVal::ot(principal.as_ref().map(|p| p.username.as_str())),
+    ]).await { return err(StatusCode::INTERNAL_SERVER_ERROR, e); }
+    audit(&repo, principal.as_ref().map(|p| &p.0), "printer.probe", Some(&body.client_id), json!({"host": host})).await;
+    Json(json!({"requested": true, "client_id": body.client_id, "host": host})).into_response()
 }
 
 async fn get_printer(State(repo): State<ClientRepository>, Path(id): Path<String>) -> Response {
@@ -876,8 +923,21 @@ async fn client_report(State(repo): State<ClientRepository>, Path(id): Path<Stri
             let length = p.get("media_length_mm").and_then(Value::as_i64).unwrap_or(0) as i32;
             let media = p.get("media_type").and_then(Value::as_str).unwrap_or("");
             let detected = catalog::match_detected(width, length, media).map(|s| s.id);
-            let existing = q(&repo, "SELECT id FROM printers WHERE client_id=?1 AND serial=?2", &[DVal::t(&id), DVal::t(&serial)]).await.unwrap_or_default();
+            let existing = q(&repo, "SELECT id, kind FROM printers WHERE client_id=?1 AND serial=?2", &[DVal::t(&id), DVal::t(&serial)]).await.unwrap_or_default();
             if let Some(row) = existing.first() {
+                if crate::printing::normalize_printer_kind(&row[1].s()) == crate::printing::PRINTER_KIND_STANDARD {
+                    let capabilities = crate::printing::ipp::capabilities_from_report(p);
+                    let uri = p.get("uri").and_then(Value::as_str).and_then(|uri| crate::printing::ipp::validate_printer_uri(uri).ok());
+                    let _ = x(&repo, "UPDATE printers SET model=?2, status=?3, uri=COALESCE(?4, uri), capabilities_json=?5, default_media=COALESCE(default_media, ?6), color_supported=(?7='true'), duplex_supported=(?8='true'), last_seen=?9, last_error=?10, updated_at=?9 WHERE id=?1", &[
+                        DVal::t(row[0].s()), DVal::ot(p.get("model").and_then(Value::as_str)),
+                        DVal::t(p.get("status").and_then(Value::as_str).unwrap_or("ready")),
+                        DVal::ot(uri.as_deref()), DVal::t(capabilities.to_string()),
+                        DVal::t(crate::printing::ipp::media_default(&capabilities)),
+                        DVal::t(if capabilities["color_supported"].as_bool().unwrap_or(false) { "true" } else { "false" }),
+                        DVal::t(if capabilities["duplex_supported"].as_bool().unwrap_or(false) { "true" } else { "false" }),
+                        DVal::t(&stamp), DVal::ot(p.get("error").and_then(Value::as_str)),
+                    ]).await;
+                } else {
                 let _ = x(&repo, "UPDATE printers SET model=?2, vendor_id=?3, product_id=?4, status=?5, detected_width_mm=?6, detected_length_mm=?7, detected_media_type=?8, detected_size_id=?9, last_seen=?10, last_error=?11, editor_lite_hint=(?12='true'), updated_at=?10 WHERE id=?1", &[
                     DVal::t(row[0].s()), DVal::ot(p.get("model").and_then(Value::as_str)), DVal::ot(p.get("vendor_id").and_then(Value::as_str)),
                     DVal::ot(p.get("product_id").and_then(Value::as_str)), DVal::t(p.get("status").and_then(Value::as_str).unwrap_or("ready")),
@@ -885,6 +945,7 @@ async fn client_report(State(repo): State<ClientRepository>, Path(id): Path<Stri
                     DVal::ot(p.get("error").and_then(Value::as_str)),
                     DVal::t(if p.get("editor_lite").and_then(Value::as_bool).unwrap_or(false) {"true"} else {"false"}),
                 ]).await;
+                }
             } else {
                 // Discovery only stores a report cache row keyed as unadded? Keep discovered printers in a lightweight way:
                 // auto-create is NOT done; admin must add. Store last report on scan completion only.
@@ -893,6 +954,15 @@ async fn client_report(State(repo): State<ClientRepository>, Path(id): Path<Stri
         }
         // Persist discovered devices for the add flow.
         let _ = DISCOVERED.lock().map(|mut map| { map.insert(id.clone(), body.clone()); });
+    }
+    if let Some(probes) = body.get("probes").and_then(Value::as_array) {
+        for probe in probes {
+            if let Some(probe_id) = probe.get("id").and_then(Value::as_str) {
+                let _ = x(&repo, "UPDATE printer_probe_requests SET completed_at=?2, result_json=?3 WHERE id=?1", &[
+                    DVal::t(probe_id), DVal::t(&stamp), DVal::t(probe.to_string()),
+                ]).await;
+            }
+        }
     }
     Json(json!({"ok": true})).into_response()
 }
@@ -990,7 +1060,12 @@ async fn client_print_requests(State(repo): State<ClientRepository>, Path(id): P
         return err(StatusCode::UNAUTHORIZED, "client authentication token required");
     }
     let rows = q(&repo, "SELECT id, requested_at FROM printer_scan_requests WHERE client_id=?1 AND completed_at IS NULL ORDER BY requested_at", &[DVal::t(&id)]).await.unwrap_or_default();
-    Json(json!({"scan": !rows.is_empty(), "requests": rows.iter().map(|r| json!({"id": r[0].s(), "requested_at": r[1].s()})).collect::<Vec<_>>() })).into_response()
+    let probes = q(&repo, "SELECT id, host FROM printer_probe_requests WHERE client_id=?1 AND completed_at IS NULL ORDER BY requested_at", &[DVal::t(&id)]).await.unwrap_or_default();
+    Json(json!({
+        "scan": !rows.is_empty() || !probes.is_empty(),
+        "requests": rows.iter().map(|r| json!({"id": r[0].s(), "requested_at": r[1].s()})).collect::<Vec<_>>(),
+        "probes": probes.iter().map(|r| json!({"id": r[0].s(), "host": r[1].s()})).collect::<Vec<_>>(),
+    })).into_response()
 }
 
 use std::collections::HashMap;
@@ -1261,6 +1336,50 @@ mod tests {
         assert_eq!(created["kind"], json!("ql"), "{created}");
         assert_eq!(created["serial"], json!("NEWSERIAL"));
         assert_eq!(created["connection"], json!("usb"));
+    }
+
+    #[tokio::test]
+    async fn standard_printer_add_by_ip_stores_capabilities_and_rejects_bad_hosts() {
+        let _env = crate::PROCESS_ENV_TEST_LOCK.get_or_init(|| std::sync::Mutex::new(())).lock().unwrap_or_else(|e| e.into_inner());
+        pin_test_auth();
+        let state = crate::test_db::runtime_state().await;
+        let repo = state.client_repository();
+        store::ensure_ready(&repo).await.unwrap();
+        x(&repo, "INSERT INTO clients (id, name, address, last_seen, enrolled) VALUES ('kiosk-office-api','Office API','127.0.0.1',?1,true)", &[DVal::t(stamp())]).await.unwrap();
+        let token = session(&repo, "print-office-admin", "admin").await;
+        let app = crate::api::router(state);
+
+        let bad = json!({"client_id":"kiosk-office-api","host":"file:///tmp/printer"}).to_string();
+        let (status, _, text) = http(&app, "POST", "/api/printers/probe", Some(&token), Some(&bad), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+
+        let probe = json!({"client_id":"kiosk-office-api","host":"10.0.0.8"}).to_string();
+        let (status, asked, text) = http(&app, "POST", "/api/printers/probe", Some(&token), Some(&probe), None).await;
+        assert_eq!(status, StatusCode::OK, "{text}");
+        assert_eq!(asked["host"], json!("10.0.0.8"));
+
+        let add = json!({
+            "client_id":"kiosk-office-api",
+            "serial":"office-uuid-1",
+            "model":"Office Laser",
+            "kind":"standard",
+            "connection":"network",
+            "uri":"ipp://10.0.0.8:631/ipp/print",
+            "capabilities":{"color_supported":true,"duplex_supported":true,"media_supported":["na_letter_8.5x11in"],"media_ready":["iso_a4_210x297mm"],"document_formats":["application/pdf"]}
+        }).to_string();
+        let (status, created, text) = http(&app, "POST", "/api/printers", Some(&token), Some(&add), None).await;
+        assert_eq!(status, StatusCode::CREATED, "{text}");
+        assert_eq!(created["kind"], json!("standard"), "{created}");
+        assert_eq!(created["connection"], json!("network"));
+        assert_eq!(created["uri"], json!("ipp://10.0.0.8:631/ipp/print"));
+        assert_eq!(created["color_supported"], json!(true));
+        assert_eq!(created["duplex_supported"], json!(true));
+        assert_eq!(created["default_media"], json!("a4"));
+        assert_eq!(created["client_id"], json!("kiosk-office-api"));
+
+        let smb = json!({"client_id":"kiosk-office-api","serial":"bad-uri","kind":"standard","uri":"smb://printer/lp"}).to_string();
+        let (status, _, text) = http(&app, "POST", "/api/printers", Some(&token), Some(&smb), None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
     }
 
     #[tokio::test]

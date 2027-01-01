@@ -17,6 +17,7 @@ import ssl
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -325,7 +326,7 @@ def print_job(job, dry_run_dir: Path | None):
         handle.close()
 
 
-def report_printers(printers, statuses):
+def report_printers(printers, statuses, standard=None, probes=None):
     body = {"printers": []}
     for printer, status in zip(printers, statuses):
         item = dict(printer)
@@ -337,11 +338,220 @@ def report_printers(printers, statuses):
             "error": status.get("error"),
             "editor_lite": status.get("error") == "editor_lite_on",
         })
+        item["kind"] = "ql"
         body["printers"].append(item)
+    for printer in standard or []:
+        body["printers"].append(printer)
+    if probes:
+        body["probes"] = probes
     api("POST", f"/api/clients/{client_id()}/printers/report", body, timeout=10)
 
 
-def scan_and_report(dry_run=False):
+IPP_ATTRS = (
+    "printer-uuid",
+    "printer-make-and-model",
+    "printer-device-id",
+    "color-supported",
+    "sides-supported",
+    "media-supported",
+    "media-ready",
+    "document-format-supported",
+    "printer-resolution",
+    "printer-state",
+    "printer-state-reasons",
+    "printer-uri-supported",
+)
+
+
+def validate_printer_host(host):
+    host = (host or "").strip()
+    lowered = host.lower()
+    if not host:
+        raise ValueError("printer address is required")
+    if "://" in lowered or lowered.startswith("file:") or lowered.startswith("smb:"):
+        raise ValueError("enter a printer IP or hostname, not a URL")
+    if any(ch in host for ch in "/\\ @"):
+        raise ValueError("printer address must be a host or IP")
+    return host
+
+
+def validate_printer_uri(uri):
+    uri = (uri or "").strip()
+    lowered = uri.lower()
+    if lowered.startswith(("file:", "smb:", "http:", "https:")):
+        raise ValueError("printer URI must be ipp or ipps")
+    if not (lowered.startswith("ipp://") or lowered.startswith("ipps://")):
+        raise ValueError("printer URI must be ipp:// or ipps://")
+    return uri
+
+
+def _ipp_encode_attr(tag, name, value):
+    name_b = name.encode("utf-8")
+    value_b = value.encode("utf-8") if isinstance(value, str) else value
+    return bytes([tag]) + len(name_b).to_bytes(2, "big") + name_b + len(value_b).to_bytes(2, "big") + value_b
+
+
+def build_get_printer_attributes(uri, request_id=1):
+    body = b"\x01\x01" + (0x000B).to_bytes(2, "big") + int(request_id).to_bytes(4, "big")
+    body += b"\x01"
+    body += _ipp_encode_attr(0x47, "attributes-charset", "utf-8")
+    body += _ipp_encode_attr(0x48, "attributes-natural-language", "en")
+    body += _ipp_encode_attr(0x45, "printer-uri", uri)
+    for name in IPP_ATTRS:
+        body += _ipp_encode_attr(0x44, "requested-attributes", name)
+    body += b"\x03"
+    return body
+
+
+def parse_ipp_attributes(payload):
+    if not payload or len(payload) < 8:
+        raise ValueError("IPP response was too short")
+    offset = 8
+    attrs = {}
+    current = None
+    while offset < len(payload):
+        tag = payload[offset]
+        offset += 1
+        if tag == 0x03:
+            break
+        if tag in (0x01, 0x02, 0x04, 0x05):
+            current = None
+            continue
+        if offset + 2 > len(payload):
+            break
+        name_len = int.from_bytes(payload[offset:offset + 2], "big")
+        offset += 2
+        name = payload[offset:offset + name_len].decode("utf-8", "replace") if name_len else current
+        offset += name_len
+        if offset + 2 > len(payload):
+            break
+        value_len = int.from_bytes(payload[offset:offset + 2], "big")
+        offset += 2
+        raw = payload[offset:offset + value_len]
+        offset += value_len
+        current = name
+        if tag == 0x22:
+            value = raw != b"\x00"
+        elif tag in (0x21, 0x23) and len(raw) == 4:
+            value = int.from_bytes(raw, "big", signed=True)
+        else:
+            value = raw.decode("utf-8", "replace")
+        if name in attrs:
+            existing = attrs[name]
+            attrs[name] = existing + [value] if isinstance(existing, list) else [existing, value]
+        else:
+            attrs[name] = value
+    return attrs
+
+
+def _as_list(value):
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def capabilities_from_ipp(attrs, uri):
+    sides = [str(item) for item in _as_list(attrs.get("sides-supported"))]
+    serial = attrs.get("printer-uuid") or ""
+    if isinstance(serial, list):
+        serial = serial[0]
+    device_id = attrs.get("printer-device-id") or ""
+    if isinstance(device_id, list):
+        device_id = device_id[0]
+    model = attrs.get("printer-make-and-model") or "IPP printer"
+    if isinstance(model, list):
+        model = model[0]
+    if not serial:
+        serial = _device_id_serial(str(device_id)) or f"ipp-{uri}"
+    return {
+        "kind": "standard",
+        "connection": "usb" if "://localhost" in uri or "://127.0.0.1" in uri else "network",
+        "uri": uri,
+        "model": model,
+        "serial": str(serial).replace("urn:uuid:", ""),
+        "status": "ready",
+        "color_supported": bool(attrs.get("color-supported")),
+        "duplex_supported": any("two-sided" in side for side in sides),
+        "media_supported": [str(item) for item in _as_list(attrs.get("media-supported"))],
+        "media_ready": [str(item) for item in _as_list(attrs.get("media-ready"))],
+        "document_formats": [str(item) for item in _as_list(attrs.get("document-format-supported"))],
+        "printer_resolution": attrs.get("printer-resolution"),
+        "printer_state": attrs.get("printer-state"),
+        "printer_state_reasons": [str(item) for item in _as_list(attrs.get("printer-state-reasons"))],
+    }
+
+
+def _device_id_serial(device_id):
+    for part in device_id.split(";"):
+        if part.upper().startswith("SERN:") or part.upper().startswith("SN:"):
+            return part.split(":", 1)[1].strip()
+    return ""
+
+
+def ipp_post(uri, body, timeout=5):
+    validate_printer_uri(uri)
+    parsed = urllib.parse.urlparse(uri)
+    scheme = "https" if parsed.scheme == "ipps" else "http"
+    url = f"{scheme}://{parsed.hostname}:{parsed.port or 631}{parsed.path or '/ipp/print'}"
+    req = urllib.request.Request(url, data=body, method="POST")
+    req.add_header("Content-Type", "application/ipp")
+    ctx = ssl._create_unverified_context() if scheme == "https" else None
+    with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
+        return resp.read(256 * 1024)
+
+
+def probe_printer_uri(uri, fetch=None):
+    payload = (fetch or ipp_post)(uri, build_get_printer_attributes(uri))
+    return capabilities_from_ipp(parse_ipp_attributes(payload), uri)
+
+
+def probe_printer_host(host, fetch=None):
+    host = validate_printer_host(host)
+    errors = []
+    for uri in (f"ipp://{host}:631/ipp/print", f"ipps://{host}:631/ipp/print", f"ipp://{host}:631/ipp"):
+        try:
+            return probe_printer_uri(uri, fetch=fetch)
+        except Exception as err:
+            errors.append(str(err))
+    raise RuntimeError(errors[-1] if errors else "printer did not answer IPP")
+
+
+def discover_ipp_usb():
+    found = []
+    for uri in ("ipp://127.0.0.1:60000/ipp/print", "ipp://localhost:60000/ipp/print"):
+        try:
+            found_printer = probe_printer_uri(uri)
+            model = str(found_printer.get("model") or "").upper()
+            if "QL-" in model or model.startswith("QL"):
+                break
+            found.append(found_printer)
+            break
+        except Exception:
+            continue
+    return found
+
+
+def discover_mdns():
+    if os.environ.get("SCREENTRA_PRINTER_MDNS", "").strip() not in ("1", "true", "yes"):
+        return []
+    try:
+        import subprocess
+        out = subprocess.check_output(["avahi-browse", "-rtp", "_ipp._tcp"], timeout=4, text=True)
+    except Exception:
+        return []
+    found = []
+    for line in out.splitlines():
+        parts = line.split(";")
+        if len(parts) > 7 and parts[0] == "=":
+            host = parts[7]
+            try:
+                found.append(probe_printer_host(host))
+            except Exception:
+                continue
+    return found
+
+
+def scan_and_report(dry_run=False, probes=None):
     printers = [] if dry_run else list_usb_printers()
     statuses = []
     for printer in printers:
@@ -356,7 +566,20 @@ def scan_and_report(dry_run=False):
     if dry_run:
         printers = [{"model": "QL-800", "serial": "DRYRUN", "vendor_id": "04f9", "product_id": "209b"}]
         statuses = [{"ok": True, "media_width_mm": 29, "media_length_mm": 90, "media_type": "die_cut"}]
-    report_printers(printers, statuses)
+    standard = []
+    probe_results = []
+    if not dry_run:
+        standard.extend(discover_ipp_usb())
+        standard.extend(discover_mdns())
+        for probe in probes or []:
+            host = probe.get("host") or ""
+            try:
+                found = probe_printer_host(host)
+                standard.append(found)
+                probe_results.append({"id": probe.get("id"), "host": host, "ok": True, "printer": found})
+            except Exception as err:
+                probe_results.append({"id": probe.get("id"), "host": host, "ok": False, "error": str(err)})
+    report_printers(printers, statuses, standard, probe_results)
     return printers
 
 
@@ -366,10 +589,11 @@ def loop(args):
     while True:
         now = time.time()
         code, requests = api("GET", f"/api/clients/{client_id()}/print-requests", timeout=10)
+        probes = (requests or {}).get("probes") if code == 200 else None
         if code == 200 and requests and requests.get("scan"):
-            scan_and_report(dry_run=bool(dry_dir))
+            scan_and_report(dry_run=bool(dry_dir), probes=probes)
         elif now - last_report > 120:
-            scan_and_report(dry_run=bool(dry_dir))
+            scan_and_report(dry_run=bool(dry_dir), probes=probes)
             last_report = now
         code, job = api("GET", f"/api/clients/{client_id()}/print-jobs/next?wait=20", timeout=30)
         if code == 200 and job:

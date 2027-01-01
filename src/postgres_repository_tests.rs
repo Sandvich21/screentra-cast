@@ -1699,6 +1699,45 @@ async fn count(db: &PostgresStore, query: &str) -> i64 {
         assert_eq!(columns.len(), 9, "{columns:?}");
     }
 
+    #[tokio::test]
+    async fn migration_0054_adds_printer_capability_columns() {
+        let db = crate::test_db::store().await;
+        let versions: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query("SELECT version FROM schema_migrations ORDER BY version", &[])
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert!(
+            versions.iter().any(|v| v == "0054_printer_capabilities"),
+            "{versions:?}"
+        );
+        db.db()
+            .await
+            .unwrap()
+            .batch_execute(include_str!("../migrations/postgres/0054_printer_capabilities.sql"))
+            .await
+            .expect("0054 is idempotent");
+        let columns: Vec<String> = db
+            .db()
+            .await
+            .unwrap()
+            .query(
+                "SELECT column_name FROM information_schema.columns WHERE table_name='printers' AND column_name IN ('uri','capabilities_json','default_media','cups_queue','color_supported','duplex_supported') ORDER BY column_name",
+                &[],
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(columns.len(), 6, "{columns:?}");
+    }
+
     #[test]
     fn pool_size_is_bounded() {
         assert_eq!(super::pool_size_from(None), super::DEFAULT_POOL_SIZE);

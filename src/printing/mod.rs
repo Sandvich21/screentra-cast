@@ -20,6 +20,7 @@ pub fn normalize_printer_kind(kind: &str) -> &'static str {
 pub mod api;
 pub mod catalog;
 pub mod convert;
+pub mod ipp;
 pub mod jobs;
 pub mod office;
 pub mod png1;
