@@ -19,10 +19,10 @@ const previewHtml = read('static/preview.html');
 const indexHtml = read('static/index.html');
 
 assert.match(playerHtml, /interactive-widgets\.js\?v=20261230-print-label/);
-assert.match(playerHtml, /player\.js\?v=20270101-line-color/);
-assert.match(previewHtml, /preview\.js\?v=20261230-print-label/);
-assert.match(indexHtml, /inspector-schema\.js\?v=20261231-inspector-logo/);
-assert.match(indexHtml, /editor\.js\?v=20270101-approvals-nav-code-aspect/);
+assert.match(playerHtml, /player\.js\?v=20270101-embed-rss/);
+assert.match(previewHtml, /preview\.js\?v=20270101-embed-rss/);
+assert.match(indexHtml, /inspector-schema\.js\?v=20270101-embed-rss/);
+assert.match(indexHtml, /editor\.js\?v=20270101-embed-rss/);
 
 const sandbox = { window: {}, console };
 sandbox.globalThis = sandbox;

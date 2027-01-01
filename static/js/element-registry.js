@@ -43,7 +43,6 @@
     { id: 'sound', label: 'Sound', icon: '🔊', widgetType: 'sound', capabilities: caps(['layout', 'live']), defaults: {} },
     { id: 'embed', label: 'Embed', icon: '🔗', widgetType: 'webpage', capabilities: caps(['layout', 'live']), defaults: { url: '' } },
     { id: 'calendar', label: 'Calendar', icon: '📆', widgetType: 'calendar', capabilities: caps(['layout', 'live']), defaults: {} },
-    { id: 'news', label: 'News Ticker', icon: '📰', widgetType: 'news', capabilities: caps(['layout', 'live']), defaults: {} },
     { id: 'weather', label: 'Weather', icon: '🌤️', widgetType: 'weather', capabilities: caps(['layout', 'live']), defaults: {} },
     { id: 'traffic', label: 'Traffic', icon: '🚦', widgetType: 'traffic', capabilities: caps(['layout', 'live']), defaults: {} },
     { id: 'variable_text', label: 'Variable Text', icon: '🔠', widgetType: 'variable_text', capabilities: caps(['widgetTemplate']),
@@ -65,6 +64,7 @@
     qrcode: 'code', qr_code: 'code', qr: 'code',
     barcode: 'code', code128: 'code', 'code-128': 'code',
     date: 'datetime',
+    news: 'embed',
   };
 
   const MODE_REQUIRE = {
@@ -222,8 +222,29 @@
     return (widgets || []).map(convertLineWidget);
   }
 
+  function isRssWebType(value) {
+    const raw = String(value || '').trim().toLowerCase();
+    return raw === 'rss' || raw === 'atom' || raw === 'rss_atom' || raw === 'rss-atom' || raw === 'feed';
+  }
+
+  function convertNewsWidget(widget) {
+    const next = Object.assign({}, widget, { props: Object.assign({}, (widget && widget.props) || {}) });
+    const raw = String((widget && (widget.widget_type || widget.type)) || '').toLowerCase();
+    if (raw !== 'news') return next;
+    next.widget_type = 'webpage';
+    if (next.type) next.type = 'webpage';
+    next.props.web_type = 'rss';
+    if (!next.props.feedUrl && next.props.feed_url) next.props.feedUrl = next.props.feed_url;
+    if (!next.props.speed) next.props.speed = 'normal';
+    return next;
+  }
+
+  function convertNewsWidgets(widgets) {
+    return (widgets || []).map(convertNewsWidget);
+  }
+
   function convertLegacyWidgets(widgets) {
-    return convertLineWidgets(convertCodeWidgets(widgets));
+    return convertNewsWidgets(convertLineWidgets(convertCodeWidgets(widgets)));
   }
 
   function convertLegacyLabel(template, fields) {
@@ -266,6 +287,7 @@
     supportsDataBind, isLabelSafe, bindingFromProps, bindingsFromWidgets,
     applyBinding, convertLegacyLabel, convertCodeWidget, convertCodeWidgets,
     isLineType, convertLineWidget, convertLineWidgets, convertLegacyWidgets, displayText,
+    isRssWebType, convertNewsWidget, convertNewsWidgets,
   };
   root.ElementRegistry = api;
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

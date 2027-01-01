@@ -14,7 +14,7 @@ const dataSrc = read('static/js/editor-data.js');
 const editorSrc = read('static/js/editor.js');
 
 assert.match(html, /editor-data\.js\?v=20261230-print-label/);
-assert.match(html, /editor\.js\?v=20270101-approvals-nav-code-aspect/);
+assert.match(html, /editor\.js\?v=20270101-embed-rss/);
 assert.match(html, /editor\.css\?v=20261222-widget-data-scope/);
 assert.match(dataSrc, /Layout data settings/);
 assert.match(dataSrc, /This widget has no data properties/);

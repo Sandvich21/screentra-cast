@@ -341,28 +341,50 @@ fn extract_feed_title(body: &[u8], content_type: Option<&str>) -> String {
     String::new()
 }
 
-/// Register every news widget's feedUrl in the news_feeds table.
+/// True when a stored widget is an RSS / Atom Embed (or a leftover News ticker).
+pub fn widget_is_rss_embed(widget: &crate::models::Widget) -> bool {
+    match widget.widget_type {
+        crate::models::WidgetType::News => true,
+        crate::models::WidgetType::Webpage => props_are_rss_embed(&widget.props),
+        _ => false,
+    }
+}
+
+/// True when webpage props select the RSS / Atom Embed type.
+pub fn props_are_rss_embed(props: &serde_json::Value) -> bool {
+    let web_type = props
+        .get("web_type")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        web_type.as_str(),
+        "rss" | "atom" | "rss_atom" | "rss-atom" | "feed"
+    )
+}
+
+fn widget_feed_url(props: &serde_json::Value) -> Option<String> {
+    props
+        .get("feedUrl")
+        .or_else(|| props.get("feed_url"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Register every RSS Embed / leftover News widget feed URL in the news_feeds table.
 /// Returns the list of (widget_id, feedUrl) pairs that were newly
 /// registered so the caller can log a one-time message.
 pub fn collect_news_feed_urls(layouts: &[crate::models::Layout]) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for layout in layouts {
         for widget in &layout.widgets {
-            if widget.widget_type != crate::models::WidgetType::News {
+            if !widget_is_rss_embed(widget) {
                 continue;
             }
-            // Widget.props is a serde_json::Value (always present, default = {}).
-            // Look up the feedUrl string property. We use Value::get which
-            // borrows the Value, so we can't .as_ref() the &Value first.
-            let url = widget
-                .props
-                .get("feedUrl")
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string());
-            if let Some(url) = url {
-                if !url.is_empty() {
-                    out.push((widget.id.clone(), url));
-                }
+            if let Some(url) = widget_feed_url(&widget.props) {
+                out.push((widget.id.clone(), url));
             }
         }
     }
@@ -545,9 +567,26 @@ mod tests {
             z: 0,
             props: serde_json::json!({"feedUrl": "https://x/feed"}),
         });
+        // Converted Embed RSS widget: collected from feedUrl, not url.
+        layout.widgets.push(Widget {
+            id: "w6".into(),
+            widget_type: WidgetType::Webpage,
+            x: 0.0, y: 0.0, w: 100.0, h: 10.0,
+            z: 0,
+            props: serde_json::json!({"web_type": "rss", "feedUrl": "https://b.example/atom", "url": "https://b.example/atom"}),
+        });
+        // Ordinary webpage embed: ignored even if a feedUrl prop is present.
+        layout.widgets.push(Widget {
+            id: "w7".into(),
+            widget_type: WidgetType::Webpage,
+            x: 0.0, y: 0.0, w: 100.0, h: 10.0,
+            z: 0,
+            props: serde_json::json!({"web_type": "page", "url": "https://example.com", "feedUrl": "https://ignored.example/feed"}),
+        });
         let urls = collect_news_feed_urls(&[layout]);
-        assert_eq!(urls.len(), 1, "only one unique URL after dedupe; got {urls:?}");
+        assert_eq!(urls.len(), 2, "news and RSS embed feeds after dedupe; got {urls:?}");
         assert_eq!(urls[0].1, "https://a.example/feed");
+        assert_eq!(urls[1].1, "https://b.example/atom");
     }
 
     #[test]

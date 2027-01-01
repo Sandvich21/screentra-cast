@@ -5311,7 +5311,7 @@ fn is_local_upload_url(url: &str) -> bool {
 // would just be re-creating the same hardcoded defaults the system
 // already applies when the widget is added to a layout.
 //
-// "weather", "calendar", "news", and "webpage" (the Embed widget) are
+// "weather", "calendar", and "webpage" (the Embed widget, including RSS) are
 // intentionally NOT in this list - those are the "complex" widgets
 // that have their own internal template_elements composition, and the
 // Widget Templates editor is the place users build their layouts.
@@ -14329,7 +14329,7 @@ mod tests {
 
 
     /// Widget templates are allowed for the "complex" widget types
-    /// (weather, calendar, news, webpage/embed) and forbidden for the
+    /// (weather, calendar, webpage/embed) and forbidden for the
     /// simple atomic ones (text, image, video, clock, date, datetime,
     /// countdown). This pins the contract so the dropdown options in
     /// index.html and the server's RESTRICTED_PRESET_TYPES stay in
