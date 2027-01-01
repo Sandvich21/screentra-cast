@@ -126,13 +126,14 @@ pub async fn size_in_use(repo: &ClientRepository, id: &str) -> Result<bool, Stri
 
 pub async fn settings(repo: &ClientRepository) -> Result<Value, String> {
     ensure_ready(repo).await?;
-    let rows = q(repo, "SELECT image_retain_hours, history_retain_days, mismatch_hold::int, job_ttl_seconds FROM print_settings WHERE id = 1", &[]).await?;
+    let rows = q(repo, "SELECT image_retain_hours, history_retain_days, mismatch_hold::int, job_ttl_seconds, standard_job_ttl_seconds FROM print_settings WHERE id = 1", &[]).await?;
     let r = rows.first().ok_or("print settings missing")?;
     Ok(json!({
         "image_retain_hours": r[0].int().unwrap_or(0),
         "history_retain_days": r[1].int().unwrap_or(30),
         "mismatch_hold": truthy(&r[2]),
         "job_ttl_seconds": r[3].int().unwrap_or(120),
+        "standard_job_ttl_seconds": r.get(4).and_then(|v| v.int()).unwrap_or(600),
     }))
 }
 
@@ -147,22 +148,30 @@ fn print_job_stored_name(path: &str) -> Result<String, String> {
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| "read print png: invalid raster path".to_string())?;
-    if name.is_empty() || !name.ends_with(".png") {
-        return Err("read print png: invalid raster path".to_string());
+    if name.is_empty() || !(name.ends_with(".png") || name.ends_with(".pdf")) {
+        return Err("read print document: invalid path".to_string());
     }
     Ok(name.to_string())
 }
 
 pub fn write_png(job_id: &str, png: &[u8]) -> Result<String, String> {
+    write_document(job_id, png, "png")
+}
+
+pub fn write_pdf(job_id: &str, pdf: &[u8]) -> Result<String, String> {
+    write_document(job_id, pdf, "pdf")
+}
+
+fn write_document(job_id: &str, bytes: &[u8], ext: &str) -> Result<String, String> {
     crate::storage::default_storage()
         .ensure_category("print-jobs")
         .map_err(|e| format!("print job dir: {e}"))?;
     let _ = job_dir();
-    let stored_name = format!("{job_id}.png");
+    let stored_name = format!("{job_id}.{ext}");
     crate::storage::default_storage()
-        .put("print-jobs", &stored_name, png)
-        .map_err(|e| format!("write print png: {e}"))?;
-    Ok(format!("./uploads/print-jobs/{job_id}.png"))
+        .put("print-jobs", &stored_name, bytes)
+        .map_err(|e| format!("write print document: {e}"))?;
+    Ok(format!("./uploads/print-jobs/{job_id}.{ext}"))
 }
 
 pub fn read_png(path: &str) -> Result<Vec<u8>, String> {

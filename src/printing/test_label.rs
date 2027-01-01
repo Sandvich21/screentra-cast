@@ -410,12 +410,62 @@ pub async fn ensure_test_template(repo: &ClientRepository, printer: &Value) -> R
 /// Pick the template a test print should use. A printer default is printed as
 /// stored and is never rewritten here.
 pub async fn template_for_test_print(repo: &ClientRepository, printer: &Value) -> Result<String, String> {
+    if crate::printing::normalize_printer_kind(printer["kind"].as_str().unwrap_or("ql")) == crate::printing::PRINTER_KIND_STANDARD {
+        if let Some(default_id) = printer["default_template_id"].as_str().filter(|s| !s.is_empty()) {
+            if let Ok(template) = jobs::load_template(repo, default_id).await {
+                if let Some(size) = store::get_size(repo, template["size_id"].as_str().unwrap_or("")).await? {
+                    if catalog::is_office_size_kind(size["kind"].as_str().unwrap_or("")) {
+                        return Ok(default_id.to_string());
+                    }
+                }
+            }
+        }
+        return ensure_office_test_template(repo, printer).await;
+    }
     if let Some(default_id) = printer["default_template_id"].as_str().filter(|s| !s.is_empty()) {
         if default_id != TEST_TEMPLATE_ID {
             return Ok(default_id.to_string());
         }
     }
     ensure_test_template(repo, printer).await
+}
+
+async fn ensure_office_test_template(repo: &ClientRepository, printer: &Value) -> Result<String, String> {
+    store::ensure_ready(repo).await?;
+    let size_id = if printer["default_media"].as_str() == Some("a4") { "page-a4" } else { "page-letter" };
+    let layout_id = "label-test-print-office";
+    let stamp = now();
+    let layout = crate::models::Layout {
+        id: layout_id.into(),
+        name: "Office printer test label".into(),
+        widgets: vec![
+            crate::models::Widget { id: "otp-title".into(), widget_type: crate::models::WidgetType::Text, x: 20.0, y: 30.0, w: 180.0, h: 24.0, z: 1, props: json!({"text":"OFFICE TEST","font_size":28,"align":"center","bold":true}) },
+        ],
+        interactive: false,
+        canvas_orientation: "portrait".into(),
+        folder_id: None,
+        page_type: "single".into(),
+        timing_mode: "global".into(),
+        duration: 15,
+        shuffle: false,
+        items: vec![],
+        created_at: stamp.clone(),
+        updated_at: stamp.clone(),
+        data_capture: None,
+        interactive_theme: None,
+        kind: "label".into(),
+        publish_at: None,
+        expires_at: None,
+    };
+    repo.save_layout(&layout).await?;
+    x(
+        repo,
+        "INSERT INTO label_templates (layout_id, table_id, size_id, rotation, length_mode, monochrome_preview, options_json, created_at, updated_at)
+         VALUES (?1,NULL,?2,0,'fixed',false,'{}',?3,?3)
+         ON CONFLICT (layout_id) DO UPDATE SET size_id=EXCLUDED.size_id, updated_at=EXCLUDED.updated_at",
+        &[DVal::t(layout_id), DVal::t(size_id), DVal::t(&stamp)],
+    ).await?;
+    Ok(layout_id.into())
 }
 
 pub fn render_widgets_for_size(size: &BuiltinSize, printer: &Value) -> (i32, Vec<super::render::RenderWidget>) {

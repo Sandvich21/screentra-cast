@@ -11,7 +11,7 @@ assert(index.includes('data-page="printers"'), 'Printers nav missing');
 assert(!index.includes('data-page="labels"'), 'Labels sidebar item should be removed');
 assert(index.includes('>Templates<'), 'Templates nav rename');
 assert(index.includes('data-page="widget-templates"'), 'Templates keeps widget-templates routing key');
-assert(index.includes('printers-admin.js?v=20270101-printer-discovery'), 'printers cache bust');
+assert(index.includes('printers-admin.js?v=20270101-standard-jobs'), 'printers cache bust');
 assert(index.includes('templates-page.js?v=20270101-page-sheet-sizes'), 'templates page cache bust');
 assert(index.includes('element-registry.js?v=20270101-embed-rss-data-table-menu'), 'element registry cache bust');
 assert(index.includes('label-editor.js?v=20261230-label-elements'), 'retired labels editor cache bust');
@@ -40,6 +40,8 @@ assert(printers.includes('Brother QL-800 label printers on kiosk clients. Scan f
 assert(printers.includes('Add by IP'), 'office printers can be added by IP');
 assert(printers.includes('/api/printers/probe'), 'add-by-IP asks a player to probe');
 assert(read('migrations/postgres/0054_printer_capabilities.sql').includes('capabilities_json'), 'printer capability migration');
+assert(read('migrations/postgres/0055_standard_print_jobs.sql').includes('standard_job_ttl_seconds'), 'standard job TTL migration');
+assert(printers.includes('id="pr-test"') || printers.includes("id=\"pr-test\""), 'standard printers can test print');
 assert(read('migrations/postgres/0052_printer_kind.sql').includes("DEFAULT 'ql'"), 'printer kind migration defaults to ql');
 assert(read('src/postgres.rs').includes('0052_printer_kind'), 'printer kind migration is registered');
 
